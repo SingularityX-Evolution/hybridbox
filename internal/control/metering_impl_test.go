@@ -221,3 +221,72 @@ func TestMeteringUnexpectedRestartAndMultiGeneration(t *testing.T) {
 		t.Fatalf("unexpected multi-generation totals: %+v", totals)
 	}
 }
+
+func TestMeteringUpgradedReadySandboxBackfillWindow(t *testing.T) {
+	f := newFixture(t, "operator")
+	n, device := f.readyNode()
+	now := time.Now().UTC().Truncate(time.Second)
+	f.s.now = func() time.Time { return now }
+
+	// Seed a pre-upgrade already-running, ready sandbox with NO row in metering_windows.
+	legacy := spec(n.ID, "legacy-ready")
+	legacy.ID = "sbx-legacy-ready"
+	legacy.Project = "poc"
+	legacy.Owner = "bob"
+	legacy.Desired = "running"
+	legacy.Observed = "running"
+	legacy.Readiness = "ready"
+	legacy.Generation = 1
+	legacy.Revision = 1
+	legacy.BootID = "boot-legacy"
+	if err := put(f.s.store.db, "sandbox", legacy.ID, legacy); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also seed a revoked sandbox that must never get a window backfilled.
+	revoked := legacy
+	revoked.ID = "sbx-legacy-revoked"
+	revoked.Name = "legacy-revoked"
+	revoked.AccessRevoked = true
+	if err := put(f.s.store.db, "sandbox", revoked.ID, revoked); err != nil {
+		t.Fatal(err)
+	}
+
+	sendObs := func(id, boot string) {
+		t.Helper()
+		obs := protocol.Observation{
+			SandboxID:  id,
+			Generation: 1,
+			Revision:   1,
+			Runtime:    protocol.RuntimeState{ID: id, State: "running", Ready: true, BootID: boot},
+		}
+		status, body := f.request(device, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Observations: []protocol.Observation{obs}})
+		if status != 200 {
+			t.Fatalf("report failed %d: %s", status, body)
+		}
+	}
+
+	// First running observation triggers OnSandboxWindowTick (since wasReady == true) and backfills the window.
+	sendObs(legacy.ID, "boot-legacy")
+	sendObs(revoked.ID, "boot-legacy")
+
+	var winCount int
+	if err := f.s.store.db.QueryRow("SELECT COUNT(*) FROM metering_windows WHERE sandbox_id=$1", legacy.ID).Scan(&winCount); err != nil || winCount != 1 {
+		t.Fatalf("legacy window not backfilled: count=%d err=%v", winCount, err)
+	}
+	if err := f.s.store.db.QueryRow("SELECT COUNT(*) FROM metering_windows WHERE sandbox_id=$1", revoked.ID).Scan(&winCount); err != nil || winCount != 0 {
+		t.Fatalf("revoked sandbox erroneously backfilled: count=%d err=%v", winCount, err)
+	}
+
+	// Next tick 60s later settles exact usage on the backfilled window.
+	now = now.Add(60 * time.Second)
+	sendObs(legacy.ID, "boot-legacy")
+
+	totals, err := readScopeBalances(f.s.store.db, "sandbox", legacy.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if totals.vcpuSeconds != 120 || totals.memoryMiBSeconds != 122880 {
+		t.Fatalf("backfilled tick totals mismatch: %+v", totals)
+	}
+}

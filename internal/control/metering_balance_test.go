@@ -1,8 +1,13 @@
 package control
 
 import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
+	"io"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -107,7 +112,7 @@ func TestMeteringBalancesScopesNegativeAndOverflow(t *testing.T) {
 	for _, sc := range []struct{ kind, id string }{
 		{"org", "org-alpha"},
 		{"project", "poc"},
-		{"user", "bob"},
+		{"user", userBalanceScopeID("poc", "bob")},
 		{"sandbox", "sbx-1"},
 	} {
 		totals, err := readScopeBalances(f.s.store.db, sc.kind, sc.id)
@@ -117,6 +122,11 @@ func TestMeteringBalancesScopesNegativeAndOverflow(t *testing.T) {
 		if totals.vcpuSeconds != 1800 {
 			t.Fatalf("%s/%s: got %d want 1800", sc.kind, sc.id, totals.vcpuSeconds)
 		}
+	}
+	// Bare subject must NOT receive a cross-project balance row.
+	bareTotals, err := readScopeBalances(f.s.store.db, "user", "bob")
+	if err != nil || bareTotals.vcpuSeconds != 0 {
+		t.Fatalf("bare user scope polluted: %+v err=%v", bareTotals, err)
 	}
 
 	// Apply a negative reversal larger than prior balance to verify negative balance support.
@@ -162,5 +172,136 @@ func TestMeteringBalancesScopesNegativeAndOverflow(t *testing.T) {
 	afterTotals, err := readScopeBalances(f.s.store.db, "project", "poc")
 	if err != nil || afterTotals.vcpuSeconds != -3600 {
 		t.Fatalf("balance changed after rollback: %+v err=%v", afterTotals, err)
+	}
+}
+
+type meteringRowsProbe struct {
+	insertAffected int64
+	balanceUpserts int
+	selectCount    int
+}
+
+type meteringProbeConnector struct{ state *meteringRowsProbe }
+
+func (c meteringProbeConnector) Connect(context.Context) (driver.Conn, error) {
+	return &meteringProbeConn{state: c.state}, nil
+}
+func (c meteringProbeConnector) Driver() driver.Driver { return meteringProbeDriver{c.state} }
+
+type meteringProbeDriver struct{ state *meteringRowsProbe }
+
+func (d meteringProbeDriver) Open(string) (driver.Conn, error) {
+	return &meteringProbeConn{state: d.state}, nil
+}
+
+type meteringProbeConn struct{ state *meteringRowsProbe }
+
+func (*meteringProbeConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
+func (*meteringProbeConn) Close() error                        { return nil }
+func (*meteringProbeConn) Begin() (driver.Tx, error)           { return meteringProbeTx{}, nil }
+
+func (c *meteringProbeConn) ExecContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Result, error) {
+	if strings.Contains(q, "INTO metering_ledger") {
+		return driver.RowsAffected(c.state.insertAffected), nil
+	}
+	if strings.Contains(q, "INTO metering_balances") {
+		c.state.balanceUpserts++
+		return driver.RowsAffected(1), nil
+	}
+	return driver.RowsAffected(1), nil
+}
+
+func (c *meteringProbeConn) QueryContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
+	if strings.Contains(q, "FROM metering_ledger WHERE idem_key") {
+		c.state.selectCount++
+		// First check returns no rows; second check (after RowsAffected==0) returns the existing row.
+		if c.state.selectCount == 1 {
+			return &meteringProbeRows{cols: 13, done: true}, nil
+		}
+		return &meteringProbeRows{
+			cols: 13,
+			vals: []driver.Value{
+				"mentry-existing", "idem-0", "org-1", "poc", "bob", "sbx-1", "node-1",
+				"vcpu_seconds", "window_tick", int64(60), int64(1000), int64(2000), int64(2000),
+			},
+		}, nil
+	}
+	if strings.Contains(q, "FROM metering_balances") {
+		return &meteringProbeRows{cols: 1, done: true}, nil
+	}
+	return &meteringProbeRows{cols: 1, done: true}, nil
+}
+
+type meteringProbeTx struct{}
+
+func (meteringProbeTx) Commit() error   { return nil }
+func (meteringProbeTx) Rollback() error { return nil }
+
+type meteringProbeRows struct {
+	cols int
+	vals []driver.Value
+	done bool
+}
+
+func (r *meteringProbeRows) Columns() []string { return make([]string, r.cols) }
+func (*meteringProbeRows) Close() error        { return nil }
+func (r *meteringProbeRows) Next(dst []driver.Value) error {
+	if r.done {
+		return io.EOF
+	}
+	r.done = true
+	copy(dst, r.vals)
+	return nil
+}
+
+func TestMeteringAppendRowsAffectedBranches(t *testing.T) {
+	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name         string
+		affected     int64
+		wantInserted bool
+		wantErr      bool
+		wantUpserts  int
+	}{
+		{"conflict_zero_no_balance_update", 0, false, false, 0},
+		{"insert_one_updates_all_four_scopes", 1, true, false, 4},
+		{"unexpected_two_errors_without_balance_update", 2, false, true, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			probe := &meteringRowsProbe{insertAffected: tc.affected}
+			pool := sql.OpenDB(meteringProbeConnector{probe})
+			defer pool.Close()
+			db := &storeDB{pool: pool}
+			tx, err := db.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			entry := protocol.MeteringLedgerEntry{
+				IdempotencyKey: "idem-0",
+				OrgID:          "org-1",
+				ProjectID:      "poc",
+				Subject:        "bob",
+				SandboxID:      "sbx-1",
+				NodeID:         "node-1",
+				MetricKind:     protocol.MetricVCPUSeconds,
+				Delta:          60,
+				WindowStart:    now,
+				WindowEnd:      now.Add(time.Minute),
+				Source:         "window_tick",
+				RecordedAt:     now.Add(time.Minute),
+			}
+			_, inserted, err := appendMeteringEntry(tx, entry)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err=%v wantErr=%v", err, tc.wantErr)
+			}
+			if inserted != tc.wantInserted {
+				t.Fatalf("inserted=%v want %v", inserted, tc.wantInserted)
+			}
+			if probe.balanceUpserts != tc.wantUpserts {
+				t.Fatalf("balanceUpserts=%d want %d", probe.balanceUpserts, tc.wantUpserts)
+			}
+		})
 	}
 }

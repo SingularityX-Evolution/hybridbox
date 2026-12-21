@@ -83,8 +83,8 @@ func TestMeteringMySQLDialectTranslation(t *testing.T) {
 			name:      "upsert_balance",
 			query:     sqlUpsertMeteringBalance,
 			args:      []any{"project", "poc", "vcpu_seconds", int64(-100)},
-			wantSub:   []string{"INSERT INTO metering_balances(scope_kind,scope_id,metric_kind,balance_units) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE balance_units=balance_units+VALUES(balance_units)"},
-			forbidSub: []string{"$1", "ON CONFLICT", "excluded."},
+			wantSub:   []string{"INSERT INTO metering_balances(scope_kind,scope_id,metric_kind,balance_units) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE balance_units=metering_balances.balance_units+VALUES(balance_units)"},
+			forbidSub: []string{"$1", "ON CONFLICT", "excluded.", "=balance_units+"},
 			wantArgs:  []any{"project", "poc", "vcpu_seconds", int64(-100)},
 		},
 		{
@@ -102,6 +102,14 @@ func TestMeteringMySQLDialectTranslation(t *testing.T) {
 			wantSub:   []string{"SELECT DISTINCT subject FROM metering_ledger WHERE project_id=? AND sandbox_id=?"},
 			forbidSub: []string{"$1", "$2"},
 			wantArgs:  []any{"poc", "sbx-1"},
+		},
+		{
+			name:      "select_sandbox_relay_window_deltas",
+			query:     sqlSelectSandboxRelayWindowDeltas,
+			args:      []any{"sbx-1", "relay_bytes", "relay_report", int64(1000), int64(5000)},
+			wantSub:   []string{"SELECT delta FROM metering_ledger WHERE sandbox_id=? AND metric_kind=? AND source=? AND window_end>=? AND window_start<=?"},
+			forbidSub: []string{"$1", "$2", "$3", "$4", "$5"},
+			wantArgs:  []any{"sbx-1", "relay_bytes", "relay_report", int64(1000), int64(5000)},
 		},
 		{
 			name:      "dynamic_aggregate_query",
@@ -141,5 +149,10 @@ func TestMeteringMySQLDialectTranslation(t *testing.T) {
 				t.Fatalf("args=%#v want %#v", gotArgs, tc.wantArgs)
 			}
 		})
+	}
+
+	// Verify PostgreSQL ON CONFLICT DO UPDATE explicitly table-qualifies balance_units to avoid SQLSTATE 42702.
+	if !strings.Contains(sqlUpsertMeteringBalance, "SET balance_units=metering_balances.balance_units+excluded.balance_units") {
+		t.Fatalf("PG upsert lacks qualified target column: %s", sqlUpsertMeteringBalance)
 	}
 }

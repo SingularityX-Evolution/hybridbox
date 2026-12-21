@@ -159,13 +159,25 @@ func newRelayUsageSink(parent context.Context, endpoint, secret string, hc *http
 			return errors.New("relay report delivery failed")
 		}
 		defer resp.Body.Close()
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxRelayReportRespBytes))
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxRelayReportRespBytes+1))
+		if err != nil {
+			return errors.New("failed to read relay report response")
+		}
+		if len(body) > maxRelayReportRespBytes {
+			return errors.New("relay report response exceeds size limit")
+		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			var apiErr protocol.APIError
-			if json.Unmarshal(body, &apiErr) == nil && apiErr.Code != "" {
-				return fmt.Errorf("relay report rejected (%d %s): %s", resp.StatusCode, apiErr.Code, apiErr.Message)
-			}
-			return fmt.Errorf("relay report rejected (status %d)", resp.StatusCode)
+			return fmt.Errorf("relay report rejected with HTTP status %d", resp.StatusCode)
+		}
+		var ack struct {
+			Accepted bool `json:"accepted"`
+		}
+		dec := json.NewDecoder(bytes.NewReader(body))
+		if err := dec.Decode(&ack); err != nil || !ack.Accepted {
+			return fmt.Errorf("relay report acknowledgement invalid (HTTP status %d)", resp.StatusCode)
+		}
+		if err := dec.Decode(new(any)); err != io.EOF {
+			return fmt.Errorf("relay report acknowledgement invalid (HTTP status %d)", resp.StatusCode)
 		}
 		return nil
 	}

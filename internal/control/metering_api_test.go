@@ -97,15 +97,42 @@ func TestMeteringRelayReportsAuthAndIdempotency(t *testing.T) {
 	}
 
 	for name, bad := range map[string]protocol.RelayUsageReport{
-		"negative":   {ReportID: "rep-neg", RelayID: "r1", SandboxID: op.SandboxID, BytesUp: -1, BytesDown: 10, WindowStart: now.Add(-time.Minute), WindowEnd: now},
-		"oversized":  {ReportID: "rep-big", RelayID: "r1", SandboxID: op.SandboxID, BytesUp: maxRelayBytesPerWindow + 1, WindowStart: now.Add(-time.Minute), WindowEnd: now},
-		"overflow":   {ReportID: "rep-ovf", RelayID: "r1", SandboxID: op.SandboxID, BytesUp: math.MaxInt64, BytesDown: 1, WindowStart: now.Add(-time.Minute), WindowEnd: now},
-		"bad_window": {ReportID: "rep-win", RelayID: "r1", SandboxID: op.SandboxID, BytesUp: 10, WindowStart: now, WindowEnd: now.Add(-time.Second)},
-		"long_win":   {ReportID: "rep-lng", RelayID: "r1", SandboxID: op.SandboxID, BytesUp: 10, WindowStart: now.Add(-48 * time.Hour), WindowEnd: now},
+		"zero_bytes":      {ReportID: "rep-zero", RelayID: "r1", SandboxID: op.SandboxID, BytesUp: 0, BytesDown: 0, WindowStart: now.Add(-time.Minute), WindowEnd: now},
+		"negative":        {ReportID: "rep-neg", RelayID: "r1", SandboxID: op.SandboxID, BytesUp: -1, BytesDown: 10, WindowStart: now.Add(-time.Minute), WindowEnd: now},
+		"oversized":       {ReportID: "rep-big", RelayID: "r1", SandboxID: op.SandboxID, BytesUp: maxRelayBytesPerWindow + 1, WindowStart: now.Add(-time.Minute), WindowEnd: now},
+		"overflow":        {ReportID: "rep-ovf", RelayID: "r1", SandboxID: op.SandboxID, BytesUp: math.MaxInt64, BytesDown: 1, WindowStart: now.Add(-time.Minute), WindowEnd: now},
+		"missing_window":  {ReportID: "rep-nowin", RelayID: "r1", SandboxID: op.SandboxID, BytesUp: 10},
+		"epoch_zero":      {ReportID: "rep-ep0", RelayID: "r1", SandboxID: op.SandboxID, BytesUp: 10, WindowStart: time.UnixMilli(0).UTC(), WindowEnd: now},
+		"bad_window":      {ReportID: "rep-win", RelayID: "r1", SandboxID: op.SandboxID, BytesUp: 10, WindowStart: now, WindowEnd: now.Add(-time.Second)},
+		"long_win":        {ReportID: "rep-lng", RelayID: "r1", SandboxID: op.SandboxID, BytesUp: 10, WindowStart: now.Add(-48 * time.Hour), WindowEnd: now},
+		"future_skew_win": {ReportID: "rep-fut", RelayID: "r1", SandboxID: op.SandboxID, BytesUp: 10, WindowStart: now, WindowEnd: now.Add(10 * time.Minute)},
 	} {
 		if status, body := f.request(f.client, f.s.cfg.RelayReportSecret, "POST", "/v1/metering/relay-reports", "", bad); status != 400 {
 			t.Fatalf("%s: status=%d want 400 body=%s", name, status, body)
 		}
+	}
+
+	// Cumulative per-sandbox window cap blocks split-report bypass across distinct ReportIDs.
+	const sixtyGiB int64 = 60 << 30
+	const fiftyGiB int64 = 50 << 30
+	split1 := protocol.RelayUsageReport{
+		ReportID: "rep-split-1", RelayID: "relay-edge-1", SandboxID: op.SandboxID,
+		BytesUp: sixtyGiB, WindowStart: now.Add(-2 * time.Minute), WindowEnd: now.Add(-time.Minute),
+	}
+	if status, body := f.request(f.client, f.s.cfg.RelayReportSecret, "POST", "/v1/metering/relay-reports", "", split1); status != 201 {
+		t.Fatalf("split1 status=%d body=%s", status, body)
+	}
+	// Replay split1 still succeeds idempotently (200) without tripping the cumulative cap.
+	if status, body := f.request(f.client, f.s.cfg.RelayReportSecret, "POST", "/v1/metering/relay-reports", "", split1); status != 200 {
+		t.Fatalf("split1 replay status=%d body=%s", status, body)
+	}
+	// Second distinct report pushing cumulative bytes > 100 GiB in the same window MUST fail with 400.
+	split2 := protocol.RelayUsageReport{
+		ReportID: "rep-split-2", RelayID: "relay-edge-1", SandboxID: op.SandboxID,
+		BytesUp: fiftyGiB, WindowStart: now.Add(-time.Minute), WindowEnd: now,
+	}
+	if status, body := f.request(f.client, f.s.cfg.RelayReportSecret, "POST", "/v1/metering/relay-reports", "", split2); status != 400 {
+		t.Fatalf("split2 bypass status=%d want 400 body=%s", status, body)
 	}
 }
 
@@ -199,6 +226,25 @@ func TestMeteringAPISummaryLedgerAdjustmentsAndIsolation(t *testing.T) {
 		t.Fatalf("bob foreign sandbox status=%d want 404", st)
 	}
 
+	// Even when alice grants bob a view/use/manage share on alice's sandbox,
+	// bob MUST NOT be able to read alice's sandbox usage summary or ledger.
+	if st, b := f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+aliceOp.SandboxID+"/shares", "", map[string]string{"subject": "bob", "permission": "manage"}); st != 200 {
+		t.Fatalf("share failed: %d %s", st, b)
+	}
+	if st, _ := f.request(f.client, f.bob, "GET", "/v1/metering/summary?scope=sandbox&scope_id="+aliceOp.SandboxID, "", nil); st != 404 {
+		t.Fatalf("bob read shared sandbox summary: status=%d want 404", st)
+	}
+	if st, _ := f.request(f.client, f.bob, "GET", "/v1/metering/ledger?sandbox_id="+aliceOp.SandboxID, "", nil); st != 404 {
+		t.Fatalf("bob read shared sandbox ledger: status=%d want 404", st)
+	}
+
+	// Non-owner reading own ledger never sees idempotency keys, while owner sees full keys.
+	status, body = f.request(f.client, f.bob, "GET", "/v1/metering/ledger?sandbox_id="+bobOp.SandboxID, "", nil)
+	bobLedger := decode[[]protocol.MeteringLedgerEntry](t, status, body, 200)
+	if len(bobLedger) != 1 || bobLedger[0].Subject != "bob" || bobLedger[0].IdempotencyKey != "" {
+		t.Fatalf("bob ledger leaked subject or idempotency key: %+v", bobLedger)
+	}
+
 	// Owner alice can read project summary (10800 = 7200 + 3600, excluding secondary) and bob's user summary.
 	status, body = f.request(f.client, f.alice, "GET", "/v1/metering/summary?scope=project", "", nil)
 	projSum := decode[protocol.MeteringSummary](t, status, body, 200)
@@ -215,6 +261,35 @@ func TestMeteringAPISummaryLedgerAdjustmentsAndIsolation(t *testing.T) {
 	filtered := decode[protocol.MeteringSummary](t, status, body, 200)
 	if filtered.CPUSeconds != 3600 {
 		t.Fatalf("time-filtered summary mismatch: %+v", filtered)
+	}
+	// Sub-millisecond from ceiling: bob's entry is at exact `now` (000ms), so from = now + 500µs must exclude it.
+	subMSFrom := now.Add(500 * time.Microsecond).Format(time.RFC3339Nano)
+	status, body = f.request(f.client, f.alice, "GET", "/v1/metering/summary?scope=project&from="+subMSFrom, "", nil)
+	subMSSum := decode[protocol.MeteringSummary](t, status, body, 200)
+	if subMSSum.CPUSeconds != 0 {
+		t.Fatalf("sub-millisecond from included earlier entry: %+v", subMSSum)
+	}
+	status, body = f.request(f.client, f.alice, "GET", "/v1/metering/ledger?from="+subMSFrom, "", nil)
+	subMSLedger := decode[[]protocol.MeteringLedgerEntry](t, status, body, 200)
+	if len(subMSLedger) != 0 {
+		t.Fatalf("sub-millisecond ledger from included earlier entry: %+v", subMSLedger)
+	}
+
+	// Adjustment validation: reject non-member subject, foreign node, sandbox mismatch, and extreme overflow DoS delta.
+	for name, badAdj := range map[string]struct {
+		body map[string]any
+		want int
+	}{
+		"non_member_subject": {map[string]any{"idempotency_key": "adj-bad-member-1", "subject": "charlie", "metric_kind": "vcpu_seconds", "delta": -10}, 400},
+		"unknown_node":       {map[string]any{"idempotency_key": "adj-bad-node-01", "subject": "bob", "node_id": "node-missing", "metric_kind": "vcpu_seconds", "delta": -10}, 404},
+		"sandbox_subject":    {map[string]any{"idempotency_key": "adj-bad-sbxsub1", "subject": "alice", "sandbox_id": bobOp.SandboxID, "metric_kind": "vcpu_seconds", "delta": -10}, 400},
+		"extreme_max_int64":  {map[string]any{"idempotency_key": "adj-bad-max64-1", "subject": "bob", "metric_kind": "vcpu_seconds", "delta": math.MaxInt64}, 400},
+		"extreme_min_int64":  {map[string]any{"idempotency_key": "adj-bad-min64-1", "subject": "bob", "metric_kind": "vcpu_seconds", "delta": math.MinInt64}, 400},
+		"above_cap":          {map[string]any{"idempotency_key": "adj-bad-cap0001", "subject": "bob", "metric_kind": "vcpu_seconds", "delta": maxAdjustmentVCPUSeconds + 1}, 400},
+	} {
+		if st, b := f.request(f.client, f.alice, "POST", "/v1/metering/adjustments", "", badAdj.body); st != badAdj.want {
+			t.Fatalf("%s: status=%d want %d body=%s", name, st, badAdj.want, b)
+		}
 	}
 
 	// Operator bob CANNOT submit adjustments (403).

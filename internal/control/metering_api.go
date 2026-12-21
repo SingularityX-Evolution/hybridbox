@@ -83,6 +83,20 @@ func parseTimeParam(raw string) (time.Time, error) {
 	return time.Time{}, fail(400, "invalid_request", "timestamps must use RFC3339 format")
 }
 
+// ceilUnixMilli rounds a timestamp with sub-millisecond nanoseconds upward to
+// the next millisecond so millisecond-granularity lower-bound queries never
+// include entries recorded strictly before from.
+func ceilUnixMilli(t time.Time) int64 {
+	u := t.UTC()
+	ms := u.UnixMilli()
+	if u.Nanosecond()%int(time.Millisecond) != 0 {
+		return ms + 1
+	}
+	return ms
+}
+
+// authorizeSandboxRead restricts metering access strictly to project owners or
+// the sandbox's own creator. View/use/manage collaborators cannot read usage.
 func (m *ledgerMetering) authorizeSandboxRead(a actor, sandboxID string) error {
 	if !protocol.ValidID(sandboxID) {
 		return fail(400, "invalid_request", "valid sandbox ID required")
@@ -93,14 +107,7 @@ func (m *ledgerMetering) authorizeSandboxRead(a actor, sandboxID string) error {
 		if err != nil {
 			return err
 		}
-		if !allowed {
-			return fail(404, "not_found", "sandbox not found")
-		}
-		access, err := m.s.sandboxAccess(m.s.store.db, a, b)
-		if err != nil {
-			return err
-		}
-		if !access.View {
+		if !allowed || !canRead(a, b.Owner) {
 			return fail(404, "not_found", "sandbox not found")
 		}
 		return nil
@@ -208,8 +215,12 @@ func (m *ledgerMetering) handleSummary(w http.ResponseWriter, r *http.Request, a
 	}
 
 	var totals metricTotals
-	if from.IsZero() && to.IsZero() && (scope == "project" || scope == "sandbox") {
-		totals, err = readScopeBalances(m.s.store.db, scope, scopeID)
+	if from.IsZero() && to.IsZero() && (scope == "project" || scope == "sandbox" || scope == "user") {
+		balanceKey := scopeID
+		if scope == "user" {
+			balanceKey = userBalanceScopeID(a.project, scopeID)
+		}
+		totals, err = readScopeBalances(m.s.store.db, scope, balanceKey)
 		if err != nil {
 			if errors.Is(err, errMeteringOverflow) {
 				return fail(500, "overflow", "metering totals overflow")
@@ -246,7 +257,7 @@ func (m *ledgerMetering) aggregateLedgerTotals(projectID, scope, scopeID string,
 		addCond("org_id=$%d", scopeID)
 	}
 	if !from.IsZero() {
-		addCond("recorded_at>=$%d", from.UTC().UnixMilli())
+		addCond("recorded_at>=$%d", ceilUnixMilli(from))
 	}
 	if !to.IsZero() {
 		addCond("recorded_at<=$%d", to.UTC().UnixMilli())
@@ -318,9 +329,7 @@ func (m *ledgerMetering) handleLedger(w http.ResponseWriter, r *http.Request, a 
 		if subject != "" && subject != a.subject {
 			return fail(403, "forbidden", "cannot inspect another member's ledger")
 		}
-		if sandboxID == "" {
-			subject = a.subject
-		}
+		subject = a.subject
 	}
 
 	where := []string{"project_id=$1"}
@@ -339,7 +348,7 @@ func (m *ledgerMetering) handleLedger(w http.ResponseWriter, r *http.Request, a 
 		addCond("metric_kind=$%d", metricRaw)
 	}
 	if !from.IsZero() {
-		addCond("recorded_at>=$%d", from.UTC().UnixMilli())
+		addCond("recorded_at>=$%d", ceilUnixMilli(from))
 	}
 	if !to.IsZero() {
 		addCond("recorded_at<=$%d", to.UTC().UnixMilli())
@@ -361,6 +370,9 @@ func (m *ledgerMetering) handleLedger(w http.ResponseWriter, r *http.Request, a 
 		entry, err := scanLedgerEntry(rows.Scan)
 		if err != nil {
 			return databaseUnavailable()
+		}
+		if a.role != "owner" {
+			entry.IdempotencyKey = ""
 		}
 		entries = append(entries, entry)
 	}
@@ -394,6 +406,9 @@ func (m *ledgerMetering) handleAdjustment(w http.ResponseWriter, r *http.Request
 	if req.Delta == 0 {
 		return fail(400, "invalid_request", "non-zero integer delta required")
 	}
+	if mag, _ := absUint64(req.Delta); mag > uint64(maxAdjustmentAbsDelta(req.MetricKind)) {
+		return fail(400, "invalid_request", "adjustment delta exceeds allowed limit")
+	}
 	if len(req.Reason) > 256 || strings.ContainsAny(req.Reason, "\r\n\x00") {
 		return fail(400, "invalid_request", "invalid adjustment reason")
 	}
@@ -418,24 +433,45 @@ func (m *ledgerMetering) handleAdjustment(w http.ResponseWriter, r *http.Request
 		if !allowed {
 			return fail(404, "not_found", "sandbox not found")
 		}
-		if subject == "" {
-			subject = b.Owner
+		if subject != "" && subject != b.Owner {
+			return fail(400, "invalid_request", "subject does not match sandbox owner")
 		}
-		if nodeID == "" {
-			nodeID = b.NodeID
+		if nodeID != "" && nodeID != b.NodeID {
+			return fail(400, "invalid_request", "node_id does not match sandbox node")
 		}
+		subject = b.Owner
+		nodeID = b.NodeID
 		if orgID == "" {
 			orgID = b.OrgID
+		}
+	}
+	if nodeID != "" {
+		if !protocol.ValidID(nodeID) {
+			return fail(400, "invalid_request", "invalid node_id")
+		}
+		n, err := get[protocol.Node](m.s.store.db, "node", nodeID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fail(404, "not_found", "node not found")
+		}
+		if err != nil {
+			return databaseUnavailable()
+		}
+		if !m.s.inProject(a, n.Project) {
+			return fail(404, "not_found", "node not found")
 		}
 	}
 	if subject == "" {
 		subject = a.subject
 	}
-	if len(subject) > 1024 || strings.ContainsAny(subject, "\r\n\x00") {
+	if len(subject) > 900 || len(userBalanceScopeID(a.project, subject)) > 1024 || strings.ContainsAny(subject, "\r\n\x00") {
 		return fail(400, "invalid_request", "invalid subject")
 	}
-	if nodeID != "" && !protocol.ValidID(nodeID) {
-		return fail(400, "invalid_request", "invalid node_id")
+	memberRole, err := m.s.tenant.MemberRole(m.s.store.db, a.project, subject)
+	if err != nil {
+		return err
+	}
+	if memberRole == "" {
+		return fail(400, "invalid_request", "subject must be an active member of the current project")
 	}
 	now := m.s.now().UTC()
 	winStart, winEnd := now, now
@@ -467,7 +503,7 @@ func (m *ledgerMetering) handleAdjustment(w http.ResponseWriter, r *http.Request
 
 	var stored protocol.MeteringLedgerEntry
 	var inserted bool
-	err := m.s.tx(func(tx *storeTx) error {
+	err = m.s.tx(func(tx *storeTx) error {
 		var err error
 		stored, inserted, err = appendMeteringEntry(tx, candidate)
 		if err != nil {
@@ -524,21 +560,25 @@ func (m *ledgerMetering) handleRelayReport(w http.ResponseWriter, r *http.Reques
 		return fail(400, "invalid_request", "relay byte counts must be non-negative")
 	}
 	totalBytes, err := checkedAddInt64(req.BytesUp, req.BytesDown)
-	if err != nil || totalBytes > maxRelayBytesPerWindow {
-		return fail(400, "invalid_request", "relay byte count exceeds per-window limit")
+	if err != nil || totalBytes <= 0 || totalBytes > maxRelayBytesPerWindow {
+		return fail(400, "invalid_request", "positive relay byte count within per-window limit required")
 	}
 	now := m.s.now().UTC()
+	if req.WindowStart.IsZero() || req.WindowEnd.IsZero() {
+		return fail(400, "invalid_request", "window_start and window_end are required")
+	}
 	winStart, winEnd := req.WindowStart.UTC(), req.WindowEnd.UTC()
-	if req.WindowStart.IsZero() && req.WindowEnd.IsZero() {
-		winStart, winEnd = now, now
-	} else if req.WindowStart.IsZero() || req.WindowEnd.IsZero() {
-		return fail(400, "invalid_request", "window_start and window_end must be provided together")
+	if winStart.UnixMilli() <= 0 || winEnd.UnixMilli() <= 0 {
+		return fail(400, "invalid_request", "positive window_start and window_end required")
 	}
 	if winEnd.Before(winStart) {
 		return fail(400, "invalid_request", "window_end must not precede window_start")
 	}
 	if winEnd.Sub(winStart) > maxRelayWindowDuration {
 		return fail(400, "invalid_request", "relay report window exceeds maximum duration")
+	}
+	if winEnd.After(now.Add(maxRelayFutureSkew)) {
+		return fail(400, "invalid_request", "window_end exceeds allowed clock skew")
 	}
 
 	b, err := get[protocol.Sandbox](m.s.store.db, "sandbox", req.SandboxID)
@@ -547,10 +587,6 @@ func (m *ledgerMetering) handleRelayReport(w http.ResponseWriter, r *http.Reques
 	}
 	if err != nil {
 		return databaseUnavailable()
-	}
-	if totalBytes == 0 {
-		write(w, http.StatusOK, map[string]any{"accepted": true, "duplicate": false, "delta": int64(0)})
-		return nil
 	}
 
 	idemKey := "relay:" + req.ReportID + ":total"
@@ -572,7 +608,47 @@ func (m *ledgerMetering) handleRelayReport(w http.ResponseWriter, r *http.Reques
 	var stored protocol.MeteringLedgerEntry
 	var inserted bool
 	err = m.s.tx(func(tx *storeTx) error {
-		var err error
+		existing, found, err := getLedgerEntryByIdemKey(tx, idemKey)
+		if err != nil {
+			return err
+		}
+		if found {
+			if existing.SandboxID != candidate.SandboxID || existing.Delta != candidate.Delta {
+				return fail(409, "idempotency_conflict", "report_id was used for a different relay usage report")
+			}
+			stored, inserted = existing, false
+			return nil
+		}
+		// Enforce cumulative relay byte cap across overlapping / rolling 24h windows for this sandbox.
+		winEndMS := winEnd.UnixMilli()
+		winFloorMS := winEnd.Add(-maxRelayWindowDuration).UnixMilli()
+		if winStart.UnixMilli() < winFloorMS {
+			winFloorMS = winStart.UnixMilli()
+		}
+		rows, err := tx.Query(sqlSelectSandboxRelayWindowDeltas, b.ID, string(protocol.MetricRelayBytes), "relay_report", winFloorMS, winEndMS)
+		if err != nil {
+			return err
+		}
+		var cumulative int64
+		for rows.Next() {
+			var prev int64
+			if err := rows.Scan(&prev); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			cumulative, err = checkedAddInt64(cumulative, prev)
+			if err != nil {
+				_ = rows.Close()
+				return fail(400, "invalid_request", "cumulative relay bytes for sandbox window exceed limit")
+			}
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return err
+		}
+		projected, err := checkedAddInt64(cumulative, totalBytes)
+		if err != nil || projected > maxRelayBytesPerWindow {
+			return fail(400, "invalid_request", "cumulative relay bytes for sandbox window exceed limit")
+		}
 		stored, inserted, err = appendMeteringEntry(tx, candidate)
 		if err != nil {
 			if errors.Is(err, errMeteringOverflow) {

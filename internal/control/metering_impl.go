@@ -91,7 +91,7 @@ func sandboxGPUCount(b protocol.Sandbox) int64 {
 
 // OnSandboxWindowOpen idempotently opens a runtime window keyed by (sandbox_id, generation, boot_id).
 func (m *ledgerMetering) OnSandboxWindowOpen(tx *storeTx, b protocol.Sandbox, now time.Time) error {
-	if b.ID == "" || b.BootID == "" {
+	if b.ID == "" || b.BootID == "" || b.AccessRevoked {
 		return nil
 	}
 	_, exists, err := getWindowByKey(tx, b.ID, b.Generation, b.BootID)
@@ -123,7 +123,7 @@ func (m *ledgerMetering) OnSandboxWindowOpen(tx *storeTx, b protocol.Sandbox, no
 	if memMiB < 0 {
 		memMiB = 0
 	}
-	_, err = tx.Exec(
+	res, err := tx.Exec(
 		sqlInsertMeteringWindow,
 		protocol.NewID("mwin"),
 		b.ID,
@@ -140,25 +140,55 @@ func (m *ledgerMetering) OnSandboxWindowOpen(tx *storeTx, b protocol.Sandbox, no
 		nowMS,
 		int64(0),
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected != 0 && affected != 1 {
+		return fmt.Errorf("unexpected metering window rows affected: %d", affected)
+	}
+	return nil
 }
 
 // OnSandboxWindowTick advances whole-second usage on an open window without losing sub-second remainders.
+// For upgraded sandboxes already running and ready before schema v2, it lazily opens the missing window in tx.
 func (m *ledgerMetering) OnSandboxWindowTick(tx *storeTx, b protocol.Sandbox, now time.Time) error {
 	if b.ID == "" || b.BootID == "" {
 		return nil
 	}
 	w, exists, err := getWindowByKey(tx, b.ID, b.Generation, b.BootID)
-	if err != nil || !exists || w.closedAt != 0 {
+	if err != nil {
 		return err
+	}
+	if !exists {
+		if b.Observed == "running" && b.Readiness == "ready" && !b.AccessRevoked && (b.Desired == "" || b.Desired == "running") {
+			return m.OnSandboxWindowOpen(tx, b, now)
+		}
+		return nil
+	}
+	if w.closedAt != 0 {
+		return nil
 	}
 	nowUTC := m.effectiveNow(now)
 	windowEndMS, settled, err := m.settleWindowInterval(tx, w, sandboxGPUCount(b), "window_tick", nowUTC)
 	if err != nil || !settled {
 		return err
 	}
-	_, err = tx.Exec(sqlUpdateWindowTick, windowEndMS, w.windowID)
-	return err
+	res, err := tx.Exec(sqlUpdateWindowTick, windowEndMS, w.windowID)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected != 1 {
+		return fmt.Errorf("unexpected metering window tick rows affected: %d", affected)
+	}
+	return nil
 }
 
 // OnSandboxWindowClose idempotently settles remaining whole seconds and closes the window.
@@ -214,8 +244,18 @@ func (m *ledgerMetering) settleAndCloseWindow(tx *storeTx, w meteringWindowRow, 
 	if closedAtMS <= 0 {
 		closedAtMS = 1
 	}
-	_, err = tx.Exec(sqlCloseWindow, finalTickMS, closedAtMS, reason, w.windowID)
-	return err
+	res, err := tx.Exec(sqlCloseWindow, finalTickMS, closedAtMS, reason, w.windowID)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected != 1 {
+		return fmt.Errorf("unexpected metering window close rows affected: %d", affected)
+	}
+	return nil
 }
 
 func (m *ledgerMetering) settleWindowInterval(tx *storeTx, w meteringWindowRow, gpuCount int64, source string, nowUTC time.Time) (int64, bool, error) {

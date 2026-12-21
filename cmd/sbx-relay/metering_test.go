@@ -70,20 +70,18 @@ func TestMeteringRelayReportingConfigurationAndDelivery(t *testing.T) {
 	var receivedAuth string
 	var receivedPath string
 	var receivedReport protocol.RelayUsageReport
-	rejectNext := false
+	responseStatus := http.StatusCreated
+	responseBody := `{"accepted":true}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		receivedAuth = r.Header.Get("Authorization")
 		receivedPath = r.URL.Path
-		if rejectNext {
-			w.WriteHeader(http.StatusForbidden)
-			_ = json.NewEncoder(w).Encode(protocol.APIError{Code: "forbidden", Message: "relay credential required"})
-			return
+		if responseStatus == http.StatusCreated && responseBody == `{"accepted":true}` {
+			if err := json.NewDecoder(r.Body).Decode(&receivedReport); err != nil {
+				t.Error(err)
+			}
 		}
-		if err := json.NewDecoder(r.Body).Decode(&receivedReport); err != nil {
-			t.Error(err)
-		}
-		w.WriteHeader(http.StatusCreated)
-		_, _ = w.Write([]byte(`{"accepted":true}`))
+		w.WriteHeader(responseStatus)
+		_, _ = w.Write([]byte(responseBody))
 	}))
 	defer srv.Close()
 
@@ -119,9 +117,26 @@ func TestMeteringRelayReportingConfigurationAndDelivery(t *testing.T) {
 		t.Fatalf("report mismatch: got %+v want %+v", receivedReport, want)
 	}
 
-	// Server rejection must return error without leaking secret.
-	rejectNext = true
-	if err := opts.RelayUsageSink(ctx, want); err == nil || strings.Contains(err.Error(), secretVal) {
-		t.Fatalf("rejection error unsafe or nil: %v", err)
+	// Upstream error body echoing the secret MUST never be reflected in the returned error.
+	responseStatus = http.StatusForbidden
+	responseBody = `{"code":"forbidden","message":"bad bearer ` + secretVal + `"}`
+	if err := opts.RelayUsageSink(ctx, want); err == nil || strings.Contains(err.Error(), secretVal) || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("rejection error unsafe or missing status: %v", err)
+	}
+
+	// Invalid 2xx responses MUST be rejected (non-JSON, empty, accepted=false, trailing data, oversized).
+	for name, badBody := range map[string]string{
+		"empty":          "",
+		"html_proxy":     "<html><body>OK</body></html>",
+		"accepted_false": `{"accepted":false}`,
+		"missing_flag":   `{"status":"ok"}`,
+		"trailing_data":  `{"accepted":true}{"extra":1}`,
+		"oversized":      `{"accepted":true,"pad":"` + strings.Repeat("a", maxRelayReportRespBytes) + `"}`,
+	} {
+		responseStatus = http.StatusOK
+		responseBody = badBody
+		if err := opts.RelayUsageSink(ctx, want); err == nil {
+			t.Fatalf("2xx case %s unexpectedly succeeded", name)
+		}
 	}
 }

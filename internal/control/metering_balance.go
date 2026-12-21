@@ -17,6 +17,12 @@ const (
 	fixedPointScale        uint64 = 10000
 	maxRelayBytesPerWindow int64  = 100 << 30
 	maxRelayWindowDuration        = 24 * time.Hour
+	maxRelayFutureSkew            = 5 * time.Minute
+
+	maxAdjustmentVCPUSeconds      int64 = 100_000_000_000
+	maxAdjustmentMemoryMiBSeconds int64 = 1_000_000_000_000_000
+	maxAdjustmentGPUSeconds       int64 = 100_000_000_000
+	maxAdjustmentRelayBytes       int64 = 1000 << 40
 )
 
 // Fixed SQL statements shared across SQLite, PostgreSQL, and MySQL (via mysqlStatement).
@@ -37,11 +43,13 @@ const (
 
 	sqlSelectBalance = `SELECT balance_units FROM metering_balances WHERE scope_kind=$1 AND scope_id=$2 AND metric_kind=$3`
 
-	sqlUpsertMeteringBalance = `INSERT INTO metering_balances(scope_kind,scope_id,metric_kind,balance_units) VALUES($1,$2,$3,$4) ON CONFLICT(scope_kind,scope_id,metric_kind) DO UPDATE SET balance_units=balance_units+excluded.balance_units`
+	sqlUpsertMeteringBalance = `INSERT INTO metering_balances(scope_kind,scope_id,metric_kind,balance_units) VALUES($1,$2,$3,$4) ON CONFLICT(scope_kind,scope_id,metric_kind) DO UPDATE SET balance_units=metering_balances.balance_units+excluded.balance_units`
 
 	sqlSelectScopeBalances = `SELECT metric_kind,balance_units FROM metering_balances WHERE scope_kind=$1 AND scope_id=$2`
 
 	sqlSelectSandboxLedgerSubjects = `SELECT DISTINCT subject FROM metering_ledger WHERE project_id=$1 AND sandbox_id=$2`
+
+	sqlSelectSandboxRelayWindowDeltas = `SELECT delta FROM metering_ledger WHERE sandbox_id=$1 AND metric_kind=$2 AND source=$3 AND window_end>=$4 AND window_start<=$5`
 )
 
 var errMeteringOverflow = errors.New("metering integer overflow")
@@ -77,6 +85,28 @@ func validMetricKind(kind protocol.MetricKind) bool {
 	default:
 		return false
 	}
+}
+
+func maxAdjustmentAbsDelta(kind protocol.MetricKind) int64 {
+	switch kind {
+	case protocol.MetricVCPUSeconds:
+		return maxAdjustmentVCPUSeconds
+	case protocol.MetricMemoryMiBSeconds:
+		return maxAdjustmentMemoryMiBSeconds
+	case protocol.MetricRelayBytes:
+		return maxAdjustmentRelayBytes
+	case protocol.MetricGPUSeconds:
+		return maxAdjustmentGPUSeconds
+	default:
+		return 0
+	}
+}
+
+func userBalanceScopeID(projectID, subject string) string {
+	if projectID == "" || subject == "" {
+		return ""
+	}
+	return projectID + "/" + subject
 }
 
 func validMeteringScope(scope string) bool {
@@ -227,7 +257,8 @@ func appendMeteringEntry(tx *storeTx, entry protocol.MeteringLedgerEntry) (proto
 	if err != nil {
 		return protocol.MeteringLedgerEntry{}, false, err
 	}
-	if affected == 0 {
+	switch affected {
+	case 0:
 		existing, found, err := getLedgerEntryByIdemKey(tx, entry.IdempotencyKey)
 		if err != nil {
 			return protocol.MeteringLedgerEntry{}, false, err
@@ -236,11 +267,14 @@ func appendMeteringEntry(tx *storeTx, entry protocol.MeteringLedgerEntry) (proto
 			return existing, false, nil
 		}
 		return protocol.MeteringLedgerEntry{}, false, errors.New("metering ledger conflict without existing row")
+	case 1:
+	default:
+		return protocol.MeteringLedgerEntry{}, false, fmt.Errorf("unexpected metering ledger rows affected: %d", affected)
 	}
 	scopes := []struct{ kind, id string }{
 		{"org", entry.OrgID},
 		{"project", entry.ProjectID},
-		{"user", entry.Subject},
+		{"user", userBalanceScopeID(entry.ProjectID, entry.Subject)},
 		{"sandbox", entry.SandboxID},
 	}
 	for _, sc := range scopes {
