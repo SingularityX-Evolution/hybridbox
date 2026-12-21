@@ -503,8 +503,9 @@ func (c *Client) SetAddress(address string) { // only before first use
 	}
 }
 
-// SetDisableSTUN disables STUN probing on the client's embedded relay region
-// before first use so connections fall back to authenticated DERP.
+// SetDisableSTUN disables STUN-assisted NAT traversal (STUNPort: -1) on the
+// client's embedded relay region before first use. It does not block direct
+// local-candidate UDP on the same LAN or loopback.
 func (c *Client) SetDisableSTUN(disabled bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -519,8 +520,10 @@ func (c *Client) SetDisableSTUN(disabled bool) {
 	}
 }
 
-// SetForceDERP forces DERP-only relay transport before first use and records
-// the explicit fallback reason in PathStatus.
+// SetForceDERP marks the client as requesting strict DERP-only transport. On
+// tailcat@v0.7.0, per-instance blocking of local-candidate direct UDP is
+// unavailable, so Connect, Exec, and ObservePath fail closed with
+// ErrForceDERPOnlyUnsupported when ForceDERP is enabled.
 func (c *Client) SetForceDERP(force bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

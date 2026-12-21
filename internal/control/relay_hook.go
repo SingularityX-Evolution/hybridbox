@@ -27,7 +27,10 @@ const (
 
 // relayPolicy stores the control-plane desired relay configuration for a
 // project. By default STUNEnabled is false to match the m1-contracts edge
-// relay default until an owner explicitly configures STUN.
+// relay default until an owner explicitly configures STUN. Note that
+// desired_policy records desired intent only: runtime enforcement of
+// force_derp_relay is currently unsupported on tailcat@v0.7.0 (which fails
+// closed on ForceDERPOnly).
 type relayPolicy struct {
 	Project        string    `json:"project"`
 	STUNEnabled    bool      `json:"stun_enabled"`
@@ -62,8 +65,9 @@ type relayNodePathSummary struct {
 	TransportPath *protocol.TransportPathStatus `json:"transport_path,omitempty"`
 }
 
-// relayStatusSummary cleanly separates the control-plane desired_policy from
-// observed_nodes reported by enrolled nodes.
+// relayStatusSummary cleanly separates the control-plane desired_policy
+// (persisted operator intent; force_derp_relay enforcement is not yet supported
+// by the tailcat@v0.7.0 runtime) from observed_nodes reported by enrolled nodes.
 type relayStatusSummary struct {
 	Project       string                 `json:"project"`
 	DesiredPolicy relayPolicy            `json:"desired_policy"`

@@ -56,7 +56,7 @@ func TestPathObserverTransitionsAndFreshEvidence(t *testing.T) {
 		t.Fatalf("stale handshake/historical bytes/Online falsely classified as %s: %+v", st.Kind, st)
 	}
 
-	// Traffic increase on the next poll proves fresh live DERP activity.
+	// Traffic increase on the next poll within the activity window proves fresh live DERP activity.
 	now = now.Add(5 * time.Second)
 	st = obs.ObserveIPNStatus(&ipnstate.Status{
 		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
@@ -71,6 +71,24 @@ func TestPathObserverTransitionsAndFreshEvidence(t *testing.T) {
 	})
 	if st.Kind != protocol.TransportPathDERPRelay {
 		t.Fatalf("expected derp_relay on live traffic delta, got %+v", st)
+	}
+
+	// Traffic increase observed only after a stale gap (> activityWindow since prev sample)
+	// must NOT be treated as current live traffic.
+	now = now.Add(10 * time.Minute)
+	st = obs.ObserveIPNStatus(&ipnstate.Status{
+		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+			pKey: {
+				Relay:         "sbx-edge",
+				Online:        true,
+				RxBytes:       5120,
+				TxBytes:       2048,
+				LastHandshake: now.Add(-time.Hour),
+			},
+		},
+	})
+	if st.Kind != protocol.TransportPathUnknown {
+		t.Fatalf("stale-gap traffic delta falsely classified as %s: %+v", st.Kind, st)
 	}
 
 	// Direct P2P with fresh handshake/write sets p2p_direct and clears fallback.
@@ -105,6 +123,12 @@ func TestPathObserverTransitionsAndFreshEvidence(t *testing.T) {
 	stunRTT, stunAt := obs.LastSTUNProbe()
 	if stunRTT != 87 || !stunAt.Equal(now) {
 		t.Fatalf("expected separate STUN probe record (87, %v), got (%d, %v)", now, stunRTT, stunAt)
+	}
+	// A subsequent failed STUN probe must clear stale STUN RTT (never pair old RTT with new failure time).
+	now = now.Add(5 * time.Second)
+	obs.RecordSTUNProbe(0, context.DeadlineExceeded)
+	if failRTT, failAt := obs.LastSTUNProbe(); failRTT != 0 || !failAt.IsZero() {
+		t.Fatalf("failed STUN probe retained stale RTT/timestamp: (%d, %v)", failRTT, failAt)
 	}
 
 	// Failed ping sets Kind=unknown with ping-specific reason and MUST NOT refresh
@@ -262,15 +286,17 @@ func TestPathStatusAllowlistAndRedaction(t *testing.T) {
 		}
 	}
 
-	// Verify bare IPv6, zone-scoped IPv6, bracketed zoned IPv6, IPv4, nodekey, and tailcat redaction.
-	diag := RedactTransportDiagnostic("dial tailcat://abc123?psk=deadbeef nodekey:0123456789abcdef 192.168.1.10:51820 [fd7a:115c::1]:41641 [fe80::1%en0]:51820 bare=2001:db8::1 zone=fe80::1%en0 mapped=::ffff:192.0.2.1 loop=::1 status:ok")
+	// Verify bare IPv6, zone-scoped IPv6, bracketed zoned IPv6, and punctuation preservation.
+	diag := RedactTransportDiagnostic("dial tailcat://abc123?psk=deadbeef nodekey:0123456789abcdef 192.168.1.10:51820 [fd7a:115c::1]:41641 [fe80::1%en0], peer 2001:db8::1. zone=(fe80::1%en0); mapped=::ffff:192.0.2.1 loop=::1 status:ok")
 	for _, forbidden := range []string{"tailcat://", "deadbeef", "0123456789abcdef", "192.168.1.10", "fd7a:115c", "fe80::1", "en0", "2001:db8", "192.0.2.1", "::1"} {
 		if strings.Contains(diag, forbidden) {
 			t.Fatalf("diagnostic redaction leaked %q: %s", forbidden, diag)
 		}
 	}
-	if !strings.Contains(diag, "status:ok") {
-		t.Fatalf("diagnostic redaction mangled non-IP text: %s", diag)
+	for _, preserved := range []string{"[redacted-endpoint],", "peer [redacted-endpoint].", "zone=([redacted-endpoint]);", "status:ok"} {
+		if !strings.Contains(diag, preserved) {
+			t.Fatalf("diagnostic redaction did not preserve punctuation %q in: %s", preserved, diag)
+		}
 	}
 }
 

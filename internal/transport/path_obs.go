@@ -56,7 +56,7 @@ var (
 	pskParamPattern        = regexp.MustCompile(`(?i)(psk|preshared[_-]?key)=[^\s&"'<>]+`)
 	ipv4PortPattern        = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b`)
 	ipv6BracketPortPattern = regexp.MustCompile(`\[[0-9a-fA-F:]+(?:%[a-zA-Z0-9._-]+)?\](?::\d{1,5})?`)
-	ipv6CandidatePattern   = regexp.MustCompile(`[0-9a-fA-F:.]{2,}(?:%[a-zA-Z0-9._-]+)?`)
+	nonSpaceTokenPattern   = regexp.MustCompile(`[^\s"'<>]+`)
 )
 
 // IsAllowedFallbackReason reports whether reason is in the strict public
@@ -91,8 +91,8 @@ func SanitizeFallbackReason(reason string) string {
 }
 
 // RedactTransportDiagnostic removes tailcat URIs, PSK parameters, node keys,
-// IPv4/IPv6 endpoints (including bare IPv6 and zone-scoped IPv6 such as
-// fe80::1%en0) from diagnostic text before logging or reporting.
+// IPv4/IPv6 endpoints (including bare IPv6, zone-scoped IPv6 such as
+// fe80::1%en0, and tokens with surrounding punctuation) from diagnostic text.
 func RedactTransportDiagnostic(msg string) string {
 	if msg == "" {
 		return ""
@@ -101,12 +101,30 @@ func RedactTransportDiagnostic(msg string) string {
 	msg = pskParamPattern.ReplaceAllString(msg, "$1=[redacted]")
 	msg = nodeKeyPattern.ReplaceAllString(msg, "nodekey:[redacted]")
 	msg = ipv6BracketPortPattern.ReplaceAllString(msg, "[redacted-endpoint]")
-	msg = ipv6CandidatePattern.ReplaceAllStringFunc(msg, func(token string) string {
+	msg = nonSpaceTokenPattern.ReplaceAllStringFunc(msg, func(token string) string {
 		if strings.Count(token, ":") < 2 {
 			return token
 		}
-		if addr, err := netip.ParseAddr(token); err == nil && addr.Is6() {
-			return "[redacted-endpoint]"
+		prefix := ""
+		rest := token
+		if eq := strings.IndexByte(rest, '='); eq >= 0 {
+			prefix = rest[:eq+1]
+			rest = rest[eq+1:]
+		}
+		lead := 0
+		for lead < len(rest) && strings.ContainsRune("([{", rune(rest[lead])) {
+			lead++
+		}
+		trail := len(rest)
+		for trail > lead && strings.ContainsRune(".,;)]}!?", rune(rest[trail-1])) {
+			trail--
+		}
+		core := rest[lead:trail]
+		if strings.Count(core, ":") < 2 {
+			return token
+		}
+		if addr, err := netip.ParseAddr(core); err == nil && addr.Is6() {
+			return prefix + rest[:lead] + "[redacted-endpoint]" + rest[trail:]
 		}
 		return token
 	})
@@ -198,6 +216,12 @@ func addressRegionMeta(address string) (stunEnabled bool, regionID int, embedded
 	return false, 0, false
 }
 
+type peerTrafficSample struct {
+	rxBytes int64
+	txBytes int64
+	at      time.Time
+}
+
 // PathObserver tracks sanitized transport path state (P2P direct vs DERP relay)
 // and fallback reasons based strictly on fresh observed runtime evidence,
 // without ever retaining peer addresses, PSKs, or secrets.
@@ -208,9 +232,10 @@ type PathObserver struct {
 	derpRegionID       int
 	lastFallbackReason string
 	status             protocol.TransportPathStatus
-	lastSTUNRTTMillis  int64
-	lastSTUNObservedAt time.Time
-	peerTraffic        map[key.NodePublic][2]int64
+	lastSTUNSuccessRTT int64
+	lastSTUNSuccessAt  time.Time
+	lastSTUNProbeOK    bool
+	peerTraffic        map[key.NodePublic]peerTrafficSample
 	activityWindow     time.Duration
 	now                func() time.Time
 }
@@ -228,7 +253,7 @@ func NewPathObserver(stunEnabled bool, derpRegionID int) *PathObserver {
 		stunEnabled:        stunEnabled,
 		derpRegionID:       derpRegionID,
 		lastFallbackReason: reason,
-		peerTraffic:        make(map[key.NodePublic][2]int64),
+		peerTraffic:        make(map[key.NodePublic]peerTrafficSample),
 		activityWindow:     defaultPeerActivityWindow,
 		now:                time.Now,
 		status: protocol.TransportPathStatus{
@@ -300,20 +325,25 @@ func (o *PathObserver) SetDERPRegionID(regionID int) {
 	o.status.DERPRegionID = regionID
 }
 
-// LastSTUNProbe returns the latest STUN server probe RTT (ms) and timestamp,
-// kept separate from direct peer path RTT and ObservedAt.
+// LastSTUNProbe returns the latest successful STUN server probe RTT (ms) and
+// timestamp, kept separate from direct peer path RTT and ObservedAt. If the
+// latest STUN probe failed (or none succeeded), it returns (0, zero time).
 func (o *PathObserver) LastSTUNProbe() (rttMillis int64, observedAt time.Time) {
 	if o == nil {
 		return 0, time.Time{}
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return o.lastSTUNRTTMillis, o.lastSTUNObservedAt
+	if !o.lastSTUNProbeOK {
+		return 0, time.Time{}
+	}
+	return o.lastSTUNSuccessRTT, o.lastSTUNSuccessAt
 }
 
 // RecordSTUNProbe updates STUN reachability state separately from direct path
 // RTT/timestamp so STUN server probe results never pollute a direct peer
-// observation's RTTMillis or ObservedAt.
+// observation's RTTMillis or ObservedAt, and failed probes never pair a stale
+// RTT with a fresh timestamp.
 func (o *PathObserver) RecordSTUNProbe(rtt time.Duration, err error) {
 	if o == nil {
 		return
@@ -321,9 +351,10 @@ func (o *PathObserver) RecordSTUNProbe(rtt time.Duration, err error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	now := o.now().UTC()
-	o.lastSTUNObservedAt = now
 	if err == nil {
-		o.lastSTUNRTTMillis = durationToMillis(rtt)
+		o.lastSTUNProbeOK = true
+		o.lastSTUNSuccessRTT = durationToMillis(rtt)
+		o.lastSTUNSuccessAt = now
 		if !o.forceDERP && o.stunEnabled {
 			o.lastFallbackReason = FallbackReasonNone
 			if o.status.Kind != protocol.TransportPathDERPRelay {
@@ -332,6 +363,9 @@ func (o *PathObserver) RecordSTUNProbe(rtt time.Duration, err error) {
 		}
 		return
 	}
+	o.lastSTUNProbeOK = false
+	o.lastSTUNSuccessRTT = 0
+	o.lastSTUNSuccessAt = time.Time{}
 	reason := classifySTUNError(err)
 	o.lastFallbackReason = reason
 	if o.status.Kind != protocol.TransportPathP2PDirect {
@@ -373,10 +407,10 @@ func (o *PathObserver) peerRecentlyActiveLocked(k key.NodePublic, peer *ipnstate
 		window = defaultPeerActivityWindow
 	}
 	prev, hadPrev := o.peerTraffic[k]
-	cur := [2]int64{peer.RxBytes, peer.TxBytes}
+	cur := peerTrafficSample{rxBytes: peer.RxBytes, txBytes: peer.TxBytes, at: now}
 	o.peerTraffic[k] = cur
 
-	if hadPrev && (cur[0] > prev[0] || cur[1] > prev[1]) {
+	if hadPrev && !now.Before(prev.at) && now.Sub(prev.at) <= window && (cur.rxBytes > prev.rxBytes || cur.txBytes > prev.txBytes) {
 		return true
 	}
 	if !peer.LastWrite.IsZero() && !now.Before(peer.LastWrite) && now.Sub(peer.LastWrite) <= window {

@@ -64,6 +64,9 @@ Edge security and fallback behavior:
 - **Separate public STUN host**: When `--public-stun-host` differs from
   `--public-host`, the generated region publishes the primary DERP node alongside
   a `STUNOnly` node for the STUN host.
-- **Seamless DERP fallback**: If UDP is blocked, STUN times out, or STUN is
-  disabled, authenticated clients remain connected over the `/derp` relay without
-  losing sessions.
+- **DERP fallback and STUN scope**: Disabling STUN (`--disable-stun` or omitting
+  `--stun`) disables STUN-assisted NAT traversal (`STUNPort: -1`) and does not
+  claim to block local-candidate direct UDP on the same LAN. Strict per-instance
+  `ForceDERPOnly` fails closed on `tailcat@v0.7.0`, while UDP-blocked or
+  STUN-unreachable paths automatically fall back over the authenticated `/derp`
+  relay without dropping sessions.

@@ -325,6 +325,11 @@ func (r *EdgeRelay) Close() error {
 		if r.cancel != nil {
 			r.cancel()
 		}
+		// Start the shared usage-drain deadline before derp.Close() tears down
+		// active connections so all final flushes share one overall bound.
+		if r.usageHook != nil {
+			r.usageHook.BeginShutdown()
+		}
 		if r.stun != nil {
 			_ = r.stun.Close()
 		}

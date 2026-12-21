@@ -862,17 +862,135 @@ func TestRelayBytesHookAsyncRetryFixedReportIDSlowSinkAndClockClamp(t *testing.T
 		if hook.Stats().ClampedStaleWindows == 0 {
 			t.Fatalf("expected stale window clamp counter > 0, got %+v", hook.Stats())
 		}
+		// Initial >24h stale clamp must leave transmission headroom (23h55m, not right on 24h edge).
+		if expectedNow1.Sub(got[0].WindowStart) > maxRelayUsageWindowAge-relayUsageWindowHeadroom {
+			t.Fatalf("stale window clamp lacked transmission headroom: age=%v", expectedNow1.Sub(got[0].WindowStart))
+		}
 	})
 
-	t.Run("concurrent Read/Write and Close conserve every tail byte under full queue", func(t *testing.T) {
+	t.Run("re-check window before Sink: forward >24h drop without Sink call and backward clock defer until catch-up", func(t *testing.T) {
+		// Subcase A: clock jumps forward >24h before retry -> expired, never calls Sink again.
+		var clockMu sync.Mutex
+		now := time.Unix(1700002000, 0).UTC()
+		getNow := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		var sinkCalls atomic.Int32
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		hookExp := newRelayBytesHookWithConfig(ctx, "sbx-edge:exp.test", relayUsageHookConfig{
+			window:            time.Hour,
+			retryDelay:        40 * time.Millisecond,
+			maxRetryDelay:     40 * time.Millisecond,
+			closeDrainTimeout: time.Second,
+			now:               getNow,
+		}, func(_ context.Context, _ protocol.RelayUsageReport) error {
+			sinkCalls.Add(1)
+			clockMu.Lock()
+			now = now.Add(25 * time.Hour)
+			clockMu.Unlock()
+			return errors.New("transient error before 25h jump")
+		})
+		hookExp.Start()
+		peer := key.NewNode().Public().String()
+		s1, c1 := net.Pipe()
+		w1 := hookExp.wrapConn(s1, peer, false)
+		addInt64Saturating(&w1.bytesUp, 64)
+		_ = w1.Close()
+		_ = c1.Close()
+
+		deadline := time.Now().Add(time.Second)
+		for hookExp.Stats().ExpiredWindows == 0 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		hookExp.Close()
+		stExp := hookExp.Stats()
+		if sinkCalls.Load() != 1 || stExp.ExpiredWindows != 1 || stExp.UndeliveredReports != 1 || stExp.UndeliveredBytesUp != 64 || stExp.Delivered != 0 {
+			t.Fatalf("expected 1 sink call then expiry drop, got calls=%d stats=%+v", sinkCalls.Load(), stExp)
+		}
+
+		// Subcase B: clock steps backward after sealing -> deferred without calling Sink,
+		// then delivered with the exact same ReportID once clock catches up.
+		var clockMu2 sync.Mutex
+		now2 := time.Unix(1700003000, 0).UTC()
+		getNow2 := func() time.Time {
+			clockMu2.Lock()
+			defer clockMu2.Unlock()
+			return now2
+		}
+		var seenMu sync.Mutex
+		var deliveredReps []protocol.RelayUsageReport
+		var attempts atomic.Int32
+		hookBack := newRelayBytesHookWithConfig(ctx, "sbx-edge:back.test", relayUsageHookConfig{
+			window:            time.Hour,
+			retryDelay:        15 * time.Millisecond,
+			maxRetryDelay:     20 * time.Millisecond,
+			closeDrainTimeout: 2 * time.Second,
+			now:               getNow2,
+		}, func(_ context.Context, rep protocol.RelayUsageReport) error {
+			n := attempts.Add(1)
+			seenMu.Lock()
+			deliveredReps = append(deliveredReps, rep)
+			seenMu.Unlock()
+			if n == 1 {
+				// Step clock backward by 10s so report's WindowEnd > now2.
+				clockMu2.Lock()
+				now2 = now2.Add(-10 * time.Second)
+				clockMu2.Unlock()
+				return errors.New("fail before backward clock")
+			}
+			return nil
+		})
+		hookBack.Start()
+		s2, c2 := net.Pipe()
+		w2 := hookBack.wrapConn(s2, peer, false)
+		addInt64Saturating(&w2.bytesUp, 96)
+		_ = w2.Close()
+		_ = c2.Close()
+
+		// Wait until first attempt ran and stepped clock backward.
+		deadline = time.Now().Add(time.Second)
+		for attempts.Load() == 0 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		// While clock is behind WindowEnd, Sink must NOT be called again.
+		time.Sleep(60 * time.Millisecond)
+		if attempts.Load() != 1 {
+			t.Fatalf("future-window report called Sink while clock was behind: attempts=%d", attempts.Load())
+		}
+		// Catch clock back up; original immutable ReportID must now deliver cleanly.
+		clockMu2.Lock()
+		now2 = now2.Add(12 * time.Second)
+		clockMu2.Unlock()
+
+		deadline = time.Now().Add(time.Second)
+		for hookBack.Stats().Delivered == 0 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		hookBack.Close()
+
+		seenMu.Lock()
+		defer seenMu.Unlock()
+		if len(deliveredReps) != 2 || deliveredReps[0].ReportID != deliveredReps[1].ReportID || deliveredReps[0].WindowStart != deliveredReps[1].WindowStart || deliveredReps[0].WindowEnd != deliveredReps[1].WindowEnd {
+			t.Fatalf("deferred future-window retry mutated report: %+v", deliveredReps)
+		}
+		if st := hookBack.Stats(); st.Delivered != 1 || st.UndeliveredReports != 0 {
+			t.Fatalf("unexpected backward-clock recovery stats: %+v", st)
+		}
+	})
+
+	t.Run("concurrent bidirectional Read/Write, periodic flush, and Close conserve every byte under full queue", func(t *testing.T) {
 		var repMu sync.Mutex
 		var deliveredUp, deliveredDown int64
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
 		hook := newRelayBytesHookWithConfig(ctx, "sbx-edge:conserve.test", relayUsageHookConfig{
-			window:            5 * time.Millisecond,
-			queueSize:         2,
+			window:            3 * time.Millisecond,
+			queueSize:         1,
 			retryDelay:        5 * time.Millisecond,
 			closeDrainTimeout: 2 * time.Second,
 		}, func(_ context.Context, rep protocol.RelayUsageReport) error {
@@ -891,7 +1009,8 @@ func TestRelayBytesHookAsyncRetryFixedReportIDSlowSinkAndClockClamp(t *testing.T
 		for i := 0; i < 6; i++ {
 			s, c := net.Pipe()
 			w := hook.wrapConn(s, peer, false)
-			wg.Add(2)
+			wg.Add(3)
+			// Peer side: concurrently write upstream and drain downstream.
 			go func() {
 				defer wg.Done()
 				payload := []byte("0123456789abcdef")
@@ -903,7 +1022,18 @@ func TestRelayBytesHookAsyncRetryFixedReportIDSlowSinkAndClockClamp(t *testing.T
 			}()
 			go func() {
 				defer wg.Done()
+				buf := make([]byte, 32)
+				for {
+					if _, err := c.Read(buf); err != nil {
+						return
+					}
+				}
+			}()
+			// Wrapped relay side: concurrently Read, Write, periodic flush, and Close.
+			go func() {
+				defer wg.Done()
 				buf := make([]byte, 16)
+				downMsg := []byte("downstream-data!")
 				for j := 0; j < 20; j++ {
 					n, err := w.Read(buf)
 					if n > 0 {
@@ -912,7 +1042,13 @@ func TestRelayBytesHookAsyncRetryFixedReportIDSlowSinkAndClockClamp(t *testing.T
 					if err != nil {
 						break
 					}
+					if wn, werr := w.Write(downMsg); wn > 0 {
+						expectedDown.Add(int64(wn))
+					} else if werr != nil {
+						break
+					}
 					if j == 10 {
+						go func() { w.flush(false) }()
 						go func() { _ = w.Close() }()
 					}
 				}
@@ -928,54 +1064,75 @@ func TestRelayBytesHookAsyncRetryFixedReportIDSlowSinkAndClockClamp(t *testing.T
 		accountedUp := deliveredUp + int64(st.UndeliveredBytesUp)
 		accountedDown := deliveredDown + int64(st.UndeliveredBytesDown)
 		repMu.Unlock()
+		if expectedUp.Load() == 0 || expectedDown.Load() == 0 {
+			t.Fatalf("test did not exercise bidirectional traffic: up=%d down=%d", expectedUp.Load(), expectedDown.Load())
+		}
 		if accountedUp != expectedUp.Load() || accountedDown != expectedDown.Load() {
 			t.Fatalf("byte conservation violated: expected=(%d,%d) accounted=(%d,%d) stats=%+v",
 				expectedUp.Load(), expectedDown.Load(), accountedUp, accountedDown, st)
 		}
 	})
 
-	t.Run("slow ctx-ignoring sink does not hang Close and accounts undelivered bytes", func(t *testing.T) {
-		block := make(chan struct{})
-		defer close(block)
-		var sawDeadline atomic.Bool
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+	for _, tc := range []struct {
+		name      string
+		lateError error
+	}{
+		{"late_sink_error_single_claim", errors.New("late sink error")},
+		{"late_sink_success_single_claim", nil},
+	} {
+		t.Run("slow ctx-ignoring sink "+tc.name, func(t *testing.T) {
+			block := make(chan struct{})
+			var sawDeadline atomic.Bool
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 
-		hook := newRelayBytesHookWithConfig(ctx, "sbx-edge:slow.test", relayUsageHookConfig{
-			window:            time.Hour,
-			sinkTimeout:       5 * time.Second,
-			closeDrainTimeout: 120 * time.Millisecond,
-			queueSize:         8,
-		}, func(sinkCtx context.Context, _ protocol.RelayUsageReport) error {
-			if _, ok := sinkCtx.Deadline(); ok {
-				sawDeadline.Store(true)
+			hook := newRelayBytesHookWithConfig(ctx, "sbx-edge:slow.test", relayUsageHookConfig{
+				window:            time.Hour,
+				sinkTimeout:       5 * time.Second,
+				closeDrainTimeout: 120 * time.Millisecond,
+				queueSize:         8,
+			}, func(sinkCtx context.Context, _ protocol.RelayUsageReport) error {
+				if _, ok := sinkCtx.Deadline(); ok {
+					sawDeadline.Store(true)
+				}
+				<-block // deliberately ignores ctx cancellation
+				return tc.lateError
+			})
+			hook.Start()
+
+			peer := key.NewNode().Public().String()
+			for i := 0; i < 4; i++ {
+				s, c := net.Pipe()
+				w := hook.wrapConn(s, peer, false)
+				go func() { _, _ = c.Write([]byte("1234")); _ = c.Close() }()
+				buf := make([]byte, 8)
+				_, _ = w.Read(buf)
+				_ = w.Close()
 			}
-			<-block // deliberately ignores ctx cancellation
-			return nil
+
+			start := time.Now()
+			hook.Close()
+			if elapsed := time.Since(start); elapsed > time.Second {
+				t.Fatalf("Close hung on slow sink: %v", elapsed)
+			}
+			if !sawDeadline.Load() {
+				t.Fatal("sink context lacked bounded timeout deadline")
+			}
+
+			// Unblock the late Sink return and wait for workerDone to finish;
+			// single-claim settlement must guarantee delivered + undelivered == 4
+			// with zero duplicate undelivered or double-counted delivery.
+			close(block)
+			select {
+			case <-hook.workerDone:
+			case <-time.After(time.Second):
+				t.Fatal("worker did not exit after releasing slow sink")
+			}
+
+			st := hook.Stats()
+			if st.Delivered != 0 || st.UndeliveredReports != 4 || st.UndeliveredBytesUp != 16 || st.Delivered+st.UndeliveredReports != 4 {
+				t.Fatalf("single-claim settlement violated after late return (%v): %+v", tc.lateError, st)
+			}
 		})
-		hook.Start()
-
-		peer := key.NewNode().Public().String()
-		for i := 0; i < 4; i++ {
-			s, c := net.Pipe()
-			w := hook.wrapConn(s, peer, false)
-			go func() { _, _ = c.Write([]byte("1234")); _ = c.Close() }()
-			buf := make([]byte, 8)
-			_, _ = w.Read(buf)
-			_ = w.Close()
-		}
-
-		start := time.Now()
-		hook.Close()
-		if elapsed := time.Since(start); elapsed > time.Second {
-			t.Fatalf("Close hung on slow sink: %v", elapsed)
-		}
-		if !sawDeadline.Load() {
-			t.Fatal("sink context lacked bounded timeout deadline")
-		}
-		st := hook.Stats()
-		if st.UndeliveredReports != 4 || st.UndeliveredBytesUp != 16 {
-			t.Fatalf("expected 4 undelivered reports / 16 bytes accounted, got %+v", st)
-		}
-	})
+	}
 }
