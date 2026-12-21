@@ -40,11 +40,16 @@ func TestMySQLConfigRequiresVerifiedTLS(t *testing.T) {
 }
 
 func TestMySQLStatementTranslation(t *testing.T) {
+	const nativeSettings = "INSERT INTO settings(`key`,value) VALUES('policy_revision','1') ON DUPLICATE KEY UPDATE `key`=`key`"
 	for _, tc := range []struct {
 		input, want    string
 		args, wantArgs []any
 	}{
 		{"CREATE TABLE t(id2 TEXT PRIMARY KEY)", "CREATE TABLE t(id2 TEXT PRIMARY KEY)", nil, nil},
+		{"CREATE TABLE t(id INT, UNIQUE KEY idx(id))", "CREATE TABLE t(id INT, UNIQUE KEY idx(id))", nil, nil},
+		{"CREATE TABLE t(id INT, FOREIGN KEY (id) REFERENCES parent(id))", "CREATE TABLE t(id INT, FOREIGN KEY (id) REFERENCES parent(id))", nil, nil},
+		{"INSERT INTO settings(key,value) VALUES('policy_revision','1') ON CONFLICT(key) DO NOTHING", nativeSettings, nil, nil},
+		{nativeSettings, nativeSettings, nil, nil},
 		{"INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO NOTHING", "INSERT INTO settings(`key`,value) VALUES(?,?) ON DUPLICATE KEY UPDATE `key`=`key`", []any{"a", "b"}, []any{"a", "b"}},
 		{"INSERT INTO t(id2,A1) VALUES(1,2) ON CONFLICT(id2) DO UPDATE SET A1=EXCLUDED.A1", "INSERT INTO t(id2,A1) VALUES(1,2) ON DUPLICATE KEY UPDATE A1=VALUES(A1)", nil, nil},
 		{"INSERT INTO metering_ledger(idem_key) VALUES($1) ON CONFLICT(idem_key) DO NOTHING", "INSERT INTO metering_ledger(idem_key) VALUES(?) ON DUPLICATE KEY UPDATE idem_key=idem_key", []any{"x"}, []any{"x"}},

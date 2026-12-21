@@ -109,7 +109,7 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 				allowed = access.Delete
 			}
 			if op.Action == "resize" {
-				allowed = access.Delete && !b.AccessRevoked && b.Project == a.node.Project && b.Desired == "stopped"
+				allowed = access.Delete && !b.AccessRevoked && s.projectOf(b.Project) == s.projectOf(a.node.Project) && b.Desired == "stopped"
 				if op.State == "pending" {
 					if !allowed || b.Observed != "stopped" || sizingCapability(*a.node, b) == nil {
 						op.State, op.Error, op.UpdatedAt = "cancelled", "resize authorization, stopped state or node support changed", s.now()

@@ -182,7 +182,7 @@ func initMySQLSchema(db *storeDB) error {
 		`CREATE TABLE IF NOT EXISTS enrollments(hash VARBINARY(64) PRIMARY KEY,owner LONGTEXT NOT NULL,expires BIGINT NOT NULL,used INTEGER NOT NULL DEFAULT 0) ENGINE=InnoDB`,
 		"CREATE TABLE IF NOT EXISTS idempotency(actor VARBINARY(1024) NOT NULL,scope VARBINARY(1024) NOT NULL,`key` VARBINARY(1024) NOT NULL,request_hash TEXT NOT NULL,operation_id TEXT NOT NULL,PRIMARY KEY(actor,scope,`key`)) ENGINE=InnoDB",
 		"CREATE TABLE IF NOT EXISTS settings(`key` VARBINARY(1024) PRIMARY KEY,value LONGTEXT NOT NULL) ENGINE=InnoDB",
-		"INSERT INTO settings(`key`,value) VALUES('policy_revision','1') ON DUPLICATE KEY UPDATE `key`=`key`",
+		"INSERT INTO settings(key,value) VALUES('policy_revision','1') ON CONFLICT(key) DO NOTHING",
 		`CREATE TABLE IF NOT EXISTS audit(seq BIGINT PRIMARY KEY,time TEXT NOT NULL,actor LONGTEXT NOT NULL,action TEXT NOT NULL,target LONGTEXT NOT NULL) ENGINE=InnoDB`,
 	} {
 		if _, err := db.Exec(q); err != nil {
@@ -290,8 +290,10 @@ func mysqlStatement(q string, args []any) (string, []any) {
 				b.WriteString("VALUES(" + mysqlIdentifier(q[col:i]) + ")")
 				continue
 			}
-			// KEY in PRIMARY KEY is SQL syntax, not a column name.
-			if strings.EqualFold(word, "key") && strings.EqualFold(previousWord, "PRIMARY") {
+			// Preserve KEY in constraints and native upserts while quoting the settings column.
+			if strings.EqualFold(word, "key") && (strings.EqualFold(previousWord, "PRIMARY") ||
+				strings.EqualFold(previousWord, "DUPLICATE") || strings.EqualFold(previousWord, "UNIQUE") ||
+				strings.EqualFold(previousWord, "FOREIGN")) {
 				b.WriteString(word)
 			} else {
 				b.WriteString(mysqlIdentifier(word))

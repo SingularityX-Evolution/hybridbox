@@ -58,7 +58,8 @@ func (s *Server) relayAdmission(w http.ResponseWriter, r *http.Request) error {
 		if g.SourcePeerKey != req.NodePublic || revokedIDs[g.ID] || !s.now().Before(g.ExpiresAt) || g.IssuedAt.After(s.now()) {
 			continue
 		}
-		role, err := s.tenant.MemberRole(s.store.db, s.projectOf(g.Project), g.Actor)
+		project := s.projectOf(g.Project)
+		role, err := s.tenant.MemberRole(s.store.db, project, g.Actor)
 		if err != nil {
 			return err
 		}
@@ -66,7 +67,7 @@ func (s *Server) relayAdmission(w http.ResponseWriter, r *http.Request) error {
 			continue
 		}
 		target, ok := byID[g.TargetNodeID]
-		if !ok || target.Project != g.Project || (target.OwnerKind == "project" && g.TargetLeaseEpoch < 1) {
+		if !ok || s.projectOf(target.Project) != project || (target.OwnerKind == "project" && g.TargetLeaseEpoch < 1) {
 			continue
 		}
 		allowed, err := s.relayNodeAllowed(target, g.TargetLeaseEpoch)
@@ -78,7 +79,7 @@ func (s *Server) relayAdmission(w http.ResponseWriter, r *http.Request) error {
 		}
 		if g.SourceNodeID != "" {
 			source, ok := byID[g.SourceNodeID]
-			if !ok || source.Project != g.Project || source.PeerKey != req.NodePublic || (source.OwnerKind == "project" && g.SourceLeaseEpoch < 1) {
+			if !ok || s.projectOf(source.Project) != project || source.PeerKey != req.NodePublic || (source.OwnerKind == "project" && g.SourceLeaseEpoch < 1) {
 				continue
 			}
 			allowed, err := s.relayNodeAllowed(source, g.SourceLeaseEpoch)
