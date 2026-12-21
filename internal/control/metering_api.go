@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -543,21 +544,55 @@ func (m *ledgerMetering) handleAdjustment(w http.ResponseWriter, r *http.Request
 	return nil
 }
 
-// EdgeRelay observes a peer connection, not a sandbox. Require a grant
-// covering the window and reject overlapping grants with different targets.
-// Never guess from the current occupants of a shared node.
-func (m *ledgerMetering) relayPeerGrant(req protocol.RelayUsageReport) (protocol.Grant, error) {
+type relayBinding struct {
+	sandbox, project, host string
+	generation             int64
+}
+
+func (m *ledgerMetering) checkRelayProject(project string) error {
+	active, err := m.s.tenant.ProjectActive(m.s.store.db, project)
+	if err != nil {
+		return databaseUnavailable()
+	}
+	if !active {
+		return fail(409, "relay_attribution", "project is disabled")
+	}
+	return nil
+}
+
+const relayIssueSQL = "SELECT MIN(time) FROM audit WHERE action='connection.issue' AND target=$1"
+
+// Direct terminal renewal overwrites IssuedAt but keeps the original grant ID.
+// All three stores persist audit.time as RFC3339Nano text. NullString also
+// handles a NULL aggregate and drivers returning byte slices.
+func relayIssuedAt(q querier, g protocol.Grant) (time.Time, error) {
+	var original sql.NullString
+	if err := q.QueryRow(relayIssueSQL, g.ID).Scan(&original); err != nil {
+		return time.Time{}, databaseUnavailable()
+	}
+	if original.Valid {
+		first, err := time.Parse(time.RFC3339Nano, original.String)
+		if err == nil && first.UnixMilli() > 0 && first.Before(g.IssuedAt) {
+			return first, nil
+		}
+	}
+	return g.IssuedAt, nil
+}
+
+// DERP identifies a peer, not an individual stream. Every overlapping grant
+// must agree on the local sandbox, even if revoked. Only live intervals count.
+func (m *ledgerMetering) relayPeerGrant(req protocol.RelayUsageReport) (relayBinding, error) {
 	objects, err := listKinds(m.s.store.db, "node", "grant", "revoked-grant")
 	if err != nil {
-		return protocol.Grant{}, databaseUnavailable()
+		return relayBinding{}, databaseUnavailable()
 	}
 	nodes, err := decodeKind[protocol.Node](objects, "node")
 	if err != nil {
-		return protocol.Grant{}, databaseUnavailable()
+		return relayBinding{}, databaseUnavailable()
 	}
 	grants, err := decodeKind[protocol.Grant](objects, "grant")
 	if err != nil {
-		return protocol.Grant{}, databaseUnavailable()
+		return relayBinding{}, databaseUnavailable()
 	}
 	revoked := make(map[string]bool)
 	for _, obj := range objects {
@@ -569,40 +604,114 @@ func (m *ledgerMetering) relayPeerGrant(req protocol.RelayUsageReport) (protocol
 	var nodeID, project string
 	for _, n := range nodes {
 		if n.PeerKey == req.PeerKey {
-			if nodeID != "" || n.Revoked {
-				return protocol.Grant{}, conflict
+			if nodeID != "" || n.Revoked || !protocol.ValidID(n.ID) {
+				return relayBinding{}, conflict
 			}
 			nodeID, project = n.ID, m.s.projectOf(n.Project)
+			if err := m.checkRelayProject(project); err != nil {
+				return relayBinding{}, err
+			}
 		}
 	}
-	var match protocol.Grant
-	covered := false
+
+	type interval struct{ start, end int64 }
+	var spans []interval
+	var match relayBinding
+	var sawRevoked bool
+	start, end := req.WindowStart.UnixMilli(), req.WindowEnd.UnixMilli()
 	for _, g := range grants {
-		if !g.ExpiresAt.After(req.WindowStart) || !g.IssuedAt.Before(req.WindowEnd) {
-			continue
-		}
 		source := g.SourcePeerKey == req.PeerKey
-		if !source && (nodeID == "" || g.TargetNodeID != nodeID) {
+		target := nodeID != "" && g.TargetNodeID == nodeID
+		if (!source && !target) || g.ExpiresAt.UnixMilli() <= start {
 			continue
 		}
-		if revoked[g.ID] || (g.Action != "exec" && g.Action != "connect" && g.Action != "egress") ||
-			!protocol.ValidID(g.TargetSandboxID) || (source && g.SourceNodeID != nodeID) ||
-			(nodeID != "" && m.s.projectOf(g.Project) != project) {
-			return protocol.Grant{}, conflict
+		issued := g.IssuedAt
+		if !revoked[g.ID] && g.Action == "exec" && g.SourceNodeID == "" && issued.UnixMilli() > start {
+			issued, err = relayIssuedAt(m.s.store.db, g)
+			if err != nil {
+				return relayBinding{}, err
+			}
 		}
-		if match.ID != "" && (match.TargetSandboxID != g.TargetSandboxID || match.Project != g.Project ||
-			match.TargetGeneration != g.TargetGeneration) {
-			return protocol.Grant{}, conflict
+		if issued.UnixMilli() >= end {
+			continue
 		}
-		match = g
-		if g.IssuedAt.UnixMilli() <= req.WindowStart.UnixMilli() && !g.ExpiresAt.Before(req.WindowEnd) {
-			covered = true
+		bound := relayBinding{g.TargetSandboxID, m.s.projectOf(g.Project), g.TargetNodeID, g.TargetGeneration}
+		if (g.Action != "exec" && g.Action != "connect" && g.Action != "egress") ||
+			!protocol.ValidID(g.TargetSandboxID) || !protocol.ValidID(g.TargetNodeID) || g.TargetGeneration < 1 ||
+			(source && g.SourceNodeID != nodeID) || (nodeID != "" && bound.project != project) {
+			return relayBinding{}, conflict
+		}
+		if g.SourceSandboxID != "" || g.LinkID != "" {
+			if g.Action != "connect" || !protocol.ValidID(g.SourceNodeID) || !protocol.ValidID(g.SourceSandboxID) || g.SourceGeneration < 1 ||
+				(source && target && (g.SourceSandboxID != g.TargetSandboxID || g.SourceGeneration != g.TargetGeneration)) {
+				return relayBinding{}, conflict
+			}
+			if source {
+				bound.sandbox, bound.host, bound.generation = g.SourceSandboxID, g.SourceNodeID, g.SourceGeneration
+			}
+		} else if g.Action == "egress" {
+			// The egress target is the creator daemon. Compute lives on the source.
+			if !protocol.ValidID(g.SourceNodeID) {
+				return relayBinding{}, conflict
+			}
+			bound.host = g.SourceNodeID
+		}
+		if match.sandbox == "" {
+			if err := m.checkRelayProject(bound.project); err != nil {
+				return relayBinding{}, err
+			}
+			match = bound
+		} else if match != bound {
+			return relayBinding{}, conflict
+		}
+		if revoked[g.ID] {
+			sawRevoked = true
+			continue
+		}
+		spans = append(spans, interval{issued.UnixMilli(), g.ExpiresAt.UnixMilli()})
+	}
+
+	// Extend coverage from the left edge without bridging even a 1 ms gap.
+	sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
+	covered := start
+	for _, span := range spans {
+		if span.start > covered {
+			break
+		}
+		covered = max(covered, span.end)
+		if covered >= end {
+			return match, nil
 		}
 	}
-	if !covered {
-		return protocol.Grant{}, fail(404, "not_found", "no covering relay grant")
+	if sawRevoked {
+		return relayBinding{}, conflict
 	}
-	return match, nil
+	return relayBinding{}, fail(404, "not_found", "no covering relay grant")
+}
+
+// Preserve the original request identity, including an omitted sandbox ID.
+// The ledger alone only retains the resolved sandbox and the direction sum.
+type relayReportIdem struct {
+	SandboxID     string `json:"sandbox_id"`
+	PeerKey       string `json:"peer_key"`
+	BytesUp       int64  `json:"bytes_up"`
+	BytesDown     int64  `json:"bytes_down"`
+	WindowStartMS int64  `json:"window_start_ms"`
+	WindowEndMS   int64  `json:"window_end_ms"`
+}
+
+func (want relayReportIdem) check(q querier, id string, existing protocol.MeteringLedgerEntry) error {
+	saved, err := get[relayReportIdem](q, "relay-report-idem", id)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return databaseUnavailable()
+	}
+	// Pre-fingerprint rows can only be compared on their persisted fields.
+	if (err == nil && saved != want) || existing.Source != "relay_report" || existing.MetricKind != protocol.MetricRelayBytes ||
+		(want.SandboxID != "" && existing.SandboxID != want.SandboxID) || existing.Delta != want.BytesUp+want.BytesDown ||
+		existing.WindowStart.UnixMilli() != want.WindowStartMS || existing.WindowEnd.UnixMilli() != want.WindowEndMS {
+		return fail(409, "idempotency_conflict", "report_id was used for a different relay usage report")
+	}
+	return nil
 }
 
 func (m *ledgerMetering) handleRelayReport(w http.ResponseWriter, r *http.Request) error {
@@ -653,37 +762,51 @@ func (m *ledgerMetering) handleRelayReport(w http.ResponseWriter, r *http.Reques
 	if winEndMS-winStartMS > maxWindowMS {
 		return fail(400, "invalid_request", "relay report window exceeds maximum duration")
 	}
+	idemKey := "relay:" + req.ReportID + ":total"
+	fingerprint := relayReportIdem{
+		SandboxID: req.SandboxID, PeerKey: req.PeerKey, BytesUp: req.BytesUp, BytesDown: req.BytesDown,
+		WindowStartMS: winStartMS, WindowEndMS: winEndMS,
+	}
+	// A lost acknowledgement must remain recoverable after authorization,
+	// sandbox state or the admission window changes.
+	existing, found, err := getLedgerEntryByIdemKey(m.s.store.db, idemKey)
+	if err != nil {
+		return databaseUnavailable()
+	}
+	if found {
+		if err := fingerprint.check(m.s.store.db, req.ReportID, existing); err != nil {
+			return err
+		}
+		write(w, http.StatusOK, map[string]any{"accepted": true, "duplicate": true, "entry": existing})
+		return nil
+	}
 	if winStartMS < nowMS-maxWindowMS {
 		return fail(400, "invalid_request", "window_start exceeds maximum lookback window")
 	}
 
-	var binding protocol.Grant
-	if req.SandboxID == "" {
+	var binding relayBinding
+	sandboxID := req.SandboxID
+	if sandboxID == "" {
 		binding, err = m.relayPeerGrant(req)
 		if err != nil {
 			return err
 		}
-		req.SandboxID = binding.TargetSandboxID
+		sandboxID = binding.sandbox
 	}
-	b, err := get[protocol.Sandbox](m.s.store.db, "sandbox", req.SandboxID)
+	b, err := get[protocol.Sandbox](m.s.store.db, "sandbox", sandboxID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fail(404, "not_found", "sandbox not found")
 	}
 	if err != nil {
 		return databaseUnavailable()
 	}
-
-	if binding.ID != "" {
-		host := binding.TargetNodeID
-		if binding.Action == "egress" {
-			host = binding.SourceNodeID
-		}
-		if m.s.projectOf(b.Project) != m.s.projectOf(binding.Project) || b.NodeID != host || b.Generation != binding.TargetGeneration {
-			return fail(409, "relay_attribution", "relay grant no longer matches sandbox")
-		}
+	if err := m.checkRelayProject(m.s.projectOf(b.Project)); err != nil {
+		return err
+	}
+	if binding.sandbox != "" && binding != (relayBinding{b.ID, m.s.projectOf(b.Project), b.NodeID, b.Generation}) {
+		return fail(409, "relay_attribution", "relay grant no longer matches sandbox")
 	}
 
-	idemKey := "relay:" + req.ReportID + ":total"
 	candidate := protocol.MeteringLedgerEntry{
 		IdempotencyKey: idemKey,
 		OrgID:          b.OrgID,
@@ -696,14 +819,7 @@ func (m *ledgerMetering) handleRelayReport(w http.ResponseWriter, r *http.Reques
 		WindowStart:    time.UnixMilli(winStartMS).UTC(),
 		WindowEnd:      time.UnixMilli(winEndMS).UTC(),
 		Source:         "relay_report",
-		RecordedAt:     now,
-	}
-
-	relayMatches := func(existing, want protocol.MeteringLedgerEntry) bool {
-		return existing.SandboxID == want.SandboxID &&
-			existing.Delta == want.Delta &&
-			existing.WindowStart.UnixMilli() == want.WindowStart.UnixMilli() &&
-			existing.WindowEnd.UnixMilli() == want.WindowEnd.UnixMilli()
+		RecordedAt:     time.UnixMilli(nowMS).UTC(),
 	}
 
 	var stored protocol.MeteringLedgerEntry
@@ -714,11 +830,8 @@ func (m *ledgerMetering) handleRelayReport(w http.ResponseWriter, r *http.Reques
 			return err
 		}
 		if found {
-			if !relayMatches(existing, candidate) {
-				return fail(409, "idempotency_conflict", "report_id was used for a different relay usage report")
-			}
-			stored, inserted = existing, false
-			return nil
+			stored = existing
+			return fingerprint.check(tx, req.ReportID, existing)
 		}
 		// Enforce bidirectional 24h window cap (blocks out-of-order reports) AND authoritative 24h receive cap.
 		if err := checkRelayCumulativeCap(tx, sqlSelectSandboxRelayWindowDeltas, totalBytes,
@@ -736,10 +849,10 @@ func (m *ledgerMetering) handleRelayReport(w http.ResponseWriter, r *http.Reques
 			}
 			return err
 		}
-		if !inserted && !relayMatches(stored, candidate) {
-			return fail(409, "idempotency_conflict", "report_id was used for a different relay usage report")
+		if !inserted {
+			return fingerprint.check(tx, req.ReportID, stored)
 		}
-		return nil
+		return put(tx, "relay-report-idem", req.ReportID, fingerprint)
 	})
 	if err != nil {
 		return err

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"math"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -613,4 +614,306 @@ func TestMeteringEdgePeerAttribution(t *testing.T) {
 		t.Fatal(err)
 	}
 	send(g.SourcePeerKey, "rur-revoked", 409)
+}
+
+func saveRelayObject(t *testing.T, f *fixture, kind, id string, value any) {
+	t.Helper()
+	if err := put(f.s.store.db, kind, id, value); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func relayTestReport(peer string, start, end time.Time) protocol.RelayUsageReport {
+	return protocol.RelayUsageReport{
+		ReportID: protocol.NewID("rur"), RelayID: "edge", PeerKey: peer, BytesUp: 11, BytesDown: 23,
+		WindowStart: start, WindowEnd: end,
+	}
+}
+
+func checkRelayResponse(t *testing.T, f *fixture, report protocol.RelayUsageReport, want int, code string) protocol.MeteringLedgerEntry {
+	t.Helper()
+	status, body := f.request(f.client, f.s.cfg.RelayReportSecret, "POST", "/v1/metering/relay-reports", "", report)
+	var resp struct {
+		Code      string
+		Accepted  bool
+		Duplicate *bool
+		Entry     protocol.MeteringLedgerEntry
+	}
+	if status != want || json.Unmarshal(body, &resp) != nil || resp.Code != code {
+		t.Fatalf("report %s: got %d %s, want %d %q", report.ReportID, status, body, want, code)
+	}
+	if want < 300 && (!resp.Accepted || resp.Duplicate == nil || *resp.Duplicate != (want == 200) ||
+		resp.Entry.Delta != report.BytesUp+report.BytesDown || resp.Entry.IdempotencyKey != "relay:"+report.ReportID+":total") {
+		t.Fatalf("bad receipt: %s", body)
+	}
+	return resp.Entry
+}
+
+func TestMeteringRelayRenewalAndDurableReplay(t *testing.T) {
+	f, box, g := renewalFixture(t)
+	f.s.cfg.RelayReportSecret = "relay-test-secret"
+	renew := g.IssuedAt.Add(4 * time.Minute)
+	renewalTime(t, f, g, renew)
+	r := relayTestReport(g.SourcePeerKey, g.IssuedAt.Add(5*time.Second), renew.Add(-5*time.Second))
+	entry := checkRelayResponse(t, f, r, 201, "")
+	replay := func() {
+		t.Helper()
+		if got := checkRelayResponse(t, f, r, 200, ""); got != entry {
+			t.Fatal("replay changed the original entry")
+		}
+	}
+	status, body := requestRenewal(f, g)
+	decode[protocol.SignedGrant](t, status, body, 200)
+	replay()
+	renewalTime(t, f, g, renew.Add(time.Minute))
+	checkRelayResponse(t, f, relayTestReport(g.SourcePeerKey, renew.Add(-15*time.Second), renew.Add(15*time.Second)), 201, "")
+	checkRelayResponse(t, f, relayTestReport(g.SourcePeerKey, r.WindowStart, r.WindowEnd), 201, "")
+	renewalTime(t, f, g, renew.Add(10*time.Minute))
+	replay()
+	saveRelayObject(t, f, "revoked-grant", g.ID, g.ID)
+	replay()
+	box.Generation++
+	saveRelayObject(t, f, "sandbox", box.ID, box)
+	replay()
+	if _, err := f.s.store.db.Exec("DELETE FROM objects WHERE kind='sandbox' AND id=$1", box.ID); err != nil {
+		t.Fatal(err)
+	}
+	replay()
+	renewalTime(t, f, g, renew.Add(25*time.Hour))
+	replay()
+	for _, change := range []func(*protocol.RelayUsageReport){
+		func(v *protocol.RelayUsageReport) { v.PeerKey = key.NewNode().Public().String() },
+		func(v *protocol.RelayUsageReport) { v.BytesUp, v.BytesDown = v.BytesDown, v.BytesUp },
+		func(v *protocol.RelayUsageReport) { v.SandboxID = box.ID },
+		func(v *protocol.RelayUsageReport) { v.WindowStart = v.WindowStart.Add(time.Millisecond) },
+		func(v *protocol.RelayUsageReport) { v.WindowEnd = v.WindowEnd.Add(time.Millisecond) },
+	} {
+		other := r
+		change(&other)
+		checkRelayResponse(t, f, other, 409, "idempotency_conflict")
+	}
+	replay()
+}
+
+func TestMeteringRelayAtomicFingerprintAndLegacy(t *testing.T) {
+	f, box, g := renewalFixture(t)
+	f.s.cfg.RelayReportSecret = "relay-test-secret"
+	r := relayTestReport(g.SourcePeerKey, g.IssuedAt.Add(-time.Minute), g.IssuedAt)
+	r.SandboxID = box.ID
+	db := f.s.store.db
+	if _, err := db.Exec("CREATE TRIGGER fail_fingerprint BEFORE INSERT ON objects WHEN NEW.kind='relay-report-idem' BEGIN SELECT RAISE(ABORT,'injected failure'); END"); err != nil {
+		t.Fatal(err)
+	}
+	checkRelayResponse(t, f, r, 500, "internal")
+	if _, found, err := getLedgerEntryByIdemKey(db, "relay:"+r.ReportID+":total"); err != nil || found {
+		t.Fatalf("ledger survived fingerprint failure: %v", err)
+	}
+	if _, err := db.Exec("DROP TRIGGER fail_fingerprint"); err != nil {
+		t.Fatal(err)
+	}
+	checkRelayResponse(t, f, r, 201, "")
+	changed := r
+	changed.BytesUp, changed.BytesDown = r.BytesDown, r.BytesUp
+	checkRelayResponse(t, f, changed, 409, "idempotency_conflict")
+	if _, err := db.Exec("DELETE FROM objects WHERE kind='relay-report-idem' AND id=$1", r.ReportID); err != nil {
+		t.Fatal(err)
+	}
+	checkRelayResponse(t, f, r, 200, "")
+	changed.BytesUp++
+	checkRelayResponse(t, f, changed, 409, "idempotency_conflict")
+}
+
+func TestMeteringRelayRevokedOverlap(t *testing.T) {
+	f, b, g := renewalFixture(t)
+	f.s.cfg.RelayReportSecret = "relay-test-secret"
+	renewalTime(t, f, g, g.IssuedAt.Add(time.Minute))
+	n, err := get[protocol.Node](f.s.store.db, "node", b.NodeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	poison := g
+	poison.ID = "grant-a-revoked"
+	saveRelayObject(t, f, "revoked-grant", poison.ID, poison.ID)
+	for _, other := range []bool{false, true} {
+		want, code := 201, ""
+		if other {
+			poison.TargetSandboxID = "other-sandbox"
+			want, code = 409, "relay_attribution"
+		}
+		saveRelayObject(t, f, "grant", poison.ID, poison)
+		for _, peer := range []string{g.SourcePeerKey, n.PeerKey} {
+			checkRelayResponse(t, f, relayTestReport(peer, g.IssuedAt.Add(time.Second), g.IssuedAt.Add(2*time.Second)), want, code)
+		}
+	}
+	poison.TargetSandboxID = g.TargetSandboxID
+	saveRelayObject(t, f, "grant", poison.ID, poison)
+	saveRelayObject(t, f, "revoked-grant", g.ID, g.ID)
+	checkRelayResponse(t, f, relayTestReport(g.SourcePeerKey, g.IssuedAt.Add(time.Second), g.IssuedAt.Add(2*time.Second)), 409, "relay_attribution")
+}
+
+func TestMeteringRelayEgressIntervalUnion(t *testing.T) {
+	f := newFixture(t, "operator")
+	f.s.cfg.RelayReportSecret = "relay-test-secret"
+	n, _ := f.readyNode()
+	op := f.create(n, "egress", f.bob, "create-egress")
+	n.PeerKey = key.NewNode().Public().String()
+	saveRelayObject(t, f, "node", n.ID, n)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	mid := now.Add(-time.Minute)
+	g := protocol.Grant{
+		ID: "grant-z", Project: "poc", Action: "egress", SourcePeerKey: n.PeerKey, SourceNodeID: n.ID,
+		TargetSandboxID: op.SandboxID, TargetNodeID: "creator", TargetGeneration: 1,
+		IssuedAt: mid.Add(-2 * time.Minute), ExpiresAt: mid,
+	}
+	saveRelayObject(t, f, "grant", g.ID, g)
+	g.ID = "grant-a"
+	for _, gap := range []time.Duration{-10 * time.Second, 0, time.Millisecond} {
+		g.IssuedAt = mid.Add(gap)
+		g.ExpiresAt = g.IssuedAt.Add(2 * time.Minute)
+		saveRelayObject(t, f, "grant", g.ID, g)
+		r := relayTestReport(n.PeerKey, mid.Add(-15*time.Second), mid.Add(15*time.Second))
+		if gap > 0 {
+			checkRelayResponse(t, f, r, 404, "not_found")
+		} else if got := checkRelayResponse(t, f, r, 201, ""); got.NodeID != n.ID || got.SandboxID != op.SandboxID {
+			t.Fatal("egress attributed to wrong host")
+		}
+	}
+}
+
+func TestMeteringRelayLinkBinding(t *testing.T) {
+	f := newFixture(t, "operator")
+	f.s.cfg.RelayReportSecret = "relay-test-secret"
+	src := protocol.Node{ID: "node-src", Project: "poc", PeerKey: key.NewNode().Public().String()}
+	dst := protocol.Node{ID: "node-dst", Project: "poc", PeerKey: key.NewNode().Public().String()}
+	a := protocol.Sandbox{ID: "source", Project: "poc", Owner: "alice", NodeID: src.ID, Generation: 7}
+	b := protocol.Sandbox{ID: "dest", Project: "poc", Owner: "bob", NodeID: dst.ID, Generation: 3}
+	saveRelayObject(t, f, "node", src.ID, src)
+	saveRelayObject(t, f, "node", dst.ID, dst)
+	saveRelayObject(t, f, "sandbox", a.ID, a)
+	saveRelayObject(t, f, "sandbox", b.ID, b)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	g := protocol.Grant{
+		ID: "grant-link", Project: "poc", Action: "connect", LinkID: "link", SourcePeerKey: src.PeerKey,
+		SourceNodeID: src.ID, SourceSandboxID: a.ID, SourceGeneration: a.Generation,
+		TargetNodeID: dst.ID, TargetSandboxID: b.ID, TargetGeneration: b.Generation,
+		IssuedAt: now.Add(-time.Minute), ExpiresAt: now.Add(time.Minute),
+	}
+	saveRelayObject(t, f, "grant", g.ID, g)
+	report := func(peer string) protocol.RelayUsageReport {
+		return relayTestReport(peer, now.Add(-time.Second), now)
+	}
+	original := report(src.PeerKey)
+	for peer, box := range map[string]protocol.Sandbox{src.PeerKey: a, dst.PeerKey: b} {
+		got := checkRelayResponse(t, f, report(peer), 201, "")
+		if got.SandboxID != box.ID || got.Subject != box.Owner || got.NodeID != box.NodeID {
+			t.Fatalf("wrong link attribution: %+v", got)
+		}
+	}
+	checkRelayResponse(t, f, original, 201, "")
+	a.Generation++
+	saveRelayObject(t, f, "sandbox", a.ID, a)
+	checkRelayResponse(t, f, report(src.PeerKey), 409, "relay_attribution")
+	g.SourceGeneration, g.TargetNodeID, b.NodeID = a.Generation, src.ID, src.ID
+	saveRelayObject(t, f, "sandbox", b.ID, b)
+	saveRelayObject(t, f, "grant", g.ID, g)
+	checkRelayResponse(t, f, report(src.PeerKey), 409, "relay_attribution")
+	src.PeerKey = key.NewNode().Public().String()
+	saveRelayObject(t, f, "node", src.ID, src)
+	checkRelayResponse(t, f, original, 200, "")
+}
+
+func TestMeteringRelayDisabledTenant(t *testing.T) {
+	for _, kind := range []string{"projects", "orgs"} {
+		t.Run(kind, func(t *testing.T) {
+			f := tenantFixture(t, protocol.RegistrationOpen, protocol.QuotaSpec{})
+			f.s.cfg.RelayReportSecret = "relay-test-secret"
+			n, _ := f.readyNode()
+			op := f.create(n, "disabled", f.bob, "create-disabled")
+			n.PeerKey = key.NewNode().Public().String()
+			saveRelayObject(t, f, "node", n.ID, n)
+			now := time.Now().UTC().Truncate(time.Millisecond)
+			g := protocol.Grant{
+				ID: "grant-old", Action: "exec", Project: "poc", Actor: "bob", SourcePeerKey: key.NewNode().Public().String(),
+				TargetNodeID: n.ID, TargetSandboxID: op.SandboxID, TargetGeneration: 1,
+				IssuedAt: now.Add(-2 * time.Minute), ExpiresAt: now.Add(-time.Minute),
+			}
+			saveRelayObject(t, f, "grant", g.ID, g)
+			reports := []protocol.RelayUsageReport{
+				relayTestReport(g.SourcePeerKey, g.IssuedAt, g.ExpiresAt),
+				relayTestReport(n.PeerKey, g.IssuedAt, g.ExpiresAt),
+				relayTestReport("", g.IssuedAt, g.ExpiresAt),
+			}
+			reports[2].SandboxID = op.SandboxID
+			for _, r := range reports {
+				checkRelayResponse(t, f, r, 201, "")
+			}
+			tenantCall(t, f, f.alice, "poc", "DELETE", "/v1/"+kind+"/poc", nil, 200)
+			for _, r := range reports {
+				checkRelayResponse(t, f, r, 200, "")
+				r.ReportID = protocol.NewID("rur")
+				checkRelayResponse(t, f, r, 409, "relay_attribution")
+			}
+		})
+	}
+}
+
+func TestMeteringRelayIssueQuery(t *testing.T) {
+	query, args := mysqlStatement(relayIssueSQL, []any{"grant-one"})
+	if query != "SELECT MIN(time) FROM audit WHERE action='connection.issue' AND target=?" || len(args) != 1 || args[0] != "grant-one" {
+		t.Fatalf("unexpected translation %q %v", query, args)
+	}
+}
+
+func TestMeteringRelayConcurrentReplayAndRestart(t *testing.T) {
+	f, box, g := renewalFixture(t)
+	f.cfg.RelayReportSecret = "relay-secret-value-0123456789"
+	f.s.cfg.RelayReportSecret = f.cfg.RelayReportSecret
+	r := relayTestReport(g.SourcePeerKey, g.IssuedAt.Add(-time.Minute), g.IssuedAt)
+	r.SandboxID = box.ID
+	swapped := r
+	swapped.BytesUp, swapped.BytesDown = r.BytesDown, r.BytesUp
+	handler := f.s.Handler()
+	start := make(chan struct{})
+	results := make(chan int, 12)
+	for i := 0; i < cap(results); i++ {
+		report := r
+		if i%2 == 1 {
+			report = swapped
+		}
+		payload, err := json.Marshal(report)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			req := httptest.NewRequest("POST", "/v1/metering/relay-reports", bytes.NewReader(payload))
+			req.Header.Set("Authorization", "Bearer "+f.cfg.RelayReportSecret)
+			w := httptest.NewRecorder()
+			<-start
+			handler.ServeHTTP(w, req)
+			results <- w.Code
+		}()
+	}
+	close(start)
+	count := map[int]int{}
+	for range cap(results) {
+		count[<-results]++
+	}
+	if count[201] != 1 || count[200] != 5 || count[409] != 6 {
+		t.Fatalf("unexpected concurrent receipts: %v", count)
+	}
+	f.http.Close()
+	if err := f.s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.start()
+	saved, err := get[relayReportIdem](f.s.store.db, "relay-report-idem", r.ReportID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.BytesUp == swapped.BytesUp {
+		r, swapped = swapped, r
+	}
+	checkRelayResponse(t, f, r, 200, "")
+	checkRelayResponse(t, f, swapped, 409, "idempotency_conflict")
+	tenantCount(t, f, "SELECT COUNT(*) FROM metering_ledger WHERE metric_kind='relay_bytes'", 1)
 }

@@ -178,3 +178,20 @@ func TestMeteringEdgePeerDeliveryAndDrain(t *testing.T) {
 		t.Fatal("missing both identities")
 	}
 }
+
+func TestMeteringRejectsMalformedUsageBeforeHTTP(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("invalid usage reached HTTP")
+	}))
+	defer srv.Close()
+	sink := newRelayUsageSink(srv.URL, "test-secret", srv.Client())
+	for _, r := range []protocol.RelayUsageReport{
+		{ReportID: "invalid", SandboxID: "../sbx", BytesDown: 1, PeerKey: "nodekey:" + strings.Repeat("ab", 32)},
+		{ReportID: "empty", SandboxID: "sbx"},
+		{ReportID: "peer-empty", PeerKey: "nodekey:" + strings.Repeat("ab", 32)},
+	} {
+		if err := sink(t.Context(), r); err == nil {
+			t.Fatalf("accepted %s", r.ReportID)
+		}
+	}
+}

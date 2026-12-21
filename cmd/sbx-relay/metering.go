@@ -127,7 +127,9 @@ func newRelayUsageSink(endpoint, secret string, hc *http.Client) func(context.Co
 	return func(callCtx context.Context, report protocol.RelayUsageReport) error {
 		// EdgeRelay supplies a bounded delivery context, including a separate
 		// shutdown drain after the process signal context has been cancelled.
-		if report.ReportID == "" || (report.SandboxID == "" && !transport.ValidPeerKey(report.PeerKey)) || report.BytesUp < 0 || report.BytesDown < 0 {
+		if report.ReportID == "" || (report.SandboxID == "" && !transport.ValidPeerKey(report.PeerKey)) ||
+			(report.SandboxID != "" && !protocol.ValidID(report.SandboxID)) ||
+			report.BytesUp < 0 || report.BytesDown < 0 || (report.BytesUp == 0 && report.BytesDown == 0) {
 			return errors.New("invalid relay usage report")
 		}
 		if callCtx == nil {
