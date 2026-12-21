@@ -1,0 +1,127 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
+)
+
+func TestMeteringRelayReportingConfigurationAndDelivery(t *testing.T) {
+	ctx := context.Background()
+
+	// Disabled when neither flag is set.
+	var emptyOpts transport.EdgeRelayOptions
+	if err := configureRelayReporting(ctx, &emptyOpts); err != nil {
+		t.Fatalf("empty config failed: %v", err)
+	}
+	if emptyOpts.RelayUsageSink != nil {
+		t.Fatal("sink installed when reporting disabled")
+	}
+
+	const secretVal = "super-private-relay-token-998877"
+	dir := t.TempDir()
+	insecureFile := filepath.Join(dir, "insecure.secret")
+	if err := os.WriteFile(insecureFile, []byte(secretVal+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	privateFile := filepath.Join(dir, "private.secret")
+	if err := os.WriteFile(privateFile, []byte(secretVal+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Partial configuration rejected.
+	for _, opts := range []transport.EdgeRelayOptions{
+		{RelayReportURL: "https://control.example"},
+		{RelayReportSecretFile: privateFile},
+	} {
+		if err := configureRelayReporting(ctx, &opts); err == nil {
+			t.Fatalf("partial config accepted: %+v", opts)
+		}
+	}
+
+	// Non-0600 secret file rejected without echoing secret content.
+	badPermOpts := transport.EdgeRelayOptions{
+		RelayReportURL:        "https://control.example",
+		RelayReportSecretFile: insecureFile,
+	}
+	if err := configureRelayReporting(ctx, &badPermOpts); err == nil || strings.Contains(err.Error(), secretVal) {
+		t.Fatalf("insecure secret file error unsafe or missing: %v", err)
+	}
+
+	// Non-loopback HTTP URL rejected.
+	badURLOpts := transport.EdgeRelayOptions{
+		RelayReportURL:        "http://control.example:8443",
+		RelayReportSecretFile: privateFile,
+	}
+	if err := configureRelayReporting(ctx, &badURLOpts); err == nil {
+		t.Fatal("non-loopback HTTP URL accepted")
+	}
+
+	// Valid loopback HTTP endpoint receives Bearer-authenticated RelayUsageReport JSON.
+	var receivedAuth string
+	var receivedPath string
+	var receivedReport protocol.RelayUsageReport
+	rejectNext := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedAuth = r.Header.Get("Authorization")
+		receivedPath = r.URL.Path
+		if rejectNext {
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(protocol.APIError{Code: "forbidden", Message: "relay credential required"})
+			return
+		}
+		if err := json.NewDecoder(r.Body).Decode(&receivedReport); err != nil {
+			t.Error(err)
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"accepted":true}`))
+	}))
+	defer srv.Close()
+
+	opts := transport.EdgeRelayOptions{
+		RelayReportURL:        srv.URL,
+		RelayReportSecretFile: privateFile,
+	}
+	if err := configureRelayReporting(ctx, &opts); err != nil {
+		t.Fatalf("configure failed: %v", err)
+	}
+	if opts.RelayUsageSink == nil {
+		t.Fatal("RelayUsageSink was not injected")
+	}
+
+	now := time.Date(2026, 12, 21, 19, 0, 0, 0, time.UTC)
+	want := protocol.RelayUsageReport{
+		ReportID:    "relay-rep-42",
+		RelayID:     "edge-1",
+		PeerKey:     "nodekey:1234",
+		SandboxID:   "sbx-abc",
+		BytesUp:     4096,
+		BytesDown:   8192,
+		WindowStart: now.Add(-time.Minute),
+		WindowEnd:   now,
+	}
+	if err := opts.RelayUsageSink(ctx, want); err != nil {
+		t.Fatalf("sink delivery failed: %v", err)
+	}
+	if receivedPath != "/v1/metering/relay-reports" || receivedAuth != "Bearer "+secretVal {
+		t.Fatalf("path=%q auth_match=%v", receivedPath, receivedAuth == "Bearer "+secretVal)
+	}
+	if receivedReport.ReportID != want.ReportID || receivedReport.SandboxID != want.SandboxID || receivedReport.BytesUp != want.BytesUp || receivedReport.BytesDown != want.BytesDown {
+		t.Fatalf("report mismatch: got %+v want %+v", receivedReport, want)
+	}
+
+	// Server rejection must return error without leaking secret.
+	rejectNext = true
+	if err := opts.RelayUsageSink(ctx, want); err == nil || strings.Contains(err.Error(), secretVal) {
+		t.Fatalf("rejection error unsafe or nil: %v", err)
+	}
+}
