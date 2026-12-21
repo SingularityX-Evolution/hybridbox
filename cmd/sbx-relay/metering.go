@@ -32,7 +32,7 @@ func init() {
 	configureRelayReporting = installRelayReporting
 }
 
-func installRelayReporting(ctx context.Context, opts *transport.EdgeRelayOptions) error {
+func installRelayReporting(_ context.Context, opts *transport.EdgeRelayOptions) error {
 	if opts == nil {
 		return errors.New("relay options are required")
 	}
@@ -58,7 +58,7 @@ func installRelayReporting(ctx context.Context, opts *transport.EdgeRelayOptions
 	if err != nil {
 		return err
 	}
-	opts.RelayUsageSink = newRelayUsageSink(ctx, endpoint, secret, hc)
+	opts.RelayUsageSink = newRelayUsageSink(endpoint, secret, hc)
 	return nil
 }
 
@@ -123,25 +123,15 @@ func newRelayReportHTTPClient(caFile string) (*http.Client, error) {
 	}, nil
 }
 
-func newRelayUsageSink(parent context.Context, endpoint, secret string, hc *http.Client) func(context.Context, protocol.RelayUsageReport) error {
+func newRelayUsageSink(endpoint, secret string, hc *http.Client) func(context.Context, protocol.RelayUsageReport) error {
 	return func(callCtx context.Context, report protocol.RelayUsageReport) error {
-		if parent != nil && parent.Err() != nil {
-			return parent.Err()
-		}
-		if report.ReportID == "" || report.SandboxID == "" || report.BytesUp < 0 || report.BytesDown < 0 {
+		// EdgeRelay supplies a bounded delivery context, including a separate
+		// shutdown drain after the process signal context has been cancelled.
+		if report.ReportID == "" || (report.SandboxID == "" && !transport.ValidPeerKey(report.PeerKey)) || report.BytesUp < 0 || report.BytesDown < 0 {
 			return errors.New("invalid relay usage report")
 		}
 		if callCtx == nil {
 			callCtx = context.Background()
-		}
-		if parent != nil {
-			var cancel context.CancelFunc
-			callCtx, cancel = context.WithCancel(callCtx)
-			stop := context.AfterFunc(parent, cancel)
-			defer func() {
-				stop()
-				cancel()
-			}()
 		}
 		payload, err := json.Marshal(report)
 		if err != nil {

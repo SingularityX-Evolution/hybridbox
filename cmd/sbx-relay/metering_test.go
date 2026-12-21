@@ -140,3 +140,41 @@ func TestMeteringRelayReportingConfigurationAndDelivery(t *testing.T) {
 		}
 	}
 }
+
+func TestMeteringEdgePeerDeliveryAndDrain(t *testing.T) {
+	peer := "nodekey:" + strings.Repeat("ab", 32)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var got protocol.RelayUsageReport
+		if json.NewDecoder(r.Body).Decode(&got) != nil || got.PeerKey != peer || got.SandboxID != "" || got.BytesUp != 42 {
+			t.Error("peer-only report changed")
+		}
+		_, _ = w.Write([]byte(`{"accepted":true}`))
+	}))
+	defer srv.Close()
+	path := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(path, []byte("relay-test-secret"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	opts := transport.EdgeRelayOptions{RelayReportURL: srv.URL, RelayReportSecretFile: path}
+	if err := configureRelayReporting(ctx, &opts); err != nil {
+		t.Fatal(err)
+	}
+	report := protocol.RelayUsageReport{ReportID: "rur-periodic", PeerKey: peer, BytesUp: 42}
+	if err := opts.RelayUsageSink(ctx, report); err != nil {
+		t.Errorf("periodic: %v", err)
+	}
+	cancel()
+	report.ReportID = "rur-final"
+	if err := opts.RelayUsageSink(t.Context(), report); err != nil {
+		t.Errorf("shutdown drain: %v", err)
+	}
+	if err := opts.RelayUsageSink(ctx, report); err == nil {
+		t.Fatal("ignored cancelled delivery context")
+	}
+	report.PeerKey = ""
+	if err := opts.RelayUsageSink(t.Context(), report); err == nil {
+		t.Fatal("missing both identities")
+	}
+}

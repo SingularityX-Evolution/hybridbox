@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"tailscale.com/types/key"
 )
 
 func TestMeteringRelayReportsAuthAndIdempotency(t *testing.T) {
@@ -547,4 +548,69 @@ func TestMeteringCrossProjectOrgBalanceIsolationAndHeadroom(t *testing.T) {
 	if secOrg.CPUSeconds != 480 {
 		t.Fatalf("secondary org balance contaminated by poc: %+v", secOrg)
 	}
+}
+
+func TestMeteringEdgePeerAttribution(t *testing.T) {
+	f := newFixture(t, "operator")
+	f.s.cfg.RelayReportSecret = "relay-secret-value-0123456789"
+	n, _ := f.readyNode()
+	op := f.create(n, "peer-vm", f.bob, "create-peer-vm")
+	other := f.create(n, "other-vm", f.alice, "create-other-vm")
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	n.PeerKey = key.NewNode().Public().String()
+	if err := put(f.s.store.db, "node", n.ID, n); err != nil {
+		t.Fatal(err)
+	}
+	g := protocol.Grant{
+		ID: "grant-edge", Project: "poc", Actor: "bob", Action: "exec", SourcePeerKey: key.NewNode().Public().String(),
+		TargetSandboxID: op.SandboxID, TargetNodeID: n.ID, TargetGeneration: 1,
+		IssuedAt: now.Add(-time.Minute), ExpiresAt: now.Add(time.Minute),
+	}
+	save := func() {
+		t.Helper()
+		if err := put(f.s.store.db, "grant", g.ID, g); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save()
+	send := func(peer, id string, want int) {
+		t.Helper()
+		r := protocol.RelayUsageReport{ReportID: id, RelayID: "sbx-edge:relay.example", PeerKey: peer,
+			BytesUp: 13, BytesDown: 29, WindowStart: now.Add(-time.Second), WindowEnd: now}
+		status, body := f.request(f.client, f.s.cfg.RelayReportSecret, "POST", "/v1/metering/relay-reports", "", r)
+		if status != want {
+			t.Fatalf("%s: got %d, want %d: %s", id, status, want, body)
+		}
+		entry, found, err := getLedgerEntryByIdemKey(f.s.store.db, "relay:"+id+":total")
+		if err != nil || found != (want < 300) || found && (entry.SandboxID != op.SandboxID || entry.Subject != "bob" || entry.ProjectID != "poc" || entry.Delta != 42) {
+			t.Fatalf("unexpected entry %+v, found=%v err=%v", entry, found, err)
+		}
+	}
+	send(g.SourcePeerKey, "rur-client", 201)
+	send(g.SourcePeerKey, "rur-client", 200)
+	send(n.PeerKey, "rur-server", 201)
+	send(key.NewNode().Public().String(), "rur-unknown", 404)
+	send("", "rur-empty", 400)
+	g.ID, g.TargetSandboxID = "grant-other", other.SandboxID
+	save()
+	send(g.SourcePeerKey, "rur-ambiguous", 409)
+	send(n.PeerKey, "rur-shared", 409)
+	g.SourcePeerKey, g.ExpiresAt = key.NewNode().Public().String(), now.Add(-time.Second)
+	save()
+	send(g.SourcePeerKey, "rur-expired", 404)
+	g.ExpiresAt, g.IssuedAt = now.Add(time.Minute), now.Add(-time.Millisecond)
+	save()
+	send(g.SourcePeerKey, "rur-partial", 404)
+	g.IssuedAt, g.Project = now.Add(-time.Minute), "foreign"
+	save()
+	send(g.SourcePeerKey, "rur-foreign", 409)
+	g.Project, g.TargetGeneration = "poc", 2
+	save()
+	send(g.SourcePeerKey, "rur-stale", 409)
+	g.TargetGeneration = 1
+	save()
+	if err := put(f.s.store.db, "revoked-grant", g.ID, g.ID); err != nil {
+		t.Fatal(err)
+	}
+	send(g.SourcePeerKey, "rur-revoked", 409)
 }

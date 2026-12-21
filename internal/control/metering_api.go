@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
 )
 
 type meteringAdjustmentRequest struct {
@@ -542,6 +543,68 @@ func (m *ledgerMetering) handleAdjustment(w http.ResponseWriter, r *http.Request
 	return nil
 }
 
+// EdgeRelay observes a peer connection, not a sandbox. Require a grant
+// covering the window and reject overlapping grants with different targets.
+// Never guess from the current occupants of a shared node.
+func (m *ledgerMetering) relayPeerGrant(req protocol.RelayUsageReport) (protocol.Grant, error) {
+	objects, err := listKinds(m.s.store.db, "node", "grant", "revoked-grant")
+	if err != nil {
+		return protocol.Grant{}, databaseUnavailable()
+	}
+	nodes, err := decodeKind[protocol.Node](objects, "node")
+	if err != nil {
+		return protocol.Grant{}, databaseUnavailable()
+	}
+	grants, err := decodeKind[protocol.Grant](objects, "grant")
+	if err != nil {
+		return protocol.Grant{}, databaseUnavailable()
+	}
+	revoked := make(map[string]bool)
+	for _, obj := range objects {
+		if obj.kind == "revoked-grant" {
+			revoked[obj.id] = true
+		}
+	}
+	conflict := fail(409, "relay_attribution", "relay window has no unique sandbox binding")
+	var nodeID, project string
+	for _, n := range nodes {
+		if n.PeerKey == req.PeerKey {
+			if nodeID != "" || n.Revoked {
+				return protocol.Grant{}, conflict
+			}
+			nodeID, project = n.ID, m.s.projectOf(n.Project)
+		}
+	}
+	var match protocol.Grant
+	covered := false
+	for _, g := range grants {
+		if !g.ExpiresAt.After(req.WindowStart) || !g.IssuedAt.Before(req.WindowEnd) {
+			continue
+		}
+		source := g.SourcePeerKey == req.PeerKey
+		if !source && (nodeID == "" || g.TargetNodeID != nodeID) {
+			continue
+		}
+		if revoked[g.ID] || (g.Action != "exec" && g.Action != "connect" && g.Action != "egress") ||
+			!protocol.ValidID(g.TargetSandboxID) || (source && g.SourceNodeID != nodeID) ||
+			(nodeID != "" && m.s.projectOf(g.Project) != project) {
+			return protocol.Grant{}, conflict
+		}
+		if match.ID != "" && (match.TargetSandboxID != g.TargetSandboxID || match.Project != g.Project ||
+			match.TargetGeneration != g.TargetGeneration) {
+			return protocol.Grant{}, conflict
+		}
+		match = g
+		if g.IssuedAt.UnixMilli() <= req.WindowStart.UnixMilli() && !g.ExpiresAt.Before(req.WindowEnd) {
+			covered = true
+		}
+	}
+	if !covered {
+		return protocol.Grant{}, fail(404, "not_found", "no covering relay grant")
+	}
+	return match, nil
+}
+
 func (m *ledgerMetering) handleRelayReport(w http.ResponseWriter, r *http.Request) error {
 	var req protocol.RelayUsageReport
 	if err := read(r, &req); err != nil {
@@ -556,7 +619,10 @@ func (m *ledgerMetering) handleRelayReport(w http.ResponseWriter, r *http.Reques
 	if len(req.PeerKey) > 512 || strings.ContainsAny(req.PeerKey, "\r\n\x00") {
 		return fail(400, "invalid_request", "invalid peer_key")
 	}
-	if !protocol.ValidID(req.SandboxID) {
+	if req.SandboxID == "" && !transport.ValidPeerKey(req.PeerKey) {
+		return fail(400, "invalid_request", "valid peer_key or sandbox_id required")
+	}
+	if req.SandboxID != "" && !protocol.ValidID(req.SandboxID) {
 		return fail(400, "invalid_request", "valid sandbox_id required")
 	}
 	if req.BytesUp < 0 || req.BytesDown < 0 {
@@ -591,12 +657,30 @@ func (m *ledgerMetering) handleRelayReport(w http.ResponseWriter, r *http.Reques
 		return fail(400, "invalid_request", "window_start exceeds maximum lookback window")
 	}
 
+	var binding protocol.Grant
+	if req.SandboxID == "" {
+		binding, err = m.relayPeerGrant(req)
+		if err != nil {
+			return err
+		}
+		req.SandboxID = binding.TargetSandboxID
+	}
 	b, err := get[protocol.Sandbox](m.s.store.db, "sandbox", req.SandboxID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fail(404, "not_found", "sandbox not found")
 	}
 	if err != nil {
 		return databaseUnavailable()
+	}
+
+	if binding.ID != "" {
+		host := binding.TargetNodeID
+		if binding.Action == "egress" {
+			host = binding.SourceNodeID
+		}
+		if m.s.projectOf(b.Project) != m.s.projectOf(binding.Project) || b.NodeID != host || b.Generation != binding.TargetGeneration {
+			return fail(409, "relay_attribution", "relay grant no longer matches sandbox")
+		}
 	}
 
 	idemKey := "relay:" + req.ReportID + ":total"
