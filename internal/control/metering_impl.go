@@ -147,7 +147,17 @@ func (m *ledgerMetering) OnSandboxWindowOpen(tx *storeTx, b protocol.Sandbox, no
 	if err != nil {
 		return err
 	}
-	if affected != 0 && affected != 1 {
+	switch affected {
+	case 0:
+		_, confirmed, err := getWindowByKey(tx, b.ID, b.Generation, b.BootID)
+		if err != nil {
+			return err
+		}
+		if !confirmed {
+			return errors.New("metering window insert conflict without matching window key")
+		}
+	case 1:
+	default:
 		return fmt.Errorf("unexpected metering window rows affected: %d", affected)
 	}
 	return nil

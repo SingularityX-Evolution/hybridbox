@@ -107,9 +107,17 @@ func TestMeteringMySQLDialectTranslation(t *testing.T) {
 			name:      "select_sandbox_relay_window_deltas",
 			query:     sqlSelectSandboxRelayWindowDeltas,
 			args:      []any{"sbx-1", "relay_bytes", "relay_report", int64(1000), int64(5000)},
-			wantSub:   []string{"SELECT delta FROM metering_ledger WHERE sandbox_id=? AND metric_kind=? AND source=? AND window_end>=? AND window_start<=?"},
+			wantSub:   []string{"SELECT delta FROM metering_ledger WHERE sandbox_id=? AND metric_kind=? AND source=? AND window_end>? AND window_start<?"},
 			forbidSub: []string{"$1", "$2", "$3", "$4", "$5"},
 			wantArgs:  []any{"sbx-1", "relay_bytes", "relay_report", int64(1000), int64(5000)},
+		},
+		{
+			name:      "select_sandbox_relay_recorded_deltas",
+			query:     sqlSelectSandboxRelayRecordedDeltas,
+			args:      []any{"sbx-1", "relay_bytes", "relay_report", int64(1000)},
+			wantSub:   []string{"SELECT delta FROM metering_ledger WHERE sandbox_id=? AND metric_kind=? AND source=? AND recorded_at>?"},
+			forbidSub: []string{"$1", "$2", "$3", "$4"},
+			wantArgs:  []any{"sbx-1", "relay_bytes", "relay_report", int64(1000)},
 		},
 		{
 			name:      "dynamic_aggregate_query",

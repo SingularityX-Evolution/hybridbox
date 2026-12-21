@@ -1,6 +1,8 @@
 package control
 
 import (
+	"bytes"
+	"encoding/json"
 	"math"
 	"net/http"
 	"testing"
@@ -81,14 +83,30 @@ func TestMeteringRelayReportsAuthAndIdempotency(t *testing.T) {
 		t.Fatalf("unexpected authoritative relay entry: %+v", entry)
 	}
 
-	// Same ReportID with conflicting byte count must return 409.
-	conflict := report
-	conflict.BytesUp += 100
-	if status, _ := f.request(f.client, f.s.cfg.RelayReportSecret, "POST", "/v1/metering/relay-reports", "", conflict); status != 409 {
-		t.Fatalf("conflicting report status=%d want 409", status)
+	// Same ReportID with conflicting byte count OR modified WindowStart/WindowEnd must return 409.
+	for name, conflict := range map[string]protocol.RelayUsageReport{
+		"bytes": func() protocol.RelayUsageReport {
+			c := report
+			c.BytesUp += 100
+			return c
+		}(),
+		"window_start": func() protocol.RelayUsageReport {
+			c := report
+			c.WindowStart = report.WindowStart.Add(-time.Second)
+			return c
+		}(),
+		"window_end": func() protocol.RelayUsageReport {
+			c := report
+			c.WindowEnd = report.WindowEnd.Add(-time.Second)
+			return c
+		}(),
+	} {
+		if status, body := f.request(f.client, f.s.cfg.RelayReportSecret, "POST", "/v1/metering/relay-reports", "", conflict); status != 409 {
+			t.Fatalf("conflicting report (%s) status=%d want 409 body=%s", name, status, body)
+		}
 	}
 
-	// Reject unknown sandbox (404), negative bytes (400), oversized bytes (400), overflow (400), and invalid window (400).
+	// Reject unknown sandbox (404), negative bytes (400), oversized bytes (400), overflow (400), and invalid windows (400).
 	unknown := report
 	unknown.ReportID = "rep-unknown"
 	unknown.SandboxID = "sbx-missing"
@@ -103,36 +121,40 @@ func TestMeteringRelayReportsAuthAndIdempotency(t *testing.T) {
 		"overflow":        {ReportID: "rep-ovf", RelayID: "r1", SandboxID: op.SandboxID, BytesUp: math.MaxInt64, BytesDown: 1, WindowStart: now.Add(-time.Minute), WindowEnd: now},
 		"missing_window":  {ReportID: "rep-nowin", RelayID: "r1", SandboxID: op.SandboxID, BytesUp: 10},
 		"epoch_zero":      {ReportID: "rep-ep0", RelayID: "r1", SandboxID: op.SandboxID, BytesUp: 10, WindowStart: time.UnixMilli(0).UTC(), WindowEnd: now},
+		"zero_duration":   {ReportID: "rep-zdur", RelayID: "r1", SandboxID: op.SandboxID, BytesUp: 10, WindowStart: now.Add(-time.Minute), WindowEnd: now.Add(-time.Minute)},
+		"sub_ms_duration": {ReportID: "rep-subms", RelayID: "r1", SandboxID: op.SandboxID, BytesUp: 10, WindowStart: now.Add(-time.Minute), WindowEnd: now.Add(-time.Minute + 500*time.Microsecond)},
 		"bad_window":      {ReportID: "rep-win", RelayID: "r1", SandboxID: op.SandboxID, BytesUp: 10, WindowStart: now, WindowEnd: now.Add(-time.Second)},
 		"long_win":        {ReportID: "rep-lng", RelayID: "r1", SandboxID: op.SandboxID, BytesUp: 10, WindowStart: now.Add(-48 * time.Hour), WindowEnd: now},
-		"future_skew_win": {ReportID: "rep-fut", RelayID: "r1", SandboxID: op.SandboxID, BytesUp: 10, WindowStart: now, WindowEnd: now.Add(10 * time.Minute)},
+		"future_1s_win":   {ReportID: "rep-fut1s", RelayID: "r1", SandboxID: op.SandboxID, BytesUp: 10, WindowStart: now.Add(-time.Minute), WindowEnd: now.Add(time.Second)},
+		"stale_lookback":  {ReportID: "rep-stale", RelayID: "r1", SandboxID: op.SandboxID, BytesUp: 10, WindowStart: now.Add(-25 * time.Hour), WindowEnd: now.Add(-24 * time.Hour)},
 	} {
 		if status, body := f.request(f.client, f.s.cfg.RelayReportSecret, "POST", "/v1/metering/relay-reports", "", bad); status != 400 {
 			t.Fatalf("%s: status=%d want 400 body=%s", name, status, body)
 		}
 	}
 
-	// Cumulative per-sandbox window cap blocks split-report bypass across distinct ReportIDs.
+	// Cumulative per-sandbox 24h cap blocks BOTH sequential AND out-of-order split-report bypasses.
 	const sixtyGiB int64 = 60 << 30
 	const fiftyGiB int64 = 50 << 30
-	split1 := protocol.RelayUsageReport{
-		ReportID: "rep-split-1", RelayID: "relay-edge-1", SandboxID: op.SandboxID,
-		BytesUp: sixtyGiB, WindowStart: now.Add(-2 * time.Minute), WindowEnd: now.Add(-time.Minute),
+	// Report newer window first: [now-1m, now] for 60 GiB.
+	splitNewer := protocol.RelayUsageReport{
+		ReportID: "rep-split-newer", RelayID: "relay-edge-1", SandboxID: op.SandboxID,
+		BytesUp: sixtyGiB, WindowStart: now.Add(-time.Minute), WindowEnd: now,
 	}
-	if status, body := f.request(f.client, f.s.cfg.RelayReportSecret, "POST", "/v1/metering/relay-reports", "", split1); status != 201 {
-		t.Fatalf("split1 status=%d body=%s", status, body)
+	if status, body := f.request(f.client, f.s.cfg.RelayReportSecret, "POST", "/v1/metering/relay-reports", "", splitNewer); status != 201 {
+		t.Fatalf("splitNewer status=%d body=%s", status, body)
 	}
-	// Replay split1 still succeeds idempotently (200) without tripping the cumulative cap.
-	if status, body := f.request(f.client, f.s.cfg.RelayReportSecret, "POST", "/v1/metering/relay-reports", "", split1); status != 200 {
-		t.Fatalf("split1 replay status=%d body=%s", status, body)
+	// Replay splitNewer still succeeds idempotently (200) without tripping the cumulative cap.
+	if status, body := f.request(f.client, f.s.cfg.RelayReportSecret, "POST", "/v1/metering/relay-reports", "", splitNewer); status != 200 {
+		t.Fatalf("splitNewer replay status=%d body=%s", status, body)
 	}
-	// Second distinct report pushing cumulative bytes > 100 GiB in the same window MUST fail with 400.
-	split2 := protocol.RelayUsageReport{
-		ReportID: "rep-split-2", RelayID: "relay-edge-1", SandboxID: op.SandboxID,
-		BytesUp: fiftyGiB, WindowStart: now.Add(-time.Minute), WindowEnd: now,
+	// Out-of-order earlier window with a gap: [now-61m, now-60m] for 50 GiB MUST be blocked (60+50 > 100 GiB within 24h)!
+	splitOlderGap := protocol.RelayUsageReport{
+		ReportID: "rep-split-older-gap", RelayID: "relay-edge-1", SandboxID: op.SandboxID,
+		BytesUp: fiftyGiB, WindowStart: now.Add(-61 * time.Minute), WindowEnd: now.Add(-60 * time.Minute),
 	}
-	if status, body := f.request(f.client, f.s.cfg.RelayReportSecret, "POST", "/v1/metering/relay-reports", "", split2); status != 400 {
-		t.Fatalf("split2 bypass status=%d want 400 body=%s", status, body)
+	if status, body := f.request(f.client, f.s.cfg.RelayReportSecret, "POST", "/v1/metering/relay-reports", "", splitOlderGap); status != 400 {
+		t.Fatalf("out-of-order split bypass status=%d want 400 body=%s", status, body)
 	}
 }
 
@@ -440,5 +462,89 @@ func TestMeteringOrgScopeIsolation(t *testing.T) {
 	// Non-owner rejected.
 	if st, _ := f.request(f.client, f.bob, "GET", "/v1/metering/summary?scope=org&scope_id=org-shared", "", nil); st != 403 {
 		t.Fatalf("operator org status=%d want 403", st)
+	}
+}
+
+func TestMeteringCrossProjectOrgBalanceIsolationAndHeadroom(t *testing.T) {
+	f := newFixture(t, "operator")
+	f.s.tenant = orgAwareTenant{tenantAuthorizer: twoProjects{f.s.tenant}, orgID: "org-shared"}
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// Push project "poc" right up to the safe adjustment headroom (MaxInt64/4).
+	if err := f.s.tx(func(tx *storeTx) error {
+		return applyBalanceDelta(tx, "project", "poc", protocol.MetricVCPUSeconds, maxAdjustmentAccumulatedAbs-100, 0)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.tx(func(tx *storeTx) error {
+		return applyBalanceDelta(tx, "org", orgProjectBalanceScopeID("org-shared", "poc"), protocol.MetricVCPUSeconds, maxAdjustmentAccumulatedAbs-100, 0)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Owner of "poc" (alice) tries to push an adjustment past safe headroom via HTTP API: rejected with 409!
+	rawBody, err := json.Marshal(map[string]any{
+		"idempotency_key": "adj-poc-headroom-1",
+		"subject":         "alice",
+		"metric_kind":     "vcpu_seconds",
+		"delta":           200,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpReq, err := http.NewRequest("POST", f.http.URL+"/v1/metering/adjustments", bytes.NewReader(rawBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+f.alice)
+	httpReq.Header.Set("X-HBX-Project", "poc")
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp, err := f.client.Do(httpReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 409 {
+		t.Fatalf("adjustment past safe headroom status=%d want 409", resp.StatusCode)
+	}
+
+	// Even with "poc" at maxAdjustmentAccumulatedAbs, normal settlement & revocation on BOTH "secondary" (same org!) AND "poc" succeed 100%.
+	for _, proj := range []struct {
+		project, subject, sbx string
+	}{
+		{"secondary", "bob", "sbx-sec-1"},
+		{"poc", "alice", "sbx-poc-1"},
+	} {
+		b := protocol.Sandbox{
+			ID:         proj.sbx,
+			OrgID:      "org-shared",
+			Project:    proj.project,
+			Owner:      proj.subject,
+			NodeID:     "node-1",
+			Generation: 1,
+			BootID:     "boot-1",
+			Desired:    "running",
+			Observed:   "running",
+			Readiness:  "ready",
+			Resources:  protocol.Resources{VCPU: 4, MemoryMiB: 2048},
+		}
+		if err := f.s.tx(func(tx *storeTx) error {
+			if err := f.s.metering.OnSandboxWindowOpen(tx, b, now); err != nil {
+				return err
+			}
+			if err := f.s.metering.OnSandboxWindowTick(tx, b, now.Add(60*time.Second)); err != nil {
+				return err
+			}
+			return f.s.metering.OnSandboxWindowClose(tx, b, "AccessRevoked", now.Add(120*time.Second))
+		}); err != nil {
+			t.Fatalf("project %s settlement/revocation blocked: %v", proj.project, err)
+		}
+	}
+
+	// Confirm project "secondary" org summary reflects strictly secondary's 480 vCPU-s (4 vCPU * 120s), untouched by "poc".
+	status, body := f.request(f.client, f.bob, "GET", "/v1/metering/summary?scope=org&scope_id=org-shared", "", nil)
+	secOrg := decode[protocol.MeteringSummary](t, status, body, 200)
+	if secOrg.CPUSeconds != 480 {
+		t.Fatalf("secondary org balance contaminated by poc: %+v", secOrg)
 	}
 }

@@ -1,7 +1,9 @@
 package control
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -17,12 +19,13 @@ const (
 	fixedPointScale        uint64 = 10000
 	maxRelayBytesPerWindow int64  = 100 << 30
 	maxRelayWindowDuration        = 24 * time.Hour
-	maxRelayFutureSkew            = 5 * time.Minute
 
 	maxAdjustmentVCPUSeconds      int64 = 100_000_000_000
 	maxAdjustmentMemoryMiBSeconds int64 = 1_000_000_000_000_000
 	maxAdjustmentGPUSeconds       int64 = 100_000_000_000
 	maxAdjustmentRelayBytes       int64 = 1000 << 40
+	// Reserve 75% of int64 range so repeated adjustments can never block normal runtime settlement or revocation.
+	maxAdjustmentAccumulatedAbs int64 = math.MaxInt64 / 4
 )
 
 // Fixed SQL statements shared across SQLite, PostgreSQL, and MySQL (via mysqlStatement).
@@ -49,10 +52,15 @@ const (
 
 	sqlSelectSandboxLedgerSubjects = `SELECT DISTINCT subject FROM metering_ledger WHERE project_id=$1 AND sandbox_id=$2`
 
-	sqlSelectSandboxRelayWindowDeltas = `SELECT delta FROM metering_ledger WHERE sandbox_id=$1 AND metric_kind=$2 AND source=$3 AND window_end>=$4 AND window_start<=$5`
+	sqlSelectSandboxRelayWindowDeltas = `SELECT delta FROM metering_ledger WHERE sandbox_id=$1 AND metric_kind=$2 AND source=$3 AND window_end>$4 AND window_start<$5`
+
+	sqlSelectSandboxRelayRecordedDeltas = `SELECT delta FROM metering_ledger WHERE sandbox_id=$1 AND metric_kind=$2 AND source=$3 AND recorded_at>$4`
 )
 
-var errMeteringOverflow = errors.New("metering integer overflow")
+var (
+	errMeteringOverflow        = errors.New("metering integer overflow")
+	errMeteringAdjustmentBound = errors.New("metering adjustment exceeds safe balance headroom")
+)
 
 type metricTotals struct {
 	vcpuSeconds      int64
@@ -102,11 +110,27 @@ func maxAdjustmentAbsDelta(kind protocol.MetricKind) int64 {
 	}
 }
 
-func userBalanceScopeID(projectID, subject string) string {
-	if projectID == "" || subject == "" {
+func encodedScopeKey(prefix, first, second string) string {
+	if first == "" || second == "" {
 		return ""
 	}
-	return projectID + "/" + subject
+	h := sha256.New()
+	_, _ = h.Write([]byte(first))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(second))
+	return prefix + ":" + hex.EncodeToString(h.Sum(nil))
+}
+
+// userBalanceScopeID encodes (project_id, subject) into a constant 67-byte unambiguous key
+// so balances remain strictly project-isolated and never exceed MySQL VARBINARY(1024).
+func userBalanceScopeID(projectID, subject string) string {
+	return encodedScopeKey("pu", projectID, subject)
+}
+
+// orgProjectBalanceScopeID isolates organization balance rows per project so one project
+// can never overflow or interfere with another project's settlement in the same organization.
+func orgProjectBalanceScopeID(orgID, projectID string) string {
+	return encodedScopeKey("op", orgID, projectID)
 }
 
 func validMeteringScope(scope string) bool {
@@ -272,31 +296,42 @@ func appendMeteringEntry(tx *storeTx, entry protocol.MeteringLedgerEntry) (proto
 		return protocol.MeteringLedgerEntry{}, false, fmt.Errorf("unexpected metering ledger rows affected: %d", affected)
 	}
 	scopes := []struct{ kind, id string }{
-		{"org", entry.OrgID},
+		{"org", orgProjectBalanceScopeID(entry.OrgID, entry.ProjectID)},
 		{"project", entry.ProjectID},
 		{"user", userBalanceScopeID(entry.ProjectID, entry.Subject)},
 		{"sandbox", entry.SandboxID},
+	}
+	var maxAbs uint64
+	if entry.Source == "adjustment" {
+		maxAbs = uint64(maxAdjustmentAccumulatedAbs)
 	}
 	for _, sc := range scopes {
 		if sc.id == "" {
 			continue
 		}
-		if err := applyBalanceDelta(tx, sc.kind, sc.id, entry.MetricKind, entry.Delta); err != nil {
+		if err := applyBalanceDelta(tx, sc.kind, sc.id, entry.MetricKind, entry.Delta, maxAbs); err != nil {
 			return protocol.MeteringLedgerEntry{}, false, err
 		}
 	}
 	return entry, true, nil
 }
 
-func applyBalanceDelta(tx *storeTx, scopeKind, scopeID string, kind protocol.MetricKind, delta int64) error {
+func applyBalanceDelta(tx *storeTx, scopeKind, scopeID string, kind protocol.MetricKind, delta int64, maxAbs uint64) error {
 	var current int64
 	err := tx.QueryRow(sqlSelectBalance, scopeKind, scopeID, string(kind)).Scan(&current)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
+	next := delta
 	if err == nil {
-		if _, err := checkedAddInt64(current, delta); err != nil {
+		next, err = checkedAddInt64(current, delta)
+		if err != nil {
 			return err
+		}
+	}
+	if maxAbs > 0 {
+		if mag, _ := absUint64(next); mag > maxAbs {
+			return errMeteringAdjustmentBound
 		}
 	}
 	_, err = tx.Exec(sqlUpsertMeteringBalance, scopeKind, scopeID, string(kind), delta)

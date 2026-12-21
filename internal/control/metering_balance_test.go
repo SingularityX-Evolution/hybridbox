@@ -110,7 +110,7 @@ func TestMeteringBalancesScopesNegativeAndOverflow(t *testing.T) {
 	}
 
 	for _, sc := range []struct{ kind, id string }{
-		{"org", "org-alpha"},
+		{"org", orgProjectBalanceScopeID("org-alpha", "poc")},
 		{"project", "poc"},
 		{"user", userBalanceScopeID("poc", "bob")},
 		{"sandbox", "sbx-1"},
@@ -123,10 +123,23 @@ func TestMeteringBalancesScopesNegativeAndOverflow(t *testing.T) {
 			t.Fatalf("%s/%s: got %d want 1800", sc.kind, sc.id, totals.vcpuSeconds)
 		}
 	}
-	// Bare subject must NOT receive a cross-project balance row.
-	bareTotals, err := readScopeBalances(f.s.store.db, "user", "bob")
-	if err != nil || bareTotals.vcpuSeconds != 0 {
-		t.Fatalf("bare user scope polluted: %+v err=%v", bareTotals, err)
+	// Bare subject and bare org_id must NOT receive cross-project shared balance rows.
+	for _, bare := range []struct{ kind, id string }{{"user", "bob"}, {"org", "org-alpha"}} {
+		bareTotals, err := readScopeBalances(f.s.store.db, bare.kind, bare.id)
+		if err != nil || bareTotals.vcpuSeconds != 0 {
+			t.Fatalf("bare %s/%s scope polluted: %+v err=%v", bare.kind, bare.id, bareTotals, err)
+		}
+	}
+	// Verify fixed-length unambiguous encoding properties (constant 67 bytes, null-delimited).
+	longUserKey := userBalanceScopeID("poc", strings.Repeat("u", 2000))
+	if len(longUserKey) != 67 || !strings.HasPrefix(longUserKey, "pu:") {
+		t.Fatalf("unexpected encoded user key length/prefix: %d %q", len(longUserKey), longUserKey)
+	}
+	if userBalanceScopeID("a/b", "c") == userBalanceScopeID("a", "b/c") {
+		t.Fatal("user scope key encoding is ambiguous across slash boundaries")
+	}
+	if orgProjectBalanceScopeID("org-alpha", "poc") == orgProjectBalanceScopeID("org-alpha", "secondary") {
+		t.Fatal("org scope key encoding collided across projects")
 	}
 
 	// Apply a negative reversal larger than prior balance to verify negative balance support.
@@ -154,11 +167,26 @@ func TestMeteringBalancesScopesNegativeAndOverflow(t *testing.T) {
 		t.Fatalf("unexpected negative summary: %+v", summary)
 	}
 
+	// Verify adjustment headroom cap rolls back cleanly.
+	overHeadroom := rev
+	overHeadroom.EntryID = ""
+	overHeadroom.IdempotencyKey = "test:scope-headroom-1"
+	overHeadroom.Delta = -maxAdjustmentAccumulatedAbs
+	overHeadroom.Source = "adjustment"
+	err = f.s.tx(func(tx *storeTx) error {
+		_, _, err := appendMeteringEntry(tx, overHeadroom)
+		return err
+	})
+	if !errors.Is(err, errMeteringAdjustmentBound) {
+		t.Fatalf("expected adjustment headroom error, got %v", err)
+	}
+
 	// Verify int64 overflow rolls back both ledger and balance writes atomically.
 	huge := rev
 	huge.EntryID = ""
 	huge.IdempotencyKey = "test:scope-overflow-1"
 	huge.Delta = math.MinInt64
+	huge.Source = "window_tick"
 	err = f.s.tx(func(tx *storeTx) error {
 		_, _, err := appendMeteringEntry(tx, huge)
 		return err

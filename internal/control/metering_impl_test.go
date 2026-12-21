@@ -1,7 +1,13 @@
 package control
 
 import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"io"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -288,5 +294,60 @@ func TestMeteringUpgradedReadySandboxBackfillWindow(t *testing.T) {
 	}
 	if totals.vcpuSeconds != 120 || totals.memoryMiBSeconds != 122880 {
 		t.Fatalf("backfilled tick totals mismatch: %+v", totals)
+	}
+}
+
+type windowInsertProbe struct {
+	affected int64
+}
+
+type windowProbeConnector struct{ state *windowInsertProbe }
+
+func (c windowProbeConnector) Connect(context.Context) (driver.Conn, error) {
+	return &windowProbeConn{state: c.state}, nil
+}
+func (c windowProbeConnector) Driver() driver.Driver { return windowProbeDriver{c.state} }
+
+type windowProbeDriver struct{ state *windowInsertProbe }
+
+func (d windowProbeDriver) Open(string) (driver.Conn, error) {
+	return &windowProbeConn{state: d.state}, nil
+}
+
+type windowProbeConn struct{ state *windowInsertProbe }
+
+func (*windowProbeConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
+func (*windowProbeConn) Close() error                        { return nil }
+func (*windowProbeConn) Begin() (driver.Tx, error)           { return meteringProbeTx{}, nil }
+func (c *windowProbeConn) ExecContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Result, error) {
+	if strings.Contains(q, "INTO metering_windows") {
+		return driver.RowsAffected(c.state.affected), nil
+	}
+	return driver.RowsAffected(1), nil
+}
+func (*windowProbeConn) QueryContext(_ context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
+	// Always returns zero rows so business-key lookup after RowsAffected==0 fails confirmation.
+	return &windowEmptyRows{}, nil
+}
+
+type windowEmptyRows struct{}
+
+func (*windowEmptyRows) Columns() []string         { return make([]string, 14) }
+func (*windowEmptyRows) Close() error              { return nil }
+func (*windowEmptyRows) Next([]driver.Value) error { return io.EOF }
+
+func TestMeteringWindowOpenZeroRowsWithoutBusinessKeyFails(t *testing.T) {
+	pool := sql.OpenDB(windowProbeConnector{&windowInsertProbe{affected: 0}})
+	defer pool.Close()
+	db := &storeDB{pool: pool}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	m := &ledgerMetering{s: &Server{cfg: Config{Project: "poc"}, now: time.Now}}
+	b := protocol.Sandbox{ID: "sbx-collision", Project: "poc", Owner: "alice", Generation: 1, BootID: "boot-1", Resources: protocol.Resources{VCPU: 2, MemoryMiB: 1024}}
+	if err := m.OnSandboxWindowOpen(tx, b, time.Now().UTC()); err == nil {
+		t.Fatal("expected error when RowsAffected==0 without matching (sandbox_id, generation, boot_id) row")
 	}
 }

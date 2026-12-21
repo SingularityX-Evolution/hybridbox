@@ -215,10 +215,13 @@ func (m *ledgerMetering) handleSummary(w http.ResponseWriter, r *http.Request, a
 	}
 
 	var totals metricTotals
-	if from.IsZero() && to.IsZero() && (scope == "project" || scope == "sandbox" || scope == "user") {
+	if from.IsZero() && to.IsZero() {
 		balanceKey := scopeID
-		if scope == "user" {
+		switch scope {
+		case "user":
 			balanceKey = userBalanceScopeID(a.project, scopeID)
+		case "org":
+			balanceKey = orgProjectBalanceScopeID(a.orgID, a.project)
 		}
 		totals, err = readScopeBalances(m.s.store.db, scope, balanceKey)
 		if err != nil {
@@ -463,7 +466,7 @@ func (m *ledgerMetering) handleAdjustment(w http.ResponseWriter, r *http.Request
 	if subject == "" {
 		subject = a.subject
 	}
-	if len(subject) > 900 || len(userBalanceScopeID(a.project, subject)) > 1024 || strings.ContainsAny(subject, "\r\n\x00") {
+	if len(subject) > 1024 || strings.ContainsAny(subject, "\r\n\x00") {
 		return fail(400, "invalid_request", "invalid subject")
 	}
 	memberRole, err := m.s.tenant.MemberRole(m.s.store.db, a.project, subject)
@@ -507,8 +510,8 @@ func (m *ledgerMetering) handleAdjustment(w http.ResponseWriter, r *http.Request
 		var err error
 		stored, inserted, err = appendMeteringEntry(tx, candidate)
 		if err != nil {
-			if errors.Is(err, errMeteringOverflow) {
-				return fail(409, "overflow", "adjustment overflows accumulated balance")
+			if errors.Is(err, errMeteringOverflow) || errors.Is(err, errMeteringAdjustmentBound) {
+				return fail(409, "overflow", "adjustment exceeds safe balance headroom")
 			}
 			return err
 		}
@@ -568,17 +571,24 @@ func (m *ledgerMetering) handleRelayReport(w http.ResponseWriter, r *http.Reques
 		return fail(400, "invalid_request", "window_start and window_end are required")
 	}
 	winStart, winEnd := req.WindowStart.UTC(), req.WindowEnd.UTC()
-	if winStart.UnixMilli() <= 0 || winEnd.UnixMilli() <= 0 {
+	nowMS := now.UnixMilli()
+	winStartMS := winStart.UnixMilli()
+	winEndMS := winEnd.UnixMilli()
+	maxWindowMS := int64(maxRelayWindowDuration / time.Millisecond)
+	if winStartMS <= 0 || winEndMS <= 0 {
 		return fail(400, "invalid_request", "positive window_start and window_end required")
 	}
-	if winEnd.Before(winStart) {
-		return fail(400, "invalid_request", "window_end must not precede window_start")
+	if winStartMS >= winEndMS {
+		return fail(400, "invalid_request", "window_end must strictly follow window_start")
 	}
-	if winEnd.Sub(winStart) > maxRelayWindowDuration {
+	if winEndMS > nowMS {
+		return fail(400, "invalid_request", "window_end must not be in the future")
+	}
+	if winEndMS-winStartMS > maxWindowMS {
 		return fail(400, "invalid_request", "relay report window exceeds maximum duration")
 	}
-	if winEnd.After(now.Add(maxRelayFutureSkew)) {
-		return fail(400, "invalid_request", "window_end exceeds allowed clock skew")
+	if winStartMS < nowMS-maxWindowMS {
+		return fail(400, "invalid_request", "window_start exceeds maximum lookback window")
 	}
 
 	b, err := get[protocol.Sandbox](m.s.store.db, "sandbox", req.SandboxID)
@@ -599,10 +609,17 @@ func (m *ledgerMetering) handleRelayReport(w http.ResponseWriter, r *http.Reques
 		NodeID:         b.NodeID,
 		MetricKind:     protocol.MetricRelayBytes,
 		Delta:          totalBytes,
-		WindowStart:    winStart,
-		WindowEnd:      winEnd,
+		WindowStart:    time.UnixMilli(winStartMS).UTC(),
+		WindowEnd:      time.UnixMilli(winEndMS).UTC(),
 		Source:         "relay_report",
 		RecordedAt:     now,
+	}
+
+	relayMatches := func(existing, want protocol.MeteringLedgerEntry) bool {
+		return existing.SandboxID == want.SandboxID &&
+			existing.Delta == want.Delta &&
+			existing.WindowStart.UnixMilli() == want.WindowStart.UnixMilli() &&
+			existing.WindowEnd.UnixMilli() == want.WindowEnd.UnixMilli()
 	}
 
 	var stored protocol.MeteringLedgerEntry
@@ -613,41 +630,20 @@ func (m *ledgerMetering) handleRelayReport(w http.ResponseWriter, r *http.Reques
 			return err
 		}
 		if found {
-			if existing.SandboxID != candidate.SandboxID || existing.Delta != candidate.Delta {
+			if !relayMatches(existing, candidate) {
 				return fail(409, "idempotency_conflict", "report_id was used for a different relay usage report")
 			}
 			stored, inserted = existing, false
 			return nil
 		}
-		// Enforce cumulative relay byte cap across overlapping / rolling 24h windows for this sandbox.
-		winEndMS := winEnd.UnixMilli()
-		winFloorMS := winEnd.Add(-maxRelayWindowDuration).UnixMilli()
-		if winStart.UnixMilli() < winFloorMS {
-			winFloorMS = winStart.UnixMilli()
-		}
-		rows, err := tx.Query(sqlSelectSandboxRelayWindowDeltas, b.ID, string(protocol.MetricRelayBytes), "relay_report", winFloorMS, winEndMS)
-		if err != nil {
+		// Enforce bidirectional 24h window cap (blocks out-of-order reports) AND authoritative 24h receive cap.
+		if err := checkRelayCumulativeCap(tx, sqlSelectSandboxRelayWindowDeltas, totalBytes,
+			b.ID, string(protocol.MetricRelayBytes), "relay_report", winStartMS-maxWindowMS, winEndMS+maxWindowMS); err != nil {
 			return err
 		}
-		var cumulative int64
-		for rows.Next() {
-			var prev int64
-			if err := rows.Scan(&prev); err != nil {
-				_ = rows.Close()
-				return err
-			}
-			cumulative, err = checkedAddInt64(cumulative, prev)
-			if err != nil {
-				_ = rows.Close()
-				return fail(400, "invalid_request", "cumulative relay bytes for sandbox window exceed limit")
-			}
-		}
-		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		if err := checkRelayCumulativeCap(tx, sqlSelectSandboxRelayRecordedDeltas, totalBytes,
+			b.ID, string(protocol.MetricRelayBytes), "relay_report", nowMS-maxWindowMS); err != nil {
 			return err
-		}
-		projected, err := checkedAddInt64(cumulative, totalBytes)
-		if err != nil || projected > maxRelayBytesPerWindow {
-			return fail(400, "invalid_request", "cumulative relay bytes for sandbox window exceed limit")
 		}
 		stored, inserted, err = appendMeteringEntry(tx, candidate)
 		if err != nil {
@@ -656,10 +652,8 @@ func (m *ledgerMetering) handleRelayReport(w http.ResponseWriter, r *http.Reques
 			}
 			return err
 		}
-		if !inserted {
-			if stored.SandboxID != candidate.SandboxID || stored.Delta != candidate.Delta {
-				return fail(409, "idempotency_conflict", "report_id was used for a different relay usage report")
-			}
+		if !inserted && !relayMatches(stored, candidate) {
+			return fail(409, "idempotency_conflict", "report_id was used for a different relay usage report")
 		}
 		return nil
 	})
@@ -671,5 +665,33 @@ func (m *ledgerMetering) handleRelayReport(w http.ResponseWriter, r *http.Reques
 		status = http.StatusOK
 	}
 	write(w, status, map[string]any{"accepted": true, "duplicate": !inserted, "entry": stored})
+	return nil
+}
+
+func checkRelayCumulativeCap(tx *storeTx, query string, incoming int64, args ...any) error {
+	rows, err := tx.Query(query, args...)
+	if err != nil {
+		return err
+	}
+	var cumulative int64
+	for rows.Next() {
+		var prev int64
+		if err := rows.Scan(&prev); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		cumulative, err = checkedAddInt64(cumulative, prev)
+		if err != nil {
+			_ = rows.Close()
+			return fail(400, "invalid_request", "cumulative relay bytes for sandbox window exceed limit")
+		}
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	projected, err := checkedAddInt64(cumulative, incoming)
+	if err != nil || projected > maxRelayBytesPerWindow {
+		return fail(400, "invalid_request", "cumulative relay bytes for sandbox window exceed limit")
+	}
 	return nil
 }
