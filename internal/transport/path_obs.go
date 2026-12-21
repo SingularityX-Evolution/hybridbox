@@ -2,9 +2,12 @@ package transport
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"math"
 	"net"
+	"net/netip"
 	"regexp"
 	"strings"
 	"sync"
@@ -15,6 +18,7 @@ import (
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/stun"
 	"tailscale.com/tailcfg"
+	"tailscale.com/types/key"
 )
 
 const (
@@ -29,11 +33,17 @@ const (
 	FallbackReasonPingTimeout  = "ping_timeout"
 	FallbackReasonPingFailed   = "ping_failed"
 
-	defaultSTUNProbeTimeout = 2 * time.Second
-	defaultPathPingTimeout  = 3 * time.Second
+	defaultSTUNProbeTimeout   = 2 * time.Second
+	defaultPathPingTimeout    = 3 * time.Second
+	defaultPeerActivityWindow = 3 * time.Minute
 )
 
 var (
+	// ErrForceDERPOnlyUnsupported is returned fail-closed when a caller requests
+	// ForceDERPOnly on tailcat@v0.7.0, which lacks a per-instance primitive to
+	// disable local-candidate direct UDP connections.
+	ErrForceDERPOnlyUnsupported = errors.New("force_derp_only is unsupported: tailcat@v0.7.0 lacks a per-instance primitive to disable direct local-candidate UDP")
+
 	// Sanitized typed errors returned by ProbeSTUN; they never include IPv4/IPv6
 	// literals, hostnames, ports, or raw socket error text.
 	ErrSTUNDisabled   = errors.New(FallbackReasonSTUNDisabled)
@@ -45,7 +55,8 @@ var (
 	nodeKeyPattern         = regexp.MustCompile(`nodekey:[0-9a-fA-F]+`)
 	pskParamPattern        = regexp.MustCompile(`(?i)(psk|preshared[_-]?key)=[^\s&"'<>]+`)
 	ipv4PortPattern        = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b`)
-	ipv6BracketPortPattern = regexp.MustCompile(`\[[0-9a-fA-F:]+\](?::\d{1,5})?`)
+	ipv6BracketPortPattern = regexp.MustCompile(`\[[0-9a-fA-F:]+(?:%[a-zA-Z0-9._-]+)?\](?::\d{1,5})?`)
+	ipv6CandidatePattern   = regexp.MustCompile(`[0-9a-fA-F:.]{2,}(?:%[a-zA-Z0-9._-]+)?`)
 )
 
 // IsAllowedFallbackReason reports whether reason is in the strict public
@@ -80,7 +91,8 @@ func SanitizeFallbackReason(reason string) string {
 }
 
 // RedactTransportDiagnostic removes tailcat URIs, PSK parameters, node keys,
-// and IP:port candidates from diagnostic text before logging or reporting.
+// IPv4/IPv6 endpoints (including bare IPv6 and zone-scoped IPv6 such as
+// fe80::1%en0) from diagnostic text before logging or reporting.
 func RedactTransportDiagnostic(msg string) string {
 	if msg == "" {
 		return ""
@@ -89,6 +101,15 @@ func RedactTransportDiagnostic(msg string) string {
 	msg = pskParamPattern.ReplaceAllString(msg, "$1=[redacted]")
 	msg = nodeKeyPattern.ReplaceAllString(msg, "nodekey:[redacted]")
 	msg = ipv6BracketPortPattern.ReplaceAllString(msg, "[redacted-endpoint]")
+	msg = ipv6CandidatePattern.ReplaceAllStringFunc(msg, func(token string) string {
+		if strings.Count(token, ":") < 2 {
+			return token
+		}
+		if addr, err := netip.ParseAddr(token); err == nil && addr.Is6() {
+			return "[redacted-endpoint]"
+		}
+		return token
+	})
 	msg = ipv4PortPattern.ReplaceAllString(msg, "[redacted-endpoint]")
 	return msg
 }
@@ -143,7 +164,7 @@ func RegionIDOf(region *tailcfg.DERPRegion) int {
 }
 
 // StripAddressSTUN rewrites any embedded DERP regions inside a tailcat address
-// to disable STUN (STUNPort: -1) for explicit DERP-only fallback mode.
+// to disable STUN (STUNPort: -1) for explicit STUN-disabled mode.
 func StripAddressSTUN(address string) (string, error) {
 	ci, err := tailcat.ParseAddr(tailcat.Addr(address))
 	if err != nil {
@@ -178,8 +199,8 @@ func addressRegionMeta(address string) (stunEnabled bool, regionID int, embedded
 }
 
 // PathObserver tracks sanitized transport path state (P2P direct vs DERP relay)
-// and fallback reasons based strictly on observed runtime evidence, without
-// ever retaining peer addresses, PSKs, or secrets.
+// and fallback reasons based strictly on fresh observed runtime evidence,
+// without ever retaining peer addresses, PSKs, or secrets.
 type PathObserver struct {
 	mu                 sync.Mutex
 	stunEnabled        bool
@@ -187,6 +208,10 @@ type PathObserver struct {
 	derpRegionID       int
 	lastFallbackReason string
 	status             protocol.TransportPathStatus
+	lastSTUNRTTMillis  int64
+	lastSTUNObservedAt time.Time
+	peerTraffic        map[key.NodePublic][2]int64
+	activityWindow     time.Duration
 	now                func() time.Time
 }
 
@@ -203,6 +228,8 @@ func NewPathObserver(stunEnabled bool, derpRegionID int) *PathObserver {
 		stunEnabled:        stunEnabled,
 		derpRegionID:       derpRegionID,
 		lastFallbackReason: reason,
+		peerTraffic:        make(map[key.NodePublic][2]int64),
+		activityWindow:     defaultPeerActivityWindow,
 		now:                time.Now,
 		status: protocol.TransportPathStatus{
 			Kind:           protocol.TransportPathUnknown,
@@ -216,8 +243,8 @@ func NewPathObserver(stunEnabled bool, derpRegionID int) *PathObserver {
 }
 
 // SetForceDERP records that the caller requested DERP-only STUN-disabled mode.
-// It updates STUNEnabled and fallback preference without fabricating a
-// derp_relay observation when direct or unknown evidence is present.
+// It never fabricates a derp_relay observation when direct or unknown evidence
+// is present.
 func (o *PathObserver) SetForceDERP(force bool) {
 	if o == nil {
 		return
@@ -273,33 +300,42 @@ func (o *PathObserver) SetDERPRegionID(regionID int) {
 	o.status.DERPRegionID = regionID
 }
 
-// RecordSTUNProbe updates observer state from a UDP STUN reachability check.
-// On timeout or UDP block, it records a safe allowlisted fallback code without
-// interrupting DERP connectivity or exposing raw network errors.
+// LastSTUNProbe returns the latest STUN server probe RTT (ms) and timestamp,
+// kept separate from direct peer path RTT and ObservedAt.
+func (o *PathObserver) LastSTUNProbe() (rttMillis int64, observedAt time.Time) {
+	if o == nil {
+		return 0, time.Time{}
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.lastSTUNRTTMillis, o.lastSTUNObservedAt
+}
+
+// RecordSTUNProbe updates STUN reachability state separately from direct path
+// RTT/timestamp so STUN server probe results never pollute a direct peer
+// observation's RTTMillis or ObservedAt.
 func (o *PathObserver) RecordSTUNProbe(rtt time.Duration, err error) {
 	if o == nil {
 		return
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	now := o.now().UTC()
+	o.lastSTUNObservedAt = now
 	if err == nil {
+		o.lastSTUNRTTMillis = durationToMillis(rtt)
 		if !o.forceDERP && o.stunEnabled {
 			o.lastFallbackReason = FallbackReasonNone
 			if o.status.Kind != protocol.TransportPathDERPRelay {
 				o.status.FallbackReason = FallbackReasonNone
 			}
 		}
-		if ms := durationToMillis(rtt); ms > 0 {
-			o.status.RTTMillis = ms
-		}
-		o.status.ObservedAt = o.now().UTC()
 		return
 	}
 	reason := classifySTUNError(err)
 	o.lastFallbackReason = reason
 	if o.status.Kind != protocol.TransportPathP2PDirect {
 		o.status.FallbackReason = reason
-		o.status.ObservedAt = o.now().UTC()
 	}
 }
 
@@ -328,10 +364,38 @@ func (o *PathObserver) RecordDERPFallback(regionID int, reason string, rtt time.
 	})
 }
 
+func (o *PathObserver) peerRecentlyActiveLocked(k key.NodePublic, peer *ipnstate.PeerStatus, now time.Time) bool {
+	if peer == nil {
+		return false
+	}
+	window := o.activityWindow
+	if window <= 0 {
+		window = defaultPeerActivityWindow
+	}
+	prev, hadPrev := o.peerTraffic[k]
+	cur := [2]int64{peer.RxBytes, peer.TxBytes}
+	o.peerTraffic[k] = cur
+
+	if hadPrev && (cur[0] > prev[0] || cur[1] > prev[1]) {
+		return true
+	}
+	if !peer.LastWrite.IsZero() && !now.Before(peer.LastWrite) && now.Sub(peer.LastWrite) <= window {
+		return true
+	}
+	if !peer.LastHandshake.IsZero() && !now.Before(peer.LastHandshake) && now.Sub(peer.LastHandshake) <= window {
+		return true
+	}
+	if !peer.LastSeen.IsZero() && !now.Before(peer.LastSeen) && now.Sub(peer.LastSeen) <= window {
+		return true
+	}
+	return false
+}
+
 // ObserveIPNStatus extracts truthful, sanitized path classification from a
-// tailcat WireGuard/magicsock status snapshot. Direct evidence (CurAddr) is
-// always reported truthfully as p2p_direct; when no active peers are present,
-// it reports unknown rather than inferring derp_relay solely from Self.Relay.
+// tailcat WireGuard/magicsock status snapshot. Only peers with recent activity
+// (live traffic increase or recent handshake/write/seen within the activity
+// window) qualify as current path evidence; stale handshakes, historical
+// cumulative byte counters, or bare Online flags return unknown.
 func (o *PathObserver) ObserveIPNStatus(st *ipnstate.Status) protocol.TransportPathStatus {
 	if o == nil {
 		return protocol.TransportPathStatus{Kind: protocol.TransportPathUnknown, ObservedAt: time.Now().UTC()}
@@ -343,22 +407,32 @@ func (o *PathObserver) ObserveIPNStatus(st *ipnstate.Status) protocol.TransportP
 		return o.sanitizeLocked(o.status)
 	}
 
+	now := o.now().UTC()
 	hasDirect := false
 	hasRelayedPeer := false
-	for _, peer := range st.Peer {
+	seenKeys := make(map[key.NodePublic]struct{}, len(st.Peer))
+	for k, peer := range st.Peer {
 		if peer == nil {
+			continue
+		}
+		seenKeys[k] = struct{}{}
+		if !o.peerRecentlyActiveLocked(k, peer, now) {
 			continue
 		}
 		if peer.CurAddr != "" {
 			hasDirect = true
 			continue
 		}
-		if peer.Relay != "" && (!peer.LastHandshake.IsZero() || peer.RxBytes > 0 || peer.TxBytes > 0 || peer.Online) {
+		if peer.Relay != "" {
 			hasRelayedPeer = true
 		}
 	}
+	for k := range o.peerTraffic {
+		if _, ok := seenKeys[k]; !ok {
+			delete(o.peerTraffic, k)
+		}
+	}
 
-	now := o.now().UTC()
 	next := o.status
 	next.STUNEnabled = o.stunEnabled && !o.forceDERP
 	next.DERPRegionID = o.derpRegionID
@@ -407,7 +481,6 @@ func (o *PathObserver) ObservePingResult(res *ipnstate.PingResult, err error) pr
 		o.lastFallbackReason = reason
 		next.Kind = protocol.TransportPathUnknown
 		next.FallbackReason = reason
-		// Do not refresh a prior direct timestamp when the probe failed.
 		if prevKind != protocol.TransportPathP2PDirect {
 			next.ObservedAt = o.now().UTC()
 		}
@@ -485,9 +558,40 @@ func (o *PathObserver) sanitizeLocked(st protocol.TransportPathStatus) protocol.
 	return st
 }
 
-// ProbeSTUN sends a bounded RFC 5389 Tailscale STUN Binding Request to addr
-// and verifies the transaction ID and XOR-MAPPED-ADDRESS response. Errors are
-// strictly mapped to sanitized typed sentinels with zero IPv4/IPv6 leakage.
+// buildProbeSTUNRequest constructs a 48-byte RFC 5389 Tailscale STUN Binding
+// Request (20B header + 12B SOFTWARE="tailnode" + 8B comprehension-optional
+// padding + 8B CRC32 FINGERPRINT) so both IPv4 (32B) and IPv6 (44B) responses
+// strictly satisfy dual-stack zero amplification (len(resp) <= len(req)).
+func buildProbeSTUNRequest(txID stun.TxID) []byte {
+	const (
+		attrSoftware    uint16 = 0x8022
+		attrPaddingOpt  uint16 = 0x8026
+		attrFingerprint uint16 = 0x8028
+	)
+	const software = "tailnode"
+	const padLen = 4
+	attrsLen := (4 + len(software)) + (4 + padLen) + 8
+	b := make([]byte, 0, stunHeaderLen+attrsLen)
+	b = append(b, 0x00, 0x01)
+	b = binary.BigEndian.AppendUint16(b, uint16(attrsLen))
+	b = binary.BigEndian.AppendUint32(b, stunMagicCookie)
+	b = append(b, txID[:]...)
+	b = binary.BigEndian.AppendUint16(b, attrSoftware)
+	b = binary.BigEndian.AppendUint16(b, uint16(len(software)))
+	b = append(b, software...)
+	b = binary.BigEndian.AppendUint16(b, attrPaddingOpt)
+	b = binary.BigEndian.AppendUint16(b, padLen)
+	b = append(b, 0, 0, 0, 0)
+	fp := crc32.ChecksumIEEE(b) ^ 0x5354554e
+	b = binary.BigEndian.AppendUint16(b, attrFingerprint)
+	b = binary.BigEndian.AppendUint16(b, 4)
+	b = binary.BigEndian.AppendUint32(b, fp)
+	return b
+}
+
+// ProbeSTUN sends a bounded 48-byte RFC 5389 Tailscale STUN Binding Request to
+// addr and verifies the transaction ID and XOR-MAPPED-ADDRESS response. Errors
+// are strictly mapped to sanitized typed sentinels with zero IPv4/IPv6 leakage.
 func ProbeSTUN(ctx context.Context, addr string) (time.Duration, error) {
 	if strings.TrimSpace(addr) == "" {
 		return 0, ErrSTUNDisabled
@@ -507,7 +611,7 @@ func ProbeSTUN(ctx context.Context, addr string) (time.Duration, error) {
 		_ = conn.SetDeadline(dl)
 	}
 	txID := stun.NewTxID()
-	req := stun.Request(txID)
+	req := buildProbeSTUNRequest(txID)
 	start := time.Now()
 	if _, err := conn.Write(req); err != nil {
 		return 0, stunSentinelError(err)

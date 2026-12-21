@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -369,7 +370,8 @@ func TestRealEdgeRelaySTUNAndBytesHookIntegration(t *testing.T) {
 	if _, ok := msg.(derp.ServerInfoMessage); !ok {
 		t.Fatalf("unexpected DERP welcome message: %T", msg)
 	}
-	if err := authClient.Send(unapproved.Public(), []byte("relay-accounting-payload")); err != nil {
+	httpPayload := []byte("relay-accounting-payload-exact-check-0123456789")
+	if err := authClient.Send(unapproved.Public(), httpPayload); err != nil {
 		t.Fatal(err)
 	}
 	authClient.Close()
@@ -423,7 +425,8 @@ func TestRealEdgeRelaySTUNAndBytesHookIntegration(t *testing.T) {
 		_ = wc.Close()
 		t.Fatalf("unexpected websocket DERP message: %T", wsMsg)
 	}
-	if err := derpWS.Send(unapproved.Public(), []byte("websocket-relay-payload")); err != nil {
+	wsPayload := []byte("websocket-relay-payload-exact-check-abcdefghij")
+	if err := derpWS.Send(unapproved.Public(), wsPayload); err != nil {
 		_ = wc.Close()
 		t.Fatal(err)
 	}
@@ -437,27 +440,28 @@ func TestRealEdgeRelaySTUNAndBytesHookIntegration(t *testing.T) {
 	if len(reports) != 2 {
 		t.Fatalf("expected exactly 2 reports (HTTP DERP + WebSocket DERP), got %d: %+v", len(reports), reports)
 	}
+	// Each DERP connection carries at least FrameClientInfo (>= 37B) + FrameSendPacket (5 + 32 + len(payload))
+	// upstream and FrameServerKey (>= 45B) + FrameServerInfo (>= 5B) downstream.
+	minUp := []int64{
+		int64(derpClientInfoHeaderBytes + derpFrameHeaderBytes + 32 + len(httpPayload)),
+		int64(derpClientInfoHeaderBytes + derpFrameHeaderBytes + 32 + len(wsPayload)),
+	}
+	const minDown int64 = 50
 	for i, rep := range reports {
 		if rep.PeerKey != allowed.Public().String() {
 			t.Fatalf("report %d unexpected peer: %+v", i, rep)
 		}
-		if rep.BytesUp <= 0 || rep.BytesDown <= 0 {
-			t.Fatalf("report %d expected positive bidirectional bytes, got %+v", i, rep)
+		if rep.BytesUp < minUp[i] || rep.BytesDown < minDown {
+			t.Fatalf("report %d violated payload byte conservation: got=(%d,%d) want>=(%d,%d)", i, rep.BytesUp, rep.BytesDown, minUp[i], minDown)
+		}
+		if !(rep.WindowStart.UnixMilli() < rep.WindowEnd.UnixMilli()) {
+			t.Fatalf("report %d violated M1-D strict millisecond window contract: %+v", i, rep)
 		}
 	}
 }
 
-func TestRealTailcatUDPBlockedFallbackToDERPAndPathStatus(t *testing.T) {
+func TestRealTailcatSTUNDisabledAndForceDERPFailClosed(t *testing.T) {
 	envknob.Setenv("IN_TS_TEST", "true")
-	// Suppress direct UDP disco handshakes and local interface candidates so
-	// traffic genuinely traverses the authenticated DERP relay (simulating
-	// UDP-blocked NATs) while keeping UDP socket teardown clean.
-	envknob.Setenv("TS_DEBUG_NEVER_DIRECT_UDP", "true")
-	envknob.Setenv("TS_DEBUG_OMIT_LOCAL_ADDRS", "true")
-	t.Cleanup(func() {
-		envknob.Setenv("TS_DEBUG_NEVER_DIRECT_UDP", "")
-		envknob.Setenv("TS_DEBUG_OMIT_LOCAL_ADDRS", "")
-	})
 	netcheck.HookStartCaptivePortalDetection.SetForTest(func(context.Context, *netcheck.Client, *tailcfg.DERPMap, tailcfg.DERPRegionID, func(bool)) (<-chan struct{}, func()) {
 		return syncs.ClosedChan(), func() {}
 	})
@@ -475,12 +479,31 @@ func TestRealTailcatUDPBlockedFallbackToDERPAndPathStatus(t *testing.T) {
 	defer relay.Close()
 
 	sb := testState()
+
+	// 1. ForceDERPOnly must fail-closed with ErrForceDERPOnlyUnsupported (no TS_DEBUG_* env vars).
+	if s, err := NewServer(ctx, Config{
+		NodeID:         sb.NodeID,
+		KeyPath:        filepath.Join(t.TempDir(), "force.json"),
+		Region:         relay.Region,
+		ForceDERPOnly:  true,
+		GrantPublicKey: pub,
+		Lookup: func(context.Context, string, string) (protocol.Sandbox, protocol.Service, error) {
+			return sb, protocol.Service{ID: "service-a", SandboxID: sb.ID, Project: sb.Project, Port: 8000}, nil
+		},
+		Authorize: func(context.Context, protocol.Grant) error { return nil },
+	}); !errors.Is(err, ErrForceDERPOnlyUnsupported) {
+		if s != nil {
+			_ = s.Close()
+		}
+		t.Fatalf("expected ErrForceDERPOnlyUnsupported from NewServer, got %v", err)
+	}
+
+	// 2. DisableSTUN cleanly strips STUN (STUNPort: -1) and still carries traffic over real tailcat.
 	server, err := NewServer(ctx, Config{
 		NodeID:         sb.NodeID,
 		KeyPath:        filepath.Join(t.TempDir(), "key.json"),
 		Region:         relay.Region,
 		DisableSTUN:    true,
-		ForceDERPOnly:  true,
 		GrantPublicKey: pub,
 		Lookup: func(context.Context, string, string) (protocol.Sandbox, protocol.Service, error) {
 			return sb, protocol.Service{ID: "service-a", SandboxID: sb.ID, Project: sb.Project, Port: 8000}, nil
@@ -498,8 +521,16 @@ func TestRealTailcatUDPBlockedFallbackToDERPAndPathStatus(t *testing.T) {
 	defer server.Close()
 	go func() { _ = server.Run(ctx) }()
 
+	// Verify Client ForceDERP fails closed on both Connect and ObservePath.
+	blockedClient := NewClient(server.Address())
+	blockedClient.SetForceDERP(true)
+	defer blockedClient.Close()
+	if _, err := blockedClient.ObservePath(ctx); !errors.Is(err, ErrForceDERPOnlyUnsupported) {
+		t.Fatalf("Client.ObservePath did not fail-closed on ForceDERP: %v", err)
+	}
+
 	client := NewClient(server.Address())
-	client.SetForceDERP(true)
+	client.SetDisableSTUN(true)
 	defer client.Close()
 
 	grant := testGrant()
@@ -513,7 +544,7 @@ func TestRealTailcatUDPBlockedFallbackToDERPAndPathStatus(t *testing.T) {
 
 	conn, err := client.Connect(ctx, signed)
 	if err != nil {
-		t.Fatalf("DERP fallback connection failed: %v", err)
+		t.Fatalf("STUN-disabled connection failed: %v", err)
 	}
 	defer conn.Close()
 
@@ -522,15 +553,21 @@ func TestRealTailcatUDPBlockedFallbackToDERPAndPathStatus(t *testing.T) {
 	}
 	buf := make([]byte, 7)
 	if _, err := io.ReadFull(conn, buf); err != nil || string(buf) != "derp-ok" {
-		t.Fatalf("unexpected DERP fallback echo: %q %v", buf, err)
+		t.Fatalf("unexpected STUN-disabled echo: %q %v", buf, err)
 	}
 
-	// Real live DiscoPing + real Server tailcat Status must genuinely observe derp_relay.
-	cliStatus := client.ObservePath(ctx)
+	// Verify truthful sanitized PathStatus on both client and server (STUNEnabled == false, zero secret leakage).
+	cliStatus, err := client.ObservePath(ctx)
+	if err != nil {
+		t.Fatalf("client ObservePath failed: %v", err)
+	}
 	srvStatus := server.PathStatus()
 	for name, st := range map[string]protocol.TransportPathStatus{"server": srvStatus, "client": cliStatus} {
-		if st.Kind != protocol.TransportPathDERPRelay || st.STUNEnabled || st.FallbackReason != FallbackReasonForceDERP {
-			t.Fatalf("%s path status mismatch: %+v", name, st)
+		if st.STUNEnabled {
+			t.Fatalf("%s reported STUNEnabled=true despite DisableSTUN: %+v", name, st)
+		}
+		if st.Kind != protocol.TransportPathP2PDirect && st.Kind != protocol.TransportPathDERPRelay {
+			t.Fatalf("%s expected observed active path (p2p_direct or derp_relay), got %+v", name, st)
 		}
 		if err := st.Validate(); err != nil {
 			t.Fatalf("%s status failed validation: %v", name, err)
@@ -544,7 +581,7 @@ func TestRealTailcatUDPBlockedFallbackToDERPAndPathStatus(t *testing.T) {
 		}
 	}
 
-	// Exercise concurrent PathStatus() and Close() under -race (P2-6).
+	// Exercise concurrent PathStatus() and Close() under -race.
 	var wg sync.WaitGroup
 	for i := 0; i < 4; i++ {
 		wg.Add(1)

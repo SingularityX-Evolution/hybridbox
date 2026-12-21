@@ -29,21 +29,26 @@ const (
 	defaultRelayUsageSinkTimeout       = 5 * time.Second
 	defaultRelayUsageCloseDrainTimeout = 2 * time.Second
 	defaultRelayUsageQueueSize         = 256
-	defaultRelayUsageMaxAttempts       = 3
 	defaultRelayUsageRetryDelay        = 100 * time.Millisecond
+	defaultRelayUsageMaxRetryDelay     = 5 * time.Second
+	maxRelayUsageWindowAge             = 24 * time.Hour
 	derpFrameHeaderBytes               = 5 // 1-byte type + 4-byte uint32 length
 	derpClientInfoHeaderBytes          = derpFrameHeaderBytes + 32
 )
 
 // RelayUsageHookStats exposes non-sensitive counters for asynchronous relay
-// usage delivery.
+// usage delivery and byte-conservation accounting.
 type RelayUsageHookStats struct {
-	Enqueued         uint64
-	Delivered        uint64
-	Retried          uint64
-	DroppedQueueFull uint64
-	DeliveryFailed   uint64
-	PanicsRecovered  uint64
+	Enqueued             uint64
+	Delivered            uint64
+	Retried              uint64
+	DroppedQueueFull     uint64
+	DeliveryFailed       uint64
+	PanicsRecovered      uint64
+	ClampedStaleWindows  uint64
+	UndeliveredReports   uint64
+	UndeliveredBytesUp   uint64
+	UndeliveredBytesDown uint64
 }
 
 type relayUsageHookConfig struct {
@@ -51,14 +56,19 @@ type relayUsageHookConfig struct {
 	sinkTimeout       time.Duration
 	closeDrainTimeout time.Duration
 	queueSize         int
-	maxAttempts       int
 	retryDelay        time.Duration
+	maxRetryDelay     time.Duration
 	now               func() time.Time
 }
 
-type usageQueueItem struct {
-	report protocol.RelayUsageReport
-	conn   *relayCountingConn
+// pendingReport holds an immutable sealed RelayUsageReport decoupled from any
+// connection lifecycle. Once sealed and queued for delivery, its ReportID,
+// WindowStart, WindowEnd, and byte counts never mutate across retries so
+// downstream M1-D control-plane idempotency guarantees zero double-billing.
+type pendingReport struct {
+	report      protocol.RelayUsageReport
+	attempts    int
+	nextAttempt time.Time
 }
 
 // relayBytesHook provides non-invasive, read-only bidirectional byte counting
@@ -78,7 +88,7 @@ type relayBytesHook struct {
 	cancel      context.CancelFunc
 	drainCtx    context.Context
 	drainCancel context.CancelFunc
-	queue       chan usageQueueItem
+	wakeCh      chan struct{}
 	workerStop  chan struct{}
 	workerDone  chan struct{}
 	flushWG     sync.WaitGroup
@@ -89,12 +99,25 @@ type relayBytesHook struct {
 	conns  map[*relayCountingConn]struct{}
 	closed bool
 
-	enqueued         atomic.Uint64
-	delivered        atomic.Uint64
-	retried          atomic.Uint64
-	droppedQueueFull atomic.Uint64
-	deliveryFailed   atomic.Uint64
-	panicsRecovered  atomic.Uint64
+	// pendingMu protects the bounded, connection-independent retry queue and
+	// the currently in-flight immutable report for exact undelivered accounting
+	// if Close() expires on a slow or ctx-ignoring sink.
+	pendingMu     sync.Mutex
+	pending       []pendingReport
+	inFlight      *protocol.RelayUsageReport
+	pendingSpaceC chan struct{}
+	stopping      bool
+
+	enqueued             atomic.Uint64
+	delivered            atomic.Uint64
+	retried              atomic.Uint64
+	droppedQueueFull     atomic.Uint64
+	deliveryFailed       atomic.Uint64
+	panicsRecovered      atomic.Uint64
+	clampedStaleWindows  atomic.Uint64
+	undeliveredReports   atomic.Uint64
+	undeliveredBytesUp   atomic.Uint64
+	undeliveredBytesDown atomic.Uint64
 }
 
 func newRelayBytesHook(parent context.Context, relayID string, window time.Duration, sink func(context.Context, protocol.RelayUsageReport) error) *relayBytesHook {
@@ -117,11 +140,14 @@ func newRelayBytesHookWithConfig(parent context.Context, relayID string, cfg rel
 	if cfg.queueSize <= 0 {
 		cfg.queueSize = defaultRelayUsageQueueSize
 	}
-	if cfg.maxAttempts <= 0 {
-		cfg.maxAttempts = defaultRelayUsageMaxAttempts
-	}
 	if cfg.retryDelay <= 0 {
 		cfg.retryDelay = defaultRelayUsageRetryDelay
+	}
+	if cfg.maxRetryDelay <= 0 {
+		cfg.maxRetryDelay = defaultRelayUsageMaxRetryDelay
+	}
+	if cfg.maxRetryDelay < cfg.retryDelay {
+		cfg.maxRetryDelay = cfg.retryDelay
 	}
 	if cfg.now == nil {
 		cfg.now = time.Now
@@ -129,17 +155,18 @@ func newRelayBytesHookWithConfig(parent context.Context, relayID string, cfg rel
 	ctx, cancel := context.WithCancel(parent)
 	drainCtx, drainCancel := context.WithCancel(context.Background())
 	return &relayBytesHook{
-		relayID:     relayID,
-		cfg:         cfg,
-		sink:        sink,
-		ctx:         ctx,
-		cancel:      cancel,
-		drainCtx:    drainCtx,
-		drainCancel: drainCancel,
-		queue:       make(chan usageQueueItem, cfg.queueSize),
-		workerStop:  make(chan struct{}),
-		workerDone:  make(chan struct{}),
-		conns:       make(map[*relayCountingConn]struct{}),
+		relayID:       relayID,
+		cfg:           cfg,
+		sink:          sink,
+		ctx:           ctx,
+		cancel:        cancel,
+		drainCtx:      drainCtx,
+		drainCancel:   drainCancel,
+		wakeCh:        make(chan struct{}, 1),
+		workerStop:    make(chan struct{}),
+		workerDone:    make(chan struct{}),
+		pendingSpaceC: make(chan struct{}, 1),
+		conns:         make(map[*relayCountingConn]struct{}),
 	}
 }
 
@@ -159,12 +186,40 @@ func (h *relayBytesHook) Stats() RelayUsageHookStats {
 		return RelayUsageHookStats{}
 	}
 	return RelayUsageHookStats{
-		Enqueued:         h.enqueued.Load(),
-		Delivered:        h.delivered.Load(),
-		Retried:          h.retried.Load(),
-		DroppedQueueFull: h.droppedQueueFull.Load(),
-		DeliveryFailed:   h.deliveryFailed.Load(),
-		PanicsRecovered:  h.panicsRecovered.Load(),
+		Enqueued:             h.enqueued.Load(),
+		Delivered:            h.delivered.Load(),
+		Retried:              h.retried.Load(),
+		DroppedQueueFull:     h.droppedQueueFull.Load(),
+		DeliveryFailed:       h.deliveryFailed.Load(),
+		PanicsRecovered:      h.panicsRecovered.Load(),
+		ClampedStaleWindows:  h.clampedStaleWindows.Load(),
+		UndeliveredReports:   h.undeliveredReports.Load(),
+		UndeliveredBytesUp:   h.undeliveredBytesUp.Load(),
+		UndeliveredBytesDown: h.undeliveredBytesDown.Load(),
+	}
+}
+
+func (h *relayBytesHook) notifyWorker() {
+	select {
+	case h.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (h *relayBytesHook) notifySpace() {
+	select {
+	case h.pendingSpaceC <- struct{}{}:
+	default:
+	}
+}
+
+func (h *relayBytesHook) recordUndelivered(rep protocol.RelayUsageReport) {
+	h.undeliveredReports.Add(1)
+	if rep.BytesUp > 0 {
+		h.undeliveredBytesUp.Add(uint64(rep.BytesUp))
+	}
+	if rep.BytesDown > 0 {
+		h.undeliveredBytesDown.Add(uint64(rep.BytesDown))
 	}
 }
 
@@ -267,13 +322,14 @@ func (h *relayBytesHook) wrapDERPConn(base net.Conn) *relayCountingConn {
 // requireHandshake is false, initialPeer must be an already-authenticated
 // peer key (used in unit tests).
 func (h *relayBytesHook) wrapConn(base net.Conn, initialPeer string, requireHandshake bool) *relayCountingConn {
-	now := h.cfg.now().UTC()
+	now := h.cfg.now().UTC().Truncate(time.Millisecond)
 	c := &relayCountingConn{
 		Conn:             base,
 		hook:             h,
 		requireHandshake: requireHandshake,
 		windowStart:      now,
 	}
+	c.ioCond = sync.NewCond(&c.ioMu)
 	if !requireHandshake && ValidPeerKey(initialPeer) {
 		c.authenticatedPeer = initialPeer
 		c.authenticated = true
@@ -320,88 +376,216 @@ func (h *relayBytesHook) flushAll(final bool) {
 	}
 }
 
-func (h *relayBytesHook) enqueue(report protocol.RelayUsageReport, conn *relayCountingConn) bool {
-	if h == nil || h.sink == nil {
-		return false
-	}
-	if report.BytesUp <= 0 && report.BytesDown <= 0 {
+func (h *relayBytesHook) hasQueueCapacity() bool {
+	h.pendingMu.Lock()
+	defer h.pendingMu.Unlock()
+	return !h.stopping && len(h.pending) < h.cfg.queueSize
+}
+
+// enqueuePeriodic enqueues an immutable sealed report only if the bounded
+// pending queue has capacity. If full, it returns false so the caller keeps
+// unsealed bytes in its accumulator without generating a wasted ReportID.
+func (h *relayBytesHook) enqueuePeriodic(report protocol.RelayUsageReport) bool {
+	if h == nil || h.sink == nil || (report.BytesUp <= 0 && report.BytesDown <= 0) {
 		return true
 	}
 	if !ValidPeerKey(report.PeerKey) {
 		return false
 	}
-	select {
-	case <-h.workerStop:
+	h.pendingMu.Lock()
+	if h.stopping || len(h.pending) >= h.cfg.queueSize {
+		h.pendingMu.Unlock()
 		h.droppedQueueFull.Add(1)
 		return false
-	default:
 	}
-	select {
-	case h.queue <- usageQueueItem{report: report, conn: conn}:
-		h.enqueued.Add(1)
+	h.pending = append(h.pending, pendingReport{report: report, nextAttempt: time.Time{}})
+	h.pendingMu.Unlock()
+	h.enqueued.Add(1)
+	h.notifyWorker()
+	return true
+}
+
+// enqueueFinal submits a closing connection's final immutable report to the
+// connection-independent queue. If the queue is temporarily full, it waits up
+// to a bounded wait window (capped by closeDrainTimeout and drainCtx) for space
+// before recording explicit undelivered counters—never silently losing tail bytes.
+func (h *relayBytesHook) enqueueFinal(report protocol.RelayUsageReport) bool {
+	if h == nil || h.sink == nil || (report.BytesUp <= 0 && report.BytesDown <= 0) {
 		return true
-	default:
-		h.droppedQueueFull.Add(1)
+	}
+	if !ValidPeerKey(report.PeerKey) {
 		return false
 	}
+	waitBound := h.cfg.closeDrainTimeout / 2
+	if waitBound <= 0 {
+		waitBound = 50 * time.Millisecond
+	}
+	timer := time.NewTimer(waitBound)
+	defer timer.Stop()
+
+	for {
+		h.pendingMu.Lock()
+		if len(h.pending) < h.cfg.queueSize && h.drainCtx.Err() == nil {
+			h.pending = append(h.pending, pendingReport{report: report, nextAttempt: time.Time{}})
+			h.pendingMu.Unlock()
+			h.enqueued.Add(1)
+			h.notifyWorker()
+			return true
+		}
+		h.pendingMu.Unlock()
+
+		select {
+		case <-h.pendingSpaceC:
+		case <-h.drainCtx.Done():
+			h.droppedQueueFull.Add(1)
+			h.recordUndelivered(report)
+			return false
+		case <-timer.C:
+			h.droppedQueueFull.Add(1)
+			h.recordUndelivered(report)
+			return false
+		}
+	}
+}
+
+func (h *relayBytesHook) backoffDuration(attempts int) time.Duration {
+	if attempts <= 1 {
+		return h.cfg.retryDelay
+	}
+	shift := attempts - 1
+	if shift > 6 {
+		shift = 6
+	}
+	d := h.cfg.retryDelay * time.Duration(1<<shift)
+	if d > h.cfg.maxRetryDelay || d <= 0 {
+		d = h.cfg.maxRetryDelay
+	}
+	return d
+}
+
+// popNextReadyLocked finds the earliest ready pending report. If none are ready
+// yet, it returns the earliest nextAttempt time so the worker can wait cleanly.
+func (h *relayBytesHook) popNextReadyLocked(now time.Time) (item pendingReport, ok bool, nextWake time.Time) {
+	if len(h.pending) == 0 {
+		return pendingReport{}, false, time.Time{}
+	}
+	for i := range h.pending {
+		if h.pending[i].nextAttempt.IsZero() || !h.pending[i].nextAttempt.After(now) {
+			item = h.pending[i]
+			h.pending = append(h.pending[:i], h.pending[i+1:]...)
+			return item, true, time.Time{}
+		}
+		if nextWake.IsZero() || h.pending[i].nextAttempt.Before(nextWake) {
+			nextWake = h.pending[i].nextAttempt
+		}
+	}
+	return pendingReport{}, false, nextWake
 }
 
 func (h *relayBytesHook) deliveryLoop() {
 	defer close(h.workerDone)
-	for {
-		select {
-		case item := <-h.queue:
-			h.deliverWithRetry(item, h.drainCtx)
-		case <-h.workerStop:
-			h.drainQueue(h.drainCtx)
-			return
-		}
-	}
-}
-
-func (h *relayBytesHook) drainQueue(drainCtx context.Context) {
-	for {
-		if drainCtx.Err() != nil {
-			return
-		}
-		select {
-		case item := <-h.queue:
-			h.deliverWithRetry(item, drainCtx)
-		default:
-			return
-		}
-	}
-}
-
-func (h *relayBytesHook) deliverWithRetry(item usageQueueItem, parent context.Context) {
-	// Keep the exact same ReportID across retries so downstream sinks remain idempotent.
-	for attempt := 0; attempt < h.cfg.maxAttempts; attempt++ {
-		if attempt > 0 {
-			h.retried.Add(1)
-			timer := time.NewTimer(h.cfg.retryDelay)
-			select {
-			case <-timer.C:
-			case <-parent.Done():
-				timer.Stop()
-				h.handleDeliveryFailure(item)
-				return
+	var timer *time.Timer
+	stopTimer := func() {
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
 			}
-		}
-		if err := h.invokeSink(parent, item.report); err == nil {
-			h.delivered.Add(1)
-			return
-		}
-		if parent.Err() != nil {
-			break
+			timer = nil
 		}
 	}
-	h.handleDeliveryFailure(item)
+	defer stopTimer()
+
+	for {
+		now := time.Now()
+		h.pendingMu.Lock()
+		item, ready, nextWake := h.popNextReadyLocked(now)
+		stopping := h.stopping
+		pendingLen := len(h.pending)
+		if ready {
+			repCopy := item.report
+			h.inFlight = &repCopy
+		}
+		h.pendingMu.Unlock()
+
+		if ready {
+			stopTimer()
+			h.notifySpace()
+			err := h.invokeSink(h.drainCtx, item.report)
+			h.pendingMu.Lock()
+			h.inFlight = nil
+			if err == nil {
+				h.pendingMu.Unlock()
+				h.delivered.Add(1)
+				continue
+			}
+			h.deliveryFailed.Add(1)
+			item.attempts++
+			if h.drainCtx.Err() != nil {
+				// Shutdown drain deadline expired: account explicitly as undelivered.
+				h.pendingMu.Unlock()
+				h.recordUndelivered(item.report)
+				continue
+			}
+			item.nextAttempt = time.Now().Add(h.backoffDuration(item.attempts))
+			if len(h.pending) < h.cfg.queueSize {
+				// Re-queue the EXACT SAME immutable report (same ReportID & window)
+				// for retry; never refund to mutable connection accumulators.
+				h.pending = append(h.pending, item)
+				h.pendingMu.Unlock()
+				h.retried.Add(1)
+			} else {
+				h.pendingMu.Unlock()
+				h.droppedQueueFull.Add(1)
+				h.recordUndelivered(item.report)
+			}
+			continue
+		}
+
+		if stopping && pendingLen == 0 {
+			return
+		}
+		if h.drainCtx.Err() != nil {
+			h.accountRemainingUndelivered()
+			return
+		}
+
+		var timerCh <-chan time.Time
+		if !nextWake.IsZero() {
+			wait := time.Until(nextWake)
+			if wait < time.Millisecond {
+				wait = time.Millisecond
+			}
+			stopTimer()
+			timer = time.NewTimer(wait)
+			timerCh = timer.C
+		}
+
+		select {
+		case <-h.wakeCh:
+		case <-timerCh:
+		case <-h.workerStop:
+		case <-h.drainCtx.Done():
+			h.accountRemainingUndelivered()
+			return
+		}
+	}
 }
 
-func (h *relayBytesHook) handleDeliveryFailure(item usageQueueItem) {
-	h.deliveryFailed.Add(1)
-	if item.conn != nil {
-		item.conn.creditBackIfOpen(item.report.BytesUp, item.report.BytesDown, item.report.WindowStart)
+func (h *relayBytesHook) accountRemainingUndelivered() {
+	h.pendingMu.Lock()
+	rem := h.pending
+	h.pending = nil
+	inFlight := h.inFlight
+	h.inFlight = nil
+	h.pendingMu.Unlock()
+	if inFlight != nil {
+		h.recordUndelivered(*inFlight)
+	}
+	for _, p := range rem {
+		h.recordUndelivered(p.report)
 	}
 }
 
@@ -422,11 +606,9 @@ func (h *relayBytesHook) Close() {
 		return
 	}
 	h.closeOnce.Do(func() {
-		// Ensure worker was started or never started.
-		started := false
+		notStarted := false
 		h.startOnce.Do(func() {
-			// Hook was never started; nothing to drain.
-			started = true
+			notStarted = true
 			close(h.workerStop)
 			close(h.workerDone)
 		})
@@ -440,23 +622,35 @@ func (h *relayBytesHook) Close() {
 
 		h.cancel()
 		h.flushWG.Wait()
-		if started {
+		if notStarted {
 			h.drainCancel()
+			h.accountRemainingUndelivered()
 			return
 		}
+
+		// Bound the entire drain + sink attempts by a single unified Close() deadline.
+		drainTimer := time.AfterFunc(h.cfg.closeDrainTimeout, func() {
+			h.drainCancel()
+		})
+		defer drainTimer.Stop()
+
 		for _, c := range conns {
 			c.flush(true)
 		}
-		close(h.workerStop)
 
-		// Single unified drain bound so a slow or ctx-ignoring sink never hangs Close().
-		timer := time.NewTimer(h.cfg.closeDrainTimeout)
-		defer timer.Stop()
+		h.pendingMu.Lock()
+		h.stopping = true
+		h.pendingMu.Unlock()
+		close(h.workerStop)
+		h.notifyWorker()
+
 		select {
 		case <-h.workerDone:
 			h.drainCancel()
-		case <-timer.C:
-			h.drainCancel()
+		case <-h.drainCtx.Done():
+			// Even if a slow/stuck sink ignores ctx cancellation, account for
+			// all remaining queued + in-flight reports and return boundedly.
+			h.accountRemainingUndelivered()
 		}
 	})
 }
@@ -487,8 +681,14 @@ type relayCountingConn struct {
 	bytesUp   atomic.Int64
 	bytesDown atomic.Int64
 
+	// ioMu/ioCond/inFlightIO/closing serialize connection teardown against
+	// in-flight Read/Write accounting so tail bytes are never missed by Close().
+	ioMu       sync.Mutex
+	ioCond     *sync.Cond
+	inFlightIO int
+	closing    bool
+
 	mu                sync.Mutex
-	closed            bool
 	windowStart       time.Time
 	candidatePeer     string
 	authenticatedPeer string
@@ -510,7 +710,31 @@ type relayCountingConn struct {
 	closeOnce sync.Once
 }
 
+func (c *relayCountingConn) enterIO() bool {
+	c.ioMu.Lock()
+	if c.closing {
+		c.ioMu.Unlock()
+		return false
+	}
+	c.inFlightIO++
+	c.ioMu.Unlock()
+	return true
+}
+
+func (c *relayCountingConn) leaveIO() {
+	c.ioMu.Lock()
+	c.inFlightIO--
+	if c.closing && c.inFlightIO == 0 {
+		c.ioCond.Broadcast()
+	}
+	c.ioMu.Unlock()
+}
+
 func (c *relayCountingConn) Read(p []byte) (int, error) {
+	if !c.enterIO() {
+		return 0, net.ErrClosed
+	}
+	defer c.leaveIO()
 	n, err := c.Conn.Read(p)
 	if n > 0 {
 		addInt64Saturating(&c.bytesUp, int64(n))
@@ -520,6 +744,10 @@ func (c *relayCountingConn) Read(p []byte) (int, error) {
 }
 
 func (c *relayCountingConn) Write(p []byte) (int, error) {
+	if !c.enterIO() {
+		return 0, net.ErrClosed
+	}
+	defer c.leaveIO()
 	n, err := c.Conn.Write(p)
 	if n > 0 {
 		addInt64Saturating(&c.bytesDown, int64(n))
@@ -618,19 +846,16 @@ func (c *relayCountingConn) observeServerWrite(data []byte) {
 	}
 }
 
-func (c *relayCountingConn) creditBackIfOpen(up, down int64, prevStart time.Time) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed {
-		return
-	}
-	addInt64Saturating(&c.bytesUp, up)
-	addInt64Saturating(&c.bytesDown, down)
-	if !prevStart.IsZero() && prevStart.Before(c.windowStart) {
-		c.windowStart = prevStart
-	}
-}
-
+// flush seals unsealed bytes into an immutable RelayUsageReport that strictly
+// satisfies the M1-D millisecond window contract:
+//
+//	nowMs - 24h <= WindowStart < WindowEnd <= nowMs.
+//
+// For periodic flushes (final == false), if the clock has not advanced by at
+// least 1ms or the pending queue is currently full, bytes stay unsealed in the
+// accumulators without generating a ReportID. Once sealed and submitted to the
+// pending queue, the report is immutable and bytes are never returned to the
+// connection accumulators.
 func (c *relayCountingConn) flush(final bool) {
 	c.mu.Lock()
 	if !c.authenticated || !ValidPeerKey(c.authenticatedPeer) {
@@ -638,22 +863,90 @@ func (c *relayCountingConn) flush(final bool) {
 		return
 	}
 	peer := c.authenticatedPeer
-	now := c.hook.cfg.now().UTC()
-	start := c.windowStart
-	// Clamp window against backward clock steps so WindowStart <= WindowEnd <= now.
-	if start.IsZero() || start.After(now) {
-		start = now
+	nowMs := c.hook.cfg.now().UTC().Truncate(time.Millisecond)
+	startMs := c.windowStart.UTC().Truncate(time.Millisecond)
+	minStartMs := nowMs.Add(-maxRelayUsageWindowAge)
+
+	if !final {
+		if startMs.IsZero() || startMs.After(nowMs) {
+			// Backward clock step: anchor windowStart to nowMs and defer sealing
+			// until time advances by >= 1ms.
+			c.windowStart = nowMs
+			c.mu.Unlock()
+			return
+		}
+		if !nowMs.After(startMs) {
+			// Same millisecond: defer sealing so startMs < endMs holds strictly.
+			c.mu.Unlock()
+			return
+		}
+		if c.bytesUp.Load() <= 0 && c.bytesDown.Load() <= 0 {
+			c.windowStart = nowMs
+			c.mu.Unlock()
+			return
+		}
+		if !c.hook.hasQueueCapacity() {
+			// Queue is full BEFORE sealing: retain unsealed bytes for next tick.
+			c.hook.droppedQueueFull.Add(1)
+			c.mu.Unlock()
+			return
+		}
+		if startMs.Before(minStartMs) {
+			c.hook.clampedStaleWindows.Add(1)
+			startMs = minStartMs
+		}
+		endMs := nowMs
+		up := c.bytesUp.Swap(0)
+		down := c.bytesDown.Swap(0)
+		if up <= 0 && down <= 0 {
+			c.windowStart = endMs
+			c.mu.Unlock()
+			return
+		}
+		prevStart := c.windowStart
+		c.windowStart = endMs
+		c.mu.Unlock()
+
+		report := protocol.RelayUsageReport{
+			ReportID:    protocol.NewID("rur"),
+			RelayID:     c.hook.relayID,
+			PeerKey:     peer,
+			BytesUp:     up,
+			BytesDown:   down,
+			WindowStart: startMs,
+			WindowEnd:   endMs,
+		}
+		if !c.hook.enqueuePeriodic(report) {
+			// Failed BEFORE submission to sink (raced queue full): safe to keep
+			// unsealed bytes because this ReportID was never handed to Sink.
+			c.mu.Lock()
+			addInt64Saturating(&c.bytesUp, up)
+			addInt64Saturating(&c.bytesDown, down)
+			if !prevStart.IsZero() && prevStart.Before(c.windowStart) {
+				c.windowStart = prevStart
+			}
+			c.mu.Unlock()
+		}
+		return
 	}
-	end := now
+
+	// Final flush (connection closing): guarantee startMs < endMs <= nowMs.
 	up := c.bytesUp.Swap(0)
 	down := c.bytesDown.Swap(0)
 	if up <= 0 && down <= 0 {
-		c.windowStart = end
+		c.windowStart = nowMs
 		c.mu.Unlock()
 		return
 	}
-	prevStart := c.windowStart
-	c.windowStart = end
+	endMs := nowMs
+	if startMs.IsZero() || !endMs.After(startMs) {
+		startMs = endMs.Add(-time.Millisecond)
+	}
+	if startMs.Before(minStartMs) {
+		c.hook.clampedStaleWindows.Add(1)
+		startMs = minStartMs
+	}
+	c.windowStart = endMs
 	c.mu.Unlock()
 
 	report := protocol.RelayUsageReport{
@@ -662,26 +955,33 @@ func (c *relayCountingConn) flush(final bool) {
 		PeerKey:     peer,
 		BytesUp:     up,
 		BytesDown:   down,
-		WindowStart: start,
-		WindowEnd:   end,
+		WindowStart: startMs,
+		WindowEnd:   endMs,
 	}
-	var target *relayCountingConn
-	if !final {
-		target = c
-	}
-	if !c.hook.enqueue(report, target) && !final {
-		c.creditBackIfOpen(up, down, prevStart)
-	}
+	c.hook.enqueueFinal(report)
 }
 
 func (c *relayCountingConn) Close() error {
-	err := c.Conn.Close()
+	var closeErr error
 	c.closeOnce.Do(func() {
-		c.mu.Lock()
-		c.closed = true
-		c.mu.Unlock()
+		// 1. Mark closing so no new Read/Write enters after teardown begins.
+		c.ioMu.Lock()
+		c.closing = true
+		c.ioMu.Unlock()
+
+		// 2. Close underlying net.Conn to interrupt any blocked Read/Write.
+		closeErr = c.Conn.Close()
+
+		// 3. Wait until all in-flight Read/Write calls finish counting bytes.
+		c.ioMu.Lock()
+		for c.inFlightIO > 0 {
+			c.ioCond.Wait()
+		}
+		c.ioMu.Unlock()
+
+		// 4. Unregister and seal every remaining tail byte into the final report.
 		c.hook.unregister(c)
 		c.flush(true)
 	})
-	return err
+	return closeErr
 }

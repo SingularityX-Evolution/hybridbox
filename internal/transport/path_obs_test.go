@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"net/netip"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -15,11 +16,12 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/tailscale/tailcat"
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/net/stun"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
 )
 
-func TestPathObserverTransitionsAndTruthfulReporting(t *testing.T) {
+func TestPathObserverTransitionsAndFreshEvidence(t *testing.T) {
 	now := time.Unix(1700000000, 0).UTC()
 	obs := NewPathObserver(true, 901)
 	obs.now = func() time.Time { return now }
@@ -36,18 +38,73 @@ func TestPathObserverTransitionsAndTruthfulReporting(t *testing.T) {
 		t.Fatalf("expected unknown with no active peers, got %+v", st)
 	}
 
-	// Direct P2P via IPN status clears fallback reason and never leaks endpoint.
+	// Stale handshake (1h old), historical cumulative bytes, or bare Online flag
+	// must NOT be treated as live DERP relay evidence.
 	pKey := key.NewNode().Public()
+	st = obs.ObserveIPNStatus(&ipnstate.Status{
+		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+			pKey: {
+				Relay:         "sbx-edge",
+				Online:        true,
+				RxBytes:       4096,
+				TxBytes:       2048,
+				LastHandshake: now.Add(-time.Hour),
+			},
+		},
+	})
+	if st.Kind != protocol.TransportPathUnknown {
+		t.Fatalf("stale handshake/historical bytes/Online falsely classified as %s: %+v", st.Kind, st)
+	}
+
+	// Traffic increase on the next poll proves fresh live DERP activity.
+	now = now.Add(5 * time.Second)
+	st = obs.ObserveIPNStatus(&ipnstate.Status{
+		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+			pKey: {
+				Relay:         "sbx-edge",
+				Online:        true,
+				RxBytes:       4608,
+				TxBytes:       2048,
+				LastHandshake: now.Add(-time.Hour),
+			},
+		},
+	})
+	if st.Kind != protocol.TransportPathDERPRelay {
+		t.Fatalf("expected derp_relay on live traffic delta, got %+v", st)
+	}
+
+	// Direct P2P with fresh handshake/write sets p2p_direct and clears fallback.
 	tDirect := now.Add(10 * time.Second)
 	now = tDirect
 	st = obs.ObserveIPNStatus(&ipnstate.Status{
 		Self: &ipnstate.PeerStatus{Relay: "sbx-edge"},
 		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
-			pKey: {CurAddr: "192.168.10.20:51820", Relay: "sbx-edge"},
+			pKey: {CurAddr: "192.168.10.20:51820", Relay: "sbx-edge", LastWrite: tDirect},
 		},
 	})
 	if st.Kind != protocol.TransportPathP2PDirect || st.FallbackReason != "" || !st.ObservedAt.Equal(tDirect) {
 		t.Fatalf("expected p2p_direct at %v, got %+v", tDirect, st)
+	}
+
+	// Ping updates direct RTT to 11ms at tDirect.
+	st = obs.ObservePingResult(&ipnstate.PingResult{
+		Endpoint:       "203.0.113.5:41641",
+		LatencySeconds: 0.011,
+	}, nil)
+	if st.Kind != protocol.TransportPathP2PDirect || st.RTTMillis != 11 || !st.ObservedAt.Equal(tDirect) {
+		t.Fatalf("expected p2p_direct with 11ms RTT, got %+v", st)
+	}
+
+	// STUN server probe success later MUST NOT pollute direct peer RTTMillis or ObservedAt.
+	now = tDirect.Add(15 * time.Second)
+	obs.RecordSTUNProbe(87*time.Millisecond, nil)
+	st = obs.Status()
+	if st.Kind != protocol.TransportPathP2PDirect || st.RTTMillis != 11 || !st.ObservedAt.Equal(tDirect) {
+		t.Fatalf("STUN probe polluted direct RTT or timestamp: %+v", st)
+	}
+	stunRTT, stunAt := obs.LastSTUNProbe()
+	if stunRTT != 87 || !stunAt.Equal(now) {
+		t.Fatalf("expected separate STUN probe record (87, %v), got (%d, %v)", now, stunRTT, stunAt)
 	}
 
 	// Failed ping sets Kind=unknown with ping-specific reason and MUST NOT refresh
@@ -56,27 +113,6 @@ func TestPathObserverTransitionsAndTruthfulReporting(t *testing.T) {
 	st = obs.ObservePingResult(nil, context.DeadlineExceeded)
 	if st.Kind != protocol.TransportPathUnknown || st.FallbackReason != FallbackReasonPingTimeout || !st.ObservedAt.Equal(tDirect) {
 		t.Fatalf("failed ping should set unknown/ping_timeout and preserve direct timestamp %v, got %+v", tDirect, st)
-	}
-
-	// Active peer using DERP relay (no CurAddr) transitions to derp_relay.
-	now = tDirect.Add(40 * time.Second)
-	st = obs.ObserveIPNStatus(&ipnstate.Status{
-		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
-			pKey: {Relay: "sbx-edge", RxBytes: 512},
-		},
-	})
-	if st.Kind != protocol.TransportPathDERPRelay {
-		t.Fatalf("expected derp_relay for active relayed peer, got %+v", st)
-	}
-
-	// Ping reporting DERP relay updates RTT.
-	st = obs.ObservePingResult(&ipnstate.PingResult{
-		DERPRegionID:   901,
-		DERPRegionCode: "sbx-edge",
-		LatencySeconds: 0.042,
-	}, nil)
-	if st.Kind != protocol.TransportPathDERPRelay || st.RTTMillis != 42 {
-		t.Fatalf("expected derp_relay with 42ms RTT, got %+v", st)
 	}
 
 	// STUN timeout records stun_timeout (distinct from ping_timeout).
@@ -98,34 +134,60 @@ func TestPathObserverTransitionsAndTruthfulReporting(t *testing.T) {
 	if st.Kind != protocol.TransportPathP2PDirect || st.FallbackReason != "" || st.RTTMillis != 11 {
 		t.Fatalf("ForceDERP must report direct evidence truthfully, got %+v", st)
 	}
-	st = obs.ObserveIPNStatus(&ipnstate.Status{
-		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
-			pKey: {CurAddr: "192.168.10.20:51820", Relay: "sbx-edge"},
-		},
-	})
-	if st.Kind != protocol.TransportPathP2PDirect {
-		t.Fatalf("ObserveIPNStatus must not lie about CurAddr under ForceDERP, got %+v", st)
-	}
 }
 
-func TestProbeSTUNSuccessAndSanitizedErrors(t *testing.T) {
+func TestProbeSTUNSuccessIPv6PaddedAndSanitizedErrors(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	// Verify built-in ProbeSTUN request is >= 44 bytes (48 bytes) and accepted
+	// by strict dual-stack zero-amplification IPv6 edge STUN server.
+	txID := stun.NewTxID()
+	req := buildProbeSTUNRequest(txID)
+	if len(req) < maxSTUNResponseBytes {
+		t.Fatalf("built-in ProbeSTUN request (%dB) smaller than IPv6 response (%dB)", len(req), maxSTUNResponseBytes)
+	}
+	if gotTx, ok := validateSTUNBindingRequest(req); !ok || gotTx != txID {
+		t.Fatalf("built-in ProbeSTUN request failed strict validation: ok=%v tx=%v", ok, gotTx)
+	}
+
+	fakeIPv6 := newFakePacketConn(&net.UDPAddr{IP: net.ParseIP("2001:db8::9"), Port: 3478})
+	ipv6MockSrv, err := startEdgeSTUNOnConn(ctx, fakeIPv6, edgeSTUNConfig{perIPMaxPPS: 20, perIPBurst: 20}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ipv6MockSrv.Close()
+	fakeIPv6.in <- fakePacket{data: req, addr: &net.UDPAddr{IP: net.ParseIP("2001:db8::1"), Port: 41641}}
+	select {
+	case pkt := <-fakeIPv6.out:
+		if len(pkt.data) > len(req) {
+			t.Fatalf("IPv6 ProbeSTUN amplified: req=%d resp=%d", len(req), len(pkt.data))
+		}
+		gotTx, mapped, err := stun.ParseResponse(pkt.data)
+		if err != nil || gotTx != txID || mapped != netip.MustParseAddrPort("[2001:db8::1]:41641") {
+			t.Fatalf("bad IPv6 ProbeSTUN reply: tx=%v mapped=%v err=%v", gotTx, mapped, err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("IPv6 edge STUN dropped padded built-in ProbeSTUN request")
+	}
+
+	// End-to-end IPv4 ProbeSTUN against real UDP edgeSTUNServer.
 	srv, err := startEdgeSTUN(ctx, "127.0.0.1:0", edgeSTUNConfig{perIPMaxPPS: 20, perIPBurst: 20}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer srv.Close()
 
-	obs := NewPathObserver(true, 901)
-	rtt, err := ProbeSTUN(ctx, srv.LocalAddr().String())
-	if err != nil {
-		t.Fatalf("ProbeSTUN against live listener failed: %v", err)
+	if _, err := ProbeSTUN(ctx, srv.LocalAddr().String()); err != nil {
+		t.Fatalf("ProbeSTUN IPv4 failed: %v", err)
 	}
-	obs.RecordSTUNProbe(rtt, nil)
-	if st := obs.Status(); st.FallbackReason != "" {
-		t.Fatalf("unexpected fallback after live STUN: %+v", st)
+
+	// End-to-end IPv6 ProbeSTUN against real [::1]:0 edgeSTUNServer when IPv6 loopback exists.
+	if srv6, err := startEdgeSTUN(ctx, "[::1]:0", edgeSTUNConfig{perIPMaxPPS: 20, perIPBurst: 20}, nil); err == nil {
+		defer srv6.Close()
+		if _, err := ProbeSTUN(ctx, srv6.LocalAddr().String()); err != nil {
+			t.Fatalf("ProbeSTUN real IPv6 [::1] failed: %v (stats=%+v)", err, srv6.Stats())
+		}
 	}
 
 	// Silent blackhole UDP socket simulates a firewall dropping all UDP packets.
@@ -150,20 +212,9 @@ func TestProbeSTUNSuccessAndSanitizedErrors(t *testing.T) {
 	if err == nil || strings.Contains(err.Error(), "2001:db8") {
 		t.Fatalf("ProbeSTUN error leaked IPv6 literal: %v", err)
 	}
-
-	obs.RecordSTUNProbe(0, err)
-	obs.RecordDERPFallback(901, FallbackReasonSTUNTimeout, 15*time.Millisecond)
-	st := obs.Status()
-	if st.Kind != protocol.TransportPathDERPRelay || st.FallbackReason != FallbackReasonSTUNTimeout || st.DERPRegionID != 901 {
-		t.Fatalf("expected DERP fallback with stun_timeout, got %+v", st)
-	}
-	if err := st.Validate(); err != nil {
-		t.Fatalf("invalid TransportPathStatus: %v", err)
-	}
 }
 
 func TestPathStatusAllowlistAndRedaction(t *testing.T) {
-	// Strict allowlist must reject arbitrary alphanumeric strings (preventing secret passthrough).
 	secretInputs := []string{
 		"tailcat://peer123?psk=supersecretkey",
 		"failed dialing 192.168.1.99:41641 with nodekey:abcdef0123456789",
@@ -211,57 +262,85 @@ func TestPathStatusAllowlistAndRedaction(t *testing.T) {
 		}
 	}
 
-	diag := RedactTransportDiagnostic("dial tailcat://abc123?psk=deadbeef nodekey:0123456789abcdef 192.168.1.10:51820 [fd7a:115c::1]:41641")
-	for _, forbidden := range []string{"tailcat://", "deadbeef", "0123456789abcdef", "192.168.1.10", "fd7a:115c"} {
+	// Verify bare IPv6, zone-scoped IPv6, bracketed zoned IPv6, IPv4, nodekey, and tailcat redaction.
+	diag := RedactTransportDiagnostic("dial tailcat://abc123?psk=deadbeef nodekey:0123456789abcdef 192.168.1.10:51820 [fd7a:115c::1]:41641 [fe80::1%en0]:51820 bare=2001:db8::1 zone=fe80::1%en0 mapped=::ffff:192.0.2.1 loop=::1 status:ok")
+	for _, forbidden := range []string{"tailcat://", "deadbeef", "0123456789abcdef", "192.168.1.10", "fd7a:115c", "fe80::1", "en0", "2001:db8", "192.0.2.1", "::1"} {
 		if strings.Contains(diag, forbidden) {
 			t.Fatalf("diagnostic redaction leaked %q: %s", forbidden, diag)
 		}
 	}
+	if !strings.Contains(diag, "status:ok") {
+		t.Fatalf("diagnostic redaction mangled non-IP text: %s", diag)
+	}
 }
 
-func TestForceDERPRejectsUnstrippableDERPMapURL(t *testing.T) {
+func TestForceDERPFailClosedAndDisableSTUNPrechecks(t *testing.T) {
 	pub, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, cfg := range []Config{
-		{
-			NodeID:         "node-a",
-			KeyPath:        filepath.Join(t.TempDir(), "k.json"),
-			DERPMapURL:     "https://relay.example.test/derpmap.json",
-			DisableSTUN:    true,
-			GrantPublicKey: pub,
-			Lookup: func(context.Context, string, string) (protocol.Sandbox, protocol.Service, error) {
-				return protocol.Sandbox{}, protocol.Service{}, nil
-			},
-			Authorize: func(context.Context, protocol.Grant) error { return nil },
-		},
-		{
-			NodeID:         "node-b",
-			KeyPath:        filepath.Join(t.TempDir(), "k.json"),
-			DERPMapURL:     "https://relay.example.test/derpmap.json",
-			ForceDERPOnly:  true,
-			GrantPublicKey: pub,
-			Lookup: func(context.Context, string, string) (protocol.Sandbox, protocol.Service, error) {
-				return protocol.Sandbox{}, protocol.Service{}, nil
-			},
-			Authorize: func(context.Context, protocol.Grant) error { return nil },
-		},
-	} {
-		if s, err := NewServer(context.Background(), cfg); err == nil {
-			_ = s.Close()
-			t.Fatalf("accepted unstrippable DERPMapURL with DisableSTUN/ForceDERPOnly: %+v", cfg)
-		}
+	region := &tailcfg.DERPRegion{
+		RegionID: 901,
+		Nodes:    []*tailcfg.DERPNode{{Name: "sbx", RegionID: 901, HostName: "relay.example.test", DERPPort: 9443, STUNPort: 3478}},
 	}
 
-	// Client with ForceDERP + remote DERPMapURL (no embedded region in address) must fail validation.
+	// Server with ForceDERPOnly must fail-closed with ErrForceDERPOnlyUnsupported.
+	if s, err := NewServer(context.Background(), Config{
+		NodeID:         "node-force",
+		KeyPath:        filepath.Join(t.TempDir(), "k.json"),
+		Region:         region,
+		ForceDERPOnly:  true,
+		GrantPublicKey: pub,
+		Lookup: func(context.Context, string, string) (protocol.Sandbox, protocol.Service, error) {
+			return protocol.Sandbox{}, protocol.Service{}, nil
+		},
+		Authorize: func(context.Context, protocol.Grant) error { return nil },
+	}); !errors.Is(err, ErrForceDERPOnlyUnsupported) {
+		if s != nil {
+			_ = s.Close()
+		}
+		t.Fatalf("expected ErrForceDERPOnlyUnsupported, got %v", err)
+	}
+
+	// Server with DisableSTUN and remote DERPMapURL (without explicit Region) must fail-closed.
+	if s, err := NewServer(context.Background(), Config{
+		NodeID:         "node-a",
+		KeyPath:        filepath.Join(t.TempDir(), "k.json"),
+		DERPMapURL:     "https://relay.example.test/derpmap.json",
+		DisableSTUN:    true,
+		GrantPublicKey: pub,
+		Lookup: func(context.Context, string, string) (protocol.Sandbox, protocol.Service, error) {
+			return protocol.Sandbox{}, protocol.Service{}, nil
+		},
+		Authorize: func(context.Context, protocol.Grant) error { return nil },
+	}); err == nil {
+		_ = s.Close()
+		t.Fatal("accepted unstrippable DERPMapURL with DisableSTUN")
+	}
+
+	// Client with ForceDERP must fail-closed on BOTH open()/Connect AND ObservePath.
 	k := tailcat.NewPrivateKey()
-	k.Public.RegionID = 901
-	c := NewClient(string(k.Public.Addr()))
-	c.SetDERPMapURL("https://relay.example.test/derpmap.json")
-	c.SetForceDERP(true)
-	if err := c.validateSTUNPolicy(); err == nil {
-		t.Fatal("client accepted ForceDERP with remote DERPMapURL and no embedded region")
+	k.Public.Region = []*tailcfg.DERPRegion{region}
+	cForce := NewClient(string(k.Public.Addr()))
+	cForce.SetForceDERP(true)
+	if _, err := cForce.Connect(context.Background(), protocol.SignedGrant{}); !errors.Is(err, ErrForceDERPOnlyUnsupported) {
+		t.Fatalf("Client.Connect did not fail-closed on ForceDERP: %v", err)
+	}
+	if _, err := cForce.ObservePath(context.Background()); !errors.Is(err, ErrForceDERPOnlyUnsupported) {
+		t.Fatalf("Client.ObservePath bypassed ForceDERP precheck: %v", err)
+	}
+
+	// Client with DisableSTUN + remote DERPMapURL (no embedded region) fails on BOTH Connect and ObservePath.
+	kNoReg := tailcat.NewPrivateKey()
+	kNoReg.Public.RegionID = 901
+	cNoReg := NewClient(string(kNoReg.Public.Addr()))
+	cNoReg.SetDERPMapURL("https://relay.example.test/derpmap.json")
+	cNoReg.SetDisableSTUN(true)
+	if _, err := cNoReg.Connect(context.Background(), protocol.SignedGrant{}); err == nil {
+		t.Fatal("client Connect accepted DisableSTUN without embedded region")
+	}
+	if _, err := cNoReg.ObservePath(context.Background()); err == nil {
+		t.Fatal("client ObservePath bypassed DisableSTUN embedded-region precheck")
 	}
 }
 

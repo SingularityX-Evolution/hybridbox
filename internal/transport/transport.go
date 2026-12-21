@@ -77,6 +77,16 @@ type Server struct {
 	closed          bool
 }
 
+func validateServerTransportConfig(cfg Config) error {
+	if cfg.ForceDERPOnly {
+		return ErrForceDERPOnlyUnsupported
+	}
+	if cfg.DisableSTUN && cfg.Region == nil && cfg.DERPMapURL != "" {
+		return errors.New("disable-stun requires an explicit relay region rather than a remote DERP map URL")
+	}
+	return nil
+}
+
 func NewServer(ctx context.Context, cfg Config) (*Server, error) {
 	if !protocol.ValidID(cfg.NodeID) || len(cfg.GrantPublicKey) != ed25519.PublicKeySize || cfg.Lookup == nil || cfg.Authorize == nil {
 		return nil, errors.New("transport requires node identity, signing public key and policy callbacks")
@@ -84,15 +94,14 @@ func NewServer(ctx context.Context, cfg Config) (*Server, error) {
 	if cfg.Region == nil && cfg.DERPMapURL == "" {
 		return nil, errors.New("an explicit relay region or DERP map URL is required")
 	}
-	disableSTUN := cfg.DisableSTUN || cfg.ForceDERPOnly
-	if disableSTUN && cfg.Region == nil && cfg.DERPMapURL != "" {
-		return nil, errors.New("disable-stun and force-derp require an explicit relay region rather than a remote DERP map URL")
+	if err := validateServerTransportConfig(cfg); err != nil {
+		return nil, err
 	}
 	k, err := loadKey(cfg.KeyPath)
 	if err != nil {
 		return nil, err
 	}
-	effectiveRegion := CloneDERPRegion(cfg.Region, disableSTUN)
+	effectiveRegion := CloneDERPRegion(cfg.Region, cfg.DisableSTUN)
 	t := &tailcat.Server{Key: k.Private, PresharedKey: k.Public.PresharedKey, Region: effectiveRegion, DERPMapURL: cfg.DERPMapURL, Logf: func(string, ...any) {}}
 	listener, err := t.Listen(ctx, "tcp", fmt.Sprintf(":%d", port))
 	if err != nil {
@@ -100,9 +109,7 @@ func NewServer(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("start encrypted transport: %w", err)
 	}
 	obs := NewPathObserver(RegionSTUNEnabled(effectiveRegion), RegionIDOf(effectiveRegion))
-	if cfg.ForceDERPOnly {
-		obs.SetForceDERP(true)
-	} else if cfg.DisableSTUN {
+	if cfg.DisableSTUN {
 		obs.SetSTUNEnabled(false)
 	}
 	return &Server{cfg: cfg, tail: t, effectiveRegion: effectiveRegion, obs: obs, listener: listener, active: map[net.Conn]protocol.Grant{}, revoked: map[string]bool{}}, nil
@@ -544,9 +551,12 @@ func (c *Client) PathStatus() protocol.TransportPathStatus {
 	return obs.Status()
 }
 
-// ObservePath runs a bounded disco ping on the client to refresh live path
-// classification (p2p_direct vs derp_relay) and RTT without exposing secrets.
-func (c *Client) ObservePath(ctx context.Context) protocol.TransportPathStatus {
+// ObservePath runs the unified transport configuration precheck before issuing
+// a bounded disco ping to refresh live path classification and RTT.
+func (c *Client) ObservePath(ctx context.Context) (protocol.TransportPathStatus, error) {
+	if err := c.validateTransportConfig(); err != nil {
+		return c.PathStatus(), err
+	}
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, defaultPathPingTimeout)
@@ -556,7 +566,7 @@ func (c *Client) ObservePath(ctx context.Context) protocol.TransportPathStatus {
 	c.mu.Lock()
 	obs := c.obs
 	c.mu.Unlock()
-	return obs.ObservePingResult(res, err)
+	return obs.ObservePingResult(res, err), err
 }
 
 // ProbeSTUNAndObserve checks STUN UDP reachability against stunAddr and records
@@ -583,12 +593,17 @@ func (c *Client) ProbeSTUNAndObserve(ctx context.Context, stunAddr string) proto
 // SetDERPMapURL selects an explicit self-hosted relay map before first use.
 func (c *Client) SetDERPMapURL(url string) { c.tail.DERPMapURL = url }
 func (c *Client) Close() error             { return c.tail.Close() }
-func (c *Client) validateSTUNPolicy() error {
+
+func (c *Client) validateTransportConfig() error {
 	c.mu.Lock()
-	disableSTUN := c.disableSTUN || c.forceDERP
+	forceDERP := c.forceDERP
+	disableSTUN := c.disableSTUN
 	serverAddr := string(c.tail.Server)
 	derpMapURL := c.tail.DERPMapURL
 	c.mu.Unlock()
+	if forceDERP {
+		return ErrForceDERPOnlyUnsupported
+	}
 	if !disableSTUN {
 		return nil
 	}
@@ -596,16 +611,16 @@ func (c *Client) validateSTUNPolicy() error {
 		_, _, embedded := addressRegionMeta(serverAddr)
 		if !embedded {
 			if derpMapURL != "" {
-				return errors.New("disable-stun and force-derp cannot be used with a remote DERP map URL without an embedded relay region")
+				return errors.New("disable-stun cannot be used with a remote DERP map URL without an embedded relay region")
 			}
-			return errors.New("disable-stun and force-derp require an embedded relay region in the transport address")
+			return errors.New("disable-stun requires an embedded relay region in the transport address")
 		}
 	}
 	return nil
 }
 
 func (c *Client) open(ctx context.Context, h protocol.ConnectHeader) (net.Conn, error) {
-	if err := c.validateSTUNPolicy(); err != nil {
+	if err := c.validateTransportConfig(); err != nil {
 		return nil, err
 	}
 	conn, err := c.tail.DialTCPPort(ctx, port)
