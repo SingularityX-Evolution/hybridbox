@@ -10,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -57,16 +59,17 @@ type auditRow struct {
 	Target string
 }
 type databaseDump struct {
-	Version     int              `json:"version"`
-	Objects     []objectRow      `json:"objects"`
-	Enrollments []enrollmentRow  `json:"enrollments"`
-	Idempotency []idempotencyRow `json:"idempotency"`
-	Settings    []settingRow     `json:"settings"`
-	Audit       []auditRow       `json:"audit"`
+	Version     int                   `json:"version"`
+	Objects     []objectRow           `json:"objects"`
+	Enrollments []enrollmentRow       `json:"enrollments"`
+	Idempotency []idempotencyRow      `json:"idempotency"`
+	Settings    []settingRow          `json:"settings"`
+	Audit       []auditRow            `json:"audit"`
+	Tables      map[string][][]string `json:"tables,omitempty"`
 }
 
 func readDump(q querier) (databaseDump, error) {
-	d := databaseDump{Version: 1, Objects: []objectRow{}, Enrollments: []enrollmentRow{}, Idempotency: []idempotencyRow{}, Settings: []settingRow{}, Audit: []auditRow{}}
+	d := databaseDump{Version: schemaVersion, Tables: make(map[string][][]string), Objects: []objectRow{}, Enrollments: []enrollmentRow{}, Idempotency: []idempotencyRow{}, Settings: []settingRow{}, Audit: []auditRow{}}
 	queries := []struct {
 		query string
 		scan  func(interface{ Scan(...any) error }) error
@@ -129,6 +132,13 @@ func readDump(q querier) (databaseDump, error) {
 			return d, err
 		}
 	}
+	for _, table := range schemaV2 {
+		data, err := readTable(q, table)
+		if err != nil {
+			return d, err
+		}
+		d.Tables[table.name] = data
+	}
 	// Database collations can differ. Sort in Go for byte-exact portable hashes.
 	sort.Slice(d.Objects, func(i, j int) bool {
 		a, b := d.Objects[i], d.Objects[j]
@@ -151,6 +161,56 @@ func readDump(q querier) (databaseDump, error) {
 	sort.Slice(d.Settings, func(i, j int) bool { return d.Settings[i].Key < d.Settings[j].Key })
 	return d, nil
 }
+
+// Use decimal strings for BIGINT so a portable dump never rounds a unit.
+func readTable(q querier, table schemaTable) ([][]string, error) {
+	rows, err := q.Query("SELECT " + table.columns() + " FROM " + table.name)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	data := [][]string{}
+	dest := make([]any, strings.Count(table.columns(), ",")+1)
+	for rows.Next() {
+		row := make([]string, len(dest))
+		for i := range row {
+			dest[i] = &row[i]
+		}
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		data = append(data, row)
+	}
+	slices.SortFunc(data, slices.Compare[[]string])
+	return data, rows.Err()
+}
+
+func (d databaseDump) validateTables() error {
+	if d.Version == 1 && d.Tables == nil {
+		return nil
+	}
+	if d.Version != schemaVersion || len(d.Tables) != len(schemaV2) {
+		return errors.New("unsupported or incomplete database dump")
+	}
+	for _, t := range schemaV2 {
+		rows, ok := d.Tables[t.name]
+		if !ok || rows == nil {
+			return errors.New("missing database table")
+		}
+		for _, row := range rows {
+			if len(row) != strings.Count(t.columns(), ",")+1 {
+				return errors.New("invalid database row")
+			}
+			for _, v := range row[strings.Count(t.textCols, ",")+1:] {
+				if _, err := strconv.ParseInt(v, 10, 64); err != nil {
+					return errors.New("invalid database integer")
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func dumpBytes(d databaseDump) ([]byte, error) { return json.Marshal(d) }
 func digestBytes(b []byte) string              { sum := sha256.Sum256(b); return hex.EncodeToString(sum[:]) }
 func makeManifest(d databaseDump, state, driver string) (DatabaseManifest, error) {
@@ -158,7 +218,10 @@ func makeManifest(d databaseDump, state, driver string) (DatabaseManifest, error
 	if err != nil {
 		return DatabaseManifest{}, err
 	}
-	m := DatabaseManifest{FormatVersion: 1, SchemaVersion: 1, CreatedAt: time.Now().UTC().Format(time.RFC3339Nano), SourceDriver: driver, SHA256: digestBytes(raw), Counts: map[string]int{"objects": len(d.Objects), "enrollments": len(d.Enrollments), "idempotency": len(d.Idempotency), "settings": len(d.Settings), "audit": len(d.Audit)}, IdentitySHA256: map[string]string{}, TrustDomain: map[string]string{}}
+	m := DatabaseManifest{FormatVersion: 1, SchemaVersion: d.Version, CreatedAt: time.Now().UTC().Format(time.RFC3339Nano), SourceDriver: driver, SHA256: digestBytes(raw), Counts: map[string]int{"objects": len(d.Objects), "enrollments": len(d.Enrollments), "idempotency": len(d.Idempotency), "settings": len(d.Settings), "audit": len(d.Audit)}, IdentitySHA256: map[string]string{}, TrustDomain: map[string]string{}}
+	for name, rows := range d.Tables {
+		m.Counts[name] = len(rows)
+	}
 	for _, v := range d.Objects {
 		m.Counts["objects/"+v.Kind]++
 	}
@@ -267,7 +330,11 @@ func ExportDatabase(stateDir, configFile, destination string) (DatabaseManifest,
 var errTargetNotEmpty = errors.New("target database already contains control state; refusing overwrite")
 
 func targetEmpty(q querier) error {
-	for _, table := range []string{"objects", "enrollments", "idempotency", "audit"} {
+	tables := []string{"objects", "enrollments", "idempotency", "audit"}
+	for _, t := range schemaV2 {
+		tables = append(tables, t.name)
+	}
+	for _, table := range tables {
 		var count int
 		if err := q.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&count); err != nil {
 			return err
@@ -286,8 +353,8 @@ func targetEmpty(q querier) error {
 	return nil
 }
 func importDump(q querier, d databaseDump) error {
-	if d.Version != 1 {
-		return errors.New("unsupported logical database dump version")
+	if err := d.validateTables(); err != nil {
+		return err
 	}
 	if err := targetEmpty(q); err != nil {
 		return err
@@ -321,6 +388,26 @@ func importDump(q querier, d databaseDump) error {
 	for _, v := range d.Audit {
 		if _, err := q.Exec("INSERT INTO audit(seq,time,actor,action,target) VALUES($1,$2,$3,$4,$5)", v.Seq, v.Time, v.Actor, v.Action, v.Target); err != nil {
 			return err
+		}
+	}
+	for _, t := range schemaV2 {
+		params := make([]string, strings.Count(t.columns(), ",")+1)
+		for i := range params {
+			params[i] = "$" + strconv.Itoa(i+1)
+		}
+		stmt := "INSERT INTO " + t.name + "(" + t.columns() + ") VALUES(" + strings.Join(params, ",") + ")"
+		for _, row := range d.Tables[t.name] {
+			args := make([]any, len(row))
+			for i, value := range row {
+				if i <= strings.Count(t.textCols, ",") {
+					args[i] = value
+				} else {
+					args[i], _ = strconv.ParseInt(value, 10, 64)
+				}
+			}
+			if _, err := q.Exec(stmt, args...); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -562,7 +649,7 @@ func VerifyBackup(bundle string) (DatabaseManifest, error) {
 	if err != nil {
 		return m, err
 	}
-	if err = json.Unmarshal(raw, &m); err != nil || m.FormatVersion != 1 || m.SchemaVersion != 1 {
+	if err = json.Unmarshal(raw, &m); err != nil || m.FormatVersion != 1 || (m.SchemaVersion != 1 && m.SchemaVersion != schemaVersion) {
 		return m, errors.New("invalid or unsupported backup manifest")
 	}
 	raw, err = os.ReadFile(filepath.Join(bundle, "database.json"))
@@ -573,7 +660,7 @@ func VerifyBackup(bundle string) (DatabaseManifest, error) {
 		return m, errors.New("backup database checksum mismatch")
 	}
 	var d databaseDump
-	if err = json.Unmarshal(raw, &d); err != nil || d.Version != 1 {
+	if err = json.Unmarshal(raw, &d); err != nil || d.Version != m.SchemaVersion || d.validateTables() != nil {
 		return m, errors.New("invalid or unsupported logical database backup")
 	}
 	actual, err := makeManifest(d, bundle, m.SourceDriver)
@@ -629,6 +716,16 @@ func RestoreDatabaseToSQLite(bundle, stateDir string) (DatabaseManifest, error) 
 	check, err := readDump(tx)
 	if err != nil {
 		return m, err
+	}
+	if m.SchemaVersion == 1 {
+		// Compare the original v1 byte representation after verifying the
+		// migration left every new table empty.
+		for _, rows := range check.Tables {
+			if len(rows) != 0 {
+				return m, errors.New("unexpected rows in upgraded backup")
+			}
+		}
+		check.Version, check.Tables = 1, nil
 	}
 	checkRaw, _ := dumpBytes(check)
 	if digestBytes(checkRaw) != m.SHA256 {

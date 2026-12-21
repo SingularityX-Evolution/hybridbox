@@ -306,8 +306,11 @@ func validateRecoveryStore(db *storeDB, cfg Config) error {
 			return errors.New("control recovery could not validate existing tables")
 		}
 	}
+	if err := validateV2Tables(db); err != nil {
+		return errors.New("control recovery requires complete v2 tables")
+	}
 	var minimum, maximum, count int
-	if err := db.QueryRow("SELECT MIN(version),MAX(version),COUNT(*) FROM control_schema").Scan(&minimum, &maximum, &count); err != nil || minimum != 1 || maximum != 1 || count != 1 {
+	if err := db.QueryRow("SELECT MIN(version),MAX(version),COUNT(*) FROM control_schema").Scan(&minimum, &maximum, &count); err != nil || minimum != schemaVersion || maximum != schemaVersion || count != 1 {
 		return errors.New("control recovery requires the existing supported schema")
 	}
 	if err := db.QueryRow("SELECT COUNT(*) FROM control_identity").Scan(&count); err != nil || count != len(identityFiles) {

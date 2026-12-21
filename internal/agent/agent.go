@@ -49,7 +49,7 @@ type agent struct {
 	journal       journal
 	journalDir    string
 	transport     *transport.Server
-	links         *transport.LinkManager
+	links         *LinkManager
 	forwards      map[string]*storage.ForwardSet
 	forwardBoot   map[string]string
 	prepared      map[string]string
@@ -148,7 +148,7 @@ func Run(parent context.Context, c Config) (returnErr error) {
 			return err
 		}
 		defer a.transport.Close()
-		a.links, err = transport.NewLinkManager(transport.LinkConfig{StateDir: filepath.Join(c.RuntimeStateDir, "links"), NodeID: c.Client.NodeID, Server: a.transport, Endpoint: a.endpoint, Connection: a.linkConnection})
+		a.links, err = NewLinkManager(LinkConfig{StateDir: filepath.Join(c.RuntimeStateDir, "links"), NodeID: c.Client.NodeID, Server: a.transport, Endpoint: a.endpoint, Connection: a.linkConnection})
 		if err != nil {
 			return err
 		}

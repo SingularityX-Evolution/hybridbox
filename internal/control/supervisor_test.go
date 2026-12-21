@@ -407,7 +407,7 @@ func TestWriterLostRequiresConfirmedDriverFailure(t *testing.T) {
 func TestRecoveryRefusesEmptyOrChangedBindingsWithoutWrites(t *testing.T) {
 	f := newFixture(t, "operator")
 	db := f.s.store.db
-	for _, query := range []string{"CREATE TABLE control_schema(version INTEGER PRIMARY KEY)", "INSERT INTO control_schema(version) VALUES(1)", "CREATE TABLE control_identity(name TEXT PRIMARY KEY,sha256 TEXT NOT NULL)"} {
+	for _, query := range []string{"CREATE TABLE control_schema(version INTEGER PRIMARY KEY)", "INSERT INTO control_schema(version) VALUES(2)", "CREATE TABLE control_identity(name TEXT PRIMARY KEY,sha256 TEXT NOT NULL)"} {
 		if _, err := db.Exec(query); err != nil {
 			t.Fatal(err)
 		}

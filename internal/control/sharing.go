@@ -127,6 +127,9 @@ func (s *Server) sandboxInventory(a actor, objects []storedObject) ([]protocol.S
 	out := []protocol.Sandbox{}
 	visible := make(map[string]bool, len(boxes))
 	for _, box := range boxes {
+		if !a.projects[box.Project] {
+			continue
+		}
 		access := sandboxPermissions(a, box, shares[box.ID], s.cfg.Members[box.Owner] != "" && !revoked[box.Owner])
 		visible[box.ID] = access.View
 		if access.View {

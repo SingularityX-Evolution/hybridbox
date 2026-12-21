@@ -167,6 +167,11 @@ func (s *Server) idempotency(a actor, r *http.Request, scope string, payload any
 func (s *Server) saveOperation(a actor, scope, key, digest string, b protocol.Sandbox, op protocol.Operation) error {
 	return s.tx(func(tx *storeTx) error {
 		deferred := !canWrite(a, b.Owner)
+		if !deferred && (op.Action == "create" || op.Action == "start") {
+			if err := s.reserveRun(tx, a, b); err != nil {
+				return err
+			}
+		}
 		if !deferred {
 			if e := put(tx, "sandbox", b.ID, b); e != nil {
 				return e
@@ -198,7 +203,11 @@ func (s *Server) createSandbox(w http.ResponseWriter, r *http.Request, a actor) 
 	if e := read(r, &b); e != nil {
 		return e
 	}
-	key, digest, old, e := s.idempotency(a, r, "create", b)
+	scope := "create"
+	if a.project != s.cfg.Project {
+		scope += "/" + a.project
+	}
+	key, digest, old, e := s.idempotency(a, r, scope, b)
 	if e != nil {
 		return e
 	}
@@ -206,17 +215,17 @@ func (s *Server) createSandbox(w http.ResponseWriter, r *http.Request, a actor) 
 		operationResponse(w, *old)
 		return nil
 	}
-	if b.Project != "" && b.Project != s.cfg.Project {
+	if b.Project != "" && b.Project != a.project {
 		return fail(403, "forbidden", "wrong project")
 	}
-	if b.ID != "" || b.WorkDiskID != "" || b.Owner != "" || b.Revision != 0 || b.Generation != 0 || b.BootID != "" || b.Desired != "" || b.Observed != "" || b.Readiness != "" || b.AccessRevoked || b.Access != nil {
+	if b.OrgID != "" || b.ID != "" || b.WorkDiskID != "" || b.Owner != "" || b.Revision != 0 || b.Generation != 0 || b.BootID != "" || b.Desired != "" || b.Observed != "" || b.Readiness != "" || b.AccessRevoked || b.Access != nil {
 		return fail(400, "invalid_request", "server-managed sandbox fields must be omitted")
 	}
 	n, e := get[protocol.Node](s.store.db, "node", b.NodeID)
 	if e != nil && !errors.Is(e, sql.ErrNoRows) {
 		return databaseUnavailable()
 	}
-	if e != nil || n.Revoked {
+	if e != nil || n.Revoked || n.Project != a.project || n.Role == protocol.NodeRoleEgressOnly {
 		return fail(400, "invalid_node", "node unavailable")
 	}
 	if e := s.nodeEligible(n); e != nil {
@@ -273,13 +282,13 @@ func (s *Server) createSandbox(w http.ResponseWriter, r *http.Request, a actor) 
 		}
 	}
 	for _, v := range all {
-		if v.Name == b.Name && v.Owner == a.subject && v.Desired != "deleted" {
+		if v.Project == a.project && v.Name == b.Name && v.Owner == a.subject && v.Desired != "deleted" {
 			return fail(409, "name_conflict", "sandbox name already exists")
 		}
 	}
 	b.ID = protocol.NewID("sbx")
 	b.WorkDiskID = protocol.NewID("disk")
-	b.Project = s.cfg.Project
+	b.Project, b.OrgID = a.project, a.orgID
 	b.Owner = a.subject
 	b.Desired = "running"
 	b.Observed = "provisioning"
@@ -297,15 +306,15 @@ func (s *Server) createSandbox(w http.ResponseWriter, r *http.Request, a actor) 
 		return fail(400, "invalid_environment", "Firecracker kernel and SHA256 required")
 	}
 	for _, m := range b.Mounts {
-		if _, e = get[protocol.StorageProfile](s.store.db, "storage", m.Dataset); e != nil {
+		if profile, err := get[protocol.StorageProfile](s.store.db, "storage", m.Dataset); err != nil || (profile.Project != "" && profile.Project != b.Project) {
 			return fail(400, "invalid_mount", "unknown storage profile")
 		}
 		if !validMount(m.Target) {
 			return fail(400, "invalid_mount", "mount target must be a directory below /data")
 		}
 	}
-	op := protocol.Operation{ID: protocol.NewID("op"), IdempotencyKey: key, Actor: a.subject, Project: s.cfg.Project, NodeID: n.ID, SandboxID: b.ID, Action: "create", ExpectedRevision: 1, State: "pending", CreatedAt: s.now(), UpdatedAt: s.now()}
-	if e = s.saveOperation(a, "create", key, digest, b, op); e != nil {
+	op := protocol.Operation{ID: protocol.NewID("op"), IdempotencyKey: key, Actor: a.subject, Project: b.Project, OrgID: b.OrgID, NodeID: n.ID, SandboxID: b.ID, Action: "create", ExpectedRevision: 1, State: "pending", CreatedAt: s.now(), UpdatedAt: s.now()}
+	if e = s.saveOperation(a, scope, key, digest, b, op); e != nil {
 		return e
 	}
 	operationResponse(w, op)
@@ -341,7 +350,11 @@ func (s *Server) action(w http.ResponseWriter, r *http.Request, a actor, id stri
 	if e != nil {
 		return databaseUnavailable()
 	}
-	if b.Project != s.cfg.Project {
+	allowed, err := s.tenant.AllowsProject(s.store.db, a, b.Project)
+	if err != nil {
+		return err
+	}
+	if b.Project != a.project || !allowed {
 		return fail(404, "not_found", "sandbox not found")
 	}
 	access, e := s.sandboxAccess(s.store.db, a, b)
@@ -425,7 +438,7 @@ func (s *Server) action(w http.ResponseWriter, r *http.Request, a actor, id stri
 		return fail(400, "invalid_action", "unsupported lifecycle action")
 	}
 	s.applyLifecycleAction(&b, req.Action)
-	op := protocol.Operation{ID: protocol.NewID("op"), IdempotencyKey: key, Actor: a.subject, Project: s.cfg.Project, NodeID: b.NodeID, SandboxID: b.ID, Action: req.Action, ExpectedRevision: b.Revision, State: "pending", CreatedAt: s.now(), UpdatedAt: s.now()}
+	op := protocol.Operation{ID: protocol.NewID("op"), IdempotencyKey: key, Actor: a.subject, Project: b.Project, OrgID: b.OrgID, NodeID: b.NodeID, SandboxID: b.ID, Action: req.Action, ExpectedRevision: b.Revision, State: "pending", CreatedAt: s.now(), UpdatedAt: s.now()}
 	if e = s.saveOperation(a, scope, key, digest, b, op); e != nil {
 		return e
 	}

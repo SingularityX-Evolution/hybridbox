@@ -98,6 +98,8 @@ func (g GPURequest) Validate() error {
 const GuestEgressProxyPort = 3128
 
 type NetworkPolicy struct {
+	EgressMode          EgressMode     `json:"egress_mode,omitempty"`
+	EgressNodeID        string         `json:"egress_node_id,omitempty"`
 	AllowPublicInternet bool           `json:"allow_public_internet"`
 	L4Allowlist         []L4Endpoint   `json:"l4_allowlist,omitempty"`
 	PreferVsock         bool           `json:"prefer_vsock,omitempty"`
@@ -116,6 +118,18 @@ type VsockForward struct {
 }
 
 func (p NetworkPolicy) Validate() error {
+	switch p.EgressMode {
+	case EgressModeCreator:
+		if !ValidID(p.EgressNodeID) {
+			return fmt.Errorf("creator egress requires a valid node ID")
+		}
+	case "", EgressModeHost, EgressModeDisabled:
+		if p.EgressNodeID != "" {
+			return fmt.Errorf("egress node requires creator mode")
+		}
+	default:
+		return fmt.Errorf("invalid egress mode")
+	}
 	if len(p.L4Allowlist) > 64 || len(p.VsockForwards) > 32 {
 		return fmt.Errorf("network policy exceeds endpoint limits")
 	}

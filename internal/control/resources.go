@@ -30,7 +30,7 @@ func (s *Server) services(w http.ResponseWriter, r *http.Request, a actor) error
 		}
 		out := []protocol.Service{}
 		for _, service := range services {
-			if visible[service.SandboxID] {
+			if a.projects[service.Project] && visible[service.SandboxID] {
 				out = append(out, service)
 			}
 		}
@@ -93,7 +93,7 @@ func (s *Server) links(w http.ResponseWriter, r *http.Request, a actor) error {
 		}
 		out := []protocol.Link{}
 		for _, x := range v {
-			if canRead(a, x.Owner) {
+			if a.projects[x.Project] && canRead(a, x.Owner) {
 				out = append(out, x)
 			}
 		}
@@ -159,7 +159,7 @@ func (s *Server) storageProfiles(w http.ResponseWriter, r *http.Request, a actor
 		if e != nil {
 			return e
 		}
-		write(w, 200, v)
+		write(w, 200, visibleStorage(a, v))
 		return nil
 	}
 	if r.Method != "POST" {
@@ -392,6 +392,12 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 				if b.NodeID != n.ID {
 					continue
 				}
+				if err := s.metering.OnSandboxWindowClose(tx, b, "NodeRevoked", s.now()); err != nil {
+					return err
+				}
+				if err := s.tenant.ReleaseQuota(tx, b.ID, "NodeRevoked"); err != nil {
+					return err
+				}
 				if err := s.revokeWorkload(tx, b.ID, ""); err != nil {
 					return err
 				}
@@ -432,6 +438,12 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 				b.Readiness = "notready"
 				b.Reason = "AccessRevoked"
 				b.UpdatedAt = s.now()
+				if err := s.metering.OnSandboxWindowClose(tx, b, "AccessRevoked", b.UpdatedAt); err != nil {
+					return err
+				}
+				if err := s.tenant.ReleaseQuota(tx, b.ID, "AccessRevoked"); err != nil {
+					return err
+				}
 				if e = s.revokeWorkload(tx, b.ID, ""); e != nil {
 					return e
 				}
@@ -455,6 +467,11 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 				}
 				if active && (op.Actor == req.ID || (revokedSandboxes[op.SandboxID] && creating)) {
 					op.State, op.Error, op.UpdatedAt = "cancelled", "access revoked", s.now()
+					if creating && !revokedSandboxes[op.SandboxID] {
+						if err := s.tenant.ReleaseQuota(tx, op.SandboxID, "cancelled"); err != nil {
+							return err
+						}
+					}
 					if e = put(tx, "operation", op.ID, op); e != nil {
 						return e
 					}

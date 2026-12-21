@@ -34,6 +34,9 @@ type Capability struct {
 	ResourceLimits   *NodeLimits       `json:"resource_limits,omitempty"`
 }
 type Node struct {
+	Role             NodeRole         `json:"role,omitempty"`
+	ComputeQuota     int              `json:"compute_quota,omitempty"`
+	OrgID            string           `json:"org_id,omitempty"`
 	ID               string           `json:"id"`
 	Name             string           `json:"name"`
 	Project          string           `json:"project"`
@@ -84,6 +87,7 @@ type Mount struct {
 	ReadOnly bool   `json:"read_only"`
 }
 type Sandbox struct {
+	OrgID            string            `json:"org_id,omitempty"`
 	ID               string            `json:"id"`
 	Name             string            `json:"name"`
 	Project          string            `json:"project"`
@@ -138,6 +142,7 @@ func (s Sandbox) Validate() error {
 }
 
 type Operation struct {
+	OrgID            string    `json:"org_id,omitempty"`
 	ID               string    `json:"id"`
 	IdempotencyKey   string    `json:"idempotency_key"`
 	Actor            string    `json:"actor"`

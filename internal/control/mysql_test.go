@@ -44,6 +44,9 @@ func TestMySQLStatementTranslation(t *testing.T) {
 		input, want    string
 		args, wantArgs []any
 	}{
+		{"INSERT INTO metering_ledger(idem_key) VALUES($1) ON CONFLICT(idem_key) DO NOTHING", "INSERT INTO metering_ledger(idem_key) VALUES(?) ON DUPLICATE KEY UPDATE idem_key=idem_key", []any{"x"}, []any{"x"}},
+		{"INSERT INTO metering_balances VALUES($1,$2,$3,$4) ON CONFLICT(scope_kind, scope_id, metric_kind) DO UPDATE SET balance_units=balance_units+excluded.balance_units", "INSERT INTO metering_balances VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE balance_units=balance_units+VALUES(balance_units)", []any{"user", "x", "relay_bytes", -1}, []any{"user", "x", "relay_bytes", -1}},
+		{"SELECT 'ON CONFLICT(idem_key) DO NOTHING'", "SELECT 'ON CONFLICT(idem_key) DO NOTHING'", nil, nil},
 		{"SELECT key,value FROM settings WHERE key=$1", "SELECT `key`,value FROM settings WHERE `key`=?", []any{"project"}, []any{"project"}},
 		{"SELECT '$1 key',\"key\",`key` FROM settings WHERE key=$2 OR key=$1 OR key=$2", "SELECT '$1 key',\"key\",`key` FROM settings WHERE `key`=? OR `key`=? OR `key`=?", []any{"one", "two"}, []any{"two", "one", "two"}},
 		{"INSERT INTO objects(kind,id,data) VALUES($1,$2,$3) ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data", "INSERT INTO objects(kind,id,data) VALUES(?,?,?) ON DUPLICATE KEY UPDATE data=VALUES(data)", []any{"node", "n", []byte{0, 255}}, []any{"node", "n", []byte{0, 255}}},

@@ -122,7 +122,7 @@ func (s *Server) queueResize(w http.ResponseWriter, a actor, b protocol.Sandbox,
 	}
 	b.Revision++
 	b.UpdatedAt = s.now()
-	op := protocol.Operation{ID: protocol.NewID("op"), IdempotencyKey: key, Actor: a.subject, Project: b.Project,
+	op := protocol.Operation{ID: protocol.NewID("op"), IdempotencyKey: key, Actor: a.subject, Project: b.Project, OrgID: b.OrgID,
 		NodeID: b.NodeID, SandboxID: b.ID, Action: "resize", Resize: &target, ExpectedRevision: b.Revision,
 		State: "pending", CreatedAt: s.now(), UpdatedAt: s.now()}
 	if err := s.saveOperation(a, scope, key, digest, b, op); err != nil {

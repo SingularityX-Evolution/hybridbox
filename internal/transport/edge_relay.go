@@ -35,7 +35,18 @@ type EdgeRelay struct {
 	err            error
 }
 
+type EdgeRelayOptions struct {
+	STUNAddr       string
+	DisableSTUN    bool
+	PublicSTUNHost string
+}
+
 func NewEdgeRelay(parent context.Context, address, hostname string, port int, keyFile string, cfg client.Config) (*EdgeRelay, error) {
+	return NewEdgeRelayWithOptions(parent, address, hostname, port, keyFile, cfg, EdgeRelayOptions{})
+}
+
+// Edge STUN remains disabled until the protected listener is available.
+func NewEdgeRelayWithOptions(parent context.Context, address, hostname string, port int, keyFile string, cfg client.Config, opts EdgeRelayOptions) (*EdgeRelay, error) {
 	if _, err := loopbackAddress(address); err != nil {
 		return nil, err
 	}

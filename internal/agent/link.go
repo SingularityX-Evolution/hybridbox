@@ -1,14 +1,6 @@
 //go:build !windows
 
-// LinkManager is node-agent only: it listens on private Unix sockets and
-// reverse-forwards them into guests over internal/guest SSH. It is excluded
-// on Windows, so the windows/amd64 cmd/hbx build has zero internal/guest
-// dependency; there is no Windows node host, so nothing on Windows needs it.
-// On darwin and linux this file still gives cmd/hbx an unused transitive
-// dependency on internal/guest (hbx never calls LinkManager). M1 moves
-// LinkManager into a node package to remove it; internal/agent is unchanged.
-
-package transport
+package agent
 
 import (
 	"context"
@@ -22,12 +14,13 @@ import (
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/guest"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
 )
 
 type LinkConfig struct {
 	StateDir string
 	NodeID   string
-	Server   *Server
+	Server   *transport.Server
 	Endpoint func(context.Context, string) (protocol.GuestEndpoint, error)
 	// Connection uses the enrolled node's mTLS identity, and the node's tailcat
 	// key, to request a grant for a control-plane registered link.
@@ -47,7 +40,7 @@ type linkHandle struct {
 	path       string
 	mu         sync.Mutex
 	once       sync.Once
-	client     *Client
+	client     *transport.Client
 	connection protocol.Connection
 	err        error
 }
@@ -177,7 +170,7 @@ func (m *LinkManager) start(parent context.Context, l protocol.Link) (*linkHandl
 		}
 	}()
 	go func() {
-		_ = Forward(ctx, h.listener, func(ctx context.Context) (net.Conn, error) {
+		_ = transport.Forward(ctx, h.listener, func(ctx context.Context) (net.Conn, error) {
 			h.mu.Lock()
 			client := h.client
 			connection := h.connection

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -170,7 +171,7 @@ func initMySQLSchema(db *storeDB) error {
 	if err := db.QueryRow("SELECT MIN(version),MAX(version),COUNT(*) FROM control_schema").Scan(&min, &max, &count); err != nil {
 		return err
 	}
-	if min != 1 || max != 1 || count != 1 {
+	if min < 1 || min > schemaVersion || max != min || count != 1 {
 		return errors.New("unsupported control database schema version")
 	}
 	// Binary keys preserve case and trailing spaces, independent of database
@@ -188,13 +189,15 @@ func initMySQLSchema(db *storeDB) error {
 			return err
 		}
 	}
-	return nil
+	return migrateSchemaV2(db, min)
 }
+
+var mysqlConflict = regexp.MustCompile(`(?i)^ON\s+CONFLICT\s*\(\s*([a-z_]+)(?:\s*,\s*[a-z_]+)*\s*\)\s+DO\s+(NOTHING|UPDATE\s+SET)\b`)
 
 // Only the store's fixed SQL vocabulary is adapted. Values remain parameters;
 // quoted SQL literals/identifiers are copied verbatim and never rewritten.
 func mysqlStatement(q string, args []any) (string, []any) {
-	q = strings.ReplaceAll(q, "ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data", "ON DUPLICATE KEY UPDATE data=VALUES(data)")
+	upsert := false
 	q = strings.ReplaceAll(q, "CAST(CAST(value AS BIGINT)+1 AS TEXT)", "CAST(CAST(value AS SIGNED)+1 AS CHAR)")
 	var b strings.Builder
 	var bound []any
@@ -244,6 +247,28 @@ func mysqlStatement(q string, args []any) (string, []any) {
 				i++
 			}
 			word := q[start:i]
+			if strings.EqualFold(word, "ON") {
+				if match := mysqlConflict.FindStringSubmatch(q[start:]); match != nil {
+					i = start + len(match[0])
+					b.WriteString("ON DUPLICATE KEY UPDATE")
+					if strings.EqualFold(match[2], "NOTHING") {
+						// A self-assignment keeps strict-mode errors visible.
+						b.WriteString(" " + match[1] + "=" + match[1])
+					} else {
+						upsert = true
+					}
+					continue
+				}
+			}
+			if upsert && strings.EqualFold(word, "excluded") && i < len(q) && q[i] == '.' {
+				i++
+				col := i
+				for i < len(q) && (q[i] >= 'a' && q[i] <= 'z' || q[i] == '_') {
+					i++
+				}
+				b.WriteString("VALUES(" + q[col:i] + ")")
+				continue
+			}
 			if word == "key" {
 				b.WriteString("`key`")
 			} else {

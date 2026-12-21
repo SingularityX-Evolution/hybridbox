@@ -70,6 +70,10 @@ func run(ctx context.Context, args []string, in io.Reader, out, errout io.Writer
 	switch args[0] {
 	case "help", "--help":
 		return a.usage()
+	case "tenant":
+		return tenantCommand(&a, ctx, args[1:])
+	case "metering":
+		return meteringCommand(&a, ctx, args[1:])
 	case "control":
 		return a.control(ctx, args[1:])
 	case "dev-idp":
@@ -106,6 +110,8 @@ func run(ctx context.Context, args []string, in io.Reader, out, errout io.Writer
 }
 func (a *app) usage() error {
 	_, e := fmt.Fprintln(a.out, `sbx [--config .sbx/client.json] [--json] COMMAND
+  tenant                    Manage organizations and projects (optional)
+  metering                  Inspect resource usage (optional)
   control serve|backup       Run TLS control or make an offline consistent backup
   control db-check           Validate private --database-config against the PG target
   control db-export|db-migrate|db-verify  Offline transfer preserving node and VM identities

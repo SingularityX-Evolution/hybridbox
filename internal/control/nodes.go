@@ -87,11 +87,14 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 		for _, queued := range pending {
 			op := queued.Operation
 			b := byID[op.SandboxID]
-			role, err := s.memberRoleFrom(tx, op.Actor)
-			if err != nil {
-				return err
+			requester := actor{subject: op.Actor, project: b.Project, orgID: b.OrgID}
+			if err := s.tenant.AuthorizeActor(tx, &requester, b.Project); err != nil {
+				if denied, ok := err.(*apiError); !ok || denied.status != http.StatusForbidden {
+					return err
+				}
+				requester.role = ""
 			}
-			access, err := s.sandboxAccess(tx, actor{subject: op.Actor, role: role}, b)
+			access, err := s.sandboxAccess(tx, requester, b)
 			if err != nil {
 				return err
 			}
@@ -100,7 +103,7 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 				allowed = access.Delete
 			}
 			if op.Action == "resize" {
-				allowed = access.Delete && !b.AccessRevoked && b.Project == s.cfg.Project && b.Desired == "stopped"
+				allowed = access.Delete && !b.AccessRevoked && b.Project == a.node.Project && b.Desired == "stopped"
 				if op.State == "pending" {
 					if !allowed || b.Observed != "stopped" || sizingCapability(*a.node, b) == nil {
 						op.State, op.Error, op.UpdatedAt = "cancelled", "resize authorization, stopped state or node support changed", s.now()
@@ -127,6 +130,9 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 			if customCreate && sizingCapability(*a.node, b) == nil {
 				if op.State == "pending" {
 					op.State, op.Error, op.UpdatedAt = "cancelled", "target node no longer reports resource sizing support", s.now()
+					if err := s.tenant.ReleaseQuota(tx, b.ID, "cancelled"); err != nil {
+						return err
+					}
 					if err := put(tx, "operation", op.ID, op); err != nil {
 						return err
 					}
@@ -146,6 +152,11 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 			if !allowed || (b.AccessRevoked && (op.Action == "create" || op.Action == "start")) {
 				op.State = "cancelled"
 				op.Error = "operation actor is no longer authorized"
+				if !queued.Deferred && (op.Action == "create" || op.Action == "start") {
+					if err := s.tenant.ReleaseQuota(tx, b.ID, "cancelled"); err != nil {
+						return err
+					}
+				}
 				op.UpdatedAt = s.now()
 				if e := put(tx, "operation", op.ID, op); e != nil {
 					return e
@@ -154,6 +165,11 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 			}
 			if queued.Deferred {
 				s.applyLifecycleAction(&b, op.Action)
+				if op.Action == "start" {
+					if err := s.reserveRun(tx, requester, b); err != nil {
+						return err
+					}
+				}
 				if e := put(tx, "sandbox", b.ID, b); e != nil {
 					return e
 				}
@@ -231,6 +247,9 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 	n := *a.node
 	n.LastSeen = s.now()
 	if req.Status != nil {
+		if path := req.Status.TransportPath; path != nil && path.Validate() != nil {
+			return fail(400, "invalid_status", "invalid transport path status")
+		}
 		if err := validateNodeStatus(*req.Status, n.Limits); err != nil {
 			return err
 		}
@@ -346,6 +365,9 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 			op.UpdatedAt = s.now()
 			applyRuntime(&b, res.Runtime)
 			b.UpdatedAt = s.now()
+			if err := s.recordRuntime(tx, b, res.State == "succeeded", b.UpdatedAt); err != nil {
+				return err
+			}
 			if e = put(tx, "operation", op.ID, op); e != nil {
 				return e
 			}
@@ -378,6 +400,9 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 			}
 			if !b.AccessRevoked && b.BootID != "" && obs.Runtime.BootID != "" && b.BootID != obs.Runtime.BootID && obs.Runtime.State == "running" {
 				if b.Reason != "UnexpectedGuestRestart" {
+					if err := s.metering.OnSandboxWindowClose(tx, b, "UnexpectedGuestRestart", s.now()); err != nil {
+						return err
+					}
 					if e = s.revokeWorkload(tx, b.ID, ""); e != nil {
 						return e
 					}
@@ -426,6 +451,9 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 				b.Readiness = "notready"
 			}
 			b.UpdatedAt = s.now()
+			if err := s.recordRuntime(tx, b, false, b.UpdatedAt); err != nil {
+				return err
+			}
 			if e = put(tx, "sandbox", b.ID, b); e != nil {
 				return e
 			}

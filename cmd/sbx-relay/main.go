@@ -25,7 +25,9 @@ func main() {
 
 func run() error {
 	httpAddress := flag.String("http", "127.0.0.1:0", "loopback DERP HTTP endpoint (served over ephemeral TLS)")
-	stunAddress := flag.String("stun", "127.0.0.1:0", "loopback STUN UDP endpoint")
+	stunAddress := flag.String("stun", "", "STUN UDP endpoint (local default 127.0.0.1:0, reserved in edge mode)")
+	disableSTUN := flag.Bool("disable-stun", false, "disable edge STUN")
+	publicSTUNHost := flag.String("public-stun-host", "", "public edge STUN hostname")
 	output := flag.String("region", "", "required output file for the public DERP region JSON")
 	publicHost := flag.String("public-host", "", "public TLS edge hostname; enables authenticated edge mode")
 	publicPort := flag.Int("public-port", 9443, "public TLS edge port")
@@ -45,7 +47,7 @@ func run() error {
 	}
 	var region *tailcfg.DERPRegion
 	if *publicHost != "" {
-		edge, err := transport.NewEdgeRelay(ctx, *httpAddress, *publicHost, *publicPort, *keyFile, client.Config{URL: *controlURL, CAFile: *controlCA})
+		edge, err := transport.NewEdgeRelayWithOptions(ctx, *httpAddress, *publicHost, *publicPort, *keyFile, client.Config{URL: *controlURL, CAFile: *controlCA}, transport.EdgeRelayOptions{STUNAddr: *stunAddress, DisableSTUN: *disableSTUN || *stunAddress == "", PublicSTUNHost: *publicSTUNHost})
 		if err != nil {
 			return err
 		}
@@ -54,6 +56,9 @@ func run() error {
 	} else {
 		if *keyFile != "" || *controlURL != "" || *controlCA != "" {
 			return fmt.Errorf("edge configuration requires --public-host")
+		}
+		if *stunAddress == "" {
+			*stunAddress = "127.0.0.1:0"
 		}
 		local, err := transport.NewLocalRelay(ctx, *httpAddress, *stunAddress)
 		if err != nil {

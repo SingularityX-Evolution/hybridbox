@@ -87,7 +87,7 @@ func TestHelpListsClientCommandsOnly(t *testing.T) {
 	if err := run(context.Background(), []string{"help"}, strings.NewReader(""), &out, &out); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"version", "login", "nodes | list", "catalog", "operations", "create NAME", "--cpu N", "--memory MIB", "--disk GIB", "start|stop|force-stop|delete", "resize NAME", "members", "share list", "share set", "share revoke", "revoke --kind", "remote templates|list|get|create|start|stop|suspend|resume|delete|operations|exec", "exec NAME -- ARGV", "connect NAME SERVICE", "terminal NAME"} {
+	for _, want := range []string{"version", "daemon", "usage", "metering", "login", "nodes | list", "catalog", "operations", "create NAME", "--cpu N", "--memory MIB", "--disk GIB", "start|stop|force-stop|delete", "resize NAME", "members", "share list", "share set", "share revoke", "revoke --kind", "remote templates|list|get|create|start|stop|suspend|resume|delete|operations|exec", "exec NAME -- ARGV", "connect NAME SERVICE", "terminal NAME"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("help is missing %q", want)
 		}
@@ -255,6 +255,7 @@ func TestConnectAndExecRejectUnsafeInputBeforeNetwork(t *testing.T) {
 // lightweight client must never link on any platform. scripts/build.sh
 // enforces the same list before building each hbx artifact.
 var forbiddenClientDeps = []string{
+	"github.com/SingularityX-Evolution/hybridbox/internal/guest",
 	"github.com/SingularityX-Evolution/hybridbox/internal/control",
 	"github.com/SingularityX-Evolution/hybridbox/internal/agent",
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime",
@@ -264,18 +265,8 @@ var forbiddenClientDeps = []string{
 	"github.com/SingularityX-Evolution/hybridbox/internal/websso",
 }
 
-// hbxTargets are every platform scripts/build.sh ships hbx for. Windows also
-// forbids internal/guest: internal/transport/link.go (node-only LinkManager)
-// is excluded there by build tag, while darwin/linux still carry that unused
-// transitive dependency until M1 moves LinkManager into a node package.
-var hbxTargets = []struct {
-	goos, goarch string
-	extra        []string
-}{
-	{"darwin", "arm64", nil},
-	{"linux", "amd64", nil},
-	{"linux", "arm64", nil},
-	{"windows", "amd64", []string{"github.com/SingularityX-Evolution/hybridbox/internal/guest"}},
+var hbxTargets = []struct{ goos, goarch string }{
+	{"darwin", "arm64"}, {"linux", "amd64"}, {"linux", "arm64"}, {"windows", "amd64"},
 }
 
 func TestDependencyPurity(t *testing.T) {
@@ -306,7 +297,7 @@ func TestDependencyPurity(t *testing.T) {
 					t.Fatalf("dependency listing incomplete: missing %s", required)
 				}
 			}
-			for _, forbidden := range append(append([]string(nil), forbiddenClientDeps...), target.extra...) {
+			for _, forbidden := range forbiddenClientDeps {
 				for dep := range deps {
 					if dep == forbidden || strings.HasPrefix(dep, forbidden+"/") {
 						t.Errorf("hbx links forbidden package %s", dep)
