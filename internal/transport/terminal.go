@@ -22,7 +22,7 @@ func validOperationPayload(action string, h protocol.ConnectHeader) bool {
 	switch action {
 	case "exec":
 		return (h.Exec != nil) != (h.Terminal != nil)
-	case "connect", "node-probe":
+	case "connect", "node-probe", "egress":
 		return h.Exec == nil && h.Terminal == nil
 	default:
 		return false

@@ -219,11 +219,11 @@ func openSQLiteStore(dir string, restoring bool) (*store, error) {
 		_ = db.Close()
 		return nil, e
 	}
-	if version > 1 {
+	if version < 0 || version > schemaVersion {
 		_ = db.Close()
-		return nil, fmt.Errorf("control schema %d is newer than supported version 1", version)
+		return nil, fmt.Errorf("unsupported control schema %d", version)
 	}
-	const schema = `PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA user_version=1;
+	const schema = `PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
  CREATE TABLE IF NOT EXISTS objects(kind TEXT NOT NULL,id TEXT NOT NULL,data BLOB NOT NULL,PRIMARY KEY(kind,id));
  CREATE TABLE IF NOT EXISTS enrollments(hash TEXT PRIMARY KEY,owner TEXT NOT NULL,expires INTEGER NOT NULL,used INTEGER NOT NULL DEFAULT 0);
  CREATE TABLE IF NOT EXISTS idempotency(actor TEXT NOT NULL,scope TEXT NOT NULL,key TEXT NOT NULL,request_hash TEXT NOT NULL,operation_id TEXT NOT NULL,PRIMARY KEY(actor,scope,key));
@@ -235,8 +235,13 @@ func openSQLiteStore(dir string, restoring bool) (*store, error) {
 		_ = db.Close()
 		return nil, e
 	}
+	wrapped := &storeDB{pool: db}
+	if e = migrateSchemaV2(wrapped, version); e != nil {
+		_ = db.Close()
+		return nil, e
+	}
 	success = true
-	return &store{db: &storeDB{pool: db}, lock: lock}, nil
+	return &store{db: wrapped, lock: lock}, nil
 }
 
 type querier interface {

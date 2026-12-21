@@ -23,9 +23,25 @@ func main() {
 	}
 }
 
+// M1-D installs its reporter in a separate file. A configured reporter
+// must not silently discard usage if the implementation is missing.
+var configureRelayReporting = func(ctx context.Context, opts *transport.EdgeRelayOptions) error {
+	if opts.RelayReportURL != "" || opts.RelayReportSecretFile != "" {
+		return fmt.Errorf("relay reporting unavailable in this build")
+	}
+	return nil
+}
+
 func run() error {
 	httpAddress := flag.String("http", "127.0.0.1:0", "loopback DERP HTTP endpoint (served over ephemeral TLS)")
-	stunAddress := flag.String("stun", "127.0.0.1:0", "loopback STUN UDP endpoint")
+	stunAddress := flag.String("stun", "", "STUN UDP endpoint (local default 127.0.0.1:0, reserved in edge mode)")
+	disableSTUN := flag.Bool("disable-stun", false, "disable edge STUN")
+	publicSTUNHost := flag.String("public-stun-host", "", "public edge STUN hostname")
+	publicSTUNPort := flag.Int("public-stun-port", 0, "public edge STUN port")
+	stunMaxPPS := flag.Int("stun-max-pps", 0, "edge STUN packet limit per second")
+	stunBurst := flag.Int("stun-burst", 0, "edge STUN burst limit")
+	reportURL := flag.String("relay-report-url", "", "relay reporting endpoint")
+	reportSecret := flag.String("relay-report-secret-file", "", "private relay reporting secret file")
 	output := flag.String("region", "", "required output file for the public DERP region JSON")
 	publicHost := flag.String("public-host", "", "public TLS edge hostname; enables authenticated edge mode")
 	publicPort := flag.Int("public-port", 9443, "public TLS edge port")
@@ -45,15 +61,33 @@ func run() error {
 	}
 	var region *tailcfg.DERPRegion
 	if *publicHost != "" {
-		edge, err := transport.NewEdgeRelay(ctx, *httpAddress, *publicHost, *publicPort, *keyFile, client.Config{URL: *controlURL, CAFile: *controlCA})
+		opts := transport.EdgeRelayOptions{
+			STUNAddr: *stunAddress, DisableSTUN: *disableSTUN || *stunAddress == "", PublicSTUNHost: *publicSTUNHost,
+			PublicSTUNPort: *publicSTUNPort, STUNMaxPPS: *stunMaxPPS, STUNBurst: *stunBurst,
+			RelayReportURL: *reportURL, RelayReportSecretFile: *reportSecret,
+		}
+		if err := configureRelayReporting(ctx, &opts); err != nil {
+			return err
+		}
+		edge, err := transport.NewEdgeRelayWithOptions(ctx, *httpAddress, *publicHost, *publicPort, *keyFile, client.Config{URL: *controlURL, CAFile: *controlCA}, opts)
 		if err != nil {
 			return err
 		}
 		relay = edge
 		region = edge.Region
 	} else {
-		if *keyFile != "" || *controlURL != "" || *controlCA != "" {
+		edgeOnly := false
+		flag.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "disable-stun", "public-stun-host", "public-stun-port", "stun-max-pps", "stun-burst", "relay-report-url", "relay-report-secret-file":
+				edgeOnly = true
+			}
+		})
+		if edgeOnly || *keyFile != "" || *controlURL != "" || *controlCA != "" {
 			return fmt.Errorf("edge configuration requires --public-host")
+		}
+		if *stunAddress == "" {
+			*stunAddress = "127.0.0.1:0"
 		}
 		local, err := transport.NewLocalRelay(ctx, *httpAddress, *stunAddress)
 		if err != nil {

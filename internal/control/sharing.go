@@ -11,24 +11,26 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
-func (s *Server) members(w http.ResponseWriter) error {
-	objects, err := listKinds(s.store.db, "revoked-member")
+func (t staticTenant) ListMembers(q querier, a actor) ([]protocol.Member, error) {
+	if a.project != t.s.cfg.Project {
+		return nil, fail(403, "forbidden", "wrong project")
+	}
+	objects, err := listKinds(q, "revoked-member")
 	if err != nil {
-		return databaseUnavailable()
+		return nil, databaseUnavailable()
 	}
 	revoked := map[string]bool{}
 	for _, object := range objects {
 		revoked[object.id] = true
 	}
 	out := []protocol.Member{}
-	for subject, role := range s.cfg.Members {
+	for subject, role := range t.s.cfg.Members {
 		if !revoked[subject] {
 			out = append(out, protocol.Member{Subject: subject, Role: role})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Subject < out[j].Subject })
-	write(w, http.StatusOK, out)
-	return nil
+	return out, nil
 }
 
 func readSandboxShares(q querier, id string) (protocol.SandboxShares, error) {
@@ -49,6 +51,9 @@ func readSandboxShares(q querier, id string) (protocol.SandboxShares, error) {
 // identities never inherit user permissions, and actor-specific access is only
 // attached to response copies.
 func (s *Server) sandboxAccess(q querier, a actor, b protocol.Sandbox) (protocol.SandboxAccess, error) {
+	if !s.inProject(a, b.Project) {
+		return protocol.SandboxAccess{}, nil
+	}
 	if a.node != nil || a.role == "" || canRead(a, b.Owner) || b.AccessRevoked || b.Desired == "deleted" {
 		return sandboxPermissions(a, b, nil, false), nil
 	}
@@ -59,7 +64,7 @@ func (s *Server) sandboxAccess(q querier, a actor, b protocol.Sandbox) (protocol
 	ownerActive := false
 	for _, share := range shares.Shares {
 		if share.Subject == a.subject {
-			role, err := s.memberRoleFrom(q, b.Owner)
+			role, err := s.tenant.MemberRole(q, a.project, b.Owner)
 			if err != nil {
 				return protocol.SandboxAccess{}, err
 			}
@@ -127,7 +132,22 @@ func (s *Server) sandboxInventory(a actor, objects []storedObject) ([]protocol.S
 	out := []protocol.Sandbox{}
 	visible := make(map[string]bool, len(boxes))
 	for _, box := range boxes {
-		access := sandboxPermissions(a, box, shares[box.ID], s.cfg.Members[box.Owner] != "" && !revoked[box.Owner])
+		if !a.projects[box.Project] {
+			continue
+		}
+		active := false
+		if len(shares[box.ID]) > 0 && !canRead(a, box.Owner) {
+			if _, static := s.tenant.(staticTenant); static {
+				active = s.cfg.Members[box.Owner] != "" && !revoked[box.Owner]
+			} else {
+				role, err := s.tenant.MemberRole(s.store.db, a.project, box.Owner)
+				if err != nil {
+					return nil, nil, err
+				}
+				active = role != ""
+			}
+		}
+		access := sandboxPermissions(a, box, shares[box.ID], active)
 		visible[box.ID] = access.View
 		if access.View {
 			box.Access = &access
@@ -231,14 +251,14 @@ func (s *Server) sharing(w http.ResponseWriter, r *http.Request, a actor, id, ac
 		if !access.Share {
 			return fail(403, "access_revoked", "sandbox cannot be shared")
 		}
-		ownerRole, err := s.memberRole(b.Owner)
+		ownerRole, err := s.tenant.MemberRole(s.store.db, a.project, b.Owner)
 		if err != nil {
 			return err
 		}
 		if ownerRole == "" {
 			return fail(403, "access_revoked", "sandbox owner is no longer active")
 		}
-		role, err := s.memberRole(req.Subject)
+		role, err := s.tenant.MemberRole(s.store.db, a.project, req.Subject)
 		if err != nil {
 			return err
 		}
@@ -275,7 +295,7 @@ func (s *Server) sharing(w http.ResponseWriter, r *http.Request, a actor, id, ac
 			return err
 		}
 		for _, grant := range grants {
-			if grant.Actor == req.Subject && grant.TargetSandboxID == id && s.now().Before(grant.ExpiresAt) {
+			if s.inProject(a, grant.Project) && grant.Actor == req.Subject && grant.TargetSandboxID == id && s.now().Before(grant.ExpiresAt) {
 				if err := put(tx, "revoked-grant", grant.ID, grant.ID); err != nil {
 					return err
 				}
@@ -284,12 +304,17 @@ func (s *Server) sharing(w http.ResponseWriter, r *http.Request, a actor, id, ac
 		// Recheck on dispatch as well; cancel queued authority in the same
 		// transaction so a subsequent request cannot observe a stale allow.
 		if req.Permission != "manage" {
-			ops, err := list[protocol.Operation](tx, "operation")
+			ops, err := list[queuedOperation](tx, "operation")
 			if err != nil {
 				return err
 			}
 			for _, op := range ops {
-				if op.Actor == req.Subject && op.SandboxID == id && op.State == "pending" {
+				if s.inProject(a, op.Project) && op.Actor == req.Subject && op.SandboxID == id && op.State == "pending" {
+					if op.hasPendingQuota() {
+						if err := s.tenant.ReleaseQuota(tx, op.SandboxID, "cancelled"); err != nil {
+							return err
+						}
+					}
 					op.State, op.Error, op.UpdatedAt = "cancelled", "sandbox sharing permission changed", s.now()
 					if err := put(tx, "operation", op.ID, op); err != nil {
 						return err

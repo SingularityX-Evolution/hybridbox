@@ -47,6 +47,8 @@ type Config struct {
 	KeyPath        string
 	Region         *tailcfg.DERPRegion
 	DERPMapURL     string
+	DisableSTUN    bool
+	ForceDERPOnly  bool
 	GrantPublicKey ed25519.PublicKey
 	// Lookup must return fresh target state and (for connect) the registered service.
 	Lookup func(context.Context, string, string) (protocol.Sandbox, protocol.Service, error)
@@ -54,19 +56,35 @@ type Config struct {
 	// It is called at admission and every second for existing streams. It must
 	// not grant access when its local policy snapshot is absent or invalid.
 	Authorize func(context.Context, protocol.Grant) error
-	Exec      func(context.Context, protocol.Sandbox, protocol.ExecRequest) (protocol.ExecResult, error)
-	Terminal  func(context.Context, protocol.Sandbox, protocol.TerminalRequest, func() (protocol.TerminalMessage, error), func(protocol.TerminalMessage) error) (protocol.ExecResult, error)
-	Dial      func(context.Context, protocol.Sandbox, protocol.Service) (net.Conn, error)
+	// Egress owns the authenticated stream after the success frame.
+	Egress   func(context.Context, protocol.Sandbox, protocol.Grant, net.Conn) error
+	Exec     func(context.Context, protocol.Sandbox, protocol.ExecRequest) (protocol.ExecResult, error)
+	Terminal func(context.Context, protocol.Sandbox, protocol.TerminalRequest, func() (protocol.TerminalMessage, error), func(protocol.TerminalMessage) error) (protocol.ExecResult, error)
+	Dial     func(context.Context, protocol.Sandbox, protocol.Service) (net.Conn, error)
 }
 
 type Server struct {
-	cfg      Config
-	tail     *tailcat.Server
-	listener net.Listener
-	mu       sync.Mutex
-	active   map[net.Conn]protocol.Grant
-	revoked  map[string]bool
-	closed   bool
+	cfg             Config
+	tail            *tailcat.Server
+	tailMu          sync.RWMutex
+	tailClosed      bool
+	effectiveRegion *tailcfg.DERPRegion
+	obs             *PathObserver
+	listener        net.Listener
+	mu              sync.Mutex
+	active          map[net.Conn]protocol.Grant
+	revoked         map[string]bool
+	closed          bool
+}
+
+func validateServerTransportConfig(cfg Config) error {
+	if cfg.ForceDERPOnly {
+		return ErrForceDERPOnlyUnsupported
+	}
+	if cfg.DisableSTUN && cfg.Region == nil && cfg.DERPMapURL != "" {
+		return errors.New("disable-stun requires an explicit relay region rather than a remote DERP map URL")
+	}
+	return nil
 }
 
 func NewServer(ctx context.Context, cfg Config) (*Server, error) {
@@ -76,17 +94,25 @@ func NewServer(ctx context.Context, cfg Config) (*Server, error) {
 	if cfg.Region == nil && cfg.DERPMapURL == "" {
 		return nil, errors.New("an explicit relay region or DERP map URL is required")
 	}
+	if err := validateServerTransportConfig(cfg); err != nil {
+		return nil, err
+	}
 	k, err := loadKey(cfg.KeyPath)
 	if err != nil {
 		return nil, err
 	}
-	t := &tailcat.Server{Key: k.Private, PresharedKey: k.Public.PresharedKey, Region: cfg.Region, DERPMapURL: cfg.DERPMapURL, Logf: func(string, ...any) {}}
+	effectiveRegion := CloneDERPRegion(cfg.Region, cfg.DisableSTUN)
+	t := &tailcat.Server{Key: k.Private, PresharedKey: k.Public.PresharedKey, Region: effectiveRegion, DERPMapURL: cfg.DERPMapURL, Logf: func(string, ...any) {}}
 	listener, err := t.Listen(ctx, "tcp", fmt.Sprintf(":%d", port))
 	if err != nil {
 		_ = t.Close()
 		return nil, fmt.Errorf("start encrypted transport: %w", err)
 	}
-	return &Server{cfg: cfg, tail: t, listener: listener, active: map[net.Conn]protocol.Grant{}, revoked: map[string]bool{}}, nil
+	obs := NewPathObserver(RegionSTUNEnabled(effectiveRegion), RegionIDOf(effectiveRegion))
+	if cfg.DisableSTUN {
+		obs.SetSTUNEnabled(false)
+	}
+	return &Server{cfg: cfg, tail: t, effectiveRegion: effectiveRegion, obs: obs, listener: listener, active: map[net.Conn]protocol.Grant{}, revoked: map[string]bool{}}, nil
 }
 func loadKey(path string) (*tailcat.PrivateKey, error) {
 	if path == "" {
@@ -125,8 +151,28 @@ const maxTransportKeyBytes = 64 << 10
 
 func (s *Server) Address() string { return string(s.tail.TailcatAddr()) }
 func (s *Server) PeerKey() string { return s.tail.Key.Public().String() }
+func (s *Server) PathObserver() *PathObserver {
+	return s.obs
+}
+func (s *Server) PathStatus() protocol.TransportPathStatus {
+	if s == nil {
+		return protocol.TransportPathStatus{Kind: protocol.TransportPathUnknown, ObservedAt: time.Now().UTC()}
+	}
+	s.tailMu.RLock()
+	defer s.tailMu.RUnlock()
+	if s.tailClosed || s.tail == nil {
+		return s.obs.Status()
+	}
+	return s.obs.ObserveIPNStatus(s.tail.Status())
+}
 func (s *Server) Client(address string) *Client {
-	return clientWithKey(address, s.tail.Key, s.cfg.DERPMapURL)
+	c := clientWithKey(address, s.tail.Key, s.cfg.DERPMapURL)
+	if s.cfg.ForceDERPOnly {
+		c.SetForceDERP(true)
+	} else if s.cfg.DisableSTUN {
+		c.SetDisableSTUN(true)
+	}
+	return c
 }
 
 func (s *Server) Run(ctx context.Context) error {
@@ -172,7 +218,14 @@ func (s *Server) Close() error {
 		_ = c.Close()
 	}
 	_ = s.listener.Close()
-	return s.tail.Close()
+	s.tailMu.Lock()
+	s.tailClosed = true
+	var err error
+	if s.tail != nil {
+		err = s.tail.Close()
+	}
+	s.tailMu.Unlock()
+	return err
 }
 func (s *Server) Revoke(id string) {
 	s.mu.Lock()
@@ -215,7 +268,24 @@ func (s *Server) validate(ctx context.Context, g protocol.Grant, peer string) (p
 	if err != nil {
 		return zero, svc, err
 	}
-	if sb.AccessRevoked || sb.ID != g.TargetSandboxID || sb.NodeID != g.TargetNodeID || sb.Generation != g.TargetGeneration || sb.Project != g.Project || sb.Desired != "running" || sb.Observed != "running" || sb.Readiness != "ready" {
+	target := sb.NodeID == g.TargetNodeID
+	ready := sb.Observed == "running" && sb.Readiness == "ready"
+	if g.Action == "egress" {
+		if s.cfg.Egress == nil {
+			return zero, svc, errors.New("egress unavailable")
+		}
+		// Establishing this tunnel may itself be a readiness prerequisite.
+		ready = true
+		policy := sb.NetworkPolicy
+		if policy != nil && policy.EgressMode == protocol.EgressModeCreator {
+			if g.TargetNodeID == policy.EgressNodeID {
+				target = g.SourceNodeID == "" || g.SourceNodeID == sb.NodeID
+			} else if g.SourceNodeID != "" {
+				target = target && g.SourceNodeID == policy.EgressNodeID
+			}
+		}
+	}
+	if sb.AccessRevoked || sb.ID != g.TargetSandboxID || !target || sb.Generation != g.TargetGeneration || sb.Project != g.Project || sb.Desired != "running" || !ready {
 		return zero, svc, errors.New("target is not ready or generation changed")
 	}
 	if g.Action == "connect" && (svc.ID != g.ServiceID || svc.SandboxID != sb.ID || svc.Project != g.Project || svc.Port < 1 || svc.Port > 65535) {
@@ -312,6 +382,12 @@ func (s *Server) handle(parent context.Context, c net.Conn) {
 		_ = writeFrame(c, response{Result: &result})
 		return
 	}
+	if g.Action == "egress" {
+		if err := writeFrame(c, response{OK: true}); err == nil {
+			_ = s.cfg.Egress(ctx, sb, g, c)
+		}
+		return
+	}
 	if s.cfg.Dial == nil {
 		_ = writeFrame(c, response{Error: "service unavailable"})
 		return
@@ -387,19 +463,169 @@ func bridge(ctx context.Context, a, b net.Conn) {
 	_ = b.Close()
 }
 
-type Client struct{ tail *tailcat.Client }
+type Client struct {
+	tail        *tailcat.Client
+	mu          sync.Mutex
+	obs         *PathObserver
+	disableSTUN bool
+	forceDERP   bool
+}
 
 // NewClient creates a fresh client identity before authorization is requested.
 func NewClient(address string) *Client { return clientWithKey(address, key.NewNode(), "") }
 func clientWithKey(address string, k key.NodePrivate, derpMap string) *Client {
-	return &Client{tail: &tailcat.Client{Server: tailcat.Addr(address), Key: k, DERPMapURL: derpMap, Logf: func(string, ...any) {}}}
+	stunEnabled, regionID, _ := addressRegionMeta(address)
+	return &Client{
+		tail: &tailcat.Client{Server: tailcat.Addr(address), Key: k, DERPMapURL: derpMap, Logf: func(string, ...any) {}},
+		obs:  NewPathObserver(stunEnabled, regionID),
+	}
 }
-func (c *Client) PeerKey() string           { return c.tail.PublicKey().String() }
-func (c *Client) SetAddress(address string) { c.tail.Server = tailcat.Addr(address) } // only before first use
+func (c *Client) PeerKey() string { return c.tail.PublicKey().String() }
+func (c *Client) SetAddress(address string) { // only before first use
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	effective := address
+	if (c.disableSTUN || c.forceDERP) && address != "" {
+		if stripped, err := StripAddressSTUN(address); err == nil {
+			effective = stripped
+		}
+	}
+	c.tail.Server = tailcat.Addr(effective)
+	stunEnabled, regionID, _ := addressRegionMeta(effective)
+	if c.obs == nil {
+		c.obs = NewPathObserver(stunEnabled, regionID)
+	} else {
+		c.obs.SetDERPRegionID(regionID)
+		c.obs.SetSTUNEnabled(stunEnabled)
+	}
+	if c.forceDERP {
+		c.obs.SetForceDERP(true)
+	}
+}
+
+// SetDisableSTUN disables STUN-assisted NAT traversal (STUNPort: -1) on the
+// client's embedded relay region before first use. It does not block direct
+// local-candidate UDP on the same LAN or loopback.
+func (c *Client) SetDisableSTUN(disabled bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.disableSTUN = disabled
+	if disabled && c.tail.Server != "" {
+		if stripped, err := StripAddressSTUN(string(c.tail.Server)); err == nil {
+			c.tail.Server = tailcat.Addr(stripped)
+		}
+	}
+	if c.obs != nil {
+		c.obs.SetSTUNEnabled(!disabled)
+	}
+}
+
+// SetForceDERP marks the client as requesting strict DERP-only transport. On
+// tailcat@v0.7.0, per-instance blocking of local-candidate direct UDP is
+// unavailable, so Connect, Exec, and ObservePath fail closed with
+// ErrForceDERPOnlyUnsupported when ForceDERP is enabled.
+func (c *Client) SetForceDERP(force bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.forceDERP = force
+	if force {
+		c.disableSTUN = true
+		if c.tail.Server != "" {
+			if stripped, err := StripAddressSTUN(string(c.tail.Server)); err == nil {
+				c.tail.Server = tailcat.Addr(stripped)
+			}
+		}
+	}
+	if c.obs != nil {
+		c.obs.SetForceDERP(force)
+	}
+}
+
+func (c *Client) PathObserver() *PathObserver {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.obs
+}
+
+func (c *Client) PathStatus() protocol.TransportPathStatus {
+	c.mu.Lock()
+	obs := c.obs
+	c.mu.Unlock()
+	return obs.Status()
+}
+
+// ObservePath runs the unified transport configuration precheck before issuing
+// a bounded disco ping to refresh live path classification and RTT.
+func (c *Client) ObservePath(ctx context.Context) (protocol.TransportPathStatus, error) {
+	if err := c.validateTransportConfig(); err != nil {
+		return c.PathStatus(), err
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultPathPingTimeout)
+		defer cancel()
+	}
+	res, err := c.tail.DiscoPing(ctx)
+	c.mu.Lock()
+	obs := c.obs
+	c.mu.Unlock()
+	return obs.ObservePingResult(res, err), err
+}
+
+// ProbeSTUNAndObserve checks STUN UDP reachability against stunAddr and records
+// the sanitized outcome (e.g. stun_timeout or udp_blocked) in PathObserver.
+func (c *Client) ProbeSTUNAndObserve(ctx context.Context, stunAddr string) protocol.TransportPathStatus {
+	c.mu.Lock()
+	obs := c.obs
+	disabled := c.disableSTUN || c.forceDERP
+	force := c.forceDERP
+	c.mu.Unlock()
+	if disabled {
+		if force {
+			obs.SetForceDERP(true)
+		} else {
+			obs.SetSTUNEnabled(false)
+		}
+		return obs.Status()
+	}
+	rtt, err := ProbeSTUN(ctx, stunAddr)
+	obs.RecordSTUNProbe(rtt, err)
+	return obs.Status()
+}
+
 // SetDERPMapURL selects an explicit self-hosted relay map before first use.
 func (c *Client) SetDERPMapURL(url string) { c.tail.DERPMapURL = url }
 func (c *Client) Close() error             { return c.tail.Close() }
+
+func (c *Client) validateTransportConfig() error {
+	c.mu.Lock()
+	forceDERP := c.forceDERP
+	disableSTUN := c.disableSTUN
+	serverAddr := string(c.tail.Server)
+	derpMapURL := c.tail.DERPMapURL
+	c.mu.Unlock()
+	if forceDERP {
+		return ErrForceDERPOnlyUnsupported
+	}
+	if !disableSTUN {
+		return nil
+	}
+	if serverAddr != "" {
+		_, _, embedded := addressRegionMeta(serverAddr)
+		if !embedded {
+			if derpMapURL != "" {
+				return errors.New("disable-stun cannot be used with a remote DERP map URL without an embedded relay region")
+			}
+			return errors.New("disable-stun requires an embedded relay region in the transport address")
+		}
+	}
+	return nil
+}
+
 func (c *Client) open(ctx context.Context, h protocol.ConnectHeader) (net.Conn, error) {
+	if err := c.validateTransportConfig(); err != nil {
+		return nil, err
+	}
 	conn, err := c.tail.DialTCPPort(ctx, port)
 	if err != nil {
 		return nil, err

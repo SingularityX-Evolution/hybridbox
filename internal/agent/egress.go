@@ -1,18 +1,26 @@
 package agent
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/authz"
+	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/egress"
 	"github.com/SingularityX-Evolution/hybridbox/internal/guest"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
 )
 
 // This policy is installed by the node administrator, never by a guest request.
@@ -28,13 +36,15 @@ const guestProxyPort = protocol.GuestEgressProxyPort
 const guestProxyURL = "http://127.0.0.1:3128"
 
 func loadEgressPolicy(path string) (*EgressPolicy, error) {
-	st, err := os.Lstat(path)
-	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 {
+	raw, err := client.ReadPrivateFile(path, 1<<20)
+	if err != nil {
 		return nil, errors.New("egress policy must be a private regular file")
 	}
 	var p EgressPolicy
-	if err := readConfigJSON(path, &p); err != nil {
-		return nil, err
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&p) != nil || dec.Decode(new(any)) != io.EOF {
+		return nil, errors.New("invalid private egress policy")
 	}
 	if len(p.DenyHosts) > 32 || len(p.DenyCIDRs) > 256 {
 		return nil, errors.New("egress policy is too large")
@@ -71,6 +81,8 @@ type egressSession struct {
 	boot       string
 	generation int64
 	proxy      *egress.Server
+	listener   net.Listener
+	policy     *protocol.NetworkPolicy
 	tunnel     guest.ReverseTunnel
 	endpoints  []guest.ReverseTunnel
 	cancel     context.CancelFunc
@@ -81,6 +93,9 @@ type egressSession struct {
 func (s *egressSession) Close() {
 	s.once.Do(func() {
 		s.cancel()
+		if s.listener != nil {
+			_ = s.listener.Close()
+		}
 		if s.proxy != nil {
 			_ = s.proxy.Close()
 		}
@@ -108,14 +123,41 @@ func (a *agent) egressAllowed(id string, generation int64) bool {
 	return false
 }
 
+func creatorEgress(b protocol.Sandbox) bool {
+	return b.NetworkPolicy != nil && b.NetworkPolicy.EgressMode == protocol.EgressModeCreator
+}
+
+func (a *agent) policyMatches(id string, policy *protocol.NetworkPolicy) bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	for _, b := range a.desired.Sandboxes {
+		if b.ID == id {
+			return reflect.DeepEqual(b.NetworkPolicy, policy)
+		}
+	}
+	return false
+}
+
 func (a *agent) usesEgressProxy(b protocol.Sandbox) bool {
 	if b.NetworkPolicy == nil {
 		return a.cfg.EgressPolicy != nil
+	}
+	if creatorEgress(b) {
+		return true
 	}
 	return b.Runtime == "mac-vz" && (b.NetworkPolicy.AllowPublicInternet || len(b.NetworkPolicy.L4Allowlist) > 0)
 }
 
 func (a *agent) ensureEgress(ctx context.Context, b protocol.Sandbox, ep protocol.GuestEndpoint, boot string) error {
+	if existing := a.egress[b.ID]; existing != nil && !reflect.DeepEqual(existing.policy, b.NetworkPolicy) {
+		existing.Close()
+		delete(a.egress, b.ID)
+	}
+	if creatorEgress(b) && (b.NetworkPolicy.Validate() != nil || b.TrustedLab ||
+		b.NodeID == b.NetworkPolicy.EgressNodeID ||
+		(b.Runtime != "mac-vz" && (b.NetworkPolicy.AllowPublicInternet || len(b.NetworkPolicy.L4Allowlist) > 0))) {
+		return errors.New("unsafe creator egress policy")
+	}
 	proxy := a.usesEgressProxy(b)
 	var forwards []protocol.VsockForward
 	if b.NetworkPolicy != nil && b.Runtime == "mac-vz" {
@@ -124,7 +166,7 @@ func (a *agent) ensureEgress(ctx context.Context, b protocol.Sandbox, ep protoco
 	if !proxy && len(forwards) == 0 {
 		return nil
 	}
-	if !a.egressAllowed(b.ID, b.Generation) {
+	if !a.egressAllowed(b.ID, b.Generation) || !a.policyMatches(b.ID, b.NetworkPolicy) {
 		return errors.New("egress authorization is unavailable")
 	}
 	if a.egress == nil {
@@ -142,9 +184,9 @@ func (a *agent) ensureEgress(ctx context.Context, b protocol.Sandbox, ep protoco
 		delete(a.egress, b.ID)
 	}
 	lifetime, cancel := context.WithCancel(a.lifetime())
-	s := &egressSession{boot: boot, generation: b.Generation, cancel: cancel, done: make(chan struct{})}
+	s := &egressSession{policy: b.NetworkPolicy, boot: boot, generation: b.Generation, cancel: cancel, done: make(chan struct{})}
 	setupDone := make(chan struct{})
-	go a.watchEgressAuthorization(lifetime, ctx, setupDone, b.ID, b.Generation, cancel)
+	go a.watchEgressAuthorization(lifetime, ctx, setupDone, b.ID, b.Generation, cancel, s.policy)
 	success := false
 	defer func() {
 		if !success {
@@ -232,14 +274,28 @@ func (a *agent) startEgressProxy(ctx, lifetime context.Context, b protocol.Sandb
 		ln.Close()
 		return err
 	}
-	config := egress.Config{Listener: ln, Policy: b.NetworkPolicy}
-	if p := a.cfg.EgressPolicy; p != nil {
-		config.DenyHosts, config.DenyPrefixes = p.DenyHosts, p.prefixes
-	}
-	s.proxy, err = egress.Start(lifetime, config)
-	if err != nil {
-		ln.Close()
-		return err
+	if creatorEgress(b) {
+		if a.transport == nil || a.control == nil {
+			ln.Close()
+			return errors.New("creator transport unavailable")
+		}
+		s.listener = ln
+		dialer := &creatorDialer{agent: a, sandbox: b}
+		go func() {
+			defer s.cancel()
+			defer dialer.close()
+			_ = egress.ForwardCreator(lifetime, ln, dialer.open)
+		}()
+	} else {
+		config := egress.Config{Listener: ln, Policy: b.NetworkPolicy}
+		if p := a.cfg.EgressPolicy; p != nil {
+			config.DenyHosts, config.DenyPrefixes = p.DenyHosts, p.prefixes
+		}
+		s.proxy, err = egress.Start(lifetime, config)
+		if err != nil {
+			ln.Close()
+			return err
+		}
 	}
 	s.tunnel, err = ssh.ReverseForward(lifetime, guestProxyPort, path)
 	if err != nil {
@@ -255,9 +311,9 @@ func (a *agent) startEgressProxy(ctx, lifetime context.Context, b protocol.Sandb
 	return nil
 }
 
-func (a *agent) watchEgressAuthorization(lifetime, setup context.Context, installed <-chan struct{}, id string, generation int64, cancel context.CancelFunc) {
+func (a *agent) watchEgressAuthorization(lifetime, setup context.Context, installed <-chan struct{}, id string, generation int64, cancel context.CancelFunc, policy *protocol.NetworkPolicy) {
 	defer cancel()
-	ticker := time.NewTicker(time.Second)
+	ticker := time.NewTicker(150 * time.Millisecond)
 	defer ticker.Stop()
 	setupExpired := setup.Done()
 	for {
@@ -274,12 +330,135 @@ func (a *agent) watchEgressAuthorization(lifetime, setup context.Context, instal
 				return
 			}
 		case <-ticker.C:
-			if !a.egressAllowed(id, generation) {
+			if !a.egressAllowed(id, generation) || !a.policyMatches(id, policy) {
 				return
 			}
 		}
 	}
 }
+
+// Each guest stream uses a fresh signed grant. Reuse the encrypted peer
+// connection only while the control-plane address and the session match.
+type creatorDialer struct {
+	agent   *agent
+	sandbox protocol.Sandbox
+	mu      sync.Mutex
+	client  *transport.Client
+	address string
+	closed  bool
+}
+
+func (d *creatorDialer) close() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.closed = true
+	if d.client != nil {
+		_ = d.client.Close()
+	}
+}
+
+func (d *creatorDialer) peer(address string) *transport.Client {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return nil
+	}
+	if d.client == nil || address != d.address {
+		if d.client != nil {
+			_ = d.client.Close()
+		}
+		d.address = address
+		d.client = d.agent.transport.Client(address)
+	}
+	return d.client
+}
+
+var errCreatorUnavailable = errors.New("creator tunnel unavailable")
+
+func (d *creatorDialer) open(parent context.Context) (net.Conn, error) {
+	a, b := d.agent, d.sandbox
+	if !creatorEgress(b) || a.transport == nil || a.control == nil || !a.egressAllowed(b.ID, b.Generation) || !a.policyMatches(b.ID, b.NetworkPolicy) {
+		return nil, errCreatorUnavailable
+	}
+	req := egress.GrantRequest{SandboxID: b.ID, Generation: b.Generation, NodeID: b.NetworkPolicy.EgressNodeID, SourcePeerKey: a.transport.PeerKey()}
+	var out protocol.Connection
+	request, stop := context.WithTimeout(parent, 5*time.Second)
+	defer stop()
+	if a.control.Do(request, "POST", a.leasePath("/v1/egress/grants"), req, &out, "") != nil {
+		return nil, errCreatorUnavailable
+	}
+	g, err := authz.Verify(a.public, out.Grant, time.Now())
+	if err != nil || g.Action != "egress" || g.Project != b.Project || g.Project != a.cfg.Client.Project ||
+		g.Actor != b.Owner || g.SourcePeerKey != req.SourcePeerKey ||
+		g.SourceNodeID != a.cfg.Client.NodeID || g.SourceNodeID != b.NodeID ||
+		g.TargetNodeID != req.NodeID || g.TargetSandboxID != b.ID ||
+		g.TargetGeneration != b.Generation || g.TargetLeaseEpoch < 1 || out.Address == "" {
+		return nil, errCreatorUnavailable
+	}
+	if !a.creatorGrantActive(g) {
+		return nil, errCreatorUnavailable
+	}
+	peer := d.peer(out.Address)
+	if peer == nil {
+		return nil, errCreatorUnavailable
+	}
+	ctx, cancel := context.WithDeadline(parent, g.ExpiresAt)
+	timer := time.AfterFunc(12*time.Second, cancel)
+	conn, err := peer.Connect(ctx, out.Grant)
+	timer.Stop()
+	if err != nil {
+		cancel()
+		return nil, errCreatorUnavailable
+	}
+	// A fresh lease or revocation snapshot can arrive while Connect blocks.
+	if !a.creatorGrantActive(g) {
+		cancel()
+		conn.Close()
+		return nil, errCreatorUnavailable
+	}
+	guarded := &creatorConn{Conn: conn, cancel: cancel}
+	go a.watchCreatorGrant(ctx, g, guarded)
+	return guarded, nil
+}
+
+// Desired normally refreshes every five seconds. Check independently over
+// mTLS so that a revoked creator cannot extend a tunnel by sending pulses.
+func (a *agent) watchCreatorGrant(ctx context.Context, g protocol.Grant, c *creatorConn) {
+	defer c.Close()
+	tick := time.NewTicker(150 * time.Millisecond)
+	defer tick.Stop()
+	req := egress.CheckRequest{NodeID: g.TargetNodeID, SandboxID: g.TargetSandboxID, GrantID: g.ID}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			if !a.creatorGrantActive(g) {
+				return
+			}
+			check, stop := context.WithTimeout(ctx, 240*time.Millisecond)
+			var out egress.CheckResult
+			err := a.control.Do(check, "POST", a.leasePath("/v1/egress/grants/check"), req, &out, "")
+			valid := err == nil && check.Err() == nil && out.Grant == g
+			stop()
+			if !valid || !a.creatorGrantActive(g) {
+				return
+			}
+		}
+	}
+}
+
+func (a *agent) creatorGrantActive(g protocol.Grant) bool {
+	d, fresh := a.snapshot()
+	return fresh && d.LeaseEpoch == g.SourceLeaseEpoch && !slices.Contains(d.RevokedGrants, g.ID)
+}
+
+type creatorConn struct {
+	net.Conn
+	cancel context.CancelFunc
+}
+
+func (c *creatorConn) Close() error { c.cancel(); return c.Conn.Close() }
 
 // No secrets or caller-controlled shell fragments. Preserve unrelated global
 // environment entries; write owned files atomically without following symlinks.

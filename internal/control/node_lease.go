@@ -142,7 +142,7 @@ func (s *Server) nodeAdminAction(w http.ResponseWriter, r *http.Request, a actor
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return databaseUnavailable()
 	}
-	if err != nil {
+	if err != nil || n.Project != a.project {
 		return fail(404, "not_found", "node not found")
 	}
 	if err := s.nodeEligible(n); err != nil {
@@ -167,7 +167,7 @@ func (s *Server) nodeAdminAction(w http.ResponseWriter, r *http.Request, a actor
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return databaseUnavailable()
 		}
-		if err != nil || g.Action != "node-probe" || g.Actor != a.subject || g.Project != s.cfg.Project || g.TargetNodeID != n.ID || g.TargetLeaseEpoch != l.Epoch || g.ProbeNonce != req.Nonce || !s.now().Before(g.ExpiresAt) || g.IssuedAt.After(s.now()) {
+		if err != nil || g.Action != "node-probe" || g.Actor != a.subject || g.Project != n.Project || g.TargetNodeID != n.ID || g.TargetLeaseEpoch != l.Epoch || g.ProbeNonce != req.Nonce || !s.now().Before(g.ExpiresAt) || g.IssuedAt.After(s.now()) {
 			return fail(403, "invalid_probe", "current matching node probe grant required")
 		}
 		_, err = get[string](s.store.db, "revoked-grant", g.ID)
@@ -201,7 +201,7 @@ func (s *Server) nodeAdminAction(w http.ResponseWriter, r *http.Request, a actor
 		return err
 	}
 	now := s.now()
-	g := protocol.Grant{ID: protocol.NewID("grant"), Actor: a.subject, Project: s.cfg.Project, SourcePeerKey: req.SourcePeerKey, TargetNodeID: n.ID, TargetLeaseEpoch: l.Epoch, Action: "node-probe", ProbeNonce: req.Nonce, PolicyRevision: revision, IssuedAt: now, ExpiresAt: now.Add(15 * time.Second)}
+	g := protocol.Grant{ID: protocol.NewID("grant"), Actor: a.subject, Project: n.Project, SourcePeerKey: req.SourcePeerKey, TargetNodeID: n.ID, TargetLeaseEpoch: l.Epoch, Action: "node-probe", ProbeNonce: req.Nonce, PolicyRevision: revision, IssuedAt: now, ExpiresAt: now.Add(15 * time.Second)}
 	signed, err := authz.Sign(s.grantKey, g)
 	if err != nil {
 		return err

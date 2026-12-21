@@ -6,12 +6,8 @@
 // remote-provider or development-IdP packages on any platform, so it
 // cross-compiles for Windows (CGO_ENABLED=0) alongside darwin and linux.
 //
-// internal/guest: the windows/amd64 build has zero internal/guest dependency.
-// On darwin and linux, internal/transport/link.go (the node-only LinkManager,
-// excluded from Windows by build tag) still carries an unused transitive
-// dependency on internal/guest; hbx never calls it, and M1 moves LinkManager
-// into a node package to remove it. TestDependencyPurity and scripts/build.sh
-// enforce these rules per target. Server and node commands remain in cmd/sbx.
+// TestDependencyPurity and scripts/build.sh also exclude internal/guest on every target.
+// Server and node commands remain in cmd/sbx.
 package main
 
 import (
@@ -105,6 +101,10 @@ func run(ctx context.Context, args []string, in io.Reader, out, errout io.Writer
 		return a.usage()
 	case "version":
 		return a.version(args[1:])
+	case "daemon":
+		return daemonCommand(&a, ctx, args[1:])
+	case "usage", "metering":
+		return meteringCommand(&a, ctx, args[1:])
 	case "login":
 		return a.login(ctx, args[1:])
 	case "remote":
@@ -137,6 +137,8 @@ func run(ctx context.Context, args []string, in io.Reader, out, errout io.Writer
 func (a *app) usage() error {
 	_, e := fmt.Fprintln(a.out, `hbx [--config .sbx/client.json] [--json] COMMAND | hbx --version
 Hybridbox lightweight client (darwin, linux and windows).
+  daemon                    Creator egress (optional)
+  usage | metering          Read resource usage (optional)
   version                   Print client version, platform and build revision
   login                     Authorization code + PKCE login (--url --ca --issuer)
   nodes | list              List project nodes or authorized sandboxes

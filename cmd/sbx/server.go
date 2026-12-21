@@ -20,6 +20,7 @@ func (a *app) control(ctx context.Context, args []string) error {
 		return errors.New("control requires serve, backup, db-check, db-export, db-migrate, db-verify, db-backup-verify or db-restore-sqlite")
 	}
 	fs := a.flags("control " + args[0])
+	m1 := applyM1ControlFlags(fs)
 	state := fs.String("state", ".sbx/control", "private state directory")
 	output := fs.String("output", "", "new backup directory")
 	input := fs.String("input", "", "completed private logical backup directory")
@@ -136,6 +137,9 @@ func (a *app) control(ctx context.Context, args []string) error {
 	cfg := control.Config{StateDir: *state, Issuer: *issuer, ClientID: *clientID, Project: *project, Members: roles, TrustedLab: *lab, OIDCConnectAddress: *connectAddress,
 		WorkloadTTLSeconds: *workloadTTL, WorkloadTrustDomain: *trustDomain, WorkloadCACN: *caCN,
 		WorkloadURNPrefix: *urnPrefix, WorkloadKeyPrefix: *keyPrefix}
+	if e = m1(&cfg); e != nil {
+		return e
+	}
 	if e = configureRemoteProvider(&cfg, *remoteProvider); e != nil {
 		return e
 	}

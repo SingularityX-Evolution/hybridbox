@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
@@ -25,6 +26,10 @@ import (
 )
 
 type Config struct {
+	RegistrationMode                     protocol.RegistrationMode
+	RegistrationDomains                  []string
+	DefaultQuota                         protocol.QuotaSpec
+	RelayReportSecret                    string `json:"-"`
 	StateDir, Issuer, ClientID, Project  string
 	OIDCConnectAddress                   string
 	DatabaseConfigFile                   string
@@ -38,6 +43,10 @@ type Config struct {
 	RemoteFactories                      map[string]RemoteProviderFactory
 }
 type Server struct {
+	tenant             tenantAuthorizer
+	metering           meteringRecorder
+	egress             egressPolicyHook
+	relay              transportRelayHook
 	cfg                Config
 	store              *store
 	verifier           *oidc.IDTokenVerifier
@@ -54,8 +63,12 @@ type Server struct {
 	remoteInFlight     map[string]bool
 }
 type actor struct {
-	subject, role string
-	node          *protocol.Node
+	project, orgID string
+	projects       map[string]bool
+	relayReporter  bool
+	token          *oidc.IDToken
+	subject, role  string
+	node           *protocol.Node
 }
 type apiError struct {
 	status    int
@@ -76,6 +89,9 @@ func newServer(parent context.Context, cfg Config, recovery bool) (*Server, erro
 	}
 	if cfg.StateDir == "" || cfg.Issuer == "" || cfg.ClientID == "" || !protocol.ValidID(cfg.Project) {
 		return nil, fmt.Errorf("state directory, issuer, client ID and valid project are required")
+	}
+	if err := cfg.configureM1(); err != nil {
+		return nil, err
 	}
 	if cfg.WorkloadTTLSeconds < 0 || cfg.WorkloadTTLSeconds > protocol.MaxWorkloadTTLSeconds {
 		return nil, fmt.Errorf("workload TTL must be within 1–3600 seconds")
@@ -131,6 +147,10 @@ func newServer(parent context.Context, cfg Config, recovery bool) (*Server, erro
 		return nil, e
 	}
 	s := &Server{cfg: cfg, store: st, now: time.Now, remote: remote, remoteInFlight: map[string]bool{}}
+	s.tenant = newTenantAuthorizer(s)
+	s.metering = newMeteringRecorder(s)
+	s.egress = newEgressPolicyHook(s)
+	s.relay = newTransportRelayHook(s)
 	if e = s.loadKeys(); e != nil {
 		_ = st.close()
 		return nil, e
@@ -215,25 +235,41 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	var e error
 	// Validate bearer signatures without the database mutex: JWKS fetches may block.
 	public := (r.URL.Path == "/v1/nodes/enroll" && r.Method == http.MethodPost) || publicBootstrapPath(r.URL.Path, r.Method)
-	if !public {
+	// A reporting credential is scoped to this one POST and never creates
+	// a user or device identity.
+	if r.URL.Path == "/v1/metering/relay-reports" && r.Method == http.MethodPost {
+		if s.cfg.RelayReportSecret == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.cfg.RelayReportSecret)) != 1 {
+			writeError(w, fail(403, "forbidden", "relay credential required"))
+			return
+		}
+		a.relayReporter = true
+	} else if !public {
 		a, e = s.authenticate(r)
 		if e != nil {
 			writeError(w, e)
 			return
 		}
 	}
+	requestedProject := strings.TrimSpace(r.Header.Get("X-HBX-Project"))
+	_, static := s.tenant.(staticTenant)
+	if static {
+		a.project = s.cfg.Project
+		requestedProject = ""
+	}
 	// Token verification above still runs for every call. Membership identity
 	// reads do not wait behind inventory/report transactions or query cloud SQL.
-	if a.node == nil && r.URL.Path == "/v1/identity" && r.Method == http.MethodGet {
+	if static && a.node == nil && r.URL.Path == "/v1/identity" && r.Method == http.MethodGet {
 		if e = s.authorizePolicyIdentity(&a); e != nil {
 			writeError(w, e)
 			return
 		}
-		_ = s.route(w, r, a)
+		if err := s.route(w, r, a); err != nil {
+			writeError(w, err)
+		}
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/v1/remote/") {
-		s.serveRemote(w, r, a)
+		s.serveRemote(w, r, a, requestedProject)
 		return
 	}
 	s.mu.Lock()
@@ -252,8 +288,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if !public {
-		if e = s.authorizeIdentity(&a); e != nil {
+	if !public && !a.relayReporter && (static || a.node != nil || !tenantRoute(r.URL.Path)) {
+		if e = s.authorizeIdentity(r, &a, requestedProject); e != nil {
 			writeError(w, e)
 			return
 		}
@@ -276,7 +312,7 @@ func (s *Server) authenticate(r *http.Request) (actor, error) {
 		if id.Subject == "" {
 			return actor{}, fail(401, "unauthorized", "token subject missing")
 		}
-		return actor{subject: id.Subject}, nil
+		return actor{subject: id.Subject, token: id}, nil
 	}
 	if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
 		leaf := r.TLS.PeerCertificates[0]
@@ -296,37 +332,33 @@ func (s *Server) authenticate(r *http.Request) (actor, error) {
 	}
 	return actor{}, fail(401, "unauthorized", "authentication required")
 }
-func (s *Server) authorizeIdentity(a *actor) error {
+func (s *Server) authorizeIdentity(r *http.Request, a *actor, requestedProject string) error {
 	if a.node != nil {
 		n, e := get[protocol.Node](s.store.db, "node", a.node.ID)
 		if e != nil && !errors.Is(e, sql.ErrNoRows) {
 			return databaseUnavailable()
 		}
-		if e != nil || n.Revoked || n.Project != s.cfg.Project {
+		if e != nil || n.Revoked {
 			return fail(403, "forbidden", "device unavailable")
 		}
 		if e := s.nodeEligible(n); e != nil {
 			return e
 		}
 		a.node = &n
+		a.project, a.orgID = s.projectOf(n.Project), n.OrgID
 		return nil
 	}
-	role, e := s.memberRole(a.subject)
-	if e != nil {
-		return e
+	a.role = ""
+	if err := s.tenant.AuthorizeActor(s.store.db, r, a, requestedProject); err != nil {
+		return err
 	}
-	a.role = role
-	if a.role == "" {
+	if !protocol.ValidID(a.project) || (requestedProject != "" && requestedProject != a.project) || (a.role != "owner" && a.role != "operator" && a.role != "viewer") {
 		return fail(403, "forbidden", "project membership required")
 	}
 	return nil
 }
 func databaseUnavailable() error {
 	return fail(http.StatusServiceUnavailable, "database_unavailable", "control database is temporarily unavailable")
-}
-
-func (s *Server) memberRole(subject string) (string, error) {
-	return s.memberRoleFrom(s.store.db, subject)
 }
 
 func (s *Server) memberRoleFrom(q querier, subject string) (string, error) {
@@ -361,6 +393,12 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, a actor) error {
 		}
 		return s.enrollmentSession(w, r, a, id, action)
 	}
+	if handled, err := s.m1Route(w, r, a); handled || err != nil {
+		return err
+	}
+	if a.relayReporter {
+		return fail(404, "not_found", "endpoint not found")
+	}
 	if a.node != nil {
 		switch {
 		case path == "/v1/nodes/self" && r.Method == "GET":
@@ -380,6 +418,18 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, a actor) error {
 			return s.connection(w, r, a)
 		default:
 			return fail(403, "forbidden", "endpoint requires user identity")
+		}
+	}
+	if r.Method == http.MethodGet {
+		switch path {
+		case "/v1/catalog", "/v1/nodes", "/v1/sandboxes", "/v1/operations", "/v1/storage-profiles", "/v1/services", "/v1/links":
+			projects, err := s.tenant.VisibleProjectIDs(s.store.db, a)
+			if err != nil {
+				return err
+			}
+			// Never apply a role from one project to another, even if the
+			// underlying directory returns memberships in several projects.
+			a.projects = map[string]bool{a.project: projects[a.project], "": a.project == s.cfg.Project && projects[a.project]}
 		}
 	}
 	if relative, ok := strings.CutPrefix(path, "/v1/sandboxes/"); ok {
@@ -402,9 +452,18 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, a actor) error {
 	}
 	switch {
 	case path == "/v1/members" && r.Method == "GET":
-		return s.members(w)
+		members, err := s.tenant.ListMembers(s.store.db, a)
+		if err != nil {
+			return err
+		}
+		write(w, 200, members)
+		return nil
 	case path == "/v1/identity" && r.Method == "GET":
-		write(w, 200, map[string]string{"subject": a.subject, "role": a.role, "project": s.cfg.Project})
+		out := map[string]any{"subject": a.subject, "role": a.role, "project": a.project}
+		if err := s.tenant.EnrichIdentity(s.store.db, a, out); err != nil {
+			return err
+		}
+		write(w, 200, out)
 		return nil
 	case path == "/v1/catalog" && r.Method == "GET":
 		return s.catalog(w, r, a)
@@ -423,6 +482,13 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, a actor) error {
 		if err != nil {
 			return databaseUnavailable()
 		}
+		allowed, err := s.allowsProject(a, n.Project)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return fail(404, "not_found", "node not found")
+		}
 		write(w, 200, publicNode(n))
 		return nil
 	case path == "/v1/nodes" && r.Method == "GET":
@@ -430,9 +496,7 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, a actor) error {
 		if e != nil {
 			return e
 		}
-		for i := range v {
-			v[i] = publicNode(v[i])
-		}
+		v = visibleNodes(a, v)
 		write(w, 200, v)
 		return nil
 	case path == "/v1/sandboxes" && r.Method == "GET":
@@ -459,6 +523,13 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, a actor) error {
 		if e != nil {
 			return databaseUnavailable()
 		}
+		allowed, e := s.allowsProject(a, op.Project)
+		if e != nil {
+			return e
+		}
+		if !allowed {
+			return fail(404, "not_found", "operation not found")
+		}
 		visible, e := s.operationVisible(s.store.db, a, op)
 		if e != nil {
 			return e
@@ -483,7 +554,7 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, a actor) error {
 		}
 		out := []protocol.Operation{}
 		for _, op := range operations {
-			if operationInInventory(a, op, visible) {
+			if a.projects[op.Project] && operationInInventory(a, op, visible) {
 				out = append(out, op)
 			}
 		}

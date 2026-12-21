@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -170,7 +171,7 @@ func initMySQLSchema(db *storeDB) error {
 	if err := db.QueryRow("SELECT MIN(version),MAX(version),COUNT(*) FROM control_schema").Scan(&min, &max, &count); err != nil {
 		return err
 	}
-	if min != 1 || max != 1 || count != 1 {
+	if min < 1 || min > schemaVersion || max != min || count != 1 {
 		return errors.New("unsupported control database schema version")
 	}
 	// Binary keys preserve case and trailing spaces, independent of database
@@ -181,23 +182,39 @@ func initMySQLSchema(db *storeDB) error {
 		`CREATE TABLE IF NOT EXISTS enrollments(hash VARBINARY(64) PRIMARY KEY,owner LONGTEXT NOT NULL,expires BIGINT NOT NULL,used INTEGER NOT NULL DEFAULT 0) ENGINE=InnoDB`,
 		"CREATE TABLE IF NOT EXISTS idempotency(actor VARBINARY(1024) NOT NULL,scope VARBINARY(1024) NOT NULL,`key` VARBINARY(1024) NOT NULL,request_hash TEXT NOT NULL,operation_id TEXT NOT NULL,PRIMARY KEY(actor,scope,`key`)) ENGINE=InnoDB",
 		"CREATE TABLE IF NOT EXISTS settings(`key` VARBINARY(1024) PRIMARY KEY,value LONGTEXT NOT NULL) ENGINE=InnoDB",
-		"INSERT INTO settings(`key`,value) VALUES('policy_revision','1') ON DUPLICATE KEY UPDATE `key`=`key`",
+		"INSERT INTO settings(key,value) VALUES('policy_revision','1') ON CONFLICT(key) DO NOTHING",
 		`CREATE TABLE IF NOT EXISTS audit(seq BIGINT PRIMARY KEY,time TEXT NOT NULL,actor LONGTEXT NOT NULL,action TEXT NOT NULL,target LONGTEXT NOT NULL) ENGINE=InnoDB`,
 	} {
 		if _, err := db.Exec(q); err != nil {
 			return err
 		}
 	}
-	return nil
+	return migrateSchemaV2(db, min)
 }
 
+var mysqlConflict = regexp.MustCompile(`(?i)^ON\s+CONFLICT\s*\(\s*([a-z_][a-z0-9_]*)(?:\s*,\s*[a-z_][a-z0-9_]*)*\s*\)\s+DO\s+(NOTHING|UPDATE\s+SET)\b`)
+
+var mysqlAmbiguousConflict = regexp.MustCompile(`(?i)^\s*INSERT\s+INTO\s+(organizations|projects)\b`)
+
+func mysqlIdentifier(name string) string {
+	if strings.EqualFold(name, "key") {
+		return "`" + name + "`"
+	}
+	return name
+}
+
+// MySQL matches every unique index. Never translate an upsert on
+// organizations or projects (a different slug could match), or conditional
+// updates with WHERE. Leave unsupported statements untranslated to fail closed.
 // Only the store's fixed SQL vocabulary is adapted. Values remain parameters;
 // quoted SQL literals/identifiers are copied verbatim and never rewritten.
 func mysqlStatement(q string, args []any) (string, []any) {
-	q = strings.ReplaceAll(q, "ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data", "ON DUPLICATE KEY UPDATE data=VALUES(data)")
+	original := q
+	upsert := false
 	q = strings.ReplaceAll(q, "CAST(CAST(value AS BIGINT)+1 AS TEXT)", "CAST(CAST(value AS SIGNED)+1 AS CHAR)")
 	var b strings.Builder
 	var bound []any
+	var previousWord string
 	for i := 0; i < len(q); {
 		if q[i] == '\'' || q[i] == '"' || q[i] == '`' {
 			start, quote := i, q[i]
@@ -244,11 +261,44 @@ func mysqlStatement(q string, args []any) (string, []any) {
 				i++
 			}
 			word := q[start:i]
-			if word == "key" {
-				b.WriteString("`key`")
-			} else {
-				b.WriteString(word)
+			if upsert && strings.EqualFold(word, "WHERE") {
+				return original, args
 			}
+			if strings.EqualFold(word, "ON") {
+				if match := mysqlConflict.FindStringSubmatch(q[start:]); match != nil {
+					if mysqlAmbiguousConflict.MatchString(q) {
+						return original, args
+					}
+					i = start + len(match[0])
+					b.WriteString("ON DUPLICATE KEY UPDATE")
+					if strings.EqualFold(match[2], "NOTHING") {
+						// A self-assignment keeps strict-mode errors visible.
+						name := mysqlIdentifier(match[1])
+						b.WriteString(" " + name + "=" + name)
+					} else {
+						upsert = true
+					}
+					continue
+				}
+			}
+			if upsert && strings.EqualFold(word, "excluded") && i < len(q) && q[i] == '.' {
+				i++
+				col := i
+				for i < len(q) && (q[i] >= 'a' && q[i] <= 'z' || q[i] >= 'A' && q[i] <= 'Z' || q[i] >= '0' && q[i] <= '9' || q[i] == '_') {
+					i++
+				}
+				b.WriteString("VALUES(" + mysqlIdentifier(q[col:i]) + ")")
+				continue
+			}
+			// Preserve KEY in constraints and native upserts while quoting the settings column.
+			if strings.EqualFold(word, "key") && (strings.EqualFold(previousWord, "PRIMARY") ||
+				strings.EqualFold(previousWord, "DUPLICATE") || strings.EqualFold(previousWord, "UNIQUE") ||
+				strings.EqualFold(previousWord, "FOREIGN")) {
+				b.WriteString(word)
+			} else {
+				b.WriteString(mysqlIdentifier(word))
+			}
+			previousWord = word
 			continue
 		}
 		b.WriteByte(q[i])

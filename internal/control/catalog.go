@@ -6,6 +6,26 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
+func visibleNodes(a actor, nodes []protocol.Node) []protocol.Node {
+	out := nodes[:0]
+	for _, n := range nodes {
+		if a.projects[n.Project] {
+			out = append(out, publicNode(n))
+		}
+	}
+	return out
+}
+
+func visibleStorage(a actor, profiles []protocol.StorageProfile) []protocol.StorageProfile {
+	out := profiles[:0]
+	for _, p := range profiles {
+		if a.projects[p.Project] {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // catalog preserves the four individual directory endpoints' visibility while
 // authenticating once and reading one snapshot under the existing server lock.
 func (s *Server) catalog(w http.ResponseWriter, r *http.Request, a actor) error {
@@ -17,9 +37,7 @@ func (s *Server) catalog(w http.ResponseWriter, r *http.Request, a actor) error 
 	if err != nil {
 		return err
 	}
-	for i := range nodes {
-		nodes[i] = publicNode(nodes[i])
-	}
+	nodes = visibleNodes(a, nodes)
 	sandboxes, visible, err := s.sandboxInventory(a, objects)
 	if err != nil {
 		return err
@@ -32,9 +50,9 @@ func (s *Server) catalog(w http.ResponseWriter, r *http.Request, a actor) error 
 	if err != nil {
 		return err
 	}
-	out := protocol.Catalog{Nodes: nodes, Sandboxes: sandboxes, Operations: []protocol.Operation{}, Storage: storage}
+	out := protocol.Catalog{Nodes: nodes, Sandboxes: sandboxes, Operations: []protocol.Operation{}, Storage: visibleStorage(a, storage)}
 	for _, op := range operations {
-		if operationInInventory(a, op, visible) {
+		if a.projects[op.Project] && operationInInventory(a, op, visible) {
 			out.Operations = append(out.Operations, op)
 		}
 	}

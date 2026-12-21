@@ -306,8 +306,11 @@ func validateRecoveryStore(db *storeDB, cfg Config) error {
 			return errors.New("control recovery could not validate existing tables")
 		}
 	}
+	if err := validateV2Tables(db); err != nil {
+		return errors.New("control recovery requires complete v2 tables")
+	}
 	var minimum, maximum, count int
-	if err := db.QueryRow("SELECT MIN(version),MAX(version),COUNT(*) FROM control_schema").Scan(&minimum, &maximum, &count); err != nil || minimum != 1 || maximum != 1 || count != 1 {
+	if err := db.QueryRow("SELECT MIN(version),MAX(version),COUNT(*) FROM control_schema").Scan(&minimum, &maximum, &count); err != nil || minimum != schemaVersion || maximum != schemaVersion || count != 1 {
 		return errors.New("control recovery requires the existing supported schema")
 	}
 	if err := db.QueryRow("SELECT COUNT(*) FROM control_identity").Scan(&count); err != nil || count != len(identityFiles) {
@@ -322,6 +325,22 @@ func validateRecoveryStore(db *storeDB, cfg Config) error {
 	if revision, err := policyRevision(db); err != nil || revision < 1 {
 		return errors.New("control recovery requires an existing valid policy revision")
 	}
+	validProjects := map[string]bool{cfg.Project: true}
+	rows, err := db.Query("SELECT project_id FROM projects")
+	if err != nil {
+		return errors.New("control recovery could not read existing projects")
+	}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil || !protocol.ValidID(id) {
+			_ = rows.Close()
+			return errors.New("control recovery found invalid project identity")
+		}
+		validProjects[id] = true
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return errors.New("control recovery could not validate projects")
+	}
 	objects, err := listKinds(db, "node", "sandbox", "operation")
 	if err != nil {
 		return errors.New("control recovery could not read existing resources")
@@ -333,17 +352,17 @@ func validateRecoveryStore(db *storeDB, cfg Config) error {
 		return errors.New("control recovery found invalid persisted resources")
 	}
 	for _, node := range nodes {
-		if !protocol.ValidID(node.ID) || node.Project != cfg.Project || node.Owner == "" {
+		if !protocol.ValidID(node.ID) || !protocol.ValidID(node.Project) || !validProjects[node.Project] || node.Owner == "" {
 			return errors.New("control recovery found invalid persisted node identity")
 		}
 	}
 	for _, sandbox := range sandboxes {
-		if sandbox.Validate() != nil || sandbox.Project != cfg.Project || sandbox.Owner == "" {
+		if sandbox.Validate() != nil || !protocol.ValidID(sandbox.Project) || !validProjects[sandbox.Project] || sandbox.Owner == "" {
 			return errors.New("control recovery found invalid persisted sandbox identity")
 		}
 	}
 	for _, operation := range operations {
-		if !protocol.ValidID(operation.ID) || operation.Project != cfg.Project || operation.Actor == "" {
+		if !protocol.ValidID(operation.ID) || !protocol.ValidID(operation.Project) || !validProjects[operation.Project] || operation.Actor == "" {
 			return errors.New("control recovery found invalid persisted operation identity")
 		}
 	}

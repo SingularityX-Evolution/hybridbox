@@ -14,13 +14,8 @@ var ErrSuppliedListenerUnsupported = errors.New("supplied proxy listeners are un
 
 // validateUnixListener fails closed on Windows. Go reports synthetic POSIX
 // modes for NTFS paths, so the Unix privacy checks cannot be evaluated here.
-// The Windows quota=0 creator egress daemon (M1) uses Listener == nil, which
-// binds an explicit loopback tcp4 address after normalize validates it.
-//
-// Current Windows limitation: only the loopback tcp4 listener is supported.
-// M1 tracking (Windows creator egress daemon): a private local transport, if
-// required, would be a named pipe or AF_UNIX socket whose protected NTFS DACL
-// grants only the current user, verified like internal/client credentials.
+// Creator streams use an in-process pipe after transport authentication.
+// They never pass a caller-supplied socket through this gate.
 func validateUnixListener(net.Listener) error {
 	return ErrSuppliedListenerUnsupported
 }

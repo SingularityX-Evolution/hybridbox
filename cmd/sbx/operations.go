@@ -177,7 +177,7 @@ func (a *app) action(ctx context.Context, action string, args []string) error {
 		request.Resize = &sizing
 	}
 	if *idem != "" {
-		var identity map[string]string
+		var identity protocol.IdentityInfo
 		if e = c.Do(ctx, "GET", "/v1/identity", nil, &identity, ""); e != nil {
 			return e
 		}
@@ -190,7 +190,7 @@ func (a *app) action(ctx context.Context, action string, args []string) error {
 			wireAction = "delete-compute"
 		}
 		for _, op := range previous {
-			if op.Actor == identity["subject"] && op.IdempotencyKey == *idem && op.SandboxID == b.ID && op.Action != "create" {
+			if op.Actor == identity.Subject && op.IdempotencyKey == *idem && op.SandboxID == b.ID && op.Action != "create" {
 				if op.Action != wireAction || (*revision != 0 && op.ExpectedRevision != *revision+1) ||
 					(action == "resize" && (op.Resize == nil || *op.Resize != sizing)) {
 					return &client.Error{Status: 409, Code: "idempotency_conflict", Message: "idempotency key was used for a different lifecycle request"}

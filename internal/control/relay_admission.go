@@ -55,10 +55,11 @@ func (s *Server) relayAdmission(w http.ResponseWriter, r *http.Request) error {
 		revokedIDs[id] = true
 	}
 	for _, g := range grants {
-		if g.SourcePeerKey != req.NodePublic || g.Project != s.cfg.Project || revokedIDs[g.ID] || !s.now().Before(g.ExpiresAt) || g.IssuedAt.After(s.now()) {
+		if g.SourcePeerKey != req.NodePublic || revokedIDs[g.ID] || !s.now().Before(g.ExpiresAt) || g.IssuedAt.After(s.now()) {
 			continue
 		}
-		role, err := s.memberRole(g.Actor)
+		project := s.projectOf(g.Project)
+		role, err := s.tenant.MemberRole(s.store.db, project, g.Actor)
 		if err != nil {
 			return err
 		}
@@ -66,7 +67,7 @@ func (s *Server) relayAdmission(w http.ResponseWriter, r *http.Request) error {
 			continue
 		}
 		target, ok := byID[g.TargetNodeID]
-		if !ok || (target.OwnerKind == "project" && g.TargetLeaseEpoch < 1) {
+		if !ok || s.projectOf(target.Project) != project || (target.OwnerKind == "project" && g.TargetLeaseEpoch < 1) {
 			continue
 		}
 		allowed, err := s.relayNodeAllowed(target, g.TargetLeaseEpoch)
@@ -78,7 +79,7 @@ func (s *Server) relayAdmission(w http.ResponseWriter, r *http.Request) error {
 		}
 		if g.SourceNodeID != "" {
 			source, ok := byID[g.SourceNodeID]
-			if !ok || source.PeerKey != req.NodePublic || (source.OwnerKind == "project" && g.SourceLeaseEpoch < 1) {
+			if !ok || s.projectOf(source.Project) != project || source.PeerKey != req.NodePublic || (source.OwnerKind == "project" && g.SourceLeaseEpoch < 1) {
 				continue
 			}
 			allowed, err := s.relayNodeAllowed(source, g.SourceLeaseEpoch)
@@ -89,13 +90,24 @@ func (s *Server) relayAdmission(w http.ResponseWriter, r *http.Request) error {
 				continue
 			}
 		}
-		if g.Action != "node-probe" && g.Action != "exec" && g.Action != "connect" {
+		if g.Action == "egress" {
+			if err := s.egress.AllowEgressGrant(s.store.db, g); err != nil {
+				if denied, ok := err.(*apiError); ok && denied.status == http.StatusForbidden {
+					continue
+				}
+				return err
+			}
+		} else if g.Action != "node-probe" && g.Action != "exec" && g.Action != "connect" {
 			continue
 		}
 		write(w, 200, map[string]bool{"allow": true})
 		return nil
 	}
-	write(w, 200, map[string]bool{"allow": false})
+	allow, handled, err := s.relay.RelayAdmissionExtra(s.store.db, req.NodePublic)
+	if err != nil {
+		return err
+	}
+	write(w, 200, map[string]bool{"allow": handled && allow})
 	return nil
 }
 

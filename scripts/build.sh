@@ -41,10 +41,10 @@ build_hbx() {
   build_one "$1" "$2" hbx -ldflags "-X main.version=$hbx_version"
 }
 # Dependency gate for the lightweight client (mirrors cmd/hbx
-# TestDependencyPurity): hbx must never link server, node-host or runtime
-# packages, and the Windows build must not link internal/guest either.
+# TestDependencyPurity): hbx must never link server, node-host, runtime
+# or guest packages on any supported platform.
 hbx_module=github.com/SingularityX-Evolution/hybridbox
-hbx_forbidden='control agent runtime onboarding hoststorage devidp websso'
+hbx_forbidden='control agent runtime onboarding hoststorage devidp websso guest'
 # hbx_has_line LIST LINE: exact whole-line match (grep -Fqx). Returns 0 when
 # LINE is present and 1 when absent; any grep failure (status >= 2) aborts.
 hbx_has_line() {
@@ -62,15 +62,12 @@ hbx_has_line() {
 check_hbx_deps() {
   target_os=$1 target_arch=$2
   forbidden=$hbx_forbidden
-  if [ "$target_os" = windows ]; then
-    forbidden="$forbidden guest"
-  fi
   if ! deps=$(GOOS="$target_os" GOARCH="$target_arch" CGO_ENABLED=0 scripts/go list \
     -mod=readonly -deps ./cmd/hbx); then
     echo "hbx dependency gate: go list failed for $target_os/$target_arch" >&2
     exit 1
   fi
-  for required in cmd/hbx internal/client internal/transport; do
+  for required in cmd/hbx internal/client internal/transport internal/protocol; do
     if ! hbx_has_line "$deps" "$hbx_module/$required"; then
       echo "hbx dependency gate: incomplete listing for $target_os/$target_arch (missing $hbx_module/$required)" >&2
       exit 1

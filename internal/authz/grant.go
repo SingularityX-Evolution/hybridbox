@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
@@ -80,6 +82,12 @@ func validate(g protocol.Grant, now time.Time) error {
 		if !protocol.ValidID(g.ProbeNonce) || g.TargetLeaseEpoch < 1 || g.TargetSandboxID != "" || g.TargetGeneration != 0 || g.ServiceID != "" || g.LinkID != "" || g.SourceNodeID != "" || g.SourceSandboxID != "" || g.ExpiresAt.Sub(g.IssuedAt) > 15*time.Second {
 			return errors.New("invalid node probe scope")
 		}
+	case "egress":
+		// Actor carries the OIDC subject. TargetSandboxID and generation bind
+		// this tunnel to the requesting workload on the compute host.
+		if !protocol.ValidID(g.Project) || !utf8.ValidString(g.Actor) || strings.TrimSpace(g.Actor) != g.Actor || strings.IndexFunc(g.Actor, unicode.IsControl) >= 0 || g.ServiceID != "" || g.LinkID != "" {
+			return errors.New("invalid egress grant scope")
+		}
 	case "exec":
 		if g.ServiceID != "" || g.LinkID != "" || g.SourceSandboxID != "" {
 			return errors.New("exec grant cannot carry a service or source sandbox")
@@ -94,6 +102,10 @@ func validate(g protocol.Grant, now time.Time) error {
 	if g.LinkID != "" {
 		if !protocol.ValidID(g.LinkID) || !protocol.ValidID(g.SourceSandboxID) || !protocol.ValidID(g.SourceNodeID) || g.SourceGeneration < 1 {
 			return errors.New("link source identity is incomplete")
+		}
+	} else if g.Action == "egress" {
+		if (g.SourceNodeID != "" && !protocol.ValidID(g.SourceNodeID)) || g.SourceSandboxID != "" || g.SourceGeneration != 0 {
+			return errors.New("invalid egress source identity")
 		}
 	} else if g.SourceSandboxID != "" || g.SourceNodeID != "" || g.SourceGeneration != 0 {
 		return errors.New("sandbox source requires a link")

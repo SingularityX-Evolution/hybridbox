@@ -288,7 +288,7 @@ func TestEgressReviewReadySessionSurvivesSetupContextAndClosesOnRevocation(t *te
 	a.mu.Unlock()
 	select {
 	case <-session.done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(900 * time.Millisecond):
 		t.Fatal("revocation did not close established egress")
 	}
 	a.closeForwards(b.ID)
@@ -306,7 +306,7 @@ func TestEgressReviewWatchdogExpiryAndLeaseChange(t *testing.T) {
 			if reason != "setup timeout" {
 				close(installed)
 			}
-			go a.watchEgressAuthorization(lifetime, setup, installed, command.Sandbox.ID, command.Sandbox.Generation, cancel)
+			go a.watchEgressAuthorization(lifetime, setup, installed, command.Sandbox.ID, command.Sandbox.Generation, cancel, command.Sandbox.NetworkPolicy)
 			a.mu.Lock()
 			switch reason {
 			case "setup timeout":
@@ -322,7 +322,7 @@ func TestEgressReviewWatchdogExpiryAndLeaseChange(t *testing.T) {
 			a.mu.Unlock()
 			select {
 			case <-lifetime.Done():
-			case <-time.After(2 * time.Second):
+			case <-time.After(900 * time.Millisecond):
 				t.Fatal("watchdog did not fence " + reason)
 			}
 		})

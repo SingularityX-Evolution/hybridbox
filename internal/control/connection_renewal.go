@@ -41,7 +41,7 @@ func (s *Server) renewConnection(w http.ResponseWriter, r *http.Request, a actor
 	if err != nil {
 		return databaseUnavailable()
 	}
-	if grant.ID != id || grant.Actor != a.subject || grant.Project != s.cfg.Project || grant.SourcePeerKey != req.SourcePeerKey || grant.Action != "exec" || grant.ServiceID != "" || grant.LinkID != "" || grant.SourceNodeID != "" || grant.SourceSandboxID != "" || grant.SourceGeneration != 0 || grant.SourceLeaseEpoch != 0 || grant.ProbeNonce != "" {
+	if grant.ID != id || grant.Actor != a.subject || !s.inProject(a, grant.Project) || grant.SourcePeerKey != req.SourcePeerKey || grant.Action != "exec" || grant.ServiceID != "" || grant.LinkID != "" || grant.SourceNodeID != "" || grant.SourceSandboxID != "" || grant.SourceGeneration != 0 || grant.SourceLeaseEpoch != 0 || grant.ProbeNonce != "" {
 		return fail(403, "forbidden", "only the original direct exec grant can be renewed")
 	}
 	now := s.now()
@@ -63,6 +63,9 @@ func (s *Server) renewConnection(w http.ResponseWriter, r *http.Request, a actor
 	if err != nil {
 		return databaseUnavailable()
 	}
+	if box.ID != grant.TargetSandboxID || !s.inProject(a, box.Project) || box.NodeID != grant.TargetNodeID || box.Generation != grant.TargetGeneration {
+		return fail(409, "stale_connection", "sandbox identity changed; open a new terminal")
+	}
 	access, err := s.sandboxAccess(s.store.db, a, box)
 	if err != nil {
 		return err
@@ -70,15 +73,15 @@ func (s *Server) renewConnection(w http.ResponseWriter, r *http.Request, a actor
 	if !access.Use {
 		return fail(403, "forbidden", "sandbox use permission required")
 	}
-	if box.ID != grant.TargetSandboxID || box.Project != grant.Project || box.NodeID != grant.TargetNodeID || box.Generation != grant.TargetGeneration {
-		return fail(409, "stale_connection", "sandbox identity changed; open a new terminal")
-	}
 	if box.AccessRevoked || box.Desired != "running" || box.Observed != "running" || box.Readiness != "ready" {
 		return fail(409, "not_ready", "target sandbox is not ready")
 	}
 	node, err := get[protocol.Node](s.store.db, "node", grant.TargetNodeID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return databaseUnavailable()
+	}
+	if err == nil && !s.inProject(a, node.Project) {
+		return fail(404, "not_found", "node not found")
 	}
 	if err != nil || !s.online(node) {
 		return fail(409, "node_offline", "target node unavailable")

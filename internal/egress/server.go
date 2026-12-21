@@ -3,7 +3,6 @@ package egress
 import (
 	"context"
 	"errors"
-	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"io"
 	"log"
 	"net"
@@ -12,11 +11,14 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
 // Config's resolver/dialer hooks are for controlled tests and embedding. Do not
 // expose them, proxy targets, or deny-policy changes to untrusted VM callers.
 type Config struct {
+	Upstream          *Upstream
 	Policy            *protocol.NetworkPolicy
 	Listen            string
 	Listener          net.Listener
@@ -140,6 +142,9 @@ func normalize(c Config) (Config, error) {
 // Start takes ownership of a supplied private Unix listener only on success.
 // A nil Listener creates the validated loopback TCP listener instead.
 func Start(parent context.Context, c Config) (*Server, error) {
+	if c.Policy != nil && c.Policy.EgressMode == protocol.EgressModeCreator {
+		return nil, errors.New("creator egress requires authenticated transport")
+	}
 	c, e := normalize(c)
 	if e != nil {
 		return nil, e
@@ -155,13 +160,17 @@ func Start(parent context.Context, c Config) (*Server, error) {
 			return nil, e
 		}
 	}
+	return serve(parent, c, l), nil
+}
+
+func serve(parent context.Context, c Config, l net.Listener) *Server {
 	ctx, cancel := context.WithCancel(parent)
 	s := &Server{cfg: c, ctx: ctx, cancel: cancel, listener: l, slots: make(chan struct{}, c.MaxConnections), connections: map[*trackedConn]struct{}{}, done: make(chan struct{}), localAddresses: interfaceAddresses}
 	s.transport = &http.Transport{Proxy: nil, DialContext: s.dial, DisableKeepAlives: true, DisableCompression: true, ForceAttemptHTTP2: false, ResponseHeaderTimeout: 30 * time.Second, MaxResponseHeaderBytes: 32 << 10, MaxConnsPerHost: c.MaxConnections, TLSHandshakeTimeout: c.ConnectTimeout}
 	s.http = &http.Server{Handler: s, ReadHeaderTimeout: c.ReadHeaderTimeout, ReadTimeout: c.RequestTimeout, WriteTimeout: c.RequestTimeout, IdleTimeout: c.IdleTimeout, MaxHeaderBytes: 32 << 10, BaseContext: func(net.Listener) context.Context { return ctx }, ErrorLog: log.New(io.Discard, "", 0)}
 	go func() { defer close(s.done); _ = s.http.Serve(&limitedListener{Listener: l, server: s}); s.cancel() }()
 	go func() { <-ctx.Done(); _ = s.Close() }()
-	return s, nil
+	return s
 }
 func (s *Server) Addr() string { return s.listener.Addr().String() }
 func (s *Server) Close() error {
@@ -353,7 +362,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.WriteHeader(response.StatusCode)
-	_, e = io.Copy(w, response.Body)
+	var dst io.Writer = w
+	// Flush streaming responses promptly, including small event-stream chunks
+	// that would otherwise remain buffered until the upstream closes.
+	if response.ContentLength < 0 {
+		stream := streamWriter{w, http.NewResponseController(w)}
+		if err := stream.controller.Flush(); err != nil {
+			return
+		}
+		dst = stream
+	}
+	_, e = io.Copy(dst, response.Body)
 	if e != nil {
 		s.audit(start, r.Method, host, port, "interrupted", reasonFor(e))
 		return
@@ -362,6 +381,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Location must submit a new request and pass target validation again.
 	s.audit(start, r.Method, host, port, "forwarded", "")
 }
+
+type streamWriter struct {
+	dst        io.Writer
+	controller *http.ResponseController
+}
+
+func (s streamWriter) Write(p []byte) (int, error) {
+	n, err := s.dst.Write(p)
+	if err == nil {
+		err = s.controller.Flush()
+	}
+	return n, err
+}
+
 func hasToken(values []string, want string) bool {
 	for _, v := range values {
 		for _, token := range strings.Split(v, ",") {

@@ -224,7 +224,7 @@ func initPostgresSchema(db *storeDB) error {
 	if err := db.QueryRow("SELECT MIN(version),MAX(version),COUNT(*) FROM control_schema").Scan(&min, &max, &count); err != nil {
 		return err
 	}
-	if min != 1 || max != 1 || count != 1 {
+	if min < 1 || min > schemaVersion || max != min || count != 1 {
 		return errors.New("unsupported control database schema version")
 	}
 	statements = []string{
@@ -241,7 +241,7 @@ func initPostgresSchema(db *storeDB) error {
 			return err
 		}
 	}
-	return nil
+	return migrateSchemaV2(db, min)
 }
 
 type DatabaseCheck struct {
@@ -303,6 +303,6 @@ func CheckDatabase(ctx context.Context, configFile string) (DatabaseCheck, error
 	if err = st.db.QueryRow("SELECT COUNT(*) FROM control_identity").Scan(&identities); err != nil {
 		return result, safeDatabaseError("target identity emptiness check", err)
 	}
-	result = DatabaseCheck{Driver: cfg.Driver, SchemaVersion: 1, TLSVerified: !cfg.AllowInsecureLoopbackTest, SingleWriterVerified: true, ContractVerified: true, EmptyTarget: emptyErr == nil && identities == 0}
+	result = DatabaseCheck{Driver: cfg.Driver, SchemaVersion: schemaVersion, TLSVerified: !cfg.AllowInsecureLoopbackTest, SingleWriterVerified: true, ContractVerified: true, EmptyTarget: emptyErr == nil && identities == 0}
 	return result, nil
 }

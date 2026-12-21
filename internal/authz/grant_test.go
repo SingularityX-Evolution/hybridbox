@@ -73,3 +73,49 @@ func TestLinkGrantRequiresCompleteSource(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestEgressGrantScope(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	now := time.Now().UTC()
+	g := validGrant(now)
+	g.Action = "egress"
+	g.SourceNodeID = "compute-one"
+	g.ExpiresAt = now.Add(MaxGrantTTL)
+	signed, err := Sign(priv, g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Verify(pub, signed, now); err != nil || got != g {
+		t.Fatalf("verify: %v", err)
+	}
+	if _, err := Verify(pub, signed, g.ExpiresAt); err == nil {
+		t.Fatal("expired tunnel grant accepted")
+	}
+	for _, change := range []func(*protocol.Grant){
+		func(v *protocol.Grant) { v.TargetNodeID = "bad/id" },
+		func(v *protocol.Grant) { v.SourceNodeID = "bad/id" },
+		func(v *protocol.Grant) { v.SourceSandboxID = "sbx-source" },
+		func(v *protocol.Grant) { v.SourceGeneration = 1 },
+		func(v *protocol.Grant) { v.Actor = " " },
+		func(v *protocol.Grant) { v.Actor = "a\nb" },
+		func(v *protocol.Grant) { v.Project = "a/b" },
+		func(v *protocol.Grant) { v.ExpiresAt = v.ExpiresAt.Add(time.Nanosecond) },
+		func(v *protocol.Grant) { v.ServiceID = "svc" },
+		func(v *protocol.Grant) { v.LinkID = "link" },
+		func(v *protocol.Grant) { v.ProbeNonce = "probe" },
+	} {
+		bad := g
+		change(&bad)
+		if _, err := Sign(priv, bad); err == nil {
+			t.Fatal("invalid tunnel grant accepted")
+		}
+	}
+	raw, _ := base64.RawURLEncoding.DecodeString(signed.Payload)
+	for _, payload := range []string{" " + string(raw), `{"extra":0,` + string(raw[1:])} {
+		signed.Payload = base64.RawURLEncoding.EncodeToString([]byte(payload))
+		signed.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(priv, []byte(payload)))
+		if _, err := Verify(pub, signed, now); err == nil {
+			t.Fatal("noncanonical tunnel grant accepted")
+		}
+	}
+}

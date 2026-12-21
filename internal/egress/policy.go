@@ -40,7 +40,7 @@ var forbiddenPrefixes = prefixes(
 	"fc00::/7", "fe80::/10", "fec0::/10", "ff00::/8",
 )
 var ipv6Global = netip.MustParsePrefix("2000::/3")
-var localNames = []string{"localhost", "local", "localdomain", "internal", "home.arpa", "invalid"}
+var localNames = []string{"localhost", "local", "localdomain", "internal", "home.arpa", "invalid", "lan", "metadata.azure.com", "metadata.tencentyun.com"}
 
 func prefixes(values ...string) []netip.Prefix {
 	out := make([]netip.Prefix, 0, len(values))
@@ -210,6 +210,25 @@ func (s *Server) targetPort(ctx context.Context, host, port string) ([]netip.Add
 	if s.cfg.Policy != nil && !exact && (!s.cfg.Policy.AllowPublicInternet || port != "80" && port != "443") {
 		return nil, denied("endpoint_denied")
 	}
+	// CONNECT and SOCKS expose no authenticated DNS answer. Apply all name
+	// and literal restrictions here. A remote resolver must enforce public-only
+	// destination ACLs after resolution (including aliases and rebinding).
+	if s.cfg.Upstream != nil {
+		if domainMatches(host, s.cfg.Upstream.host) {
+			return nil, denied("host_denied")
+		}
+		if _, err := netip.ParseAddr(host); err != nil {
+			if !strings.Contains(host, ".") {
+				return nil, denied("host_denied")
+			}
+			for _, label := range strings.Split(host, ".") {
+				if strings.HasPrefix(label, "0x") {
+					return nil, denied("invalid_target")
+				}
+			}
+			return nil, nil
+		}
+	}
 	blocked := map[netip.Addr]bool{}
 	local, e := s.localAddresses()
 	if e != nil {
@@ -222,6 +241,12 @@ func (s *Server) targetPort(ctx context.Context, host, port string) ([]netip.Add
 	// bypass a hostname denial. No stale-success cache survives a DNS error.
 	for _, name := range s.cfg.DenyHosts {
 		if localName(name) {
+			continue
+		}
+		if s.cfg.Upstream != nil {
+			if ip, err := netip.ParseAddr(name); err == nil {
+				blocked[ip.Unmap()] = true
+			}
 			continue
 		}
 		ips, e := s.resolved(ctx, name)
@@ -237,7 +262,7 @@ func (s *Server) targetPort(ctx context.Context, host, port string) ([]netip.Add
 		return nil, e
 	}
 	for _, ip := range ips {
-		if !exact && !publicAddress(ip) {
+		if !publicAddress(ip) && (!exact || s.cfg.Upstream != nil || (s.cfg.Policy != nil && s.cfg.Policy.EgressMode == protocol.EgressModeCreator)) {
 			return nil, denied("address_denied")
 		}
 		if blocked[ip.Unmap()] {
@@ -261,6 +286,12 @@ func (s *Server) dial(ctx context.Context, network, address string) (net.Conn, e
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, s.cfg.ConnectTimeout)
 	defer cancel()
+	// net/http may detach a pooled dial from the request context. Revocation
+	// still owns the pending handshake until the connection enters track().
+	if s.ctx != nil {
+		stop := context.AfterFunc(s.ctx, cancel)
+		defer stop()
+	}
 	var ips []netip.Addr
 	if s.cfg.Policy == nil {
 		ips, e = s.target(dialCtx, host)
@@ -269,6 +300,13 @@ func (s *Server) dial(ctx context.Context, network, address string) (net.Conn, e
 	}
 	if e != nil {
 		return nil, e
+	}
+	if u := s.cfg.Upstream; u != nil {
+		conn, err := u.dial(dialCtx, s.cfg.Dialer, host, port)
+		if err != nil {
+			return nil, errDialFailed
+		}
+		return s.track(captureResponseHeaders(ctx, conn), false), nil
 	}
 	var last error
 	for _, ip := range ips {

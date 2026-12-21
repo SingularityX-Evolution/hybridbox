@@ -48,6 +48,9 @@ func TestPinnedTLSHeadersErrorsAndRedirect(t *testing.T) {
 		if r.Header.Get("Authorization") != "Bearer "+secret {
 			t.Error("missing bearer")
 		}
+		if r.Header.Get("X-HBX-Project") != "personal" {
+			t.Error("missing project selection")
+		}
 		switch r.URL.Path {
 		case "/v1/test":
 			if r.Header.Get("Idempotency-Key") != "stable-key" {
@@ -63,7 +66,7 @@ func TestPinnedTLSHeadersErrorsAndRedirect(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	cfg := Config{URL: server.URL, CAFile: caFile(t, server), Token: secret}
+	cfg := Config{URL: server.URL, CAFile: caFile(t, server), Token: secret, Project: "personal"}
 	c, e := New(cfg)
 	if e != nil {
 		t.Fatal(e)

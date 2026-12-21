@@ -131,6 +131,7 @@ type NodeCapacity struct {
 }
 
 type NodeStatus struct {
+	TransportPath *TransportPathStatus `json:"transport_path,omitempty"`
 	*NodeCapabilities
 	Platform     string        `json:"platform"`
 	Arch         string        `json:"arch"`

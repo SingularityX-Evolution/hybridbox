@@ -407,7 +407,7 @@ func TestWriterLostRequiresConfirmedDriverFailure(t *testing.T) {
 func TestRecoveryRefusesEmptyOrChangedBindingsWithoutWrites(t *testing.T) {
 	f := newFixture(t, "operator")
 	db := f.s.store.db
-	for _, query := range []string{"CREATE TABLE control_schema(version INTEGER PRIMARY KEY)", "INSERT INTO control_schema(version) VALUES(1)", "CREATE TABLE control_identity(name TEXT PRIMARY KEY,sha256 TEXT NOT NULL)"} {
+	for _, query := range []string{"CREATE TABLE control_schema(version INTEGER PRIMARY KEY)", "INSERT INTO control_schema(version) VALUES(2)", "CREATE TABLE control_identity(name TEXT PRIMARY KEY,sha256 TEXT NOT NULL)"} {
 		if _, err := db.Exec(query); err != nil {
 			t.Fatal(err)
 		}
@@ -430,6 +430,18 @@ func TestRecoveryRefusesEmptyOrChangedBindingsWithoutWrites(t *testing.T) {
 		if _, err = db.Exec("INSERT INTO control_identity(name,sha256) VALUES($1,$2)", name, digestBytes(raw)); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := validateRecoveryStore(db, f.cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := put(db, "node", "secondary", protocol.Node{ID: "secondary", Project: "secondary", Owner: "alice"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateRecoveryStore(db, f.cfg); err == nil {
+		t.Fatal("unregistered project accepted")
+	}
+	if _, err := db.Exec("INSERT INTO projects VALUES('secondary','org','slug','Secondary','alice',1,0)"); err != nil {
+		t.Fatal(err)
 	}
 	if err := validateRecoveryStore(db, f.cfg); err != nil {
 		t.Fatal(err)

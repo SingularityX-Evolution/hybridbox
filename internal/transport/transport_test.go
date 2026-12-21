@@ -45,6 +45,47 @@ func policyServer(sb protocol.Sandbox) *Server {
 		return sb, protocol.Service{ID: "service-a", SandboxID: sb.ID, Project: sb.Project, Port: 8000}, nil
 	}, Authorize: func(context.Context, protocol.Grant) error { return nil }}, active: map[net.Conn]protocol.Grant{}, revoked: map[string]bool{}}
 }
+func TestEgressTransportScope(t *testing.T) {
+	if !validOperationPayload("egress", protocol.ConnectHeader{}) || validOperationPayload("egress", protocol.ConnectHeader{Exec: &protocol.ExecRequest{}}) || validOperationPayload("egress", protocol.ConnectHeader{Terminal: &protocol.TerminalRequest{}}) {
+		t.Fatal("incorrect egress payload boundary")
+	}
+	g := testGrant()
+	g.Action, g.ServiceID, g.SourceNodeID = "egress", "", "compute"
+	sb := testState()
+	sb.NodeID, sb.Observed, sb.Readiness = "compute", "starting", "notready"
+	sb.NetworkPolicy = &protocol.NetworkPolicy{EgressMode: protocol.EgressModeCreator, EgressNodeID: g.TargetNodeID}
+	check := func(b protocol.Sandbox, grant protocol.Grant, enabled, want bool) {
+		t.Helper()
+		s := policyServer(b)
+		if enabled {
+			s.cfg.Egress = func(context.Context, protocol.Sandbox, protocol.Grant, net.Conn) error { return nil }
+		}
+		_, _, err := s.validate(context.Background(), grant, g.SourcePeerKey)
+		if (err == nil) != want {
+			t.Fatalf("admission want %t, got %v", want, err)
+		}
+	}
+	check(sb, g, false, false)
+	check(sb, g, true, true)
+	sb.Readiness = "degraded"
+	check(sb, g, true, true)
+	bad := g
+	bad.SourceNodeID = "other"
+	check(sb, bad, true, false)
+	bad = g
+	bad.TargetGeneration++
+	check(sb, bad, true, false)
+	sb.NetworkPolicy = nil
+	check(sb, g, true, false)
+	sb.NodeID = g.TargetNodeID
+	check(sb, g, true, true)
+	sb.AccessRevoked = true
+	check(sb, g, true, false)
+	sb.AccessRevoked = false
+	sb.Desired = "stopped"
+	check(sb, g, true, false)
+}
+
 func TestAdmissionBindsPeerTargetGenerationAndService(t *testing.T) {
 	g := testGrant()
 	s := policyServer(testState())
