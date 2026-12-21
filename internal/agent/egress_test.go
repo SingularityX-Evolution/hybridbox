@@ -2,11 +2,17 @@ package agent
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/egress"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
@@ -73,5 +79,111 @@ func TestExplicitStopResolvesPendingAllocationEvenIfStopped(t *testing.T) {
 	}
 	if rt.stops != 1 {
 		t.Fatalf("pending cancellation skipped: %d stops", rt.stops)
+	}
+}
+
+func TestEgressCreatorNoHostFallback(t *testing.T) {
+	a, b, stop := reviewEgressAgent(t)
+	defer stop()
+	b.NetworkPolicy = &protocol.NetworkPolicy{EgressMode: protocol.EgressModeCreator, EgressNodeID: "creator", AllowPublicInternet: true}
+	a.desired.Sandboxes = []protocol.Sandbox{b}
+	if !a.usesEgressProxy(b) {
+		t.Fatal("guest proxy missing")
+	}
+	if err := a.ensureEgress(t.Context(), b, protocol.GuestEndpoint{}, "boot"); err == nil || err.Error() != "creator transport unavailable" {
+		t.Fatalf("missing transport did not fail closed: %v", err)
+	}
+	assertReviewEgressClean(t, a)
+	if s, err := egress.Start(t.Context(), egress.Config{Policy: b.NetworkPolicy}); err == nil {
+		s.Close()
+		t.Fatal("host proxy accepted creator policy")
+	}
+	b.Runtime = "linux-firecracker"
+	if err := a.ensureEgress(t.Context(), b, protocol.GuestEndpoint{}, "boot"); err == nil {
+		t.Fatal("host-routed Firecracker policy accepted")
+	}
+}
+
+func TestEgressCreatorGuestWithoutComputeDNS(t *testing.T) {
+	var calls atomic.Int32
+	previous := net.DefaultResolver
+	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
+		calls.Add(1)
+		return nil, net.ErrClosed
+	}}
+	defer func() { net.DefaultResolver = previous }()
+	dir, err := os.MkdirTemp("/tmp", "hbx-no-dns-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	const request = "CONNECT host-away.example:443 HTTP/1.1\r\nHost: host-away.example:443\r\n\r\n"
+	for _, deny := range []bool{false, true} {
+		path := filepath.Join(dir, "proxy.sock")
+		l, err := net.Listen("unix", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.Chmod(path, 0600); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		remote, wire := net.Pipe()
+		done := make(chan error, 1)
+		go func() {
+			done <- egress.ForwardCreator(ctx, l, func(context.Context) (net.Conn, error) {
+				if deny {
+					return nil, net.ErrClosed
+				}
+				return wire, nil
+			})
+		}()
+		guest, err := net.Dial("unix", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = guest.SetDeadline(time.Now().Add(time.Second))
+		_ = remote.SetDeadline(time.Now().Add(time.Second))
+		_, _ = io.WriteString(guest, request)
+		if !deny {
+			var n uint16
+			if err = binary.Read(remote, binary.BigEndian, &n); err != nil || int(n) != len(request) {
+				t.Fatalf("unexpected frame length %d: %v", n, err)
+			}
+			buf := make([]byte, n)
+			if _, err = io.ReadFull(remote, buf); err != nil || string(buf) != request {
+				t.Fatal("target mutated on compute")
+			}
+		}
+		remote.Close()
+		if _, err = guest.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatal("failure path did not close guest")
+		}
+		guest.Close()
+		wire.Close()
+		cancel()
+		<-done
+	}
+	if calls.Load() != 0 {
+		t.Fatal("compute resolved destination")
+	}
+	t.Logf("compute DNS resolver calls = %d", calls.Load())
+}
+
+func TestEgressCreatorGrantSnapshot(t *testing.T) {
+	a, _, _, _ := fixture(t)
+	g := protocol.Grant{ID: "grant-one", SourceLeaseEpoch: 7}
+	a.desired.LeaseEpoch = 7
+	if !a.creatorGrantActive(g) {
+		t.Fatal("active grant refused")
+	}
+	a.desired.RevokedGrants = []string{g.ID}
+	if a.creatorGrantActive(g) {
+		t.Fatal("revoked grant active")
+	}
+	a.desired.RevokedGrants = nil
+	a.desired.LeaseEpoch++
+	if a.creatorGrantActive(g) {
+		t.Fatal("old lease resumed")
 	}
 }

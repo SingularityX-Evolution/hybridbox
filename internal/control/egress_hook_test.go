@@ -1,0 +1,336 @@
+package control
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/authz"
+	"github.com/SingularityX-Evolution/hybridbox/internal/client"
+	"github.com/SingularityX-Evolution/hybridbox/internal/egress"
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
+	"tailscale.com/envknob"
+	"tailscale.com/net/netcheck"
+	"tailscale.com/syncs"
+	"tailscale.com/tailcfg"
+)
+
+func TestEgressCreatorPolicyScope(t *testing.T) {
+	f := newFixture(t, "operator")
+	now := time.Now().UTC()
+	f.s.now = func() time.Time { return now }
+	n := protocol.Node{ID: "creator", Role: protocol.NodeRoleEgressOnly, ComputeQuota: new(int), Project: "poc", Owner: "alice", LastSeen: now, Address: "private-address", PeerKey: "private-peer"}
+	b := protocol.Sandbox{NodeID: "compute", Owner: "alice", Project: "poc", Runtime: "mac-vz", NetworkPolicy: &protocol.NetworkPolicy{EgressMode: protocol.EgressModeCreator, EgressNodeID: n.ID, AllowPublicInternet: true}}
+	a := actor{subject: "alice", project: "poc"}
+	check := func(n protocol.Node, b protocol.Sandbox, want bool) {
+		t.Helper()
+		if err := put(f.s.store.db, "node", n.ID, n); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.s.egress.ValidateEgressPolicy(f.s.store.db, a, b); (err == nil) != want {
+			t.Fatalf("admission got %v want allowed=%v", err, want)
+		}
+	}
+	check(n, b, true)
+	for _, change := range []func(*protocol.Node){
+		func(n *protocol.Node) { n.Project = "other" },
+		func(n *protocol.Node) { n.Owner = "bob" },
+		func(n *protocol.Node) { n.Revoked = true },
+		func(n *protocol.Node) { n.Role = protocol.NodeRoleCompute },
+		func(n *protocol.Node) { n.ComputeQuota = nil },
+		func(n *protocol.Node) { n.LastSeen = now.Add(-egress.NodeTimeout) },
+	} {
+		bad := n
+		change(&bad)
+		check(bad, b, false)
+	}
+	b.Runtime = "linux-firecracker"
+	check(n, b, false)
+	status, raw := f.request(f.client, f.bob, "POST", "/v1/egress/nodes", "", map[string]any{"node_id": "other", "proxy_kind": "http", "url": "http://user:pass@127.0.0.1:7890"})
+	if status != 400 || bytes.Contains(raw, []byte("pass")) {
+		t.Fatal("private upstream fields were accepted or reflected")
+	}
+}
+
+func isolateEgressRelay() {
+	envknob.Setenv("IN_TS_TEST", "true")
+	netcheck.HookStartCaptivePortalDetection.SetForTest(func(context.Context, *netcheck.Client, *tailcfg.DERPMap, tailcfg.DERPRegionID, func(bool)) (<-chan struct{}, func()) {
+		return syncs.ClosedChan(), func() {}
+	})
+}
+
+// This child process is deliberately killed in the middle of a live tunnel.
+// Its only input from the environment is a temporary directory path.
+func TestEgressDaemonProcess(t *testing.T) {
+	dir := os.Getenv("HBX_TEST_EGRESS_CHILD")
+	if dir == "" {
+		return
+	}
+	isolateEgressRelay()
+	load := func(name string) []byte {
+		data, err := client.ReadPrivateFile(filepath.Join(dir, name), 65536)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	var region tailcfg.DERPRegion
+	if json.Unmarshal(load("region"), &region) != nil {
+		t.Fatal("region")
+	}
+	cfg, err := client.Load(filepath.Join(dir, "client"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cc, err := client.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cc.Close()
+	upstream, err := egress.ParseUpstream(string(load("proxy")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	daemon := egress.Daemon{Control: cc, NodeID: "creator", Region: &region, KeyPath: filepath.Join(dir, "creator-key"), Upstream: upstream}
+	if err := daemon.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// OIDC creator, mTLS compute, signed grant, loopback DERP/WireGuard and
+// private guest socket. The HTTP fixture substitutes for a local Clash port.
+func TestEgressEncryptedRevocationAndDaemonKill(t *testing.T) {
+	isolateEgressRelay()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	relay, err := transport.NewLocalRelay(ctx, "127.0.0.1:0", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+	f := newFixture(t, "operator")
+	n, device := f.readyNode()
+	workloadNode(t, f, n, device)
+	dir, err := os.MkdirTemp("/tmp", "hbx-egress-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	pub := f.s.grantKey.Public().(ed25519.PublicKey)
+	source, err := transport.NewServer(ctx, transport.Config{NodeID: n.ID, KeyPath: filepath.Join(dir, "compute-key"), Region: relay.Region, GrantPublicKey: pub,
+		Lookup: func(context.Context, string, string) (protocol.Sandbox, protocol.Service, error) {
+			return protocol.Sandbox{}, protocol.Service{}, errors.New("unavailable")
+		},
+		Authorize: func(context.Context, protocol.Grant) error { return errors.New("unavailable") }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	status, raw := f.request(device, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Address: source.Address(), PeerKey: source.PeerKey()})
+	decode[map[string]bool](t, status, raw, 200)
+	upstreamClosed := make(chan struct{}, 4)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "CONNECT" || r.Host != "destination.example:443" || r.Header.Get("Proxy-Authorization") != "Basic dXNlcjpwYXNz" {
+			t.Error("wrong creator CONNECT or authentication")
+			w.WriteHeader(403)
+			return
+		}
+		c, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer func() { c.Close(); upstreamClosed <- struct{}{} }()
+		_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\n\r\n")
+		_, _ = io.Copy(c, rw.Reader)
+	}))
+	defer proxy.Close()
+	region, _ := json.Marshal(relay.Region)
+	for name, data := range map[string][]byte{"ca": f.s.caPEM, "region": region, "proxy": []byte(strings.Replace(proxy.URL, "://", "://user:pass@", 1))} {
+		if err = client.WritePrivateFile(filepath.Join(dir, name), data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Inspect the actual daemon-to-control HTTP requests over pinned TLS.
+	creatorAPI := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil || r.Header.Get("Proxy-Authorization") != "" || bytes.Contains(raw, []byte("user:pass")) || bytes.Contains(raw, []byte("dXNlcjpwYXNz")) || bytes.Contains(raw, []byte(proxy.URL)) {
+			t.Error("creator request contained private proxy data")
+			w.WriteHeader(400)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		f.s.Handler().ServeHTTP(w, r)
+	}))
+	creatorAPI.TLS, err = f.s.TLSConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	creatorAPI.StartTLS()
+	defer creatorAPI.Close()
+	if err = client.Save(filepath.Join(dir, "client"), client.Config{URL: creatorAPI.URL, Token: f.alice, CAFile: filepath.Join(dir, "ca")}); err != nil {
+		t.Fatal(err)
+	}
+	child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestEgressDaemonProcess$")
+	child.Env = append(os.Environ(), "HBX_TEST_EGRESS_CHILD="+dir)
+	var logs bytes.Buffer
+	child.Stdout, child.Stderr = &logs, &logs
+	if err = child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = child.Process.Kill()
+		_ = child.Wait()
+		if strings.Contains(logs.String(), "user:pass") || strings.Contains(logs.String(), "dXNlcjpwYXNz") {
+			t.Error("creator logs leaked upstream credentials")
+		}
+	}()
+	deadline := time.Now().Add(12 * time.Second)
+	for {
+		status, raw = f.request(f.client, f.alice, "GET", "/v1/egress/nodes", "", nil)
+		directory := decode[egress.Directory](t, status, raw, 200)
+		if len(directory.Nodes) == 1 {
+			node := directory.Nodes[0]
+			if node.Role != protocol.NodeRoleEgressOnly || node.ComputeQuota != 0 || node.Status.State != "connected" || node.Status.ProxyKind != "http" || bytes.Contains(raw, []byte("pass")) || bytes.Contains(raw, []byte("address")) {
+				t.Fatal("invalid or sensitive creator status")
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("daemon did not register")
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	b := spec(n.ID, "creator-test")
+	b.NetworkPolicy = &protocol.NetworkPolicy{EgressMode: protocol.EgressModeCreator, EgressNodeID: "creator", AllowPublicInternet: true}
+	status, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes", "creator-sandbox", b)
+	op := decode[protocol.Operation](t, status, raw, 202)
+	req := egress.GrantRequest{SandboxID: op.SandboxID, Generation: 1, NodeID: "creator", SourcePeerKey: source.PeerKey()}
+	if status, _ = f.request(f.client, f.alice, "POST", "/v1/egress/grants", "", req); status != 403 {
+		t.Fatal("user impersonated compute")
+	}
+	bad := req
+	bad.Generation++
+	if status, _ = f.request(device, "", "POST", "/v1/egress/grants", "", bad); status != 403 {
+		t.Fatal("wrong generation allowed")
+	}
+	var peer *transport.Client
+	// Exercise the managed compute lease in addition to a legacy device.
+	compute, err := get[protocol.Node](f.s.store.db, "node", n.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease := protocol.NodeLease{InstanceID: "compute-instance", Epoch: 7}
+	renew := func(until time.Time) {
+		t.Helper()
+		f.s.mu.Lock()
+		defer f.s.mu.Unlock()
+		compute.OwnerKind, compute.Owner = "project", f.cfg.Project
+		lease.ExpiresAt = until
+		if err := put(f.s.store.db, "node", compute.ID, compute); err != nil {
+			t.Fatal(err)
+		}
+		if err := put(f.s.store.db, "node-lease", compute.ID, lease); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, action := range []string{"revoke", "lease", "kill"} {
+		pathGrant := "/v1/egress/grants"
+		if action != "revoke" {
+			renew(time.Now().Add(30 * time.Second))
+			if status, _ := f.request(device, "", "POST", pathGrant, "", req); status != 409 {
+				t.Fatal("missing lease accepted")
+			}
+			pathGrant += "?instance_id=compute-instance&lease_epoch=7"
+		}
+		status, raw = f.request(device, "", "POST", pathGrant, "", req)
+		conn := decode[protocol.Connection](t, status, raw, 201)
+		g, err := authz.Verify(pub, conn.Grant, time.Now())
+		if err != nil || g.SourceNodeID != n.ID || g.TargetNodeID != "creator" || g.TargetGeneration != 1 || g.TargetSandboxID != op.SandboxID || g.Actor != "alice" || g.Action != "egress" || bytes.Contains(raw, []byte("user:pass")) {
+			t.Fatal("incorrect grant scope or leaked credentials")
+		}
+		if peer == nil {
+			peer = source.Client(conn.Address)
+			defer peer.Close()
+		}
+		path := filepath.Join(dir, action+".sock")
+		ln, err := net.Listen("unix", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.Chmod(path, 0600); err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			_ = egress.ForwardCreator(ctx, ln, func(ctx context.Context) (net.Conn, error) { return peer.Connect(ctx, conn.Grant) })
+		}()
+		guest, err := net.Dial("unix", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer guest.Close()
+		_ = guest.SetDeadline(time.Now().Add(10 * time.Second))
+		_, err = io.WriteString(guest, "CONNECT destination.example:443 HTTP/1.1\r\nHost: destination.example:443\r\n\r\nhello")
+		if err != nil {
+			t.Fatal(err)
+		}
+		br := bufio.NewReader(guest)
+		resp, err := http.ReadResponse(br, &http.Request{Method: "CONNECT"})
+		if err != nil || resp.StatusCode != 200 {
+			t.Fatalf("CONNECT failed: %v", err)
+		}
+		buf := make([]byte, 5)
+		if _, err = io.ReadFull(br, buf); err != nil || string(buf) != "hello" {
+			t.Fatalf("encrypted round trip failed: %v", err)
+		}
+		time.Sleep(320 * time.Millisecond)
+		if _, err = guest.Write([]byte("alive")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = io.ReadFull(br, buf); err != nil || string(buf) != "alive" {
+			t.Fatal("idle CONNECT did not survive heartbeats")
+		}
+		start := time.Now()
+		if action == "revoke" {
+			status, raw = f.request(f.client, f.alice, "POST", "/v1/egress/revoke", "", map[string]string{"grant_id": g.ID})
+			decode[map[string]bool](t, status, raw, 200)
+		} else if action == "lease" {
+			renew(start)
+		} else if err = child.Process.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		_ = guest.SetReadDeadline(start.Add(900 * time.Millisecond))
+		if _, err = br.ReadByte(); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatal("guest connection still active")
+		}
+		select {
+		case <-upstreamClosed:
+		case <-time.After(time.Until(start.Add(900 * time.Millisecond))):
+			t.Fatal("upstream still active")
+		}
+		if elapsed := time.Since(start); elapsed > 900*time.Millisecond {
+			t.Fatalf("%s took %v", action, elapsed)
+		} else {
+			t.Logf("%s closed guest and upstream in %v", action, elapsed)
+		}
+		_ = ln.Close()
+	}
+	status, raw = f.request(f.client, f.alice, "POST", "/v1/egress/revoke", "", map[string]string{"node_id": "creator"})
+	decode[map[string]bool](t, status, raw, 200)
+	if status, _ = f.request(device, "", "POST", "/v1/egress/grants?instance_id=compute-instance&lease_epoch=7", "", req); status != 403 {
+		t.Fatal("revoked creator issued a grant")
+	}
+}
