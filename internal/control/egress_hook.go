@@ -297,10 +297,29 @@ func (h creatorPolicy) check(w http.ResponseWriter, r *http.Request, a actor) er
 	if err := read(r, &req); err != nil {
 		return err
 	}
-	if a.node != nil || a.role == "viewer" || !protocol.ValidID(req.NodeID) || !protocol.ValidID(req.SandboxID) {
+	if a.role == "viewer" || !protocol.ValidID(req.NodeID) || !protocol.ValidID(req.SandboxID) {
 		return egressDenied()
 	}
 	db := h.s.store.db
+	if a.node != nil {
+		// Only the bound compute identity may recheck its own active grant.
+		// Do not grant devices the creator's sandbox lookup capability.
+		if !protocol.ValidID(req.GrantID) || a.node.Role == protocol.NodeRoleEgressOnly {
+			return egressDenied()
+		}
+		g, err := get[protocol.Grant](db, "grant", req.GrantID)
+		if err != nil || g.Project != a.project || g.SourceNodeID != a.node.ID ||
+			g.SourcePeerKey != a.node.PeerKey || g.TargetNodeID != req.NodeID || g.TargetSandboxID != req.SandboxID {
+			return egressDenied()
+		}
+		instance, epoch := leaseRequestProof(r)
+		lease, err := h.s.checkNodeLease(*a.node, instance, epoch)
+		if err != nil || lease.Epoch != g.SourceLeaseEpoch || h.AllowEgressGrant(db, g) != nil {
+			return egressDenied()
+		}
+		write(w, 200, egress.CheckResult{Grant: g})
+		return nil
+	}
 	b, err := get[protocol.Sandbox](db, "sandbox", req.SandboxID)
 	if err != nil || b.Owner != a.subject || b.Project != a.project || b.AccessRevoked || b.Desired != "running" ||
 		b.NetworkPolicy == nil || b.NetworkPolicy.EgressMode != protocol.EgressModeCreator || b.NetworkPolicy.EgressNodeID != req.NodeID || h.ValidateEgressPolicy(db, a, b) != nil {
@@ -343,6 +362,20 @@ func (h creatorPolicy) revoke(w http.ResponseWriter, r *http.Request, a actor) e
 			n.Revoked = true
 			if err = put(tx, "node", n.ID, n); err != nil {
 				return err
+			}
+			// Publish to the compute nodes in the same commit, even if the
+			// revoked daemon deliberately ignores its authorization checks.
+			grants, err := list[protocol.Grant](tx, "grant")
+			if err != nil {
+				return err
+			}
+			now := h.s.now()
+			for _, g := range grants {
+				if g.Action == "egress" && h.s.inProject(a, g.Project) && g.TargetNodeID == n.ID && now.Before(g.ExpiresAt) {
+					if err = put(tx, "revoked-grant", g.ID, g.ID); err != nil {
+						return err
+					}
+				}
 			}
 		} else {
 			id = req.GrantID

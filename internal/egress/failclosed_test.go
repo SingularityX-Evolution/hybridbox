@@ -2,6 +2,7 @@ package egress
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -9,6 +10,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -112,4 +115,163 @@ func TestFailClosedOneWayPartition(t *testing.T) {
 		t.Fatalf("partition not fenced: %v", err)
 	}
 	t.Logf("one-way stall fenced in %v", time.Since(start))
+}
+
+func TestCreatorTunnelSlowHandshake(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		size   int
+	}{{"POST", 12 << 10}, {"PUT", 512 << 10}, {"PATCH", 64 << 10}} {
+		t.Run(tc.method, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+			defer cancel()
+			body := make([]byte, tc.size)
+			for i := range body {
+				body[i] = byte(i*13 + i/4096)
+			}
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				data, err := io.ReadAll(r.Body)
+				if err != nil || r.Method != tc.method || !bytes.Equal(data, body) {
+					t.Error("request body corrupted")
+					w.WriteHeader(400)
+					return
+				}
+				w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+				_, _ = w.Write(data)
+			}))
+			defer origin.Close()
+			resolver := new(testResolver)
+			resolver.set("origin.example", "8.8.8.8")
+			dialer := &localTestDialer{backend: origin.Listener.Addr().String(), reportChecked: true}
+			cfg := Config{
+				Policy:   &protocol.NetworkPolicy{EgressMode: protocol.EgressModeCreator, EgressNodeID: "creator", AllowPublicInternet: true},
+				Resolver: resolver, Dialer: dialerFunc(func(ctx context.Context, network, address string) (net.Conn, error) {
+					select {
+					case <-time.After(375 * time.Millisecond):
+						return dialer.DialContext(ctx, network, address)
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}),
+			}
+			guest, compute := net.Pipe()
+			defer guest.Close()
+			a, b := net.Pipe()
+			var wg sync.WaitGroup
+			wg.Go(func() { bridgeStream(ctx, a, compute) })
+			wg.Go(func() { _ = serveStream(ctx, cfg, b) })
+			deadline, _ := ctx.Deadline()
+			_ = guest.SetDeadline(deadline)
+			req, err := http.NewRequest(tc.method, "http://origin.example/upload", bytes.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Close = true
+			start := time.Now()
+			if err = req.WriteProxy(guest); err != nil {
+				t.Fatal(err)
+			}
+			resp, err := http.ReadResponse(bufio.NewReader(guest), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			// Force the receiver to stop consuming an entire response window too.
+			if tc.size > maxPayload*windowFrames {
+				time.Sleep(375 * time.Millisecond)
+			}
+			data, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != 200 || !bytes.Equal(data, body) {
+				t.Fatalf("status=%d response=%d/%d error=%v", resp.StatusCode, len(data), len(body), err)
+			}
+			if dialer.count() != 1 || time.Since(start) < 375*time.Millisecond {
+				t.Fatal("delayed dial not exercised exactly once")
+			}
+			t.Logf("%d bytes each direction, 375ms dial, complete in %v", tc.size, time.Since(start))
+			guest.Close()
+			wg.Wait()
+		})
+	}
+}
+
+type windowWire struct {
+	silentWire
+	full   chan struct{}
+	writes int
+}
+
+func (c *windowWire) Write(p []byte) (int, error) {
+	n, err := c.silentWire.Write(p)
+	if len(p) > 2 && err == nil {
+		c.writes++
+		if c.writes == windowFrames {
+			close(c.full)
+		}
+	}
+	return n, err
+}
+
+func TestCreatorTunnelFullWindowFailClosed(t *testing.T) {
+	for _, action := range []string{"revoke", "blackhole", "disconnect"} {
+		t.Run(action, func(t *testing.T) {
+			ctx, stop := context.WithTimeout(t.Context(), 4*time.Second)
+			defer stop()
+			creator, revoke := context.WithCancel(ctx)
+			defer revoke()
+			a, b := net.Pipe()
+			guest, compute := net.Pipe()
+			upstream, local := net.Pipe()
+			defer guest.Close()
+			defer upstream.Close()
+			var drop atomic.Bool
+			left := &windowWire{silentWire: silentWire{a, &drop}, full: make(chan struct{})}
+			right := &windowWire{silentWire: silentWire{b, &drop}, full: make(chan struct{})}
+			done := make(chan struct{}, 4)
+			go func() { bridgeStream(ctx, left, compute); done <- struct{}{} }()
+			go func() { bridgeStream(creator, right, local); done <- struct{}{} }()
+			// Neither application reads. Both local writers should remain blocked
+			// with full windows while the wire still exchanges pulses.
+			for _, app := range []net.Conn{guest, upstream} {
+				go func() {
+					if _, err := app.Write(make([]byte, 4*windowFrames*maxPayload)); err == nil {
+						t.Error("unbounded tunnel buffering")
+					}
+					done <- struct{}{}
+				}()
+			}
+			for _, full := range []chan struct{}{left.full, right.full} {
+				select {
+				case <-full:
+				case <-time.After(time.Second):
+					t.Fatal("did not fill window")
+				}
+			}
+			select {
+			case <-done:
+				t.Fatal("application backpressure killed the tunnel")
+			case <-time.After(375 * time.Millisecond):
+			}
+			start := time.Now()
+			switch action {
+			case "revoke":
+				revoke()
+			case "blackhole":
+				drop.Store(true)
+			case "disconnect":
+				b.Close()
+			}
+			for range 4 {
+				select {
+				case <-done:
+				case <-time.After(time.Until(start.Add(900 * time.Millisecond))):
+					t.Fatal("stuck application or tunnel worker")
+				}
+			}
+			if elapsed := time.Since(start); elapsed > 900*time.Millisecond {
+				t.Fatal(elapsed)
+			} else {
+				t.Logf("%s unwound both full windows in %v", action, elapsed)
+			}
+		})
+	}
 }

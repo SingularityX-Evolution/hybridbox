@@ -28,6 +28,16 @@ func readUpstream(path string) (*egress.Upstream, error) {
 	return egress.ParseUpstream(strings.TrimSpace(string(raw)))
 }
 
+// Resolve only after client.Load has checked the original configuration
+// path. A bare filename must not pass "." to the Windows key directory check.
+func (a *app) daemonKeyPath(node string) (string, error) {
+	cfgPath, err := filepath.Abs(a.config)
+	if err != nil {
+		return "", errors.New("cannot resolve private configuration directory")
+	}
+	return filepath.Join(filepath.Dir(cfgPath), "egress-"+node+".json"), nil
+}
+
 func runDaemon(a *app, ctx context.Context, args []string) error {
 	fs := a.flags("daemon")
 	// flag's parser echoes unrecognized arguments, which may contain a URL.
@@ -74,9 +84,13 @@ func runDaemon(a *app, ctx context.Context, args []string) error {
 	if cfg.Token == "" || cfg.NodeID != "" || cfg.KeyFile != "" {
 		return errors.New("daemon requires an hbx user login")
 	}
+	keyPath, err := a.daemonKeyPath(*node)
+	if err != nil {
+		return err
+	}
 	d := egress.Daemon{
 		Control: c, NodeID: *node, DERPMapURL: *relay, Upstream: upstream,
-		KeyPath: filepath.Join(filepath.Dir(a.config), "egress-"+*node+".json"),
+		KeyPath: keyPath,
 		Ready:   func(status egress.NodeStatus) { _ = a.print(status) },
 	}
 	return d.Run(ctx)

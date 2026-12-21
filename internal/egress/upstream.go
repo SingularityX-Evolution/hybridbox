@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -153,8 +154,20 @@ func (u *Upstream) socks(c net.Conn, host, port string) error {
 			return errDialFailed
 		}
 	}
-	// Both socks5 and socks5h delegate target resolution to the proxy.
-	req := append([]byte{5, 1, 0, 3, byte(len(host))}, host...)
+	// Parse literals without a resolver. Keep the original address family
+	// and delegate DNS names to the proxy for both socks5 and socks5h.
+	req := []byte{5, 1, 0}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if ip.Is4() {
+			addr := ip.As4()
+			req = append(append(req, 1), addr[:]...)
+		} else {
+			addr := ip.As16()
+			req = append(append(req, 4), addr[:]...)
+		}
+	} else {
+		req = append(append(req, 3, byte(len(host))), host...)
+	}
 	n, _ := strconv.Atoi(port)
 	if !exchange(binary.BigEndian.AppendUint16(req, uint16(n)), 5, 0) {
 		return errDialFailed

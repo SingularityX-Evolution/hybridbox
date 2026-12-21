@@ -416,22 +416,36 @@ func (d *creatorDialer) open(parent context.Context) (net.Conn, error) {
 		conn.Close()
 		return nil, errCreatorUnavailable
 	}
-	go func() {
-		tick := time.NewTicker(150 * time.Millisecond)
-		defer tick.Stop()
-		for {
-			select {
-			case <-ctx.Done():
+	guarded := &creatorConn{Conn: conn, cancel: cancel}
+	go a.watchCreatorGrant(ctx, g, guarded)
+	return guarded, nil
+}
+
+// Desired normally refreshes every five seconds. Check independently over
+// mTLS so that a revoked creator cannot extend a tunnel by sending pulses.
+func (a *agent) watchCreatorGrant(ctx context.Context, g protocol.Grant, c *creatorConn) {
+	defer c.Close()
+	tick := time.NewTicker(150 * time.Millisecond)
+	defer tick.Stop()
+	req := egress.CheckRequest{NodeID: g.TargetNodeID, SandboxID: g.TargetSandboxID, GrantID: g.ID}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			if !a.creatorGrantActive(g) {
 				return
-			case <-tick.C:
-				if !a.creatorGrantActive(g) {
-					cancel()
-					return
-				}
+			}
+			check, stop := context.WithTimeout(ctx, 240*time.Millisecond)
+			var out egress.CheckResult
+			err := a.control.Do(check, "POST", a.leasePath("/v1/egress/grants/check"), req, &out, "")
+			valid := err == nil && check.Err() == nil && out.Grant == g
+			stop()
+			if !valid || !a.creatorGrantActive(g) {
+				return
 			}
 		}
-	}()
-	return &creatorConn{Conn: conn, cancel: cancel}, nil
+	}
 }
 
 func (a *agent) creatorGrantActive(g protocol.Grant) bool {

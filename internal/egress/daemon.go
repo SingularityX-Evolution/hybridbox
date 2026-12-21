@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"errors"
 	"net"
+	"net/netip"
+	"net/url"
 	"reflect"
 	"time"
 
@@ -111,6 +113,37 @@ func (d *Daemon) recheck(ctx context.Context, g protocol.Grant, policy *protocol
 	return nil
 }
 
+// Protect the configured map host and known relay endpoints without any
+// startup DNS lookup. Local/private fixtures already fail the address policy.
+func (d *Daemon) proxyConfig(policy *protocol.NetworkPolicy) Config {
+	var hosts []string
+	seen := make(map[string]bool)
+	add := func(raw string) {
+		name, err := hostname(raw)
+		if err != nil || seen[name] || localName(name) || name == "none" {
+			return
+		}
+		if ip, err := netip.ParseAddr(name); err == nil && !publicAddress(ip) {
+			return
+		}
+		seen[name] = true
+		hosts = append(hosts, name)
+	}
+	if u, err := url.Parse(d.DERPMapURL); err == nil {
+		add(u.Hostname())
+	}
+	if d.Region != nil {
+		for _, node := range d.Region.Nodes {
+			if node != nil {
+				add(node.HostName)
+				add(node.IPv4)
+				add(node.IPv6)
+			}
+		}
+	}
+	return Config{Policy: policy, Upstream: d.Upstream, DenyHosts: hosts}
+}
+
 func (d *Daemon) handle(ctx context.Context, b protocol.Sandbox, g protocol.Grant, wire net.Conn) error {
 	if b.NetworkPolicy == nil || b.NetworkPolicy.EgressMode != protocol.EgressModeCreator ||
 		b.NetworkPolicy.EgressNodeID != d.NodeID || g.Action != "egress" ||
@@ -136,7 +169,7 @@ func (d *Daemon) handle(ctx context.Context, b protocol.Sandbox, g protocol.Gran
 			}
 		}
 	}()
-	return serveStream(ctx, Config{Policy: b.NetworkPolicy, Upstream: d.Upstream}, wire)
+	return serveStream(ctx, d.proxyConfig(b.NetworkPolicy), wire)
 }
 
 func (d *Daemon) Run(ctx context.Context) error {

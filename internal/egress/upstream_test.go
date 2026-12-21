@@ -11,10 +11,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"tailscale.com/tailcfg"
 )
 
 func TestUpstreamSOCKSRemoteDNS(t *testing.T) {
@@ -189,5 +193,102 @@ func TestUpstreamPreservesPipelinedBytes(t *testing.T) {
 	var buf [5]byte
 	if _, err = io.ReadFull(c, buf[:]); err != nil || string(buf[:]) != "first" {
 		t.Fatal("lost bytes")
+	}
+}
+
+func TestUpstreamSOCKSAddressFamilies(t *testing.T) {
+	for _, tc := range []struct {
+		host    string
+		encoded string
+	}{
+		{"public.example.com", "\x03\x12public.example.com"},
+		{"8.8.4.4", "\x01\x08\x08\x04\x04"},
+		{"2606:4700:4700::1111", "\x04\x26\x06\x47\x00\x47\x00\x00\x00\x00\x00\x00\x00\x00\x00\x11\x11"},
+	} {
+		t.Run(tc.host, func(t *testing.T) {
+			var calls atomic.Int32
+			s := policyServer(t, resolverFunc(func(context.Context, string, string) ([]netip.Addr, error) {
+				calls.Add(1)
+				return nil, net.ErrClosed
+			}), nil)
+			u, err := ParseUpstream("socks5://127.0.0.1:7891")
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.cfg.Upstream = u
+			c, proxy := net.Pipe()
+			defer proxy.Close()
+			s.cfg.Dialer = dialerFunc(func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if addr != u.address {
+					t.Fatal("unexpected destination")
+				}
+				return c, nil
+			})
+			done := make(chan bool, 1)
+			go func() {
+				_ = proxy.SetDeadline(time.Now().Add(time.Second))
+				exchange := func(want, reply string) bool {
+					buf := make([]byte, len(want))
+					if _, err := io.ReadFull(proxy, buf); err != nil || string(buf) != want {
+						return false
+					}
+					_, err := io.WriteString(proxy, reply)
+					return err == nil
+				}
+				done <- exchange("\x05\x01\x00", "\x05\x00") && exchange("\x05\x01\x00"+tc.encoded+"\x01\xbb", "\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+			}()
+			conn, err := s.dial(t.Context(), "tcp", net.JoinHostPort(tc.host, "443"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if !<-done || calls.Load() != 0 {
+				t.Fatal("incorrect address family or local DNS lookup")
+			}
+			t.Logf("ATYP=%#02x, DNS calls=%d", tc.encoded[0], calls.Load())
+		})
+	}
+}
+
+func TestDaemonDenyPublicRelaysAndUpstream(t *testing.T) {
+	u, err := ParseUpstream("https://Proxy.Example:8443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := Daemon{Upstream: u, DERPMapURL: "https://Map.Example:443/derpmap", Region: &tailcfg.DERPRegion{Nodes: []*tailcfg.DERPNode{
+		{HostName: "Relay.Example.", IPv4: "8.8.8.8", IPv6: "2606:4700:4700::1111"},
+		{HostName: "relay.example", IPv4: "8.8.8.8", IPv6: "none"},
+		{HostName: "localhost", IPv4: "127.0.0.1", IPv6: "::1"},
+		{HostName: "10.1.2.3", IPv4: "192.168.1.2", IPv6: "fd00::1234"},
+		nil,
+	}}}
+	policy := &protocol.NetworkPolicy{EgressMode: protocol.EgressModeCreator, EgressNodeID: "creator", AllowPublicInternet: true}
+	cfg, err := normalize(d.proxyConfig(policy))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(cfg.DenyHosts, []string{"map.example", "relay.example", "8.8.8.8", "2606:4700:4700::1111"}) {
+		t.Fatalf("unexpected protected hosts %v", cfg.DenyHosts)
+	}
+	s := &Server{cfg: cfg}
+	for _, host := range []string{"map.example", "relay.example", "sub.relay.example", "8.8.8.8", "2606:4700:4700::1111", "proxy.example", "sub.proxy.example"} {
+		if _, err := s.targetPort(t.Context(), host, "443"); reasonFor(err) != "host_denied" {
+			t.Errorf("%s not denied: %v", host, err)
+		}
+	}
+	if _, err := s.targetPort(t.Context(), "notproxy.example", "443"); err != nil {
+		t.Fatal("suffix without label boundary denied")
+	}
+	// The direct path must also reject aliases of a protected map/relay.
+	d.Upstream = nil
+	d.DERPMapURL = "https://[::1]:1000/map"
+	s.cfg = d.proxyConfig(policy)
+	s.localAddresses = func() ([]netip.Addr, error) { return nil, nil }
+	resolver := new(testResolver)
+	resolver.set("relay.example", "1.1.1.1")
+	resolver.set("alias.example", "1.1.1.1")
+	s.cfg.Resolver = resolver
+	if _, err := s.targetPort(t.Context(), "alias.example", "443"); reasonFor(err) != "host_denied" {
+		t.Fatal("relay DNS alias bypassed direct protection")
 	}
 }

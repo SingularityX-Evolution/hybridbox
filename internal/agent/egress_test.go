@@ -3,15 +3,20 @@ package agent
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/egress"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
@@ -185,5 +190,135 @@ func TestEgressCreatorGrantSnapshot(t *testing.T) {
 	a.desired.LeaseEpoch++
 	if a.creatorGrantActive(g) {
 		t.Fatal("old lease resumed")
+	}
+}
+
+// A compromised creator continues sending valid pulses and never closes
+// voluntarily. Both a local revocation and an independent control rejection
+// must fence the actual guest stream without waiting for normal polling.
+func TestEgressCreatorIgnoresRevoke(t *testing.T) {
+	for _, mode := range []string{"desired", "denied", "timeout"} {
+		t.Run(mode, func(t *testing.T) {
+			a, _, _, cmd := fixture(t)
+			g := protocol.Grant{ID: "live-grant", TargetNodeID: "creator", TargetSandboxID: cmd.Sandbox.ID, Action: "egress", ExpiresAt: time.Now().UTC().Add(time.Minute)}
+			var revoked atomic.Bool
+			var checks atomic.Int32
+			h := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req egress.CheckRequest
+				if r.Method != "POST" || r.URL.Path != "/v1/egress/grants/check" || json.NewDecoder(r.Body).Decode(&req) != nil || req.GrantID != g.ID || req.NodeID != g.TargetNodeID || req.SandboxID != g.TargetSandboxID {
+					t.Error("incorrect compute grant check")
+					w.WriteHeader(400)
+					return
+				}
+				checks.Add(1)
+				if revoked.Load() {
+					if mode == "timeout" {
+						select {
+						case <-r.Context().Done():
+						case <-time.After(time.Second):
+						}
+						return
+					}
+					w.WriteHeader(403)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(egress.CheckResult{Grant: g})
+			}))
+			defer h.Close()
+			dir, err := os.MkdirTemp("/tmp", "hbx-monitor-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.RemoveAll(dir)
+			ca := filepath.Join(dir, "ca")
+			if err := client.WritePrivateFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: h.Certificate().Raw})); err != nil {
+				t.Fatal(err)
+			}
+			a.control, err = client.New(client.Config{URL: h.URL, CAFile: ca})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer a.control.Close()
+			path := filepath.Join(dir, "stream.sock")
+			listener, err := net.Listen("unix", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			if err = os.Chmod(path, 0600); err != nil {
+				t.Fatal(err)
+			}
+			ctx, stop := context.WithTimeout(t.Context(), 4*time.Second)
+			defer stop()
+			wire, peer := net.Pipe()
+			defer peer.Close()
+			watchDone := make(chan struct{})
+			go func() {
+				_ = egress.ForwardCreator(ctx, listener, func(parent context.Context) (net.Conn, error) {
+					stream, cancel := context.WithCancel(parent)
+					c := &creatorConn{Conn: wire, cancel: cancel}
+					go func() { defer close(watchDone); a.watchCreatorGrant(stream, g, c) }()
+					return c, nil
+				})
+			}()
+			guest, err := net.Dial("unix", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer guest.Close()
+			peerDone := make(chan struct{})
+			go func() {
+				defer close(peerDone)
+				tick := time.NewTicker(50 * time.Millisecond)
+				defer tick.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-tick.C:
+						if _, err := peer.Write([]byte{0, 0}); err != nil {
+							return
+						}
+					}
+				}
+			}()
+			// Consume the compute side's pulses. No application data is required.
+			go func() { _, _ = io.Copy(io.Discard, peer) }()
+			select {
+			case <-watchDone:
+				t.Fatal("unrevoked stream closed")
+			case <-time.After(370 * time.Millisecond):
+			}
+			if checks.Load() == 0 {
+				t.Fatal("no independent compute recheck")
+			}
+			start := time.Now()
+			if mode == "desired" {
+				a.mu.Lock()
+				a.desired.RevokedGrants = []string{g.ID}
+				a.mu.Unlock()
+				if a.creatorGrantActive(g) {
+					t.Fatal("snapshot revocation not effective immediately")
+				}
+			} else {
+				revoked.Store(true)
+			}
+			deadline := start.Add(900 * time.Millisecond)
+			_ = guest.SetReadDeadline(deadline)
+			if _, err := guest.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+				t.Fatalf("expected guest EOF: %v", err)
+			}
+			for _, done := range []chan struct{}{watchDone, peerDone} {
+				select {
+				case <-done:
+				case <-time.After(time.Until(deadline)):
+					t.Fatal("watcher or peer still active")
+				}
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("late revocation")
+			}
+			t.Logf("uncooperative creator fenced by %s in %v", mode, time.Since(start))
+		})
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -262,6 +263,25 @@ func TestEgressEncryptedRevocationAndDaemonKill(t *testing.T) {
 		if err != nil || g.SourceNodeID != n.ID || g.TargetNodeID != "creator" || g.TargetGeneration != 1 || g.TargetSandboxID != op.SandboxID || g.Actor != "alice" || g.Action != "egress" || bytes.Contains(raw, []byte("user:pass")) {
 			t.Fatal("incorrect grant scope or leaked credentials")
 		}
+		// The independent compute check must prove the mTLS node, lease,
+		// sandbox, creator and grant, and must not disclose sandbox state.
+		pathCheck := strings.Replace(pathGrant, "/grants", "/grants/check", 1)
+		check := egress.CheckRequest{NodeID: req.NodeID, SandboxID: req.SandboxID, GrantID: g.ID}
+		status, raw = f.request(device, "", "POST", pathCheck, "", check)
+		result := decode[egress.CheckResult](t, status, raw, 200)
+		if result.Grant != g || result.Sandbox.ID != "" {
+			t.Fatal("wrong compute authorization result")
+		}
+		if action != "revoke" {
+			if status, _ := f.request(device, "", "POST", "/v1/egress/grants/check", "", check); status != 403 {
+				t.Fatal("missing lease proof")
+			}
+		}
+		badCheck := check
+		badCheck.GrantID = ""
+		if status, _ := f.request(device, "", "POST", pathCheck, "", badCheck); status != 403 {
+			t.Fatal("compute gained sandbox lookup")
+		}
 		if peer == nil {
 			peer = source.Client(conn.Address)
 			defer peer.Close()
@@ -326,6 +346,11 @@ func TestEgressEncryptedRevocationAndDaemonKill(t *testing.T) {
 		} else {
 			t.Logf("%s closed guest and upstream in %v", action, elapsed)
 		}
+		if action != "kill" {
+			if status, _ := f.request(device, "", "POST", pathCheck, "", check); status != 403 {
+				t.Fatal("stale compute recheck accepted")
+			}
+		}
 		_ = ln.Close()
 	}
 	status, raw = f.request(f.client, f.alice, "POST", "/v1/egress/revoke", "", map[string]string{"node_id": "creator"})
@@ -333,4 +358,46 @@ func TestEgressEncryptedRevocationAndDaemonKill(t *testing.T) {
 	if status, _ = f.request(device, "", "POST", "/v1/egress/grants?instance_id=compute-instance&lease_epoch=7", "", req); status != 403 {
 		t.Fatal("revoked creator issued a grant")
 	}
+}
+
+func TestEgressOperatorNodeRevokePublishesOnlyLiveProjectGrants(t *testing.T) {
+	f := newFixture(t, "operator")
+	compute, device := f.readyNode()
+	now := time.Now().UTC()
+	f.s.now = func() time.Time { return now }
+	db := f.s.store.db
+	creator := protocol.Node{ID: "creator", Project: compute.Project, Owner: "bob", Role: protocol.NodeRoleEgressOnly, ComputeQuota: new(int)}
+	if err := put(db, "node", creator.ID, creator); err != nil {
+		t.Fatal(err)
+	}
+	live := protocol.Grant{ID: "grant-a", Project: compute.Project, Actor: creator.Owner, SourceNodeID: compute.ID, TargetNodeID: creator.ID, Action: "egress", IssuedAt: now, ExpiresAt: now.Add(time.Minute)}
+	another, otherNode, foreign, expired, unrelated := live, live, live, live, live
+	another.ID = "grant-b"
+	otherNode.ID, otherNode.TargetNodeID = "other-node", "elsewhere"
+	foreign.ID, foreign.Project = "foreign", "another-project"
+	expired.ID, expired.ExpiresAt = "expired", now
+	unrelated.ID, unrelated.Action = "other-action", "connect"
+	for _, g := range []protocol.Grant{live, another, otherNode, foreign, expired, unrelated} {
+		if err := put(db, "grant", g.ID, g); err != nil {
+			t.Fatal(err)
+		}
+	}
+	getDesired := func() protocol.Desired {
+		t.Helper()
+		status, raw := f.request(device, "", "GET", "/v1/nodes/self/commands", "", nil)
+		return decode[protocol.Desired](t, status, raw, 200)
+	}
+	before := getDesired()
+	if len(before.RevokedGrants) != 0 {
+		t.Fatal("unexpected initial revocations")
+	}
+	status, raw := f.request(f.client, f.bob, "POST", "/v1/egress/revoke", "", map[string]string{"node_id": creator.ID})
+	decode[map[string]bool](t, status, raw, 200)
+	after := getDesired()
+	node, err := get[protocol.Node](db, "node", creator.ID)
+	if err != nil || !node.Revoked || after.PolicyRevision != before.PolicyRevision+1 ||
+		!slices.Equal(after.RevokedGrants, []string{live.ID, another.ID}) {
+		t.Fatalf("incorrect node revocation and grant projection: %v", after.RevokedGrants)
+	}
+	t.Logf("non-owner operator revoked node and published %v", after.RevokedGrants)
 }

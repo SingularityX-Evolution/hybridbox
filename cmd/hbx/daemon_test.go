@@ -50,3 +50,20 @@ func TestDaemonPrivateUpstream(t *testing.T) {
 		}
 	}
 }
+
+func TestDaemonKeyPathBareFilename(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	a := app{config: "client.json"}
+	path, err := a.daemonKeyPath("creator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !filepath.IsAbs(path) || filepath.Dir(path) != cwd || filepath.Base(path) != "egress-creator.json" || filepath.Clean(path) != path {
+		t.Fatalf("key path %q must be absolute and next to client.json", path)
+	}
+}

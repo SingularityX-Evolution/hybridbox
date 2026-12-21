@@ -214,7 +214,7 @@ func (s *Server) targetPort(ctx context.Context, host, port string) ([]netip.Add
 	// and literal restrictions here. A remote resolver must enforce public-only
 	// destination ACLs after resolution (including aliases and rebinding).
 	if s.cfg.Upstream != nil {
-		if host == s.cfg.Upstream.host {
+		if domainMatches(host, s.cfg.Upstream.host) {
 			return nil, denied("host_denied")
 		}
 		if _, err := netip.ParseAddr(host); err != nil {
