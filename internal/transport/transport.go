@@ -47,6 +47,8 @@ type Config struct {
 	KeyPath        string
 	Region         *tailcfg.DERPRegion
 	DERPMapURL     string
+	DisableSTUN    bool
+	ForceDERPOnly  bool
 	GrantPublicKey ed25519.PublicKey
 	// Lookup must return fresh target state and (for connect) the registered service.
 	Lookup func(context.Context, string, string) (protocol.Sandbox, protocol.Service, error)
@@ -62,13 +64,15 @@ type Config struct {
 }
 
 type Server struct {
-	cfg      Config
-	tail     *tailcat.Server
-	listener net.Listener
-	mu       sync.Mutex
-	active   map[net.Conn]protocol.Grant
-	revoked  map[string]bool
-	closed   bool
+	cfg             Config
+	tail            *tailcat.Server
+	effectiveRegion *tailcfg.DERPRegion
+	obs             *PathObserver
+	listener        net.Listener
+	mu              sync.Mutex
+	active          map[net.Conn]protocol.Grant
+	revoked         map[string]bool
+	closed          bool
 }
 
 func NewServer(ctx context.Context, cfg Config) (*Server, error) {
@@ -82,13 +86,21 @@ func NewServer(ctx context.Context, cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	t := &tailcat.Server{Key: k.Private, PresharedKey: k.Public.PresharedKey, Region: cfg.Region, DERPMapURL: cfg.DERPMapURL, Logf: func(string, ...any) {}}
+	disableSTUN := cfg.DisableSTUN || cfg.ForceDERPOnly
+	effectiveRegion := CloneDERPRegion(cfg.Region, disableSTUN)
+	t := &tailcat.Server{Key: k.Private, PresharedKey: k.Public.PresharedKey, Region: effectiveRegion, DERPMapURL: cfg.DERPMapURL, Logf: func(string, ...any) {}}
 	listener, err := t.Listen(ctx, "tcp", fmt.Sprintf(":%d", port))
 	if err != nil {
 		_ = t.Close()
 		return nil, fmt.Errorf("start encrypted transport: %w", err)
 	}
-	return &Server{cfg: cfg, tail: t, listener: listener, active: map[net.Conn]protocol.Grant{}, revoked: map[string]bool{}}, nil
+	obs := NewPathObserver(RegionSTUNEnabled(effectiveRegion), RegionIDOf(effectiveRegion))
+	if cfg.ForceDERPOnly {
+		obs.SetForceDERP(true)
+	} else if cfg.DisableSTUN {
+		obs.SetSTUNEnabled(false)
+	}
+	return &Server{cfg: cfg, tail: t, effectiveRegion: effectiveRegion, obs: obs, listener: listener, active: map[net.Conn]protocol.Grant{}, revoked: map[string]bool{}}, nil
 }
 func loadKey(path string) (*tailcat.PrivateKey, error) {
 	if path == "" {
@@ -127,8 +139,29 @@ const maxTransportKeyBytes = 64 << 10
 
 func (s *Server) Address() string { return string(s.tail.TailcatAddr()) }
 func (s *Server) PeerKey() string { return s.tail.Key.Public().String() }
+func (s *Server) PathObserver() *PathObserver {
+	return s.obs
+}
+func (s *Server) PathStatus() protocol.TransportPathStatus {
+	if s == nil {
+		return protocol.TransportPathStatus{Kind: protocol.TransportPathUnknown, ObservedAt: time.Now().UTC()}
+	}
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed || s.tail == nil {
+		return s.obs.Status()
+	}
+	return s.obs.ObserveIPNStatus(s.tail.Status())
+}
 func (s *Server) Client(address string) *Client {
-	return clientWithKey(address, s.tail.Key, s.cfg.DERPMapURL)
+	c := clientWithKey(address, s.tail.Key, s.cfg.DERPMapURL)
+	if s.cfg.ForceDERPOnly {
+		c.SetForceDERP(true)
+	} else if s.cfg.DisableSTUN {
+		c.SetDisableSTUN(true)
+	}
+	return c
 }
 
 func (s *Server) Run(ctx context.Context) error {
@@ -412,15 +445,130 @@ func bridge(ctx context.Context, a, b net.Conn) {
 	_ = b.Close()
 }
 
-type Client struct{ tail *tailcat.Client }
+type Client struct {
+	tail        *tailcat.Client
+	mu          sync.Mutex
+	obs         *PathObserver
+	disableSTUN bool
+	forceDERP   bool
+}
 
 // NewClient creates a fresh client identity before authorization is requested.
 func NewClient(address string) *Client { return clientWithKey(address, key.NewNode(), "") }
 func clientWithKey(address string, k key.NodePrivate, derpMap string) *Client {
-	return &Client{tail: &tailcat.Client{Server: tailcat.Addr(address), Key: k, DERPMapURL: derpMap, Logf: func(string, ...any) {}}}
+	stunEnabled, regionID, _ := addressRegionMeta(address)
+	return &Client{
+		tail: &tailcat.Client{Server: tailcat.Addr(address), Key: k, DERPMapURL: derpMap, Logf: func(string, ...any) {}},
+		obs:  NewPathObserver(stunEnabled, regionID),
+	}
 }
-func (c *Client) PeerKey() string           { return c.tail.PublicKey().String() }
-func (c *Client) SetAddress(address string) { c.tail.Server = tailcat.Addr(address) } // only before first use
+func (c *Client) PeerKey() string { return c.tail.PublicKey().String() }
+func (c *Client) SetAddress(address string) { // only before first use
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	effective := address
+	if (c.disableSTUN || c.forceDERP) && address != "" {
+		if stripped, err := StripAddressSTUN(address); err == nil {
+			effective = stripped
+		}
+	}
+	c.tail.Server = tailcat.Addr(effective)
+	stunEnabled, regionID, _ := addressRegionMeta(effective)
+	if c.obs == nil {
+		c.obs = NewPathObserver(stunEnabled, regionID)
+	} else {
+		c.obs.SetDERPRegionID(regionID)
+		c.obs.SetSTUNEnabled(stunEnabled)
+	}
+	if c.forceDERP {
+		c.obs.SetForceDERP(true)
+	}
+}
+
+// SetDisableSTUN disables STUN probing on the client's embedded relay region
+// before first use so connections fall back to authenticated DERP.
+func (c *Client) SetDisableSTUN(disabled bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.disableSTUN = disabled
+	if disabled && c.tail.Server != "" {
+		if stripped, err := StripAddressSTUN(string(c.tail.Server)); err == nil {
+			c.tail.Server = tailcat.Addr(stripped)
+		}
+	}
+	if c.obs != nil {
+		c.obs.SetSTUNEnabled(!disabled)
+	}
+}
+
+// SetForceDERP forces DERP-only relay transport before first use and records
+// the explicit fallback reason in PathStatus.
+func (c *Client) SetForceDERP(force bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.forceDERP = force
+	if force {
+		c.disableSTUN = true
+		if c.tail.Server != "" {
+			if stripped, err := StripAddressSTUN(string(c.tail.Server)); err == nil {
+				c.tail.Server = tailcat.Addr(stripped)
+			}
+		}
+	}
+	if c.obs != nil {
+		c.obs.SetForceDERP(force)
+	}
+}
+
+func (c *Client) PathObserver() *PathObserver {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.obs
+}
+
+func (c *Client) PathStatus() protocol.TransportPathStatus {
+	c.mu.Lock()
+	obs := c.obs
+	c.mu.Unlock()
+	return obs.Status()
+}
+
+// ObservePath runs a bounded disco ping on the client to refresh live path
+// classification (p2p_direct vs derp_relay) and RTT without exposing secrets.
+func (c *Client) ObservePath(ctx context.Context) protocol.TransportPathStatus {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultPathPingTimeout)
+		defer cancel()
+	}
+	res, err := c.tail.DiscoPing(ctx)
+	c.mu.Lock()
+	obs := c.obs
+	c.mu.Unlock()
+	return obs.ObservePingResult(res, err)
+}
+
+// ProbeSTUNAndObserve checks STUN UDP reachability against stunAddr and records
+// the sanitized outcome (e.g. stun_timeout or udp_blocked) in PathObserver.
+func (c *Client) ProbeSTUNAndObserve(ctx context.Context, stunAddr string) protocol.TransportPathStatus {
+	c.mu.Lock()
+	obs := c.obs
+	disabled := c.disableSTUN || c.forceDERP
+	force := c.forceDERP
+	c.mu.Unlock()
+	if disabled {
+		if force {
+			obs.SetForceDERP(true)
+		} else {
+			obs.SetSTUNEnabled(false)
+		}
+		return obs.Status()
+	}
+	rtt, err := ProbeSTUN(ctx, stunAddr)
+	obs.RecordSTUNProbe(rtt, err)
+	return obs.Status()
+}
+
 // SetDERPMapURL selects an explicit self-hosted relay map before first use.
 func (c *Client) SetDERPMapURL(url string) { c.tail.DERPMapURL = url }
 func (c *Client) Close() error             { return c.tail.Close() }
@@ -428,6 +576,18 @@ func (c *Client) open(ctx context.Context, h protocol.ConnectHeader) (net.Conn, 
 	conn, err := c.tail.DialTCPPort(ctx, port)
 	if err != nil {
 		return nil, err
+	}
+	c.mu.Lock()
+	obs := c.obs
+	force := c.forceDERP
+	disableSTUN := c.disableSTUN
+	c.mu.Unlock()
+	if obs != nil && (force || disableSTUN) {
+		reason := FallbackReasonSTUNDisabled
+		if force {
+			reason = FallbackReasonForceDERP
+		}
+		obs.RecordDERPFallback(obs.Status().DERPRegionID, reason, 0)
 	}
 	if d, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(d)

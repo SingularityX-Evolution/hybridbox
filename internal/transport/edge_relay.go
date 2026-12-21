@@ -28,6 +28,8 @@ type EdgeRelay struct {
 	Region         *tailcfg.DERPRegion
 	http, verifier *http.Server
 	derp           *derpserver.Server
+	stun           *edgeSTUNServer
+	usageHook      *relayBytesHook
 	control        *client.Client
 	cancel         context.CancelFunc
 	once           sync.Once
@@ -52,13 +54,25 @@ func NewEdgeRelay(parent context.Context, address, hostname string, port int, ke
 	return NewEdgeRelayWithOptions(parent, address, hostname, port, keyFile, cfg, EdgeRelayOptions{})
 }
 
-// Edge STUN remains disabled until the protected listener is available.
+// NewEdgeRelayWithOptions starts an authenticated edge DERP backend with
+// optional rate-limited, anti-amplification UDP STUN and read-only byte
+// accounting hooks. STUN stays disabled unless STUNAddr is explicitly set and
+// DisableSTUN is false.
 func NewEdgeRelayWithOptions(parent context.Context, address, hostname string, port int, keyFile string, cfg client.Config, opts EdgeRelayOptions) (*EdgeRelay, error) {
 	if _, err := loopbackAddress(address); err != nil {
 		return nil, err
 	}
 	if hostname == "" || net.ParseIP(hostname) != nil || strings.ContainsAny(hostname, " /:\\?*\n\r") || port < 1 || port > 65535 || keyFile == "" {
 		return nil, errors.New("explicit public TLS hostname, port and private relay key file required")
+	}
+	if opts.PublicSTUNHost != "" {
+		if net.ParseIP(opts.PublicSTUNHost) == nil && strings.ContainsAny(opts.PublicSTUNHost, " /:\\?*\n\r") {
+			return nil, errors.New("invalid public STUN host")
+		}
+	}
+	stunCfg, err := normalizeEdgeSTUNConfig(opts)
+	if err != nil {
+		return nil, err
 	}
 	cc, err := client.New(cfg)
 	if err != nil {
@@ -82,10 +96,30 @@ func NewEdgeRelayWithOptions(parent context.Context, address, hostname string, p
 	}
 	ctx, cancel := context.WithCancel(parent)
 	r := &EdgeRelay{control: cc, cancel: cancel, done: make(chan struct{})}
+
+	stunEnabled := opts.STUNAddr != "" && !opts.DisableSTUN
+	if stunEnabled {
+		stunSrv, err := startEdgeSTUN(ctx, opts.STUNAddr, stunCfg, func(err error) {
+			r.setError(err)
+			_ = r.Close()
+		})
+		if err != nil {
+			cancel()
+			verify.Close()
+			listener.Close()
+			cc.Close()
+			return nil, err
+		}
+		r.stun = stunSrv
+	}
+
 	r.derp = derpserver.New(private, func(string, ...any) {})
 	r.verifier = &http.Server{Handler: http.HandlerFunc(r.verify), ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second}
 	r.derp.SetVerifyClientURL("http://" + verify.Addr().String() + "/verify")
 	r.derp.SetVerifyClientURLFailOpen(false)
+	if opts.RelayUsageSink != nil {
+		r.usageHook = newRelayBytesHook(ctx, "sbx-edge:"+hostname, defaultRelayUsageWindow, opts.RelayUsageSink)
+	}
 	handler := derpserver.AddWebSocketSupport(r.derp, derpserver.Handler(r.derp))
 	r.http = &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if req.Host != net.JoinHostPort(hostname, strconv.Itoa(port)) && !(port == 443 && req.Host == hostname) {
@@ -96,24 +130,96 @@ func NewEdgeRelayWithOptions(parent context.Context, address, hostname string, p
 			http.NotFound(w, req)
 			return
 		}
+		if r.usageHook != nil {
+			w = r.usageHook.wrapResponseWriter(w)
+		}
 		handler.ServeHTTP(w, req)
 	})}
-	r.Region = &tailcfg.DERPRegion{RegionID: 901, RegionCode: "sbx-edge", RegionName: "hybridbox authenticated relay", Nodes: []*tailcfg.DERPNode{{Name: "sbx-edge", RegionID: 901, HostName: hostname, DERPPort: port, STUNPort: -1}}}
+
+	primaryNode := &tailcfg.DERPNode{
+		Name:             "sbx-edge",
+		RegionID:         901,
+		HostName:         hostname,
+		DERPPort:         port,
+		STUNPort:         -1,
+		InsecureForTests: false,
+	}
+	nodes := []*tailcfg.DERPNode{primaryNode}
+	if r.stun != nil {
+		publishedPort := r.stun.Port()
+		if opts.PublicSTUNPort > 0 {
+			publishedPort = opts.PublicSTUNPort
+		}
+		if opts.PublicSTUNHost == "" || opts.PublicSTUNHost == hostname {
+			primaryNode.STUNPort = publishedPort
+		} else {
+			stunNode := &tailcfg.DERPNode{
+				Name:             "sbx-edge-stun",
+				RegionID:         901,
+				HostName:         opts.PublicSTUNHost,
+				STUNPort:         publishedPort,
+				STUNOnly:         true,
+				InsecureForTests: false,
+			}
+			if ip := net.ParseIP(opts.PublicSTUNHost); ip != nil {
+				if ip.To4() != nil {
+					stunNode.IPv4 = ip.String()
+					stunNode.IPv6 = "none"
+				} else {
+					stunNode.IPv4 = "none"
+					stunNode.IPv6 = ip.String()
+				}
+			}
+			nodes = append(nodes, stunNode)
+		}
+	}
+	r.Region = &tailcfg.DERPRegion{
+		RegionID:   901,
+		RegionCode: "sbx-edge",
+		RegionName: "hybridbox authenticated relay",
+		Nodes:      nodes,
+	}
 	for _, entry := range []struct {
 		s *http.Server
 		l net.Listener
 	}{{r.http, listener}, {r.verifier, verify}} {
 		go func(server *http.Server, ln net.Listener) {
 			if err := server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && ctx.Err() == nil {
-				r.mu.Lock()
-				r.err = err
-				r.mu.Unlock()
+				r.setError(err)
 			}
 			r.Close()
 		}(entry.s, entry.l)
 	}
 	go func() { <-ctx.Done(); r.Close() }()
 	return r, nil
+}
+
+// STUNStats returns a sanitized snapshot of edge STUN counters. When STUN is
+// disabled, Enabled is false and ListenPort is -1.
+func (r *EdgeRelay) STUNStats() STUNStats {
+	if r.stun == nil {
+		return STUNStats{Enabled: false, ListenPort: -1}
+	}
+	return r.stun.Stats()
+}
+
+// STUNAddr returns the bound local UDP STUN address, or nil when STUN is disabled.
+func (r *EdgeRelay) STUNAddr() net.Addr {
+	if r.stun == nil {
+		return nil
+	}
+	return r.stun.LocalAddr()
+}
+
+func (r *EdgeRelay) setError(err error) {
+	if err == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.err == nil {
+		r.err = err
+	}
+	r.mu.Unlock()
 }
 
 func edgeRelayKey(path string) (key.NodePrivate, error) {
@@ -157,19 +263,30 @@ func (r *EdgeRelay) verify(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "admission unavailable", 503)
 		return
 	}
+	if result.Allow && r.usageHook != nil {
+		r.usageHook.noteAdmitted(body.NodePublic.String())
+	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(tailcfg.DERPAdmitClientResponse{Allow: result.Allow})
 }
+
 func (r *EdgeRelay) Close() error {
 	r.once.Do(func() {
 		r.cancel()
-		r.http.Close()
-		r.verifier.Close()
-		r.derp.Close()
+		if r.stun != nil {
+			_ = r.stun.Close()
+		}
+		_ = r.http.Close()
+		_ = r.verifier.Close()
+		_ = r.derp.Close()
+		if r.usageHook != nil {
+			r.usageHook.Close()
+		}
 		r.control.Close()
 		close(r.done)
 	})
 	return nil
 }
+
 func (r *EdgeRelay) Done() <-chan struct{} { return r.done }
 func (r *EdgeRelay) Err() error            { r.mu.Lock(); defer r.mu.Unlock(); return r.err }
