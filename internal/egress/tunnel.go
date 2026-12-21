@@ -1,0 +1,235 @@
+package egress
+
+import (
+	"context"
+	"encoding/binary"
+	"io"
+	"net"
+	"sync"
+	"time"
+)
+
+// The uint16 prefix is a length (1..16 KiB), an empty heartbeat, or a
+// delivery acknowledgement. Each direction can have at most one window of
+// unacknowledged data. A full window pauses only payload reads from the
+// application, leaving room on the wire for heartbeats and acknowledgements.
+const (
+	pulseInterval     = 80 * time.Millisecond
+	pulseTimeout      = 250 * time.Millisecond
+	localWriteTimeout = 30 * time.Second
+	maxPayload        = 16 << 10
+	windowFrames      = 16
+	delivered         = 0xffff
+)
+
+func bridgeStream(parent context.Context, wire, local net.Conn) {
+	ctx, cancel := context.WithCancel(parent)
+	var workers sync.WaitGroup
+	closed := make(chan struct{})
+	context.AfterFunc(ctx, func() {
+		local.Close()
+		wire.Close()
+		close(closed)
+	})
+	defer func() {
+		cancel()
+		<-closed
+		workers.Wait()
+	}()
+
+	toLocal := make(chan []byte, windowFrames)
+	fromLocal := make(chan []byte)
+	sendAck := make(chan struct{}, windowFrames)
+	gotAck := make(chan struct{}, windowFrames)
+
+	workers.Go(func() {
+		defer cancel()
+		var header [2]byte
+		for ctx.Err() == nil {
+			if wire.SetReadDeadline(time.Now().Add(pulseTimeout)) != nil {
+				return
+			}
+			if _, err := io.ReadFull(wire, header[:]); err != nil {
+				return
+			}
+			n := int(binary.BigEndian.Uint16(header[:]))
+			switch n {
+			case 0:
+				continue
+			case delivered:
+				select {
+				case gotAck <- struct{}{}:
+				default:
+					return // More acks than the entire send window.
+				}
+				continue
+			}
+			if n > maxPayload {
+				return
+			}
+			data := make([]byte, n)
+			if _, err := io.ReadFull(wire, data); err != nil {
+				return
+			}
+			select {
+			case toLocal <- data:
+			default:
+				return // Peer exceeded its receive window.
+			}
+		}
+	})
+
+	workers.Go(func() {
+		defer cancel()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case data := <-toLocal:
+				if local.SetWriteDeadline(time.Now().Add(localWriteTimeout)) != nil {
+					return
+				}
+				if n, err := local.Write(data); err != nil || n != len(data) {
+					return
+				}
+				select {
+				case sendAck <- struct{}{}:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+	})
+
+	workers.Go(func() {
+		defer close(fromLocal)
+		for {
+			frame := make([]byte, maxPayload+2)
+			n, err := local.Read(frame[2:])
+			if n > 0 {
+				binary.BigEndian.PutUint16(frame, uint16(n))
+				select {
+				case fromLocal <- frame[:n+2]:
+				case <-ctx.Done():
+					return
+				}
+			}
+			if err != nil {
+				if err != io.EOF {
+					cancel()
+				}
+				return
+			}
+		}
+	})
+
+	// Only this goroutine writes to wire. On normal EOF wait for delivery of
+	// the tail of a response. A failed read, timeout or revocation bypasses
+	// draining and closes both connections even in the middle of a write.
+	tick := time.NewTicker(pulseInterval)
+	defer tick.Stop()
+	pending := 0
+	outbound := fromLocal
+	for ctx.Err() == nil && (outbound != nil || pending != 0) {
+		var frame []byte
+		next := outbound
+		if pending == windowFrames {
+			next = nil
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-gotAck:
+			if pending == 0 {
+				return
+			}
+			pending--
+			continue
+		case <-sendAck:
+			frame = binary.BigEndian.AppendUint16(nil, delivered)
+		case frame = <-next:
+			if frame == nil {
+				outbound = nil
+				continue
+			}
+			pending++
+		case <-tick.C:
+			frame = []byte{0, 0}
+		}
+		if wire.SetWriteDeadline(time.Now().Add(pulseTimeout)) != nil {
+			return
+		}
+		if n, err := wire.Write(frame); err != nil || n != len(frame) {
+			return
+		}
+	}
+}
+
+// ForwardCreator accepts already isolated guest streams. It has no host
+// proxy, resolver or target dialer. Failure of admission closes that stream.
+func ForwardCreator(ctx context.Context, l net.Listener, open func(context.Context) (net.Conn, error)) error {
+	if err := validateUnixListener(l); err != nil {
+		return err
+	}
+	stop := context.AfterFunc(ctx, func() { l.Close() })
+	defer stop()
+	defer l.Close()
+	slots := make(chan struct{}, 32)
+	for {
+		guest, err := l.Accept()
+		if err != nil {
+			return err
+		}
+		select {
+		case slots <- struct{}{}:
+		default:
+			guest.Close()
+			continue
+		}
+		go func() {
+			defer func() { <-slots }()
+			defer guest.Close()
+			stream, cancel := context.WithCancel(ctx)
+			defer cancel()
+			wire, err := open(stream)
+			if err != nil {
+				return
+			}
+			bridgeStream(stream, wire, guest)
+		}()
+	}
+}
+
+// The creator never binds a local proxy port. Only the authenticated stream
+// can reach this one-connection HTTP server, including on Windows.
+type streamListener struct {
+	ctx      context.Context
+	cancel   context.CancelFunc
+	conn     net.Conn
+	accepted bool
+}
+
+func (l *streamListener) Accept() (net.Conn, error) {
+	if !l.accepted {
+		l.accepted = true
+		return l.conn, nil
+	}
+	<-l.ctx.Done()
+	return nil, net.ErrClosed
+}
+func (l *streamListener) Close() error   { l.cancel(); return l.conn.Close() }
+func (l *streamListener) Addr() net.Addr { return l.conn.LocalAddr() }
+
+func serveStream(parent context.Context, c Config, wire net.Conn) error {
+	cfg, err := normalize(c)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	app, local := net.Pipe()
+	s := serve(ctx, cfg, &streamListener{ctx: ctx, cancel: cancel, conn: app})
+	defer s.Close()
+	bridgeStream(ctx, wire, local)
+	return nil
+}
