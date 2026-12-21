@@ -37,15 +37,16 @@ const (
 // STUNStats is a sanitized, public snapshot of edge STUN listener counters.
 // It never includes peer IP addresses, node keys, or secrets.
 type STUNStats struct {
-	Enabled            bool
-	ListenPort         int
-	RequestsAccepted   uint64
-	ResponsesSent      uint64
-	DroppedMalformed   uint64
-	DroppedRateLimited uint64
-	DroppedGlobalLimit uint64
-	DroppedConcurrency uint64
-	TrackedSources     int
+	Enabled              bool
+	ListenPort           int
+	RequestsAccepted     uint64
+	ResponsesSent        uint64
+	DroppedMalformed     uint64
+	DroppedAmplification uint64
+	DroppedRateLimited   uint64
+	DroppedGlobalLimit   uint64
+	DroppedConcurrency   uint64
+	TrackedSources       int
 }
 
 type edgeSTUNConfig struct {
@@ -168,8 +169,22 @@ func newSTUNRateLimiter(cfg edgeSTUNConfig) *stunRateLimiter {
 	}
 }
 
-// allow checks per-source-IP limits first so a single flooding source cannot
-// starve the global quota of legitimate peers.
+func (l *stunRateLimiter) refillGlobalLocked(now time.Time) {
+	if elapsed := now.Sub(l.globalLast).Seconds(); elapsed > 0 {
+		l.globalTokens += elapsed * l.globalRate
+		if l.globalTokens > l.globalBurst {
+			l.globalTokens = l.globalBurst
+		}
+		l.globalLast = now
+	}
+}
+
+// allow protects both existing buckets and global quota:
+//   - For an already tracked IP, check per-IP quota first so a single flooding
+//     source cannot drain the global budget of legitimate peers.
+//   - For an unseen IP, verify global quota BEFORE allocating or evicting any
+//     bucket so a spoofed-source flood cannot evict rate-limited buckets and
+//     reset their burst allowances.
 func (l *stunRateLimiter) allow(addr netip.Addr) (allowed bool, globalLimited bool) {
 	addr = addr.Unmap()
 	if !addr.IsValid() {
@@ -179,9 +194,10 @@ func (l *stunRateLimiter) allow(addr netip.Addr) (allowed bool, globalLimited bo
 	defer l.mu.Unlock()
 
 	now := l.now()
-	var bucket *stunIPBucket
+	l.refillGlobalLocked(now)
+
 	if elem, ok := l.entries[addr]; ok {
-		bucket = elem.Value.(*stunIPBucket)
+		bucket := elem.Value.(*stunIPBucket)
 		l.lru.MoveToFront(elem)
 		if now.Sub(bucket.lastSeen) > l.entryTTL {
 			bucket.tokens = l.perIPBurst
@@ -194,43 +210,39 @@ func (l *stunRateLimiter) allow(addr netip.Addr) (allowed bool, globalLimited bo
 			bucket.lastRefill = now
 		}
 		bucket.lastSeen = now
-	} else {
-		l.evictExpiredLocked(now, defaultSTUNEvictSweepLimit)
-		for len(l.entries) >= l.maxEntries {
-			tail := l.lru.Back()
-			if tail == nil {
-				break
-			}
-			evicted := tail.Value.(*stunIPBucket)
-			delete(l.entries, evicted.addr)
-			l.lru.Remove(tail)
+		if bucket.tokens < 1.0 {
+			return false, false
 		}
-		bucket = &stunIPBucket{
-			addr:       addr,
-			tokens:     l.perIPBurst,
-			lastRefill: now,
-			lastSeen:   now,
+		if l.globalTokens < 1.0 {
+			return false, true
 		}
-		elem := l.lru.PushFront(bucket)
-		l.entries[addr] = elem
+		bucket.tokens -= 1.0
+		l.globalTokens -= 1.0
+		return true, false
 	}
 
-	if bucket.tokens < 1.0 {
-		return false, false
-	}
-
-	if elapsed := now.Sub(l.globalLast).Seconds(); elapsed > 0 {
-		l.globalTokens += elapsed * l.globalRate
-		if l.globalTokens > l.globalBurst {
-			l.globalTokens = l.globalBurst
-		}
-		l.globalLast = now
-	}
 	if l.globalTokens < 1.0 {
 		return false, true
 	}
 
-	bucket.tokens -= 1.0
+	l.evictExpiredLocked(now, defaultSTUNEvictSweepLimit)
+	for len(l.entries) >= l.maxEntries {
+		tail := l.lru.Back()
+		if tail == nil {
+			break
+		}
+		evicted := tail.Value.(*stunIPBucket)
+		delete(l.entries, evicted.addr)
+		l.lru.Remove(tail)
+	}
+	bucket := &stunIPBucket{
+		addr:       addr,
+		tokens:     l.perIPBurst - 1.0,
+		lastRefill: now,
+		lastSeen:   now,
+	}
+	elem := l.lru.PushFront(bucket)
+	l.entries[addr] = elem
 	l.globalTokens -= 1.0
 	return true, false
 }
@@ -320,12 +332,13 @@ type protectedSTUNPacketConn struct {
 	net.PacketConn
 	limiter *stunRateLimiter
 
-	accepted           atomic.Uint64
-	responded          atomic.Uint64
-	droppedMalformed   atomic.Uint64
-	droppedRateLimited atomic.Uint64
-	droppedGlobalLimit atomic.Uint64
-	droppedConcurrency atomic.Uint64
+	accepted             atomic.Uint64
+	responded            atomic.Uint64
+	droppedMalformed     atomic.Uint64
+	droppedAmplification atomic.Uint64
+	droppedRateLimited   atomic.Uint64
+	droppedGlobalLimit   atomic.Uint64
+	droppedConcurrency   atomic.Uint64
 }
 
 func newProtectedSTUNPacketConn(base net.PacketConn, cfg edgeSTUNConfig) *protectedSTUNPacketConn {
@@ -400,15 +413,16 @@ func (c *protectedSTUNPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) 
 
 func (c *protectedSTUNPacketConn) stats(listenPort int) STUNStats {
 	return STUNStats{
-		Enabled:            true,
-		ListenPort:         listenPort,
-		RequestsAccepted:   c.accepted.Load(),
-		ResponsesSent:      c.responded.Load(),
-		DroppedMalformed:   c.droppedMalformed.Load(),
-		DroppedRateLimited: c.droppedRateLimited.Load(),
-		DroppedGlobalLimit: c.droppedGlobalLimit.Load(),
-		DroppedConcurrency: c.droppedConcurrency.Load(),
-		TrackedSources:     c.limiter.trackedCount(),
+		Enabled:              true,
+		ListenPort:           listenPort,
+		RequestsAccepted:     c.accepted.Load(),
+		ResponsesSent:        c.responded.Load(),
+		DroppedMalformed:     c.droppedMalformed.Load(),
+		DroppedAmplification: c.droppedAmplification.Load(),
+		DroppedRateLimited:   c.droppedRateLimited.Load(),
+		DroppedGlobalLimit:   c.droppedGlobalLimit.Load(),
+		DroppedConcurrency:   c.droppedConcurrency.Load(),
+		TrackedSources:       c.limiter.trackedCount(),
 	}
 }
 
@@ -418,19 +432,20 @@ type edgeSTUNServer struct {
 	inFlight   chan struct{}
 	ctx        context.Context
 	cancel     context.CancelFunc
+	startOnce  sync.Once
 	wg         sync.WaitGroup
 	closeOnce  sync.Once
 }
 
-func startEdgeSTUN(parent context.Context, listenAddr string, cfg edgeSTUNConfig, onFatal func(error)) (*edgeSTUNServer, error) {
+func newEdgeSTUN(parent context.Context, listenAddr string, cfg edgeSTUNConfig) (*edgeSTUNServer, error) {
 	pc, err := net.ListenPacket("udp", listenAddr)
 	if err != nil {
 		return nil, err
 	}
-	return startEdgeSTUNOnConn(parent, pc, cfg, onFatal)
+	return newEdgeSTUNOnConn(parent, pc, cfg)
 }
 
-func startEdgeSTUNOnConn(parent context.Context, base net.PacketConn, cfg edgeSTUNConfig, onFatal func(error)) (*edgeSTUNServer, error) {
+func newEdgeSTUNOnConn(parent context.Context, base net.PacketConn, cfg edgeSTUNConfig) (*edgeSTUNServer, error) {
 	ap, ok := packetAddrPort(base.LocalAddr())
 	if !ok || ap.Port() == 0 {
 		_ = base.Close()
@@ -441,16 +456,39 @@ func startEdgeSTUNOnConn(parent context.Context, base net.PacketConn, cfg edgeST
 		maxInFlight = defaultSTUNMaxInFlight
 	}
 	ctx, cancel := context.WithCancel(parent)
-	s := &edgeSTUNServer{
+	return &edgeSTUNServer{
 		conn:       newProtectedSTUNPacketConn(base, cfg),
 		listenPort: int(ap.Port()),
 		inFlight:   make(chan struct{}, maxInFlight),
 		ctx:        ctx,
 		cancel:     cancel,
+	}, nil
+}
+
+func startEdgeSTUN(parent context.Context, listenAddr string, cfg edgeSTUNConfig, onFatal func(error)) (*edgeSTUNServer, error) {
+	s, err := newEdgeSTUN(parent, listenAddr, cfg)
+	if err != nil {
+		return nil, err
 	}
-	s.wg.Add(1)
-	go s.serve(onFatal)
+	s.Start(onFatal)
 	return s, nil
+}
+
+func startEdgeSTUNOnConn(parent context.Context, base net.PacketConn, cfg edgeSTUNConfig, onFatal func(error)) (*edgeSTUNServer, error) {
+	s, err := newEdgeSTUNOnConn(parent, base, cfg)
+	if err != nil {
+		return nil, err
+	}
+	s.Start(onFatal)
+	return s, nil
+}
+
+// Start launches the UDP read loop after all parent fields are initialized.
+func (s *edgeSTUNServer) Start(onFatal func(error)) {
+	s.startOnce.Do(func() {
+		s.wg.Add(1)
+		go s.serve(onFatal)
+	})
 }
 
 func (s *edgeSTUNServer) serve(onFatal func(error)) {
@@ -488,11 +526,10 @@ func (s *edgeSTUNServer) respond(pkt []byte, addr net.Addr) {
 		return
 	}
 	res := stun.Response(txID, ap)
-	if len(res) == 0 || len(res) > maxSTUNResponseBytes {
-		return
-	}
-	// IPv4 Binding Responses (32B) must never exceed the Binding Request (40B+).
-	if ap.Addr().Is4() && len(res) > len(pkt) {
+	// Enforce uniform dual-stack (IPv4 and IPv6) zero amplification: never emit
+	// a response larger than the received request or maxSTUNResponseBytes.
+	if len(res) == 0 || len(res) > maxSTUNResponseBytes || len(res) > len(pkt) {
+		s.conn.droppedAmplification.Add(1)
 		return
 	}
 	_, _ = s.conn.WriteTo(res, addr)

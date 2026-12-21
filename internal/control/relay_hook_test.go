@@ -21,12 +21,26 @@ func TestRelayStatusAndAdminAuthorizationAndRedaction(t *testing.T) {
 			Kind:           protocol.TransportPathDERPRelay,
 			STUNEnabled:    true,
 			DERPRegionID:   901,
-			FallbackReason: "stun_timeout",
+			FallbackReason: "unlisted_secret_code_123",
 			RTTMillis:      28,
 			ObservedAt:     f.s.now().UTC(),
 		},
 	}
 	if err := put(f.s.store.db, "node", n.ID, n); err != nil {
+		t.Fatal(err)
+	}
+	// Seed a second local node with NO reported TransportPath to verify
+	// observed_state="unreported".
+	unreportedNode := protocol.Node{
+		ID:       "node-unreported",
+		Name:     "unreported",
+		Project:  f.cfg.Project,
+		Owner:    "alice",
+		Address:  "tailcat://unreported-secret",
+		PeerKey:  key.NewNode().Public().String(),
+		LastSeen: f.s.now(),
+	}
+	if err := put(f.s.store.db, "node", unreportedNode.ID, unreportedNode); err != nil {
 		t.Fatal(err)
 	}
 	// Seed a foreign-project node and grant that must never be visible.
@@ -65,19 +79,29 @@ func TestRelayStatusAndAdminAuthorizationAndRedaction(t *testing.T) {
 	}
 
 	// Both owner (alice) and operator (bob) can read sanitized /v1/relay/status.
+	// Default desired_policy must report stun_enabled=false (matching m1-contracts).
 	for name, tok := range map[string]string{"owner": f.alice, "operator": f.bob} {
 		status, body := f.request(f.client, tok, "GET", "/v1/relay/status", "", nil)
 		got := decode[relayStatusSummary](t, status, body, http.StatusOK)
-		if got.Project != f.cfg.Project || !got.STUNEnabled || got.ForceDERPRelay {
-			t.Fatalf("%s unexpected summary header: %+v", name, got)
+		if got.Project != f.cfg.Project || got.DesiredPolicy.STUNEnabled || got.DesiredPolicy.ForceDERPRelay || got.DesiredPolicy.Configured {
+			t.Fatalf("%s unexpected desired_policy: %+v", name, got.DesiredPolicy)
 		}
-		if got.Counts.Total != 1 || got.Counts.Online != 1 || got.Counts.DERPRelay != 1 || got.Counts.P2PDirect != 0 {
+		if got.Counts.Total != 2 || got.Counts.Online != 2 || got.Counts.Reported != 1 || got.Counts.Unreported != 1 || got.Counts.DERPRelay != 1 || got.Counts.P2PDirect != 0 || got.Counts.Unknown != 1 {
 			t.Fatalf("%s unexpected counts: %+v", name, got.Counts)
 		}
-		if len(got.Nodes) != 1 || got.Nodes[0].NodeID != n.ID || got.Nodes[0].TransportPath == nil || got.Nodes[0].TransportPath.FallbackReason != "stun_timeout" {
-			t.Fatalf("%s unexpected nodes: %+v", name, got.Nodes)
+		byID := map[string]relayNodePathSummary{}
+		for _, node := range got.ObservedNodes {
+			byID[node.NodeID] = node
 		}
-		for _, secret := range [][]byte{[]byte("tailcat://"), []byte("supersecretpsk"), []byte(n.PeerKey), []byte("node-foreign"), []byte("foreign-secret")} {
+		repNode, ok := byID[n.ID]
+		if !ok || repNode.ObservedState != relayObservedStateReported || repNode.TransportPath == nil || repNode.TransportPath.FallbackReason != "stun_failed" {
+			t.Fatalf("%s unexpected reported node (unlisted fallback must be allowlist-sanitized): %+v", name, repNode)
+		}
+		unrepNode, ok := byID[unreportedNode.ID]
+		if !ok || unrepNode.ObservedState != relayObservedStateUnreported || unrepNode.TransportPath != nil {
+			t.Fatalf("%s unexpected unreported node: %+v", name, unrepNode)
+		}
+		for _, secret := range [][]byte{[]byte("tailcat://"), []byte("supersecretpsk"), []byte(n.PeerKey), []byte("node-foreign"), []byte("foreign-secret"), []byte("unlisted_secret_code_123")} {
 			if bytes.Contains(body, secret) {
 				t.Fatalf("%s status response leaked %q: %s", name, secret, body)
 			}
@@ -114,14 +138,14 @@ func TestRelayStatusAndAdminAuthorizationAndRedaction(t *testing.T) {
 	// Owner reads admin status (counts only project grants, strictly redacted).
 	status, body := f.request(f.client, f.alice, "GET", "/v1/relay-admin/status", "", nil)
 	adminStatus := decode[relayAdminStatus](t, status, body, http.StatusOK)
-	if adminStatus.ActiveGrants != 1 || adminStatus.Counts.Total != 1 {
+	if adminStatus.ActiveGrants != 1 || adminStatus.Counts.Total != 2 {
 		t.Fatalf("unexpected admin status: %+v", adminStatus)
 	}
 	if bytes.Contains(body, []byte(n.PeerKey)) || bytes.Contains(body, []byte("supersecretpsk")) {
 		t.Fatalf("admin status leaked transport secrets: %s", body)
 	}
 
-	// Owner rejects contradictory or empty or unknown-field policy updates.
+	// Owner rejects contradictory, empty, or unknown-field policy updates.
 	for _, bad := range []any{
 		map[string]any{},
 		map[string]any{"stun_enabled": true, "force_derp_relay": true},
@@ -132,14 +156,20 @@ func TestRelayStatusAndAdminAuthorizationAndRedaction(t *testing.T) {
 		}
 	}
 
-	// Owner enables force_derp_relay; stun_enabled flips to false and persists.
+	// Owner explicitly enables desired STUN, then switches to force_derp_relay.
+	status, body = f.request(f.client, f.alice, "POST", "/v1/relay-admin/policy", "", map[string]bool{"stun_enabled": true})
+	polEnabled := decode[relayPolicy](t, status, body, http.StatusOK)
+	if !polEnabled.STUNEnabled || polEnabled.ForceDERPRelay || !polEnabled.Configured {
+		t.Fatalf("unexpected enabled policy: %+v", polEnabled)
+	}
+
 	revBefore, err := policyRevision(f.s.store.db)
 	if err != nil {
 		t.Fatal(err)
 	}
 	status, body = f.request(f.client, f.alice, "POST", "/v1/relay-admin/policy", "", map[string]bool{"force_derp_relay": true})
 	pol := decode[relayPolicy](t, status, body, http.StatusOK)
-	if !pol.ForceDERPRelay || pol.STUNEnabled || pol.UpdatedBy != "alice" {
+	if !pol.ForceDERPRelay || pol.STUNEnabled || !pol.Configured || pol.UpdatedBy != "alice" {
 		t.Fatalf("unexpected updated policy: %+v", pol)
 	}
 	revAfter, err := policyRevision(f.s.store.db)
@@ -149,7 +179,7 @@ func TestRelayStatusAndAdminAuthorizationAndRedaction(t *testing.T) {
 
 	status, body = f.request(f.client, f.alice, "GET", "/v1/relay-admin/policy", "", nil)
 	polRead := decode[relayPolicy](t, status, body, http.StatusOK)
-	if !polRead.ForceDERPRelay || polRead.STUNEnabled {
+	if !polRead.ForceDERPRelay || polRead.STUNEnabled || !polRead.Configured {
 		t.Fatalf("policy did not persist: %+v", polRead)
 	}
 
@@ -169,7 +199,6 @@ func TestRelayStatusViewerAndMultiProjectIsolation(t *testing.T) {
 		t.Fatalf("POST /v1/relay/status status: %d", status)
 	}
 
-	// Switch to multi-project authorizer: bob is owner of "secondary", alice is owner of "poc".
 	n, _ := f.readyNode()
 	n.Project = "poc"
 	n.LastSeen = f.s.now()
@@ -179,7 +208,7 @@ func TestRelayStatusViewerAndMultiProjectIsolation(t *testing.T) {
 	f.s.tenant = twoProjects{f.s.tenant}
 	status, body := f.request(f.client, f.bob, "GET", "/v1/relay/status", "", nil)
 	got := decode[relayStatusSummary](t, status, body, http.StatusOK)
-	if got.Project != "secondary" || got.Counts.Total != 0 {
+	if got.Project != "secondary" || got.Counts.Total != 0 || len(got.ObservedNodes) != 0 {
 		t.Fatalf("secondary project saw poc node: %+v", got)
 	}
 }

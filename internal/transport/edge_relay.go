@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -54,6 +55,40 @@ func NewEdgeRelay(parent context.Context, address, hostname string, port int, ke
 	return NewEdgeRelayWithOptions(parent, address, hostname, port, keyFile, cfg, EdgeRelayOptions{})
 }
 
+func validPublicSTUNHost(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	if ip, err := netip.ParseAddr(host); err == nil && ip.IsValid() && ip.Zone() == "" {
+		return true
+	}
+	if strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	allNumeric := true
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			ch := label[i]
+			isDigit := ch >= '0' && ch <= '9'
+			isAlpha := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+			if !isDigit && !isAlpha && ch != '-' {
+				return false
+			}
+			if !isDigit {
+				allNumeric = false
+			}
+		}
+	}
+	return !allNumeric
+}
+
 // NewEdgeRelayWithOptions starts an authenticated edge DERP backend with
 // optional rate-limited, anti-amplification UDP STUN and read-only byte
 // accounting hooks. STUN stays disabled unless STUNAddr is explicitly set and
@@ -65,10 +100,8 @@ func NewEdgeRelayWithOptions(parent context.Context, address, hostname string, p
 	if hostname == "" || net.ParseIP(hostname) != nil || strings.ContainsAny(hostname, " /:\\?*\n\r") || port < 1 || port > 65535 || keyFile == "" {
 		return nil, errors.New("explicit public TLS hostname, port and private relay key file required")
 	}
-	if opts.PublicSTUNHost != "" {
-		if net.ParseIP(opts.PublicSTUNHost) == nil && strings.ContainsAny(opts.PublicSTUNHost, " /:\\?*\n\r") {
-			return nil, errors.New("invalid public STUN host")
-		}
+	if opts.PublicSTUNHost != "" && !validPublicSTUNHost(opts.PublicSTUNHost) {
+		return nil, errors.New("invalid public STUN host")
 	}
 	stunCfg, err := normalizeEdgeSTUNConfig(opts)
 	if err != nil {
@@ -90,23 +123,22 @@ func NewEdgeRelayWithOptions(parent context.Context, address, hostname string, p
 	}
 	verify, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		listener.Close()
+		_ = listener.Close()
 		cc.Close()
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(parent)
 	r := &EdgeRelay{control: cc, cancel: cancel, done: make(chan struct{})}
 
+	// Bind UDP STUN before starting any goroutines so constructor failures
+	// synchronously release every resource without racing Close().
 	stunEnabled := opts.STUNAddr != "" && !opts.DisableSTUN
 	if stunEnabled {
-		stunSrv, err := startEdgeSTUN(ctx, opts.STUNAddr, stunCfg, func(err error) {
-			r.setError(err)
-			_ = r.Close()
-		})
+		stunSrv, err := newEdgeSTUN(ctx, opts.STUNAddr, stunCfg)
 		if err != nil {
 			cancel()
-			verify.Close()
-			listener.Close()
+			_ = verify.Close()
+			_ = listener.Close()
 			cc.Close()
 			return nil, err
 		}
@@ -117,10 +149,14 @@ func NewEdgeRelayWithOptions(parent context.Context, address, hostname string, p
 	r.verifier = &http.Server{Handler: http.HandlerFunc(r.verify), ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second}
 	r.derp.SetVerifyClientURL("http://" + verify.Addr().String() + "/verify")
 	r.derp.SetVerifyClientURLFailOpen(false)
+
+	var handler http.Handler
 	if opts.RelayUsageSink != nil {
 		r.usageHook = newRelayBytesHook(ctx, "sbx-edge:"+hostname, defaultRelayUsageWindow, opts.RelayUsageSink)
+		handler = r.usageHook.derpHandler(r.derp)
+	} else {
+		handler = derpserver.AddWebSocketSupport(r.derp, derpserver.Handler(r.derp))
 	}
-	handler := derpserver.AddWebSocketSupport(r.derp, derpserver.Handler(r.derp))
 	r.http = &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if req.Host != net.JoinHostPort(hostname, strconv.Itoa(port)) && !(port == 443 && req.Host == hostname) {
 			http.Error(w, "invalid host", 400)
@@ -129,9 +165,6 @@ func NewEdgeRelayWithOptions(parent context.Context, address, hostname string, p
 		if req.URL.Path != "/derp" || req.URL.RawQuery != "" {
 			http.NotFound(w, req)
 			return
-		}
-		if r.usageHook != nil {
-			w = r.usageHook.wrapResponseWriter(w)
 		}
 		handler.ServeHTTP(w, req)
 	})}
@@ -161,8 +194,8 @@ func NewEdgeRelayWithOptions(parent context.Context, address, hostname string, p
 				STUNOnly:         true,
 				InsecureForTests: false,
 			}
-			if ip := net.ParseIP(opts.PublicSTUNHost); ip != nil {
-				if ip.To4() != nil {
+			if ip, err := netip.ParseAddr(opts.PublicSTUNHost); err == nil && ip.IsValid() {
+				if ip.Is4() {
 					stunNode.IPv4 = ip.String()
 					stunNode.IPv6 = "none"
 				} else {
@@ -178,6 +211,17 @@ func NewEdgeRelayWithOptions(parent context.Context, address, hostname string, p
 		RegionCode: "sbx-edge",
 		RegionName: "hybridbox authenticated relay",
 		Nodes:      nodes,
+	}
+
+	// Start background goroutines only after every field of r is initialized.
+	if r.usageHook != nil {
+		r.usageHook.Start()
+	}
+	if r.stun != nil {
+		r.stun.Start(func(err error) {
+			r.setError(err)
+			_ = r.Close()
+		})
 	}
 	for _, entry := range []struct {
 		s *http.Server
@@ -201,6 +245,15 @@ func (r *EdgeRelay) STUNStats() STUNStats {
 		return STUNStats{Enabled: false, ListenPort: -1}
 	}
 	return r.stun.Stats()
+}
+
+// RelayUsageStats returns a sanitized snapshot of asynchronous relay usage
+// delivery counters.
+func (r *EdgeRelay) RelayUsageStats() RelayUsageHookStats {
+	if r.usageHook == nil {
+		return RelayUsageHookStats{}
+	}
+	return r.usageHook.Stats()
 }
 
 // STUNAddr returns the bound local UDP STUN address, or nil when STUN is disabled.
@@ -263,26 +316,33 @@ func (r *EdgeRelay) verify(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "admission unavailable", 503)
 		return
 	}
-	if result.Allow && r.usageHook != nil {
-		r.usageHook.noteAdmitted(body.NodePublic.String())
-	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(tailcfg.DERPAdmitClientResponse{Allow: result.Allow})
 }
 
 func (r *EdgeRelay) Close() error {
 	r.once.Do(func() {
-		r.cancel()
+		if r.cancel != nil {
+			r.cancel()
+		}
 		if r.stun != nil {
 			_ = r.stun.Close()
 		}
-		_ = r.http.Close()
-		_ = r.verifier.Close()
-		_ = r.derp.Close()
+		if r.http != nil {
+			_ = r.http.Close()
+		}
+		if r.verifier != nil {
+			_ = r.verifier.Close()
+		}
+		if r.derp != nil {
+			_ = r.derp.Close()
+		}
 		if r.usageHook != nil {
 			r.usageHook.Close()
 		}
-		r.control.Close()
+		if r.control != nil {
+			r.control.Close()
+		}
 		close(r.done)
 	})
 	return nil

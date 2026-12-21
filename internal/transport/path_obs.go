@@ -26,36 +26,57 @@ const (
 	FallbackReasonUDPBlocked   = "udp_blocked"
 	FallbackReasonNATTraversal = "nat_traversal_pending"
 	FallbackReasonPeerRelayed  = "peer_relayed"
+	FallbackReasonPingTimeout  = "ping_timeout"
+	FallbackReasonPingFailed   = "ping_failed"
 
 	defaultSTUNProbeTimeout = 2 * time.Second
 	defaultPathPingTimeout  = 3 * time.Second
 )
 
 var (
-	safeFallbackCodePattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{0,48}$`)
-	tailcatAddrPattern      = regexp.MustCompile(`tailcat://[^\s"'<>]+`)
-	nodeKeyPattern          = regexp.MustCompile(`nodekey:[0-9a-fA-F]+`)
-	pskParamPattern         = regexp.MustCompile(`(?i)(psk|preshared[_-]?key)=[^\s&"'<>]+`)
-	ipv4PortPattern         = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b`)
-	ipv6BracketPortPattern  = regexp.MustCompile(`\[[0-9a-fA-F:]+\](?::\d{1,5})?`)
+	// Sanitized typed errors returned by ProbeSTUN; they never include IPv4/IPv6
+	// literals, hostnames, ports, or raw socket error text.
+	ErrSTUNDisabled   = errors.New(FallbackReasonSTUNDisabled)
+	ErrSTUNTimeout    = errors.New(FallbackReasonSTUNTimeout)
+	ErrSTUNUDPBlocked = errors.New(FallbackReasonUDPBlocked)
+	ErrSTUNFailed     = errors.New(FallbackReasonSTUNFailed)
+
+	tailcatAddrPattern     = regexp.MustCompile(`tailcat://[^\s"'<>]+`)
+	nodeKeyPattern         = regexp.MustCompile(`nodekey:[0-9a-fA-F]+`)
+	pskParamPattern        = regexp.MustCompile(`(?i)(psk|preshared[_-]?key)=[^\s&"'<>]+`)
+	ipv4PortPattern        = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b`)
+	ipv6BracketPortPattern = regexp.MustCompile(`\[[0-9a-fA-F:]+\](?::\d{1,5})?`)
 )
 
-// SanitizeFallbackReason ensures FallbackReason is always a safe public status
-// code that passes protocol.TransportPathStatus.Validate and never leaks
-// tailcat addresses, PSKs, peer keys, or raw network errors.
+// IsAllowedFallbackReason reports whether reason is in the strict public
+// fallback-reason allowlist.
+func IsAllowedFallbackReason(reason string) bool {
+	switch reason {
+	case FallbackReasonNone,
+		FallbackReasonSTUNDisabled,
+		FallbackReasonForceDERP,
+		FallbackReasonSTUNTimeout,
+		FallbackReasonSTUNFailed,
+		FallbackReasonUDPBlocked,
+		FallbackReasonNATTraversal,
+		FallbackReasonPeerRelayed,
+		FallbackReasonPingTimeout,
+		FallbackReasonPingFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+// SanitizeFallbackReason enforces a strict allowlist of public short status
+// codes so arbitrary strings, secrets, tailcat URIs, or peer addresses can
+// never pass through TransportPathStatus.FallbackReason.
 func SanitizeFallbackReason(reason string) string {
 	reason = strings.TrimSpace(reason)
-	if reason == "" {
-		return FallbackReasonNone
+	if IsAllowedFallbackReason(reason) {
+		return reason
 	}
-	lower := strings.ToLower(reason)
-	if strings.Contains(lower, "tailcat") || strings.Contains(lower, "psk") || strings.Contains(lower, "nodekey") || strings.Contains(lower, "secret") {
-		return FallbackReasonSTUNFailed
-	}
-	if !safeFallbackCodePattern.MatchString(reason) {
-		return FallbackReasonSTUNFailed
-	}
-	return reason
+	return FallbackReasonSTUNFailed
 }
 
 // RedactTransportDiagnostic removes tailcat URIs, PSK parameters, node keys,
@@ -128,17 +149,18 @@ func StripAddressSTUN(address string) (string, error) {
 	if err != nil {
 		return "", errors.New("invalid transport address")
 	}
-	if len(ci.Region) > 0 {
-		regions := make([]*tailcfg.DERPRegion, 0, len(ci.Region))
-		for _, reg := range ci.Region {
-			regions = append(regions, CloneDERPRegion(reg, true))
-		}
-		ci.Region = regions
+	if len(ci.Region) == 0 {
+		return "", errors.New("transport address has no embedded relay region to disable STUN")
 	}
+	regions := make([]*tailcfg.DERPRegion, 0, len(ci.Region))
+	for _, reg := range ci.Region {
+		regions = append(regions, CloneDERPRegion(reg, true))
+	}
+	ci.Region = regions
 	return string(ci.Addr()), nil
 }
 
-func addressRegionMeta(address string) (stunEnabled bool, regionID int, ok bool) {
+func addressRegionMeta(address string) (stunEnabled bool, regionID int, embedded bool) {
 	if address == "" {
 		return false, 0, false
 	}
@@ -150,13 +172,14 @@ func addressRegionMeta(address string) (stunEnabled bool, regionID int, ok bool)
 		return RegionSTUNEnabled(ci.Region[0]), RegionIDOf(ci.Region[0]), true
 	}
 	if ci.RegionID > 0 {
-		return true, int(ci.RegionID), true
+		return true, int(ci.RegionID), false
 	}
-	return false, 0, true
+	return false, 0, false
 }
 
 // PathObserver tracks sanitized transport path state (P2P direct vs DERP relay)
-// and fallback reasons without ever retaining peer addresses, PSKs, or secrets.
+// and fallback reasons based strictly on observed runtime evidence, without
+// ever retaining peer addresses, PSKs, or secrets.
 type PathObserver struct {
 	mu                 sync.Mutex
 	stunEnabled        bool
@@ -192,6 +215,9 @@ func NewPathObserver(stunEnabled bool, derpRegionID int) *PathObserver {
 	}
 }
 
+// SetForceDERP records that the caller requested DERP-only STUN-disabled mode.
+// It updates STUNEnabled and fallback preference without fabricating a
+// derp_relay observation when direct or unknown evidence is present.
 func (o *PathObserver) SetForceDERP(force bool) {
 	if o == nil {
 		return
@@ -203,11 +229,9 @@ func (o *PathObserver) SetForceDERP(force bool) {
 		o.stunEnabled = false
 		o.lastFallbackReason = FallbackReasonForceDERP
 		o.status.STUNEnabled = false
-		o.status.FallbackReason = FallbackReasonForceDERP
-		if o.status.Kind == protocol.TransportPathP2PDirect {
-			o.status.Kind = protocol.TransportPathDERPRelay
+		if o.status.Kind != protocol.TransportPathP2PDirect {
+			o.status.FallbackReason = FallbackReasonForceDERP
 		}
-		o.status.ObservedAt = o.now().UTC()
 	}
 }
 
@@ -228,12 +252,15 @@ func (o *PathObserver) SetSTUNEnabled(enabled bool) {
 		} else {
 			o.lastFallbackReason = FallbackReasonSTUNDisabled
 		}
-		o.status.FallbackReason = o.lastFallbackReason
+		if o.status.Kind != protocol.TransportPathP2PDirect {
+			o.status.FallbackReason = o.lastFallbackReason
+		}
 	} else if o.lastFallbackReason == FallbackReasonSTUNDisabled {
 		o.lastFallbackReason = FallbackReasonNone
-		o.status.FallbackReason = FallbackReasonNone
+		if o.status.Kind != protocol.TransportPathDERPRelay {
+			o.status.FallbackReason = FallbackReasonNone
+		}
 	}
-	o.status.ObservedAt = o.now().UTC()
 }
 
 func (o *PathObserver) SetDERPRegionID(regionID int) {
@@ -247,7 +274,7 @@ func (o *PathObserver) SetDERPRegionID(regionID int) {
 }
 
 // RecordSTUNProbe updates observer state from a UDP STUN reachability check.
-// On timeout or UDP block, it records a safe public fallback code without
+// On timeout or UDP block, it records a safe allowlisted fallback code without
 // interrupting DERP connectivity or exposing raw network errors.
 func (o *PathObserver) RecordSTUNProbe(rtt time.Duration, err error) {
 	if o == nil {
@@ -255,7 +282,6 @@ func (o *PathObserver) RecordSTUNProbe(rtt time.Duration, err error) {
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.status.ObservedAt = o.now().UTC()
 	if err == nil {
 		if !o.forceDERP && o.stunEnabled {
 			o.lastFallbackReason = FallbackReasonNone
@@ -266,14 +292,18 @@ func (o *PathObserver) RecordSTUNProbe(rtt time.Duration, err error) {
 		if ms := durationToMillis(rtt); ms > 0 {
 			o.status.RTTMillis = ms
 		}
+		o.status.ObservedAt = o.now().UTC()
 		return
 	}
 	reason := classifySTUNError(err)
 	o.lastFallbackReason = reason
-	o.status.FallbackReason = reason
+	if o.status.Kind != protocol.TransportPathP2PDirect {
+		o.status.FallbackReason = reason
+		o.status.ObservedAt = o.now().UTC()
+	}
 }
 
-// RecordDERPFallback explicitly records an active authenticated DERP relay path.
+// RecordDERPFallback explicitly records an observed active DERP relay path.
 func (o *PathObserver) RecordDERPFallback(regionID int, reason string, rtt time.Duration) {
 	if o == nil {
 		return
@@ -298,9 +328,10 @@ func (o *PathObserver) RecordDERPFallback(regionID int, reason string, rtt time.
 	})
 }
 
-// ObserveIPNStatus extracts sanitized path classification from a tailcat
-// WireGuard/magicsock status snapshot. Peer endpoints, IPs, and keys are never
-// copied into the returned status.
+// ObserveIPNStatus extracts truthful, sanitized path classification from a
+// tailcat WireGuard/magicsock status snapshot. Direct evidence (CurAddr) is
+// always reported truthfully as p2p_direct; when no active peers are present,
+// it reports unknown rather than inferring derp_relay solely from Self.Relay.
 func (o *PathObserver) ObserveIPNStatus(st *ipnstate.Status) protocol.TransportPathStatus {
 	if o == nil {
 		return protocol.TransportPathStatus{Kind: protocol.TransportPathUnknown, ObservedAt: time.Now().UTC()}
@@ -308,56 +339,57 @@ func (o *PathObserver) ObserveIPNStatus(st *ipnstate.Status) protocol.TransportP
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
-	now := o.now().UTC()
 	if st == nil {
-		o.status.ObservedAt = now
 		return o.sanitizeLocked(o.status)
 	}
 
 	hasDirect := false
-	hasRelay := false
-	hasActivePeer := false
+	hasRelayedPeer := false
 	for _, peer := range st.Peer {
 		if peer == nil {
 			continue
 		}
 		if peer.CurAddr != "" {
 			hasDirect = true
+			continue
 		}
-		if peer.Relay != "" {
-			hasRelay = true
+		if peer.Relay != "" && (!peer.LastHandshake.IsZero() || peer.RxBytes > 0 || peer.TxBytes > 0 || peer.Online) {
+			hasRelayedPeer = true
 		}
-		if !peer.LastHandshake.IsZero() || peer.RxBytes > 0 || peer.TxBytes > 0 {
-			hasActivePeer = true
-		}
-	}
-	if !hasRelay && st.Self != nil && st.Self.Relay != "" {
-		hasRelay = true
 	}
 
+	now := o.now().UTC()
 	next := o.status
 	next.STUNEnabled = o.stunEnabled && !o.forceDERP
 	next.DERPRegionID = o.derpRegionID
-	next.ObservedAt = now
 	switch {
-	case hasDirect && !o.forceDERP:
+	case hasDirect:
 		next.Kind = protocol.TransportPathP2PDirect
 		next.FallbackReason = FallbackReasonNone
-	case hasRelay || (o.forceDERP && (hasDirect || hasActivePeer)):
+		next.ObservedAt = now
+	case hasRelayedPeer:
 		next.Kind = protocol.TransportPathDERPRelay
 		next.FallbackReason = o.effectiveFallbackReasonLocked()
+		next.ObservedAt = now
 	default:
 		next.Kind = protocol.TransportPathUnknown
 		if !next.STUNEnabled {
 			next.FallbackReason = o.effectiveFallbackReasonLocked()
+		} else {
+			next.FallbackReason = SanitizeFallbackReason(o.lastFallbackReason)
+		}
+		if o.status.Kind != protocol.TransportPathP2PDirect {
+			next.ObservedAt = now
 		}
 	}
 	o.status = o.sanitizeLocked(next)
 	return o.status
 }
 
-// ObservePingResult updates sanitized path classification and RTT from a
-// tailcat disco ping result without copying Endpoint, IP, or raw Err strings.
+// ObservePingResult updates truthful, sanitized path classification and RTT
+// from a tailcat disco ping result. Failed pings transition to unknown with a
+// ping-specific reason and do not refresh a previous direct observation
+// timestamp.
 func (o *PathObserver) ObservePingResult(res *ipnstate.PingResult, err error) protocol.TransportPathStatus {
 	if o == nil {
 		return protocol.TransportPathStatus{Kind: protocol.TransportPathUnknown, ObservedAt: time.Now().UTC()}
@@ -365,29 +397,20 @@ func (o *PathObserver) ObservePingResult(res *ipnstate.PingResult, err error) pr
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
-	now := o.now().UTC()
+	prevKind := o.status.Kind
 	next := o.status
 	next.STUNEnabled = o.stunEnabled && !o.forceDERP
 	next.DERPRegionID = o.derpRegionID
-	next.ObservedAt = now
 
-	if err != nil {
-		reason := classifySTUNError(err)
-		if !next.STUNEnabled {
-			reason = o.effectiveFallbackReasonLocked()
-		}
+	if err != nil || res == nil || res.Err != "" {
+		reason := classifyPingError(res, err)
 		o.lastFallbackReason = reason
+		next.Kind = protocol.TransportPathUnknown
 		next.FallbackReason = reason
-		o.status = o.sanitizeLocked(next)
-		return o.status
-	}
-	if res == nil || res.Err != "" {
-		reason := FallbackReasonSTUNFailed
-		if !next.STUNEnabled {
-			reason = o.effectiveFallbackReasonLocked()
+		// Do not refresh a prior direct timestamp when the probe failed.
+		if prevKind != protocol.TransportPathP2PDirect {
+			next.ObservedAt = o.now().UTC()
 		}
-		o.lastFallbackReason = reason
-		next.FallbackReason = reason
 		o.status = o.sanitizeLocked(next)
 		return o.status
 	}
@@ -398,14 +421,19 @@ func (o *PathObserver) ObservePingResult(res *ipnstate.PingResult, err error) pr
 		next.DERPRegionID = o.derpRegionID
 	}
 	switch {
-	case res.Endpoint != "" && !o.forceDERP:
+	case res.Endpoint != "":
 		next.Kind = protocol.TransportPathP2PDirect
 		next.FallbackReason = FallbackReasonNone
-	case res.DERPRegionID > 0 || res.DERPRegionCode != "" || (o.forceDERP && res.Endpoint != ""):
+		next.ObservedAt = o.now().UTC()
+	case res.DERPRegionID > 0 || res.DERPRegionCode != "":
 		next.Kind = protocol.TransportPathDERPRelay
 		next.FallbackReason = o.effectiveFallbackReasonLocked()
+		next.ObservedAt = o.now().UTC()
 	default:
 		next.Kind = protocol.TransportPathUnknown
+		if prevKind != protocol.TransportPathP2PDirect {
+			next.ObservedAt = o.now().UTC()
+		}
 	}
 	o.status = o.sanitizeLocked(next)
 	return o.status
@@ -458,11 +486,11 @@ func (o *PathObserver) sanitizeLocked(st protocol.TransportPathStatus) protocol.
 }
 
 // ProbeSTUN sends a bounded RFC 5389 Tailscale STUN Binding Request to addr
-// and verifies the transaction ID and XOR-MAPPED-ADDRESS response. It never
-// returns raw candidate IP addresses in its return values or errors.
+// and verifies the transaction ID and XOR-MAPPED-ADDRESS response. Errors are
+// strictly mapped to sanitized typed sentinels with zero IPv4/IPv6 leakage.
 func ProbeSTUN(ctx context.Context, addr string) (time.Duration, error) {
-	if addr == "" {
-		return 0, errors.New("stun_disabled")
+	if strings.TrimSpace(addr) == "" {
+		return 0, ErrSTUNDisabled
 	}
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
@@ -472,7 +500,7 @@ func ProbeSTUN(ctx context.Context, addr string) (time.Duration, error) {
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "udp", addr)
 	if err != nil {
-		return 0, err
+		return 0, stunSentinelError(err)
 	}
 	defer conn.Close()
 	if dl, ok := ctx.Deadline(); ok {
@@ -482,26 +510,43 @@ func ProbeSTUN(ctx context.Context, addr string) (time.Duration, error) {
 	req := stun.Request(txID)
 	start := time.Now()
 	if _, err := conn.Write(req); err != nil {
-		return 0, err
+		return 0, stunSentinelError(err)
 	}
 	var buf [maxSTUNRequestBytes]byte
 	n, err := conn.Read(buf[:])
 	if err != nil {
-		return 0, err
+		return 0, stunSentinelError(err)
 	}
 	gotTxID, mapped, err := stun.ParseResponse(buf[:n])
 	if err != nil || gotTxID != txID || !mapped.IsValid() {
-		return 0, errors.New("invalid stun binding response")
+		return 0, ErrSTUNFailed
 	}
 	return time.Since(start), nil
+}
+
+func stunSentinelError(err error) error {
+	switch classifySTUNError(err) {
+	case FallbackReasonSTUNTimeout:
+		return ErrSTUNTimeout
+	case FallbackReasonUDPBlocked:
+		return ErrSTUNUDPBlocked
+	default:
+		return ErrSTUNFailed
+	}
 }
 
 func classifySTUNError(err error) string {
 	if err == nil {
 		return FallbackReasonNone
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+	if errors.Is(err, ErrSTUNDisabled) {
+		return FallbackReasonSTUNDisabled
+	}
+	if errors.Is(err, ErrSTUNTimeout) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return FallbackReasonSTUNTimeout
+	}
+	if errors.Is(err, ErrSTUNUDPBlocked) {
+		return FallbackReasonUDPBlocked
 	}
 	var ne net.Error
 	if errors.As(err, &ne) && ne.Timeout() {
@@ -520,6 +565,30 @@ func classifySTUNError(err error) string {
 	default:
 		return FallbackReasonSTUNFailed
 	}
+}
+
+func classifyPingError(res *ipnstate.PingResult, err error) string {
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return FallbackReasonPingTimeout
+		}
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			return FallbackReasonPingTimeout
+		}
+		lower := strings.ToLower(err.Error())
+		if strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline") {
+			return FallbackReasonPingTimeout
+		}
+		return FallbackReasonPingFailed
+	}
+	if res != nil && res.Err != "" {
+		lower := strings.ToLower(res.Err)
+		if strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline") {
+			return FallbackReasonPingTimeout
+		}
+	}
+	return FallbackReasonPingFailed
 }
 
 func durationToMillis(d time.Duration) int64 {

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
 )
 
 func init() {
@@ -19,10 +20,19 @@ type relayHook struct {
 	s *Server
 }
 
+const (
+	relayObservedStateReported   = "reported"
+	relayObservedStateUnreported = "unreported"
+)
+
+// relayPolicy stores the control-plane desired relay configuration for a
+// project. By default STUNEnabled is false to match the m1-contracts edge
+// relay default until an owner explicitly configures STUN.
 type relayPolicy struct {
 	Project        string    `json:"project"`
 	STUNEnabled    bool      `json:"stun_enabled"`
 	ForceDERPRelay bool      `json:"force_derp_relay"`
+	Configured     bool      `json:"configured"`
 	UpdatedBy      string    `json:"updated_by,omitempty"`
 	UpdatedAt      time.Time `json:"updated_at,omitempty"`
 }
@@ -33,11 +43,13 @@ type relayPolicyUpdate struct {
 }
 
 type relayPathCounts struct {
-	Total     int `json:"total"`
-	Online    int `json:"online"`
-	P2PDirect int `json:"p2p_direct"`
-	DERPRelay int `json:"derp_relay"`
-	Unknown   int `json:"unknown"`
+	Total      int `json:"total"`
+	Online     int `json:"online"`
+	Reported   int `json:"reported"`
+	Unreported int `json:"unreported"`
+	P2PDirect  int `json:"p2p_direct"`
+	DERPRelay  int `json:"derp_relay"`
+	Unknown    int `json:"unknown"`
 }
 
 // relayNodePathSummary intentionally excludes node Address, PeerKey, and any
@@ -46,23 +58,23 @@ type relayNodePathSummary struct {
 	NodeID        string                        `json:"node_id"`
 	Name          string                        `json:"name"`
 	Online        bool                          `json:"online"`
+	ObservedState string                        `json:"observed_state"`
 	TransportPath *protocol.TransportPathStatus `json:"transport_path,omitempty"`
 }
 
+// relayStatusSummary cleanly separates the control-plane desired_policy from
+// observed_nodes reported by enrolled nodes.
 type relayStatusSummary struct {
-	Project        string                 `json:"project"`
-	STUNEnabled    bool                   `json:"stun_enabled"`
-	ForceDERPRelay bool                   `json:"force_derp_relay"`
-	Counts         relayPathCounts        `json:"counts"`
-	Nodes          []relayNodePathSummary `json:"nodes"`
-	ObservedAt     time.Time              `json:"observed_at"`
+	Project       string                 `json:"project"`
+	DesiredPolicy relayPolicy            `json:"desired_policy"`
+	Counts        relayPathCounts        `json:"counts"`
+	ObservedNodes []relayNodePathSummary `json:"observed_nodes"`
+	ObservedAt    time.Time              `json:"observed_at"`
 }
 
 type relayAdminStatus struct {
 	relayStatusSummary
-	PolicyUpdatedBy string    `json:"policy_updated_by,omitempty"`
-	PolicyUpdatedAt time.Time `json:"policy_updated_at,omitempty"`
-	ActiveGrants    int       `json:"active_grants"`
+	ActiveGrants int `json:"active_grants"`
 }
 
 // RelayAdmissionExtra keeps /v1/relay-admission strictly fail-closed: only
@@ -104,7 +116,12 @@ func (h *relayHook) authorizeProjectMember(a actor) error {
 func (h *relayHook) loadPolicy(q querier, project string) (relayPolicy, error) {
 	p, err := get[relayPolicy](q, "relay-policy", project)
 	if errors.Is(err, sql.ErrNoRows) {
-		return relayPolicy{Project: project, STUNEnabled: true, ForceDERPRelay: false}, nil
+		return relayPolicy{
+			Project:        project,
+			STUNEnabled:    false,
+			ForceDERPRelay: false,
+			Configured:     false,
+		}, nil
 	}
 	if err != nil {
 		return relayPolicy{}, databaseUnavailable()
@@ -119,11 +136,10 @@ func (h *relayHook) buildSummary(a actor, policy relayPolicy) (relayStatusSummar
 		return relayStatusSummary{}, databaseUnavailable()
 	}
 	summary := relayStatusSummary{
-		Project:        a.project,
-		STUNEnabled:    policy.STUNEnabled,
-		ForceDERPRelay: policy.ForceDERPRelay,
-		Nodes:          []relayNodePathSummary{},
-		ObservedAt:     h.s.now().UTC(),
+		Project:       a.project,
+		DesiredPolicy: policy,
+		ObservedNodes: []relayNodePathSummary{},
+		ObservedAt:    h.s.now().UTC(),
 	}
 	for _, n := range nodes {
 		allowed, err := h.s.allowsProject(a, n.Project)
@@ -138,10 +154,18 @@ func (h *relayHook) buildSummary(a actor, policy relayPolicy) (relayStatusSummar
 		if online {
 			summary.Counts.Online++
 		}
-		var pathCopy *protocol.TransportPathStatus
+		nodeSummary := relayNodePathSummary{
+			NodeID:        n.ID,
+			Name:          n.Name,
+			Online:        online,
+			ObservedState: relayObservedStateUnreported,
+		}
 		if n.Status != nil && n.Status.TransportPath != nil && n.Status.TransportPath.Validate() == nil {
 			tp := *n.Status.TransportPath
-			pathCopy = &tp
+			tp.FallbackReason = transport.SanitizeFallbackReason(tp.FallbackReason)
+			nodeSummary.ObservedState = relayObservedStateReported
+			nodeSummary.TransportPath = &tp
+			summary.Counts.Reported++
 			switch tp.Kind {
 			case protocol.TransportPathP2PDirect:
 				summary.Counts.P2PDirect++
@@ -151,14 +175,10 @@ func (h *relayHook) buildSummary(a actor, policy relayPolicy) (relayStatusSummar
 				summary.Counts.Unknown++
 			}
 		} else {
+			summary.Counts.Unreported++
 			summary.Counts.Unknown++
 		}
-		summary.Nodes = append(summary.Nodes, relayNodePathSummary{
-			NodeID:        n.ID,
-			Name:          n.Name,
-			Online:        online,
-			TransportPath: pathCopy,
-		})
+		summary.ObservedNodes = append(summary.ObservedNodes, nodeSummary)
 	}
 	return summary, nil
 }
@@ -229,8 +249,6 @@ func (h *relayHook) handleAdminStatus(w http.ResponseWriter, r *http.Request, a 
 	}
 	write(w, 200, relayAdminStatus{
 		relayStatusSummary: summary,
-		PolicyUpdatedBy:    policy.UpdatedBy,
-		PolicyUpdatedAt:    policy.UpdatedAt,
 		ActiveGrants:       activeGrants,
 	})
 	return nil
@@ -278,6 +296,7 @@ func (h *relayHook) handleAdminPolicy(w http.ResponseWriter, r *http.Request, a 
 				return fail(400, "invalid_request", "force_derp_relay requires stun_enabled to be false")
 			}
 			policy.Project = a.project
+			policy.Configured = true
 			policy.UpdatedBy = a.subject
 			policy.UpdatedAt = h.s.now().UTC()
 			if err := put(tx, "relay-policy", a.project, policy); err != nil {

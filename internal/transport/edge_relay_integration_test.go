@@ -3,6 +3,7 @@
 package transport
 
 import (
+	"bufio"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -27,12 +28,14 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/authz"
 	controlclient "github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/coder/websocket"
 	"tailscale.com/derp"
 	"tailscale.com/derp/derphttp"
 	"tailscale.com/envknob"
 	"tailscale.com/net/netcheck"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/stun"
+	"tailscale.com/net/wsconn"
 	"tailscale.com/syncs"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
@@ -236,6 +239,7 @@ func TestRealEdgeRelaySTUNAndBytesHookIntegration(t *testing.T) {
 
 	allowed := key.NewNode()
 	unapproved := key.NewNode()
+	var denyAll atomic.Bool
 	controller := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			NodePublic string `json:"node_public"`
@@ -244,7 +248,8 @@ func TestRealEdgeRelaySTUNAndBytesHookIntegration(t *testing.T) {
 			http.Error(w, "invalid", 400)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]bool{"allow": body.NodePublic == allowed.Public().String()})
+		ok := !denyAll.Load() && body.NodePublic == allowed.Public().String()
+		_ = json.NewEncoder(w).Encode(map[string]bool{"allow": ok})
 	}))
 	defer controller.Close()
 
@@ -282,7 +287,7 @@ func TestRealEdgeRelaySTUNAndBytesHookIntegration(t *testing.T) {
 		t.Fatalf("unexpected STUN-enabled edge node: %+v", relay.Region.Nodes[0])
 	}
 
-	// Verify live STUN response (zero amplification) and rate-limiting on flood.
+	// Verify live STUN response (zero amplification).
 	stunAddr := relay.STUNAddr().String()
 	txID := stun.NewTxID()
 	req := stun.Request(txID)
@@ -304,7 +309,6 @@ func TestRealEdgeRelaySTUNAndBytesHookIntegration(t *testing.T) {
 		t.Fatalf("bad STUN response: %v %v %v", gotTx, mapped, err)
 	}
 
-	// Verify /derp still fails closed for unauthorized peer and accounts bytes for authorized peer.
 	target, _ := url.Parse("http://" + address)
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	director := proxy.Director
@@ -317,6 +321,25 @@ func TestRealEdgeRelaySTUNAndBytesHookIntegration(t *testing.T) {
 	monitor := netmon.NewStatic()
 	defer monitor.Close()
 
+	waitReports := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			reportMu.Lock()
+			got := len(reports)
+			reportMu.Unlock()
+			if got >= want {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		reportMu.Lock()
+		got := len(reports)
+		reportMu.Unlock()
+		t.Fatalf("timed out waiting for %d reports, got %d", want, got)
+	}
+
+	// 1. Unauthorized peer fails closed and generates zero reports.
 	unauthClient, err := derphttp.NewClient(unapproved, edge.URL+"/derp", func(string, ...any) {}, monitor)
 	if err != nil {
 		t.Fatal(err)
@@ -330,6 +353,7 @@ func TestRealEdgeRelaySTUNAndBytesHookIntegration(t *testing.T) {
 	}
 	unauthClient.Close()
 
+	// 2. Authorized peer over HTTP DERP upgrade is admitted and metered.
 	authClient, err := derphttp.NewClient(allowed, edge.URL+"/derp", func(string, ...any) {}, monitor)
 	if err != nil {
 		t.Fatal(err)
@@ -349,37 +373,91 @@ func TestRealEdgeRelaySTUNAndBytesHookIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	authClient.Close()
+	waitReports(1)
 
-	// Wait briefly for server-side close & usage flush.
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		reportMu.Lock()
-		nReports := len(reports)
-		reportMu.Unlock()
-		if nReports > 0 {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
+	// 3. Previously admitted peer whose new handshake is now DENIED must produce
+	// ZERO usage reports (proving per-connection handshake binding, no 24h cache).
+	denyAll.Store(true)
+	deniedAgain, err := derphttp.NewClient(allowed, edge.URL+"/derp", func(string, ...any) {}, monitor)
+	if err != nil {
+		t.Fatal(err)
 	}
+	deniedAgain.TLSConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}
+	if err := deniedAgain.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := deniedAgain.Recv(); err == nil {
+		t.Fatal("revoked peer was admitted on reconnect")
+	}
+	deniedAgain.Close()
+	time.Sleep(150 * time.Millisecond)
+	reportMu.Lock()
+	if len(reports) != 1 {
+		reportMu.Unlock()
+		t.Fatalf("failed reconnect falsely generated usage report: %+v", reports)
+	}
+	reportMu.Unlock()
+
+	// 4. Re-allow peer and verify WebSocket DERP upgrade path is also accurately metered.
+	denyAll.Store(false)
+	wsURL := "ws://" + address + "/derp"
+	wsConn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		Subprotocols: []string{"derp"},
+		Host:         "relay.example.test:9443",
+	})
+	if err != nil {
+		t.Fatalf("websocket DERP dial failed: %v", err)
+	}
+	wc := wsconn.NetConn(ctx, wsConn, websocket.MessageBinary, address)
+	derpWS, err := derp.NewClient(allowed, wc, bufio.NewReadWriter(bufio.NewReader(wc), bufio.NewWriter(wc)), func(string, ...any) {})
+	if err != nil {
+		_ = wc.Close()
+		t.Fatalf("derp over websocket handshake failed: %v", err)
+	}
+	wsMsg, err := derpWS.Recv()
+	if err != nil {
+		_ = wc.Close()
+		t.Fatalf("derp over websocket recv failed: %v", err)
+	}
+	if _, ok := wsMsg.(derp.ServerInfoMessage); !ok {
+		_ = wc.Close()
+		t.Fatalf("unexpected websocket DERP message: %T", wsMsg)
+	}
+	if err := derpWS.Send(unapproved.Public(), []byte("websocket-relay-payload")); err != nil {
+		_ = wc.Close()
+		t.Fatal(err)
+	}
+	_ = wc.Close()
+	waitReports(2)
+
 	_ = relay.Close()
 
 	reportMu.Lock()
 	defer reportMu.Unlock()
-	if len(reports) == 0 {
-		t.Fatal("expected usage report for admitted DERP peer")
+	if len(reports) != 2 {
+		t.Fatalf("expected exactly 2 reports (HTTP DERP + WebSocket DERP), got %d: %+v", len(reports), reports)
 	}
-	for _, rep := range reports {
+	for i, rep := range reports {
 		if rep.PeerKey != allowed.Public().String() {
-			t.Fatalf("unexpected peer reported (unauthorized peer must not be billed): %+v", rep)
+			t.Fatalf("report %d unexpected peer: %+v", i, rep)
 		}
 		if rep.BytesUp <= 0 || rep.BytesDown <= 0 {
-			t.Fatalf("expected positive bidirectional bytes, got %+v", rep)
+			t.Fatalf("report %d expected positive bidirectional bytes, got %+v", i, rep)
 		}
 	}
 }
 
 func TestRealTailcatUDPBlockedFallbackToDERPAndPathStatus(t *testing.T) {
 	envknob.Setenv("IN_TS_TEST", "true")
+	// Suppress direct UDP disco handshakes and local interface candidates so
+	// traffic genuinely traverses the authenticated DERP relay (simulating
+	// UDP-blocked NATs) while keeping UDP socket teardown clean.
+	envknob.Setenv("TS_DEBUG_NEVER_DIRECT_UDP", "true")
+	envknob.Setenv("TS_DEBUG_OMIT_LOCAL_ADDRS", "true")
+	t.Cleanup(func() {
+		envknob.Setenv("TS_DEBUG_NEVER_DIRECT_UDP", "")
+		envknob.Setenv("TS_DEBUG_OMIT_LOCAL_ADDRS", "")
+	})
 	netcheck.HookStartCaptivePortalDetection.SetForTest(func(context.Context, *netcheck.Client, *tailcfg.DERPMap, tailcfg.DERPRegionID, func(bool)) (<-chan struct{}, func()) {
 		return syncs.ClosedChan(), func() {}
 	})
@@ -447,8 +525,9 @@ func TestRealTailcatUDPBlockedFallbackToDERPAndPathStatus(t *testing.T) {
 		t.Fatalf("unexpected DERP fallback echo: %q %v", buf, err)
 	}
 
+	// Real live DiscoPing + real Server tailcat Status must genuinely observe derp_relay.
+	cliStatus := client.ObservePath(ctx)
 	srvStatus := server.PathStatus()
-	cliStatus := client.PathStatus()
 	for name, st := range map[string]protocol.TransportPathStatus{"server": srvStatus, "client": cliStatus} {
 		if st.Kind != protocol.TransportPathDERPRelay || st.STUNEnabled || st.FallbackReason != FallbackReasonForceDERP {
 			t.Fatalf("%s path status mismatch: %+v", name, st)
@@ -464,4 +543,18 @@ func TestRealTailcatUDPBlockedFallbackToDERPAndPathStatus(t *testing.T) {
 			t.Fatalf("%s status leaked sensitive transport details: %s", name, raw)
 		}
 	}
+
+	// Exercise concurrent PathStatus() and Close() under -race (P2-6).
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				_ = server.PathStatus()
+			}
+		}()
+	}
+	_ = server.Close()
+	wg.Wait()
 }

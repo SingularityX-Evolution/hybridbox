@@ -66,6 +66,8 @@ type Config struct {
 type Server struct {
 	cfg             Config
 	tail            *tailcat.Server
+	tailMu          sync.RWMutex
+	tailClosed      bool
 	effectiveRegion *tailcfg.DERPRegion
 	obs             *PathObserver
 	listener        net.Listener
@@ -82,11 +84,14 @@ func NewServer(ctx context.Context, cfg Config) (*Server, error) {
 	if cfg.Region == nil && cfg.DERPMapURL == "" {
 		return nil, errors.New("an explicit relay region or DERP map URL is required")
 	}
+	disableSTUN := cfg.DisableSTUN || cfg.ForceDERPOnly
+	if disableSTUN && cfg.Region == nil && cfg.DERPMapURL != "" {
+		return nil, errors.New("disable-stun and force-derp require an explicit relay region rather than a remote DERP map URL")
+	}
 	k, err := loadKey(cfg.KeyPath)
 	if err != nil {
 		return nil, err
 	}
-	disableSTUN := cfg.DisableSTUN || cfg.ForceDERPOnly
 	effectiveRegion := CloneDERPRegion(cfg.Region, disableSTUN)
 	t := &tailcat.Server{Key: k.Private, PresharedKey: k.Public.PresharedKey, Region: effectiveRegion, DERPMapURL: cfg.DERPMapURL, Logf: func(string, ...any) {}}
 	listener, err := t.Listen(ctx, "tcp", fmt.Sprintf(":%d", port))
@@ -146,10 +151,9 @@ func (s *Server) PathStatus() protocol.TransportPathStatus {
 	if s == nil {
 		return protocol.TransportPathStatus{Kind: protocol.TransportPathUnknown, ObservedAt: time.Now().UTC()}
 	}
-	s.mu.Lock()
-	closed := s.closed
-	s.mu.Unlock()
-	if closed || s.tail == nil {
+	s.tailMu.RLock()
+	defer s.tailMu.RUnlock()
+	if s.tailClosed || s.tail == nil {
 		return s.obs.Status()
 	}
 	return s.obs.ObserveIPNStatus(s.tail.Status())
@@ -207,7 +211,14 @@ func (s *Server) Close() error {
 		_ = c.Close()
 	}
 	_ = s.listener.Close()
-	return s.tail.Close()
+	s.tailMu.Lock()
+	s.tailClosed = true
+	var err error
+	if s.tail != nil {
+		err = s.tail.Close()
+	}
+	s.tailMu.Unlock()
+	return err
 }
 func (s *Server) Revoke(id string) {
 	s.mu.Lock()
@@ -572,22 +583,34 @@ func (c *Client) ProbeSTUNAndObserve(ctx context.Context, stunAddr string) proto
 // SetDERPMapURL selects an explicit self-hosted relay map before first use.
 func (c *Client) SetDERPMapURL(url string) { c.tail.DERPMapURL = url }
 func (c *Client) Close() error             { return c.tail.Close() }
+func (c *Client) validateSTUNPolicy() error {
+	c.mu.Lock()
+	disableSTUN := c.disableSTUN || c.forceDERP
+	serverAddr := string(c.tail.Server)
+	derpMapURL := c.tail.DERPMapURL
+	c.mu.Unlock()
+	if !disableSTUN {
+		return nil
+	}
+	if serverAddr != "" {
+		_, _, embedded := addressRegionMeta(serverAddr)
+		if !embedded {
+			if derpMapURL != "" {
+				return errors.New("disable-stun and force-derp cannot be used with a remote DERP map URL without an embedded relay region")
+			}
+			return errors.New("disable-stun and force-derp require an embedded relay region in the transport address")
+		}
+	}
+	return nil
+}
+
 func (c *Client) open(ctx context.Context, h protocol.ConnectHeader) (net.Conn, error) {
+	if err := c.validateSTUNPolicy(); err != nil {
+		return nil, err
+	}
 	conn, err := c.tail.DialTCPPort(ctx, port)
 	if err != nil {
 		return nil, err
-	}
-	c.mu.Lock()
-	obs := c.obs
-	force := c.forceDERP
-	disableSTUN := c.disableSTUN
-	c.mu.Unlock()
-	if obs != nil && (force || disableSTUN) {
-		reason := FallbackReasonSTUNDisabled
-		if force {
-			reason = FallbackReasonForceDERP
-		}
-		obs.RecordDERPFallback(obs.Status().DERPRegionID, reason, 0)
 	}
 	if d, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(d)

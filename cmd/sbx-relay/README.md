@@ -52,9 +52,15 @@ Edge security and fallback behavior:
 - **Zero-amplification & rate-limited STUN**: The edge STUN listener accepts only
   valid RFC 5389 Tailscale Binding Requests (20-byte header, magic cookie
   `0x2112A442`, strict length bounds, software/fingerprint verification), drops
-  malformed/oversized datagrams with no reply, caps response size, and enforces
-  per-source-IP token buckets (`--stun-max-pps`, `--stun-burst`) plus global PPS,
-  concurrency, and bounded LRU/TTL tracking.
+  malformed/oversized datagrams with no reply, enforces uniform dual-stack
+  (IPv4 and IPv6) zero amplification (`len(response) <= len(request)`), and
+  enforces per-source-IP token buckets (`--stun-max-pps`, `--stun-burst`) plus
+  global PPS, concurrency, and bounded LRU/TTL tracking.
+- **Per-connection DERP usage accounting**: When a `RelayUsageSink` is attached,
+  both HTTP DERP upgrade and WebSocket upgrade connections are metered at the
+  authenticated DERP boundary only after each connection's own handshake and
+  `/verify` admission succeed, delivering reports asynchronously with fixed
+  `ReportID` retries and bounded shutdown drain.
 - **Separate public STUN host**: When `--public-stun-host` differs from
   `--public-host`, the generated region publishes the primary DERP node alongside
   a `STUNOnly` node for the STUN host.
