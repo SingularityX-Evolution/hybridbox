@@ -1,0 +1,210 @@
+package control
+
+import (
+	"bytes"
+	"crypto"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/coreos/go-oidc/v3/oidc"
+	"github.com/go-jose/go-jose/v4"
+)
+
+func restartTenant(t *testing.T, f *fixture) {
+	t.Helper()
+	f.http.Close()
+	if err := f.s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.start()
+	d, ok := f.s.tenant.(*tenantDirectory)
+	if !ok || d.startErr != nil {
+		t.Fatalf("tenant bootstrap failed: %+v", d)
+	}
+}
+
+func tenantFixture(t *testing.T, mode protocol.RegistrationMode, q protocol.QuotaSpec) *fixture {
+	t.Helper()
+	f := newFixture(t, "operator")
+	f.cfg.RegistrationMode = mode
+	f.cfg.DefaultQuota = q
+	if mode == protocol.RegistrationOIDCDomain {
+		f.cfg.RegistrationDomains = []string{"Example.ORG"}
+	}
+	restartTenant(t, f)
+	return f
+}
+
+func tenantCall(t *testing.T, f *fixture, token, project, method, path string, body any, want int) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if body != nil {
+		if err := json.NewEncoder(&buf).Encode(body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := httptest.NewRequest(method, path, &buf)
+	if token != "" {
+		r.Header.Set("Authorization", "Bearer "+token)
+	}
+	if project != "" {
+		r.Header.Set("X-HBX-Project", project)
+	}
+	if body != nil {
+		r.Header.Set("Content-Type", "application/json")
+	}
+	r.Header.Set("Idempotency-Key", protocol.NewID("idem"))
+	w := httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	if w.Code != want {
+		t.Fatalf("%s %s in %q: status %d want %d: %s", method, path, project, w.Code, want, w.Body.String())
+	}
+	return w.Body.Bytes()
+}
+
+func tenantJSON[T any](t *testing.T, b []byte) T {
+	t.Helper()
+	var v T
+	if err := json.Unmarshal(b, &v); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+// Exercise the normal bearer verification path with a test issuer key and
+// signed email claims, including the explicit verification claim.
+func tenantIssuer(t *testing.T, f *fixture) func(string, string, bool) string {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.EdDSA, Key: priv}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.s.verifier = oidc.NewVerifier(f.cfg.Issuer, &oidc.StaticKeySet{PublicKeys: []crypto.PublicKey{pub}}, &oidc.Config{ClientID: f.cfg.ClientID, SupportedSigningAlgs: []string{"EdDSA"}})
+	return func(sub, email string, verified bool) string {
+		data, err := json.Marshal(map[string]any{"sub": sub, "iss": f.cfg.Issuer, "aud": f.cfg.ClientID, "exp": time.Now().Add(time.Hour).Unix(), "email": email, "email_verified": verified})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig, err := signer.Sign(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		token, err := sig.CompactSerialize()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return token
+	}
+}
+
+func tenantCount(t *testing.T, f *fixture, query string, want int, args ...any) {
+	t.Helper()
+	var n int
+	if err := f.s.store.db.QueryRow(query, args...).Scan(&n); err != nil || n != want {
+		t.Fatalf("%s got %d want %d, %v", query, n, want, err)
+	}
+}
+
+func TestTenantRegistrationModes(t *testing.T) {
+	for _, mode := range []protocol.RegistrationMode{protocol.RegistrationClosed, protocol.RegistrationOIDCDomain, protocol.RegistrationOpen} {
+		t.Run(string(mode), func(t *testing.T) {
+			defaults := protocol.QuotaSpec{MaxActiveVCPU: 4, MaxActiveMemoryMiB: 8192}
+			f := tenantFixture(t, mode, defaults)
+			_, device := f.readyNode()
+			sign := tenantIssuer(t, f)
+			alice := sign("alice", "", false)
+			newUser := sign("new-user", "new@example.org", true)
+			if mode == protocol.RegistrationOpen {
+				newUser = sign("new-user", "", false)
+			}
+			tenantCall(t, f, alice, "", "GET", "/v1/identity", nil, 200)
+			tenantCall(t, f, "", "", "POST", "/v1/register", nil, 401)
+			tenantCall(t, f, "bad-token", "", "POST", "/v1/register", nil, 401)
+			tenantCall(t, f, newUser, "poc", "GET", "/v1/identity", nil, 403)
+			tenantCall(t, f, newUser, "", "GET", "/v1/nodes", nil, 403)
+			status, _ := f.request(device, "", "POST", "/v1/register", "", nil)
+			if status != 403 {
+				t.Fatal(status)
+			}
+			if err := f.s.tenant.AuthorizeActor(f.s.store.db, httptest.NewRequest("GET", "/v1/identity", nil), &actor{subject: "new-user"}, ""); err == nil {
+				t.Fatal("tokenless registration")
+			}
+			if role, err := f.s.tenant.MemberRole(f.s.store.db, "poc", "new-user"); role != "" || err != nil {
+				t.Fatal(role, err)
+			}
+			if mode == protocol.RegistrationClosed {
+				tenantCall(t, f, newUser, "", "GET", "/v1/identity", nil, 403)
+				tenantCall(t, f, newUser, "", "POST", "/v1/register", nil, 403)
+				tenantCall(t, f, alice, "", "POST", "/v1/register", nil, 403)
+				tenantCount(t, f, "SELECT COUNT(*) FROM organizations WHERE personal=1", 0)
+				return
+			}
+			if mode == protocol.RegistrationOIDCDomain {
+				for _, token := range []string{sign("new-user", "new@example.org", false), sign("new-user", "new@sub.example.org", true), sign("new-user", "new@example.org.evil", true), sign("new-user", "new@evil@example.org", true), sign("new-user", "", true)} {
+					tenantCall(t, f, token, "", "POST", "/v1/register", nil, 403)
+					tenantCall(t, f, token, "", "GET", "/v1/identity", nil, 403)
+				}
+			}
+			tenantCount(t, f, "SELECT COUNT(*) FROM organizations WHERE personal=1", 0)
+			verb, path := "GET", "/v1/identity"
+			if mode == protocol.RegistrationOIDCDomain {
+				verb, path = "POST", "/v1/register"
+			}
+			info := tenantJSON[protocol.IdentityInfo](t, tenantCall(t, f, newUser, "", verb, path, nil, 200))
+			if info.Subject != "new-user" || info.Role != "owner" || info.Project == "poc" || info.OrgID == "" || len(info.Projects) != 1 || info.Projects[0].ProjectID != info.Project || info.Quota == nil || *info.Quota != defaults {
+				t.Fatal(info)
+			}
+			tenantCall(t, f, newUser, "", "POST", "/v1/register", nil, 200)
+			tenantCall(t, f, newUser, info.Project, "GET", "/v1/identity", nil, 200)
+			tenantCount(t, f, "SELECT COUNT(*) FROM organizations WHERE personal=1", 1)
+			tenantCount(t, f, "SELECT COUNT(*) FROM quota_limits WHERE max_active_vcpu=4", 1)
+			tenantCall(t, f, newUser, info.Project, "DELETE", "/v1/orgs/"+info.OrgID, nil, 200)
+			tenantCall(t, f, newUser, "", "GET", "/v1/identity", nil, 403)
+			tenantCall(t, f, newUser, "", "POST", "/v1/register", nil, 403)
+			tenantCount(t, f, "SELECT COUNT(*) FROM organizations WHERE personal=1", 1)
+		})
+	}
+}
+
+func TestTenantMySQLStatements(t *testing.T) {
+	for _, tc := range []struct {
+		sql string
+		n   int
+	}{
+		{insertOrgSQL, 6}, {insertProjectSQL, 6}, {membershipSQL, 3}, {storeMemberSQL, 6},
+		{orgListSQL, 3}, {projectListSQL, 3},
+		{quotaLimitsSQL, 3}, {setQuotaSQL, 6}, {reserveSQL, 8}, {releaseSQL, 2},
+		{sumReservationsSQL + "r.project_id=$1 AND r.owner_subject=$2", 2},
+		{quotaUsageSQL + "r.org_id=$1", 1},
+	} {
+		got, args := mysqlStatement(tc.sql, make([]any, tc.n))
+		if strings.ContainsAny(got, "$") || strings.Contains(got, "ON CONFLICT") || strings.Contains(got, "excluded.") ||
+			strings.Count(got, "?") != len(args) || len(args) < tc.n || strings.Contains(tc.sql, "ON CONFLICT") != strings.Contains(got, "ON DUPLICATE KEY UPDATE") {
+			t.Fatalf("unsupported MySQL translation %q -> %q", tc.sql, got)
+		}
+	}
+}
+
+func TestTenantProjectSelectionRejectsAmbiguousHeader(t *testing.T) {
+	f := tenantFixture(t, protocol.RegistrationOpen, protocol.QuotaSpec{})
+	r := httptest.NewRequest(http.MethodGet, "/v1/identity", nil)
+	r.Header.Set("Authorization", "Bearer "+f.alice)
+	r.Header.Add("X-HBX-Project", "poc")
+	r.Header.Add("X-HBX-Project", "other")
+	w := httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	if w.Code != 403 {
+		t.Fatal(w.Code)
+	}
+}
