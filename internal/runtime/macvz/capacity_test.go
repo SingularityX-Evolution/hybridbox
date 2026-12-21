@@ -1,0 +1,420 @@
+package macvz
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
+)
+
+func TestTargetAdmissionAccountsForConcurrentStartsAndUncertainCreates(t *testing.T) {
+	limits := protocol.DefaultNodeLimits()
+	base := protocol.NodeCapacity{TotalVCPU: 8, TotalMemoryMiB: 16384, DiskFreeBytes: 30 * gib, ManagedDiskBytes: 2 * gib}
+	s := protocol.Sandbox{Resources: protocol.Resources{VCPU: 2, MemoryMiB: 2048, DiskGiB: 1}}
+	for _, newCompute := range []bool{false, true} {
+		if err := checkAdmission(limits, base, s, newCompute); err != nil {
+			t.Fatal(err)
+		}
+		for name, change := range map[string]func(*protocol.NodeCapacity){
+			"running budget":      func(c *protocol.NodeCapacity) { c.RunningVMs = 2 },
+			"unknown reservation": func(c *protocol.NodeCapacity) { c.ReservedVMs = 2 },
+			"CPU":                 func(c *protocol.NodeCapacity) { c.ReservedVCPU = 3 },
+			"memory":              func(c *protocol.NodeCapacity) { c.AllocatedMemoryMiB = 3072 },
+			"retained disk":       func(c *protocol.NodeCapacity) { c.ManagedDiskBytes = 20 * gib },
+			"free reserve":        func(c *protocol.NodeCapacity) { c.DiskFreeBytes = 20 * gib },
+		} {
+			t.Run(name+map[bool]string{false: "/start", true: "/create"}[newCompute], func(t *testing.T) {
+				c := base
+				change(&c)
+				if err := checkAdmission(limits, c, s, newCompute); err == nil {
+					t.Fatal("budget bypassed")
+				}
+			})
+		}
+	}
+	c := base
+	c.DiskFreeBytes = 25 * gib
+	if err := checkAdmission(limits, c, s, true); err == nil {
+		t.Fatal("create crossed free-space reserve")
+	}
+	if err := checkAdmission(limits, c, s, false); err != nil {
+		t.Fatalf("start incorrectly reserved a new disk: %v", err)
+	}
+}
+
+func TestCapacityNeverBlocksHeartbeatsBehindVMLifecycle(t *testing.T) {
+	a := New(Config{StateDir: t.TempDir()})
+	unlock, err := a.begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	started := time.Now()
+	_, err = a.Capacity(context.Background())
+	if !errors.Is(err, ErrCapacityBusy) {
+		t.Fatalf("got %v", err)
+	}
+	if time.Since(started) > time.Second {
+		t.Fatal("capacity blocked behind VM operation")
+	}
+}
+
+// managedRunner injects interrupted host commands while preserving the fake
+// Lima inventory on disk, so each new Adapter reads the same durable records.
+type managedRunner struct {
+	base         *fakeRunner
+	onMutation   func(string) error
+	onInventory  func()
+	ignoreDelete bool
+}
+
+func (f *managedRunner) Run(ctx context.Context, env []string, input []byte, name string, args ...string) ([]byte, error) {
+	if name == "/usr/sbin/sysctl" {
+		return []byte("17179869184"), nil
+	}
+	if len(args) == 3 && args[1] == "list" && args[2] == "--json" {
+		if f.onInventory != nil {
+			f.onInventory()
+		}
+		if f.base.state == "" {
+			return nil, nil
+		}
+		return json.Marshal(map[string]string{"name": runtimeutil.ShortID("s", "sb-one"), "status": f.base.state})
+	}
+	action := ""
+	if name == "/usr/bin/sandbox-exec" && strings.Contains(strings.Join(args, " "), " start ") {
+		action = "start"
+	}
+	if len(args) > 1 && (args[1] == "create" || args[1] == "start" || args[1] == "stop" || args[1] == "delete" || args[1] == "disk") {
+		action = args[1]
+	}
+	if action != "" && f.onMutation != nil {
+		if err := f.onMutation(action); err != nil {
+			return nil, err
+		}
+	}
+	if action == "delete" && f.ignoreDelete {
+		return nil, nil
+	}
+	return f.base.Run(ctx, env, input, name, args...)
+}
+func managedFixture(t *testing.T) (*Adapter, *managedRunner, protocol.Sandbox) {
+	t.Helper()
+	if runtime.GOOS != "darwin" {
+		t.Skip("Mac lifecycle requires Darwin capability")
+	}
+	a, f, s := fixture(t)
+	limits := protocol.DefaultNodeLimits()
+	limits.MinFreeDiskGiB = 1
+	limits.MaxVMs = 1
+	a.cfg.NodeLimits = &limits
+	r := &managedRunner{base: f}
+	a.run = r
+	a.cfg.Runner = r
+	return a, r, s
+}
+
+func TestResizeStoppedPreservesLimaDisksAndRecoversLostResult(t *testing.T) {
+	a, runner, original := managedFixture(t)
+	ctx := context.Background()
+	if _, err := a.Create(ctx, original); err != nil {
+		t.Fatal(err)
+	}
+	target := protocol.VMSizing{VCPU: 1, MemoryMiB: 1536}
+	if _, err := a.ResizeStopped(ctx, original, target, false); !errors.Is(err, protocol.ErrResizeRejected) {
+		t.Fatalf("running VM allowed resize: %v", err)
+	}
+	if _, err := a.Stop(ctx, original.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	before, err := a.read(original.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	system := filepath.Join(a.home(), before.Name, "diffdisk")
+	work := filepath.Join(a.home(), "_disks", before.Disk, "datadisk")
+	for _, p := range []string{system, work} {
+		if err := os.WriteFile(p, []byte(p), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := a.ResizeStopped(ctx, original, target, true); !errors.Is(err, protocol.ErrResizeRejected) {
+		t.Fatalf("recovery-only command changed sizing: %v", err)
+	}
+	if _, err := a.ResizeStopped(ctx, original, protocol.VMSizing{VCPU: 8, MemoryMiB: 1536}, false); !errors.Is(err, protocol.ErrResizeRejected) {
+		t.Fatalf("oversized VM bypassed node policy: %v", err)
+	}
+	if _, err := a.Start(ctx, original); err != nil {
+		t.Fatalf("rejected resize broke original start: %v", err)
+	}
+	if _, err := a.Stop(ctx, original.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	runner.onMutation = func(action string) error { return fmt.Errorf("unexpected Lima mutation: %s", action) }
+	if _, err := a.ResizeStopped(ctx, original, target, false); err != nil {
+		t.Fatal(err)
+	}
+	a = New(a.cfg)
+	if _, err := a.ResizeStopped(ctx, original, target, true); err != nil {
+		t.Fatalf("restart could not recover committed resize: %v", err)
+	}
+	for _, p := range []string{system, work} {
+		if data, err := os.ReadFile(p); err != nil || string(data) != p {
+			t.Fatalf("resize changed a disk: %s, %v", p, err)
+		}
+	}
+	runner.onMutation = nil
+	if _, err := a.Start(ctx, original); err == nil {
+		t.Fatal("normal start accepted a different sizing from the runtime record")
+	}
+	original.Resources = target.Apply(original.Resources)
+	if _, err := a.Start(ctx, original); err != nil {
+		t.Fatal(err)
+	}
+}
+func assertPending(t *testing.T, a *Adapter, s protocol.Sandbox, wantDisk int64) {
+	t.Helper()
+	r, err := a.read(s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Allocation == nil || r.Allocation.DiskBytes != wantDisk {
+		t.Fatalf("lost/bloated reservation: %+v", r.Allocation)
+	}
+	c, err := a.Capacity(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ReservedVMs != 1 || c.RunningVMs != 0 || c.ReservedVCPU != s.Resources.VCPU || c.ReservedMemoryMiB != s.Resources.MemoryMiB || c.ReservedDiskBytes != wantDisk {
+		t.Fatalf("pending allocation not retained: %+v", c)
+	}
+}
+func TestPendingStartReservationSurvivesTimeoutRestartAndPassiveStopped(t *testing.T) {
+	a, f, s := managedFixture(t)
+	ctx := context.Background()
+	if _, err := a.Create(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Stop(ctx, s.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	f.onMutation = func(action string) error {
+		if action != "start" {
+			return nil
+		}
+		r, err := a.read(s.ID)
+		if err != nil {
+			return err
+		}
+		if r.Allocation == nil || r.Allocation.DiskBytes != gib {
+			return errors.New("start reached host before durable reservation")
+		}
+		return context.DeadlineExceeded
+	}
+	if _, err := a.Start(ctx, s); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("missing injected timeout: %v", err)
+	}
+	a = New(a.cfg)
+	for i := 0; i < 2; i++ {
+		st, err := a.Inspect(ctx, s.ID)
+		if err != nil || st.State != "stopped" || st.Reason != "AllocationPending" {
+			t.Fatalf("pending observation: %+v %v", st, err)
+		}
+		assertPending(t, a, s, gib)
+	}
+	other := s
+	other.ID = "sb-two"
+	other.Name = "two"
+	other.WorkDiskID = "disk-two"
+	before := len(f.base.calls)
+	if _, err := a.Create(ctx, other); err == nil || !strings.Contains(err.Error(), "VM budget") {
+		t.Fatalf("pending allocation admitted second VM: %v", err)
+	}
+	if _, err := os.Stat(a.recPath(other.ID)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("rejected create left resource record", err)
+	}
+	for _, call := range f.base.calls[before:] {
+		if strings.Contains(call, " create ") || strings.Contains(call, " start ") {
+			t.Fatal("rejected allocation mutated runtime", call)
+		}
+	}
+	if _, err := a.Start(ctx, s); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	assertPending(t, a, s, gib)
+	f.onMutation = nil
+	if st, err := a.Stop(ctx, s.ID, false); err != nil || st.State != "stopped" {
+		t.Fatalf("explicit stop: %+v %v", st, err)
+	}
+	r, err := a.read(s.ID)
+	if err != nil || r.Allocation != nil {
+		t.Fatal("completed stop kept pending reservation", err)
+	}
+	c, err := a.Capacity(ctx)
+	if err != nil || c.ReservedVMs != 0 || c.RunningVMs != 0 {
+		t.Fatalf("released capacity %+v %v", c, err)
+	}
+}
+func TestPendingCreateReservationRecoveredWithoutDoubleCounting(t *testing.T) {
+	a, f, s := managedFixture(t)
+	ctx := context.Background()
+	f.onMutation = func(action string) error {
+		r, err := a.read(s.ID)
+		if err != nil {
+			return err
+		}
+		if r.Allocation == nil || r.Allocation.DiskBytes != 6*gib {
+			return errors.New("create reached host before reservation")
+		}
+		if action == "start" {
+			return context.DeadlineExceeded
+		}
+		return nil
+	}
+	if _, err := a.Create(ctx, s); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("missing timeout: %v", err)
+	}
+	a = New(a.cfg)
+	assertPending(t, a, s, 6*gib)
+	// The delayed host agent becomes running after the client has timed out.
+	f.base.state = "Running"
+	c, err := a.Capacity(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.RunningVMs != 1 || c.AllocatedVCPU != 2 || c.ReservedVMs != 0 || c.ReservedVCPU != 0 || c.ReservedDiskBytes != 0 {
+		t.Fatalf("running VM counted twice: %+v", c)
+	}
+	f.onMutation = nil
+	if st, err := a.Start(ctx, s); err != nil || !st.Ready {
+		t.Fatalf("recovery: %+v %v", st, err)
+	}
+	r, err := a.read(s.ID)
+	if err != nil || r.Allocation != nil {
+		t.Fatal("confirmed running kept pending marker", err)
+	}
+}
+func TestFailedStopAndUnconfirmedDeleteKeepReservationAndWorkDisk(t *testing.T) {
+	a, f, s := managedFixture(t)
+	ctx := context.Background()
+	f.onMutation = func(action string) error {
+		if action == "start" {
+			return context.DeadlineExceeded
+		}
+		return nil
+	}
+	if _, err := a.Create(ctx, s); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	f.onMutation = func(action string) error {
+		if action == "stop" || action == "delete" {
+			return context.DeadlineExceeded
+		}
+		return nil
+	}
+	if _, err := a.Stop(ctx, s.ID, false); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	assertPending(t, a, s, 6*gib)
+	if err := a.DeleteCompute(ctx, s.ID); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	assertPending(t, a, s, 6*gib)
+	f.onMutation = nil
+	f.ignoreDelete = true
+	if err := a.DeleteCompute(ctx, s.ID); err == nil || !strings.Contains(err.Error(), "requires reconciliation") {
+		t.Fatalf("unconfirmed delete released reservation: %v", err)
+	}
+	assertPending(t, a, s, 6*gib)
+	f.ignoreDelete = false
+	if err := a.DeleteCompute(ctx, s.ID); err != nil {
+		t.Fatal(err)
+	}
+	r, err := a.read(s.ID)
+	if err != nil || !r.Deleted || r.Allocation != nil {
+		t.Fatalf("delete did not complete: %+v %v", r, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(a.home(), "_disks", r.Disk, "data")); err != nil || string(data) != "work" {
+		t.Fatal("delete changed work disk", err)
+	}
+}
+
+type cancelDuringWalk struct {
+	context.Context
+	checks int
+}
+
+func (c *cancelDuringWalk) Err() error {
+	c.checks++
+	if c.checks >= 6 {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+func TestCapacityStopsCancelledAccountingAndIncludesInstallationFiles(t *testing.T) {
+	a, f, _ := fixture(t)
+	r := &managedRunner{base: f}
+	a.run = r
+	a.cfg.AccountingRoot = filepath.Dir(a.cfg.StateDir)
+	for i := 0; i < 12; i++ {
+		if err := os.WriteFile(filepath.Join(a.cfg.AccountingRoot, fmt.Sprintf("asset-%02d", i)), bytes.Repeat([]byte{1}, 4096), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := &cancelDuringWalk{Context: context.Background()}
+	if _, err := a.Capacity(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("accounting ignored deadline: %v", err)
+	}
+	c, err := a.Capacity(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ManagedDiskBytes < 12*4096 {
+		t.Fatalf("installation assets omitted: %+v", c)
+	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := a.Capacity(cancelled); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(a.home(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.state = "Stopped"
+	inventoryContext, stopInventory := context.WithCancel(context.Background())
+	defer stopInventory()
+	r.onInventory = stopInventory
+	if _, err := a.Capacity(inventoryContext); !errors.Is(err, context.Canceled) {
+		t.Fatalf("inventory ignored cancellation: %v", err)
+	}
+}
+
+func TestWP1aMacCapacityAllowsLargerVMWithinNodeLocks(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Mac lifecycle requires Darwin")
+	}
+	a, _, s := fixture(t)
+	limits := protocol.DefaultNodeLimits()
+	limits.MaxVCPU, limits.MaxMemoryMiB, limits.MaxDiskGiB, limits.MinFreeDiskGiB = 6, 8192, 32, 1
+	limits.MaxVCPUPerVM = 4
+	a.cfg.NodeLimits = &limits
+	s.Resources = protocol.Resources{VCPU: 4, MemoryMiB: 4096, DiskGiB: 12}
+	if state, err := a.Create(context.Background(), s); err != nil || !state.Ready {
+		t.Fatalf("larger VM did not start: %+v %v", state, err)
+	}
+	next := s
+	next.ID, next.Name, next.WorkDiskID = "sb-next", "next", "disk-next"
+	if _, err := a.Create(context.Background(), next); err == nil || !strings.Contains(err.Error(), "vCPU budget") {
+		t.Fatalf("aggregate CPU lock bypassed: %v", err)
+	}
+}

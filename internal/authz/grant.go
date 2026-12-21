@@ -1,0 +1,108 @@
+// Package authz signs short-lived capabilities issued by the control plane.
+package authz
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+)
+
+const MaxGrantTTL = 5 * time.Minute
+
+var peerKeyPattern = regexp.MustCompile(`^nodekey:[0-9a-f]{64}$`)
+
+// Sign serializes a versioned struct, rather than signing caller-supplied JSON.
+func Sign(private ed25519.PrivateKey, g protocol.Grant) (protocol.SignedGrant, error) {
+	if len(private) != ed25519.PrivateKeySize {
+		return protocol.SignedGrant{}, errors.New("invalid grant signing key")
+	}
+	if err := validate(g, g.IssuedAt); err != nil {
+		return protocol.SignedGrant{}, err
+	}
+	raw, err := json.Marshal(g)
+	if err != nil {
+		return protocol.SignedGrant{}, err
+	}
+	return protocol.SignedGrant{Payload: base64.RawURLEncoding.EncodeToString(raw), Signature: base64.RawURLEncoding.EncodeToString(ed25519.Sign(private, raw))}, nil
+}
+
+func Verify(public ed25519.PublicKey, signed protocol.SignedGrant, now time.Time) (protocol.Grant, error) {
+	var g protocol.Grant
+	if len(public) != ed25519.PublicKeySize || len(signed.Payload) > 16384 || len(signed.Signature) != 86 {
+		return g, errors.New("invalid signed grant")
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(signed.Payload)
+	if err != nil {
+		return g, errors.New("invalid grant encoding")
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(signed.Signature)
+	if err != nil || !ed25519.Verify(public, raw, sig) {
+		return g, errors.New("invalid grant signature")
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&g); err != nil {
+		return g, errors.New("invalid grant payload")
+	}
+	canonical, err := json.Marshal(g)
+	if err != nil || !bytes.Equal(raw, canonical) {
+		return g, errors.New("noncanonical grant payload")
+	}
+	if err := validate(g, now); err != nil {
+		return g, err
+	}
+	return g, nil
+}
+
+func validate(g protocol.Grant, now time.Time) error {
+	if !protocol.ValidID(g.ID) || g.Actor == "" || g.Project == "" || !peerKeyPattern.MatchString(g.SourcePeerKey) || g.SourcePeerKey == "nodekey:"+strings.Repeat("0", 64) || !protocol.ValidID(g.TargetNodeID) {
+		return errors.New("grant identity is incomplete")
+	}
+	if g.Action != "node-probe" && (!protocol.ValidID(g.TargetSandboxID) || g.TargetGeneration < 1 || g.ProbeNonce != "") {
+		return errors.New("sandbox grant identity is incomplete")
+	}
+	if g.IssuedAt.IsZero() || !g.ExpiresAt.After(g.IssuedAt) || g.ExpiresAt.Sub(g.IssuedAt) > MaxGrantTTL {
+		return errors.New("grant lifetime exceeds five minutes or is invalid")
+	}
+	if g.IssuedAt.After(now) || !now.Before(g.ExpiresAt) {
+		return errors.New("grant is not currently valid")
+	}
+	switch g.Action {
+	case "node-probe":
+		if !protocol.ValidID(g.ProbeNonce) || g.TargetLeaseEpoch < 1 || g.TargetSandboxID != "" || g.TargetGeneration != 0 || g.ServiceID != "" || g.LinkID != "" || g.SourceNodeID != "" || g.SourceSandboxID != "" || g.ExpiresAt.Sub(g.IssuedAt) > 15*time.Second {
+			return errors.New("invalid node probe scope")
+		}
+	case "exec":
+		if g.ServiceID != "" || g.LinkID != "" || g.SourceSandboxID != "" {
+			return errors.New("exec grant cannot carry a service or source sandbox")
+		}
+	case "connect":
+		if !protocol.ValidID(g.ServiceID) {
+			return errors.New("connect requires registered service")
+		}
+	default:
+		return fmt.Errorf("unsupported grant action %q", g.Action)
+	}
+	if g.LinkID != "" {
+		if !protocol.ValidID(g.LinkID) || !protocol.ValidID(g.SourceSandboxID) || !protocol.ValidID(g.SourceNodeID) || g.SourceGeneration < 1 {
+			return errors.New("link source identity is incomplete")
+		}
+	} else if g.SourceSandboxID != "" || g.SourceNodeID != "" || g.SourceGeneration != 0 {
+		return errors.New("sandbox source requires a link")
+	}
+	if g.PolicyRevision < 0 {
+		return errors.New("invalid policy revision")
+	}
+	if g.SourceLeaseEpoch < 0 || g.TargetLeaseEpoch < 0 || (g.SourceLeaseEpoch != 0 && g.SourceNodeID == "") {
+		return errors.New("invalid lease epoch")
+	}
+	return nil
+}

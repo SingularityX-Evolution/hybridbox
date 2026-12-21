@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>sh.hybridbox.agent</string>
+  <key>ProgramArguments</key><array>
+    <string>/ABS/PATH/releases/current/sbx</string>
+    <string>agent</string>
+    <string>--config</string><string>/ABS/PATH/node/node.json</string>
+    <string>--helper</string><string>/ABS/PATH/releases/current/sbx-guest-helper-linux-arm64</string>
+    <string>--juicefs</string><string>/ABS/PATH/tools/juicefs-1.3.1-linux-arm64.tar.gz</string>
+    <string>--runtime-state</string><string>/ABS/SHORT/vz</string>
+    <string>--secrets</string><string>/ABS/PATH/node/secrets</string>
+    <string>--environments</string><string>/ABS/PATH/node/environments.json</string>
+  </array>
+  <key>WorkingDirectory</key><string>/ABS/PATH/node</string>
+  <key>EnvironmentVariables</key><dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>ExitTimeOut</key><integer>30</integer>
+  <key>AbandonProcessGroup</key><true/>
+  <key>Umask</key><integer>63</integer>
+  <key>StandardOutPath</key><string>/ABS/PATH/node/logs/agent.out.log</string>
+  <key>StandardErrorPath</key><string>/ABS/PATH/node/logs/agent.err.log</string>
+</dict></plist>

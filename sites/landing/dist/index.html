@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f8f7f1">
+  <title>Hybridbox — 你的机器，Agent 的主场。</title>
+  <meta name="description" content="面向 AI 研发团队的 Hybrid Sandbox。使用企业 SSO 进入控制台，管理 Mac 原生 VM、打开交互终端、浏览文件并检查 JuiceFS 挂载。">
+  <meta property="og:title" content="Hybridbox · Your machines. Your data. Your agents.">
+  <meta property="og:description" content="把已有算力，变成团队更容易使用的工作环境。了解当前可用能力、目标架构，进入真实开发控制台。">
+  <meta property="og:type" content="website">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="brand.css">
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <svg class="icon-defs" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
+    <symbol id="i-cube" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7l9-5Z M3 7l9 5 9-5 M12 12v10 M7.5 4.5l9 5v5"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h15m-6-6 6 6-6 6"/></symbol>
+    <symbol id="i-up" viewBox="0 0 24 24"><path d="M6 18 18 6M6 6h12v12"/></symbol>
+    <symbol id="i-laptop" viewBox="0 0 32 32"><path d="M7 6h18v16H7zM3 26h26l-4-4H7l-4 4ZM13 26h6"/></symbol>
+    <symbol id="i-server" viewBox="0 0 32 32"><rect x="5" y="4" width="22" height="10" rx="2"/><rect x="5" y="18" width="22" height="10" rx="2"/><path d="M10 9h1m5 0h6M10 23h1m5 0h6"/></symbol>
+    <symbol id="i-cloud" viewBox="0 0 32 32"><path d="M9 25a7 7 0 0 1-1-14 8.5 8.5 0 0 1 16-2 8 8 0 0 1 0 16H9Z M12 18l4-4 4 4M16 14v9"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H5v18h14V8l-5-5Zm0 0v5h5M8 12h8m-8 4h6"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V4H4v12h4"/></symbol>
+  </defs></svg>
+
+  <header class="site-header">
+    <div class="shell nav-wrap">
+      <a class="brand" href="/" aria-label="Hybridbox 首页"><span class="brand-symbol"><svg aria-hidden="true"><use href="#i-cube"/></svg></span><span>hybrid<span class="brand-light">box</span><span class="brand-dot">_</span></span></a>
+      <span class="nav-version">a home for your agents</span>
+      <button class="menu-button" aria-label="展开导航" aria-expanded="false" aria-controls="navigation"><span></span><span></span></button>
+      <nav id="navigation" aria-label="主要导航"><a href="#workflow-demo">工作流演示</a><a href="#scenarios">应用场景</a><a href="#approach">系统架构</a><a href="#scope">支持范围</a><a href="#start">设备评估</a><a class="nav-cta" href="/login?next=%2Fconsole%2F">登录 <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a></nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="shell hero-inner">
+        <div class="hero-copy">
+          <p class="hero-label"><span class="pixel-spark" aria-hidden="true">✳</span> YOUR COMPUTE, CONNECTED.</p>
+          <h1 id="hero-title">你的机器，<br><span>Agent 的主场。</span></h1>
+          <p class="hero-description">把 Mac、Linux 与云主机，连成一个工作空间。<br>从已验证的 Mac 开发环境开始，让下一次工作从这里继续。</p>
+          <div class="hero-actions"><a class="button button-primary" href="/login?next=%2Fconsole%2F">进入工作空间 <svg class="icon"><use href="#i-arrow"/></svg></a><a class="button button-outline" href="#workflow-demo">了解工作流 <span aria-hidden="true">↓</span></a></div>
+          <p class="stage-note">企业 SSO 登录 <span aria-hidden="true">·</span> Mac 开发环境已开放体验</p>
+        </div>
+        <figure class="hero-landscape"><picture><source media="(max-width: 680px)" srcset="hybrid-landscape-mobile.svg" width="390" height="180"><img src="hybrid-landscape.svg" width="1120" height="310" alt="桌面 Mac、团队 Linux 机架与云端主机，通过统一入口连接到 Sandbox 工作环境。"></picture><figcaption><span>本地的自由。</span><span>团队的算力。</span><span>云端的空间。</span></figcaption><p class="landscape-note">Mac 已实测 · Linux / 云节点待验收 · 非实时节点目录 <a href="#approach">查看当前架构 ↗</a></p></figure>
+      </div>
+      <div class="shell hero-bottom"><span>BRING YOUR OWN COMPUTE</span><p>一个入口，连接你已有的投入。</p><a href="#workflow-demo" aria-label="向下查看工作流演示">往下探索 ↓</a></div>
+    </section>
+
+    <section id="scenarios" class="scenario-section" aria-labelledby="scenario-title">
+      <div class="shell">
+        <div class="scenario-heading"><div><p class="eyebrow">01 — BUILT FOR YOUR APPLICATIONS</p><h2 id="scenario-title">同一个底座，<br>装下不同的工作。</h2></div><p>写代码、操作电脑、运行 Agent。<br>应用自由选择，环境与数据有序衔接。</p></div>
+        <div class="scenario-tabs" role="tablist" aria-label="应用场景">
+          <button role="tab" id="tab-research" aria-controls="scenario-panel" aria-selected="true" data-scenario="research"><span>01</span> Coding <small>策略研究 / 代码研发</small></button>
+          <button role="tab" id="tab-team" aria-controls="scenario-panel" aria-selected="false" tabindex="-1" data-scenario="team"><span>02</span> Computer Use <small>运维 / 通用操作</small></button>
+          <button role="tab" id="tab-agent" aria-controls="scenario-panel" aria-selected="false" tabindex="-1" data-scenario="agent"><span>03</span> Agent Runtime <small>通用 Agent / 协作</small></button>
+        </div>
+        <div class="scenario-content" id="scenario-panel" role="tabpanel" aria-labelledby="tab-research" tabindex="0">
+          <div class="scenario-copy">
+            <span id="scenario-kicker" class="scenario-kicker">CODING / RESEARCH</span>
+            <h3 id="scenario-headline">打开熟悉的工具，<br>继续手里的研究。</h3>
+            <p id="scenario-description">从浏览器 IDE 到研究 Notebook，让代码、数据与运行环境在一个独立工作空间里就位。</p>
+            <ul id="scenario-points"><li>选择熟悉的开发与研究工具</li><li>版本代码与临时工作区分开管理</li><li>数据与凭证沿用团队的访问策略</li></ul>
+            <a href="#start" class="scenario-link">评估这个场景如何接入 <svg class="icon"><use href="#i-arrow"/></svg></a>
+          </div>
+          <figure id="scenario-architecture" class="architecture-diagram" aria-label="场景参考架构"></figure>
+        </div>
+        <p class="scenario-disclosure">Coding 展示当前 Mac 工作空间；桌面与通用 Agent 图分别标明后续集成和自行安装的边界。<a href="#approach">查看完整系统架构 ↗</a></p>
+      </div>
+    </section>
+
+    <section id="workflow-demo" class="workflow-section workflow-current shell section-space" aria-labelledby="workflow-title">
+      <div class="section-heading"><div><p class="eyebrow">02 — YOUR FIRST WORKSPACE</p><h2 id="workflow-title">从登录，到下一次继续工作。</h2></div><p>跟着现在的控制台走一遍：创建 Mac VM，打开终端，找到文件，再验证数据留得下来。</p></div>
+      <div class="workbench"><div class="workbench-bar"><div class="workbench-path"><svg class="icon" aria-hidden="true"><use href="#i-cube"/></svg><strong>Hybridbox</strong><i>/</i><span>控制台操作导览</span></div><span class="preview-badge">交互示意 · 不操作实际资源</span></div>
+        <div class="demo-tabs" role="tablist" aria-label="工作流步骤">
+          <button id="step-0" role="tab" aria-selected="true" aria-controls="demo-stage-0" data-step="0"><span>01</span>SSO 登录</button>
+          <button id="step-1" role="tab" aria-selected="false" aria-controls="demo-stage-1" tabindex="-1" data-step="1"><span>02</span>创建 Mac VM</button>
+          <button id="step-2" role="tab" aria-selected="false" aria-controls="demo-stage-2" tabindex="-1" data-step="2"><span>03</span>交互终端</button>
+          <button id="step-3" role="tab" aria-selected="false" aria-controls="demo-stage-3" tabindex="-1" data-step="3"><span>04</span>文件浏览</button>
+          <button id="step-4" role="tab" aria-selected="false" aria-controls="demo-stage-4" tabindex="-1" data-step="4"><span>05</span>JuiceFS 持久化</button>
+        </div>
+        <div class="demo-body"><div class="demo-main">
+          <section id="demo-stage-0" class="demo-stage" role="tabpanel" aria-labelledby="step-0" tabindex="0">
+            <p class="panel-kicker">IDENTITY / 使用企业账号</p><h3>先登录，再进入你的工作空间。</h3><p class="panel-description">从独立登录页前往企业 SSO，认证后返回控制台。节点与操作权限跟随你的项目角色。</p>
+            <div class="tour-login"><span class="tour-login-mark">H ↗</span><small>HYBRIDBOX</small><h4>登录工作空间</h4><p>使用企业账号，进入你的开发环境。</p><a class="button button-primary" href="/login?next=%2Fconsole%2F">使用企业 SSO 登录 <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a><span>前往已配置的身份提供方</span></div>
+            <div class="tour-stage-footer"><span>先了解流程，也可以直接登录体验。</span><button type="button" class="tour-link" data-demo-step="1">继续查看创建步骤 →</button></div>
+          </section>
+          <section id="demo-stage-1" class="demo-stage" role="tabpanel" aria-labelledby="step-1" tabindex="0" hidden>
+            <p class="panel-kicker">CREATE / 选择已纳管的 Mac</p><h3>创建实例，就是准备一台工作电脑。</h3><p class="panel-description">在实例列表点击「创建实例」，填写名称并选择可用节点。当前演示规格与实际控制台一致。</p>
+            <div class="tour-create"><div class="tour-window-heading"><strong>创建 Mac VM</strong><span>表单示意</span></div><div class="tour-form-body"><div class="tour-field"><small>实例名称</small><div>my-sandbox</div></div><div class="tour-field"><small>计算节点</small><div>Mac Node <span>Mac VZ / ARM64</span></div></div><div class="tour-resources"><div><strong>2</strong><span>vCPU</span></div><div><strong>2 GiB</strong><span>内存</span></div><div><strong>1 GiB</strong><span>工作盘</span></div></div><p class="tour-note">新建实例默认不挂载 JuiceFS。已有挂载的实例，可在「存储」中检查并体验持久化。</p><div class="tour-form-actions"><span>创建请求提交后，等待实例就绪。</span><button type="button" class="button button-primary" data-demo-step="2">创建并启动 <small>· 查看示意</small></button></div></div></div>
+          </section>
+          <section id="demo-stage-2" class="demo-stage" role="tabpanel" aria-labelledby="step-2" tabindex="0" hidden>
+            <p class="panel-kicker">TERMINAL / 进入实例</p><h3>打开终端，留下第一份工作文件。</h3><p class="panel-description">打开实例详情，选择「打开终端」再「连接终端」。支持粘贴、光标与 Ctrl-C；收起面板会保留当前会话。</p>
+            <div class="tour-instance-bar"><strong>my-sandbox</strong><span>运行中 · 就绪示意</span><span class="tour-tab-label">概览 / 终端</span></div>
+            <div class="tour-terminal"><div class="tour-terminal-bar"><span>终端 <small>命令与输出示例</small></span><button id="copy-command" type="button" aria-label="复制终端示例命令"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg>复制命令</button></div><pre><span class="tour-comment"># 在持久工作盘写入文件</span>
+<span class="tour-prompt">$</span> printf 'Hello Hybridbox\n' &gt; /workspace/hello.txt
+<span class="tour-prompt">$</span> cat /workspace/hello.txt
+<span class="tour-output">Hello Hybridbox</span>
+<span class="tour-prompt">$</span> <span class="tour-cursor" aria-hidden="true">▏</span></pre><div class="tour-terminal-foot">Ctrl-C 中断 · 支持粘贴 · 每次会话最长 5 分钟，可重新连接</div></div>
+            <div class="tour-stage-footer"><span>桌面端可拖动分隔线调宽终端。</span><button type="button" class="tour-link" data-demo-step="3">去文件页找 hello.txt →</button></div>
+          </section>
+          <section id="demo-stage-3" class="demo-stage" role="tabpanel" aria-labelledby="step-3" tabindex="0" hidden>
+            <p class="panel-kicker">FILES / 查看刚才的产物</p><h3>终端写入的文件，在这里找到。</h3><p class="panel-description">在实例详情打开「文件」→「工作文件」，刷新目录后点击 hello.txt。浏览器提供只读预览，修改文件仍使用终端。</p>
+            <div class="tour-instance-bar"><strong>my-sandbox</strong><span class="tour-tab-label">概览 / <b>文件</b> / 存储 / 活动</span></div>
+            <div class="tour-files"><div class="tour-file-toolbar"><strong>工作文件</strong><span>数据目录</span><code>/workspace</code></div><div class="tour-file-row tour-file-head"><span>名称</span><span>大小</span></div><button id="demo-file-open" type="button" class="tour-file-row" aria-expanded="false" aria-controls="demo-file-preview"><span><svg class="icon" aria-hidden="true"><use href="#i-file"/></svg>hello.txt</span><span>22 B <i aria-hidden="true">↗</i></span></button><section id="demo-file-preview" class="tour-file-preview" aria-label="hello.txt 示例内容" hidden><div><strong>hello.txt <small>只读预览</small></strong><button id="demo-file-close" type="button" aria-label="关闭文件预览">×</button></div><pre>Hello Hybridbox</pre></section><p class="tour-file-hint">点击文件查看示例内容 · 此处不读取实际 VM</p></div>
+            <div class="tour-stage-footer"><span>工作文件与数据目录分别浏览。</span><button type="button" class="tour-link" data-demo-step="4">继续查看持久化 →</button></div>
+          </section>
+          <section id="demo-stage-4" class="demo-stage" role="tabpanel" aria-labelledby="step-4" tabindex="0" hidden>
+            <p class="panel-kicker">PERSISTENCE / 停下来，还能继续</p><h3>工作盘留下文件，JuiceFS 留下数据。</h3><p class="panel-description">my-sandbox 的 /workspace 会在正常停止、启动后保留。体验 JuiceFS 时，切换到<strong>已有挂载的 data-demo</strong>；新实例不会自动接上这个数据源。</p>
+            <div class="tour-instance-bar"><strong>data-demo</strong><span>预配置数据实例</span><span class="tour-tab-label">文件 / <b>存储</b></span></div>
+            <div class="tour-storage"><div><span class="tour-mount-tag">挂载状态示例</span><h4>工作盘</h4><code>/workspace</code><p>ext4 · 工作文件 · 同节点保留</p></div><div><span class="tour-mount-tag">挂载状态示例</span><h4>JuiceFS</h4><code>/data/demo</code><p>fuse.juicefs · 单机演示数据卷</p></div></div>
+            <ol class="tour-persist-steps"><li><strong>检查挂载并写入</strong><span>在「存储」点击「检查挂载」，确认可用后，在终端写入一个新的测试文件。</span></li><li><strong>正常停止，再启动</strong><span>等待实例真正停止，再启动并等待就绪；强制停止不能保证最后一次写入完整。</span></li><li><strong>重新连接，读取原文件</strong><span>核对同一路径的内容，并重新检查工作盘与 JuiceFS 的挂载状态。</span></li></ol>
+            <div class="tour-stage-footer"><button id="open-report" type="button" class="tour-link">查看实操检查清单 ↗</button><a class="button button-primary" href="/login?next=%2Fconsole%2F">进入控制台体验 →</a></div>
+          </section>
+        </div><aside class="demo-summary" aria-label="当前导览提示"><p class="summary-heading">这一步怎么做 <span>GUIDE</span></p><h4 id="demo-summary-title">企业身份进入</h4><p id="demo-summary-copy">使用企业账号进入工作空间。</p><div class="summary-item"><span class="summary-line">RUNTIME</span><strong>Mac · Lima / VZ</strong><small>当前已验证的运行环境</small></div><div class="summary-item"><span class="summary-line">WORKSPACE</span><strong>/workspace</strong><small>实例的持久工作盘</small></div><div class="summary-item"><span class="summary-line">DATA</span><strong>/data/demo</strong><small>仅预配置的 JuiceFS 实例</small></div><p class="tour-summary-foot">这里展示操作路径。真实实例状态、执行结果与挂载健康，请在登录后的控制台查看。</p></aside></div>
+        <div class="demo-controls"><div><span id="demo-progress">01 / 05</span><button id="demo-reset" class="reset-button" type="button">重新浏览 ↺</button></div><div class="step-controls"><button id="demo-prev" class="button button-quiet" type="button" disabled>上一步</button><button id="demo-next" class="button button-primary" type="button">下一步 →</button></div></div>
+      </div>
+      <p id="demo-announcement" class="sr-only" aria-live="polite">操作导览，步骤 1，共 5 步：SSO 登录。</p><p class="demo-disclosure"><span>CONSOLE WALKTHROUGH</span>按当前真实控制台整理的交互导览；页面不创建 VM、不执行命令。<a href="/login?next=%2Fconsole%2F">登录后实际体验 ↗</a></p>
+    </section>
+
+    <section id="approach" class="capabilities-section shell section-space" aria-labelledby="approach-title">
+      <div class="section-heading"><div><p class="eyebrow">03 — HOW IT WORKS TODAY</p><h2 id="approach-title">一个工作空间，<br>三条清楚的运行路径。</h2></div><p>登录与管理、终端连接、文件与数据。<br><span class="architecture-status">当前实现与云端目标 · 更新于 2026.10.25</span></p></div>
+      <figure id="platform-architecture" class="platform-architecture" aria-labelledby="platform-architecture-title">
+        <figcaption class="platform-caption"><strong id="platform-architecture-title">从企业账号，到你自己的计算节点。</strong><span>实线：已有本机验证 <i aria-hidden="true">/</i> 虚线：目标环境待验</span></figcaption>
+        <div class="platform-entry">
+          <div><span class="platform-step">01 / IDENTITY</span><strong>企业 SSO <small>OIDC</small></strong><p>独立登录页 · OIDC / PKCE</p></div>
+          <span class="platform-arrow" aria-hidden="true">→</span>
+          <div><span class="platform-step">02 / ACCESS</span><strong>Web 网关</strong><p>会话、项目角色与 CSRF 校验</p></div>
+          <span class="platform-arrow" aria-hidden="true">→</span>
+          <div><span class="platform-step">03 / WORKSPACE</span><strong>Web 控制台</strong><p>实例 · 交互终端 · 文件 · 挂载</p></div>
+        </div>
+        <div class="platform-junction"><span aria-hidden="true">↓</span> 控制台桥接复用 sbx 客户端；CLI 也可直接使用下方两条路径</div>
+        <div class="platform-paths">
+          <section class="platform-path" aria-label="控制路径"><span class="platform-step">CONTROL / 管理实例</span><h3>Go 控制面 <span>· 单控制进程</span></h3><p>身份与节点目录 · 期望状态 · 异步操作</p><div class="platform-route">节点主动连接 <span>↕ HTTPS / mTLS</span></div><small>登记、心跳、任务拉取与结果上报</small><div class="platform-db-target"><strong>控制面数据库</strong><span>SQLite · PostgreSQL · MySQL</span></div></section>
+          <section class="platform-path platform-path--connection" aria-label="交互路径"><span class="platform-step">CONNECT / 进入环境</span><h3>tailcat <span>· 授权服务连接</span></h3><p>客户端 → 加密直连 / relay → 节点 Agent</p><div class="platform-route">绑定用户、服务与实例 <span>↓ 私有 SSH</span></div><small>PTY 终端、文件浏览与挂载检查</small></section>
+        </div>
+        <p class="platform-flow-note">浏览器不直接加入 tailcat；由服务端桥接建立连接。控制面不转发终端内容。</p>
+        <div class="platform-nodes" aria-label="节点运行时与验证状态">
+          <section class="platform-node platform-node--verified"><div class="platform-node-heading"><svg class="device-icon" aria-hidden="true"><use href="#i-laptop"/></svg><span class="platform-state">本机已实测</span></div><h3>Apple 芯片 Mac</h3><p>节点 Agent</p><div class="platform-runtime"><strong>Lima / VZ</strong><span>Apple 原生虚拟化 · ARM64 guest</span></div><small>独立 Linux VM · guest 外网络约束</small></section>
+          <section class="platform-node platform-node--pending"><div class="platform-node-heading"><svg class="device-icon" aria-hidden="true"><use href="#i-server"/></svg><span class="platform-state">真实 KVM 待验收</span></div><h3>本地 Linux</h3><p>节点 Agent</p><div class="platform-runtime"><strong>Firecracker / KVM</strong><span>jailer · TAP / namespace</span></div><small>适配器已实现 · 构建与契约测试通过</small></section>
+          <section class="platform-node platform-node--pending"><div class="platform-node-heading"><svg class="device-icon" aria-hidden="true"><use href="#i-cloud"/></svg><span class="platform-state">云节点待验收</span></div><h3>已有云主机</h3><p>同一节点 Agent</p><div class="platform-runtime"><strong>Firecracker / KVM</strong><span>需要云规格提供可用 KVM</span></div><small>纳管已有机器 · 自动购机与扩容后续建设</small></section>
+        </div>
+        <div class="platform-junction"><span aria-hidden="true">↓</span> 每个 Sandbox 独立运行，计算与工作文件留在选定节点</div>
+        <div class="platform-storage" aria-label="guest 内的磁盘与数据路径">
+          <div><span class="platform-step">SYSTEM / 系统盘</span><strong>系统与依赖环境</strong><p>每实例独立可写盘<br>正常停止 / 启动保留；尚非快照服务</p></div>
+          <div><span class="platform-step">WORKSPACE / 工作盘</span><strong>/workspace</strong><p>代码、配置与工作文件<br>同节点持久保留；删除计算默认留盘</p></div>
+          <div><span class="platform-step">DATA / 数据挂载</span><strong>JuiceFS / FUSE</strong><p>Linux guest 内挂载到 /data<br>连接元数据与数据存储，不经控制面搬运</p></div>
+        </div>
+        <div class="platform-evidence"><strong>如何验证部署？</strong><p>先在单节点核对登录、终端和工作盘读写。使用共享存储时，单独验证挂载、权限与重启恢复。跨节点连接和 Linux KVM 需要在目标环境中验证。</p></div>
+      </figure>
+      <div class="architecture-notes">
+        <details class="capability-boundary"><summary>服务互联与数据访问的边界 <span>+</span></summary><p>tailcat 当前提供已登记服务的授权连接，授权过期或撤销后关闭连接，不等同于完整 VPC。双 VM 与 relay 已在本机验证，不能据此认定跨地域网络通过。每个 guest 单独运行 JuiceFS 客户端；严格隔离模式经受控通道连接允许的存储端点，Mac 宿主无需 macFUSE。</p></details>
+        <details id="architecture-roadmap" class="architecture-roadmap"><summary><span><small>NEXT / 后续能力</small>快照、桌面与更大规模的协作</span><span class="roadmap-toggle" aria-hidden="true">+</span></summary><div class="roadmap-grid"><div><strong>Snapshot / 环境恢复</strong><p>停机一致性、身份重建和制品兼容性仍在方案阶段；持久工作盘不等于快照。</p></div><div><strong>Computer Use / 浏览器桌面</strong><p>noVNC、人工接管、浏览器 profile 与外部审计尚未集成。</p></div><div><strong>统一出口 / 凭证代理</strong><p>固定公网 IP、Vault 和 Git / LLM 凭证自动注入属于后续建设。</p></div><div><strong>调度 / Agent 协作</strong><p>任务队列、云扩容、A2A / ANP 适配与跨节点共享记忆尚未实现。</p></div></div></details>
+      </div>
+      <div class="technology-note"><span>RUN ON YOUR COMPUTE</span><p>统一身份 <b>/</b> 明确的运行节点 <b>/</b> 独立的工作与数据路径</p><a href="#scope">查看当前支持范围 ↗</a></div>
+    </section>
+
+    <section id="scope" class="scope-section shell" aria-labelledby="scope-title"><div class="scope-intro"><p class="eyebrow">04 — AVAILABLE TODAY / NEXT</p><h2 id="scope-title">现在就能开始。<br>下一步，连接更多。</h2><p>企业开发控制台已经接入真实后端。先体验已验证的 Mac 工作环境，再按节点能力逐步接入更多算力。</p><a class="scenario-link" href="/login?next=%2Fconsole%2F">使用企业 SSO 进入 <svg class="icon"><use href="#i-arrow"/></svg></a></div><div class="scope-roadmap"><article class="scope-current"><div class="scope-status"><span class="orange-dot"></span> 当前可体验 · 本机实测</div><h3>真实的 Mac VM 工作空间</h3><p>企业 SSO 与角色权限 · 节点目录<br>Mac VZ 创建 / 启停 · 交互终端 · 文件浏览<br>持久工作盘 · JuiceFS 单机测试卷与挂载状态</p><p class="scope-caveat">公司共享数据尚未接入；本机验证不代表跨地域验收。</p></article><article><div class="scope-status"><span class="hollow-dot"></span> 后续探索</div><h3>扩展节点，再拓展工作方式</h3><p>Linux Firecracker 已有适配代码，真实 KVM 与三节点验收待完成。<br>Snapshot 与浏览器桌面正在调研；统一出口、自动调度和云端扩容尚未开放。</p></article></div></section>
+
+    <section id="start" class="start-section" aria-labelledby="start-title"><div class="shell start-inner"><div class="start-copy"><p class="eyebrow">YOUR NEXT STEP</p><h2 id="start-title">你的设备，<br>可以从哪一步接入？</h2><p>选择已有设备和主要场景，查看适用方向与接入条件。需要技术评估时，再展开详细检查项。</p><div class="start-signature">BRING YOUR COMPUTE.<br><em>KEEP YOUR WORK.</em></div></div><form id="readiness-form" class="readiness-form"><div class="form-heading"><span>COMPATIBILITY BRIEF</span><span>本地评估</span></div><fieldset><legend><span>01</span> 你已经有哪些设备？</legend><div class="checkbox-options"><label><input type="checkbox" name="nodes" value="mac" checked><span><svg class="icon"><use href="#i-laptop"/></svg> Apple 芯片 Mac</span></label><label><input type="checkbox" name="nodes" value="linux"><span><svg class="icon"><use href="#i-server"/></svg> 本地 Linux</span></label><label><input type="checkbox" name="nodes" value="cloud"><span><svg class="icon"><use href="#i-cloud"/></svg> 已有云主机</span></label></div><p id="nodes-error" class="form-error" hidden>请至少选择一种节点。</p></fieldset><label class="select-label" for="use-case"><span>02</span> 你最想先解决哪类工作？</label><select id="use-case" name="useCase"><option value="research">Coding · 策略研究 / 代码研发</option><option value="team">Computer Use · 运维 / 通用操作</option><option value="agent">Agent Runtime · 通用 Agent</option></select><button class="button button-primary" type="submit">查看我的接入建议 <svg class="icon"><use href="#i-arrow"/></svg></button><p class="privacy-note">在浏览器内生成 · 不上传信息 · 不登记真实设备</p></form></div></section>
+
+    <section id="faq" class="faq-section shell section-space" aria-labelledby="faq-title"><div><p class="eyebrow">A FEW GOOD QUESTIONS</p><h2 id="faq-title">你可能还想知道。</h2><p class="faq-aside">运行位置、数据路径、支持范围。<br>这些决定它是否适合你。</p></div><div class="faq-list">
+      <details><summary>我需要把代码和数据迁到某家云吗？<span>+</span></summary><p>设计目标是沿用你拥有或租用的计算节点。代码仍可由 Git 管理，数据可以接入已有 JuiceFS。不同节点能否使用数据，取决于网络与权限；这不意味着所有数据天然不会跨网传输。</p></details>
+      <details><summary>我的 Mac 和云主机都能接入吗？<span>+</span></summary><p>Apple 芯片 Mac 的真实创建、启停与持久化流程已验证，使用 Lima 的 VZ 后端运行 Linux VM。Linux Firecracker 已有适配代码，仍需真实 KVM 节点验收。云主机需要实际满足虚拟化条件，并非任意云实例都适用。ARM64 与 x86_64 使用对应环境构建。</p></details>
+      <details><summary>停止环境后，文件和依赖会保留吗？<span>+</span></summary><p>已验证 Mac VM 正常停止、重启后保留系统盘和工作盘，以及 JuiceFS 单机测试卷中的文件。公司共享数据仍需另行接入与验证。跨机器恢复和内存快照是另外的能力，首版不承诺无缝迁移运行中的进程。</p></details>
+      <details><summary>团队访问权限如何管理？<span>+</span></summary><p>控制台已接入企业 OIDC 单点登录，使用角色和资源权限校验；节点使用独立设备身份。首版面向同一项目内可信研发负载；生产级强多租户隔离、自动注入 Git/API 业务凭证属于后续验证与建设范围。</p></details>
+      <details><summary>现在可以下载或试用吗？<span>+</span></summary><p>公司成员可以通过 <a href="/login?next=%2Fconsole%2F">企业 SSO 登录控制台</a>，体验真实 Mac VM、交互终端、文件浏览与 JuiceFS 挂载状态。首页五步导览展示当前控制台的操作路径，不创建实例或执行命令；尚未提供公开自助下载版本。</p></details>
+      <details><summary>如何接入远程算力？<span>+</span></summary><p>管理员先登记节点并配置受信的镜像和运行时。使用外部服务时，需要在控制面注册对应的提供方。</p></details>
+    </div></section>
+  </main>
+  <footer class="site-footer shell"><a class="brand" href="#"><span class="brand-symbol"><svg aria-hidden="true"><use href="#i-cube"/></svg></span><span>hybrid<span class="brand-light">box</span><span class="brand-dot">_</span></span></a><p>YOUR MACHINES. YOUR DATA. YOUR AGENTS.</p><div><span>独立探索项目 · 2026</span><a href="/login?next=%2Fconsole%2F">进入工作空间 ↗</a><a href="#main">回到顶部 ↑</a></div></footer>
+
+  <dialog id="checklist-dialog" aria-labelledby="checklist-title"><div class="dialog-header"><span class="eyebrow">YOUR COMPUTE / CONNECTION BRIEF</span><button id="close-dialog" aria-label="关闭接入建议">×</button></div><h2 id="checklist-title">你的接入建议</h2><p class="dialog-intro">先选一个适合的场景，再进入技术验证。</p><div id="checklist-content"></div><div class="dialog-actions"><button class="button button-primary" id="download-checklist">下载详细清单 <span>↓</span></button><button class="button button-outline" id="copy-checklist">复制文字</button></div><p class="dialog-note">这是接入前的评估清单，不代表所选设备已通过兼容性验证。</p></dialog>
+  <dialog id="report-dialog" aria-labelledby="report-title"><div class="dialog-header"><span class="eyebrow">PERSISTENCE / HANDS-ON CHECKLIST</span><button id="close-report" aria-label="关闭持久化检查清单">×</button></div><h2 id="report-title">实操持久化检查清单</h2><p class="dialog-intro">这是一份操作指引，不是执行结果。本页没有创建实例、写入文件或重启 VM。</p><dl class="report-manifest"><div><dt>企业登录</dt><dd>独立登录页 → 企业 SSO → 控制台</dd></div><div><dt>创建实例</dt><dd>my-sandbox · Mac VZ · 2 vCPU / 2 GiB / 1 GiB 工作盘</dd></div><div><dt>工作文件</dt><dd>终端写入 /workspace/hello.txt，再到「文件」只读预览</dd></div><div><dt>JuiceFS</dt><dd>新建实例不自动挂载；切换到预配置 data-demo 的 /data/demo</dd></div><div><dt>持久化核对</dt><dd>检查挂载 → 写入新测试文件 → 正常停止 / 启动 → 读取原路径并核对内容</dd></div></dl><p class="report-note">清单中的 JuiceFS 检查会先确认挂载，再创建独立测试文件。记录路径后再重启；当前 JuiceFS 使用单机演示卷，尚不是公司共享样本数据。</p><button class="button button-primary" id="download-report">下载实操清单 <span>↓</span></button></dialog>
+  <div id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

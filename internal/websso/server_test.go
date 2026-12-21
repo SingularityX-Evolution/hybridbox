@@ -1,0 +1,585 @@
+package websso
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/go-jose/go-jose/v4"
+)
+
+type fixture struct {
+	t                   *testing.T
+	s                   *Server
+	issuer              *httptest.Server
+	signer              jose.Signer
+	mu                  sync.Mutex
+	claims              map[string]any
+	nonce, challenge    string
+	tokens              map[string]string
+	revoked             map[string]bool
+	closed              []string
+	forwarded           http.Header
+	controlStatus       int
+	controlCalls        int
+	controlRole         string
+	sandboxAccessStatus int
+	sandboxUseDenied    bool
+	accessCalls         int
+}
+
+func setup(t *testing.T) *fixture {
+	t.Helper()
+	f := &fixture{t: t, tokens: map[string]string{}, revoked: map[string]bool{}}
+	key, e := rsa.GenerateKey(rand.Reader, 2048)
+	if e != nil {
+		t.Fatal(e)
+	}
+	f.signer, e = jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: key}, (&jose.SignerOptions{}).WithHeader("kid", "test"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	f.issuer = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			respond(w, 200, map[string]any{"issuer": f.issuer.URL, "authorization_endpoint": f.issuer.URL + "/authorize", "token_endpoint": f.issuer.URL + "/token", "jwks_uri": f.issuer.URL + "/jwks", "id_token_signing_alg_values_supported": []string{"RS256"}})
+		case "/jwks":
+			respond(w, 200, jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &key.PublicKey, KeyID: "test", Algorithm: "RS256", Use: "sig"}}})
+		case "/token":
+			_ = r.ParseForm()
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			sum := sha256.Sum256([]byte(r.Form.Get("code_verifier")))
+			if base64.RawURLEncoding.EncodeToString(sum[:]) != f.challenge {
+				respond(w, 400, map[string]string{"error": "invalid_grant"})
+				return
+			}
+			claims := map[string]any{"iss": f.issuer.URL, "aud": "client", "sub": r.Form.Get("code"), "exp": time.Now().Add(time.Hour).Unix(), "iat": time.Now().Unix(), "nonce": f.nonce}
+			for k, v := range f.claims {
+				claims[k] = v
+			}
+			b, _ := json.Marshal(claims)
+			signed, _ := f.signer.Sign(b)
+			token, _ := signed.CompactSerialize()
+			f.tokens[token] = r.Form.Get("code")
+			respond(w, 200, map[string]any{"access_token": "unused", "token_type": "Bearer", "id_token": token})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(f.issuer.Close)
+	control := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if strings.HasPrefix(r.URL.Path, "/v1/sandboxes/") && strings.HasSuffix(r.URL.Path, "/access") {
+			f.accessCalls++
+		} else {
+			f.controlCalls++
+		}
+		if f.controlStatus != 0 {
+			w.WriteHeader(f.controlStatus)
+			return
+		}
+		sub := f.tokens[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")]
+		if sub == "" || f.revoked[sub] {
+			w.WriteHeader(403)
+			return
+		}
+		role := f.controlRole
+		if role == "" {
+			role = "operator"
+		}
+		if strings.HasPrefix(r.URL.Path, "/v1/sandboxes/") && strings.HasSuffix(r.URL.Path, "/access") {
+			if f.sandboxAccessStatus != 0 {
+				w.WriteHeader(f.sandboxAccessStatus)
+				return
+			}
+			respond(w, 200, map[string]bool{"view": true, "use": !f.sandboxUseDenied && role != "viewer", "manage": !f.sandboxUseDenied && role != "viewer", "share": role == "owner", "delete": role == "owner"})
+			return
+		}
+		respond(w, 200, Identity{sub, role, "test-project"})
+	}))
+	t.Cleanup(control.Close)
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	_ = os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: control.Certificate().Raw}), 0600)
+	bridge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if r.URL.Path == "/internal/session/close" {
+			f.closed = append(f.closed, r.Header.Get("X-Sbx-Session"))
+			w.WriteHeader(204)
+			return
+		}
+		f.forwarded = r.Header.Clone()
+		respond(w, 200, map[string]bool{"ok": true})
+	}))
+	t.Cleanup(bridge.Close)
+	cfg := Config{PublicOrigin: "https://sandbox.example:9443", Issuer: f.issuer.URL, ClientID: "client", ClientSecret: "secret", Upstream: bridge.URL, BridgeKey: strings.Repeat("k", 32), ControlURL: control.URL, ControlCAFile: ca}
+	f.s, e = newServer(context.Background(), cfg, f.issuer.Client())
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(f.s.Close)
+	return f
+}
+func (f *fixture) request(method, path string, cookie *http.Cookie, headers map[string]string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, f.s.cfg.PublicOrigin+path, nil)
+	if cookie != nil {
+		r.AddCookie(cookie)
+	}
+	for k, v := range headers {
+		r.Header.Set(k, v)
+	}
+	w := httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	return w
+}
+func findCookie(w *httptest.ResponseRecorder, name string) *http.Cookie {
+	for _, c := range w.Result().Cookies() {
+		if c.Name == name {
+			return c
+		}
+	}
+	return nil
+}
+func (f *fixture) begin() (url.Values, *http.Cookie) {
+	return f.beginAt("/auth/login")
+}
+func (f *fixture) beginAt(path string) (url.Values, *http.Cookie) {
+	w := f.request("GET", path, nil, nil)
+	if w.Code != 302 {
+		f.t.Fatalf("login: %d %s", w.Code, w.Body.String())
+	}
+	u, _ := url.Parse(w.Header().Get("Location"))
+	q := u.Query()
+	if q.Get("code_challenge_method") != "S256" || q.Get("nonce") == "" {
+		f.t.Fatal("missing PKCE/nonce")
+	}
+	f.mu.Lock()
+	f.nonce = q.Get("nonce")
+	f.challenge = q.Get("code_challenge")
+	f.mu.Unlock()
+	return q, findCookie(w, transactionCookie)
+}
+
+func expectLoginError(t *testing.T, w *httptest.ResponseRecorder, reason, next string) {
+	t.Helper()
+	u, err := url.Parse(w.Header().Get("Location"))
+	if w.Code != http.StatusSeeOther || err != nil || u.Path != "/login" || u.Query().Get("error") != reason || u.Query().Get("next") != next {
+		t.Fatalf("expected %s login error returning to %q: status=%d location=%q", reason, next, w.Code, w.Header().Get("Location"))
+	}
+	if c := findCookie(w, sessionCookie); c != nil && c.Value != "" {
+		t.Fatal("failed login created session")
+	}
+}
+func (f *fixture) login(sub string) (*http.Cookie, string) {
+	q, c := f.begin()
+	w := f.request("GET", "/auth/callback?state="+q.Get("state")+"&code="+sub, c, nil)
+	if w.Code != 303 || w.Header().Get("Location") != "/console/" {
+		f.t.Fatalf("callback: %d %s", w.Code, w.Body.String())
+	}
+	session := findCookie(w, sessionCookie)
+	if session == nil || !session.Secure || !session.HttpOnly || session.SameSite != http.SameSiteLaxMode {
+		f.t.Fatal("session cookie security")
+	}
+	w = f.request("GET", "/api/session", session, nil)
+	var got struct {
+		CSRF string   `json:"csrf"`
+		User Identity `json:"user"`
+	}
+	if json.Unmarshal(w.Body.Bytes(), &got) != nil || got.User.Subject != sub || got.CSRF == "" {
+		f.t.Fatalf("identity: %s", w.Body.String())
+	}
+	return session, got.CSRF
+}
+func TestLoginTwoUsersAndProxyIsolation(t *testing.T) {
+	f := setup(t)
+	alice, ac := f.login("alice")
+	bob, bc := f.login("bob")
+	if alice.Value == bob.Value || ac == bc {
+		t.Fatal("sessions not isolated")
+	}
+	for _, pair := range []struct {
+		c         *http.Cookie
+		csrf, sub string
+	}{{alice, ac, "alice"}, {bob, bc, "bob"}} {
+		w := f.request("POST", "/api/sandboxes", pair.c, map[string]string{"Origin": f.s.cfg.PublicOrigin, "X-CSRF-Token": pair.csrf, "Authorization": "Bearer attacker", "X-Sbx-Bridge-Key": "attacker", "X-Sbx-Session": "attacker", "X-Sbx-CSRF": "attacker", "X-Forwarded-User": "attacker"})
+		if w.Code != 200 {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		f.mu.Lock()
+		h := f.forwarded.Clone()
+		sub := f.tokens[strings.TrimPrefix(h.Get("Authorization"), "Bearer ")]
+		f.mu.Unlock()
+		if sub != pair.sub || h.Get("X-Sbx-Session") != pair.c.Value || h.Get("X-Sbx-CSRF") != pair.csrf || h.Get("X-Sbx-Bridge-Key") != f.s.cfg.BridgeKey || h.Get("X-Forwarded-User") != "" || h.Get("Cookie") != "" {
+			t.Fatal("untrusted proxy headers")
+		}
+	}
+}
+func TestCallbackBindingAndReplay(t *testing.T) {
+	f := setup(t)
+	q, c := f.begin()
+	path := "/auth/callback?state=" + q.Get("state") + "&code=alice"
+	expectLoginError(t, f.request("GET", path, nil, nil), "expired", "/console/")
+	expectLoginError(t, f.request("GET", path, &http.Cookie{Name: transactionCookie, Value: "wrong"}, nil), "expired", "/console/")
+	expectLoginError(t, f.request("GET", "/auth/callback?state=wrong&code=alice", c, nil), "expired", "/console/")
+	if w := f.request("GET", path, c, nil); w.Code != 303 || w.Header().Get("Location") != "/console/" {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	expectLoginError(t, f.request("GET", path, c, nil), "expired", "/console/")
+	q, c = f.begin()
+	f.s.mu.Lock()
+	tx := f.s.transactions[q.Get("state")]
+	tx.expires = time.Now().Add(-time.Second)
+	f.s.transactions[q.Get("state")] = tx
+	f.s.mu.Unlock()
+	expectLoginError(t, f.request("GET", "/auth/callback?state="+q.Get("state")+"&code=bob", c, nil), "expired", "/console/")
+}
+func TestRejectInvalidIDTokens(t *testing.T) {
+	f := setup(t)
+	for name, claims := range map[string]map[string]any{"nonce": {"nonce": "wrong"}, "issuer": {"iss": "https://wrong.example"}, "audience": {"aud": "wrong"}, "expiry": {"exp": time.Now().Add(-time.Hour).Unix()}, "subject": {"sub": ""}} {
+		t.Run(name, func(t *testing.T) {
+			f.mu.Lock()
+			f.claims = claims
+			f.mu.Unlock()
+			q, c := f.begin()
+			w := f.request("GET", "/auth/callback?state="+q.Get("state")+"&code=alice", c, nil)
+			expectLoginError(t, w, "failed", "/console/")
+			if findCookie(w, sessionCookie) != nil {
+				t.Fatal("invalid token created session")
+			}
+		})
+	}
+}
+func TestCSRFLogoutAndRevocation(t *testing.T) {
+	f := setup(t)
+	alice, csrf := f.login("alice")
+	for _, headers := range []map[string]string{nil, {"Origin": f.s.cfg.PublicOrigin}, {"X-CSRF-Token": csrf}, {"Origin": "https://evil.example", "X-CSRF-Token": csrf}, {"Origin": f.s.cfg.PublicOrigin, "X-CSRF-Token": "wrong"}} {
+		if w := f.request("POST", "/api/sandboxes", alice, headers); w.Code != 403 {
+			t.Fatal("CSRF", w.Code)
+		}
+	}
+	w := f.request("POST", "/auth/logout", alice, map[string]string{"Origin": f.s.cfg.PublicOrigin, "X-CSRF-Token": csrf})
+	if w.Code != 200 {
+		t.Fatal(w.Code)
+	}
+	if w = f.request("GET", "/api/state", alice, nil); w.Code != 401 {
+		t.Fatal("logged out session accepted")
+	}
+	f.mu.Lock()
+	if len(f.closed) != 1 || f.closed[0] != alice.Value {
+		t.Fatal("backend resources not closed")
+	}
+	f.mu.Unlock()
+	bob, _ := f.login("bob")
+	f.mu.Lock()
+	f.revoked["bob"] = true
+	f.mu.Unlock()
+	if w = f.request("GET", "/api/state", bob, nil); w.Code != 401 {
+		t.Fatal("revoked session accepted")
+	}
+	f.mu.Lock()
+	if len(f.closed) != 2 {
+		t.Fatal("revocation did not close backend")
+	}
+	f.mu.Unlock()
+}
+func TestAnonymousHostAndExpiry(t *testing.T) {
+	f := setup(t)
+	for _, path := range []string{"/api/state", "/api/session"} {
+		if w := f.request("GET", path, nil, nil); w.Code != 401 {
+			t.Fatal(path, w.Code)
+		}
+	}
+	if w := f.request("GET", "/auth/config", nil, nil); w.Code != 200 {
+		t.Fatal(w.Code)
+	}
+	if w := f.request("GET", "/internal/session/close", nil, nil); w.Code != 404 {
+		t.Fatal(w.Code)
+	}
+	r := httptest.NewRequest("GET", "https://evil.example/", nil)
+	w := httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	if w.Code != 403 {
+		t.Fatal("host accepted")
+	}
+	c, _ := f.login("alice")
+	f.s.mu.Lock()
+	f.s.sessions[c.Value].expires = time.Now().Add(-time.Second)
+	f.s.mu.Unlock()
+	if w = f.request("GET", "/api/state", c, nil); w.Code != 401 {
+		t.Fatal("expired session accepted")
+	}
+}
+func TestConfigPrivateAndValidation(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.json")
+	if e := os.WriteFile(p, []byte(`{"client_id":"test"}`), 0644); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := ReadConfig(p); e == nil {
+		t.Fatal("public secrets config accepted")
+	}
+	_ = os.Chmod(p, 0600)
+	if c, e := ReadConfig(p); e != nil || c.ClientID != "test" {
+		t.Fatal(c, e)
+	}
+	for _, raw := range []string{`{"unknown":1}`, `{} {}`} {
+		_ = os.WriteFile(p, []byte(raw), 0600)
+		if _, e := ReadConfig(p); e == nil {
+			t.Fatal("invalid config accepted")
+		}
+	}
+	for _, raw := range []string{"http://example.com", "https://user@example.com", "https://example.com/path", "https://example.com?x=1"} {
+		if _, e := originURL(raw, "https"); e == nil {
+			t.Fatal(fmt.Sprintf("accepted %s", raw))
+		}
+	}
+}
+
+func TestPKCEFailureAndBadSignature(t *testing.T) {
+	f := setup(t)
+	q, c := f.begin()
+	f.mu.Lock()
+	f.challenge = "wrong"
+	f.mu.Unlock()
+	expectLoginError(t, f.request("GET", "/auth/callback?state="+q.Get("state")+"&code=alice", c, nil), "failed", "/console/")
+	key, e := rsa.GenerateKey(rand.Reader, 2048)
+	if e != nil {
+		t.Fatal(e)
+	}
+	signer, e := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: key}, (&jose.SignerOptions{}).WithHeader("kid", "test"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	f.mu.Lock()
+	f.signer = signer
+	f.mu.Unlock()
+	q, c = f.begin()
+	expectLoginError(t, f.request("GET", "/auth/callback?state="+q.Get("state")+"&code=alice", c, nil), "failed", "/console/")
+}
+
+func TestTokenExpiryBoundsSessionAndPendingLoginCapacity(t *testing.T) {
+	f := setup(t)
+	f.mu.Lock()
+	f.claims = map[string]any{"exp": time.Now().Add(90 * time.Second).Unix()}
+	f.mu.Unlock()
+	c, _ := f.login("alice")
+	if c.MaxAge > 90 || c.MaxAge < 1 {
+		t.Fatal("session outlives ID token", c.MaxAge)
+	}
+	for i := 0; i < maxTransactions; i++ {
+		w := f.request("GET", "/auth/login", nil, nil)
+		if w.Code != 302 {
+			t.Fatal("premature transaction limit", i, w.Code)
+		}
+	}
+	expectLoginError(t, f.request("GET", "/auth/login", nil, nil), "unavailable", "/console/")
+}
+
+func TestCrossSitePortalNavigationIsNarrowlyAllowed(t *testing.T) {
+	f := setup(t)
+	navigation := map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
+	for path, status := range map[string]int{"/": 200, "/index.html": 200, "/login": 200, "/login/": 200, "/console/": 303, "/console?view=nodes": 303, "/auth/login": 302} {
+		if w := f.request("GET", path, nil, navigation); w.Code != status {
+			t.Fatalf("portal navigation %s: %d", path, w.Code)
+		}
+	}
+	for _, test := range []struct{ method, path, mode, dest string }{
+		{"GET", "/api/state", "navigate", "document"},
+		{"GET", "/api/session", "navigate", "document"},
+		{"GET", "/auth/config", "navigate", "document"},
+		{"GET", "/app.js", "navigate", "document"},
+		{"GET", "/", "navigate", "iframe"},
+		{"GET", "/auth/login", "no-cors", "image"},
+		{"GET", "/index.html", "cors", "empty"},
+		{"POST", "/", "navigate", "document"},
+		{"POST", "/auth/login", "navigate", "document"},
+		{"POST", "/auth/logout", "navigate", "document"},
+	} {
+		headers := map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": test.mode, "Sec-Fetch-Dest": test.dest}
+		if w := f.request(test.method, test.path, nil, headers); w.Code != 403 {
+			t.Fatalf("cross-site %s %s %s/%s: %d", test.method, test.path, test.mode, test.dest, w.Code)
+		}
+	}
+	// The callback exception still requires the cookie-bound OIDC transaction.
+	expectLoginError(t, f.request("GET", "/auth/callback?code=fake&state=fake", nil, navigation), "expired", "/console/")
+}
+
+func TestPublicProductAssetsAreAllowlisted(t *testing.T) {
+	f := setup(t)
+	for _, path := range []string{"/", "/login", "/login/", "/login?next=%2Fconsole%2F", "/login/styles.css", "/login/app.js", "/brand.css", "/console/app.js", "/console/vendor/xterm/xterm.js", "/favicon.svg", "/hybrid-landscape.svg"} {
+		if w := f.request("GET", path, nil, nil); w.Code != 200 {
+			t.Fatalf("public asset %s: %d", path, w.Code)
+		}
+	}
+	for _, path := range []string{"/login/config.json", "/login/index.html", "/login/../config.json", "/console/config.json", "/console/vendor/secret", "/vendor/../../private", "/lab.json"} {
+		if w := f.request("GET", path, nil, nil); w.Code != 404 {
+			t.Fatalf("unknown asset %s: %d", path, w.Code)
+		}
+	}
+	if w := f.request("GET", "/api/state", nil, nil); w.Code != 401 {
+		t.Fatal("API became public", w.Code)
+	}
+}
+
+func TestConsoleDocumentsRequireVerifiedSession(t *testing.T) {
+	f := setup(t)
+	for _, path := range []string{"/console", "/console/", "/console/index.html", "/console/?instance=sbx-demo&tab=files", "/console?view=nodes"} {
+		for _, method := range []string{"GET", "HEAD"} {
+			w := f.request(method, path, nil, nil)
+			u, err := url.Parse(w.Header().Get("Location"))
+			if w.Code != http.StatusSeeOther || err != nil || u.Path != "/login" || u.Query().Get("next") != path || u.Query().Get("error") != "" {
+				t.Fatalf("anonymous %s %s: %d %q", method, path, w.Code, w.Header().Get("Location"))
+			}
+		}
+	}
+	alice, _ := f.login("alice")
+	for _, path := range []string{"/", "/console", "/console/", "/console/index.html?instance=sbx-demo&tab=files"} {
+		if w := f.request("GET", path, alice, nil); w.Code != http.StatusOK {
+			t.Fatalf("verified session %s: %d", path, w.Code)
+		}
+	}
+	f.mu.Lock()
+	f.revoked["alice"] = true
+	f.mu.Unlock()
+	expectLoginError(t, f.request("GET", "/console/?tab=files", alice, nil), "denied", "/console/?tab=files")
+	if w := f.request("GET", "/api/session", alice, nil); w.Code != http.StatusUnauthorized || !strings.HasPrefix(w.Header().Get("Content-Type"), "application/json") {
+		t.Fatal("revoked API request must remain JSON", w.Code)
+	}
+}
+
+func TestSafeConsoleReturnDestinations(t *testing.T) {
+	for _, next := range []string{"/console", "/console/", "/console/index.html", "/console/?instance=sbx-demo&tab=files", "/console?view=nodes&q=hello%20world", "/console/?q=%E4%BD%A0%E5%A5%BD"} {
+		if got := safeNext(next); got != next {
+			t.Errorf("safe destination changed: %q -> %q", next, got)
+		}
+	}
+	for _, next := range []string{
+		"", "https://evil.example/console/", "//evil.example/console/", "\\\\evil.example\\console", "/\\evil.example", "console/", "/login", "/api/state", "/console/app.js",
+		"/console/../login", "/console/%2e%2e/login", "/console/%252e%252e/login", "/%63onsole/", "/console%2f", "/console//", "/console/#", "/console/#files", "/console/?q=\r\nLocation:evil",
+		"/console/?q=%0d%0a", "/console/?q=%250d%250a", "/console/?q=%5c", "/console/?q=%255c", "/console/?q=%C2%85", "/console/?q=%zz", "/console/?bad;query", "/console/?" + strings.Repeat("q", 2048),
+	} {
+		if got := safeNext(next); got != "/console/" {
+			t.Errorf("unsafe destination accepted: %q -> %q", next, got)
+		}
+	}
+}
+
+func TestOIDCReturnDestinationIsBoundToTransaction(t *testing.T) {
+	f := setup(t)
+	for _, test := range []struct{ query, want string }{
+		{url.Values{"next": {"/console/?instance=sbx-demo&tab=files"}}.Encode(), "/console/?instance=sbx-demo&tab=files"},
+		{url.Values{"next": {"/console/index.html?view=nodes"}}.Encode(), "/console/index.html?view=nodes"},
+		{url.Values{"next": {"//evil.example"}}.Encode(), "/console/"},
+		{url.Values{"next": {"/console/%2e%2e/login"}}.Encode(), "/console/"},
+		{url.Values{"next": {"/console/?q=%255c"}}.Encode(), "/console/"},
+		{"next=%2Fconsole%3Fview%3Dnodes&next=%2Fconsole%3Ftab%3Dfiles", "/console/"},
+	} {
+		q, c := f.beginAt("/auth/login?" + test.query)
+		f.s.mu.Lock()
+		tx := f.s.transactions[q.Get("state")]
+		f.s.mu.Unlock()
+		if tx.next != test.want {
+			t.Fatalf("transaction stored unsafe destination: %q", tx.next)
+		}
+		w := f.request("GET", "/auth/callback?state="+q.Get("state")+"&code=alice&next=https%3A%2F%2Fevil.example", c, nil)
+		if w.Code != http.StatusSeeOther || w.Header().Get("Location") != test.want || findCookie(w, sessionCookie) == nil {
+			t.Fatalf("callback destination: %d %q", w.Code, w.Header().Get("Location"))
+		}
+	}
+}
+
+func TestLoginPageUsesVerifiedIdentityAndSafeReturn(t *testing.T) {
+	f := setup(t)
+	alice, _ := f.login("alice")
+	for _, test := range []struct{ query, want string }{
+		{"", "/console/"},
+		{"?" + url.Values{"next": {"/console/?instance=sbx-demo&tab=files"}}.Encode(), "/console/?instance=sbx-demo&tab=files"},
+		{"?next=https%3A%2F%2Fevil.example", "/console/"},
+	} {
+		w := f.request("GET", "/login"+test.query, alice, nil)
+		if w.Code != http.StatusSeeOther || w.Header().Get("Location") != test.want {
+			t.Fatalf("login return: %d %q", w.Code, w.Header().Get("Location"))
+		}
+	}
+	f.mu.Lock()
+	f.controlStatus = http.StatusServiceUnavailable
+	f.mu.Unlock()
+	w := f.request("GET", "/login?next=%2Fconsole%3Fview%3Dnodes", alice, nil)
+	expectLoginError(t, w, "unavailable", "/console?view=nodes")
+	if retry := f.request("GET", w.Header().Get("Location"), alice, nil); retry.Code != http.StatusOK {
+		t.Fatal("identity outage caused a login redirect loop", retry.Code)
+	}
+	expectLoginError(t, f.request("GET", "/console?view=nodes", alice, nil), "unavailable", "/console?view=nodes")
+	if api := f.request("GET", "/api/session", alice, nil); api.Code != http.StatusServiceUnavailable || api.Header().Get("Location") != "" {
+		t.Fatal("API identity outage must remain JSON", api.Code)
+	}
+	f.mu.Lock()
+	f.controlStatus = 0
+	f.revoked["alice"] = true
+	f.mu.Unlock()
+	expectLoginError(t, f.request("GET", "/login/", alice, nil), "denied", "/console/")
+}
+
+func TestBrowserAuthFailuresRetainOnlyTrustedDestination(t *testing.T) {
+	f := setup(t)
+	next := "/console/?instance=sbx-demo&tab=files"
+	begin := func() (url.Values, *http.Cookie) {
+		return f.beginAt("/auth/login?" + url.Values{"next": {next}}.Encode())
+	}
+	q, c := begin()
+	f.s.mu.Lock()
+	tx := f.s.transactions[q.Get("state")]
+	tx.expires = time.Now().Add(-time.Second)
+	f.s.transactions[q.Get("state")] = tx
+	f.s.mu.Unlock()
+	expectLoginError(t, f.request("GET", "/auth/callback?state="+q.Get("state")+"&code=alice", c, nil), "expired", next)
+	q, c = begin()
+	expectLoginError(t, f.request("GET", "/auth/callback?state="+q.Get("state")+"&error=access_denied&error_description=private", c, nil), "denied", next)
+	q, c = begin()
+	expectLoginError(t, f.request("GET", "/auth/callback?state="+q.Get("state")+"&code=alice&code=bob", c, nil), "failed", next)
+	q, c = begin()
+	f.mu.Lock()
+	f.revoked["alice"] = true
+	f.mu.Unlock()
+	expectLoginError(t, f.request("GET", "/auth/callback?state="+q.Get("state")+"&code=alice", c, nil), "denied", next)
+	q, c = begin()
+	f.mu.Lock()
+	f.controlStatus = http.StatusServiceUnavailable
+	f.mu.Unlock()
+	expectLoginError(t, f.request("GET", "/auth/callback?state="+q.Get("state")+"&code=bob", c, nil), "unavailable", next)
+	expectLoginError(t, f.request("GET", "/auth/callback?state=unknown&next=https%3A%2F%2Fevil.example", nil, nil), "expired", "/console/")
+}
+
+func TestExpiredPageSessionReturnsToLoginWithoutAffectingPublicLanding(t *testing.T) {
+	f := setup(t)
+	alice, _ := f.login("alice")
+	f.s.mu.Lock()
+	f.s.sessions[alice.Value].expires = time.Now().Add(-time.Second)
+	f.s.mu.Unlock()
+	if w := f.request("GET", "/", alice, nil); w.Code != http.StatusOK {
+		t.Fatal("public landing requires login", w.Code)
+	}
+	w := f.request("GET", "/console?view=nodes", alice, nil)
+	expectLoginError(t, w, "expired", "/console?view=nodes")
+	if c := findCookie(w, sessionCookie); c == nil || c.MaxAge != -1 {
+		t.Fatal("expired browser cookie not cleared")
+	}
+	if retry := f.request("GET", w.Header().Get("Location"), nil, nil); retry.Code != http.StatusOK {
+		t.Fatal("expired login page unavailable", retry.Code)
+	}
+}

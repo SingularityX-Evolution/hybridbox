@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>sh.hybridbox.control</string>
+  <key>ProgramArguments</key><array>
+    <string>/ABS/PATH/releases/current/sbx</string>
+    <string>control</string><string>serve</string>
+    <string>--state</string><string>/ABS/PATH/control</string>
+    <string>--listen</string><string>127.0.0.1:8443</string>
+    <string>--issuer</string><string>https://identity.example.com</string>
+    <string>--client-id</string><string>sbx</string>
+    <string>--project</string><string>research</string>
+    <string>--members</string><string>replace-oidc-subject=owner</string>
+    <string>--tls-names</string><string>control.example.com</string>
+  </array>
+  <key>WorkingDirectory</key><string>/ABS/PATH/control</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>ExitTimeOut</key><integer>30</integer>
+  <key>Umask</key><integer>63</integer>
+  <key>StandardOutPath</key><string>/ABS/PATH/control/logs/control.out.log</string>
+  <key>StandardErrorPath</key><string>/ABS/PATH/control/logs/control.err.log</string>
+</dict></plist>

@@ -1,0 +1,20 @@
+/* Shared identity for the public site, login and workspace. No layout rules. */
+:root {
+  color-scheme: light;
+  --brand-bg: #f8f7f1;
+  --brand-panel: #f0f1e8;
+  --brand-panel-raised: #e7ebe0;
+  --brand-ink: #28332e;
+  --brand-muted: #667166;
+  --brand-dim: #778173;
+  --brand-line: #d5dacd;
+  --brand-accent: #d65c35;
+  --brand-accent-hover: #b84c2b;
+  --brand-sage: #557665;
+  --brand-primary: #273832;
+  --brand-primary-hover: #365043;
+  --brand-on-primary: #f8f7f1;
+  --brand-font: "Avenir Next", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --brand-mono: "SFMono-Regular", Menlo, Consolas, monospace;
+  --brand-radius: 3px;
+}

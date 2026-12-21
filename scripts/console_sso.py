@@ -1,0 +1,268 @@
+"""Enterprise bridge: trusted gateway headers, verified user tokens, isolated CLI sessions."""
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import ssl
+import stat
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+from urllib.parse import urlsplit
+
+from console import APIError, Console, sizing_cli_error
+from dev import Lab, ROOT, load, save
+
+SESSION = re.compile(r'^[A-Za-z0-9_-]{24,128}$')
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class UserLab(Lab):
+    def __init__(self, state, config):
+        super().__init__(state)
+        self.client_config = config
+
+    def cli(self, *args, stdin=None, json_output=True, timeout=600):
+        command = [str(ROOT / 'bin/sbx'), '--config', str(self.client_config)]
+        if json_output:
+            command += ['--json']
+        result = subprocess.run(command + list(args), input=stdin, text=True,
+                                capture_output=True, timeout=timeout)
+        if result.returncode:
+            # Do not echo stderr: external services may include token-bearing details.
+            if args[0] in ('create', 'resize', 'start'):
+                rejection = sizing_cli_error(result.stderr)
+                if rejection:
+                    raise rejection
+            if '(401 ' in result.stderr:
+                raise APIError(401, 'session_required', '企业登录已失效，请重新登录')
+            if '(403 ' in result.stderr:
+                raise APIError(403, 'forbidden', '当前企业身份无权执行此操作')
+            raise APIError(503, 'backend_unavailable', '控制面请求未完成，请检查操作记录')
+        return json.loads(result.stdout) if json_output else result.stdout
+
+
+class UserConsole(Console):
+    def __init__(self, manager, ident, token, csrf, user, expires):
+        super().__init__(manager.state)
+        self.manager, self.user, self.expires = manager, user, expires
+        self.token = token
+        self.csrf = csrf
+        self.lock = manager.resource_lock
+        self.closed = False
+        directory = manager.sessions_path / hashlib.sha256(ident.encode()).hexdigest()
+        directory.mkdir(mode=0o700)
+        self.config_path = directory / 'client.json'
+        cfg = manager.config
+        save(self.config_path, {'url': cfg['control_url'], 'ca_file': cfg['control_ca_file'],
+                               'token': token, 'issuer': cfg['issuer'], 'client_id': cfg['client_id'],
+                               'project': cfg['project']})
+        self.terminals.expired = lambda: self.closed or time.time() >= self.expires
+
+    def lab(self):
+        return UserLab(self.state, self.config_path)
+
+    def client_config(self, lab):
+        return self.config_path
+
+    def project_catalog(self, lab, catalog=None):
+        if catalog is None:
+            catalog = lab.cli('list') or []
+        # The control API authorizes every list and mutation with this user's token.
+        # Do not narrow an owner's project directory to the old demo manifest.
+        return [s for s in catalog if
+                (isinstance(s.get('access'), dict) and s['access'].get('view') is True)
+                or ('access' not in s and
+                    (self.user['role'] == 'owner' or s.get('owner') == self.user['subject']))]
+
+    def can_manage_limits(self):
+        return self.user['role'] == 'owner'
+
+    def require_write(self):
+        if self.user['role'] not in ('owner', 'operator'):
+            raise APIError(403, 'forbidden', '当前角色只有查看权限')
+
+    def create(self, body):
+        self.require_write()
+        return super().create(body)
+
+    def action(self, ident, action, body):
+        self.require_write()
+        return super().action(ident, action, body)
+
+    def guest_exec(self, ident, argv):
+        self.require_write()
+        return super().guest_exec(ident, argv)
+
+    def terminal(self, ident, body):
+        self.require_write()
+        return super().terminal(ident, body)
+
+    def snapshot(self):
+        result = super().snapshot()
+        result.update(project=self.user['project'], mode='sso-development')
+        result.pop('state_path', None)
+        return result
+
+    def validate_terminal(self, original):
+        if self.closed or time.time() >= self.expires:
+            raise APIError(401, 'session_required', '企业登录已过期')
+        user = self.manager.verify(self.token)
+        if user != self.user:
+            raise APIError(403, 'identity_changed', '企业身份权限已变化，请重新登录')
+        super().validate_terminal(original)
+
+    def shutdown(self):
+        self.closed = True
+        super().shutdown()
+        self.config_path.unlink(missing_ok=True)
+        self.config_path.parent.rmdir()
+
+
+class SSOConsole:
+    sso_mode = True
+
+    def __init__(self, state, config_file):
+        self.state = Path(state).resolve()
+        if not Lab(self.state).data:
+            raise RuntimeError('An enterprise laboratory manifest is required')
+        info = Path(config_file).lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_size > 65536:
+            raise ValueError('SSO configuration must be a private regular file (0600)')
+        self.config = load(config_file)
+        cfg = self.config
+        required = ('public_origin', 'bridge_key', 'control_url', 'control_ca_file', 'issuer', 'client_id', 'project')
+        if any(not isinstance(cfg.get(key), str) or not cfg[key] for key in required):
+            raise ValueError('Incomplete enterprise bridge configuration')
+        for key in ('public_origin', 'control_url'):
+            value = urlsplit(cfg[key])
+            if value.scheme != 'https' or not value.netloc or value.username or value.password or value.query or value.fragment or value.path:
+                raise ValueError(key + ' must be an HTTPS origin without a trailing slash')
+        if len(cfg['bridge_key']) < 32:
+            raise ValueError('Bridge key must contain at least 32 characters')
+        ttl = cfg.get('session_ttl_seconds', 3600)
+        if type(ttl) is not int or not 60 <= ttl <= 28800:
+            raise ValueError('Session lifetime must be 60–28800 seconds')
+        self.ttl = ttl
+        context = ssl.create_default_context(cafile=cfg['control_ca_file'])
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                        urllib.request.HTTPSHandler(context=context), NoRedirect())
+        self.sessions_path = self.state / 'console-sessions'
+        self.sessions_path.mkdir(mode=0o700, exist_ok=True)
+        if self.sessions_path.is_symlink() or self.sessions_path.stat().st_mode & 0o077:
+            raise ValueError('Console session directory must be private')
+        # No session survives a bridge restart; remove only our precisely named files.
+        for directory in self.sessions_path.iterdir():
+            if re.fullmatch(r'[a-f0-9]{64}', directory.name) and directory.is_dir() and not directory.is_symlink():
+                (directory / 'client.json').unlink(missing_ok=True)
+                if not any(directory.iterdir()):
+                    directory.rmdir()
+        self.sessions = {}
+        self.closed_ids = {}
+        self.lock = threading.RLock()
+        self.resource_lock = threading.RLock()
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self.sweep, daemon=True)
+        self.thread.start()
+
+    def bridge_identity(self, headers):
+        key, ident = headers.get('X-Sbx-Bridge-Key', ''), headers.get('X-Sbx-Session', '')
+        if not secrets.compare_digest(key, self.config['bridge_key']) or not SESSION.fullmatch(ident):
+            raise APIError(401, 'gateway_required', '需要可信企业登录网关')
+        return ident
+
+    def verify(self, token):
+        req = urllib.request.Request(self.config['control_url'] + '/v1/identity',
+                                     headers={'Authorization': 'Bearer ' + token})
+        try:
+            with self.opener.open(req, timeout=10) as response:
+                user = json.loads(response.read(16385))
+        except urllib.error.HTTPError as error:
+            code = error.code
+            error.close()
+            if code not in (401, 403):
+                raise APIError(503, 'identity_unavailable', '暂时无法验证企业身份，请稍后重试') from None
+            status = 403 if code == 403 else 401
+            raise APIError(status, 'session_required', '企业登录或项目权限已失效，请重新登录') from None
+        except (OSError, ValueError):
+            raise APIError(503, 'identity_unavailable', '暂时无法验证企业身份，请稍后重试') from None
+        if (not isinstance(user, dict) or not isinstance(user.get('subject'), str) or not user['subject']
+                or user.get('role') not in ('owner', 'operator', 'viewer')
+                or user.get('project') != self.config['project']):
+            raise APIError(403, 'identity_denied', '当前身份未加入此项目')
+        return {key: user[key] for key in ('subject', 'role', 'project')}
+
+    def authenticate(self, headers):
+        ident = self.bridge_identity(headers)
+        authorization, csrf = headers.get('Authorization', ''), headers.get('X-Sbx-CSRF', '')
+        if not authorization.startswith('Bearer ') or not SESSION.fullmatch(csrf):
+            self.close(ident)
+            raise APIError(401, 'session_required', '企业会话信息不完整')
+        token = authorization[7:]
+        if not token or len(token) > 16384:
+            self.close(ident)
+            raise APIError(401, 'session_required', '企业会话无效')
+        try:
+            user = self.verify(token)
+            # exp is read only after control has cryptographically verified this exact token.
+            payload = token.split('.')[1]
+            claims = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))
+            expires = claims['exp']
+            if type(expires) not in (int, float) or not time.time() < expires:
+                raise ValueError('expired')
+        except (IndexError, ValueError, KeyError, TypeError):
+            self.close(ident)
+            raise APIError(401, 'session_required', '企业登录已过期') from None
+        except APIError as error:
+            if error.status in (401, 403):
+                self.close(ident)
+            raise
+        with self.lock:
+            if ident in self.closed_ids:
+                raise APIError(401, 'session_closed', '企业会话已结束，请重新登录')
+            c = self.sessions.get(ident)
+            if c:
+                if c.closed or time.time() >= c.expires or c.user != user or not secrets.compare_digest(c.token, token) or not secrets.compare_digest(c.csrf, csrf):
+                    self.close(ident)
+                    raise APIError(401, 'session_changed', '企业会话已变化，请重新登录')
+                return c
+            if len(self.sessions) >= 128:
+                raise APIError(503, 'session_limit', '登录会话已达到上限')
+            c = UserConsole(self, ident, token, csrf, user, min(expires, time.time() + self.ttl))
+            self.sessions[ident] = c
+            return c
+
+    def close(self, ident):
+        with self.lock:
+            c = self.sessions.pop(ident, None)
+            self.closed_ids[ident] = time.time() + 28800
+        if c:
+            c.shutdown()
+
+    def close_request(self, headers):
+        self.close(self.bridge_identity(headers))
+
+    def sweep(self):
+        while not self.stopping.wait(2):
+            with self.lock:
+                expired = [ident for ident, c in self.sessions.items() if time.time() >= c.expires]
+                self.closed_ids = {ident: until for ident, until in self.closed_ids.items() if time.time() < until}
+            for ident in expired:
+                self.close(ident)
+
+    def shutdown(self):
+        self.stopping.set()
+        self.thread.join(timeout=3)
+        with self.lock:
+            ids = list(self.sessions)
+        for ident in ids:
+            self.close(ident)

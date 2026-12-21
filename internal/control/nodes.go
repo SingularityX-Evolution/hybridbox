@@ -1,0 +1,483 @@
+package control
+
+import (
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
+)
+
+func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error {
+	instance, epoch := leaseRequestProof(r)
+	lease, err := s.checkNodeLease(*a.node, instance, epoch)
+	if err != nil {
+		return err
+	}
+	objects, e := listKinds(s.store.db, "sandbox", "operation", "service", "link", "revoked-grant", "managed-process", "workload-credential")
+	if e != nil {
+		return e
+	}
+	sandboxes, e := decodeKind[protocol.Sandbox](objects, "sandbox")
+	if e != nil {
+		return e
+	}
+	ops, e := decodeKind[queuedOperation](objects, "operation")
+	if e != nil {
+		return e
+	}
+	services, e := decodeKind[protocol.Service](objects, "service")
+	if e != nil {
+		return e
+	}
+	links, e := decodeKind[protocol.Link](objects, "link")
+	if e != nil {
+		return e
+	}
+	revoked, e := decodeKind[string](objects, "revoked-grant")
+	if e != nil {
+		return e
+	}
+	revision, e := policyRevision(s.store.db)
+	if e != nil {
+		return e
+	}
+	out := protocol.Desired{Commands: []protocol.Command{}, Sandboxes: []protocol.Sandbox{}, Services: []protocol.Service{}, Links: []protocol.Link{}, RevokedGrants: revoked, PolicyRevision: revision, GrantPublicKey: s.publicKey()}
+	out.LeaseEpoch = lease.Epoch
+	byID := map[string]protocol.Sandbox{}
+	for _, b := range sandboxes {
+		if b.NodeID == a.node.ID {
+			out.Sandboxes = append(out.Sandboxes, b)
+			byID[b.ID] = b
+		}
+	}
+	for _, v := range services {
+		if _, ok := byID[v.SandboxID]; ok {
+			out.Services = append(out.Services, v)
+		}
+	}
+	for _, v := range links {
+		if _, ok := byID[v.SourceSandboxID]; ok {
+			out.Links = append(out.Links, v)
+		} else if _, ok := byID[v.TargetSandboxID]; ok {
+			out.Links = append(out.Links, v)
+		}
+	}
+	pending := []queuedOperation{}
+	for _, op := range ops {
+		b, ok := byID[op.SandboxID]
+		revision := b.Revision
+		if op.Deferred {
+			revision++
+		}
+		if op.NodeID == a.node.ID && (op.State == "pending" || op.State == "running" || op.State == "unknown") && ok && op.ExpectedRevision == revision {
+			pending = append(pending, op)
+		}
+	}
+	if len(pending) == 0 {
+		if err := s.addWorkloadCommands(&out, byID, objects); err != nil {
+			return err
+		}
+		write(w, 200, out)
+		return nil
+	}
+	e = s.tx(func(tx *storeTx) error {
+		changed := false
+		for _, queued := range pending {
+			op := queued.Operation
+			b := byID[op.SandboxID]
+			role, err := s.memberRoleFrom(tx, op.Actor)
+			if err != nil {
+				return err
+			}
+			access, err := s.sandboxAccess(tx, actor{subject: op.Actor, role: role}, b)
+			if err != nil {
+				return err
+			}
+			allowed := access.Manage
+			if op.Action == "delete-compute" {
+				allowed = access.Delete
+			}
+			if op.Action == "resize" {
+				allowed = access.Delete && !b.AccessRevoked && b.Project == s.cfg.Project && b.Desired == "stopped"
+				if op.State == "pending" {
+					if !allowed || b.Observed != "stopped" || sizingCapability(*a.node, b) == nil {
+						op.State, op.Error, op.UpdatedAt = "cancelled", "resize authorization, stopped state or node support changed", s.now()
+						if err := put(tx, "operation", op.ID, op); err != nil {
+							return err
+						}
+						continue
+					}
+					op.State, op.UpdatedAt = "running", s.now()
+					if err := put(tx, "operation", op.ID, op); err != nil {
+						return err
+					}
+				}
+				// A dispatched operation may already have committed locally.
+				// Recover its result without granting a new mutation after revocation.
+				if sizingCapability(*a.node, b) != nil {
+					out.Commands = append(out.Commands, protocol.Command{
+						Operation: op, Sandbox: b, ResizeRecoveryOnly: !allowed,
+					})
+				}
+				continue
+			}
+			customCreate := op.Action == "create" && (b.Runtime == "mac-vz" || b.Runtime == "linux-firecracker") && !b.Resources.Sizing().IsDefault()
+			if customCreate && sizingCapability(*a.node, b) == nil {
+				if op.State == "pending" {
+					op.State, op.Error, op.UpdatedAt = "cancelled", "target node no longer reports resource sizing support", s.now()
+					if err := put(tx, "operation", op.ID, op); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			if queued.Deferred {
+				// Only delegated start/stop may use a reserved next revision.
+				switch op.Action {
+				case "start":
+					allowed = allowed && b.Observed == "stopped"
+				case "stop", "force-stop":
+				default:
+					allowed = false
+				}
+			}
+			if !allowed || (b.AccessRevoked && (op.Action == "create" || op.Action == "start")) {
+				op.State = "cancelled"
+				op.Error = "operation actor is no longer authorized"
+				op.UpdatedAt = s.now()
+				if e := put(tx, "operation", op.ID, op); e != nil {
+					return e
+				}
+				continue
+			}
+			if queued.Deferred {
+				s.applyLifecycleAction(&b, op.Action)
+				if e := put(tx, "sandbox", b.ID, b); e != nil {
+					return e
+				}
+				if e := s.lifecycleEffects(tx, b, op.Action); e != nil {
+					return e
+				}
+				// Clear the marker in the same commit as the state change. A
+				// retry sends the same revision and never reissues credentials.
+				op.State, op.UpdatedAt = "running", s.now()
+				if e := put(tx, "operation", op.ID, op); e != nil {
+					return e
+				}
+				byID[b.ID] = b
+				changed = true
+			}
+			if customCreate && op.State == "pending" {
+				op.State, op.UpdatedAt = "running", s.now()
+				if err := put(tx, "operation", op.ID, op); err != nil {
+					return err
+				}
+			}
+			c := protocol.Command{Operation: op, Sandbox: b}
+			for _, m := range b.Mounts {
+				p, e := get[protocol.StorageProfile](tx, "storage", m.Dataset)
+				if e != nil {
+					return e
+				}
+				c.StorageProfiles = append(c.StorageProfiles, p)
+			}
+			out.Commands = append(out.Commands, c)
+		}
+		if changed {
+			for i, b := range out.Sandboxes {
+				out.Sandboxes[i] = byID[b.ID]
+			}
+			// Include this dispatch's grant revocations and workload changes
+			// in the same response, never a mixture of two snapshots.
+			updated, err := listKinds(tx, "revoked-grant", "managed-process", "workload-credential")
+			if err != nil {
+				return err
+			}
+			out.RevokedGrants, err = decodeKind[string](updated, "revoked-grant")
+			if err != nil {
+				return err
+			}
+			out.PolicyRevision, err = policyRevision(tx)
+			if err != nil {
+				return err
+			}
+			return s.addWorkloadCommands(&out, byID, updated)
+		}
+		return s.addWorkloadCommands(&out, byID, objects)
+	})
+	if e != nil {
+		return e
+	}
+	write(w, 200, out)
+	return nil
+}
+func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
+	var req protocol.Report
+	if e := read(r, &req); e != nil {
+		return e
+	}
+	lease, err := s.checkNodeLease(*a.node, req.InstanceID, strconv.FormatInt(req.LeaseEpoch, 10))
+	if err != nil {
+		return err
+	}
+	if len(req.Results) > 100 || len(req.Observations) > 1000 || len(req.Capabilities) > 16 {
+		return fail(400, "invalid_request", "report too large")
+	}
+	if len(req.Address) > 16384 || len(req.PeerKey) > 512 {
+		return fail(400, "invalid_request", "invalid transport identity")
+	}
+	n := *a.node
+	n.LastSeen = s.now()
+	if req.Status != nil {
+		if err := validateNodeStatus(*req.Status, n.Limits); err != nil {
+			return err
+		}
+		status := *req.Status
+		status.CheckedAt = s.now()
+		n.Status = &status
+	}
+	if req.Capabilities != nil {
+		for _, c := range req.Capabilities {
+			if err := validateTopology(c.Topology); err != nil {
+				return err
+			}
+			if c.ResourceLimits != nil {
+				if err := c.ResourceLimits.Validate(); err != nil {
+					return fail(400, "invalid_status", err.Error())
+				}
+			}
+		}
+		n.Capabilities = req.Capabilities
+	}
+	// Reports describe current transport availability. Empty address and peer
+	// explicitly clear a previous listener after a lifecycle-only restart.
+	n.Address = req.Address
+	n.PeerKey = req.PeerKey
+	if a.node.PeerKey != n.PeerKey || a.node.Address != n.Address {
+		n.AccessVerifiedAt, n.AccessLeaseEpoch = time.Time{}, 0
+	}
+	if req.Address != "" || req.PeerKey != "" {
+		if req.Address == "" || req.PeerKey == "" {
+			return fail(400, "invalid_request", "address and peer key must be reported together")
+		}
+		if err := transport.ValidateAddress(req.Address, req.PeerKey); err != nil {
+			return fail(400, "invalid_request", "transport address does not match peer identity")
+		}
+		n.Address = req.Address
+		n.PeerKey = req.PeerKey
+	}
+	e := s.tx(func(tx *storeTx) error {
+		if n.OwnerKind == "project" {
+			lease.ExpiresAt = s.now().Add(nodeLeaseTTL)
+			if err := put(tx, "node-lease", n.ID, lease); err != nil {
+				return err
+			}
+		}
+		appliedResults := map[string]bool{}
+		if a.node.PeerKey != "" && a.node.PeerKey != n.PeerKey {
+			grants, e := list[protocol.Grant](tx, "grant")
+			if e != nil {
+				return e
+			}
+			for _, g := range grants {
+				if (g.SourceNodeID == n.ID || g.TargetNodeID == n.ID) && s.now().Before(g.ExpiresAt) {
+					if e = put(tx, "revoked-grant", g.ID, g.ID); e != nil {
+						return e
+					}
+				}
+			}
+			if e = bumpPolicy(tx); e != nil {
+				return e
+			}
+		}
+		if e := put(tx, "node", n.ID, n); e != nil {
+			return e
+		}
+		for _, res := range req.Results {
+			op, e := get[protocol.Operation](tx, "operation", res.OperationID)
+			if e != nil || op.NodeID != n.ID {
+				return fail(403, "forbidden", "operation does not belong to node")
+			}
+			b, e := get[protocol.Sandbox](tx, "sandbox", op.SandboxID)
+			if e != nil {
+				return e
+			}
+			if b.NodeID != n.ID || res.Runtime.ID != b.ID {
+				return fail(403, "forbidden", "runtime does not match operation")
+			}
+			if op.ExpectedRevision != b.Revision {
+				continue
+			}
+			if op.State == "succeeded" || op.State == "failed" || op.State == "cancelled" {
+				continue
+			}
+			if res.State != "running" && res.State != "succeeded" && res.State != "failed" && res.State != "unknown" {
+				return fail(400, "invalid_request", "invalid operation result state")
+			}
+			if !validRuntime(res.Runtime) {
+				return fail(400, "invalid_request", "invalid runtime state")
+			}
+			if res.State == "succeeded" && !matchesDesired(b, res.Runtime) {
+				return fail(409, "state_conflict", "successful result does not satisfy desired lifecycle and readiness")
+			}
+			if op.Action == "resize" {
+				if op.State == "pending" || op.Resize == nil {
+					return fail(409, "state_conflict", "resize result requires a dispatched resource request")
+				}
+				if res.State == "succeeded" {
+					if res.Resized != *op.Resize {
+						return fail(409, "state_conflict", "node did not confirm the requested CPU and RAM")
+					}
+					b.Resources = op.Resize.Apply(b.Resources)
+				}
+			}
+			if b.Desired != "running" && (res.Runtime.State == "stopped" || res.Runtime.State == "deleted" || res.Runtime.State == "absent") {
+				if err := s.updateSandboxProcesses(tx, b.ID, "stopped", "SandboxUnavailable"); err != nil {
+					return err
+				}
+				if err := s.revokeWorkload(tx, b.ID, ""); err != nil {
+					return err
+				}
+			}
+			op.State = res.State
+			op.Error = res.Error
+			op.UpdatedAt = s.now()
+			applyRuntime(&b, res.Runtime)
+			b.UpdatedAt = s.now()
+			if e = put(tx, "operation", op.ID, op); e != nil {
+				return e
+			}
+			if e = put(tx, "sandbox", b.ID, b); e != nil {
+				return e
+			}
+			appliedResults[b.ID] = true
+			if e = s.audit(tx, n.ID, "operation."+res.State, op.ID); e != nil {
+				return e
+			}
+		}
+		for _, obs := range req.Observations {
+			b, e := get[protocol.Sandbox](tx, "sandbox", obs.SandboxID)
+			if e != nil || b.NodeID != n.ID || obs.Runtime.ID != b.ID {
+				return fail(403, "forbidden", "observation does not belong to node")
+			}
+			if obs.Generation != b.Generation || obs.Revision != b.Revision {
+				continue
+			}
+			// A result can race an older observation from the same command
+			// revision. The applied result is authoritative for this report.
+			if appliedResults[b.ID] {
+				continue
+			}
+			if !validRuntime(obs.Runtime) {
+				return fail(400, "invalid_request", "invalid runtime observation")
+			}
+			if b.Observed == "deleted" {
+				continue
+			}
+			if !b.AccessRevoked && b.BootID != "" && obs.Runtime.BootID != "" && b.BootID != obs.Runtime.BootID && obs.Runtime.State == "running" {
+				if b.Reason != "UnexpectedGuestRestart" {
+					if e = s.revokeWorkload(tx, b.ID, ""); e != nil {
+						return e
+					}
+					if e = s.updateSandboxProcesses(tx, b.ID, "stopped", "UnexpectedGuestRestart"); e != nil {
+						return e
+					}
+					grants, e := list[protocol.Grant](tx, "grant")
+					if e != nil {
+						return e
+					}
+					for _, g := range grants {
+						if (g.SourceSandboxID == b.ID || g.TargetSandboxID == b.ID) && s.now().Before(g.ExpiresAt) {
+							if e = put(tx, "revoked-grant", g.ID, g.ID); e != nil {
+								return e
+							}
+						}
+					}
+					if e = bumpPolicy(tx); e != nil {
+						return e
+					}
+					if e = s.audit(tx, n.ID, "sandbox.unexpected-restart", b.ID); e != nil {
+						return e
+					}
+				}
+				b.Readiness = "degraded"
+				b.Reason = "UnexpectedGuestRestart"
+				b.UpdatedAt = s.now()
+				if e = put(tx, "sandbox", b.ID, b); e != nil {
+					return e
+				}
+				continue
+			}
+			if (obs.Runtime.State == "stopped" || obs.Runtime.State == "absent" || obs.Runtime.State == "deleted") && (b.Observed == "running" || b.Desired != "running") && b.Observed != obs.Runtime.State {
+				if e = s.revokeWorkload(tx, b.ID, ""); e != nil {
+					return e
+				}
+				if e = s.updateSandboxProcesses(tx, b.ID, "stopped", "SandboxUnavailable"); e != nil {
+					return e
+				}
+			}
+			if e = s.applyWorkloadObservation(tx, b, obs); e != nil {
+				return e
+			}
+			applyRuntime(&b, obs.Runtime)
+			if b.Desired != "running" {
+				b.Readiness = "notready"
+			}
+			b.UpdatedAt = s.now()
+			if e = put(tx, "sandbox", b.ID, b); e != nil {
+				return e
+			}
+		}
+		return nil
+	})
+	if e != nil {
+		return e
+	}
+	write(w, 200, map[string]bool{"accepted": true})
+	return nil
+}
+func validRuntime(v protocol.RuntimeState) bool {
+	switch v.State {
+	case "absent", "provisioning", "starting", "running", "stopping", "stopped", "deleting", "deleted", "failed", "unknown":
+		return !v.Ready || (v.State == "running" && v.BootID != "")
+	default:
+		return false
+	}
+}
+func matchesDesired(b protocol.Sandbox, v protocol.RuntimeState) bool {
+	switch b.Desired {
+	case "running":
+		return v.State == "running" && v.Ready && v.BootID != ""
+	case "stopped":
+		return v.State == "stopped" && !v.Ready
+	case "deleted":
+		return v.State == "deleted" && !v.Ready
+	}
+	return false
+}
+func applyRuntime(b *protocol.Sandbox, v protocol.RuntimeState) {
+	b.Observed = v.State
+	b.Reason = v.Reason
+	if v.Ready {
+		b.Readiness = "ready"
+	} else if v.State == "running" {
+		b.Readiness = "degraded"
+	} else {
+		b.Readiness = "notready"
+	}
+	if v.BootID != "" {
+		b.BootID = v.BootID
+	}
+	if v.Unclean {
+		b.Reason = "UncleanShutdown: " + v.Reason
+	}
+	if b.AccessRevoked {
+		b.Readiness = "notready"
+		b.Reason = "AccessRevoked"
+		if v.Reason == "StorageCleanupIncomplete" {
+			b.Reason = v.Reason
+		}
+	}
+}

@@ -1,0 +1,578 @@
+// Package control implements the persistent single-project MVP control plane.
+package control
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"crypto/x509"
+	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/oidcnet"
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/coreos/go-oidc/v3/oidc"
+)
+
+type Config struct {
+	StateDir, Issuer, ClientID, Project  string
+	OIDCConnectAddress                   string
+	DatabaseConfigFile                   string
+	Members                              map[string]string
+	TrustedLab                           bool
+	WorkloadTTLSeconds                   int
+	WorkloadTrustDomain, WorkloadCACN    string
+	WorkloadURNPrefix, WorkloadKeyPrefix string
+	ServerNames                          []string
+	RemoteProvider                       string
+	RemoteFactories                      map[string]RemoteProviderFactory
+}
+type Server struct {
+	cfg                Config
+	store              *store
+	verifier           *oidc.IDTokenVerifier
+	mu                 contextMutex
+	identityPolicy     identityPolicy
+	now                func() time.Time
+	ca                 *x509.Certificate
+	caKey, grantKey    ed25519.PrivateKey
+	caPEM              []byte
+	workload           workloadPKI
+	onboardingWindow   time.Time
+	onboardingRequests int
+	remote             RemoteProvider
+	remoteInFlight     map[string]bool
+}
+type actor struct {
+	subject, role string
+	node          *protocol.Node
+}
+type apiError struct {
+	status    int
+	code, msg string
+}
+
+func (e *apiError) Error() string             { return e.msg }
+func fail(status int, code, msg string) error { return &apiError{status, code, msg} }
+func New(cfg Config) (*Server, error) {
+	return newServer(context.Background(), cfg, false)
+}
+
+// recovery requires an already initialized database; it may not adopt an empty
+// database after a connection outage. No failed request is passed to this path.
+func newServer(parent context.Context, cfg Config, recovery bool) (*Server, error) {
+	if err := parent.Err(); err != nil {
+		return nil, err
+	}
+	if cfg.StateDir == "" || cfg.Issuer == "" || cfg.ClientID == "" || !protocol.ValidID(cfg.Project) {
+		return nil, fmt.Errorf("state directory, issuer, client ID and valid project are required")
+	}
+	if cfg.WorkloadTTLSeconds < 0 || cfg.WorkloadTTLSeconds > protocol.MaxWorkloadTTLSeconds {
+		return nil, fmt.Errorf("workload TTL must be within 1–3600 seconds")
+	}
+	if err := cfg.configureWorkloadPKI(); err != nil {
+		return nil, err
+	}
+	remote, err := configuredRemote(cfg)
+	if err != nil {
+		return nil, err
+	}
+	remoteRetained := false
+	defer func() {
+		if remote != nil && !remoteRetained {
+			remote.Close()
+		}
+	}()
+	issuer, err := url.Parse(cfg.Issuer)
+	if err != nil || issuer.Host == "" || issuer.User != nil || issuer.RawQuery != "" || issuer.Fragment != "" {
+		return nil, fmt.Errorf("invalid OIDC issuer URL")
+	}
+	ip := net.ParseIP(issuer.Hostname())
+	loopback := issuer.Hostname() == "localhost" || (ip != nil && ip.IsLoopback())
+	if issuer.Scheme != "https" && !(issuer.Scheme == "http" && loopback) {
+		return nil, fmt.Errorf("OIDC issuer must use HTTPS (HTTP allowed only for loopback)")
+	}
+	members := make(map[string]string, len(cfg.Members))
+	for sub, role := range cfg.Members {
+		if sub == "" || (role != "owner" && role != "operator" && role != "viewer") {
+			return nil, fmt.Errorf("invalid project membership")
+		}
+		members[sub] = role
+	}
+	cfg.Members = members
+	var validate func(*storeDB) error
+	if recovery {
+		validate = func(db *storeDB) error { return validateRecoveryStore(db, cfg) }
+	}
+	st, e := openConfiguredStoreChecked(parent, cfg.StateDir, cfg.DatabaseConfigFile, validate)
+	if e != nil {
+		return nil, e
+	}
+	if e = st.verifyIdentityFiles(cfg.StateDir, false); e != nil {
+		_ = st.close()
+		return nil, e
+	}
+	if e = st.bindIdentity(cfg); e != nil {
+		_ = st.close()
+		return nil, e
+	}
+	if e = bindRemoteProvider(st, remote); e != nil {
+		_ = st.close()
+		return nil, e
+	}
+	s := &Server{cfg: cfg, store: st, now: time.Now, remote: remote, remoteInFlight: map[string]bool{}}
+	if e = s.loadKeys(); e != nil {
+		_ = st.close()
+		return nil, e
+	}
+	if e = s.loadWorkloadPKI(); e != nil {
+		_ = st.close()
+		return nil, e
+	}
+	if e = s.bindWorkloadPKI(); e != nil {
+		_ = st.close()
+		return nil, e
+	}
+	if e = st.verifyIdentityFiles(cfg.StateDir, true); e != nil {
+		_ = st.close()
+		return nil, e
+	}
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
+	if cfg.OIDCConnectAddress != "" {
+		client, err := oidcnet.NewClient(cfg.Issuer, cfg.OIDCConnectAddress)
+		if err != nil {
+			_ = st.close()
+			return nil, err
+		}
+		ctx = oidc.ClientContext(ctx, client)
+	}
+	provider, e := oidc.NewProvider(ctx, cfg.Issuer)
+	if e != nil {
+		_ = st.close()
+		return nil, fmt.Errorf("OIDC discovery: %w", e)
+	}
+	// The provider's remote keyset outlives startup's discovery timeout.
+	s.verifier = provider.Verifier(&oidc.Config{ClientID: cfg.ClientID, SupportedSigningAlgs: []string{"RS256", "ES256", "EdDSA"}})
+	if err := parent.Err(); err != nil {
+		_ = st.close()
+		return nil, err
+	}
+	if err := s.startIdentityPolicy(parent); err != nil {
+		_ = st.close()
+		return nil, fmt.Errorf("initialize membership policy: %w", err)
+	}
+	remoteRetained = true
+	return s, nil
+}
+func (s *Server) Close() error {
+	s.identityPolicy.closed.Store(true)
+	s.identityPolicy.invalidate()
+	s.stopIdentityPolicyRefresh()
+	if s.remote != nil {
+		s.remote.Close()
+	}
+	return s.store.close()
+}
+func (s *Server) Handler() http.Handler { return http.HandlerFunc(s.serve) }
+func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if r.URL.Path == "/healthz" && r.Method == http.MethodGet {
+		if s.store.db.cloud() {
+			// Serialize local writer checks, but never hold the business mutex
+			// while the separate health connection dials or exchanges packets.
+			if err := s.store.db.Health(r.Context(), &s.mu); err != nil {
+				write(w, 503, map[string]string{"status": "database_unavailable"})
+				return
+			}
+		}
+		write(w, 200, map[string]string{"status": "ok"})
+		return
+	}
+	if r.Method == http.MethodGet && (r.URL.Path == "/v1/pki/workload-ca" || r.URL.Path == "/v1/pki/revocations") {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if err := s.pki(w, r); err != nil {
+			writeError(w, err)
+		}
+		return
+	}
+	if r.Body != http.NoBody {
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	}
+	var a actor
+	var e error
+	// Validate bearer signatures without the database mutex: JWKS fetches may block.
+	public := (r.URL.Path == "/v1/nodes/enroll" && r.Method == http.MethodPost) || publicBootstrapPath(r.URL.Path, r.Method)
+	if !public {
+		a, e = s.authenticate(r)
+		if e != nil {
+			writeError(w, e)
+			return
+		}
+	}
+	// Token verification above still runs for every call. Membership identity
+	// reads do not wait behind inventory/report transactions or query cloud SQL.
+	if a.node == nil && r.URL.Path == "/v1/identity" && r.Method == http.MethodGet {
+		if e = s.authorizePolicyIdentity(&a); e != nil {
+			writeError(w, e)
+			return
+		}
+		_ = s.route(w, r, a)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/v1/remote/") {
+		s.serveRemote(w, r, a)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r.Context().Err() != nil {
+		return
+	}
+	if publicBootstrapPath(r.URL.Path, r.Method) {
+		if s.now().Sub(s.onboardingWindow) >= time.Second || s.onboardingWindow.IsZero() {
+			s.onboardingWindow, s.onboardingRequests = s.now(), 0
+		}
+		s.onboardingRequests++
+		if s.onboardingRequests > 40 {
+			w.Header().Set("Retry-After", "1")
+			writeError(w, fail(429, "rate_limited", "pairing request rate exceeded"))
+			return
+		}
+	}
+	if !public {
+		if e = s.authorizeIdentity(&a); e != nil {
+			writeError(w, e)
+			return
+		}
+	}
+	e = s.route(w, r, a)
+	if e != nil {
+		writeError(w, e)
+	}
+}
+func (s *Server) authenticate(r *http.Request) (actor, error) {
+	token := r.Header.Get("Authorization")
+	if token != "" {
+		if !strings.HasPrefix(token, "Bearer ") || len(token) > 16384 {
+			return actor{}, fail(401, "unauthorized", "valid bearer token required")
+		}
+		id, e := s.verifier.Verify(r.Context(), strings.TrimPrefix(token, "Bearer "))
+		if e != nil {
+			return actor{}, fail(401, "unauthorized", "token verification failed")
+		}
+		if id.Subject == "" {
+			return actor{}, fail(401, "unauthorized", "token subject missing")
+		}
+		return actor{subject: id.Subject}, nil
+	}
+	if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+		leaf := r.TLS.PeerCertificates[0]
+		roots := x509.NewCertPool()
+		roots.AddCert(s.ca)
+		inter := x509.NewCertPool()
+		for _, c := range r.TLS.PeerCertificates[1:] {
+			inter.AddCert(c)
+		}
+		if _, e := leaf.Verify(x509.VerifyOptions{Roots: roots, Intermediates: inter, CurrentTime: s.now(), KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); e != nil {
+			return actor{}, fail(401, "unauthorized", "device certificate verification failed")
+		}
+		if !protocol.ValidID(leaf.Subject.CommonName) {
+			return actor{}, fail(401, "unauthorized", "invalid device identity")
+		}
+		return actor{subject: leaf.Subject.CommonName, node: &protocol.Node{ID: leaf.Subject.CommonName}}, nil
+	}
+	return actor{}, fail(401, "unauthorized", "authentication required")
+}
+func (s *Server) authorizeIdentity(a *actor) error {
+	if a.node != nil {
+		n, e := get[protocol.Node](s.store.db, "node", a.node.ID)
+		if e != nil && !errors.Is(e, sql.ErrNoRows) {
+			return databaseUnavailable()
+		}
+		if e != nil || n.Revoked || n.Project != s.cfg.Project {
+			return fail(403, "forbidden", "device unavailable")
+		}
+		if e := s.nodeEligible(n); e != nil {
+			return e
+		}
+		a.node = &n
+		return nil
+	}
+	role, e := s.memberRole(a.subject)
+	if e != nil {
+		return e
+	}
+	a.role = role
+	if a.role == "" {
+		return fail(403, "forbidden", "project membership required")
+	}
+	return nil
+}
+func databaseUnavailable() error {
+	return fail(http.StatusServiceUnavailable, "database_unavailable", "control database is temporarily unavailable")
+}
+
+func (s *Server) memberRole(subject string) (string, error) {
+	return s.memberRoleFrom(s.store.db, subject)
+}
+
+func (s *Server) memberRoleFrom(q querier, subject string) (string, error) {
+	role := s.cfg.Members[subject]
+	if role == "" {
+		return "", nil
+	}
+	var revoked bool
+	e := q.QueryRow("SELECT 1 FROM objects WHERE kind='revoked-member' AND id=$1", subject).Scan(&revoked)
+	if e == nil {
+		return "", nil
+	}
+	if !errors.Is(e, sql.ErrNoRows) {
+		return "", databaseUnavailable()
+	}
+	return role, nil
+}
+func (s *Server) route(w http.ResponseWriter, r *http.Request, a actor) error {
+	path := r.URL.Path
+	if path == "/v1/relay-admission" && r.Method == http.MethodPost {
+		return s.relayAdmission(w, r)
+	}
+	if path == "/v1/nodes/enroll" && r.Method == "POST" {
+		return s.enroll(w, r)
+	}
+	if id, action, ok := enrollmentPath(path); ok {
+		if r.Method == http.MethodPost && action == "claims" {
+			return s.claimEnrollment(w, r, id)
+		}
+		if r.Method == http.MethodPost && action == "exchange" {
+			return s.exchangeEnrollment(w, r, id)
+		}
+		return s.enrollmentSession(w, r, a, id, action)
+	}
+	if a.node != nil {
+		switch {
+		case path == "/v1/nodes/self" && r.Method == "GET":
+			write(w, 200, publicNode(*a.node))
+			return nil
+		case path == "/v1/nodes/self/setup" && r.Method == "POST":
+			return s.nodeSetup(w, r, a)
+		case path == "/v1/nodes/self/lease" && r.Method == "POST":
+			return s.acquireNodeLease(w, r, a)
+		case path == "/v1/nodes/self/certificate/renew" && r.Method == "POST":
+			return s.renewDevice(w, r, a)
+		case path == "/v1/nodes/self/commands" && r.Method == "GET":
+			return s.commands(w, r, a)
+		case path == "/v1/nodes/self/reports" && r.Method == "POST":
+			return s.report(w, r, a)
+		case path == "/v1/connections" && r.Method == "POST":
+			return s.connection(w, r, a)
+		default:
+			return fail(403, "forbidden", "endpoint requires user identity")
+		}
+	}
+	if relative, ok := strings.CutPrefix(path, "/v1/sandboxes/"); ok {
+		parts := strings.Split(relative, "/")
+		if len(parts) >= 2 && parts[1] == "processes" {
+			return s.processRoute(w, r, a, parts)
+		}
+		if len(parts) == 2 && parts[1] == "credentials" && r.Method == http.MethodPost {
+			return s.rotateWorkload(w, r, a, parts[0])
+		}
+	}
+	if id, action, ok := sandboxSharingPath(path); ok {
+		return s.sharing(w, r, a, id, action)
+	}
+	if id, ok := connectionRenewalPath(path); ok {
+		if r.Method != http.MethodPost {
+			return fail(405, "method", "unsupported method")
+		}
+		return s.renewConnection(w, r, a, id)
+	}
+	switch {
+	case path == "/v1/members" && r.Method == "GET":
+		return s.members(w)
+	case path == "/v1/identity" && r.Method == "GET":
+		write(w, 200, map[string]string{"subject": a.subject, "role": a.role, "project": s.cfg.Project})
+		return nil
+	case path == "/v1/catalog" && r.Method == "GET":
+		return s.catalog(w, r, a)
+	case path == "/v1/enrollments" && r.Method == "POST":
+		return s.createEnrollment(w, r, a)
+	case path == "/v1/enrollment-sessions" && r.Method == "POST":
+		return s.createEnrollmentSession(w, r, a)
+	case strings.HasPrefix(path, "/v1/nodes/") && r.Method == "POST":
+		return s.nodeAdminAction(w, r, a)
+	case strings.HasPrefix(path, "/v1/nodes/") && r.Method == "GET":
+		id := strings.TrimPrefix(path, "/v1/nodes/")
+		n, err := get[protocol.Node](s.store.db, "node", id)
+		if errors.Is(err, sql.ErrNoRows) || !protocol.ValidID(id) {
+			return fail(404, "not_found", "node not found")
+		}
+		if err != nil {
+			return databaseUnavailable()
+		}
+		write(w, 200, publicNode(n))
+		return nil
+	case path == "/v1/nodes" && r.Method == "GET":
+		v, e := list[protocol.Node](s.store.db, "node")
+		if e != nil {
+			return e
+		}
+		for i := range v {
+			v[i] = publicNode(v[i])
+		}
+		write(w, 200, v)
+		return nil
+	case path == "/v1/sandboxes" && r.Method == "GET":
+		objects, err := listKinds(s.store.db, "sandbox", "sandbox-shares", "revoked-member")
+		if err != nil {
+			return err
+		}
+		out, _, err := s.sandboxInventory(a, objects)
+		if err != nil {
+			return err
+		}
+		write(w, 200, out)
+		return nil
+	case path == "/v1/sandboxes" && r.Method == "POST":
+		return s.createSandbox(w, r, a)
+	case strings.HasPrefix(path, "/v1/sandboxes/") && strings.HasSuffix(path, "/actions") && r.Method == "POST":
+		id := strings.TrimSuffix(strings.TrimPrefix(path, "/v1/sandboxes/"), "/actions")
+		return s.action(w, r, a, id)
+	case strings.HasPrefix(path, "/v1/operations/") && r.Method == "GET":
+		op, e := get[protocol.Operation](s.store.db, "operation", strings.TrimPrefix(path, "/v1/operations/"))
+		if errors.Is(e, sql.ErrNoRows) {
+			return fail(404, "not_found", "operation not found")
+		}
+		if e != nil {
+			return databaseUnavailable()
+		}
+		visible, e := s.operationVisible(s.store.db, a, op)
+		if e != nil {
+			return e
+		}
+		if !visible {
+			return fail(404, "not_found", "operation not found")
+		}
+		write(w, 200, op)
+		return nil
+	case path == "/v1/operations" && r.Method == "GET":
+		objects, err := listKinds(s.store.db, "operation", "sandbox", "sandbox-shares", "revoked-member")
+		if err != nil {
+			return err
+		}
+		operations, err := decodeKind[protocol.Operation](objects, "operation")
+		if err != nil {
+			return err
+		}
+		_, visible, err := s.sandboxInventory(a, objects)
+		if err != nil {
+			return err
+		}
+		out := []protocol.Operation{}
+		for _, op := range operations {
+			if operationInInventory(a, op, visible) {
+				out = append(out, op)
+			}
+		}
+		write(w, 200, out)
+		return nil
+	case path == "/v1/services":
+		return s.services(w, r, a)
+	case path == "/v1/links":
+		return s.links(w, r, a)
+	case path == "/v1/storage-profiles":
+		return s.storageProfiles(w, r, a)
+	case path == "/v1/connections" && r.Method == "POST":
+		return s.connection(w, r, a)
+	case path == "/v1/revocations" && r.Method == "POST":
+		return s.revoke(w, r, a)
+	default:
+		return fail(404, "not_found", "endpoint not found")
+	}
+}
+func canRead(a actor, owner string) bool {
+	return a.node == nil && (a.role == "owner" || a.subject == owner)
+}
+func canWrite(a actor, owner string) bool { return canRead(a, owner) && a.role != "viewer" }
+func requireOwner(a actor) error {
+	if a.node != nil || a.role != "owner" {
+		return fail(403, "forbidden", "project owner required")
+	}
+	return nil
+}
+func read(r *http.Request, v any) error {
+	return readJSON(r, v, false)
+}
+
+func readJSON(r *http.Request, v any, optional bool) error {
+	if optional && r.Body == nil {
+		return nil
+	}
+	d := json.NewDecoder(r.Body)
+	d.DisallowUnknownFields()
+	if e := d.Decode(v); e != nil {
+		if optional && e == io.EOF {
+			return nil
+		}
+		return fail(400, "invalid_request", "invalid JSON request")
+	}
+	var extra any
+	if e := d.Decode(&extra); e != io.EOF {
+		return fail(400, "invalid_request", "one JSON object required")
+	}
+	return nil
+}
+func write(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+func writeError(w http.ResponseWriter, e error) {
+	var a *apiError
+	if errors.As(e, &a) {
+		write(w, a.status, protocol.APIError{Code: a.code, Message: a.msg})
+		return
+	}
+	write(w, 500, protocol.APIError{Code: "internal", Message: "control state operation failed"})
+}
+func hash(v string) string { b := sha256.Sum256([]byte(v)); return hex.EncodeToString(b[:]) }
+func (s *Server) publicKey() string {
+	return base64.StdEncoding.EncodeToString(s.grantKey.Public().(ed25519.PublicKey))
+}
+func (s *Server) audit(q querier, actor, action, target string) error {
+	_, e := q.Exec("INSERT INTO audit(seq,time,actor,action,target) SELECT COALESCE(MAX(seq),0)+1,$1,$2,$3,$4 FROM audit", s.now().UTC().Format(time.RFC3339Nano), actor, action, target)
+	return e
+}
+func policyRevision(q querier) (int64, error) {
+	var n int64
+	e := q.QueryRow("SELECT value FROM settings WHERE key='policy_revision'").Scan(&n)
+	return n, e
+}
+func bumpPolicy(q querier) error {
+	_, e := q.Exec("UPDATE settings SET value=CAST(CAST(value AS BIGINT)+1 AS TEXT) WHERE key='policy_revision'")
+	return e
+}
+func (s *Server) tx(f func(*storeTx) error) error {
+	tx, e := s.store.db.Begin()
+	if e != nil {
+		return e
+	}
+	defer tx.Rollback()
+	if e = f(tx); e != nil {
+		return e
+	}
+	return tx.Commit()
+}

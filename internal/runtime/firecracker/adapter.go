@@ -1,0 +1,167 @@
+// Package firecracker implements the node side of a narrow privileged helper.
+package firecracker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"runtime"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
+)
+
+type Config struct {
+	NodeLimits             *protocol.NodeLimits
+	VMLimits               protocol.VMLimits
+	StateDir, HelperBinary string
+	PrivilegeCommand       []string
+	Runner                 runtimeutil.Runner
+}
+type Adapter struct {
+	cfg Config
+	run runtimeutil.Runner
+}
+type Request struct {
+	Limits       *protocol.NodeLimits `json:"limits,omitempty"`
+	VMLimits     *protocol.VMLimits   `json:"vm_limits,omitempty"`
+	Action       string               `json:"action"`
+	ID           string               `json:"id,omitempty"`
+	Sandbox      protocol.Sandbox     `json:"sandbox,omitempty"`
+	Force        bool                 `json:"force,omitempty"`
+	HelperSHA256 string               `json:"helper_sha256,omitempty"`
+	Resize       *protocol.VMSizing   `json:"resize,omitempty"`
+	RecoveryOnly bool                 `json:"recovery_only,omitempty"`
+}
+type Response struct {
+	Capacity       protocol.NodeCapacity  `json:"capacity,omitempty"`
+	State          protocol.RuntimeState  `json:"state"`
+	Endpoint       protocol.GuestEndpoint `json:"endpoint"`
+	Capability     protocol.Capability    `json:"capability"`
+	Error          string                 `json:"error,omitempty"`
+	ResizeRejected bool                   `json:"resize_rejected,omitempty"`
+}
+
+func New(c Config) *Adapter {
+	if c.HelperBinary == "" {
+		c.HelperBinary = "/usr/local/libexec/sbx-host-helper"
+	}
+	if c.PrivilegeCommand == nil {
+		c.PrivilegeCommand = []string{"sudo", "-n"}
+	}
+	r := c.Runner
+	if r == nil {
+		r = runtimeutil.ExecRunner{}
+	}
+	return &Adapter{c, r}
+}
+func (a *Adapter) call(ctx context.Context, q Request) (Response, error) {
+	var r Response
+	b, e := json.Marshal(q)
+	if e != nil {
+		return r, e
+	}
+	args := append(append([]string{}, a.cfg.PrivilegeCommand...), a.cfg.HelperBinary)
+	out, e := a.run.Run(ctx, nil, b, args[0], args[1:]...)
+	if e != nil {
+		return r, e
+	}
+	if e = json.Unmarshal(out, &r); e != nil {
+		return r, e
+	}
+	if r.Error != "" {
+		if q.Action == "resize" && r.ResizeRejected {
+			return r, fmt.Errorf("%w: host helper: %s", protocol.ErrResizeRejected, r.Error)
+		}
+		return r, fmt.Errorf("host helper: %s", r.Error)
+	}
+	return r, nil
+}
+func (a *Adapter) Probe(ctx context.Context) protocol.Capability {
+	c := protocol.Capability{Runtime: "linux-firecracker", Arch: runtime.GOARCH}
+	if runtime.GOOS != "linux" {
+		c.Reason = "Firecracker requires Linux KVM"
+		return c
+	}
+	r, e := a.call(ctx, a.resourceRequest("probe"))
+	if e != nil {
+		c.Reason = e.Error()
+		return c
+	}
+	return r.Capability
+}
+func (a *Adapter) Capacity(ctx context.Context) (protocol.NodeCapacity, error) {
+	r, err := a.call(ctx, a.resourceRequest("capacity"))
+	return r.Capacity, err
+}
+
+func (a *Adapter) Create(ctx context.Context, s protocol.Sandbox) (protocol.RuntimeState, error) {
+	return a.start(ctx, "create", s)
+}
+func (a *Adapter) Start(ctx context.Context, s protocol.Sandbox) (protocol.RuntimeState, error) {
+	return a.start(ctx, "start", s)
+}
+func (a *Adapter) ResizeStopped(ctx context.Context, original protocol.Sandbox, target protocol.VMSizing, recoveryOnly bool) (protocol.RuntimeState, error) {
+	q := a.resourceRequest("resize")
+	q.ID, q.Sandbox, q.Resize, q.RecoveryOnly = original.ID, original, &target, recoveryOnly
+	response, err := a.call(ctx, q)
+	if err == nil && (response.State.ID != original.ID || response.State.State != "stopped" || response.State.Ready) {
+		err = errors.New("host helper did not confirm the stopped resize")
+	}
+	return response.State, err
+}
+func (a *Adapter) start(ctx context.Context, action string, s protocol.Sandbox) (protocol.RuntimeState, error) {
+	if e := s.Validate(); e != nil {
+		return protocol.RuntimeState{}, e
+	}
+	helper, e := runtimeutil.LoadGuestHelper(s.Environment.HelperPath, s.Environment.Arch)
+	if e != nil {
+		return protocol.RuntimeState{}, e
+	}
+	q := a.resourceRequest(action)
+	q.ID, q.Sandbox, q.HelperSHA256 = s.ID, s, helper.SHA256
+	r, e := a.call(ctx, q)
+	r.State.Ready = false
+	if e != nil {
+		return r.State, e
+	}
+	if r.State.State != "running" {
+		return r.State, fmt.Errorf("guest did not reach running state for helper installation")
+	}
+	endpoint, e := a.Endpoint(ctx, s.ID)
+	if e != nil {
+		return r.State, e
+	}
+	if e = runtimeutil.InstallGuestHelper(ctx, a.run, endpoint, helper); e != nil {
+		r.State.Reason = "guest helper upgrade is not verified"
+		return r.State, e
+	}
+	return a.Inspect(ctx, s.ID)
+}
+func (a *Adapter) Inspect(ctx context.Context, id string) (protocol.RuntimeState, error) {
+	r, e := a.call(ctx, Request{Action: "inspect", ID: id})
+	return r.State, e
+}
+func (a *Adapter) Stop(ctx context.Context, id string, force bool) (protocol.RuntimeState, error) {
+	r, e := a.call(ctx, Request{Action: "stop", ID: id, Force: force})
+	return r.State, e
+}
+func (a *Adapter) DeleteCompute(ctx context.Context, id string) error {
+	_, e := a.call(ctx, Request{Action: "delete", ID: id})
+	return e
+}
+func (a *Adapter) Endpoint(ctx context.Context, id string) (protocol.GuestEndpoint, error) {
+	r, e := a.call(ctx, Request{Action: "endpoint", ID: id})
+	return r.Endpoint, e
+}
+
+var _ protocol.Runtime = (*Adapter)(nil)
+
+func (a *Adapter) resourceRequest(action string) Request {
+	q := Request{Action: action, Limits: a.cfg.NodeLimits}
+	if a.cfg.VMLimits != (protocol.VMLimits{}) {
+		q.VMLimits = &a.cfg.VMLimits
+	}
+	return q
+}

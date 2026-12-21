@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  go-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Check Go formatting
+        run: |
+          files=$(gofmt -l .)
+          if [ -n "$files" ]; then
+            echo "$files"
+            exit 1
+          fi
+      - run: go vet ./...
+      - run: go test -mod=readonly -race -count=1 ./...
+
+  go-integration-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go test -mod=readonly -tags integration -count=1 ./internal/guest ./internal/transport ./internal/websso
+
+  python-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check shell scripts
+        run: |
+          for file in scripts/*.sh scripts/go; do sh -n "$file"; done
+          for file in images/*.sh scripts/acceptance/mac-vz/*.sh; do bash -n "$file"; done
+      - name: Check Python and launchd templates
+        shell: python
+        run: |
+          import pathlib
+          import plistlib
+          for directory in ("scripts", "images", "sites"):
+              for path in pathlib.Path(directory).rglob("*.py"):
+                  compile(path.read_bytes(), str(path), "exec")
+          for path in pathlib.Path("deploy/launchd").glob("*.plist"):
+              config = plistlib.loads(path.read_bytes())
+              assert config["Label"] and config["ProgramArguments"][0].startswith("/"), path
+      - run: python3 -m unittest discover -s scripts -p 'test_*.py'
+
+  web-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --test sites/console/app.test.cjs sites/login/app.test.cjs
+      - run: npm run check:content
+        working-directory: sites/docs
+
+  cross-compile-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: GOOS=windows GOARCH=amd64 go vet ./cmd/hbx/... ./internal/client/... ./internal/transport/... ./internal/egress/...
+      - run: ./scripts/build.sh
+        env:
+          SBX_BUILD_MIN_FREE_GB: "4"
+      - run: GOOS=windows GOARCH=amd64 go test -mod=readonly -c ./cmd/hbx ./internal/client ./internal/transport ./internal/egress

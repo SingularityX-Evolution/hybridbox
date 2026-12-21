@@ -1,0 +1,132 @@
+package firecracker
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"syscall"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
+)
+
+func (h *Helper) limits() protocol.NodeLimits {
+	if h.Config.Limits != nil {
+		l := *h.Config.Limits
+		l.MaxVMs = min(l.MaxVMs, h.Config.MaxVMs)
+		return l
+	}
+	l := protocol.DefaultNodeLimits()
+	l.MaxVCPU = 1024
+	l.MaxMemoryMiB = 16 * 1024 * 1024
+	l.MaxVMs = h.Config.MaxVMs
+	l.MinFreeDiskGiB = 1
+	return l
+}
+
+func (h *Helper) vmLimits() protocol.VMLimits {
+	l := h.limits()
+	// Firecracker v1.17's machine-config API supports at most 32 vCPUs.
+	return h.Config.VMLimits.Intersect(l.VMLimits).Intersect(protocol.VMLimits{
+		MaxVCPUPerVM: min(32, l.MaxVCPU), MaxMemoryMiBPerVM: l.MaxMemoryMiB, MaxDiskGiBPerVM: l.MaxDiskGiB,
+	})
+}
+
+func (h *Helper) restrict(q Request) error {
+	if q.Limits != nil {
+		if err := q.Limits.Validate(); err != nil {
+			return err
+		}
+		l := h.limits()
+		l.MaxVCPU = min(l.MaxVCPU, q.Limits.MaxVCPU)
+		l.MaxMemoryMiB = min(l.MaxMemoryMiB, q.Limits.MaxMemoryMiB)
+		l.MaxDiskGiB = min(l.MaxDiskGiB, q.Limits.MaxDiskGiB)
+		l.MinFreeDiskGiB = max(l.MinFreeDiskGiB, q.Limits.MinFreeDiskGiB)
+		l.MaxVMs = min(l.MaxVMs, q.Limits.MaxVMs)
+		l.VMLimits = l.VMLimits.Intersect(q.Limits.VMLimits)
+		h.Config.Limits = &l
+	}
+	if q.VMLimits != nil {
+		if err := q.VMLimits.Validate(); err != nil {
+			return err
+		}
+		h.Config.VMLimits = h.Config.VMLimits.Intersect(*q.VMLimits)
+	}
+	return nil
+}
+
+func (h *Helper) capacity(exclude string) (protocol.NodeCapacity, error) {
+	c, err := runtimeutil.HostCapacity(runtimeutil.ExistingCapacityPath(h.Config.StateDir))
+	if err != nil {
+		return c, err
+	}
+	entries, err := os.ReadDir(filepath.Join(h.Config.StateDir, "instances"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return c, err
+	}
+	for _, entry := range entries {
+		r, err := h.read(entry.Name())
+		if err != nil {
+			return c, err
+		}
+		if r.Deleted || r.Sandbox.ID == exclude {
+			continue
+		}
+		if _, err = h.process(r); err == nil {
+			c.RunningVMs++
+			c.AllocatedVCPU += r.Sandbox.Resources.VCPU
+			c.AllocatedMemoryMiB += r.Sandbox.Resources.MemoryMiB
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return c, err
+		}
+	}
+	entries, err = os.ReadDir(filepath.Join(h.Config.StateDir, "workdisks"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return c, err
+	}
+	for _, entry := range entries {
+		if filepath.Ext(entry.Name()) != ".ext4" {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			return c, errors.New("cannot verify Firecracker workspace capacity")
+		}
+		c.CommittedDiskBytes += info.Size()
+		if disk, ok := info.Sys().(*syscall.Stat_t); ok {
+			c.ManagedDiskBytes += disk.Blocks * 512
+		}
+	}
+	return c, nil
+}
+
+func checkAdmission(limits protocol.NodeLimits, perVM protocol.VMLimits, c protocol.NodeCapacity, r protocol.Resources, additionalDisk int64) error {
+	if !perVM.Allows(r) || r.VCPU > 1 && r.VCPU%2 != 0 {
+		return errors.New("sandbox exceeds configured Firecracker resource budget or vCPU topology")
+	}
+	if c.RunningVMs+1 > limits.MaxVMs ||
+		c.AllocatedVCPU+r.VCPU > min(c.TotalVCPU, limits.MaxVCPU) ||
+		c.AllocatedMemoryMiB+r.MemoryMiB > min(c.TotalMemoryMiB, limits.MaxMemoryMiB) {
+		return errors.New("target node Firecracker CPU, memory or VM budget reached")
+	}
+	if c.CommittedDiskBytes+additionalDisk > int64(limits.MaxDiskGiB)*runtimeutil.GiB ||
+		c.DiskFreeBytes < (int64(limits.MinFreeDiskGiB)+5)*runtimeutil.GiB+max(0, c.CommittedDiskBytes-c.ManagedDiskBytes)+additionalDisk {
+		return errors.New("target node Firecracker workspace or free disk budget reached")
+	}
+	return nil
+}
+
+func (h *Helper) admit(r protocol.Sandbox) error {
+	c, err := h.capacity(r.ID)
+	if err != nil {
+		return err
+	}
+	var additional int64
+	work := filepath.Join(h.Config.StateDir, "workdisks", r.WorkDiskID+".ext4")
+	if _, err = os.Stat(work); errors.Is(err, os.ErrNotExist) {
+		additional = int64(r.Resources.DiskGiB) * runtimeutil.GiB
+	} else if err != nil {
+		return err
+	}
+	return checkAdmission(h.limits(), h.vmLimits(), c, r.Resources, additional)
+}

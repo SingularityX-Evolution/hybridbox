@@ -1,0 +1,72 @@
+Storage integration contract
+============================
+
+`Manager.MountAll` provisions only profiles belonging to the sandbox project.
+Profiles contain credential references; `LoadSecret` reads direct private JSON
+files inside a private secret directory. Credentials travel over pinned SSH stdin
+and remain under guest `/run` while mounted. Neither URLs nor logs carry passwords.
+
+Before the first mount on each boot, call `EnsureJuiceFS(ctx, endpoint, archive,
+arch)`. `archive` is the node administrator's staged official JuiceFS **1.3.1
+tar.gz**, not an executable path or a control-plane request field. The host and
+guest independently verify the compiled release-asset SHA256 and Linux ELF
+architecture. A fixed SSH helper command installs only `/usr/local/bin/juicefs`
+atomically, then the host checks its digest. No runtime download, caller-selected
+destination, or caller-supplied expected digest is accepted. The helper sudo rule
+must permit its fixed `install-juicefs` argument. Rebuild helper and node together
+when upgrading the pinned release.
+
+For an offline VM, configure the node with an administrator-approved list of
+metadata and object-service endpoint URLs. Create a `StartForwardSet` for the
+sandbox/profile, return its `Mappings` from `Manager.PrepareNetwork`, and retain
+the set until unmount, sandbox stop/deletion, policy revocation, or agent shutdown.
+Rebuild it after each guest boot; monitor `Done()` and degrade readiness on loss.
+Close the old set before replacing its configuration. Strict remote metadata
+mounts without an approved mapping fail closed.
+
+The endpoint list grants exact DNS hostname/port pairs. Host DNS is resolved once
+and pinned for the set's lifetime; payloads cannot choose another destination.
+Loopback origins require the explicit local-test option; link-local, multicast,
+and unspecified origins are rejected. Private company addresses are supported.
+Literal IP URLs, wildcard endpoints, Unix metadata sockets, and storage schemes
+outside the validated list are unsupported. Include exact virtual-host bucket
+names and any required redirect destinations; an unlisted destination stays
+blocked by the VM network boundary.
+
+Each fixed host destination is connected through a private Unix socket and an
+independent SSH reverse listener. A root guest helper binds a reserved loopback
+address at the endpoint's original port. The JuiceFS unit has a private hosts
+file, preserving the original URL, TLS server name, and certificate validation.
+The FUSE mount is published to the guest main namespace using Linux
+`open_tree`/`move_mount`; this requires a Linux guest kernel with these APIs and
+guest root mount capabilities. It does not modify the Mac host or global guest
+DNS. The published mount is detached before stopping the private FUSE unit.
+
+`MountAll` and `Health` return required failures as errors. A directory alone is
+never a mount success: `/proc/*/mountinfo` must identify `fuse.juicefs`. Read-only
+requests also require a kernel read-only mount flag. Unmount removes owned units
+and transient credentials; `/workspace` data stays persistent.
+Initial mount failures attempt bounded cleanup of their recorded units and
+transient credentials. An unverifiable unit stop is an error; credentials are
+not reported cleaned while a process may still use them. Health also probes the
+mounted filesystem rather than relying solely on its mount-table entry.
+
+Validation layers
+-----------------
+
+- Unit tests cover profile boundaries, secret permissions/symlinks, endpoint
+  validation, required-mount failure, and read-only propagation.
+- `-tags integration` exercises actual local SSH and tailcat/WireGuard streams.
+- `-tags localvm -run TestLocalVM` requires explicit `SBX_TEST_GUEST_ENDPOINT`
+  JSON and an already owned Linux guest with the built helper and JuiceFS 1.3.1.
+  It creates only `/workspace/sbx-fuse-fixture`, `/data/sbx-fuse`, and temporary
+  fixture units/files, then unmounts and removes transient files. It does not
+  create or start VMs. The fixture requires temporary guest sudo for setup.
+  The tests validate actual FUSE, PTY, persistence, read-only writes, scoped DNS,
+  reverse SSH, and TLS hostname validation.
+  With `SBX_TEST_JUICEFS_ARCHIVE` set, the local-VM suite additionally checks
+  guest-side verified installation and rejection of a modified archive.
+
+The local SQLite/file fixture does not verify a company shared JuiceFS volume,
+remote metadata/object services, throughput, concurrent writers, or cross-NAT
+networking. Those require the later three-node acceptance environment.

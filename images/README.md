@@ -1,0 +1,91 @@
+# Runtime images and Linux host setup
+
+Mac uses the pinned Ubuntu cloud image in `manifest.json`. The runtime generates a
+plain Lima/vz template, pre-provisions unique SSH host/client keys, mounts a separate
+owned workspace disk, and installs the compiled native `sbx-guest-helper` over pinned
+SSH. No host directory or SSH agent is shared. The strict Seatbelt profile closes all
+INET egress; only the VM-specific local SSH endpoint and Unix/vsock control are
+allowed. This is intentionally offline. Shared remote JuiceFS endpoints require an
+explicit host service tunnel or a separately approved `trusted_lab` experiment.
+
+`fetch.py arm64 FILE.img` verifies the fixed input SHA; there is no latest-image
+fallback. `fetch.py kernel FILE.tar.xz` obtains the fixed laboratory kernel source.
+`fetch.py juicefs-arm64 FILE.tar.gz` (or `juicefs-amd64`) fetches the pinned
+JuiceFS archive. Supply that archive to Agent `--juicefs`; host and guest verify
+its pinned checksum before the narrow helper atomically installs the binary.
+`python3 scripts/prepare-mac.py` fetches these inputs and writes both CLI and
+node environment JSON recipes without creating a VM.
+Use a native Linux builder with qemu-img, rsync, e2fsprogs, build-essential, flex,
+bison, libelf-dev and libssl-dev already installed. `build-firecracker.sh` converts
+the cloud image into a partitionless ext4 rootfs, validates/injects the matching
+guest helper, and installs the checksum-pinned JuiceFS binary.
+It records installed guest package versions and output SHA256. `build-kernel.sh`
+enables built-in virtio, ext4, FUSE and kernel IP setup. Package resolution at image
+build time is recorded, not claimed bit-reproducible; release only the hashed output.
+
+Use `fetch.py firecracker-arm64 FILE.tgz` (or `firecracker-amd64`) to fetch the
+checksum-pinned Firecracker 1.17.0 release. Install its same-version Firecracker and
+jailer statically linked upstream binaries at
+root-owned, non-writable paths. Install built kernel and rootfs in a root-owned
+`/var/lib/hybridbox/images`, and create an empty root-owned state directory.
+The helper checks both version strings. Lifecycle contracts follow the pinned
+[jailer implementation](https://github.com/firecracker-microvm/firecracker/blob/v1.17.0/src/jailer/src/env.rs)
+and [API schema](https://github.com/firecracker-microvm/firecracker/blob/v1.17.0/src/firecracker/swagger/firecracker.yaml).
+The host helper takes **no arguments**; it reads `/etc/hybridbox/host-helper.json`:
+
+```json
+{
+  "state_dir": "/var/lib/hybridbox/firecracker",
+  "image_dir": "/var/lib/hybridbox/images",
+  "firecracker": "/usr/local/libexec/firecracker",
+  "jailer": "/usr/local/libexec/jailer",
+  "uid": 1001,
+  "gid": 1001,
+  "agent_uid": 1000,
+  "max_vms": 2
+}
+```
+
+Use dedicated service UID/GID values present on the target host. Grant the node's
+service account sudo permission only for `/usr/local/libexec/sbx-host-helper` without
+arguments. The helper never accepts state roots, executable paths, shell scripts or
+arbitrary host network commands from stdin. It verifies all approved image ancestors
+are root-owned. Every VM has its own network namespace, TAP, veth and nftables
+policy. Only host-initiated SSH and replies cross its boundary; no host-wide NAT or
+forwarding settings are changed. The jailer supervises the VMM independently of the
+node process. Stop is graceful SSH poweroff unless force is explicit. Delete refuses
+a live VMM, removes owned compute/network state and preserves the separate workdisk.
+
+The node validates and uploads the configured native guest helper during create or
+start, and pins its SHA256 in the runtime record before attempting installation.
+Changing only `helper_path` to an approved release location does not recreate a VM.
+Readiness checks the installed digest; an interrupted update remains unready until
+retried. The privileged Linux host helper receives that digest and treats the helper
+path as metadata; it never opens an agent-provided host binary path. Deploy the node
+and host helper from the same build when upgrading this internal protocol.
+
+Linux smoke verification requires a real `/dev/kvm` node. Build success or fake
+command tests never count as a successful Linux microVM boot. Run the common CLI
+create/exec/stop/start/delete acceptance script against the installed node and retain
+boot IDs, image hashes and operation results as evidence.
+
+The standalone `python3 images/verify-linux.py sandbox.json new-evidence-directory`
+also exercises the narrow installed host helper. It publishes `result.json` only
+after final cleanup inspection; failed inspection or unconfirmed shutdown produces
+`status: failed` and a nonzero exit. If lifecycle verification and cleanup both fail,
+the original exception remains primary and `cleanup_error` records the second
+failure. Its guest marker check verifies persistence across stop/start. It reports
+post-delete workdisk retention as `not_run`, because the current helper API does not
+provide a safe retained-disk query; observing deleted compute is insufficient proof.
+Reporting regressions run without Linux/KVM or subprocesses:
+`python3 -m unittest discover -s scripts -p 'test_verify_linux.py'`.
+
+For the real Mac test, build `cmd/sbx-runtime-smoke` with the project Go wrapper,
+then pass `--state` (a short, dedicated absolute path), `--image`, `--sha256`,
+and `--helper`. The command creates at most one 2 vCPU/2 GiB VM, checks guest
+execution, the FUSE device, host/public TCP denial, workdisk persistence and
+fresh adapter reconciliation, and stops the VM before writing its evidence.
+It does not claim a FUSE mount merely because `/dev/fuse` exists; the storage
+test is separate. Ubuntu 24.04 currently uses Lima's private usernet SSH
+forwarder because its systemd does not support the requested vsock forwarding.
+The same inherited host network policy covers that path.

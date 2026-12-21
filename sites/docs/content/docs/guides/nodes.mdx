@@ -1,0 +1,28 @@
+---
+title: 节点纳管与运行时
+description: 独立设备身份、能力探测和实际 VM 执行，是节点可用的三个条件。
+---
+
+## 登记不等于可运行
+
+管理员签发一次性登记 token。节点通过 CSR 交换独立设备证书，后续使用 mTLS 获取命令并上报观察结果。用户登录 token 不复制到节点状态。
+
+登记后还需配置运行时目录、guest helper、环境白名单和 relay。控制台会显示真实能力；不满足隔离、镜像摘要或运行时条件时应明确失败。
+
+## Mac 原生 VM
+
+Mac 使用 Lima 2.2.1 的 VZ 后端，运行批准的 Ubuntu ARM64 Linux guest。系统盘与工作盘分离，使用私有 SSH 和固定 host key。宿主 VMM 的网络约束在 guest 外实施；可信实验模式不能被当作严格隔离验收。
+
+## Linux Firecracker
+
+Linux 使用 KVM、Firecracker/jailer、专用 UID、TAP/netns 和 VM 外 nftables 约束。云实例必须提供所需虚拟化能力，不能因为它是 Linux 就假定 `/dev/kvm` 可用。
+
+Linux 适配器已有实现和契约测试，但本机 Mac 的成功不代表 Linux KVM、GPU 或三节点验收完成。镜像配方、helper 与验证脚本见仓库 `images/README.md`。
+
+## 网络与服务
+
+tailcat 连接必须取得控制面授权，目标须为就绪实例，服务须先登记。不会把所有 guest 端口无条件暴露给整个账号；服务访问与实例间 Link 都应使用明确的授权对象。
+
+## 重连与清理
+
+离线节点恢复后先核对已有 VM、boot ID 与工作盘归属，再处理操作。只清理当前实验室登记的资源；不要删除用户原来的 Lima VM、工作盘或全局状态目录。

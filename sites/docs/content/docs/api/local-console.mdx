@@ -1,0 +1,90 @@
+---
+title: 本地控制台桥
+description: 浏览器专用 loopback 接口、终端轮询、文件浏览与挂载探测的实际契约。
+---
+
+Python 桥位于 `scripts/console.py`，只监听 `127.0.0.1`。它复用实验室 CLI 配置，把浏览器操作交给真实后端。它是单机演示入口，不是 Go `/v1` 的别名，也不是企业多用户 Web SSO。
+
+## 会话与请求边界
+
+启动链接携带一次性 token。前端用 `POST /api/session` 换取 HttpOnly、SameSite=Strict cookie 与 CSRF 值，再移除地址栏 fragment。cookie 最长 8 小时，底层开发 OIDC 登录还有独立的到期时间。
+
+所有请求校验准确 Host；POST 要求同源 Origin。除首次 token 交换外，POST 还要求已登录 cookie 和 `X-CSRF-Token`。该桥固定使用所选实验室的 alice CLI 配置，并且只修改登记在该实验室中的 VM。
+
+不要从另一个域名的文档站自动发送这些请求，也不要把 bootstrap URL、cookie 或 CSRF 值写进公开示例。
+
+操作回执按调用者、动作和请求 ID 匹配。启停还须匹配实例 ID。本地实验室使用固定的 alice 身份。企业控制台共用这段逻辑时，缺少成员身份的旧记录保留为待核对，不能用于确认其他成员的请求。
+
+## 路由表
+
+| 方法 | 路径 | 请求 | 成功响应 |
+| --- | --- | --- | --- |
+| POST | `/api/session` | token | `200`，csrf 与 cookie |
+| GET | `/api/session` | 无 | `200`，csrf |
+| GET | `/api/state` | 无 | `200`，实例、节点、操作等汇总 |
+| POST | `/api/sandboxes` | name、node_id、request_id | `202 Operation` |
+| POST | `/api/sandboxes/{id}/start` | request_id | `202 Operation` |
+| POST | `/api/sandboxes/{id}/stop` | request_id | `202 Operation` |
+| POST | `/api/sandboxes/{id}/exec` | command | `200`，state、exit_code、stdout、stderr 等 |
+| POST | `/api/sandboxes/{id}/terminal` | cols、rows | `201`，session_id、cursor |
+| POST | `/api/sandboxes/{id}/files` | path、action | `200`，目录或文本预览 |
+| POST | `/api/sandboxes/{id}/mounts` | 空对象 | `200`，真实挂载探测结果 |
+| GET | `/api/terminals/{id}/events?cursor=N` | cursor 查询参数 | `200`，events、cursor、closed |
+| POST | `/api/terminals/{id}/input` | data，base64 字节 | `200`，accepted 为 true |
+| POST | `/api/terminals/{id}/resize` | cols、rows | `200`，accepted 为 true |
+| POST | `/api/terminals/{id}/close` | 空对象 | `200`，closed 为 true |
+
+除了 terminal events，其他路由不接受查询参数。Web 桥没有强制停止、删除计算、文件写入或上传接口。
+
+## 交互终端
+
+浏览器显式创建会话，以 cursor 轮询事件，并串行发送输入和 resize。事件类型为 ready、output、exit，输出字节使用 base64。正常退出带 completed 和 exit_code；结果不明时为 unknown，不会重连或重发。
+
+本地桥约束：最多两个活跃终端，连续 5 分钟无输入或输出后按闲置关闭；活跃会话通过 CLI 原连接续签授权。轮询和调整尺寸不算终端活动，停止轮询 45 秒后仍按浏览器离开清理。每次输入最多 1536 解码字节；输出缓冲上限 1 MiB，若客户端落后导致数据丢失会关闭会话。尺寸范围 2–500 列、2–200 行。
+
+切换详情右侧页签不会重建终端。关闭实例详情会关闭会话；已脱离 shell 的后台进程仍需单独核对。
+
+## 文件浏览
+
+files 请求示例是格式说明，不由文档站执行：
+
+```json
+{"path":"/workspace","action":"list"}
+```
+
+```json
+{"path":"/data/demo/web-console-proof.txt","action":"read"}
+```
+
+只允许 `/workspace` 和 `/data` 及其后代路径；不跟随符号链接，不读取设备等特殊文件。每个目录最多 200 项，文本预览最多 8 KiB，超出会标记 truncated；二进制不作为文本预览。路径不合法、缺失、权限不足和连接结果不完整都有明确错误。
+
+列表包含 path、root、roots、entries、truncated；entries 包含 name、path、type、size、modified。预览包含 path、text、binary、truncated、size。
+
+## 挂载探测
+
+mounts 从 guest 的 mountinfo 读取 `/workspace` 与 JuiceFS FUSE 挂载，再探测可访问性、statvfs 容量和 boot_id。响应包含 state、exit_code、mounts、healthy、sampled_at、generation、boot_id。
+
+配置存在不代表挂载成功。必需挂载缺失、不可访问或探测期间实例身份变化，都不能报告健康。文件系统报告容量可能是 JuiceFS 的逻辑容量，不代表宿主可用磁盘。
+
+## 一次性 exec
+
+exec 接受 command 字符串，但 shell 解析仅发生在 guest：以 `sh -lc` 执行。命令最长 8 KiB，执行最长 60 秒；输出每个流最多展示 64 KiB。HTTP 200 不代表命令退出码为 0，需要检查 state、exit_code 与 truncated。
+
+持续交互应使用 terminal，而非循环调用 exec。任何 Unknown 结果都不能自动重跑。
+
+## 错误格式
+
+本地桥使用 error 包装，与 Go 控制面不同：
+
+```json
+{
+  "error": {
+    "code": "session_required",
+    "message": "请用本地启动命令生成的控制台链接登录"
+  }
+}
+```
+
+认证失败可返回 401/403；终端冲突或失效为 409；并发限额为 429；后端不可用或开发登录过期为 503。未知操作失败不能被前端静默转换为成功。
+
+本地控制台启动、浏览器体验及资源边界见 [快速体验](/docs/quickstart)。

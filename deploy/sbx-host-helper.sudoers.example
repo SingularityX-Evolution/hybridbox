@@ -1,0 +1,3 @@
+# Validate with visudo -cf before administrator installation.
+# Empty quoted arguments forbid command-line arguments.
+sbx-agent ALL=(root) NOPASSWD: /usr/local/libexec/sbx-host-helper ""

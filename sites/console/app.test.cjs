@@ -1,0 +1,917 @@
+'use strict';
+// Unit-level browser transport tests. Real PTY/rendering evidence is collected separately.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+function load(overrides = {}) {
+  const nodes = new Map();
+  let document;
+  function element(tagName = 'div') {
+    const classes = new Set(), attributes = new Map(), properties = new Map();
+    const result = {
+      tagName: tagName.toUpperCase(), textContent: '', hidden: false, value: '', children: [], dataset: {}, events: new Map(),
+      addEventListener(type, listener) { this.events.set(type, listener); },
+      classList: {
+        add(...values) { values.forEach(value => classes.add(value)); },
+        remove(...values) { values.forEach(value => classes.delete(value)); },
+        contains(value) { return classes.has(value); },
+        toggle(value, force) { const present = force ?? !classes.has(value); if (present) classes.add(value); else classes.delete(value); return present; },
+      },
+      style: {setProperty(name, value) { properties.set(name, value); }, getPropertyValue(name) { return properties.get(name) || ''; }},
+      append(...children) { this.children.push(...children); },
+      replaceChildren(...children) { this.children = children; this.textContent = ''; },
+      setAttribute(name, value) { attributes.set(name, String(value)); },
+      getAttribute(name) { return attributes.get(name) ?? null; },
+      removeAttribute(name) { attributes.delete(name); },
+      getBoundingClientRect() { return {left: 0, top: 0, width: 1200, height: 800}; },
+      getClientRects() { return this.hidden ? [] : [this.getBoundingClientRect()]; },
+      focus() { document.activeElement = this; },
+      contains(other) { return this === other || this.children.some(child => child.contains?.(other)); },
+      querySelectorAll() { return []; },
+      querySelector() { return null; },
+      close() { this.open = false; },
+      showModal() { this.open = true; },
+    };
+    return result;
+  }
+  const node = id => { if (!nodes.has(id)) nodes.set(id, element()); return nodes.get(id); };
+  document = {getElementById: node, querySelectorAll: () => [], createElement: element, createElementNS: (_, tag) => element(tag), createTextNode: value => ({textContent: value}), activeElement: null};
+  const stored = new Map();
+  const context = vm.createContext({document, window: {addEventListener() {}, matchMedia: () => ({matches: false})}, localStorage: {getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value)}, requestAnimationFrame: callback => callback(), TextEncoder, Uint8Array, AbortController, URL, URLSearchParams, setTimeout, clearTimeout, btoa: value => Buffer.from(value, 'binary').toString('base64'), atob: value => Buffer.from(value, 'base64').toString('binary'), ...overrides});
+  const source = fs.readFileSync(__dirname + '/app.js', 'utf8').replace(/\nboot\(\);\s*$/, '\n');
+  vm.runInContext(source + '\nglobalThis.testing={openCreate,nodePair,nodePairCommand,nodeDisplayState,nodeOnline,nodeRuntimeReady,nodeAccessReady,usableNode,setNodePairSession,renderNodePair,renderNodePending,approveNodePair,cancelNodePair,closeNodePair,pollNodePair,app,sendInput,connectTerminal,disposeTerminal,stopTerminal,encodeBytes,decodeBytes,bytes,canWrite,isOwner,canManageLimits,quotaLabel,renderMetrics,renderAdminControls,openLimits,saveLimits,showSSO,discoverLogin,clearPrivateState,renderSandboxes,filteredSandboxes,routeFromSearch,loginLocation,redirectToLogin,refresh,clampTerminalRatio,setTerminalRatio,setTerminalOpen,fitTerminal,resizeTerminalByKey,closeFilePreview,filteredFileEntries,parentDirectory,renderFiles,renderDetail,browse,changeTab,node:document.getElementById,setAPI:fn=>{api=fn;}};', context);
+  vm.runInContext('Object.assign(testing, {checkMounts:(...args)=>checkMounts(...args),openShares:(...args)=>openShares(...args),closeShares:(...args)=>closeShares(...args),saveShare:(...args)=>saveShare(...args),revokeShare:(...args)=>revokeShare(...args),canAccess:(...args)=>canAccess(...args),lifecycle:(...args)=>lifecycle(...args)});', context);
+  return Object.assign(context.testing, {document});
+}
+function terminal() { return {id: 'test-session', closed: false, ready: true, pendingBytes: 0, sending: Promise.resolve(), abort: new AbortController(), term: {options: {}}, observer: {disconnect() {}}}; }
+
+function onboardingOwner(ui) {
+  ui.app.authorized = ui.app.connected = true; ui.app.authMode = 'sso'; ui.app.user = {subject: 'admin', role: 'owner', project: 'test-project'};
+  ui.nodePair.origin = 'https://sandbox.example:9443';
+}
+function pairingSession(overrides = {}) {
+  return {id: 'pair-test', state: 'claimed', project: 'test-project', expires_at: new Date(Date.now() + 600000).toISOString(), limits: {max_vcpu: 4, max_memory_mib: 4096, max_vms: 2, max_disk_gib: 20, min_free_disk_gib: 20}, claims: [{attempt_id: 'attempt-test', name: 'studio', hostname: 'Research Mac', os: 'darwin', arch: 'arm64', fingerprint: 'ab'.repeat(32), verification_code: '123-456'}], ...overrides};
+}
+test('node installer commands contain only the chosen HTTPS origin and public pairing ID', () => {
+  const ui = load();
+  const command = ui.nodePairCommand('https://sandbox.example:9443', 'pair-test');
+  assert.equal(command, "curl -fsSL 'https://sandbox.example:9443/downloads/install.sh' | sh -s -- --connect --server 'https://sandbox.example:9443' --pair 'pair-test'");
+  assert.equal(ui.nodePairCommand('https://sandbox.example:9443', 'pair-test', true), "sbx node connect --server 'https://sandbox.example:9443' --pair 'pair-test'");
+  for (const origin of ['http://sandbox.example', 'https://user:secret@sandbox.example', 'https://sandbox.example/path', 'https://sandbox.example/?token=x']) assert.equal(ui.nodePairCommand(origin, 'pair-test'), '');
+  assert.equal(ui.nodePairCommand('https://sandbox.example', 'pair-test;echo secret'), '');
+});
+test('new project nodes require runtime readiness and verified access, while legacy nodes keep their contract', () => {
+  const ui = load(); const node = {online: true, revoked: false, capabilities: [{runtime: 'mac-vz', available: true, network_isolation: true}]};
+  assert.equal(ui.usableNode(node), true);
+  node.owner_kind = 'project'; assert.equal(ui.usableNode(node), false);
+  node.status = {phase: 'ready'}; assert.equal(ui.usableNode(node), false);
+  node.access_verified_at = new Date().toISOString(); assert.equal(ui.usableNode(node), false);
+  node.access_lease_epoch = 2; assert.equal(ui.usableNode(node), true);
+  node.lease_epoch = 3; assert.equal(ui.usableNode(node), false);
+  node.lease_epoch = 2; node.status.phase = 'failed'; assert.equal(ui.usableNode(node), false);
+  node.status.phase = 'ready'; node.revoked = true; assert.equal(ui.usableNode(node), false);
+});
+
+function linuxNode(arch, overrides = {}) {
+  return {id: 'linux-' + arch, name: 'Linux ' + arch, online: true, revoked: false,
+    project: 'test-project', owner: 'admin',
+    capabilities: [{runtime: 'mac-vz', arch, available: false, network_isolation: false},
+      {runtime: 'linux-firecracker', arch, available: true, network_isolation: true}],
+    creation: {runtime: 'linux-firecracker', arch, environment_id: 'ubuntu-24-04-' + arch}, ...overrides};
+}
+test('approved Linux nodes enable creation for both supported architectures', () => {
+  const ui = load(); onboardingOwner(ui);
+  ui.app.data = {nodes: [linuxNode('arm64'), linuxNode('amd64')], sandboxes: [], storage: []};
+  ui.renderMetrics();
+  assert.equal(ui.node('create-open').disabled, false);
+  for (const node of ui.app.data.nodes) assert.equal(ui.usableNode(node), true);
+});
+test('creation requires an approved profile matching an available isolated runtime', () => {
+  const ui = load();
+  for (const node of [linuxNode('arm64', {creation: null}), linuxNode('arm64', {online: false}),
+    linuxNode('amd64', {revoked: true}), linuxNode('arm64', {creation: {runtime: 'mac-vz', arch: 'arm64'}}),
+    linuxNode('arm64', {creation: {runtime: 'linux-firecracker', arch: 'amd64'}}),
+    linuxNode('amd64', {capabilities: [{runtime: 'linux-firecracker', arch: 'amd64', available: true, network_isolation: false}]})]) {
+    assert.equal(ui.usableNode(node), false);
+  }
+});
+test('Linux creation does not bypass project-node readiness and access checks', () => {
+  const ui = load(); const node = linuxNode('arm64', {owner_kind: 'project'});
+  assert.equal(ui.usableNode(node), false);
+  node.status = {phase: 'ready'}; assert.equal(ui.usableNode(node), false);
+  node.access_verified_at = new Date().toISOString(); node.access_lease_epoch = 2;
+  assert.equal(ui.usableNode(node), true);
+  node.lease_epoch = 3; assert.equal(ui.usableNode(node), false);
+});
+test('create dialog selects the approved node runtime and architecture', () => {
+  const ui = load({crypto: {randomUUID: () => 'create-regression-request'}}); onboardingOwner(ui);
+  ui.app.data = {nodes: [linuxNode('arm64'), linuxNode('amd64'), linuxNode('arm64', {id: 'unapproved', creation: null})]};
+  ui.openCreate('linux-amd64');
+  assert.equal(ui.node('create-dialog').open, true);
+  assert.equal(ui.node('vm-node').value, 'linux-amd64');
+  assert.deepEqual(Array.from(ui.node('vm-node').children, option => option.value), ['linux-arm64', 'linux-amd64']);
+  assert.match(ui.node('vm-node').children[0].textContent, /linux-firecracker \/ arm64/);
+  assert.match(ui.node('vm-node').children[1].textContent, /linux-firecracker \/ amd64/);
+});
+
+test('only the current SSO owner can open node enrollment controls', () => {
+  const ui = load(); onboardingOwner(ui); ui.renderAdminControls();
+  assert.equal(ui.node('node-add-open').hidden, false); assert.equal(ui.node('node-add-open').disabled, false);
+  ui.app.user.role = 'operator'; ui.renderAdminControls(); assert.equal(ui.node('node-add-open').hidden, true);
+  ui.app.user.role = 'owner'; ui.app.authMode = 'local-demo'; ui.renderAdminControls(); assert.equal(ui.node('node-add-open').hidden, true);
+});
+test('node approval requires explicit key confirmation and binds the exact selected fingerprint and limits', async () => {
+  const ui = load(); onboardingOwner(ui); ui.setNodePairSession(pairingSession(), true);
+  const calls = []; let finish;
+  ui.setAPI((path, body) => { calls.push({path, body}); return new Promise(resolve => { finish = resolve; }); });
+  await ui.approveNodePair(); assert.equal(calls.length, 0);
+  ui.node('node-key-confirm').checked = true; ui.node('node-limit-memory').value = '8';
+  const first = ui.approveNodePair(); const duplicate = ui.approveNodePair(); await duplicate;
+  assert.equal(calls.length, 1); assert.equal(calls[0].path, '/api/enrollment-sessions/pair-test/approve');
+  assert.equal(calls[0].body.fingerprint, 'ab'.repeat(32)); assert.equal(calls[0].body.attempt_id, 'attempt-test'); assert.equal(calls[0].body.limits.max_memory_mib, 8192);
+  finish(pairingSession({state: 'approved', approved_attempt_id: 'attempt-test'})); await first;
+  assert.equal(ui.nodePair.session.state, 'approved'); assert.equal(ui.node('node-pair-create').hidden, true);
+});
+test('a changed candidate invalidates key confirmation and approval errors preserve entered resource limits', async () => {
+  const ui = load(); onboardingOwner(ui); ui.setNodePairSession(pairingSession(), true); ui.node('node-key-confirm').checked = true;
+  ui.setNodePairSession(pairingSession({claims: [{...pairingSession().claims[0], attempt_id: 'attempt-new', fingerprint: 'cd'.repeat(32)}]}));
+  assert.equal(ui.node('node-key-confirm').checked, false);
+  ui.node('node-key-confirm').checked = true; ui.node('node-limit-cpu').value = '6';
+  ui.setAPI(async () => { throw new Error('response lost; check status'); }); await ui.approveNodePair();
+  assert.equal(ui.nodePair.session.state, 'claimed'); assert.equal(ui.node('node-limit-cpu').value, '6'); assert.match(ui.node('node-pair-error').textContent, /response lost/); assert.equal(ui.node('node-pair-create').hidden, true);
+});
+test('closing pairing preserves progress and never cancels or revokes a device', async () => {
+  const ui = load(); onboardingOwner(ui); ui.setNodePairSession(pairingSession(), true); ui.node('node-dialog').showModal();
+  let writes = 0; ui.setAPI(async () => { writes++; }); ui.closeNodePair();
+  assert.equal(ui.node('node-dialog').open, false); assert.equal(ui.nodePair.session.id, 'pair-test'); assert.equal(writes, 0);
+  ui.setNodePairSession(pairingSession({state: 'enrolled', node_id: 'node-test'})); await ui.cancelNodePair(); assert.equal(writes, 0);
+});
+test('enrollment success alone never enables first VM creation', () => {
+  const ui = load(); onboardingOwner(ui); ui.setNodePairSession(pairingSession({state: 'enrolled', node_id: 'node-test', node: {id: 'node-test', owner_kind: 'project', last_seen: new Date().toISOString(), status: {phase: 'preparing'}, capabilities: []}}), true);
+  assert.equal(ui.node('node-pair-create').hidden, true); assert.equal(ui.node('node-pair-create').disabled, true);
+  assert.match(ui.node('node-result-title').textContent, /准备/);
+});
+
+test('UTF-8 terminal bytes survive base64 transport', () => {
+  const ui = load(); const data = new TextEncoder().encode('研究员\r\x03\x1b[A');
+  assert.deepEqual(Array.from(ui.decodeBytes(ui.encodeBytes(data))), Array.from(data));
+});
+test('large paste uses bounded serialized chunks without changing bytes', async () => {
+  const ui = load(); const t = terminal(); const calls = []; let active = 0;
+  ui.setAPI(async (path, body) => { active++; assert.equal(active, 1); await new Promise(resolve => setTimeout(resolve, 1)); calls.push({path, body}); active--; });
+  const data = new TextEncoder().encode('样本'.repeat(800) + '\x03');
+  ui.sendInput(t, data); await t.sending;
+  assert.equal(calls.length, Math.ceil(data.length / 1536));
+  const chunks = calls.map(call => { assert.match(call.path, /\/input$/); const bytes = Buffer.from(call.body.data, 'base64'); assert.ok(bytes.length <= 1536); return bytes; });
+  assert.deepEqual(Buffer.concat(chunks), Buffer.from(data)); assert.equal(t.pendingBytes, 0);
+});
+test('input failure closes session and does not replay queued input', async () => {
+  const ui = load(); const t = terminal(); const calls = []; ui.app.terminal = t;
+  ui.setAPI(async path => { calls.push(path); if (path.endsWith('/input')) throw new Error('lost response'); });
+  ui.sendInput(t, new TextEncoder().encode('x'.repeat(4000))); await t.sending;
+  assert.equal(t.closed, true); assert.equal(t.term.options.disableStdin, true);
+  assert.equal(calls.filter(path => path.endsWith('/input')).length, 1);
+  assert.equal(calls.filter(path => path.endsWith('/close')).length, 1);
+});
+test('closed or not-ready sessions cannot receive input', async () => {
+  const ui = load(); let calls = 0; ui.setAPI(async () => { calls++; });
+  const t = terminal(); t.ready = false; ui.sendInput(t, new Uint8Array([3])); await t.sending;
+  t.ready = true; t.closed = true; ui.sendInput(t, new Uint8Array([3])); await t.sending;
+  assert.equal(calls, 0);
+});
+
+test('filesystem capacities use IEC units through PiB and reject missing values', () => {
+  const ui = load();
+  assert.equal(ui.bytes(0), '0 B');
+  assert.equal(ui.bytes(1024), '1.0 KiB');
+  assert.equal(ui.bytes(1024 ** 3), '1.0 GiB');
+  assert.equal(ui.bytes(1024 ** 4), '1.0 TiB');
+  assert.equal(ui.bytes(1024 ** 5), '1.0 PiB');
+  assert.equal(ui.bytes(undefined), '—');
+  assert.equal(ui.bytes(-1), '—');
+});
+
+
+test('SSO login discovery exposes only the same-origin login route', async () => {
+  const ui = load(); ui.setAPI(async () => ({mode: 'sso', login_url: '/auth/login'}));
+  await ui.discoverLogin();
+  assert.equal(ui.app.authMode, 'sso'); assert.equal(ui.node('login-panel').hidden, false);
+  assert.equal(ui.node('identity-name').textContent, '尚未登录');
+  const other = load(); other.setAPI(async () => ({mode: 'sso', login_url: 'https://untrusted.test/login'}));
+  await other.discoverLogin(); assert.equal(other.app.authMode, 'local-demo');
+});
+test('SSO profile uses text and clears subject on logout', () => {
+  const ui = load(); ui.showSSO({subject: '<img src=x>', role: 'operator', project: 'enterprise'});
+  assert.equal(ui.node('identity-name').textContent, '企业账号');
+  assert.equal(ui.node('identity-name').title, '<img src=x>');
+  assert.match(ui.node('identity-role').textContent, /enterprise/);
+  ui.showSSO({subject: 'opaque-id', name: '<img src=x>', role: 'operator', project: 'enterprise'});
+  assert.equal(ui.node('identity-name').textContent, '<img src=x>');
+  assert.equal(ui.node('identity-name').children.length, 0);
+  assert.equal(ui.node('logout').hidden, false); assert.equal(ui.node('login-panel').hidden, true);
+  ui.showSSO(null); assert.equal(ui.app.user, null); assert.equal(ui.node('logout').hidden, true);
+  assert.equal(ui.node('identity-name').title, '');
+});
+
+test('viewer controls cannot enable guest execution or VM mutations', () => {
+  const ui = load(); ui.app.authorized = true;
+  assert.equal(ui.canWrite(), true);
+  ui.showSSO({subject: 'reader', project: 'enterprise', role: 'viewer'});
+  assert.equal(ui.canWrite(), false);
+  ui.showSSO({subject: 'operator', project: 'enterprise', role: 'operator'});
+  assert.equal(ui.canWrite(), true);
+});
+
+
+test('ending a session clears private files, VM data and terminal scrollback', () => {
+  const ui = load(); let disposed = false; const t = terminal(); t.term.dispose = () => { disposed = true; };
+  ui.app.terminal = t; ui.app.authorized = true; ui.app.csrf = 'secret'; ui.app.data = {sandboxes: [{id: 'private'}]};
+  ui.app.files.set('private', {text: 'private'}); ui.app.mounts.set('private', {}); ui.node('preview-text').textContent = 'private';
+  ui.app.fileSelection = {sandbox: 'private', path: '/workspace/private.txt'}; ui.app.terminalOpen = true;
+  ui.node('detail-technical').textContent = 'private-generation'; ui.node('preview-name').title = '/workspace/private.txt';
+  ui.node('file-search').value = 'private';
+  ui.clearPrivateState();
+  assert.equal(ui.app.data, null); assert.equal(ui.app.files.size, 0); assert.equal(ui.app.mounts.size, 0);
+  assert.equal(ui.app.terminal, null); assert.equal(disposed, true); assert.equal(ui.node('preview-text').textContent, '');
+  assert.equal(ui.app.authorized, false); assert.equal(ui.app.csrf, ''); assert.equal(ui.app.authEpoch, 1);
+  assert.equal(ui.app.fileSelection, null); assert.equal(ui.app.terminalOpen, false);
+  assert.equal(ui.node('detail-technical').textContent, ''); assert.equal(ui.node('preview-name').title, '');
+  assert.equal(ui.node('file-search').value, '');
+});
+
+
+test('late lifecycle rendering after session expiry tolerates cleared data', () => {
+  const ui = load(); ui.clearPrivateState(); assert.doesNotThrow(() => ui.renderSandboxes());
+});
+
+
+test('instance search matches ID and node while omitting deleted resources', () => {
+  const ui = load(); ui.app.data = {nodes: [{id:'node-a', name:'Mac Node', online:true}], operations: []};
+  const boxes = [{id:'sbx-123', name:'research', node_id:'node-a', observed:'running', readiness:'ready'}, {id:'sbx-gone', name:'research-old', observed:'deleted'}];
+  assert.equal(ui.filteredSandboxes(boxes, '123').length, 1);
+  assert.equal(ui.filteredSandboxes(boxes, 'mac node').length, 1);
+  assert.equal(ui.filteredSandboxes(boxes, 'missing').length, 0);
+  assert.equal(ui.filteredSandboxes(boxes).length, 1);
+});
+test('status filters distinguish busy resources and offline-node uncertainty', () => {
+  const ui = load(); ui.app.data = {nodes: [{id:'online', online:true}, {id:'offline', online:false}], operations:[{sandbox_id:'pending',state:'queued'}]};
+  const boxes = [{id:'ready', node_id:'online', observed:'running',readiness:'ready'}, {id:'pending',node_id:'online',observed:'stopped'}, {id:'uncertain',node_id:'offline',observed:'running',readiness:'ready'}];
+  assert.deepEqual(Array.from(ui.filteredSandboxes(boxes, '', 'pending'), box => box.id), ['pending']);
+  assert.deepEqual(Array.from(ui.filteredSandboxes(boxes, '', 'attention'), box => box.id), ['uncertain']);
+  assert.equal(ui.filteredSandboxes(boxes, '', 'stopped').length, 1);
+});
+test('deep links accept only declared views and tabs and never read bootstrap fragments', () => {
+  const ui = load();
+  assert.deepEqual(JSON.parse(JSON.stringify(ui.routeFromSearch('?view=nodes&instance=sbx-123&tab=files'))), {view:'nodes', sandbox:'sbx-123', tab:'files'});
+  assert.deepEqual(JSON.parse(JSON.stringify(ui.routeFromSearch('?view=unknown&tab=https://invalid.example'))), {view:'sandboxes', sandbox:null, tab:'overview'});
+});
+test('refresh failure preserves data but disables changes and reports staleness', async () => {
+  const ui = load(); ui.app.authorized = true; ui.app.connected = true;
+  const prior = {sandboxes:[{id:'existing'}]}; ui.app.data = prior; ui.app.lastUpdated = new Date();
+  ui.setAPI(async () => { throw new Error('network unavailable'); });
+  await ui.refresh();
+  assert.equal(ui.app.data, prior); assert.equal(ui.app.connected, false); assert.equal(ui.app.loading, false);
+  assert.match(ui.node('connection').textContent, /过期/); assert.match(ui.node('refresh-note').textContent, /最近成功同步/);
+  assert.equal(ui.node('create-open').disabled, true); assert.equal(ui.node('refresh').disabled, false);
+});
+
+test('terminal width stays usable and rejects malformed saved preferences', () => {
+  const ui = load();
+  assert.equal(ui.clampTerminalRatio(-100), 30);
+  assert.equal(ui.clampTerminalRatio(100), 65);
+  assert.equal(ui.clampTerminalRatio(52), 52);
+  assert.equal(ui.clampTerminalRatio(NaN), 45);
+  assert.equal(ui.clampTerminalRatio(Infinity), 45);
+  ui.setTerminalRatio(100);
+  assert.equal(ui.app.terminalRatio, 65);
+  assert.equal(ui.node('workspace-resizer').getAttribute('aria-valuenow'), '65');
+  assert.match(ui.node('workspace-split').style.getPropertyValue('--terminal-width'), /^65%$/);
+});
+
+test('folding preserves the live PTY and expanding refits the same terminal', async () => {
+  const ui = load(); const t = terminal(); let fits = 0, disposed = 0; const calls = [];
+  t.fit = {fit() { fits++; }}; t.term.focus = () => {}; t.term.dispose = () => { disposed++; };
+  ui.app.terminal = t; ui.app.terminalOpen = true; ui.setAPI(async path => calls.push(path));
+  ui.setTerminalOpen(false);
+  assert.equal(ui.app.terminal, t); assert.equal(t.id, 'test-session'); assert.equal(t.closed, false);
+  assert.equal(t.ready, true); assert.equal(t.abort.signal.aborted, false); assert.equal(disposed, 0);
+  assert.equal(ui.node('workspace-split').classList.contains('terminal-open'), false);
+  assert.equal(ui.node('terminal-toggle').getAttribute('aria-expanded'), 'false');
+  assert.equal(fits, 0);
+  ui.setTerminalOpen(true);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(ui.app.terminal, t); assert.equal(t.closed, false); assert.ok(fits > 0);
+  assert.equal(ui.node('workspace-split').classList.contains('terminal-open'), true);
+  assert.equal(ui.node('terminal-toggle').getAttribute('aria-expanded'), 'true');
+  assert.deepEqual(calls, []); assert.equal(disposed, 0);
+});
+
+test('hidden or zero-sized terminal never sends a meaningless fit', () => {
+  const ui = load(); const t = terminal(); let fits = 0; t.fit = {fit() { fits++; }}; ui.app.terminal = t;
+  ui.app.terminalOpen = false; ui.fitTerminal(t); assert.equal(fits, 0);
+  ui.app.terminalOpen = true; ui.node('terminal-host').getBoundingClientRect = () => ({width: 0, height: 0});
+  ui.fitTerminal(t); assert.equal(fits, 0);
+});
+
+test('keyboard separator changes width within bounds without hijacking other keys', () => {
+  const ui = load(); let prevented = 0;
+  const press = key => ui.resizeTerminalByKey({key, preventDefault() { prevented++; }});
+  press('Home'); assert.equal(ui.app.terminalRatio, 30);
+  press('ArrowLeft'); assert.equal(ui.app.terminalRatio, 30);
+  press('End'); assert.equal(ui.app.terminalRatio, 65);
+  press('ArrowRight'); assert.equal(ui.app.terminalRatio, 65);
+  press('ArrowLeft'); assert.ok(ui.app.terminalRatio < 65);
+  const previous = ui.app.terminalRatio, handled = prevented;
+  press('Tab'); assert.equal(ui.app.terminalRatio, previous); assert.equal(prevented, handled);
+});
+
+test('file directory navigation stays inside the permitted root', () => {
+  const ui = load();
+  assert.equal(ui.parentDirectory({root: '/workspace', path: '/workspace/project/src'}), '/workspace/project');
+  assert.equal(ui.parentDirectory({root: '/data', path: '/data/demo'}), '/data');
+  assert.equal(ui.parentDirectory({root: '/data', path: '/data'}), null);
+  assert.equal(ui.parentDirectory({root: '/data', path: '/database/private'}), null);
+  assert.equal(ui.parentDirectory({path: '/workspace'}), null);
+  assert.equal(ui.parentDirectory(null), null);
+});
+
+test('file search is case insensitive, directories sort first and source order is untouched', () => {
+  const ui = load(); const record = {entries: [
+    {name: 'hello10.txt', type: 'file'}, {name: 'z-dir', type: 'directory'},
+    {name: 'Hello2.txt', type: 'file'}, {name: 'a-dir', type: 'dir'},
+  ]};
+  assert.deepEqual(Array.from(ui.filteredFileEntries(record), entry => entry.name), ['a-dir', 'z-dir', 'Hello2.txt', 'hello10.txt']);
+  assert.deepEqual(Array.from(ui.filteredFileEntries(record, ' HELLO '), entry => entry.name), ['Hello2.txt', 'hello10.txt']);
+  assert.equal(ui.filteredFileEntries(record, 'no-match').length, 0);
+  assert.deepEqual(record.entries.map(entry => entry.name), ['hello10.txt', 'z-dir', 'Hello2.txt', 'a-dir']);
+});
+
+test('returning from a file preview clears its selection and restores list focus', () => {
+  const ui = load(); const cached = {path: '/workspace', entries: [{name: 'hello.txt', type: 'file'}]};
+  ui.app.selected = 'sandbox'; ui.app.files.set('sandbox', cached); ui.app.fileSelection = {sandbox: 'sandbox', path: '/workspace/hello.txt'};
+  ui.node('file-preview').hidden = false; ui.node('file-workspace').classList.add('has-preview');
+  ui.node('preview-text').textContent = 'private content'; ui.node('preview-name').title = '/workspace/hello.txt';
+  ui.closeFilePreview({focus: true});
+  assert.equal(ui.app.fileSelection, null); assert.equal(ui.node('file-preview').hidden, true);
+  assert.equal(ui.node('file-workspace').classList.contains('has-preview'), false);
+  assert.equal(ui.node('preview-text').textContent, ''); assert.equal(ui.node('preview-name').title, '');
+  assert.equal(ui.node('file-selection-count').textContent, '1 项');
+  assert.equal(ui.app.files.get('sandbox'), cached); assert.equal(ui.document.activeElement, ui.node('file-search'));
+});
+
+test('rerendering a directory retains its selected file preview', () => {
+  const ui = load(); ui.app.selected = 'sandbox';
+  const record = {path: '/workspace', root: '/workspace', entries: [{path: '/workspace/hello.txt', name: 'hello.txt', type: 'file', size: 10}]};
+  ui.app.fileSelection = {sandbox: 'sandbox', path: '/workspace/hello.txt'};
+  ui.node('file-preview').hidden = false; ui.node('preview-text').textContent = 'still reading';
+  ui.renderFiles(record); ui.renderFiles(record);
+  assert.equal(ui.node('file-preview').hidden, false); assert.equal(ui.node('preview-text').textContent, 'still reading');
+  assert.equal(ui.app.fileSelection.path, '/workspace/hello.txt');
+  assert.equal(ui.node('files-status').textContent, '');
+  assert.equal(ui.node('file-selection-count').textContent, '1 项 · 已选择 1 个文件');
+});
+
+test('file footer shows filtered totals without repeating counts in the loading status', () => {
+  const ui = load(); ui.app.selected = 'sandbox';
+  const record = {path: '/workspace', root: '/workspace', entries: [
+    {path: '/workspace/hello.txt', name: 'hello.txt', type: 'file'},
+    {path: '/workspace/readme.md', name: 'readme.md', type: 'file'},
+  ]};
+  ui.app.files.set('sandbox', record); ui.node('files-status').textContent = '正在读取…';
+  ui.node('file-search').value = 'hello'; ui.renderFiles(record);
+  assert.equal(ui.node('file-selection-count').textContent, '1 / 2 项');
+  assert.equal(ui.node('files-status').textContent, '');
+  ui.node('file-search').value = ''; ui.renderFiles(record);
+  assert.equal(ui.node('file-selection-count').textContent, '2 项');
+});
+
+function fileUI() {
+  const ui = load();
+  ui.app.authorized = true; ui.app.connected = true; ui.app.selected = 'file-vm';
+  ui.app.data = {nodes: [{id: 'node', online: true}], sandboxes: [{id: 'file-vm', node_id: 'node', observed: 'running', desired: 'running', readiness: 'ready', generation: 1, boot_id: 'boot'}], operations: []};
+  ui.node('detail-dialog').showModal();
+  const roots = ['/workspace', '/data'].map(path => { const button = ui.document.createElement('button'); button.dataset.root = path; return button; });
+  function descendants(node) { return (node.children || []).flatMap(child => [child, ...descendants(child)]); }
+  ui.document.querySelectorAll = selector => selector.split(',').flatMap(part => {
+    part = part.trim();
+    if (part === '[data-root]') return roots;
+    const match = part.match(/^#([\w-]+) (button|tr\[data-path\])$/);
+    if (!match) return [];
+    return descendants(ui.node(match[1])).filter(child => match[2] === 'button' ? child.tagName === 'BUTTON' : child.tagName === 'TR' && child.dataset.path);
+  });
+  ui.roots = roots;
+  ui.record = {root: '/workspace', path: '/workspace/project', identity: JSON.stringify(['file-vm', 1, 'boot']), entries: [
+    {name: 'data', path: '/workspace/project/data', type: 'directory'},
+    {name: 'readme.txt', path: '/workspace/project/readme.txt', type: 'file'},
+    {name: 'linked', path: '/workspace/project/linked', type: 'symlink'},
+  ]};
+  return ui;
+}
+
+test('delayed directory reads ignore duplicate browse and file-tab requests', async () => {
+  const ui = fileUI(); const calls = []; let finish;
+  ui.setAPI((path, body) => { calls.push({path, body}); return new Promise(resolve => { finish = resolve; }); });
+  const first = ui.browse('/workspace/project');
+  const duplicate = ui.browse('/data'); const extraRead = ui.browse('/workspace/project/readme.txt', 'read');
+  ui.changeTab('overview'); ui.changeTab('files'); ui.changeTab('files');
+  assert.equal(calls.length, 1); assert.equal(calls[0].body.path, '/workspace/project');
+  assert.equal(ui.node('file-list').getAttribute('aria-busy'), 'true');
+  assert.ok(ui.roots.every(button => button.disabled)); assert.equal(ui.node('files-refresh').disabled, true);
+  finish(ui.record); await Promise.all([first, duplicate, extraRead]);
+  assert.equal(ui.app.files.get('file-vm').path, '/workspace/project');
+  assert.equal(ui.node('file-list').getAttribute('aria-busy'), 'false');
+  assert.equal(ui.node('files-status').textContent, '');
+  assert.ok(ui.roots.every(button => !button.disabled)); assert.equal(ui.node('files-refresh').disabled, false);
+});
+
+test('pending previews disable navigation and rows through cached rerenders, preserving symlinks', async () => {
+  const ui = fileUI(); ui.app.files.set('file-vm', ui.record); ui.renderFiles(ui.record);
+  const buttons = () => ui.document.querySelectorAll('#file-list button');
+  assert.deepEqual(buttons().map(button => Boolean(button.disabled)), [false, true, false]);
+  let finish; let calls = 0;
+  ui.setAPI(() => { calls++; return new Promise(resolve => { finish = resolve; }); });
+  const reading = ui.browse('/workspace/project/readme.txt', 'read');
+  ui.changeTab('files'); ui.renderFiles(ui.record);
+  assert.equal(ui.node('files-status').textContent, '正在读取…');
+  for (const control of [...ui.roots, ...ui.document.querySelectorAll('#file-breadcrumbs button'), ...buttons(), ui.node('files-up'), ui.node('file-search')]) assert.equal(control.disabled, true);
+  // Direct event invocation represents a click already queued before disabling.
+  buttons()[0].events.get('click')(); ui.document.querySelectorAll('#file-breadcrumbs button')[0].events.get('click')();
+  assert.equal(calls, 1);
+  finish({path: '/workspace/project/readme.txt', text: 'confirmed content', size: 17}); await reading;
+  assert.equal(ui.node('preview-text').textContent, 'confirmed content');
+  assert.deepEqual(buttons().map(button => Boolean(button.disabled)), [false, true, false]);
+  assert.equal(ui.node('files-up').disabled, false); assert.equal(ui.node('file-search').disabled, false);
+});
+
+test('a failed file request unlocks controls for one explicit retry', async () => {
+  const ui = fileUI(); let reject; let calls = 0;
+  ui.setAPI(() => { calls++; return new Promise((_, fail) => { reject = fail; }); });
+  const reading = ui.browse('/workspace'); const duplicate = ui.browse('/workspace');
+  assert.equal(calls, 1);
+  reject(new Error('read failed')); await Promise.all([reading, duplicate]);
+  assert.equal(calls, 1); assert.equal(ui.node('files-status').textContent, 'read failed');
+  assert.equal(ui.app.busy.has('files:file-vm'), false); assert.ok(ui.roots.every(button => !button.disabled));
+  ui.setAPI(async () => { calls++; return ui.record; }); await ui.browse('/workspace/project');
+  assert.equal(calls, 2); assert.equal(ui.app.files.get('file-vm').path, '/workspace/project');
+});
+
+test('in-flight file reads stay isolated by sandbox and ignore stale identity or logout replies', async () => {
+  const ui = fileUI(); const completions = [];
+  ui.setAPI(() => new Promise(resolve => completions.push(resolve)));
+  const first = ui.browse('/workspace/project');
+  ui.app.data.sandboxes.push({...ui.app.data.sandboxes[0], id: 'another-vm'}); ui.app.selected = 'another-vm';
+  const second = ui.browse('/workspace');
+  assert.equal(completions.length, 2);
+  completions[0](ui.record); await first;
+  assert.equal(ui.app.files.has('file-vm'), false); assert.equal(ui.app.busy.has('files:another-vm'), true);
+  ui.app.data.sandboxes[1].generation = 2;
+  completions[1]({...ui.record, path: '/workspace'}); await second;
+  assert.equal(ui.app.files.has('another-vm'), false); assert.equal(ui.app.busy.size, 0);
+  const late = ui.browse('/workspace/private.txt', 'read'); ui.clearPrivateState();
+  completions[2]({path: '/workspace/private.txt', text: 'private content'}); await late;
+  assert.equal(ui.app.files.size, 0); assert.equal(ui.node('preview-text').textContent, '');
+});
+
+test('enterprise reauthentication keeps the current console route without carrying secrets', () => {
+  const ui = load();
+  const target = new URL(ui.loginLocation('/console/', '?instance=sbx-123&tab=files', 'expired'), 'https://sandbox.test');
+  assert.equal(target.pathname, '/login');
+  assert.equal(target.searchParams.get('next'), '/console/?instance=sbx-123&tab=files');
+  assert.equal(target.searchParams.get('reason'), 'expired');
+  assert.equal(ui.loginLocation('/console/', '?instance=private', 'signed-out'), '/login?reason=signed-out');
+  assert.equal(new URL(ui.loginLocation('//evil.test', '?token=secret'), 'https://sandbox.test').searchParams.get('next'), '/console/');
+});
+
+function adminUI(role = 'owner', max = 2) {
+  const ui = load(); ui.app.authorized = true; ui.app.connected = true;
+  ui.app.data = {project: 'enterprise', nodes: [], sandboxes: [], operations: [], storage: [], limits: {max_vms: max, can_manage: true}, inventory: {scope: 'project', running: 2, stopped: 1, pending: 1, unresolved: 1, actual_running: 3, untracked_running: 1, allocated: 4, status: 'known', sources: [{name: 'test-mac', running: 3, stopped: 1, unknown: 0, instances: [{name: '<old-vm>', state: 'Running', managed: false}, {name: 'known-vm', state: 'Stopped', managed: true}]}]}};
+  ui.showSSO({subject: 'admin@example.test', role, project: 'enterprise'}); return ui;
+}
+const submitEvent = {preventDefault() {}};
+
+test('quota capability requires an authorized SSO owner and server capability', async () => {
+  for (const role of ['viewer', 'operator', 'owner']) {
+    const ui = adminUI(role); let calls = 0; ui.setAPI(async () => { calls++; return {limits: {max_vms: 2, can_manage: true}}; });
+    assert.equal(ui.canManageLimits(), role === 'owner'); assert.equal(ui.node('limits-open').hidden, role !== 'owner');
+    await ui.openLimits(); assert.equal(calls, role === 'owner' ? 1 : 0);
+    ui.app.data.limits.can_manage = false; ui.renderAdminControls(); assert.equal(ui.canManageLimits(), false); assert.equal(ui.node('limits-open').disabled, true);
+    await ui.openLimits(); assert.equal(calls, role === 'owner' ? 1 : 0);
+  }
+  const local = adminUI(); local.app.authMode = 'local-demo'; assert.equal(local.canManageLimits(), false);
+  const signedOut = adminUI(); signedOut.app.authorized = false; assert.equal(signedOut.canManageLimits(), false);
+});
+
+test('unlimited and unknown quotas are never rendered as the old two-VM limit', () => {
+  const ui = adminUI('owner', null); ui.renderMetrics();
+  assert.equal(ui.node('metric-limit').textContent, '/ 不限制数量');
+  assert.equal(ui.quotaLabel(undefined), '配额待同步'); assert.equal(ui.quotaLabel(0), '配额待同步'); assert.equal(ui.quotaLabel(12), '最多 12 台');
+  assert.equal(ui.node('inventory-summary').hidden, false); assert.match(ui.node('inventory-counts').textContent, /运行 2.*处理中 1/);
+  assert.match(ui.node('inventory-status').textContent, /1 个请求待核对/);
+  ui.showSSO({subject: 'member', role: 'operator', project: 'enterprise'});
+  assert.equal(ui.node('inventory-summary').hidden, true); assert.equal(ui.node('inventory-counts').textContent, '');
+});
+
+test('owner inventory search includes exact owner text without changing ordinary user scope', () => {
+  const ui = adminUI(); const boxes = [{id: 'a', name: 'one', observed: 'running', owner: 'researcher@example.test'}];
+  assert.equal(ui.filteredSandboxes(boxes, 'researcher@example.test').length, 1);
+  ui.showSSO({subject: 'member', role: 'operator', project: 'enterprise'});
+  assert.equal(ui.filteredSandboxes(boxes, 'researcher@example.test').length, 0);
+});
+
+test('quota dialog reads current server state, counts pending reservations and saves unlimited explicitly', async () => {
+  const ui = adminUI(); const calls = []; let resolveRead;
+  ui.setAPI((path, body) => { calls.push({path, body}); if (body === undefined) return new Promise(resolve => { resolveRead = resolve; }); return Promise.resolve({limits: {max_vms: body.max_vms, can_manage: true}}); });
+  const opening = ui.openLimits(); assert.equal(ui.node('limits-dialog').open, true); assert.equal(ui.node('limits-save').disabled, true); assert.equal(ui.node('limits-mode').disabled, true);
+  assert.match(ui.node('limits-usage-note').textContent, /处理中 1.*结果待核对 1/); assert.equal(ui.node('limits-allocated').textContent, '4 台');
+  const source = ui.node('limits-sources').children[0]; assert.equal(source.children[1].children[0].textContent, '<old-vm>'); assert.equal(source.children[1].children[2].textContent, '未关联项目'); assert.equal(source.children[2].children[2].textContent, '当前项目');
+  resolveRead({limits: {max_vms: 8, can_manage: true}}); await opening;
+  assert.equal(ui.node('limits-max').value, '8'); assert.equal(ui.node('limits-save').disabled, false);
+  ui.node('limits-mode').value = 'unlimited'; await ui.saveLimits(submitEvent);
+  assert.equal(calls.length, 2); assert.equal(calls[1].path, '/api/admin/limits'); assert.deepEqual(JSON.parse(JSON.stringify(calls[1].body)), {max_vms: null});
+  assert.equal(ui.app.data.limits.max_vms, null); assert.equal(ui.node('limits-dialog').open, false); assert.equal(ui.node('metric-limit').textContent, '/ 不限制数量');
+});
+
+test('invalid quota values and repeat submits do not send duplicate writes', async () => {
+  const ui = adminUI(); ui.node('limits-dialog').showModal(); let calls = 0, resolveSave;
+  ui.setAPI(() => { calls++; return new Promise(resolve => { resolveSave = resolve; }); });
+  for (const value of ['', '0', '-1', '1.5', '10001', 'NaN']) { ui.node('limits-mode').value = 'limited'; ui.node('limits-max').value = value; await ui.saveLimits(submitEvent); }
+  assert.equal(calls, 0); assert.match(ui.node('limits-error').textContent, /1–10000/);
+  ui.node('limits-max').value = '12'; const saving = ui.saveLimits(submitEvent);
+  assert.equal(ui.node('limits-save').disabled, true); assert.equal(ui.node('limits-close').disabled, true); assert.equal(ui.node('limits-mode').disabled, true);
+  await ui.saveLimits(submitEvent); assert.equal(calls, 1);
+  resolveSave({limits: {max_vms: 12, can_manage: true}}); await saving; assert.equal(ui.app.data.limits.max_vms, 12);
+});
+
+test('quota write failure keeps the entered value and never claims success', async () => {
+  const ui = adminUI(); ui.node('limits-dialog').showModal(); ui.node('limits-mode').value = 'limited'; ui.node('limits-max').value = '6';
+  ui.setAPI(async () => { throw new Error('清单待核对'); }); await ui.saveLimits(submitEvent);
+  assert.equal(ui.node('limits-dialog').open, true); assert.equal(ui.node('limits-max').value, '6'); assert.equal(ui.node('limits-error').hidden, false); assert.equal(ui.node('limits-error').textContent, '清单待核对');
+  assert.equal(ui.node('limits-save').disabled, false); assert.equal(ui.app.data.limits.max_vms, 2); assert.equal(ui.app.limitsSubmitting, false);
+});
+
+test('quota read failure is visible and closing discards late read responses', async () => {
+  const ui = adminUI(); ui.setAPI(async () => { throw new Error('读取失败'); }); await ui.openLimits();
+  assert.equal(ui.node('limits-error').textContent, '读取失败');
+  let resolveRead; ui.setAPI(() => new Promise(resolve => { resolveRead = resolve; })); const opening = ui.openLimits();
+  ui.node('limits-cancel').events.get('click')(); resolveRead({limits: {max_vms: 27, can_manage: true}}); await opening;
+  assert.equal(ui.node('limits-dialog').open, false); assert.equal(ui.app.data.limits.max_vms, 2);
+});
+
+test('logout clears administrator inventory and ignores a late quota write response', async () => {
+  const ui = adminUI(); ui.node('limits-dialog').showModal(); ui.node('limits-mode').value = 'unlimited'; let resolveSave;
+  ui.setAPI(() => new Promise(resolve => { resolveSave = resolve; })); const saving = ui.saveLimits(submitEvent);
+  ui.clearPrivateState(); resolveSave({limits: {max_vms: null, can_manage: true}}); await saving;
+  assert.equal(ui.app.data, null); assert.equal(ui.node('limits-dialog').open, false); assert.equal(ui.node('limits-open').hidden, true); assert.equal(ui.node('limits-sources').children.length, 0);
+  assert.equal(ui.node('limits-usage-note').textContent, ''); assert.equal(ui.node('limits-max').value, ''); assert.equal(ui.node('limits-error').textContent, ''); assert.equal(ui.app.limitsSubmitting, false);
+});
+
+test('late snapshot cannot replace a successfully saved quota or repopulate a signed-out session', async () => {
+  const ui = adminUI(); let resolveSnapshot;
+  ui.setAPI(() => new Promise(resolve => { resolveSnapshot = resolve; })); const refreshing = ui.refresh();
+  ui.app.data.limits = {max_vms: null, can_manage: true}; ui.app.limitsRevision++;
+  resolveSnapshot({nodes: [], sandboxes: [], operations: [], storage: [], limits: {max_vms: 2, can_manage: true}}); await refreshing;
+  assert.equal(ui.app.data.limits.max_vms, null);
+  ui.setAPI(() => new Promise(resolve => { resolveSnapshot = resolve; })); const late = ui.refresh(); ui.clearPrivateState();
+  resolveSnapshot({nodes: [], sandboxes: [{id:'private'}], operations: [], storage: [], limits: {max_vms: 9, can_manage: true}}); await late;
+  assert.equal(ui.app.data, null); assert.equal(ui.node('limits-open').hidden, true);
+});
+
+
+test('live inventory refresh retains an open quota form and user input', () => {
+  const ui = adminUI(); ui.node('limits-dialog').showModal(); ui.node('limits-mode').value = 'limited'; ui.node('limits-max').value = '24';
+  ui.app.data.inventory.allocated = 7; ui.app.data.inventory.actual_running = 5; ui.renderAdminControls();
+  assert.equal(ui.node('limits-allocated').textContent, '7 台'); assert.match(ui.node('limits-usage-note').textContent, /实际运行 5 台/);
+  assert.equal(ui.node('limits-max').value, '24'); assert.equal(ui.node('limits-dialog').open, true);
+});
+
+function socketUI() {
+  const sockets = [], terms = [], http = [];
+  class Socket {
+    constructor(url) { this.url = String(url); this.readyState = 0; this.bufferedAmount = 0; this.frames = []; this.closes = 0; sockets.push(this); }
+    open() { this.readyState = 1; this.onopen?.({}); }
+    send(data) { if (this.readyState !== 1) throw new Error('socket not open'); if (this.failSend) throw new Error('delivery unknown'); this.frames.push(JSON.parse(data)); }
+    message(frame) { this.onmessage?.({data: typeof frame === 'string' ? frame : JSON.stringify(frame)}); }
+    remoteClose() { this.readyState = 3; this.onclose?.({code:1006}); }
+    close() { this.closes++; this.readyState = 3; this.onclose?.({code:1000}); }
+  }
+  class Xterm {
+    constructor(options) { this.options = options; this.cols = 100; this.rows = 30; this.output = []; this.callbacks = []; this.textarea = {setAttribute() {}}; terms.push(this); }
+    loadAddon() {} open() {} onData(fn) { this.data = fn; } onBinary(fn) { this.binary = fn; } onResize(fn) { this.resizing = fn; }
+    resize(cols, rows) { this.cols = cols; this.rows = rows; this.resizing({cols, rows}); }
+    focus() { this.focused = true; }
+    write(data, done) { this.output.push(Buffer.from(data)); if (this.holdWrites) this.callbacks.push(done); else done(); }
+    dispose() { this.disposed = true; }
+  }
+  const FitAddon = {FitAddon: class { fit() {} }};
+  const ui = load({WebSocket: Socket, Terminal: Xterm, FitAddon, ResizeObserver: class { observe() {} disconnect() {} },
+    window: {FitAddon, addEventListener() {}, matchMedia: () => ({matches:false})}, location: {href:'https://sandbox.example:9443/console/?instance=vm', protocol:'https:', host:'sandbox.example:9443'}});
+  ui.app.authorized = true; ui.app.connected = true; ui.app.selected = 'vm'; ui.app.csrf = 'current-csrf';
+  ui.app.data = {nodes:[{id:'node', online:true}], sandboxes:[{id:'vm', owner:'member', node_id:'node', generation:1, boot_id:'original', observed:'running', desired:'running', readiness:'ready'}], operations:[]};
+  ui.showSSO({subject:'member', role:'operator', project:'company'});
+  ui.setAPI(async (path, body) => { http.push({path, body}); throw new Error('enterprise must not use HTTP terminal fallback'); });
+  return Object.assign(ui, {sockets, terms, http});
+}
+async function readySocket(ui) {
+  await ui.connectTerminal(); assert.equal(ui.sockets.length, 1);
+  const socket = ui.sockets[0]; socket.open(); socket.message({type:'ready'});
+  await ui.app.terminal.receiving;
+  return socket;
+}
+
+test('enterprise WebSocket authenticates its first frame and accepts individual onData key events without per-key HTTP waits', async () => {
+  const ui = socketUI(); await ui.connectTerminal();
+  assert.equal(ui.sockets.length, 1); const socket = ui.sockets[0]; const term = ui.terms[0];
+  assert.equal(socket.url, 'wss://sandbox.example:9443/api/sandboxes/vm/terminal-stream');
+  assert.equal(term.options.disableStdin, true); term.data('ignored'); assert.equal(socket.frames.length, 0);
+  socket.open(); assert.deepEqual(socket.frames, [{type:'open', csrf:'current-csrf', cols:100, rows:30}]);
+  term.data('ignored-before-ready'); assert.equal(socket.frames.length, 1);
+  socket.message({type:'ready'}); await ui.app.terminal.receiving;
+  assert.equal(term.options.disableStdin, false); assert.equal(term.focused, true);
+  const keys = ['p','r','i','n','t','f',' ','研究员','\x7f','\x1b[A','\x03','\r'];
+  for (const key of keys) term.data(key);
+  assert.equal(socket.frames.length, keys.length + 1); assert.deepEqual(ui.http, []);
+  assert.deepEqual(Buffer.concat(socket.frames.slice(1).map(frame => Buffer.from(frame.data, 'base64'))), Buffer.from(keys.join('')));
+  assert.equal(term.output.length, 0, 'typing must never synthesize local echo');
+  socket.message({type:'output', data:Buffer.from('guest echoed this').toString('base64')}); await ui.app.terminal.receiving;
+  assert.equal(Buffer.concat(term.output).toString(), 'guest echoed this');
+  await ui.stopTerminal();
+});
+
+test('WebSocket paste and binary input stay byte-exact with bounded chunks and backpressure', async () => {
+  const ui = socketUI(); const socket = await readySocket(ui); const term = ui.terms[0];
+  const pasted = '样本'.repeat(700) + '\x03'; term.data(pasted); term.binary('\x00\xff');
+  const inputs = socket.frames.filter(frame => frame.type === 'input').map(frame => Buffer.from(frame.data, 'base64'));
+  assert.ok(inputs.every(chunk => chunk.length <= 1536));
+  assert.deepEqual(Buffer.concat(inputs), Buffer.concat([Buffer.from(pasted), Buffer.from([0,255])]));
+  socket.bufferedAmount = 65530; const before = socket.frames.filter(frame => frame.type === 'input').length;
+  term.data('cannot-fit');
+  assert.equal(ui.app.terminal.closed, true); assert.equal(term.options.disableStdin, true);
+  assert.equal(socket.frames.filter(frame => frame.type === 'input').length, before);
+  assert.equal(socket.closes, 1); assert.match(ui.node('terminal-message').textContent, /Unknown|未知|不会.*发/);
+  assert.deepEqual(ui.http, []);
+});
+
+test('WebSocket output keeps rendering order and completes only after the final guest output', async () => {
+  const ui = socketUI(); const socket = await readySocket(ui); const terminal = ui.app.terminal; const term = ui.terms[0]; term.holdWrites = true;
+  socket.message({type:'output', data:Buffer.from('first').toString('base64')});
+  socket.message({type:'output', data:Buffer.from('second').toString('base64')});
+  socket.message({type:'exit', state:'completed', exit_code:7}); socket.remoteClose();
+  await Promise.resolve(); assert.equal(term.output.length, 1); assert.notEqual(ui.node('terminal-status').textContent, '已退出 · 7');
+  term.callbacks.shift()(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(term.output.length, 2); term.callbacks.shift()(); await terminal.receiving;
+  assert.equal(Buffer.concat(term.output).toString(), 'firstsecond'); assert.equal(ui.node('terminal-status').textContent, '已退出 · 7');
+  assert.equal(terminal.closed, true); assert.equal(term.options.disableStdin, true); assert.deepEqual(ui.http, []);
+});
+
+test('WebSocket errors and missing exit are Unknown with no reconnect, HTTP fallback, or input replay', async () => {
+  for (const failure of ['send', 'error', 'close', 'malformed']) {
+    const ui = socketUI(); const socket = await readySocket(ui); const terminal = ui.app.terminal; const term = ui.terms[0];
+    term.data('one');
+    if (failure === 'send') { socket.failSend = true; term.data('two'); }
+    if (failure === 'error') socket.onerror?.({});
+    if (failure === 'close') socket.remoteClose();
+    if (failure === 'malformed') socket.message('{bad json');
+    await terminal.receiving; await new Promise(resolve => setImmediate(resolve));
+    term.data('never-replay');
+    assert.equal(terminal.closed, true, failure); assert.equal(term.options.disableStdin, true, failure);
+    assert.match(ui.node('terminal-message').textContent, /Unknown|未知/, failure);
+    assert.equal(socket.frames.filter(frame => frame.type === 'input').length, 1, failure);
+    assert.equal(ui.sockets.length, 1); assert.deepEqual(ui.http, []);
+  }
+});
+
+test('WebSocket output overload closes the terminal instead of growing an unbounded render queue', async () => {
+  const ui = socketUI(); const socket = await readySocket(ui); const terminal = ui.app.terminal; const term = ui.terms[0]; term.holdWrites = true;
+  const data = Buffer.alloc(65536, 65).toString('base64');
+  for (let i = 0; i < 20; i++) socket.message({type:'output', data});
+  assert.equal(terminal.closed, true); assert.equal(socket.closes, 1); assert.equal(term.options.disableStdin, true);
+  assert.ok((terminal.pendingOutputBytes || 0) <= 1024 * 1024);
+  assert.deepEqual(ui.http, []);
+});
+
+test('WebSocket folding keeps the same stream and resize bursts coalesce without blocking keyboard input', async () => {
+  const ui = socketUI(); const socket = await readySocket(ui); const term = ui.terms[0];
+  ui.setTerminalOpen(false); ui.setTerminalOpen(true); assert.equal(socket.closes, 0); assert.equal(ui.sockets.length, 1);
+  term.resize(110,35); term.resize(120,40); term.resize(130,45); term.data('\x03');
+  assert.equal(socket.frames.at(-1).type, 'input');
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.deepEqual(socket.frames.filter(frame => frame.type === 'resize'), [{type:'resize', cols:130, rows:45}]);
+  await ui.stopTerminal(); assert.equal(socket.closes, 1); assert.deepEqual(ui.http, []);
+});
+
+test('WebSocket disposal and logout cancel connecting or connected streams and discard late callbacks', async () => {
+  for (const connected of [false, true]) {
+    const ui = socketUI(); await ui.connectTerminal(); const socket = ui.sockets[0]; const terminal = ui.app.terminal; const term = ui.terms[0];
+    if (connected) { socket.open(); socket.message({type:'ready'}); await terminal.receiving; }
+    const oldOpen = socket.onopen, oldMessage = socket.onmessage;
+    if (connected) ui.clearPrivateState(); else ui.disposeTerminal();
+    assert.equal(socket.closes, 1); assert.equal(terminal.closed, true); assert.equal(term.disposed, true);
+    const count = socket.frames.length;
+    oldOpen?.({}); oldMessage?.({data:JSON.stringify({type:'output', data:Buffer.from('late private output').toString('base64')})});
+    await terminal.receiving;
+    assert.equal(socket.frames.length, count); assert.equal(term.output.length, 0); assert.equal(ui.app.terminal, null);
+    assert.deepEqual(ui.http, []);
+  }
+});
+
+function sharedUI(permission = 'owner', overrides = {}) {
+  const ui = load(overrides); onboardingOwner(ui);
+  ui.app.user = {subject: permission === 'owner' ? 'alice' : 'bob', role: 'operator', project: 'test-project'};
+  const box = {id: 'sbx-shared', name: 'research', owner: 'alice', node_id: 'node-shared', generation: 1,
+    observed: 'running', desired: 'running', readiness: 'ready', runtime: 'mac-vz',
+    access: {view: true, use: permission !== 'view', manage: ['owner', 'manage'].includes(permission), share: permission === 'owner', delete: permission === 'owner'}};
+  ui.app.data = {sandboxes: [box], nodes: [{id: box.node_id, name: 'studio', online: true}], operations: [], storage: []};
+  ui.app.selected = box.id; ui.node('detail-dialog').showModal();
+  return Object.assign(ui, {box});
+}
+function treeText(node) { return [node.textContent, ...node.children.map(treeText)].join(' '); }
+function descendants(node) { return node.children.flatMap(child => [child, ...descendants(child)]); }
+function shareMembers() { return [{subject: 'alice', role: 'operator'}, {subject: 'bob', role: 'operator'}, {subject: 'observer', role: 'viewer'}]; }
+
+test('shared instance controls distinguish view, use and manage permissions', async () => {
+  for (const permission of ['view', 'use', 'manage', 'owner']) {
+    const ui = sharedUI(permission); const calls = []; ui.setAPI(async (...args) => { calls.push(args); return {}; });
+    ui.renderDetail();
+    assert.equal(ui.node('terminal-connect').disabled, permission === 'view', permission);
+    assert.equal(ui.node('files-refresh').disabled, permission === 'view', permission);
+    assert.equal(ui.node('detail-lifecycle').children[0].disabled, ['view', 'use'].includes(permission), permission);
+    assert.equal(ui.node('share-open').hidden, permission !== 'owner', permission);
+    assert.match(treeText(ui.node('detail-info')), /alice/);
+    if (['view', 'use'].includes(permission)) { await ui.lifecycle(ui.box, 'stop'); assert.equal(calls.length, 0); }
+  }
+});
+
+test('missing access preserves legacy owners but never grants another member permission', () => {
+  const ui = sharedUI('use'); delete ui.box.access;
+  assert.equal(ui.canAccess(ui.box, 'use'), false);
+  assert.equal(ui.canAccess(ui.box, 'share'), false);
+  ui.app.user.subject = 'alice'; assert.equal(ui.canAccess(ui.box, 'use'), true);
+  ui.app.user.role = 'viewer'; assert.equal(ui.canAccess(ui.box, 'use'), false);
+  ui.box.access = {view: true, use: true, manage: true, share: true};
+  assert.equal(ui.canAccess(ui.box, 'manage'), false);
+});
+
+test('sharing dialog invites a selected member with explicit permission and can update then revoke it', async () => {
+  const ui = sharedUI(); const calls = []; let shares = [];
+  ui.setAPI(async (path, body) => {
+    calls.push({path, body});
+    if (path === '/api/members') return shareMembers();
+    assert.ok(path.startsWith('/api/sandboxes/sbx-shared/shares'));
+    if (body) shares = path.endsWith('/revoke') ? [] : [{subject: body.subject, permission: body.permission}];
+    return {shares};
+  });
+  await ui.openShares();
+  assert.equal(ui.node('share-dialog').open, true);
+  assert.equal(ui.node('share-member').children.some(child => child.value === 'alice'), false);
+  assert.equal(ui.node('share-member').children.some(child => child.value === 'bob'), true);
+  ui.node('share-member').value = 'bob'; ui.node('share-permission').value = 'use';
+  await ui.node('share-form').events.get('submit')({preventDefault() {}});
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.at(-1))), {path: '/api/sandboxes/sbx-shared/shares', body: {subject: 'bob', permission: 'use'}});
+  assert.match(treeText(ui.node('share-list')), /bob/);
+  const select = descendants(ui.node('share-list')).find(node => node.tagName === 'SELECT');
+  select.value = 'manage';
+  await descendants(ui.node('share-list')).find(node => node.textContent === '保存').events.get('click')();
+  assert.equal(calls.at(-1).body.permission, 'manage');
+  await descendants(ui.node('share-list')).find(node => node.textContent === '撤销').events.get('click')();
+  assert.equal(calls.at(-1).path, '/api/sandboxes/sbx-shared/shares/revoke');
+  assert.equal(calls.at(-1).body.subject, 'bob');
+  assert.doesNotMatch(treeText(ui.node('share-list')), /bob/);
+});
+
+test('sharing cannot give a project viewer use or manage permission', async () => {
+  const ui = sharedUI(); const writes = [];
+  ui.setAPI(async (path, body) => { if (body) writes.push(body); return path === '/api/members' ? shareMembers() : {shares: []}; });
+  await ui.openShares();
+  ui.node('share-member').value = 'observer'; ui.node('share-permission').value = 'use';
+  ui.node('share-member').events.get('change')();
+  assert.equal(ui.node('share-permission').value, 'view');
+  assert.equal(ui.node('share-permission').children.find(option => option.value === 'use').disabled, true);
+  await ui.saveShare('observer', 'manage');
+  assert.equal(writes.length, 0);
+  assert.match(ui.node('share-error').textContent, /查看/);
+});
+
+test('a shared manager cannot list members or reshare through the dialog', async () => {
+  const ui = sharedUI('manage'); const requests = [];
+  ui.setAPI(async path => { requests.push(path); return []; });
+  await ui.openShares(); await ui.saveShare('observer', 'view'); await ui.revokeShare('observer');
+  assert.equal(requests.length, 0); assert.notEqual(ui.node('share-dialog').open, true);
+});
+
+test('logout and closed sharing dialogs discard delayed member and share responses', async () => {
+  for (const action of ['logout', 'close', 'lost-access']) {
+    const ui = sharedUI(); const resolvers = [];
+    ui.setAPI(() => new Promise(resolve => resolvers.push(resolve)));
+    const pending = ui.openShares();
+    if (action === 'logout') ui.clearPrivateState();
+    if (action === 'close') ui.closeShares();
+    if (action === 'lost-access') { ui.box.access.share = false; ui.renderDetail(); }
+    resolvers[0](shareMembers()); resolvers[1]({shares: [{subject: 'private-member', permission: 'use'}]}); await pending;
+    assert.equal(ui.node('share-dialog').open, false, action);
+    assert.equal(ui.node('share-list').children.length, 0, action);
+    assert.equal(ui.node('share-member').children.length, 0, action);
+  }
+});
+
+test('failed sharing mutations keep the prior grants and allow a deliberate retry', async () => {
+  const ui = sharedUI();
+  ui.setAPI(async (path, body) => { if (body) throw new Error('保存失败'); return path === '/api/members' ? shareMembers() : {shares: [{subject: 'bob', permission: 'use'}]}; });
+  await ui.openShares(); await ui.saveShare('bob', 'manage');
+  assert.match(treeText(ui.node('share-list')), /bob/);
+  assert.match(ui.node('share-error').textContent, /保存失败/);
+  assert.equal(descendants(ui.node('share-list')).find(node => node.textContent === '保存').disabled, false);
+});
+
+test('a revoked instance disappears and closes sharing and private file state after refresh', async () => {
+  const ui = sharedUI();
+  ui.setAPI(async path => path === '/api/members' ? shareMembers() : {shares: []});
+  await ui.openShares(); ui.app.files.set(ui.box.id, {path: '/workspace', entries: []});
+  ui.setAPI(async () => ({nodes: [], sandboxes: [], operations: [], storage: []}));
+  await ui.refresh();
+  assert.equal(ui.node('share-dialog').open, false);
+  assert.equal(ui.app.files.has(ui.box.id), false);
+  assert.equal(ui.app.selected, null);
+});
+
+test('downgrading a shared user to view closes terminal output and clears private file and mount state', async () => {
+  const ui = socketUI(); const socket = await readySocket(ui); const term = ui.terms[0];
+  ui.node('detail-dialog').showModal();
+  ui.app.files.set('vm', {identity: JSON.stringify(['vm', 1, 'original']), path: '/workspace/private', entries: []});
+  ui.app.mounts.set('vm', {identity: JSON.stringify(['vm', 1, 'original']), mounts: [{source: 'private-source'}]});
+  ui.node('file-breadcrumbs').append({textContent: 'private-directory'});
+  ui.app.data.sandboxes[0].access = {view: true, use: false, manage: false, share: false, delete: false};
+  ui.renderDetail();
+  assert.equal(socket.closes, 1); assert.equal(term.disposed, true);
+  assert.equal(ui.app.terminal, null); assert.equal(ui.app.files.size, 0); assert.equal(ui.app.mounts.size, 0);
+  assert.equal(ui.node('file-breadcrumbs').children.length, 0);
+  assert.equal(ui.node('terminal-toggle').disabled, true);
+});
+
+test('a delayed share update cannot overwrite a reopened sharing dialog', async () => {
+  const ui = sharedUI(); let resolveWrite;
+  ui.setAPI(async (path, body) => {
+    if (body) return new Promise(resolve => { resolveWrite = resolve; });
+    return path === '/api/members' ? shareMembers() : {shares: []};
+  });
+  await ui.openShares(); const saving = ui.saveShare('bob', 'use');
+  ui.closeShares(); await ui.openShares();
+  resolveWrite({shares: [{subject: 'bob', permission: 'use'}]}); await saving;
+  assert.doesNotMatch(treeText(ui.node('share-list')), /bob/);
+  assert.equal(ui.node('share-feedback').hidden, true);
+});
+
+test('mount inspection completed after losing use permission cannot restore private details', async () => {
+  const ui = sharedUI('use'); let resolve;
+  ui.setAPI(() => new Promise(done => { resolve = done; }));
+  const inspecting = ui.checkMounts();
+  ui.box.access.use = false; ui.renderDetail(); ui.node('detail-dialog').close();
+  resolve({state: 'completed', exit_code: 0, mounts: [{source: 'private-source'}]}); await inspecting;
+  assert.equal(ui.app.mounts.has(ui.box.id), false);
+  assert.doesNotMatch(treeText(ui.node('mount-status')), /private-source/);
+});
+
+test('project administrators cannot be selected or granted a lower explicit sharing permission', async () => {
+  const ui = sharedUI(); const writes = [];
+  ui.setAPI(async (path, body) => {
+    if (body) writes.push(body);
+    return path === '/api/members' ? [...shareMembers(), {subject: 'admin', role: 'owner'}] : {shares: []};
+  });
+  await ui.openShares();
+  assert.equal(ui.node('share-member').children.some(option => option.value === 'admin'), false);
+  ui.node('share-member').value = 'admin'; ui.node('share-member').events.get('change')();
+  assert.equal(ui.node('share-save').disabled, true);
+  await ui.saveShare('admin', 'view');
+  assert.equal(writes.length, 0); assert.match(ui.node('share-error').textContent, /管理员/);
+});
+
+test('an explicit share for a promoted administrator shows inherited access and revoking retains that access', async () => {
+  for (const viewingSelf of [false, true]) {
+    const ui = sharedUI(); const writes = [];
+    if (viewingSelf) ui.app.user = {subject: 'admin', role: 'owner', project: 'test-project'};
+    ui.setAPI(async (path, body) => {
+      if (body) { writes.push({path, body}); return {shares: []}; }
+      return path === '/api/members' ? [...shareMembers(), {subject: 'admin', role: 'owner'}] : {shares: [{subject: 'admin', permission: 'view'}]};
+    });
+    await ui.openShares();
+    assert.match(treeText(ui.node('share-list')), /管理员.*继承/);
+    assert.equal(descendants(ui.node('share-list')).find(node => node.tagName === 'SELECT').disabled, true);
+    assert.equal(descendants(ui.node('share-list')).find(node => node.textContent === '保存').disabled, true);
+    assert.equal(descendants(ui.node('share-list')).find(node => node.textContent === '撤销').disabled, false);
+    await descendants(ui.node('share-list')).find(node => node.textContent === '撤销').events.get('click')();
+    assert.equal(writes.length, 1); assert.equal(writes[0].path, '/api/sandboxes/sbx-shared/shares/revoke');
+    assert.equal(writes[0].body.subject, 'admin');
+    assert.match(ui.node('share-feedback').textContent, /共享记录/);
+    assert.match(ui.node('share-feedback').textContent, /管理员.*保留/);
+    assert.doesNotMatch(ui.node('share-feedback').textContent, /连接.*关闭/);
+  }
+});
+
+test('a project with only the instance owner and administrators offers no share recipients', async () => {
+  const ui = sharedUI();
+  ui.setAPI(async path => path === '/api/members' ? [{subject: 'alice', role: 'operator'}, {subject: 'admin', role: 'owner'}] : {shares: []});
+  await ui.openShares();
+  assert.equal(ui.node('share-member').disabled, true);
+  assert.equal(ui.node('share-save').disabled, true);
+  assert.match(treeText(ui.node('share-member')), /暂无/);
+});

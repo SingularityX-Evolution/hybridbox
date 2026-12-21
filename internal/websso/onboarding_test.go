@@ -1,0 +1,295 @@
+package websso
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/onboarding"
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
+)
+
+func prepareOnboarding(t *testing.T, s *Server) onboarding.Bootstrap {
+	t.Helper()
+	dir := t.TempDir()
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifact := []byte("test artifact")
+	sum := sha256.Sum256(artifact)
+	release := onboarding.Release{Version: "test-v1", OS: "darwin", Arch: "arm64", Artifacts: []onboarding.Artifact{{Name: "sbx", URL: s.cfg.PublicOrigin + "/downloads/sbx-darwin-arm64", SHA256: hex.EncodeToString(sum[:]), Size: int64(len(artifact)), Format: "file"}}}
+	payload, _ := json.Marshal(release)
+	ca, err := os.ReadFile(s.cfg.ControlCAFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boot := onboarding.Bootstrap{Version: protocol.Version, ControlURL: "https://nodes.example:9443", CA: string(ca), GrantPublicKey: base64.StdEncoding.EncodeToString(pub), Release: onboarding.SignedRelease{Payload: base64.StdEncoding.EncodeToString(payload), Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(key, payload)), PublicKey: base64.StdEncoding.EncodeToString(pub)}}
+	raw, _ := json.Marshal(boot)
+	s.cfg.OnboardingBootstrapFile = filepath.Join(dir, "bootstrap.json")
+	s.cfg.OnboardingReleaseDir = dir
+	for name, data := range map[string][]byte{"bootstrap.json": raw, "install.sh": []byte("#!/bin/sh\nexit 0\n"), "sbx-darwin-arm64": artifact, "private-key.pem": []byte("must not be public")} {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.onboarding, err = loadOnboarding(s.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return boot
+}
+
+func onboardingRequest(s *Server, method, path, body string, cookie *http.Cookie, csrf string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, s.cfg.PublicOrigin+path, strings.NewReader(body))
+	if cookie != nil {
+		r.AddCookie(cookie)
+	}
+	if csrf != "" {
+		r.Header.Set("Origin", s.cfg.PublicOrigin)
+		r.Header.Set("X-CSRF-Token", csrf)
+	}
+	r.Header.Set("Authorization", "Bearer attacker")
+	r.Header.Set("X-Sbx-Bridge-Key", "untrusted")
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	return w
+}
+
+func TestOnboardingPublicDownloadsAreClosedAndVerified(t *testing.T) {
+	f := setup(t)
+	boot := prepareOnboarding(t, f.s)
+	for _, path := range []string{onboarding.BootstrapPath, "/downloads/release.json", "/downloads/install.sh", "/downloads/sbx-darwin-arm64"} {
+		w := onboardingRequest(f.s, "GET", path, "", nil, "")
+		if w.Code != 200 || w.Body.Len() == 0 {
+			t.Fatalf("%s: %d %s", path, w.Code, w.Body.String())
+		}
+	}
+	for _, path := range []string{"/downloads/private-key.pem", "/downloads/bootstrap.json", "/downloads/../private-key.pem", "/downloads/%2e%2e/private-key.pem", "/downloads/install.sh?path=private-key.pem", "/api/node-onboarding/identity"} {
+		w := onboardingRequest(f.s, "GET", path, "", nil, "")
+		if w.Code < 400 || strings.Contains(w.Body.String(), "must not be public") {
+			t.Fatalf("unsafe path %s: %d %s", path, w.Code, w.Body.String())
+		}
+	}
+	path := filepath.Join(f.s.cfg.OnboardingReleaseDir, "sbx-darwin-arm64")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(f.s.cfg.OnboardingReleaseDir, "private-key.pem"), path); err != nil {
+		t.Fatal(err)
+	}
+	if w := onboardingRequest(f.s, "GET", "/downloads/sbx-darwin-arm64", "", nil, ""); w.Code != 503 {
+		t.Fatal(w.Code)
+	}
+	boot.Release.Signature = base64.StdEncoding.EncodeToString(make([]byte, 64))
+	raw, _ := json.Marshal(boot)
+	if err := os.WriteFile(f.s.cfg.OnboardingBootstrapFile, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadOnboarding(f.s.cfg); err == nil {
+		t.Fatal("accepted unsigned release")
+	}
+}
+
+func TestOnboardingBootstrapCannotExposeUnexpectedConfiguration(t *testing.T) {
+	f := setup(t)
+	boot := prepareOnboarding(t, f.s)
+	for name, transform := range map[string]func(map[string]any){
+		"unknown secret field": func(v map[string]any) { v["client_secret"] = "private" },
+		"private material in CA": func(v map[string]any) {
+			v["ca"] = boot.CA + "-----BEGIN PRIVATE KEY-----\naGVsbG8=\n-----END PRIVATE KEY-----\n"
+		},
+		"preamble in CA":    func(v map[string]any) { v["ca"] = "password=private\n" + boot.CA },
+		"non HTTPS control": func(v map[string]any) { v["control_url"] = "http://nodes.example" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw, _ := json.Marshal(boot)
+			var value map[string]any
+			_ = json.Unmarshal(raw, &value)
+			transform(value)
+			raw, _ = json.Marshal(value)
+			if err := os.WriteFile(f.s.cfg.OnboardingBootstrapFile, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := loadOnboarding(f.s.cfg); err == nil {
+				t.Fatal("accepted unsafe bootstrap")
+			}
+		})
+	}
+}
+
+func TestPublicPairingProxyNeverForwardsBrowserCredentials(t *testing.T) {
+	f := setup(t)
+	prepareOnboarding(t, f.s)
+	calls := 0
+	control := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" || r.Header.Get("X-Sbx-Bridge-Key") != "" {
+			t.Error("public pairing forwarded credentials")
+		}
+		if r.URL.Path != "/v1/enrollment-sessions/pair-test/claims" && r.URL.Path != "/v1/enrollment-sessions/pair-test/exchange" {
+			t.Errorf("wrong path: %s", r.URL.Path)
+		}
+		raw, _ := io.ReadAll(r.Body)
+		if string(raw) != `{"attempt_id":"attempt-test"}` {
+			t.Errorf("body: %s", raw)
+		}
+		respond(w, 202, map[string]string{"state": "pending"})
+	}))
+	defer control.Close()
+	f.s.cfg.ControlURL, f.s.controlClient = control.URL, control.Client()
+	for _, action := range []string{"claims", "exchange"} {
+		w := onboardingRequest(f.s, "POST", "/api/node-onboarding/sessions/pair-test/"+action, `{"attempt_id":"attempt-test"}`, &http.Cookie{Name: sessionCookie, Value: "untrusted"}, "")
+		if w.Code != 202 {
+			t.Fatal(w.Code, w.Body.String())
+		}
+	}
+	for _, path := range []string{"/api/node-onboarding/sessions/pair-test/approve", "/api/node-onboarding/sessions/pair-test/cancel", "/api/node-onboarding/sessions/pair-test/claims/extra"} {
+		if w := onboardingRequest(f.s, "POST", path, `{}`, nil, ""); w.Code != 404 {
+			t.Fatal(path, w.Code)
+		}
+	}
+	if w := onboardingRequest(f.s, "POST", "/api/node-onboarding/sessions/pair-test/claims", `{"large":"`+strings.Repeat("x", 65536)+`"}`, nil, ""); w.Code != 400 {
+		t.Fatal(w.Code)
+	}
+	if calls != 2 {
+		t.Fatalf("unexpected upstream calls: %d", calls)
+	}
+}
+
+func TestPrivatePairingRequiresCurrentOwnerAndCSRF(t *testing.T) {
+	f := setup(t)
+	f.controlRole = "owner"
+	cookie, csrf := f.login("admin")
+	prepareOnboarding(t, f.s)
+	token := f.s.sessions[cookie.Value].token
+	role := "owner"
+	mutations := 0
+	control := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			t.Error("did not use current session token")
+		}
+		if r.URL.Path == "/v1/identity" {
+			respond(w, 200, Identity{"admin", role, "test-project"})
+			return
+		}
+		mutations++
+		respond(w, 201, map[string]string{"id": "pair-test", "state": "waiting"})
+	}))
+	defer control.Close()
+	f.s.cfg.ControlURL, f.s.controlClient = control.URL, control.Client()
+	if w := onboardingRequest(f.s, "POST", "/api/enrollment-sessions", `{}`, nil, ""); w.Code != 401 {
+		t.Fatal(w.Code)
+	}
+	if w := onboardingRequest(f.s, "POST", "/api/enrollment-sessions", `{}`, cookie, ""); w.Code != 403 {
+		t.Fatal(w.Code)
+	}
+	if w := onboardingRequest(f.s, "POST", "/api/enrollment-sessions", `{}`, cookie, csrf); w.Code != 201 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	role = "operator"
+	if w := onboardingRequest(f.s, "POST", "/api/enrollment-sessions/pair-test/approve", `{}`, cookie, csrf); w.Code != 403 {
+		t.Fatal(w.Code)
+	}
+	if mutations != 1 {
+		t.Fatal("unauthorized mutation reached control", mutations)
+	}
+}
+
+type testNodePeer struct {
+	key, nonce, version string
+	fail                bool
+	closed              bool
+	calls               int
+}
+
+func (p *testNodePeer) PeerKey() string { return p.key }
+func (p *testNodePeer) SetAddress(value string) {
+	if value != "test-address" {
+		panic("unexpected target")
+	}
+}
+func (p *testNodePeer) Close() error { p.closed = true; return nil }
+func (p *testNodePeer) Probe(ctx context.Context, signed protocol.SignedGrant) (transport.NodeProbeResult, error) {
+	p.calls++
+	if p.fail {
+		return transport.NodeProbeResult{}, errors.New("network failed")
+	}
+	return transport.NodeProbeResult{Nonce: p.nonce, Version: p.version}, nil
+}
+
+func TestNodeProbeRecordsOnlyVerifiedBoundChallenge(t *testing.T) {
+	for _, mode := range []string{"success", "wrong_nonce", "network_failure", "wrong_target", "bad_version"} {
+		t.Run(mode, func(t *testing.T) {
+			f := setup(t)
+			f.controlRole = "owner"
+			cookie, csrf := f.login("admin")
+			peer := &testNodePeer{key: "nodekey:test", version: protocol.Version, fail: mode == "network_failure"}
+			f.s.newNodeProbe = func() nodeProbeClient { return peer }
+			recorded := 0
+			control := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/identity":
+					respond(w, 200, Identity{"admin", "owner", "test-project"})
+				case "/v1/nodes/node-test/probe-grants":
+					var request protocol.NodeProbeRequest
+					if json.NewDecoder(r.Body).Decode(&request) != nil {
+						t.Error("invalid request")
+					}
+					peer.nonce = request.Nonce
+					if mode == "wrong_nonce" {
+						peer.nonce = "probe-wrong"
+					}
+					if mode == "bad_version" {
+						peer.version = "v2"
+					}
+					now := f.s.now()
+					g := protocol.Grant{ID: "grant-test", Actor: "admin", Project: "test-project", Action: "node-probe", TargetNodeID: "node-test", SourcePeerKey: peer.key, TargetLeaseEpoch: 1, ProbeNonce: request.Nonce, PolicyRevision: 1, IssuedAt: now, ExpiresAt: now.Add(15 * time.Second)}
+					if mode == "wrong_target" {
+						g.TargetNodeID = "node-other"
+					}
+					raw, _ := json.Marshal(g)
+					respond(w, 201, protocol.Connection{Address: "test-address", Grant: protocol.SignedGrant{Payload: base64.RawURLEncoding.EncodeToString(raw), Signature: "test"}})
+				case "/v1/nodes/node-test/probe-results":
+					var result protocol.NodeProbeResultRequest
+					_ = json.NewDecoder(r.Body).Decode(&result)
+					if result.GrantID != "grant-test" || result.Nonce != peer.nonce {
+						t.Error("invalid recorded result")
+					}
+					recorded++
+					respond(w, 200, map[string]bool{"ok": true})
+				default:
+					t.Errorf("unexpected path %s", r.URL.Path)
+					w.WriteHeader(404)
+				}
+			}))
+			defer control.Close()
+			f.s.cfg.ControlURL, f.s.controlClient = control.URL, control.Client()
+			w := onboardingRequest(f.s, "POST", "/api/nodes/node-test/probe", `{}`, cookie, csrf)
+			if mode == "success" {
+				if w.Code != 200 || recorded != 1 {
+					t.Fatal(w.Code, recorded, w.Body.String())
+				}
+			} else if w.Code != 503 || recorded != 0 {
+				t.Fatal(mode, w.Code, recorded)
+			}
+			if !peer.closed {
+				t.Error("probe leaked peer")
+			}
+		})
+	}
+}

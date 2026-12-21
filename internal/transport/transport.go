@@ -1,0 +1,510 @@
+// Package transport carries authorized sandbox operations over tailcat.
+package transport
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/authz"
+	"github.com/SingularityX-Evolution/hybridbox/internal/client"
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/tailscale/tailcat"
+	"tailscale.com/tailcfg"
+	"tailscale.com/types/key"
+)
+
+const port = 7443
+const maxFrame = 16 << 20
+
+func ValidPeerKey(value string) bool {
+	var k key.NodePublic
+	return k.UnmarshalText([]byte(value)) == nil && !k.IsZero() && k.String() == value
+}
+
+// ValidateAddress binds the node-reported relay address to its device peer key.
+// Address contains a shared secret and must never be placed in ordinary logs.
+func ValidateAddress(address, peer string) error {
+	ci, err := tailcat.ParseAddr(tailcat.Addr(address))
+	if err != nil || !ValidPeerKey(peer) || ci.ServerPublic.String() != peer || ci.ServerDiscoPublic.IsZero() || ci.PresharedKey.IsZero() {
+		return errors.New("invalid node transport address or identity binding")
+	}
+	return nil
+}
+
+type Config struct {
+	NodeID         string
+	KeyPath        string
+	Region         *tailcfg.DERPRegion
+	DERPMapURL     string
+	GrantPublicKey ed25519.PublicKey
+	// Lookup must return fresh target state and (for connect) the registered service.
+	Lookup func(context.Context, string, string) (protocol.Sandbox, protocol.Service, error)
+	// Authorize rechecks policy/revocation and, for links, source identity/generation.
+	// It is called at admission and every second for existing streams. It must
+	// not grant access when its local policy snapshot is absent or invalid.
+	Authorize func(context.Context, protocol.Grant) error
+	Exec      func(context.Context, protocol.Sandbox, protocol.ExecRequest) (protocol.ExecResult, error)
+	Terminal  func(context.Context, protocol.Sandbox, protocol.TerminalRequest, func() (protocol.TerminalMessage, error), func(protocol.TerminalMessage) error) (protocol.ExecResult, error)
+	Dial      func(context.Context, protocol.Sandbox, protocol.Service) (net.Conn, error)
+}
+
+type Server struct {
+	cfg      Config
+	tail     *tailcat.Server
+	listener net.Listener
+	mu       sync.Mutex
+	active   map[net.Conn]protocol.Grant
+	revoked  map[string]bool
+	closed   bool
+}
+
+func NewServer(ctx context.Context, cfg Config) (*Server, error) {
+	if !protocol.ValidID(cfg.NodeID) || len(cfg.GrantPublicKey) != ed25519.PublicKeySize || cfg.Lookup == nil || cfg.Authorize == nil {
+		return nil, errors.New("transport requires node identity, signing public key and policy callbacks")
+	}
+	if cfg.Region == nil && cfg.DERPMapURL == "" {
+		return nil, errors.New("an explicit relay region or DERP map URL is required")
+	}
+	k, err := loadKey(cfg.KeyPath)
+	if err != nil {
+		return nil, err
+	}
+	t := &tailcat.Server{Key: k.Private, PresharedKey: k.Public.PresharedKey, Region: cfg.Region, DERPMapURL: cfg.DERPMapURL, Logf: func(string, ...any) {}}
+	listener, err := t.Listen(ctx, "tcp", fmt.Sprintf(":%d", port))
+	if err != nil {
+		_ = t.Close()
+		return nil, fmt.Errorf("start encrypted transport: %w", err)
+	}
+	return &Server{cfg: cfg, tail: t, listener: listener, active: map[net.Conn]protocol.Grant{}, revoked: map[string]bool{}}, nil
+}
+func loadKey(path string) (*tailcat.PrivateKey, error) {
+	if path == "" {
+		return nil, errors.New("transport key path required")
+	}
+	// Reads and creates go through internal/client's platform privacy rules:
+	// owner-only POSIX mode on Unix; on Windows a same-handle owner/DACL proof
+	// for reads and a protected owner-only DACL applied at creation.
+	raw, err := client.ReadPrivateFile(path, maxTransportKeyBytes)
+	if err == nil {
+		var k tailcat.PrivateKey
+		if err = json.Unmarshal(raw, &k); err != nil || k.Private.IsZero() || k.Public.PresharedKey.IsZero() {
+			return nil, errors.New("invalid transport key")
+		}
+		return &k, nil
+	}
+	if errors.Is(err, client.ErrNotPrivateFile) || errors.Is(err, client.ErrPrivateFileTooLarge) {
+		return nil, errors.New("transport key must be a private regular file")
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if err := client.EnsurePrivateDir(filepath.Dir(path)); err != nil {
+		return nil, err
+	}
+	k := tailcat.NewPrivateKey()
+	raw, err = json.Marshal(k)
+	if err != nil {
+		return nil, err
+	}
+	return k, client.CreatePrivateFile(path, raw)
+}
+
+// maxTransportKeyBytes bounds the JSON transport key file.
+const maxTransportKeyBytes = 64 << 10
+
+func (s *Server) Address() string { return string(s.tail.TailcatAddr()) }
+func (s *Server) PeerKey() string { return s.tail.Key.Public().String() }
+func (s *Server) Client(address string) *Client {
+	return clientWithKey(address, s.tail.Key, s.cfg.DERPMapURL)
+}
+
+func (s *Server) Run(ctx context.Context) error {
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = s.Close()
+		case <-done:
+		}
+	}()
+	for {
+		c, err := s.listener.Accept()
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			s.mu.Lock()
+			closed := s.closed
+			s.mu.Unlock()
+			if closed {
+				return nil
+			}
+			return err
+		}
+		go s.handle(ctx, c)
+	}
+}
+func (s *Server) Close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	conns := make([]net.Conn, 0, len(s.active))
+	for c := range s.active {
+		conns = append(conns, c)
+	}
+	s.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	_ = s.listener.Close()
+	return s.tail.Close()
+}
+func (s *Server) Revoke(id string) {
+	s.mu.Lock()
+	s.revoked[id] = true
+	var conns []net.Conn
+	for c, g := range s.active {
+		if g.ID == id || g.LinkID == id {
+			conns = append(conns, c)
+		}
+	}
+	s.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+func (s *Server) Active() int { s.mu.Lock(); defer s.mu.Unlock(); return len(s.active) }
+
+func (s *Server) validate(ctx context.Context, g protocol.Grant, peer string) (protocol.Sandbox, protocol.Service, error) {
+	var zero protocol.Sandbox
+	var svc protocol.Service
+	if peer == "" || g.SourcePeerKey != peer || g.TargetNodeID != s.cfg.NodeID {
+		return zero, svc, errors.New("transport identity mismatch")
+	}
+	s.mu.Lock()
+	revoked := s.revoked[g.ID] || s.revoked[g.LinkID] || s.closed
+	s.mu.Unlock()
+	if revoked {
+		return zero, svc, errors.New("connection revoked")
+	}
+	if !time.Now().Before(g.ExpiresAt) {
+		return zero, svc, errors.New("connection expired")
+	}
+	if g.Action == "node-probe" {
+		if !protocol.ValidID(g.ProbeNonce) || g.TargetLeaseEpoch < 1 || g.TargetSandboxID != "" || g.ServiceID != "" || g.LinkID != "" {
+			return zero, svc, errors.New("invalid node probe")
+		}
+		return zero, svc, s.cfg.Authorize(ctx, g)
+	}
+	sb, svc, err := s.cfg.Lookup(ctx, g.TargetSandboxID, g.ServiceID)
+	if err != nil {
+		return zero, svc, err
+	}
+	if sb.AccessRevoked || sb.ID != g.TargetSandboxID || sb.NodeID != g.TargetNodeID || sb.Generation != g.TargetGeneration || sb.Project != g.Project || sb.Desired != "running" || sb.Observed != "running" || sb.Readiness != "ready" {
+		return zero, svc, errors.New("target is not ready or generation changed")
+	}
+	if g.Action == "connect" && (svc.ID != g.ServiceID || svc.SandboxID != sb.ID || svc.Project != g.Project || svc.Port < 1 || svc.Port > 65535) {
+		return zero, svc, errors.New("service is not registered for target")
+	}
+	if err := s.cfg.Authorize(ctx, g); err != nil {
+		return zero, svc, err
+	}
+	return sb, svc, nil
+}
+func (s *Server) handle(parent context.Context, c net.Conn) {
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(15 * time.Second))
+	peer := ""
+	for _, v := range s.tail.PeerEnv(c.LocalAddr(), c.RemoteAddr()) {
+		if p, ok := strings.CutPrefix(v, "TAILCAT_PEER_KEY="); ok {
+			peer = p
+		}
+	}
+	var h protocol.ConnectHeader
+	if err := readFrame(c, &h); err != nil {
+		return
+	}
+	g, err := authz.Verify(s.cfg.GrantPublicKey, h.Grant, time.Now())
+	if err != nil {
+		_ = writeFrame(c, response{Error: "authorization denied"})
+		return
+	}
+	sb, svc, err := s.validate(parent, g, peer)
+	if err != nil {
+		_ = writeFrame(c, response{Error: "authorization denied"})
+		return
+	}
+	if !validOperationPayload(g.Action, h) {
+		_ = writeFrame(c, response{Error: "operation payload mismatch"})
+		return
+	}
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if h.Terminal != nil {
+		ctx, cancel = context.WithCancel(parent)
+	} else {
+		ctx, cancel = context.WithDeadline(parent, g.ExpiresAt)
+	}
+	defer cancel()
+	s.mu.Lock()
+	if s.closed || s.revoked[g.ID] || s.revoked[g.LinkID] {
+		s.mu.Unlock()
+		return
+	}
+	s.active[c] = g
+	s.mu.Unlock()
+	defer func() { s.mu.Lock(); delete(s.active, c); s.mu.Unlock() }()
+	if h.Terminal != nil {
+		s.serveAuthorizedTerminal(ctx, c, sb, *h.Terminal, g, peer, 5*time.Minute)
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				_ = c.Close()
+				return
+			case <-ticker.C:
+				if _, _, err := s.validate(ctx, g, peer); err != nil {
+					cancel()
+					_ = c.Close()
+					return
+				}
+			}
+		}
+	}()
+	_ = c.SetDeadline(g.ExpiresAt)
+	if g.Action == "node-probe" {
+		_ = writeFrame(c, NodeProbeResult{Nonce: g.ProbeNonce, Version: protocol.Version})
+		return
+	}
+	if g.Action == "exec" {
+		if s.cfg.Exec == nil {
+			_ = writeFrame(c, response{Error: "exec unavailable"})
+			return
+		}
+		// Exec has no subsequent client messages; EOF means the foreground
+		// caller disconnected. Cancel the guest operation, never replay it.
+		go func() { var extra [1]byte; _, _ = c.Read(extra[:]); cancel() }()
+		result, err := s.cfg.Exec(ctx, sb, *h.Exec)
+		if err != nil {
+			result.State = "unknown"
+			result.ExitCode = -1
+			result.Error = "guest execution result unavailable"
+		}
+		_ = writeFrame(c, response{Result: &result})
+		return
+	}
+	if s.cfg.Dial == nil {
+		_ = writeFrame(c, response{Error: "service unavailable"})
+		return
+	}
+	upstream, err := s.cfg.Dial(ctx, sb, svc)
+	if err != nil {
+		_ = writeFrame(c, response{Error: "service unavailable"})
+		return
+	}
+	defer upstream.Close()
+	if err = writeFrame(c, response{OK: true}); err != nil {
+		return
+	}
+	bridge(ctx, c, upstream)
+}
+
+type response struct {
+	OK              bool                 `json:"ok,omitempty"`
+	TerminalRenewal bool                 `json:"terminal_renewal,omitempty"`
+	Error           string               `json:"error,omitempty"`
+	Result          *protocol.ExecResult `json:"result,omitempty"`
+}
+
+func writeFrame(w io.Writer, v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	if len(raw) > maxFrame {
+		return errors.New("transport message too large")
+	}
+	if err = binary.Write(w, binary.BigEndian, uint32(len(raw))); err != nil {
+		return err
+	}
+	_, err = w.Write(raw)
+	return err
+}
+func readFrame(r io.Reader, v any) error {
+	var n uint32
+	if err := binary.Read(r, binary.BigEndian, &n); err != nil {
+		return err
+	}
+	if n == 0 || n > maxFrame {
+		return errors.New("invalid transport frame size")
+	}
+	raw := make([]byte, n)
+	if _, err := io.ReadFull(r, raw); err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, v)
+}
+func bridge(ctx context.Context, a, b net.Conn) {
+	done := make(chan struct{}, 2)
+	copyOne := func(dst, src net.Conn) {
+		_, _ = io.Copy(dst, src)
+		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+		done <- struct{}{}
+	}
+	go copyOne(a, b)
+	go copyOne(b, a)
+	for i := 0; i < 2; i++ {
+		select {
+		case <-ctx.Done():
+			_ = a.Close()
+			_ = b.Close()
+			return
+		case <-done:
+		}
+	}
+	_ = a.Close()
+	_ = b.Close()
+}
+
+type Client struct{ tail *tailcat.Client }
+
+// NewClient creates a fresh client identity before authorization is requested.
+func NewClient(address string) *Client { return clientWithKey(address, key.NewNode(), "") }
+func clientWithKey(address string, k key.NodePrivate, derpMap string) *Client {
+	return &Client{tail: &tailcat.Client{Server: tailcat.Addr(address), Key: k, DERPMapURL: derpMap, Logf: func(string, ...any) {}}}
+}
+func (c *Client) PeerKey() string           { return c.tail.PublicKey().String() }
+func (c *Client) SetAddress(address string) { c.tail.Server = tailcat.Addr(address) } // only before first use
+// SetDERPMapURL selects an explicit self-hosted relay map before first use.
+func (c *Client) SetDERPMapURL(url string) { c.tail.DERPMapURL = url }
+func (c *Client) Close() error             { return c.tail.Close() }
+func (c *Client) open(ctx context.Context, h protocol.ConnectHeader) (net.Conn, error) {
+	conn, err := c.tail.DialTCPPort(ctx, port)
+	if err != nil {
+		return nil, err
+	}
+	if d, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(d)
+	} else {
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Minute))
+	}
+	if err = writeFrame(conn, h); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	wrapped := &contextConn{Conn: conn, done: make(chan struct{})}
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = wrapped.Close()
+		case <-wrapped.done:
+		}
+	}()
+	return wrapped, nil
+}
+
+type contextConn struct {
+	net.Conn
+	once sync.Once
+	done chan struct{}
+}
+
+func (c *contextConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() { close(c.done) })
+	return err
+}
+func (c *contextConn) CloseWrite() error {
+	if v, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return v.CloseWrite()
+	}
+	return nil
+}
+func (c *Client) Exec(ctx context.Context, g protocol.SignedGrant, req protocol.ExecRequest) (protocol.ExecResult, error) {
+	unknown := protocol.ExecResult{State: "unknown", ExitCode: -1}
+	conn, err := c.open(ctx, protocol.ConnectHeader{Grant: g, Exec: &req})
+	if err != nil {
+		return unknown, err
+	}
+	defer conn.Close()
+	var r response
+	if err = readFrame(conn, &r); err != nil {
+		return unknown, fmt.Errorf("execution result unknown; do not retry automatically: %w", err)
+	}
+	if r.Error != "" {
+		return unknown, errors.New(r.Error)
+	}
+	if r.Result == nil {
+		return unknown, errors.New("missing execution result")
+	}
+	return *r.Result, nil
+}
+func (c *Client) Connect(ctx context.Context, g protocol.SignedGrant) (net.Conn, error) {
+	conn, err := c.open(ctx, protocol.ConnectHeader{Grant: g})
+	if err != nil {
+		return nil, err
+	}
+	var r response
+	if err = readFrame(conn, &r); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	if !r.OK {
+		conn.Close()
+		return nil, errors.New("service connection denied: " + r.Error)
+	}
+	return conn, nil
+}
+
+// Forward serves a local listener using independently authorized connections.
+// The caller owns the listener address and must bind user-facing ports to loopback.
+func Forward(ctx context.Context, ln net.Listener, dial func(context.Context) (net.Conn, error)) error {
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = ln.Close()
+		case <-done:
+		}
+	}()
+	for {
+		a, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		go func() {
+			defer a.Close()
+			b, err := dial(ctx)
+			if err != nil {
+				return
+			}
+			defer b.Close()
+			bridge(ctx, a, b)
+		}()
+	}
+}

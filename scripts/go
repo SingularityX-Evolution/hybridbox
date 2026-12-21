@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+export GOTOOLCHAIN=local
+# Respect the isolated bootstrap cache when present. Otherwise use the Go
+# installation on PATH, including the one installed by GitHub Actions.
+if [ ! -x "$root/.tools/go1.27.2/go/bin/go" ]; then
+  exec go "$@"
+fi
+export GOPATH="$root/.cache/gopath"
+export GOMODCACHE="$root/.cache/gomod"
+export GOCACHE="$root/.cache/go-build"
+exec "$root/.tools/go1.27.2/go/bin/go" "$@"

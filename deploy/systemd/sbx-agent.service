@@ -1,0 +1,24 @@
+[Unit]
+Description=Hybridbox enrolled Linux node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sbx-agent
+Group=sbx-agent
+UMask=0077
+WorkingDirectory=/var/lib/hybridbox/node
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+ExecStart=/opt/hybridbox/current/sbx agent --config /var/lib/hybridbox/node/node.json --helper /opt/hybridbox/current/sbx-guest-helper --juicefs /var/lib/hybridbox/images/juicefs-1.3.1-linux-native.tar.gz --runtime-state /var/lib/hybridbox/node/runtime --secrets /var/lib/hybridbox/node/secrets --environments /etc/hybridbox/environments.json
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+# VMMs outlive the agent. Stop them explicitly via sbx before retiring the node.
+KillMode=process
+# Do not add NoNewPrivileges, PrivateUsers, or a mount namespace: the narrow
+# sudo host helper must create durable network namespaces and launch the jailer.
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

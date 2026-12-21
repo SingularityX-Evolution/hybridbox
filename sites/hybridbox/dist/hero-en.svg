@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="380" viewBox="0 0 1120 380" fill="none" role="img" aria-labelledby="hero-title hero-desc">
+<title id="hero-title">hybridbox — Isolated computers, connected work</title>
+<desc id="hero-desc">A Mac, a team Linux server and a compatible cloud node each host an isolated Agent Sandbox. Orange lines connect the three Sandboxes through the authorized tailcat network.</desc>
+<style>
+text{font-family:"Avenir Next","PingFang SC","Microsoft YaHei",sans-serif;stroke:none;fill:#28332e}
+.host-label{font-family:Menlo,monospace;font-size:10px;letter-spacing:1.3px;fill:#7a8475}
+.sandbox-label{font-size:13px;font-weight:550;fill:#bd4f2e}
+.caption{font-size:12px;fill:#667166}.network-label{font-size:11px;fill:#557665}
+.packet{stroke-dasharray:8 92;stroke-dashoffset:8;stroke-width:2.5;opacity:0;animation:flow 2.2s cubic-bezier(.45,0,.55,1) 2}
+.packet.second{animation-delay:.3s}
+@keyframes flow{0%{stroke-dashoffset:8;opacity:0}12%,82%{opacity:.85}100%{stroke-dashoffset:-100;opacity:0}}
+@media(prefers-reduced-motion:reduce){.packet{animation:none;opacity:0}}
+</style>
+<g stroke-linejoin="round" stroke-linecap="round">
+<g stroke="#b7c1ad" stroke-width="1" stroke-dasharray="3 6" stroke-opacity=".55">
+<rect x="74" y="12" width="278" height="292" rx="4"/>
+<rect x="421" y="12" width="278" height="292" rx="4"/>
+<rect x="781" y="12" width="278" height="292" rx="4"/>
+</g>
+<g text-anchor="middle"><text class="host-label" x="110" y="32">LOCAL HOST</text><text class="host-label" x="463" y="32">TEAM HOST</text><text class="host-label" x="823" y="32">CLOUD HOST</text></g>
+<g opacity=".82" transform="translate(0 8)">    <!-- Mac: a generous screen, pedestal, keyboard and compact desktop. -->
+    <g stroke="#d65c35" stroke-width="1.65">
+      <path d="m123 163 93-46 81 40-93 47Z" fill="#ebe7dc" stroke-opacity=".35"/>
+      <path d="m123 163 81 41v7l-81-41Zm81 41 93-47v7l-93 47Z" fill="#f3f0e8" stroke-opacity=".25"/>
+      <path d="m180 139 22-11 22 11-22 11Z" fill="#ebe7dc"/>
+      <path d="M194 116v21l8 4 8-4v-21" fill="#f3f0e8"/>
+      <path d="m136 52 103-22 10 5v81l-10 5-103 22Z" fill="#ebe7dc"/>
+      <path d="m136 52 103-22v91l-103 22Z" fill="#f3f0e8"/>
+      <path d="m143 59 89-19v69l-89 19Z" fill="#f9f6ee" stroke-opacity=".55"/>
+      <path d="m239 30 10 5v81l-10 5M239 42l10-7" stroke-opacity=".5"/>
+      <path d="m153 78 7 4-7 7m14-4 14-3" stroke-width="2"/>
+      <path d="m153 103 48-10m-48 17 32-7m24-5 14-3" stroke-opacity=".3"/>
+      <path d="m146 176 35-18 40 20-35 18Z" fill="#f3f0e8"/>
+      <path d="m154 175 30 15m-23-19 30 15m-23-19 30 15m-23-19 30 15m-44-7 27-14m-19 18 27-14" stroke-opacity=".22" stroke-width="1"/>
+      <path d="m245 141 27-13 29 14-27 14Z" fill="#e7d6bf"/>
+      <path d="m245 141 29 15v22l-29-15Z" fill="#ebe7dc"/>
+      <path d="m274 156 27-14v22l-27 14Z" fill="#f3f0e8"/>
+      <path d="m254 156 9 4m19 5 8-4" stroke-width="2" stroke-opacity=".55"/>
+    </g>
+
+    <!-- Linux: one physically substantial rack with restrained ventilation. -->
+    <g stroke="#6e7465" stroke-width="1.65">
+      <path d="m491 159 69-35 69 35-69 35Z" fill="#ebe7dc" stroke-opacity=".25"/>
+      <path d="m491 159 69 35 69-35v7l-69 35-69-35Z" fill="#f3f0e8" stroke-opacity=".15"/>
+      <path d="m526 35 44-22 43 22-44 22Z" fill="#dddcd0"/>
+      <path d="m526 35 43 22v115l-43-22Z" fill="#ebe7dc"/>
+      <path d="m569 57 44-22v115l-44 22Z" fill="#f3f0e8"/>
+      <path d="m533 47 29 15v24l-29-15Zm0 35 29 15v24l-29-15Zm0 35 29 15v24l-29-15Z" fill="#f3f1e9" stroke-opacity=".5"/>
+      <path d="m540 61 15 8m-15-1 15 8m-15 20 15 8m-15-1 15 8m-15 20 15 8m-15-1 15 8" stroke-opacity=".4" stroke-width="1"/>
+      <path d="m579 69 23-12m-23 19 23-12m-23 19 23-12m-23 31 23-12m-23 19 23-12m-23 19 23-12m-23 31 23-12m-23 19 23-12m-23 19 23-12" stroke-opacity=".16" stroke-width="1"/>
+      <path d="m533 149 29 15m-29-21 7 4" stroke-opacity=".5"/>
+    </g>
+
+    <!-- Cloud: stepped cloud outline and a pair of remote host volumes. -->
+    <g stroke="#557665" stroke-width="1.65">
+      <path d="m847 169 78-39 79 39-78 40Z" fill="#ebe7dc" stroke-opacity=".3"/>
+      <path d="m847 169 79 40 78-40v7l-78 40-79-40Z" fill="#f3f0e8" stroke-opacity=".2"/>
+      <path d="M849 88V73h15V58h20V42h40v10h20v16h19v20h-18" stroke-opacity=".6"/>
+      <path d="M842 91h-9V71h15V56h19V40h18V29h40v9h17v12h17v17h15v24h-14" stroke-opacity=".18"/>
+      <path d="m880 91 37-18 42 21-37 18Z" fill="#dde5d6"/>
+      <path d="m880 91 42 21v52l-42-21Z" fill="#e8edde"/>
+      <path d="m922 112 37-18v52l-37 18Z" fill="#f3f0e8"/>
+      <path d="m887 106 28 14m-28-5 28 14m-28-5 28 14m-28-5 28 14" stroke-opacity=".45"/>
+      <path d="m932 118 17-8m-17 15 17-8m-17 15 17-8m-17 15 17-8" stroke-opacity=".2"/>
+      <path d="m936 146 26-13 32 16-26 13Z" fill="#dde5d6"/>
+      <path d="m936 146 32 16v29l-32-16Z" fill="#e8edde"/>
+      <path d="m968 162 26-13v29l-26 13Z" fill="#f3f0e8"/>
+      <path d="m943 159 18 9m-18-2 18 9m15-3 11-5" stroke-opacity=".5"/>
+    </g>
+
+</g>
+<g stroke="#8b9c84" stroke-width="1" stroke-dasharray="3 4" stroke-opacity=".65"><path d="M213 211v14M560 209v16M920 222v3"/></g>
+<!-- Each line terminates at a guest VM port, never at a host silhouette. -->
+<g stroke="#d65c35" stroke-width="1.4" stroke-opacity=".65"><path d="M239 248H534"/><path d="M586 248H894"/></g>
+<g aria-hidden="true"><path class="packet" d="M239 248H534" pathLength="100" stroke="#d65c35"/><path class="packet second" d="M586 248H894" pathLength="100" stroke="#d65c35"/></g>
+<g stroke="#d65c35" stroke-width="1.6" stroke-linejoin="round">
+<path d="M187 225l26 -13.0 26 13.0 -26 13.0Z" fill="#edcfb8"/>
+<path d="M187 225l26 13.0v32l-26 -13.0Z" fill="#f3e3d4"/>
+<path d="M213 238.0l26 -13.0v32l-26 13.0Z" fill="#fbf8f0"/>
+<path d="M197 241l6 3v7l-6-3m26 -7 -6 3v7l6-3" stroke-width="1.2"/>
+<path d="M200.0 218.5l26 13.0" stroke-opacity=".55"/>
+</g><g stroke="#d65c35" stroke-width="1.6" stroke-linejoin="round">
+<path d="M534 225l26 -13.0 26 13.0 -26 13.0Z" fill="#edcfb8"/>
+<path d="M534 225l26 13.0v32l-26 -13.0Z" fill="#f3e3d4"/>
+<path d="M560 238.0l26 -13.0v32l-26 13.0Z" fill="#fbf8f0"/>
+<path d="M544 241l6 3v7l-6-3m26 -7 -6 3v7l6-3" stroke-width="1.2"/>
+<path d="M547.0 218.5l26 13.0" stroke-opacity=".55"/>
+</g><g stroke="#d65c35" stroke-width="1.6" stroke-linejoin="round">
+<path d="M894 225l26 -13.0 26 13.0 -26 13.0Z" fill="#edcfb8"/>
+<path d="M894 225l26 13.0v32l-26 -13.0Z" fill="#f3e3d4"/>
+<path d="M920 238.0l26 -13.0v32l-26 13.0Z" fill="#fbf8f0"/>
+<path d="M904 241l6 3v7l-6-3m26 -7 -6 3v7l6-3" stroke-width="1.2"/>
+<path d="M907.0 218.5l26 13.0" stroke-opacity=".55"/>
+</g>
+<g fill="#d65c35" stroke="#f8f7f1" stroke-width="1"><circle cx="239" cy="248" r="2.5"/><circle cx="534" cy="248" r="2.5"/><circle cx="586" cy="248" r="2.5"/><circle cx="894" cy="248" r="2.5"/></g>
+<g text-anchor="middle"><text x="213" y="290" class="sandbox-label">Agent Sandbox</text><text x="560" y="290" class="sandbox-label">Agent Sandbox</text><text x="920" y="290" class="sandbox-label">Agent Sandbox</text>
+<text x="213" y="330" class="caption">Your Mac · Native Linux VM</text><text x="560" y="330" class="caption">Team Linux · Firecracker</text><text x="920" y="330" class="caption">Cloud node · Compatible VM</text>
+<text x="560" y="366" class="network-label">tailcat · Connected project Sandboxes</text></g>
+<path d="M335 362h112m225 0h112" stroke="#b7c1ad" stroke-opacity=".55"/>
+</g></svg>

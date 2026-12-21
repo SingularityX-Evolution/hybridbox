@@ -1,0 +1,343 @@
+package guest
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
+)
+
+type SSH struct{ endpoint protocol.GuestEndpoint }
+
+func NewSSH(endpoint protocol.GuestEndpoint) *SSH { return &SSH{endpoint: endpoint} }
+func (s *SSH) dial(ctx context.Context) (*ssh.Client, error) {
+	if s.endpoint.Address == "" || s.endpoint.User == "" || s.endpoint.KnownHostsPath == "" {
+		return nil, errors.New("SSH endpoint or pinned host keys missing")
+	}
+	info, err := os.Lstat(s.endpoint.PrivateKeyPath)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		return nil, errors.New("SSH key must be a private regular file")
+	}
+	raw, err := os.ReadFile(s.endpoint.PrivateKeyPath)
+	if err != nil {
+		return nil, err
+	}
+	signer, err := ssh.ParsePrivateKey(raw)
+	if err != nil {
+		return nil, err
+	}
+	hostKeys, err := knownhosts.New(s.endpoint.KnownHostsPath)
+	if err != nil {
+		return nil, err
+	}
+	cfg := &ssh.ClientConfig{User: s.endpoint.User, Auth: []ssh.AuthMethod{ssh.PublicKeys(signer)}, HostKeyCallback: hostKeys, Timeout: 15 * time.Second}
+	conn, err := (&net.Dialer{Timeout: 15 * time.Second}).DialContext(ctx, "tcp", s.endpoint.Address)
+	if err != nil {
+		return nil, err
+	}
+	stopHandshake := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopHandshake()
+	// OpenSSH servers may offer several host keys. Negotiate only algorithms
+	// whose public keys are actually pinned for this endpoint, rather than
+	// choosing an unpinned RSA/ECDSA key before reaching the verifier.
+	hostsRaw, err := os.ReadFile(s.endpoint.KnownHostsPath)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	for len(hostsRaw) > 0 {
+		_, _, pinned, _, rest, parseErr := ssh.ParseKnownHosts(hostsRaw)
+		if parseErr != nil {
+			break
+		}
+		hostsRaw = rest
+		if hostKeys(s.endpoint.Address, conn.RemoteAddr(), pinned) == nil {
+			if pinned.Type() == ssh.KeyAlgoRSA {
+				cfg.HostKeyAlgorithms = append(cfg.HostKeyAlgorithms, ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256)
+			} else {
+				cfg.HostKeyAlgorithms = append(cfg.HostKeyAlgorithms, pinned.Type())
+			}
+		}
+	}
+	if len(cfg.HostKeyAlgorithms) == 0 {
+		conn.Close()
+		return nil, errors.New("no pinned SSH host key for endpoint")
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = conn.SetDeadline(deadline)
+	cc, ch, req, err := ssh.NewClientConn(conn, s.endpoint.Address, cfg)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Time{})
+	return ssh.NewClient(cc, ch, req), nil
+}
+func (s *SSH) Call(ctx context.Context, request Request) (Reply, error) {
+	raw, err := json.Marshal(request)
+	if err != nil {
+		return Reply{}, err
+	}
+	command := HelperPath
+	if request.Action != "exec" && request.Action != "ready" {
+		command = "sudo -n -- " + HelperPath
+	}
+	return s.invoke(ctx, command, bytes.NewReader(raw))
+}
+
+func (s *SSH) InstallJuiceFS(ctx context.Context, archive []byte) (Reply, error) {
+	if len(archive) == 0 || len(archive) > MaxJuiceFSArchive {
+		return Reply{}, errors.New("invalid JuiceFS archive size")
+	}
+	return s.invoke(ctx, "sudo -n -- "+HelperPath+" install-juicefs", bytes.NewReader(archive))
+}
+
+func (s *SSH) invoke(ctx context.Context, command string, input io.Reader) (Reply, error) {
+	var reply Reply
+	client, err := s.dial(ctx)
+	if err != nil {
+		return reply, err
+	}
+	defer client.Close()
+	// Bound channel creation as well as command execution: a stalled guest can
+	// withhold NewSession's reply before the select below is reached.
+	stopCancel := context.AfterFunc(ctx, func() { _ = client.Close() })
+	defer stopCancel()
+	session, err := client.NewSession()
+	if err != nil {
+		return reply, err
+	}
+	defer session.Close()
+	session.Stdin = input
+	out := &limitedBuffer{limit: 12 << 20}
+	session.Stdout = out
+	session.Stderr = io.Discard
+	done := make(chan error, 1)
+	go func() { done <- session.Run(command) }()
+	select {
+	case <-ctx.Done():
+		_ = session.Close()
+		_ = client.Close()
+		return reply, fmt.Errorf("guest outcome unknown: %w", ctx.Err())
+	case err = <-done:
+	}
+	if err != nil {
+		return reply, errors.New("guest helper failed; outcome unknown")
+	}
+	if out.truncated {
+		return reply, errors.New("guest helper response too large")
+	}
+	if err = json.Unmarshal(out.Bytes(), &reply); err != nil {
+		return reply, errors.New("invalid guest helper response")
+	}
+	if reply.Error != "" {
+		return reply, errors.New(reply.Error)
+	}
+	return reply, nil
+}
+func (s *SSH) Run(ctx context.Context, r protocol.ExecRequest) (protocol.ExecResult, error) {
+	unknown := protocol.ExecResult{State: "unknown", ExitCode: -1}
+	reply, err := s.Call(ctx, Request{Action: "exec", Exec: &r})
+	if err != nil {
+		return unknown, err
+	}
+	if reply.Result == nil {
+		return unknown, errors.New("guest returned no execution result")
+	}
+	return *reply.Result, nil
+}
+func (s *SSH) Ready(ctx context.Context) (string, error) {
+	r, err := s.Call(ctx, Request{Action: "ready"})
+	if err != nil {
+		return "", err
+	}
+	if r.BootID == "" {
+		return "", errors.New("guest boot identity missing")
+	}
+	return r.BootID, nil
+}
+func (s *SSH) DialGuest(ctx context.Context, port int) (net.Conn, error) {
+	if port < 1 || port > 65535 {
+		return nil, errors.New("invalid guest service port")
+	}
+	client, err := s.dial(ctx)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := client.DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		client.Close()
+		return nil, err
+	}
+	return &sshConn{Conn: conn, client: client}, nil
+}
+
+type sshConn struct {
+	net.Conn
+	client *ssh.Client
+	once   sync.Once
+}
+
+func (c *sshConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() { _ = c.client.Close() })
+	return err
+}
+func (c *sshConn) CloseWrite() error {
+	if v, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return v.CloseWrite()
+	}
+	return nil
+}
+
+// ReverseForward binds only the source guest loopback. Each link has its own
+// SSH connection; closing it cannot interrupt another link or management session.
+// The local target is a private Unix socket, never a host-wide TCP proxy.
+type ReverseTunnel interface {
+	io.Closer
+	Done() <-chan struct{}
+	Addr() net.Addr
+}
+
+func (s *SSH) ReverseForward(ctx context.Context, guestPort int, socketPath string) (ReverseTunnel, error) {
+	if guestPort < 1024 || guestPort > 65535 {
+		return nil, errors.New("link guest port must be 1024..65535")
+	}
+	return s.reverseForward(ctx, guestPort, socketPath)
+}
+
+// ReverseForwardEndpoint exposes an administrator-approved Unix socket on
+// guest loopback, through the VM's pinned SSH management connection.
+func (s *SSH) ReverseForwardEndpoint(ctx context.Context, port int, socketPath string) (ReverseTunnel, error) {
+	if port < 0 || port > 65535 {
+		return nil, errors.New("invalid endpoint guest port")
+	}
+	st, err := os.Lstat(socketPath)
+	if err != nil || st.Mode()&os.ModeSocket == 0 {
+		return nil, errors.New("approved Unix socket unavailable")
+	}
+	return s.reverseForward(ctx, port, socketPath)
+}
+
+// ReverseForwardDynamic allocates a private guest loopback port. It is used by
+// the fixed storage endpoint transport; the caller reads Addr for its mapping.
+func (s *SSH) ReverseForwardDynamic(ctx context.Context, socketPath string) (ReverseTunnel, error) {
+	return s.reverseForward(ctx, 0, socketPath)
+}
+
+func (s *SSH) reverseForward(ctx context.Context, guestPort int, socketPath string) (ReverseTunnel, error) {
+	info, err := os.Lstat(socketPath)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSocket == 0 || info.Mode().Perm()&0077 != 0 {
+		return nil, errors.New("link requires private Unix socket")
+	}
+	client, err := s.dial(ctx)
+	if err != nil {
+		return nil, err
+	}
+	type listenResult struct {
+		listener net.Listener
+		err      error
+	}
+	listened := make(chan listenResult, 1)
+	go func() {
+		ln, err := client.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(guestPort)))
+		listened <- listenResult{ln, err}
+	}()
+	var ln net.Listener
+	select {
+	case <-ctx.Done():
+		client.Close()
+		result := <-listened
+		if result.listener != nil {
+			_ = result.listener.Close()
+		}
+		return nil, ctx.Err()
+	case result := <-listened:
+		ln, err = result.listener, result.err
+	}
+	if err != nil {
+		client.Close()
+		return nil, err
+	}
+	child, cancel := context.WithCancel(ctx)
+	f := &forward{cancel: cancel, client: client, listener: ln, done: make(chan struct{})}
+	go func() { <-child.Done(); _ = f.Close() }()
+	go func() {
+		defer f.Close()
+		for {
+			a, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer a.Close()
+				b, err := (&net.Dialer{}).DialContext(child, "unix", socketPath)
+				if err != nil {
+					return
+				}
+				defer b.Close()
+				copyBoth(child, a, b)
+			}()
+		}
+	}()
+	return f, nil
+}
+
+type forward struct {
+	cancel   context.CancelFunc
+	client   *ssh.Client
+	listener net.Listener
+	once     sync.Once
+	done     chan struct{}
+}
+
+func (f *forward) Done() <-chan struct{} { return f.done }
+func (f *forward) Addr() net.Addr        { return f.listener.Addr() }
+
+func (f *forward) Close() error {
+	f.once.Do(func() { f.cancel(); _ = f.listener.Close(); _ = f.client.Close(); close(f.done) })
+	return nil
+}
+func copyBoth(ctx context.Context, a, b net.Conn) {
+	done := make(chan struct{}, 2)
+	copyOne := func(dst, src net.Conn) {
+		_, _ = io.Copy(dst, src)
+		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+		done <- struct{}{}
+	}
+	go copyOne(a, b)
+	go copyOne(b, a)
+	for i := 0; i < 2; i++ {
+		select {
+		case <-ctx.Done():
+			_ = a.Close()
+			_ = b.Close()
+			return
+		case <-done:
+		}
+	}
+	_ = a.Close()
+	_ = b.Close()
+}

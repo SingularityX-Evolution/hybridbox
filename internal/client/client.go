@@ -1,0 +1,212 @@
+// Package client provides the shared pinned-TLS control client used by CLI and nodes.
+package client
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+)
+
+type Config struct {
+	URL      string `json:"url"`
+	CAFile   string `json:"ca_file"`
+	Token    string `json:"token,omitempty"`
+	Issuer   string `json:"issuer,omitempty"`
+	ClientID string `json:"client_id,omitempty"`
+	Project  string `json:"project,omitempty"`
+	NodeID   string `json:"node_id,omitempty"`
+	CertFile string `json:"cert_file,omitempty"`
+	KeyFile  string `json:"key_file,omitempty"`
+}
+type Client struct {
+	cfg  Config
+	http *http.Client
+}
+type Error struct {
+	Status        int
+	Code, Message string
+}
+
+func (e *Error) Error() string {
+	return fmt.Sprintf("control request failed (%d %s): %s", e.Status, e.Code, e.Message)
+}
+func Load(path string) (Config, error) {
+	var c Config
+	b, e := ReadPrivateFile(path, maxConfigBytes)
+	if errors.Is(e, ErrNotPrivateFile) || errors.Is(e, ErrPrivateFileTooLarge) {
+		return c, errors.New("client configuration must be a private regular file " + privateFileHint)
+	}
+	if e != nil {
+		return c, e
+	}
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.DisallowUnknownFields()
+	if e = d.Decode(&c); e != nil {
+		return c, errors.New("invalid client configuration")
+	}
+	var extra any
+	if e = d.Decode(&extra); e != io.EOF {
+		return c, errors.New("invalid trailing configuration data")
+	}
+	return c, nil
+}
+func Save(path string, c Config) error {
+	// Validate the raw path before filepath.Dir/Abs/Clean can resolve
+	// drive-relative or dot segments (Windows; a no-op on Unix).
+	if e := checkRawPrivatePath(path); e != nil {
+		return e
+	}
+	parent := filepath.Dir(path)
+	// EnsurePrivateDir validates every existing ancestor before creating any
+	// missing directory (top-down on Windows), so a rejected path has no side
+	// effects; WritePrivateFile then re-pins and re-verifies the directory for
+	// the whole write.
+	if e := EnsurePrivateDir(parent); e != nil {
+		return e
+	}
+	if st, e := os.Lstat(path); e == nil && !st.Mode().IsRegular() {
+		return errors.New("refusing non-regular configuration path")
+	}
+	b, e := json.MarshalIndent(c, "", "  ")
+	if e != nil {
+		return e
+	}
+	return WritePrivateFile(path, append(b, '\n'))
+}
+func New(c Config) (*Client, error) {
+	u, e := url.Parse(c.URL)
+	if e != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return nil, errors.New("control URL must be an HTTPS origin")
+	}
+	if c.CAFile == "" {
+		return nil, errors.New("pinned control CA file is required")
+	}
+	raw, e := os.ReadFile(c.CAFile)
+	if e != nil {
+		return nil, fmt.Errorf("read pinned CA: %w", e)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(raw) {
+		return nil, errors.New("invalid pinned CA")
+	}
+	tc := &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13}
+	if (c.CertFile == "") != (c.KeyFile == "") {
+		return nil, errors.New("both device certificate and key are required")
+	}
+	if c.KeyFile != "" {
+		cert, e := loadDeviceIdentity(c.CertFile, c.KeyFile)
+		if errors.Is(e, ErrNotPrivateFile) || errors.Is(e, ErrPrivateFileTooLarge) {
+			return nil, errors.New("device key must be a private regular file")
+		}
+		if errors.Is(e, fs.ErrNotExist) && !errors.Is(e, errDeviceCertificate) {
+			return nil, e
+		}
+		if e != nil {
+			return nil, errors.New("cannot load device identity")
+		}
+		tc.Certificates = []tls.Certificate{cert}
+		// Reload only on a TLS handshake so atomic device certificate renewal is
+		// picked up without replacing shared clients or interrupting active streams.
+		tc.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			latest, err := loadDeviceIdentity(c.CertFile, c.KeyFile)
+			if errors.Is(err, ErrNotPrivateFile) || errors.Is(err, ErrPrivateFileTooLarge) || (errors.Is(err, fs.ErrNotExist) && !errors.Is(err, errDeviceCertificate)) {
+				return nil, errors.New("invalid device identity key permissions")
+			}
+			return &latest, err
+		}
+	}
+	c.URL = strings.TrimRight(c.URL, "/")
+	return &Client{cfg: c, http: &http.Client{Timeout: 35 * time.Second, Transport: &http.Transport{TLSClientConfig: tc, Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+}
+func (c *Client) Close() { c.http.CloseIdleConnections() }
+func (c *Client) Do(ctx context.Context, method, path string, body, out any, idem string) error {
+	if !strings.HasPrefix(path, "/v1/") && !strings.HasPrefix(path, "/healthz") {
+		return errors.New("unsupported control path")
+	}
+	var reader io.Reader
+	if body != nil {
+		b, e := json.Marshal(body)
+		if e != nil {
+			return e
+		}
+		reader = bytes.NewReader(b)
+	}
+	r, e := http.NewRequestWithContext(ctx, method, c.cfg.URL+path, reader)
+	if e != nil {
+		return e
+	}
+	if c.cfg.Token != "" {
+		r.Header.Set("Authorization", "Bearer "+c.cfg.Token)
+	}
+	if body != nil {
+		r.Header.Set("Content-Type", "application/json")
+	}
+	if idem != "" {
+		r.Header.Set("Idempotency-Key", idem)
+	}
+	resp, e := c.http.Do(r)
+	if e != nil {
+		return fmt.Errorf("control transport failed: %w", e)
+	}
+	defer resp.Body.Close()
+	raw, e := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
+	if e != nil {
+		return e
+	}
+	if len(raw) > 4<<20 {
+		return errors.New("control response exceeds size limit")
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var api protocol.APIError
+		if json.Unmarshal(raw, &api) != nil {
+			api.Code = "invalid_response"
+			api.Message = "control returned an unexpected response"
+		}
+		return &Error{resp.StatusCode, api.Code, api.Message}
+	}
+	if out != nil && len(raw) > 0 {
+		if e = json.Unmarshal(raw, out); e != nil {
+			return errors.New("invalid control JSON response")
+		}
+	}
+	return nil
+}
+
+// maxConfigBytes bounds the private client configuration file.
+const maxConfigBytes = 256 << 10
+
+// maxDeviceKeyBytes bounds a PEM device private key.
+const maxDeviceKeyBytes = 1 << 20
+
+// errDeviceCertificate marks failures reading the (public) certificate file,
+// so they are not confused with key privacy or key absence.
+var errDeviceCertificate = errors.New("device certificate unavailable")
+
+// loadDeviceIdentity reads the device key through ReadPrivateFile, so the
+// privacy proof and the read share one handle on Windows, then pairs it with
+// the device certificate.
+func loadDeviceIdentity(certFile, keyFile string) (tls.Certificate, error) {
+	keyPEM, err := ReadPrivateFile(keyFile, maxDeviceKeyBytes)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	certPEM, err := os.ReadFile(certFile)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("%w: %w", errDeviceCertificate, err)
+	}
+	return tls.X509KeyPair(certPEM, keyPEM)
+}

@@ -1,0 +1,16 @@
+# macOS metadata
+.DS_Store
+
+# Project-local toolchains, VM state, secrets and verification evidence
+/.tools/
+/.cache/
+/.sbx/
+/artifacts/
+/bin/
+__pycache__/
+*.pyc
+
+# Local environment credentials
+.env
+.env.*
+!.env.example

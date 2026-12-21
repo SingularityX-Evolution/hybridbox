@@ -1,0 +1,26 @@
+[Unit]
+Description=Hybridbox control plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sbx-control
+Group=sbx-control
+UMask=0077
+StateDirectory=hybridbox/control
+StateDirectoryMode=0700
+EnvironmentFile=/etc/hybridbox/control.env
+ExecStart=/opt/hybridbox/current/sbx control serve --state /var/lib/hybridbox/control --listen ${SBX_LISTEN} --issuer ${SBX_ISSUER} --client-id ${SBX_CLIENT_ID} --project ${SBX_PROJECT} --members ${SBX_MEMBERS} --tls-names ${SBX_TLS_NAMES}
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+KillMode=control-group
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/hybridbox/control
+
+[Install]
+WantedBy=multi-user.target

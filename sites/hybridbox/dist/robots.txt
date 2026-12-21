@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://hybridbox.example.com/sitemap.xml

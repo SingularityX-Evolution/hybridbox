@@ -1,0 +1,91 @@
+// sbx-relay runs a loopback development relay or an authenticated TLS-edge backend.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/client"
+	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
+	"tailscale.com/tailcfg"
+)
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, "sbx-relay:", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	httpAddress := flag.String("http", "127.0.0.1:0", "loopback DERP HTTP endpoint (served over ephemeral TLS)")
+	stunAddress := flag.String("stun", "127.0.0.1:0", "loopback STUN UDP endpoint")
+	output := flag.String("region", "", "required output file for the public DERP region JSON")
+	publicHost := flag.String("public-host", "", "public TLS edge hostname; enables authenticated edge mode")
+	publicPort := flag.Int("public-port", 9443, "public TLS edge port")
+	keyFile := flag.String("key-file", "", "private persistent relay key file for edge mode")
+	controlURL := flag.String("control-url", "", "pinned HTTPS control origin for peer admission")
+	controlCA := flag.String("control-ca", "", "control CA file for peer admission")
+	flag.Parse()
+	if *output == "" {
+		return fmt.Errorf("--region is required")
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	var relay interface {
+		Close() error
+		Done() <-chan struct{}
+		Err() error
+	}
+	var region *tailcfg.DERPRegion
+	if *publicHost != "" {
+		edge, err := transport.NewEdgeRelay(ctx, *httpAddress, *publicHost, *publicPort, *keyFile, client.Config{URL: *controlURL, CAFile: *controlCA})
+		if err != nil {
+			return err
+		}
+		relay = edge
+		region = edge.Region
+	} else {
+		if *keyFile != "" || *controlURL != "" || *controlCA != "" {
+			return fmt.Errorf("edge configuration requires --public-host")
+		}
+		local, err := transport.NewLocalRelay(ctx, *httpAddress, *stunAddress)
+		if err != nil {
+			return err
+		}
+		relay = local
+		region = local.Region
+	}
+	defer relay.Close()
+	raw, err := json.MarshalIndent(region, "", "  ")
+	if err != nil {
+		return err
+	}
+	// Atomic replacement prevents the agent from reading a partially written
+	// region during a relay restart; only public endpoint information is stored.
+	file, err := os.CreateTemp(filepath.Dir(*output), ".sbx-relay-region-*")
+	if err != nil {
+		return err
+	}
+	tempPath := file.Name()
+	defer os.Remove(tempPath)
+	if _, err = file.Write(append(raw, '\n')); err != nil {
+		file.Close()
+		return err
+	}
+	if err = file.Close(); err != nil {
+		return err
+	}
+	if err = os.Rename(tempPath, *output); err != nil {
+		return err
+	}
+	fmt.Printf("relay ready; region written to %s\n", *output)
+	<-relay.Done()
+	return relay.Err()
+}

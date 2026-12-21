@@ -1,0 +1,352 @@
+"""Enterprise bridge contracts with isolated fake control identity, no cloud or VM calls."""
+import base64
+import http.client
+import json
+from pathlib import Path
+import ssl
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import Mock, MagicMock, patch
+import urllib.error
+
+import console
+import console_sso
+from dev import save
+
+
+def token(subject, expires=None):
+    raw = json.dumps({'sub': subject, 'exp': expires or time.time() + 600}).encode()
+    return 'header.' + base64.urlsafe_b64encode(raw).decode().rstrip('=') + '.test-signature'
+
+
+class SSOTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name)
+        save(self.path / 'lab.json', {'repository': str(console.ROOT), 'sandboxes': ['sbx-owned'], 'create_intents': []})
+        save(self.path / 'environment.json', {'id': 'dev', 'arch': 'arm64'})
+        cfg = dict(public_origin='https://dev.example.test:9443', bridge_key='k' * 40,
+                   control_url='https://127.0.0.1:8444', control_ca_file='/unused-test-ca',
+                   issuer='https://sso.example.test', client_id='hybrid', project='enterprise')
+        save(self.path / 'sso.json', cfg)
+        with patch('console_sso.ssl.create_default_context', return_value=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)):
+            self.app = console_sso.SSOConsole(self.path, self.path / 'sso.json')
+        self.addCleanup(self.app.shutdown)
+        self.tokens = {name: token(name) for name in ('alice', 'bob')}
+        self.users = {name: dict(subject=name, role='operator', project='enterprise') for name in self.tokens}
+        self.app.verify = Mock(side_effect=lambda tok: next(self.users[name] for name, val in self.tokens.items() if val == tok))
+        self.server = console.make_server(self.app)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.stop)
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(2)
+
+    def headers(self, user='alice'):
+        return {'X-Sbx-Bridge-Key': 'k' * 40, 'X-Sbx-Session': user * 8,
+                'Authorization': 'Bearer ' + self.tokens[user], 'X-Sbx-CSRF': user * 8,
+                'Origin': self.app.config['public_origin'], 'X-CSRF-Token': user * 8}
+
+    def request(self, path='/api/session', method='GET', user='alice', headers=None, body=None):
+        actual = self.headers(user)
+        actual.update(headers or {})
+        if body is not None:
+            body = json.dumps(body)
+            actual['Content-Type'] = 'application/json'
+        connection = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=3)
+        try:
+            connection.request(method, path, body, actual)
+            response = connection.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            connection.close()
+
+    def test_two_users_get_distinct_cli_configs_and_no_demo_fallback(self):
+        for name in self.tokens:
+            status, value = self.request(user=name)
+            self.assertEqual(status, 200, value)
+            self.assertEqual(value['user']['subject'], name)
+        configs = [c.client_config(c.lab()) for c in self.app.sessions.values()]
+        self.assertEqual(len(set(configs)), 2)
+        for name, c in zip(self.tokens, self.app.sessions.values()):
+            config = json.loads(c.config_path.read_text())
+            self.assertEqual(config['token'], self.tokens[name])
+            self.assertEqual(c.config_path.stat().st_mode & 0o777, 0o600)
+            self.assertNotEqual(c.config_path.name, 'alice.json')
+            with patch('console_sso.subprocess.run', return_value=Mock(returncode=0, stdout='[]')) as run:
+                c.lab().cli('list')
+            self.assertIn(str(c.config_path), run.call_args.args[0])
+        self.assertEqual(self.app.verify.call_count, 2)
+
+    def test_forged_key_never_checks_control_or_creates_session(self):
+        self.assertEqual(self.request(headers={'X-Sbx-Bridge-Key': 'forged'})[0], 401)
+        self.app.verify.assert_not_called()
+        self.assertFalse(self.app.sessions)
+
+    def test_invalid_token_closes_existing_terminal_and_credentials(self):
+        self.request()
+        c = self.app.sessions['alice' * 8]
+        c.terminals.shutdown = Mock()
+        self.app.verify.side_effect = console.APIError(401, 'invalid_token', 'invalid')
+        self.assertEqual(self.request()[0], 401)
+        c.terminals.shutdown.assert_called_once()
+        self.assertFalse(c.config_path.exists())
+
+    def test_transient_control_failure_keeps_existing_session(self):
+        self.request()
+        c = self.app.sessions['alice' * 8]
+        self.app.verify.side_effect = console.APIError(503, 'identity_unavailable', 'temporary')
+        self.assertEqual(self.request()[0], 503)
+        self.assertIs(self.app.sessions['alice' * 8], c)
+        self.assertTrue(c.config_path.exists())
+
+    def test_control_http_503_is_not_invalid_login(self):
+        self.app.opener.open = Mock(side_effect=urllib.error.HTTPError('https://control', 503, 'temporary', {}, None))
+        with self.assertRaises(console.APIError) as caught:
+            console_sso.SSOConsole.verify(self.app, self.tokens['alice'])
+        self.assertEqual(caught.exception.status, 503)
+
+    def test_subject_change_cannot_reuse_existing_session(self):
+        self.request()
+        self.app.verify.side_effect = None
+        self.app.verify.return_value = self.users['bob']
+        self.assertEqual(self.request()[0], 401)
+        self.assertFalse(self.app.sessions)
+
+    def test_terminal_id_is_not_visible_to_other_session(self):
+        self.request()
+        self.request(user='bob')
+        first = self.app.sessions['alice' * 8]
+        ident = 'term-' + 'a' * 32
+        first.terminals.sessions[ident] = Mock()
+        status, _ = self.request('/api/terminals/' + ident + '/events?cursor=0', user='bob')
+        self.assertEqual(status, 404)
+        first.terminals.sessions[ident].poll.assert_not_called()
+        first.terminals.sessions.clear()
+
+    def test_logout_closes_and_tombstones_session_against_inflight_requests(self):
+        self.request()
+        c = self.app.sessions['alice' * 8]
+        c.terminals.shutdown = Mock()
+        status, _ = self.request('/internal/session/close', 'POST', headers={'Origin': '', 'Authorization': ''})
+        self.assertEqual(status, 200)
+        c.terminals.shutdown.assert_called_once()
+        self.assertFalse(c.config_path.exists())
+        self.assertEqual(self.request()[0], 401)
+
+    def test_csrf_and_origin_reject_mutation_before_backend(self):
+        self.request()
+        c = self.app.sessions['alice' * 8]
+        c.create = Mock()
+        self.assertEqual(self.request('/api/sandboxes', 'POST', headers={'X-CSRF-Token': 'wrong'}, body={})[0], 403)
+        self.assertEqual(self.request('/api/sandboxes', 'POST', headers={'Origin': 'https://evil.test'}, body={})[0], 403)
+        c.create.assert_not_called()
+
+    def test_bootstrap_is_disabled(self):
+        self.assertEqual(self.request('/api/session', 'POST', body={'token': 'demo'})[0], 405)
+        self.assertFalse(self.app.sessions)
+
+    def test_user_cli_cannot_override_identity(self):
+        self.request()
+        with self.assertRaises(TypeError):
+            self.app.sessions['alice' * 8].lab().cli('list', subject='alice')
+
+    def test_expired_session_is_not_renewed(self):
+        self.request()
+        c = self.app.sessions['alice' * 8]
+        c.expires = time.time() - 1
+        self.assertEqual(self.request()[0], 401)
+        self.assertFalse(c.config_path.exists())
+
+    def test_real_verifier_rejects_control_failure_and_wrong_project(self):
+        verifier = console_sso.SSOConsole.verify
+        self.app.opener.open = Mock(side_effect=urllib.error.HTTPError('url', 401, 'invalid', {}, None))
+        with self.assertRaises(console.APIError) as error:
+            verifier(self.app, self.tokens['alice'])
+        self.assertEqual(error.exception.status, 401)
+        self.app.opener.open = MagicMock()
+        self.app.opener.open.return_value.__enter__.return_value.read.return_value = json.dumps({**self.users['alice'], 'project': 'other'}).encode()
+        with self.assertRaises(console.APIError) as error:
+            verifier(self.app, self.tokens['alice'])
+        self.assertEqual(error.exception.status, 403)
+
+    def test_viewer_cannot_record_create_intents_or_execute(self):
+        self.users['alice']['role'] = 'viewer'
+        self.request()
+        c = self.app.sessions['alice' * 8]
+        for method, args in ((c.create, ({},)), (c.guest_exec, ('sbx-owned', ['id'])), (c.terminal, ('sbx-owned', {}))):
+            with self.assertRaises(console.APIError) as error:
+                method(*args)
+            self.assertEqual(error.exception.status, 403)
+        self.assertEqual(json.loads((self.path / 'lab.json').read_text())['create_intents'], [])
+
+    def test_ownership_uses_current_users_control_catalog(self):
+        self.request()
+        c = self.app.sessions['alice' * 8]
+        lab = c.lab()
+        lab.cli = Mock(return_value=[])
+        with self.assertRaises(console.APIError) as error:
+            c.owned(lab, 'sbx-owned')
+        self.assertEqual(error.exception.status, 404)
+        lab.cli = Mock(return_value=[{'id': 'sbx-owned', 'owner': 'alice'}])
+        self.assertEqual(c.owned(lab, 'sbx-owned')['id'], 'sbx-owned')
+
+    def test_owner_sees_entire_control_catalog_without_lab_manifest_gate(self):
+        from test_console import FakeLab
+        self.users['alice']['role'] = 'owner'
+        self.request()
+        c = self.app.sessions['alice' * 8]
+        lab = FakeLab(self.path, {'sandboxes': [], 'create_intents': []})
+        lab.catalog = [{'id': 'sbx-owned', 'owner': 'alice', 'observed': 'running', 'readiness': 'ready'},
+                       {'id': 'sbx-bob', 'owner': 'bob', 'observed': 'running', 'readiness': 'ready'}]
+        c.lab = lambda: lab
+        c.inventory = Mock(return_value={'scope': 'project', 'status': 'known'})
+        snapshot = c.snapshot()
+        self.assertEqual(lab.calls, [('catalog',)])
+        self.assertEqual([s['id'] for s in snapshot['sandboxes']], ['sbx-owned', 'sbx-bob'])
+        self.assertTrue(snapshot['limits']['can_manage'])
+        self.assertNotIn('state_path', snapshot)
+        self.assertEqual(c.owned(lab, 'sbx-bob')['owner'], 'bob')
+        c.validate_terminal(lab.catalog[1])
+        self.assertEqual(c.action('sbx-bob', 'stop', {'request_id': 'stop-other-123'})['id'], 'op-stop')
+        c.terminals.create = Mock(return_value={'session_id': 'term-verified'})
+        self.assertEqual(c.terminal('sbx-bob', {'cols': 80, 'rows': 24})['session_id'], 'term-verified')
+        self.assertEqual(c.terminals.create.call_args.args[0]['id'], 'sbx-bob')
+
+    def test_operator_catalog_and_operations_do_not_leak_other_user_resources(self):
+        from test_console import FakeLab
+        self.request()
+        c = self.app.sessions['alice' * 8]
+        lab = FakeLab(self.path, {'sandboxes': [], 'create_intents': []})
+        lab.catalog = [{'id': 'sbx-alice', 'owner': 'alice'}, {'id': 'sbx-bob', 'owner': 'bob'}]
+        lab.operations = [{'sandbox_id': 'sbx-bob', 'action': 'stop', 'created_at': '2026-10-25'}]
+        c.lab = lambda: lab
+        c.inventory = Mock()
+        snapshot = c.snapshot()
+        self.assertEqual([s['id'] for s in snapshot['sandboxes']], ['sbx-alice'])
+        self.assertEqual(snapshot['operations'], [])
+        self.assertNotIn('inventory', snapshot)
+        self.assertFalse(snapshot['limits']['can_manage'])
+        c.inventory.assert_not_called()
+        with self.assertRaises(console.APIError) as error:
+            c.owned(lab, 'sbx-bob')
+        self.assertEqual(error.exception.status, 404)
+
+    def test_shared_catalog_uses_computed_access_and_preserves_operations(self):
+        from test_console import FakeLab
+        self.request()
+        c = self.app.sessions['alice' * 8]
+        lab = FakeLab(self.path, {'sandboxes': [], 'create_intents': []})
+        lab.catalog = [
+            {'id': 'sbx-shared', 'owner': 'bob', 'access': {'view': True, 'use': True, 'manage': False, 'share': False}},
+            {'id': 'sbx-hidden', 'owner': 'bob', 'access': {'view': False}},
+        ]
+        lab.operations = [{'sandbox_id': 'sbx-shared', 'action': 'stop', 'created_at': '2026-11-18'}]
+        c.lab = lambda: lab
+        snapshot = c.snapshot()
+        self.assertEqual([s['id'] for s in snapshot['sandboxes']], ['sbx-shared'])
+        self.assertEqual(snapshot['operations'], lab.operations)
+        self.assertEqual(c.owned(lab, 'sbx-shared')['owner'], 'bob')
+
+    def test_shared_view_and_use_cannot_record_lifecycle_intent(self):
+        from test_console import FakeLab
+        self.request()
+        c = self.app.sessions['alice' * 8]
+        lab = FakeLab(self.path, {'sandboxes': [], 'create_intents': [], 'start_intents': []})
+        c.lab = lambda: lab
+        for permission in ('view', 'use'):
+            lab.catalog = [{'id': 'sbx-shared', 'owner': 'bob', 'observed': 'stopped',
+                            'access': {'view': True, 'use': permission == 'use', 'manage': False, 'share': False}}]
+            with self.assertRaises(console.APIError) as error:
+                c.action('sbx-shared', 'start', {'request_id': 'start-shared-123'})
+            self.assertEqual(error.exception.status, 403)
+            self.assertEqual(lab.data['start_intents'], [])
+        lab.catalog[0]['access']['use'] = False
+        with patch('console.subprocess.run') as run:
+            with self.assertRaises(console.APIError) as error:
+                c.guest_exec('sbx-shared', ['id'])
+            self.assertEqual(error.exception.status, 403)
+            run.assert_not_called()
+
+    def test_shared_manage_can_stop_but_downgrade_invalidates_terminal(self):
+        from test_console import FakeLab
+        self.request()
+        c = self.app.sessions['alice' * 8]
+        lab = FakeLab(self.path, {'sandboxes': [], 'create_intents': []})
+        shared = {'id': 'sbx-shared', 'owner': 'bob', 'observed': 'running', 'readiness': 'ready',
+                  'access': {'view': True, 'use': True, 'manage': True, 'share': False}}
+        lab.catalog = [shared]
+        c.lab = lambda: lab
+        self.assertEqual(c.action('sbx-shared', 'stop', {'request_id': 'stop-shared-123'})['id'], 'op-stop')
+        c.validate_terminal(shared)
+        shared['access']['use'] = False
+        with self.assertRaises(console.APIError) as error:
+            c.validate_terminal(shared)
+        self.assertEqual(error.exception.status, 403)
+
+    def test_sharing_routes_reject_shared_managers_and_missing_csrf(self):
+        from test_console import FakeLab
+        self.request()
+        c = self.app.sessions['alice' * 8]
+        lab = FakeLab(self.path, {'sandboxes': [], 'create_intents': []})
+        lab.catalog = [{'id': 'sbx-shared', 'owner': 'bob', 'access': {'view': True, 'use': True, 'manage': True, 'share': False}}]
+        c.lab = lambda: lab
+        for method, suffix, body in [('GET', '', None), ('POST', '', {'subject': 'bob', 'permission': 'use'}), ('POST', '/revoke', {'subject': 'bob'})]:
+            status, value = self.request('/api/sandboxes/sbx-shared/shares' + suffix, method, body=body)
+            self.assertEqual(status, 403, value)
+        status, _ = self.request('/api/sandboxes/sbx-shared/shares', 'POST', headers={'X-CSRF-Token': 'bad'}, body={'subject': 'bob', 'permission': 'view'})
+        self.assertEqual(status, 403)
+        self.assertFalse(any(call[0] == 'share' for call in lab.calls))
+
+    def test_admin_quota_requires_owner_and_csrf(self):
+        for role in ('operator', 'viewer'):
+            self.users['alice']['role'] = role
+            # A changed role intentionally invalidates the old session; test fresh identity.
+            self.app.close('alice' * 8)
+            self.app.closed_ids.clear()
+            self.assertEqual(self.request('/api/admin/limits')[0], 403)
+            self.assertEqual(self.request('/api/admin/limits', 'POST', body={'max_vms': None})[0], 403)
+        self.users['bob']['role'] = 'owner'
+        self.assertEqual(self.request('/api/admin/limits', user='bob')[1]['limits']['max_vms'], 2)
+        self.assertEqual(self.request('/api/admin/limits', 'POST', user='bob',
+                                      headers={'X-CSRF-Token': 'wrong'}, body={'max_vms': None})[0], 403)
+        self.assertFalse((self.path / 'console-limits.json').exists())
+        status, value = self.request('/api/admin/limits', 'POST', user='bob', body={'max_vms': None})
+        self.assertEqual(status, 200, value)
+        self.assertIsNone(value['limits']['max_vms'])
+        self.assertTrue(value['limits']['can_manage'])
+        self.assertEqual((self.path / 'console-limits.json').stat().st_mode & 0o777, 0o600)
+        # A new console instance reloads the persisted limit rather than a session default.
+        restarted = console.Console(self.path)
+        try:
+            self.assertIsNone(restarted.limits()['max_vms'])
+        finally:
+            restarted.shutdown()
+
+    def test_admin_quota_rejects_malformed_and_unbounded_finite_values(self):
+        self.users['alice']['role'] = 'owner'
+        for body in ({}, {'max_vms': True}, {'max_vms': 0}, {'max_vms': -1},
+                     {'max_vms': 1.5}, {'max_vms': '3'}, {'max_vms': 10001}, {'max_vms': None, 'role': 'owner'}):
+            self.assertEqual(self.request('/api/admin/limits', 'POST', body=body)[0], 400, body)
+        self.assertEqual(self.request('/api/admin/limits', 'POST', body={'max_vms': 8})[1]['limits']['max_vms'], 8)
+        c = self.app.sessions['alice' * 8]
+        c.lab = Mock(side_effect=AssertionError('quota updates must not touch instances'))
+        self.assertEqual(self.request('/api/admin/limits', 'POST', body={'max_vms': 1})[0], 200)
+        c.lab.assert_not_called()
+
+    def test_terminal_revalidation_checks_current_identity(self):
+        self.request()
+        c = self.app.sessions['alice' * 8]
+        self.app.verify.side_effect = console.APIError(401, 'invalid', 'invalid')
+        with self.assertRaises(console.APIError):
+            c.validate_terminal({'id': 'sbx-owned'})
+
+
+if __name__ == '__main__':
+    unittest.main()

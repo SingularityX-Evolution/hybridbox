@@ -1,0 +1,10 @@
+{
+  "state_dir": "/var/lib/hybridbox/firecracker",
+  "image_dir": "/var/lib/hybridbox/images",
+  "firecracker": "/usr/local/libexec/firecracker",
+  "jailer": "/usr/local/libexec/jailer",
+  "uid": 1001,
+  "gid": 1001,
+  "agent_uid": 1000,
+  "max_vms": 2
+}

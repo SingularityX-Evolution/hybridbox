@@ -1,0 +1,45 @@
+---
+title: JuiceFS 与工作盘
+description: 从挂载配置到实际健康状态，明确单机演示与共享数据的边界。
+---
+
+## 两条持久化路径
+
+`/workspace` 是实例的工作盘，适合代码、个人环境文件和本机运行产物。JuiceFS 挂载适合独立管理的数据目录；公司共享数据需要自己的元数据、对象存储、网络与权限配置。
+
+## 配置数据源
+
+以下是结构示例，替换地址和秘密引用后才能在目标环境使用，未对公司存储执行：
+
+```json
+{
+  "id": "sample-data",
+  "name": "sample-data",
+  "meta_url": "redis://metadata.internal:6379/1",
+  "secret_ref": "sample-data",
+  "read_only": true
+}
+```
+
+```sh
+bin/sbx --config CLIENT.json storage add --file PROFILE.json
+bin/sbx --config CLIENT.json storage list
+```
+
+秘密内容由节点的凭证解析机制提供。不要把密码放进 URL、镜像、命令行或普通日志。具体节点凭证文件及 guest 挂载流程见仓库 `internal/storage/README.md`。
+
+## 声明挂载
+
+创建实例时使用 `--mount sample-data=/data/sample`。CLI 默认把挂载标为必需和只读；`--writable` 才允许可写申请，仍受 StorageProfile 的只读约束。
+
+需要挂载的数据源必须在 Ready 前可用。挂载失败时检查元数据连通、凭证引用、guest FUSE 和数据存储访问，不应把配置登记成功展示成挂载成功。
+
+## 从控制台确认
+
+工作台的「存储」页通过 guest 实际探测取得文件系统、挂载选项、可访问性、容量与采样身份。停止后的结果是历史结果；generation 或 boot ID 改变后需要重新检查。
+
+文件系统报告容量可能是逻辑容量。尤其在 JuiceFS 单机演示中，不能由它推算宿主磁盘余量、公司卷配额或并发吞吐。
+
+## 本机验证覆盖范围
+
+已在 Mac 的 Linux guest 中验证真实 `fuse.juicefs`、读写、工作盘文件留存和重启恢复。单机 SQLite/file 模式的资料见 [JuiceFS 官方单机模式](https://juicefs.com/docs/community/getting-started/standalone/)。真实共享卷、跨节点一致性与公司权限仍需单独验收。
