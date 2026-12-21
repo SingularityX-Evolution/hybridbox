@@ -168,7 +168,7 @@ func TestTenantRegistrationModes(t *testing.T) {
 			tenantCall(t, f, newUser, "", "POST", "/v1/register", nil, 200)
 			tenantCall(t, f, newUser, info.Project, "GET", "/v1/identity", nil, 200)
 			tenantCount(t, f, "SELECT COUNT(*) FROM organizations WHERE personal=1", 1)
-			tenantCount(t, f, "SELECT COUNT(*) FROM quota_limits WHERE max_active_vcpu=4", 1)
+			tenantCount(t, f, "SELECT COUNT(*) FROM quota_limits WHERE max_active_vcpu=4", 2)
 			tenantCall(t, f, newUser, info.Project, "DELETE", "/v1/orgs/"+info.OrgID, nil, 200)
 			tenantCall(t, f, newUser, "", "GET", "/v1/identity", nil, 403)
 			tenantCall(t, f, newUser, "", "POST", "/v1/register", nil, 403)
@@ -183,7 +183,7 @@ func TestTenantMySQLStatements(t *testing.T) {
 		n   int
 	}{
 		{insertOrgSQL, 6}, {insertProjectSQL, 6}, {membershipSQL, 3}, {storeMemberSQL, 6},
-		{orgListSQL, 3}, {projectListSQL, 3},
+		{orgListSQL, 3}, {projectListSQL, 3}, {registrationBlockSQL, 2}, {personalLookupSQL, 1},
 		{quotaLimitsSQL, 3}, {setQuotaSQL, 6}, {reserveSQL, 8}, {releaseSQL, 2},
 		{sumReservationsSQL + "r.project_id=$1 AND r.owner_subject=$2", 2},
 		{quotaUsageSQL + "r.org_id=$1", 1},
@@ -207,4 +207,99 @@ func TestTenantProjectSelectionRejectsAmbiguousHeader(t *testing.T) {
 	if w.Code != 403 {
 		t.Fatal(w.Code)
 	}
+}
+
+func TestTenantRegistrationSurvivesHostileInvitation(t *testing.T) {
+	f := tenantFixture(t, protocol.RegistrationOpen, protocol.QuotaSpec{MaxActiveVCPU: 4})
+	team := addTenantProject(t, f, "hostile", true)
+	sign := tenantIssuer(t, f)
+	admin, attacker := sign("alice", "", false), sign("attacker", "", false)
+	path := "/v1/projects/" + team.ID + "/members"
+	tenantCall(t, f, admin, team.ID, "PUT", path, protocol.Member{Subject: "attacker", Role: "owner"}, 200)
+	for _, state := range []string{"revoked", "viewer", "operator", "disabled"} {
+		t.Run(state, func(t *testing.T) {
+			sub := "victim-" + state
+			victim := sign(sub, "", false)
+			role := "viewer"
+			if state == "operator" {
+				role = "operator"
+			}
+			tenantCall(t, f, attacker, team.ID, "PUT", path, protocol.Member{Subject: sub, Role: role}, 200)
+			switch state {
+			case "revoked":
+				tenantCall(t, f, attacker, team.ID, "DELETE", path+"/"+sub, nil, 200)
+			case "disabled":
+				tenantCall(t, f, attacker, team.ID, "DELETE", "/v1/projects/"+team.ID, nil, 200)
+			default:
+				before := tenantJSON[protocol.IdentityInfo](t, tenantCall(t, f, victim, "", "GET", "/v1/identity", nil, 200))
+				if before.Project != team.ID || before.Role != role {
+					t.Fatal(before)
+				}
+			}
+			tenantCall(t, f, victim, team.ID, "POST", "/v1/register", nil, 403)
+			tenantCount(t, f, "SELECT COUNT(*) FROM organizations WHERE personal=1 AND created_by=$1", 0, sub)
+			register := func() protocol.IdentityInfo {
+				return tenantJSON[protocol.IdentityInfo](t, tenantCall(t, f, victim, "", "POST", "/v1/register", nil, 200))
+			}
+			info, again := register(), register()
+			if info.Subject != sub || info.Role != "owner" || info.Project == team.ID || info.OrgID == team.OrgID || info.Project != again.Project || info.OrgID != again.OrgID {
+				t.Fatal(info, again)
+			}
+			tenantCount(t, f, "SELECT COUNT(*) FROM organizations WHERE personal=1 AND created_by=$1", 1, sub)
+			tenantCount(t, f, "SELECT COUNT(*) FROM projects WHERE org_id=$1", 1, info.OrgID)
+		})
+	}
+}
+
+func TestTenantRegistrationCannotReviveDisabledAccess(t *testing.T) {
+	f := tenantFixture(t, protocol.RegistrationOpen, protocol.QuotaSpec{})
+	sign := tenantIssuer(t, f)
+	admin := sign("alice", "", false)
+	for _, cause := range []string{"org", "project", "personal-member", "root-member", "legacy"} {
+		t.Run(cause, func(t *testing.T) {
+			sub := "victim-" + cause
+			token := sign(sub, "", false)
+			initial := tenantJSON[protocol.IdentityInfo](t, tenantCall(t, f, token, "", "POST", "/v1/register", nil, 200))
+			path := "/v1/projects/" + initial.Project + "/members"
+			tenantCall(t, f, token, initial.Project, "PUT", path, protocol.Member{Subject: "alice", Role: "owner"}, 200)
+			switch cause {
+			case "org":
+				tenantCall(t, f, admin, initial.Project, "DELETE", "/v1/orgs/"+initial.OrgID, nil, 200)
+			case "project":
+				tenantCall(t, f, admin, initial.Project, "DELETE", "/v1/projects/"+initial.Project, nil, 200)
+			case "personal-member":
+				tenantCall(t, f, admin, initial.Project, "DELETE", path+"/"+sub, nil, 200)
+			case "root-member":
+				tenantCall(t, f, admin, "poc", "PUT", "/v1/projects/poc/members", protocol.Member{Subject: sub, Role: "operator"}, 200)
+				tenantCall(t, f, admin, "poc", "DELETE", "/v1/projects/poc/members/"+sub, nil, 200)
+				// Exercise the directory tombstone without a legacy copy.
+				if _, err := f.s.store.db.Exec("DELETE FROM objects WHERE kind='revoked-member' AND id=$1", sub); err != nil {
+					t.Fatal(err)
+				}
+			case "legacy":
+				if err := put(f.s.store.db, "revoked-member", sub, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, project := range []string{"", initial.Project} {
+				tenantCall(t, f, token, project, "POST", "/v1/register", nil, 403)
+			}
+			tenantCount(t, f, "SELECT COUNT(*) FROM organizations WHERE personal=1 AND created_by=$1", 1, sub)
+		})
+	}
+}
+
+// Run the original single-project workflows against the opt-in directory
+// too. Keep the process flag local to this sequential test so static-only
+// contract tests can still exercise their intended server configuration.
+func TestTenantEnabledSingleProject(t *testing.T) {
+	previous := directoryEnabled.Load()
+	t.Cleanup(func() { directoryEnabled.Store(previous) })
+	EnableTenantDirectory()
+	t.Run("enrollment-and-roles", TestEnrollmentReplayExpiryAndRoles)
+	t.Run("idempotency-and-restart", TestIdempotencyOwnershipAndRestartRecovery)
+	t.Run("lifecycle", TestStaleObservationsAndGeneration)
+	t.Run("grant-revocation", TestGrantRevocationAndSecretRedaction)
+	t.Run("member-revocation", TestMemberRevocationSuspendsOwnedSandboxOnAdministratorNode)
+	t.Run("workload-pki", TestWP1aWorkloadPKI)
 }

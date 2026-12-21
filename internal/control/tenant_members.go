@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -164,13 +165,13 @@ func (d *tenantDirectory) ListMembers(q querier, a actor) ([]protocol.Member, er
 	return out, nil
 }
 
-func (d *tenantDirectory) checkMemberChange(tx *storeTx, a actor, subject, role string) error {
+func (d *tenantDirectory) checkMemberChange(tx *storeTx, a actor, subject, role string) (string, error) {
 	if err := requireOwner(a); err != nil {
-		return err
+		return "", err
 	}
 	members, err := d.ListMembers(tx, a)
 	if err != nil {
-		return err
+		return "", err
 	}
 	var old string
 	owners := 0
@@ -183,16 +184,16 @@ func (d *tenantDirectory) checkMemberChange(tx *storeTx, a actor, subject, role 
 		}
 	}
 	if role == "" && old == "" {
-		return tenantMissing()
+		return "", tenantMissing()
 	}
 	if old == "owner" && role != "owner" && owners <= 1 {
-		return fail(409, "last_owner", "project must retain an owner")
+		return "", fail(409, "last_owner", "project must retain an owner")
 	}
-	return nil
+	return old, nil
 }
 
 func (d *tenantDirectory) RevokeMember(tx *storeTx, a actor, subject string) error {
-	if err := d.checkMemberChange(tx, a, subject, ""); err != nil {
+	if _, err := d.checkMemberChange(tx, a, subject, ""); err != nil {
 		return err
 	}
 	if _, err := tx.Exec("UPDATE memberships SET revoked=1 WHERE project_id=$1 AND subject=$2", a.project, subject); err != nil {
@@ -263,7 +264,8 @@ func (d *tenantDirectory) members(w http.ResponseWriter, r *http.Request, a acto
 	}
 	m := protocol.ProjectMember{OrgID: a.orgID, ProjectID: a.project, Subject: req.Subject, Role: req.Role, AddedBy: a.subject, AddedAt: d.s.now().UTC().Truncate(time.Millisecond)}
 	err := d.s.tx(func(tx *storeTx) error {
-		if err := d.checkMemberChange(tx, a, m.Subject, m.Role); err != nil {
+		oldRole, err := d.checkMemberChange(tx, a, m.Subject, m.Role)
+		if err != nil {
 			return err
 		}
 		if err := storeMember(tx, m); err != nil {
@@ -271,6 +273,11 @@ func (d *tenantDirectory) members(w http.ResponseWriter, r *http.Request, a acto
 		}
 		if a.project == d.s.cfg.Project {
 			if _, err := tx.Exec("DELETE FROM objects WHERE kind='revoked-member' AND id=$1", m.Subject); err != nil {
+				return err
+			}
+		}
+		if oldRole != "" && roleRank(m.Role) < roleRank(oldRole) {
+			if err := d.demoteMember(tx, m); err != nil {
 				return err
 			}
 		}
@@ -283,5 +290,88 @@ func (d *tenantDirectory) members(w http.ResponseWriter, r *http.Request, a acto
 		return err
 	}
 	write(w, 200, m)
+	return nil
+}
+
+func roleRank(role string) int {
+	switch role {
+	case "owner":
+		return 3
+	case "operator":
+		return 2
+	case "viewer":
+		return 1
+	}
+	return 0
+}
+
+// Revoke every live grant in scope. An empty subject means all actors
+// when a project or organization is disabled.
+func (d *tenantDirectory) revokeGrants(tx *storeTx, projects map[string]bool, subject string) error {
+	grants, err := list[protocol.Grant](tx, "grant")
+	if err != nil {
+		return err
+	}
+	now := d.s.now()
+	for _, g := range grants {
+		if !projects[d.s.projectOf(g.Project)] || (subject != "" && g.Actor != subject) || !now.Before(g.ExpiresAt) {
+			continue
+		}
+		if err := put(tx, "revoked-grant", g.ID, g.ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Do not wait for an offline node to reauthorize its queue. Preserve work
+// the new role still permits and leave already-dispatched results to the
+// existing reconciliation path.
+func (d *tenantDirectory) demoteMember(tx *storeTx, m protocol.ProjectMember) error {
+	if err := d.revokeGrants(tx, map[string]bool{m.ProjectID: true}, m.Subject); err != nil {
+		return err
+	}
+	ops, err := list[queuedOperation](tx, "operation")
+	if err != nil {
+		return err
+	}
+	a := actor{subject: m.Subject, project: m.ProjectID, orgID: m.OrgID, role: m.Role}
+	for _, op := range ops {
+		if op.State != "pending" || op.Actor != a.subject || !d.s.inProject(a, op.Project) {
+			continue
+		}
+		b, err := get[protocol.Sandbox](tx, "sandbox", op.SandboxID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err == nil && (b.ID != op.SandboxID || !d.s.inProject(a, b.Project)) {
+			return databaseUnavailable()
+		}
+		if err == nil {
+			access, err := d.s.sandboxAccess(tx, a, b)
+			if err != nil {
+				return err
+			}
+			allowed := access.Manage
+			switch op.Action {
+			case "delete-compute", "resize":
+				allowed = access.Delete
+			case "create", "start":
+				allowed = allowed && !b.AccessRevoked
+			}
+			if allowed {
+				continue
+			}
+		}
+		if op.hasPendingQuota() {
+			if err := d.ReleaseQuota(tx, op.SandboxID, "cancelled"); err != nil {
+				return err
+			}
+		}
+		op.State, op.Error, op.UpdatedAt = "cancelled", "project role changed", d.s.now()
+		if err := put(tx, "operation", op.ID, op); err != nil {
+			return err
+		}
+	}
 	return nil
 }

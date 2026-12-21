@@ -12,14 +12,19 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
-// The sbx server opts in even for closed registration with unlimited quotas.
-// Existing single-project embedders depend on the static identity fast path.
-// Once a directory exists it is authoritative, including after a restart
-// with all registration and quota flags removed.
 var directoryEnabled atomic.Bool
 
-// EnableTenantDirectory enables multi-project control for subsequent servers
-// in this process, including fresh closed installations.
+// EnableTenantDirectory opts all subsequent New and NewSupervisor calls in
+// this process into the directory. Call it before constructing a server (as
+// sbx does). It does not change an already running server.
+//
+// By default, control.New keeps the legacy single-project identity fast path
+// only for closed registration, no domains, zero defaults and no organizations.
+// To upgrade such an embedder, stop it and opt in before reopening the same
+// store. The configured project, members and existing revocations carry over.
+// Directory mode enforces project headers and returns enriched identities.
+// Once seeded, the store remains in directory mode across process restarts,
+// even if all registration and quota options are subsequently removed.
 func EnableTenantDirectory() { directoryEnabled.Store(true) }
 
 func init() {
@@ -78,6 +83,9 @@ func (d *tenantDirectory) bootstrap(tx *storeTx) error {
 	if err := d.syncMembers(tx, now); err != nil {
 		return err
 	}
+	if err := d.upgradePersonalLimits(tx); err != nil {
+		return err
+	}
 	return d.seedReservations(tx)
 }
 
@@ -96,6 +104,20 @@ func (d *tenantDirectory) ProjectActive(q querier, id string) (bool, error) {
 		return false, databaseUnavailable()
 	}
 	return true, nil
+}
+
+// A project owner is not necessarily a platform administrator. MemberRole
+// joins active projects and organizations and checks legacy revocations too.
+func (d *tenantDirectory) platformAdmin(q querier, a actor) (bool, error) {
+	if a.node != nil || a.relayReporter || !validTenantSubject(a.subject) {
+		return false, nil
+	}
+	role, err := d.MemberRole(q, d.s.cfg.Project, a.subject)
+	return role == "owner", err
+}
+
+func platformDenied() error {
+	return fail(403, "forbidden", "active root project owner required")
 }
 
 func (d *tenantDirectory) AllowsProject(q querier, a actor, id string) (bool, error) {
@@ -145,23 +167,57 @@ func (d *tenantDirectory) canRegister(a actor) bool {
 	return false
 }
 
-func (d *tenantDirectory) register(a actor) (protocol.ProjectMember, error) {
+const registrationBlockSQL = `SELECT 1 FROM objects WHERE kind='revoked-member' AND id=$1
+ UNION ALL SELECT 1 FROM memberships WHERE project_id=$2 AND subject=$1 AND revoked=1 LIMIT 1`
+
+// The original personal project has an immutable slug. Never substitute a
+// sibling created by an older server for a disabled or revoked original.
+const personalLookupSQL = `SELECT o.org_id,o.disabled,p.project_id FROM organizations o
+ LEFT JOIN projects p ON p.org_id=o.org_id AND p.slug='personal' AND p.disabled=0
+ WHERE o.personal=1 AND o.created_by=$1 AND LENGTH(o.created_by)=LENGTH($1)`
+
+func (d *tenantDirectory) register(a actor, requested string) (protocol.ProjectMember, error) {
 	if !d.canRegister(a) {
 		return protocol.ProjectMember{}, tenantDenied()
 	}
-	org, id := protocol.NewID("org"), protocol.NewID("project")
-	now := d.s.now().UTC().Truncate(time.Millisecond)
-	m := protocol.ProjectMember{Subject: a.subject, Role: "owner", AddedBy: a.subject, AddedAt: now, OrgID: org, ProjectID: id}
+	var m protocol.ProjectMember
 	err := d.s.tx(func(tx *storeTx) error {
-		// A disabled or revoked account must not re-enter as a new user.
+		// Memberships controlled by another tenant cannot veto registration.
 		var seen int
-		err := tx.QueryRow("SELECT 1 FROM memberships WHERE subject=$1 UNION ALL SELECT 1 FROM objects WHERE kind='revoked-member' AND id=$1 LIMIT 1", a.subject).Scan(&seen)
+		err := tx.QueryRow(registrationBlockSQL, a.subject, d.s.cfg.Project).Scan(&seen)
 		if err == nil {
 			return tenantDenied()
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
+		var org string
+		var disabled bool
+		var project sql.NullString
+		err = tx.QueryRow(personalLookupSQL, a.subject).Scan(&org, &disabled, &project)
+		if err == nil {
+			if disabled || !project.Valid || (requested != "" && requested != project.String) {
+				return tenantDenied()
+			}
+			members, err := d.memberships(tx, a.subject, project.String)
+			if err != nil {
+				return err
+			}
+			if len(members) != 1 || members[0].OrgID != org {
+				return tenantDenied()
+			}
+			m = members[0]
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if requested != "" {
+			return tenantDenied()
+		}
+		org, id := protocol.NewID("org"), protocol.NewID("project")
+		now := d.s.now().UTC().Truncate(time.Millisecond)
+		m = protocol.ProjectMember{Subject: a.subject, Role: "owner", AddedBy: a.subject, AddedAt: now, OrgID: org, ProjectID: id}
 		if _, err = tx.Exec(insertOrgSQL, org, org, "Personal", a.subject, 1, now.UnixMilli()); err != nil {
 			return err
 		}
@@ -172,6 +228,9 @@ func (d *tenantDirectory) register(a actor) (protocol.ProjectMember, error) {
 			return err
 		}
 		if err = setQuota(tx, "user", userQuotaID(id, a.subject), d.s.cfg.DefaultQuota); err != nil {
+			return err
+		}
+		if err = setQuota(tx, "org", org, d.s.cfg.DefaultQuota); err != nil {
 			return err
 		}
 		return d.s.audit(tx, a.subject, "tenant.register", id)
@@ -187,22 +246,27 @@ func (d *tenantDirectory) AuthorizeActor(q querier, r *http.Request, a *actor, r
 		(requested != "" && !protocol.ValidID(requested)) || (r != nil && len(r.Header.Values("X-HBX-Project")) > 1) {
 		return tenantDenied()
 	}
-	entries, err := d.memberships(q, a.subject, requested)
-	if err != nil {
-		return err
+	// An explicit registration always resolves the caller's own personal
+	// space. An invitation to a team must not select that team instead.
+	explicit := r != nil && r.URL.Path == "/v1/register" && r.Method == "POST"
+	if !explicit {
+		entries, err := d.memberships(q, a.subject, requested)
+		if err != nil {
+			return err
+		}
+		if len(entries) > 0 {
+			m := entries[0]
+			a.orgID, a.project, a.role = m.OrgID, m.ProjectID, m.Role
+			return nil
+		}
+		if requested != "" || r == nil || r.URL.Path != "/v1/identity" || r.Method != "GET" {
+			return tenantDenied()
+		}
 	}
-	if len(entries) > 0 {
-		// Ordering puts the configured project first, then a personal
-		// project, then the oldest remaining active membership.
-		m := entries[0]
-		a.orgID, a.project, a.role = m.OrgID, m.ProjectID, m.Role
-		return nil
-	}
-	if requested != "" || r == nil || q != d.s.store.db ||
-		!((r.URL.Path == "/v1/identity" && r.Method == "GET") || (r.URL.Path == "/v1/register" && r.Method == "POST")) {
+	if q != d.s.store.db {
 		return tenantDenied()
 	}
-	m, err := d.register(*a)
+	m, err := d.register(*a, requested)
 	if err != nil {
 		return err
 	}
@@ -278,9 +342,10 @@ func (d *tenantDirectory) route(w http.ResponseWriter, r *http.Request, a actor)
 	return tenantMissing()
 }
 
-// Only the creator may administer an organization. For the compatibility
-// organization, that authority belongs to owners of its original project.
-// A creator can also provision the first project in an empty organization.
+// Organizational authority belongs to the creator, or to root owners for
+// the compatibility organization. A platform admin explicitly admitted as
+// an owner of a personal project may also disable its organization.
+// A creator can also manage an organization with no active projects.
 func (d *tenantDirectory) orgAdmin(q querier, a actor, org string) error {
 	if err := requireOwner(a); err != nil {
 		return err
@@ -296,12 +361,22 @@ func (d *tenantDirectory) orgAdmin(q querier, a actor, org string) error {
 	}
 	var creator string
 	var projects int
-	err := q.QueryRow("SELECT created_by,(SELECT COUNT(*) FROM projects WHERE org_id=$1) FROM organizations WHERE org_id=$1 AND disabled=0", org).Scan(&creator, &projects)
+	var personal bool
+	err := q.QueryRow("SELECT created_by,personal,(SELECT COUNT(*) FROM projects WHERE org_id=$1 AND disabled=0) FROM organizations WHERE org_id=$1 AND disabled=0", org).Scan(&creator, &personal, &projects)
 	if errors.Is(err, sql.ErrNoRows) {
 		return tenantMissing()
 	}
 	if err != nil {
 		return databaseUnavailable()
+	}
+	if personal && creator != a.subject && a.orgID == org {
+		admin, err := d.platformAdmin(q, a)
+		if err != nil {
+			return err
+		}
+		if admin {
+			return nil
+		}
 	}
 	if creator != a.subject || (projects > 0 && a.orgID != org) {
 		if a.orgID != org {
@@ -397,7 +472,7 @@ const orgListSQL = `SELECT org_id,slug,name,created_by,created_at,personal FROM 
  WHERE disabled=0 AND ($3='' OR org_id=$3) AND
  (org_id IN (SELECT m.org_id` + activeMembershipsSQL + ` AND m.subject=$2)
  OR (created_by=$2 AND LENGTH(created_by)=LENGTH($2) AND NOT EXISTS
- (SELECT 1 FROM projects WHERE projects.org_id=organizations.org_id)))
+ (SELECT 1 FROM projects WHERE projects.org_id=organizations.org_id AND projects.disabled=0)))
  ORDER BY created_at,org_id`
 
 func (d *tenantDirectory) organizations(a actor, id string) ([]protocol.Organization, error) {
@@ -420,9 +495,6 @@ func (d *tenantDirectory) organizations(a actor, id string) ([]protocol.Organiza
 }
 
 func (d *tenantDirectory) createTenant(w http.ResponseWriter, r *http.Request, a actor, isOrg bool) error {
-	if err := requireOwner(a); err != nil {
-		return err
-	}
 	var req struct {
 		Slug  string `json:"slug"`
 		Name  string `json:"name"`
@@ -447,10 +519,27 @@ func (d *tenantDirectory) createTenant(w http.ResponseWriter, r *http.Request, a
 		var exists int
 		var err error
 		if isOrg {
+			var admin bool
+			admin, err = d.platformAdmin(tx, a)
+			if err != nil {
+				return err
+			}
+			if !admin {
+				return platformDenied()
+			}
 			err = tx.QueryRow("SELECT 1 FROM organizations WHERE slug=$1", req.Slug).Scan(&exists)
 		} else {
 			if err = d.orgAdmin(tx, a, req.OrgID); err != nil {
 				return err
+			}
+			// Personal projects are provisioned only by register, including
+			// when the previous project has since been disabled.
+			var personal bool
+			if err = tx.QueryRow("SELECT personal FROM organizations WHERE org_id=$1", req.OrgID).Scan(&personal); err != nil {
+				return err
+			}
+			if personal {
+				return fail(403, "forbidden", "personal organizations have a single project")
 			}
 			err = tx.QueryRow("SELECT 1 FROM projects WHERE org_id=$1 AND slug=$2", req.OrgID, req.Slug).Scan(&exists)
 		}

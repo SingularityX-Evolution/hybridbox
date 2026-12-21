@@ -137,3 +137,23 @@ func TestTenantUpgradeReconcilesLegacyReservations(t *testing.T) {
 	tenantCount(t, f, "SELECT COUNT(*) FROM quota_reservations WHERE state='active'", 0)
 	tenantCall(t, f, f.bob, "", "GET", "/v1/identity", nil, 403)
 }
+
+func TestTenantOrgAfterLastProjectDisabled(t *testing.T) {
+	f := tenantFixture(t, protocol.RegistrationOpen, protocol.QuotaSpec{})
+	p := addTenantProject(t, f, "orphan", true)
+	tenantCall(t, f, f.alice, p.ID, "DELETE", "/v1/projects/"+p.ID, nil, 200)
+	orgPath := "/v1/orgs/" + p.OrgID
+	tenantCall(t, f, f.alice, "poc", "GET", orgPath, nil, 200)
+	tenantCall(t, f, f.bob, "poc", "GET", orgPath, nil, 403)
+	orgs := tenantJSON[[]protocol.Organization](t, tenantCall(t, f, f.alice, "poc", "GET", "/v1/orgs", nil, 200))
+	if len(orgs) != 2 || orgs[0].ID != p.OrgID && orgs[1].ID != p.OrgID {
+		t.Fatal(orgs)
+	}
+	replacement := tenantJSON[protocol.Project](t, tenantCall(t, f, f.alice, "poc", "POST", "/v1/projects", map[string]string{"org_id": p.OrgID, "slug": "replacement"}, 201))
+	if replacement.OrgID != p.OrgID || replacement.ID == p.ID {
+		t.Fatal(replacement)
+	}
+	tenantCall(t, f, f.alice, replacement.ID, "DELETE", "/v1/projects/"+replacement.ID, nil, 200)
+	tenantCall(t, f, f.alice, "poc", "DELETE", orgPath, nil, 200)
+	tenantCall(t, f, f.alice, "poc", "GET", orgPath, nil, 404)
+}

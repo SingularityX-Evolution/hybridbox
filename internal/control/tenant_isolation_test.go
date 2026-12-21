@@ -2,10 +2,15 @@ package control
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/x509"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/authz"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"tailscale.com/types/key"
 )
 
 func TestTenantResourceIsolation(t *testing.T) {
@@ -84,6 +89,194 @@ func TestTenantResourceIsolation(t *testing.T) {
 			}
 			tenantCount(t, f, "SELECT COUNT(*) FROM quota_limits", 0)
 			tenantCount(t, f, "SELECT COUNT(*) FROM quota_reservations WHERE state='active'", 1)
+		})
+	}
+}
+
+func tenantGrant(t *testing.T, f *fixture, token, project, sandbox string) protocol.Grant {
+	t.Helper()
+	req := protocol.ConnectionRequest{SandboxID: sandbox, Action: "exec", SourcePeerKey: key.NewNode().Public().String()}
+	conn := tenantJSON[protocol.Connection](t, tenantCall(t, f, token, project, "POST", "/v1/connections", req, 201))
+	g, err := authz.Verify(f.s.grantKey.Public().(ed25519.PublicKey), conn.Grant, f.s.now())
+	if err != nil || g.Project != project || g.TargetSandboxID != sandbox {
+		t.Fatal(g, err)
+	}
+	return g
+}
+
+func TestTenantDemotionRevokesBeforePoll(t *testing.T) {
+	for _, tc := range []struct{ old, new string }{{"owner", "operator"}, {"operator", "viewer"}, {"owner", "viewer"}} {
+		t.Run(tc.old+"-to-"+tc.new, func(t *testing.T) {
+			f := tenantFixture(t, protocol.RegistrationOpen, protocol.QuotaSpec{})
+			db := f.s.store.db
+			b, device := sharingSandbox(t, f)
+			team := addTenantProject(t, f, "unaffected", true)
+			set := func(role string) {
+				t.Helper()
+				tenantCall(t, f, f.alice, "poc", "PUT", "/v1/projects/poc/members", protocol.Member{Subject: "bob", Role: role}, 200)
+			}
+			if tc.old == "operator" {
+				setShare(t, f, b.ID, "use")
+			} else {
+				set(tc.old)
+			}
+			g := tenantGrant(t, f, f.bob, "poc", b.ID)
+			otherActor := tenantGrant(t, f, f.alice, "poc", b.ID)
+			for _, other := range []protocol.Grant{
+				{ID: "expired", Actor: "bob", Project: "poc", ExpiresAt: f.s.now().Add(-time.Second)},
+				{ID: "foreign", Actor: "bob", Project: team.ID, ExpiresAt: f.s.now().Add(time.Minute)},
+			} {
+				if err := put(db, "grant", other.ID, other); err != nil {
+					t.Fatal(err)
+				}
+			}
+			foreign := protocol.Operation{ID: "team-op", Actor: "bob", Project: team.ID, State: "pending", Action: "create", SandboxID: "team-sandbox"}
+			if err := put(db, "operation", foreign.ID, foreign); err != nil {
+				t.Fatal(err)
+			}
+			own := f.create(protocol.Node{ID: b.NodeID}, "owned", f.bob, "pending-owned")
+			lost := own
+			if tc.old == "owner" {
+				// A project owner may start another user's stopped sandbox.
+				// An operator without a manage share cannot.
+				target := spec(b.NodeID, "another")
+				target.ID, target.Owner, target.Project, target.OrgID = "another", "alice", "poc", "poc"
+				target.Generation, target.Revision, target.Desired, target.Observed = 1, 1, "stopped", "stopped"
+				if err := put(db, "sandbox", target.ID, target); err != nil {
+					t.Fatal(err)
+				}
+				lost = tenantJSON[protocol.Operation](t, tenantCall(t, f, f.bob, "poc", "POST", "/v1/sandboxes/another/actions", protocol.ActionRequest{Action: "start", ExpectedRevision: 1}, 202))
+			}
+			tenantCount(t, f, "SELECT COUNT(*) FROM quota_reservations WHERE sandbox_id=$1 AND state='active'", 1, lost.SandboxID)
+			tenantCount(t, f, "SELECT COUNT(*) FROM objects WHERE kind='revoked-grant'", 0)
+			set(tc.new)
+			// Inspect persisted state before the first poll, including
+			// preserved authority for the operator's own pending create.
+			tenantCount(t, f, "SELECT COUNT(*) FROM objects WHERE kind='revoked-grant'", 1)
+			tenantCount(t, f, "SELECT COUNT(*) FROM objects WHERE kind='revoked-grant' AND id=$1", 1, g.ID)
+			tenantCount(t, f, "SELECT COUNT(*) FROM quota_reservations WHERE sandbox_id=$1 AND state='released'", 1, lost.SandboxID)
+			expected := map[string]string{foreign.ID: "pending", lost.ID: "cancelled", own.ID: "cancelled"}
+			if tc.new == "operator" {
+				expected[own.ID] = "pending"
+				tenantCount(t, f, "SELECT COUNT(*) FROM quota_reservations WHERE sandbox_id=$1 AND state='active'", 1, own.SandboxID)
+			}
+			for id, state := range expected {
+				op, err := get[protocol.Operation](db, "operation", id)
+				if err != nil || op.State != state {
+					t.Fatal(op, err)
+				}
+			}
+			status, body := f.request(device, "", "GET", "/v1/nodes/self/commands", "", nil)
+			desired := decode[protocol.Desired](t, status, body, 200)
+			if !slices.Contains(desired.RevokedGrants, g.ID) || slices.Contains(desired.RevokedGrants, otherActor.ID) || slices.Contains(desired.RevokedGrants, "foreign") {
+				t.Fatal(desired.RevokedGrants)
+			}
+			for _, cmd := range desired.Commands {
+				if cmd.Operation.ID == lost.ID {
+					t.Fatal("dispatched cancelled operation")
+				}
+			}
+			if status, _ := requestRenewal(f, g); status != 403 {
+				t.Fatalf("revoked grant renewal status %d", status)
+			}
+		})
+	}
+}
+
+func TestTenantDisableRevokesWorkloadsAndGrants(t *testing.T) {
+	for _, kind := range []string{"projects", "orgs"} {
+		t.Run(kind, func(t *testing.T) {
+			f := tenantFixture(t, protocol.RegistrationOpen, protocol.QuotaSpec{})
+			db := f.s.store.db
+			sibling := addTenantProject(t, f, "sibling", false)
+			outside := addTenantProject(t, f, "outside", true)
+			type workload struct {
+				id, project, org   string
+				reserved, affected bool
+				serial, grant      string
+			}
+			boxes := []workload{
+				{id: "primary", project: "poc", org: "poc", reserved: true, affected: true},
+				{id: "legacy", project: "", org: "poc", affected: true},
+				{id: "sibling", project: sibling.ID, org: sibling.OrgID, reserved: true, affected: kind == "orgs"},
+				{id: "other", project: outside.ID, org: outside.OrgID, reserved: true},
+			}
+			for i := range boxes {
+				item := &boxes[i]
+				project := f.s.projectOf(item.project)
+				n := protocol.Node{ID: "node-" + item.id, Project: project, Owner: "alice", Address: "fixture", PeerKey: key.NewNode().Public().String(), LastSeen: f.s.now()}
+				b := spec(n.ID, item.id)
+				b.ID, b.Owner, b.Project, b.OrgID = item.id, "alice", item.project, item.org
+				b.Generation, b.Desired, b.Observed, b.Readiness, b.BootID = 1, "running", "running", "ready", "boot"
+				b.WorkloadIdentity = &protocol.WorkloadIdentity{Labels: map[string]string{"job": item.id}}
+				process := storedProcess{ProcessStatus: protocol.ProcessStatus{ID: "process-" + item.id, SandboxID: item.id, State: "running", Desired: "running", PID: 42}}
+				if err := f.s.tx(func(tx *storeTx) error {
+					if err := put(tx, "node", n.ID, n); err != nil {
+						return err
+					}
+					if err := put(tx, "sandbox", b.ID, b); err != nil {
+						return err
+					}
+					if err := put(tx, "managed-process", process.ID, process); err != nil {
+						return err
+					}
+					cred, err := f.s.issueWorkload(tx, b, 600)
+					if err != nil {
+						return err
+					}
+					item.serial = cred.Serial
+					if item.reserved {
+						return f.s.tenant.ReserveQuota(tx, actor{project: project, orgID: item.org, subject: "alice", role: "owner"}, b)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				item.grant = tenantGrant(t, f, f.alice, project, b.ID).ID
+			}
+			tenantCount(t, f, "SELECT COUNT(*) FROM quota_reservations WHERE sandbox_id='legacy'", 0)
+			tenantCall(t, f, f.alice, "poc", "DELETE", "/v1/"+kind+"/poc", nil, 200)
+			// The public endpoints must reflect the commit without any node
+			// heartbeat, also for a sandbox that never had a reservation.
+			out := tenantJSON[struct{ Revocations []protocol.WorkloadCredential }](t, tenantCall(t, f, "", "", "GET", "/v1/pki/revocations", nil, 200))
+			der := tenantCall(t, f, "", "", "GET", "/v1/pki/revocations?format=crl", nil, 200)
+			crl, err := x509.ParseRevocationList(der)
+			if err != nil || crl.CheckSignatureFrom(f.s.workload.cert) != nil {
+				t.Fatalf("invalid signed CRL %v", err)
+			}
+			jsonSerials, crlSerials := map[string]bool{}, map[string]bool{}
+			for _, v := range out.Revocations {
+				jsonSerials[v.Serial] = true
+			}
+			for _, v := range crl.RevokedCertificateEntries {
+				crlSerials[v.SerialNumber.Text(16)] = true
+			}
+			for _, item := range boxes {
+				if jsonSerials[item.serial] != item.affected || crlSerials[item.serial] != item.affected {
+					t.Fatalf("unexpected revocation for %s", item.id)
+				}
+				revoked := 0
+				if item.affected {
+					revoked = 1
+				}
+				tenantCount(t, f, "SELECT COUNT(*) FROM objects WHERE kind='revoked-grant' AND id=$1", revoked, item.grant)
+				if item.reserved {
+					tenantCount(t, f, "SELECT COUNT(*) FROM quota_reservations WHERE state='active' AND sandbox_id=$1", 1-revoked, item.id)
+				}
+				p, err := get[storedProcess](db, "managed-process", "process-"+item.id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if item.affected {
+					if p.State != "unknown" || p.Reason != "TenantDisabled" || p.PID != 0 || p.Desired != "stopped" {
+						t.Fatal(p.ProcessStatus)
+					}
+				} else if p.State != "running" || p.PID != 42 {
+					t.Fatal(p.ProcessStatus)
+				}
+			}
+			restartTenant(t, f)
+			tenantCount(t, f, "SELECT COUNT(*) FROM quota_reservations WHERE org_id='poc' AND project_id='poc' AND state='active'", 0)
 		})
 	}
 }

@@ -180,8 +180,9 @@ func TestTenantDeferredQuotaCancelsOnPoll(t *testing.T) {
 	tenantCount(t, f, "SELECT COUNT(*) FROM quota_reservations", 0)
 }
 
-// Bypass the HTTP business mutex as well. The store's single writer must
-// serialize even direct simultaneous transactions through the hook.
+// This SQLite-only fixture bypasses Server.mu to exercise contention at
+// the single-connection pool. It does not model cloud transactions: PG
+// and MySQL share a pinned *sql.Conn and require Server.mu around s.tx.
 func TestTenantQuotaTransactionContention(t *testing.T) {
 	f := tenantFixture(t, protocol.RegistrationClosed, protocol.QuotaSpec{MaxActiveVCPU: 4})
 	start := make(chan struct{})
@@ -214,4 +215,131 @@ func TestTenantQuotaTransactionContention(t *testing.T) {
 		t.Fatal(admitted, denied)
 	}
 	tenantCount(t, f, "SELECT SUM(vcpu) FROM quota_reservations WHERE state='active'", 4)
+}
+
+func TestTenantPersonalQuotaCannotEscalate(t *testing.T) {
+	for _, mode := range []protocol.RegistrationMode{protocol.RegistrationOpen, protocol.RegistrationOIDCDomain} {
+		t.Run(string(mode), func(t *testing.T) {
+			defaults := protocol.QuotaSpec{MaxActiveVCPU: 4, MaxActiveMemoryMiB: 8192, MaxActiveSandboxes: 2, MaxDiskGiB: 16}
+			f := tenantFixture(t, mode, defaults)
+			team := addTenantProject(t, f, "outside", true)
+			sign := tenantIssuer(t, f)
+			admin := sign("alice", "", false)
+			token := sign("signup", "new@example.org", true)
+			info := tenantJSON[protocol.IdentityInfo](t, tenantCall(t, f, token, "", "POST", "/v1/register", nil, 200))
+			p := info.Project
+			load := func() quotaLimits {
+				t.Helper()
+				v, err := readLimits(f.s.store.db, info.OrgID, p, "signup")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return v
+			}
+			tenantCall(t, f, token, p, "PUT", "/v1/projects/"+p+"/members", protocol.Member{Subject: "guest", Role: "operator"}, 200)
+			for _, scope := range []string{"user", "org", "project", "user&scope_id=guest"} {
+				for _, limits := range []protocol.QuotaSpec{{MaxActiveVCPU: 999999}, {}, {MaxActiveVCPU: 1}} {
+					tenantCall(t, f, token, p, "PUT", "/v1/quotas?scope_kind="+scope, limits, 403)
+				}
+			}
+			if v := load(); len(v) != 2 || v["user"] != defaults || v["org"] != defaults {
+				t.Fatal(v)
+			}
+			tenantCount(t, f, "SELECT COUNT(*) FROM quota_limits", 2)
+			tenantCall(t, f, token, p, "POST", "/v1/orgs", map[string]string{"slug": "new-org"}, 403)
+			tenantCall(t, f, token, p, "POST", "/v1/projects", map[string]string{"slug": "extra"}, 403)
+			tenantCall(t, f, token, p, "PUT", "/v1/quotas?project_id="+team.ID+"&scope_kind=project", defaults, 403)
+			// Administrative targeting never grants a membership, even to the
+			// root owner. A normal project header must still fail.
+			tenantCall(t, f, admin, p, "PUT", "/v1/quotas?scope_kind=project", defaults, 403)
+			for _, kind := range []string{"org", "project", "user"} {
+				path := "/v1/quotas?project_id=" + p + "&scope_kind=" + kind
+				if kind == "user" {
+					path += "&scope_id=signup"
+				}
+				tenantCall(t, f, admin, "poc", "PUT", path, protocol.QuotaSpec{MaxActiveVCPU: 10}, 200)
+				if v := load()[kind]; v.MaxActiveVCPU != 10 {
+					t.Fatal(kind, v)
+				}
+			}
+			tenantCall(t, f, admin, p, "GET", "/v1/catalog", nil, 403)
+			tenantCall(t, f, admin, team.ID, "PUT", "/v1/projects/"+team.ID+"/members", protocol.Member{Subject: "signup", Role: "owner"}, 200)
+			tenantCall(t, f, token, p, "DELETE", "/v1/projects/"+p, nil, 200)
+			tenantCall(t, f, token, team.ID, "POST", "/v1/projects", map[string]string{"org_id": info.OrgID, "slug": "replacement"}, 403)
+			tenantCount(t, f, "SELECT COUNT(*) FROM projects WHERE org_id=$1", 1, info.OrgID)
+			tenantCount(t, f, "SELECT COUNT(*) FROM organizations WHERE created_by='signup'", 1)
+		})
+	}
+}
+
+func TestTenantTeamOwnerQuotaReductionOnly(t *testing.T) {
+	f := tenantFixture(t, protocol.RegistrationClosed, protocol.QuotaSpec{MaxActiveVCPU: 6, MaxDiskGiB: 32})
+	team := addTenantProject(t, f, "team-limits", true)
+	for sub, role := range map[string]string{"bob": "owner", "guest": "viewer"} {
+		tenantCall(t, f, f.alice, team.ID, "PUT", "/v1/projects/"+team.ID+"/members", protocol.Member{Subject: sub, Role: role}, 200)
+	}
+	tenantCall(t, f, f.bob, team.ID, "POST", "/v1/orgs", map[string]string{"slug": "rogue"}, 403)
+	for _, scope := range []string{"project", "org", "user"} {
+		tenantCall(t, f, f.bob, team.ID, "PUT", "/v1/quotas?scope_kind="+scope, protocol.QuotaSpec{MaxActiveVCPU: 1}, 403)
+	}
+	tenantCall(t, f, f.alice, team.ID, "PUT", "/v1/quotas?scope_kind=project", protocol.QuotaSpec{MaxActiveSandboxes: 3}, 200)
+	tenantCall(t, f, f.alice, team.ID, "PUT", "/v1/quotas?scope_kind=org", protocol.QuotaSpec{MaxActiveMemoryMiB: 4096}, 200)
+	path := "/v1/quotas?scope_kind=user&scope_id=guest"
+	putLimit := func(v protocol.QuotaSpec, status int) {
+		t.Helper()
+		tenantCall(t, f, f.bob, team.ID, "PUT", path, v, status)
+	}
+	for _, q := range []protocol.QuotaSpec{{MaxActiveVCPU: 7}, {MaxDiskGiB: 33}, {MaxActiveMemoryMiB: 4097}, {MaxActiveSandboxes: 4}} {
+		putLimit(q, 403)
+	}
+	// Even when the admin gave an exception above the default, the
+	// delegated project owner cannot grant another such exception.
+	tenantCall(t, f, f.alice, team.ID, "PUT", path, protocol.QuotaSpec{MaxActiveVCPU: 10}, 200)
+	putLimit(protocol.QuotaSpec{MaxActiveVCPU: 8}, 403)
+	putLimit(protocol.QuotaSpec{MaxActiveVCPU: 4}, 200)
+	putLimit(protocol.QuotaSpec{}, 403)
+	putLimit(protocol.QuotaSpec{MaxActiveVCPU: 5}, 403)
+	putLimit(protocol.QuotaSpec{MaxDiskGiB: 1}, 403)
+	tight := protocol.QuotaSpec{MaxActiveVCPU: 2, MaxActiveMemoryMiB: 2048, MaxActiveSandboxes: 1, MaxDiskGiB: 8}
+	putLimit(tight, 200)
+	for _, q := range []protocol.QuotaSpec{
+		{MaxActiveVCPU: 3, MaxActiveMemoryMiB: 2048, MaxActiveSandboxes: 1, MaxDiskGiB: 8},
+		{MaxActiveVCPU: 1, MaxActiveMemoryMiB: 2048, MaxActiveSandboxes: 1, MaxDiskGiB: 0},
+	} {
+		putLimit(q, 403)
+	}
+	l, err := readLimits(f.s.store.db, team.OrgID, team.ID, "guest")
+	if err != nil || l["user"] != tight {
+		t.Fatal(l, err)
+	}
+	tenantCall(t, f, f.alice, "poc", "DELETE", "/v1/projects/poc", nil, 200)
+	tenantCall(t, f, f.alice, team.ID, "PUT", "/v1/quotas?scope_kind=project", tight, 403)
+	tenantCall(t, f, f.alice, team.ID, "POST", "/v1/orgs", map[string]string{"slug": "after-disable"}, 403)
+}
+
+func TestTenantUpgradePersonalCeilingsOnce(t *testing.T) {
+	f := tenantFixture(t, protocol.RegistrationOpen, protocol.QuotaSpec{MaxActiveVCPU: 4, MaxDiskGiB: 8})
+	sign := tenantIssuer(t, f)
+	info := tenantJSON[protocol.IdentityInfo](t, tenantCall(t, f, sign("member", "", false), "", "POST", "/v1/register", nil, 200))
+	// Model the previous server, whose ordinary owners could change an
+	// organization limit or leave it unset.
+	if err := f.s.tx(func(tx *storeTx) error {
+		if _, err := tx.Exec("DELETE FROM settings WHERE key='personal_quota_v1'"); err != nil {
+			return err
+		}
+		return setQuota(tx, "org", info.OrgID, protocol.QuotaSpec{MaxActiveVCPU: 999999, MaxDiskGiB: 2})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	restartTenant(t, f)
+	l, err := readLimits(f.s.store.db, info.OrgID, info.Project, "member")
+	if err != nil || l["org"] != (protocol.QuotaSpec{MaxActiveVCPU: 4, MaxDiskGiB: 2}) {
+		t.Fatal(l, err)
+	}
+	tenantCall(t, f, f.alice, "poc", "PUT", "/v1/quotas?scope_kind=org&project_id="+info.Project, protocol.QuotaSpec{MaxActiveVCPU: 20}, 200)
+	restartTenant(t, f)
+	l, err = readLimits(f.s.store.db, info.OrgID, info.Project, "member")
+	if err != nil || l["org"].MaxActiveVCPU != 20 {
+		t.Fatal(l, err)
+	}
 }

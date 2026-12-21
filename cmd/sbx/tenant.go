@@ -22,7 +22,7 @@ sbx tenant orgs|projects list|get|disable [--project ID] [--org ID]
 sbx tenant orgs|projects create --slug SLUG [--name NAME] [--org ID]
 sbx tenant projects use --project ID
 sbx tenant members list|set|revoke [--project ID] [--member SUBJECT] [--role owner|operator|viewer]
-sbx tenant quotas get|set [--project ID] [--scope user|project|org] [--member SUBJECT]
+sbx tenant quotas get|set [--project ID] [--target-project ID] [--scope user|project|org] [--member SUBJECT]
     [--max-sandboxes N] [--max-vcpu N] [--max-memory-mib N] [--max-disk-gib N]
 Quota set replaces the scope's limits. Omitted or zero limits inherit defaults.`
 
@@ -34,7 +34,7 @@ func runTenant(a *app, ctx context.Context, args []string) error {
 	cmd := args[0]
 	fs := a.flags("tenant " + cmd)
 	project := fs.String("project", "", "project ID for this request")
-	var org, slug, name, subject, role, scope string
+	var org, slug, name, subject, role, scope, targetProject string
 	var limits protocol.QuotaSpec
 	switch cmd {
 	case "register":
@@ -47,6 +47,7 @@ func runTenant(a *app, ctx context.Context, args []string) error {
 		fs.StringVar(&role, "role", "", "owner, operator or viewer")
 	case "quotas":
 		fs.StringVar(&subject, "member", "", "OIDC subject")
+		fs.StringVar(&targetProject, "target-project", "", "quota target for a platform administrator acting from the root project")
 		fs.StringVar(&scope, "scope", "user", "user, project or org")
 		fs.IntVar(&limits.MaxActiveSandboxes, "max-sandboxes", 0, "active sandbox limit")
 		fs.IntVar(&limits.MaxActiveVCPU, "max-vcpu", 0, "active vCPU limit")
@@ -136,13 +137,20 @@ func runTenant(a *app, ctx context.Context, args []string) error {
 			return usage
 		}
 		query := url.Values{"scope_kind": {scope}}
+		if targetProject != "" {
+			if !protocol.ValidID(targetProject) {
+				return usage
+			}
+			query.Set("project_id", targetProject)
+		}
 		if subject != "" {
 			query.Set("scope_id", subject)
 		}
 		path += "?" + query.Encode()
 		setLimit := false
 		fs.Visit(func(f *flag.Flag) {
-			if f.Name != "member" && f.Name != "project" && f.Name != "scope" {
+			switch f.Name {
+			case "max-sandboxes", "max-vcpu", "max-memory-mib", "max-disk-gib":
 				setLimit = true
 			}
 		})

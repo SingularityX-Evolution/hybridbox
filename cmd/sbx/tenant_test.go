@@ -26,6 +26,7 @@ func TestTenantCLI(t *testing.T) {
 		{"members list --project data", "GET", "/v1/projects/data/members", "data", ""},
 		{"members set --project data --member org/bob --role operator", "PUT", "/v1/projects/data/members", "data", "operator"},
 		{"members revoke --project data --member org/bob", "DELETE", "/v1/projects/data/members", "data", "org/bob"},
+		{"quotas set --project poc --target-project dev --member bob --max-vcpu 4", "PUT", "/v1/quotas?project_id=dev&scope_id=bob&scope_kind=user", "poc", "max_active_vcpu"},
 		{"quotas get --member org/bob", "GET", "/v1/quotas?scope_id=org%2Fbob&scope_kind=user", "", ""},
 		{"quotas set --scope project --max-vcpu 4", "PUT", "/v1/quotas?scope_kind=project", "", "\"max_active_vcpu\":4"},
 	} {
@@ -72,7 +73,7 @@ func TestTenantCLIProjectSelection(t *testing.T) {
 }
 
 func TestTenantCLIRejectsInvalidArgs(t *testing.T) {
-	for _, args := range []string{"members set --member bob --role root", "quotas set --max-vcpu -1", "quotas set", "quotas get --scope bad", "projects use --project ../dev", "orgs disable", "register --project dev"} {
+	for _, args := range []string{"members set --member bob --role root", "quotas set --max-vcpu -1", "quotas set", "quotas set --target-project dev", "quotas get --target-project ../dev", "quotas get --scope bad", "projects use --project ../dev", "orgs disable", "register --project dev"} {
 		if _, _, err := callRemoteCLI("/missing", append([]string{"tenant"}, strings.Fields(args)...), ""); err == nil || !strings.Contains(err.Error(), "sbx tenant") {
 			t.Fatalf("%s: %v", args, err)
 		}
