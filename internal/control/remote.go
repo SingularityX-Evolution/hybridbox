@@ -153,7 +153,7 @@ func bindRemoteProvider(st *store, provider RemoteProvider) error {
 // Network calls never hold the controller mutex. Preparation and persistence
 // use the same lock as local control mutations, so remote exec cannot stall
 // node reports, revocations or catalog reads.
-func (s *Server) serveRemote(w http.ResponseWriter, r *http.Request, a actor) {
+func (s *Server) serveRemote(w http.ResponseWriter, r *http.Request, a actor, requestedProject string) {
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
 	r = r.WithContext(ctx)
@@ -162,7 +162,7 @@ func (s *Server) serveRemote(w http.ResponseWriter, r *http.Request, a actor) {
 		return
 	}
 	var work remoteWork
-	err := s.authorizeIdentity(&a)
+	err := s.authorizeIdentity(r, &a, requestedProject)
 	if err == nil && a.node != nil {
 		err = fail(403, "forbidden", "remote endpoints require user identity")
 	}
@@ -181,7 +181,7 @@ func (s *Server) serveRemote(w http.ResponseWriter, r *http.Request, a actor) {
 	// Persist results even if an actor was revoked during the provider call,
 	// but do not disclose the result to a now unauthorized identity.
 	s.mu.Lock()
-	authErr := s.authorizeIdentity(&a)
+	authErr := s.authorizeIdentity(r, &a, a.project)
 	s.mu.Unlock()
 	if authErr != nil {
 		err = authErr
@@ -218,7 +218,7 @@ func (s *Server) prepareRemote(r *http.Request, a actor) (remoteWork, error) {
 			}
 			out := []protocol.RemoteSandbox{}
 			for _, b := range all {
-				if b.Project == s.cfg.Project && canRead(a, b.Owner) {
+				if s.inProject(a, b.Project) && canRead(a, b.Owner) {
 					out = append(out, b)
 				}
 			}
@@ -303,7 +303,7 @@ func (s *Server) remoteSandbox(a actor, id string, write bool) (protocol.RemoteS
 	if err != nil {
 		return b, remoteLookupError(err)
 	}
-	if b.Project != s.cfg.Project || !canRead(a, b.Owner) {
+	if !s.inProject(a, b.Project) || !canRead(a, b.Owner) {
 		return b, fail(404, "not_found", "remote sandbox not found")
 	}
 	if write && !canWrite(a, b.Owner) {
@@ -312,8 +312,8 @@ func (s *Server) remoteSandbox(a actor, id string, write bool) (protocol.RemoteS
 	return b, nil
 }
 
-func (s *Server) remoteOwnerActive(owner string) error {
-	role, err := s.memberRole(owner)
+func (s *Server) remoteOwnerActive(b protocol.RemoteSandbox) error {
+	role, err := s.tenant.MemberRole(s.store.db, s.projectOf(b.Project), b.Owner)
 	if err != nil {
 		return err
 	}
@@ -330,6 +330,9 @@ func (s *Server) remoteIdempotency(r *http.Request, a actor, scope string, reque
 	if len(key) < 8 || len(key) > 128 || strings.ContainsAny(key, "\r\n") {
 		return "", "", nil, fail(400, "invalid_request", "Idempotency-Key of 8–128 characters required")
 	}
+	if a.project != s.cfg.Project {
+		scope += "/" + a.project
+	}
 	identity, _ := json.Marshal([]string{a.subject, scope, key})
 	ref := hash(string(identity))
 	raw, _ := json.Marshal(request)
@@ -345,6 +348,9 @@ func (s *Server) remoteIdempotency(r *http.Request, a actor, scope string, reque
 	j, err := get[remoteJournal](s.store.db, "remote-operation", opID)
 	if err != nil {
 		return "", "", nil, databaseUnavailable()
+	}
+	if _, err := s.remoteSandbox(a, j.SandboxID, true); err != nil {
+		return "", "", nil, err
 	}
 	if j.Actor != a.subject || j.RequestHash != digest {
 		return "", "", nil, fail(409, "idempotency_conflict", "key was used for a different remote request")
@@ -376,11 +382,11 @@ func (s *Server) prepareRemoteCreate(r *http.Request, a actor) (remoteWork, erro
 		return nil, databaseUnavailable()
 	}
 	for _, b := range all {
-		if b.Owner == a.subject && b.Name == req.Name && b.State != "deleted" && b.State != "failed" {
+		if s.inProject(a, b.Project) && b.Owner == a.subject && b.Name == req.Name && b.State != "deleted" && b.State != "failed" {
 			return nil, fail(409, "name_conflict", "remote sandbox name already exists")
 		}
 	}
-	b := protocol.RemoteSandbox{ID: protocol.NewID("remote"), Name: req.Name, Project: s.cfg.Project,
+	b := protocol.RemoteSandbox{ID: protocol.NewID("remote"), Name: req.Name, Project: a.project,
 		Owner: a.subject, Provider: s.remote.Name(), TemplateID: req.TemplateID, State: "provisioning", UpdatedAt: s.now()}
 	j := remoteJournal{RemoteOperation: protocol.RemoteOperation{ID: protocol.NewID("rop"), SandboxID: b.ID,
 		Action: "create", State: "pending", CreatedAt: s.now(), UpdatedAt: s.now()}, Actor: a.subject, RequestHash: digest, Create: &req}
@@ -398,7 +404,7 @@ func (s *Server) prepareRemoteAction(r *http.Request, a actor, b protocol.Remote
 	}
 	switch req.Action {
 	case "start", "resume":
-		if err := s.remoteOwnerActive(b.Owner); err != nil {
+		if err := s.remoteOwnerActive(b); err != nil {
 			return nil, err
 		}
 	case "stop", "suspend":
@@ -488,7 +494,7 @@ func (s *Server) allowRemoteCleanup(a actor, b protocol.RemoteSandbox, j remoteJ
 	if j.Actor == a.subject && j.Action == action {
 		return remotePending()
 	}
-	role, err := s.memberRole(b.Owner)
+	role, err := s.tenant.MemberRole(s.store.db, s.projectOf(b.Project), b.Owner)
 	if err != nil {
 		return err
 	}
@@ -525,7 +531,7 @@ func (s *Server) reconcileBeforeCleanup(r *http.Request, a actor, b protocol.Rem
 
 // Recheck the authority, idempotency and journal pointer after network I/O.
 func (s *Server) prepareCleanupAfterRead(r *http.Request, a actor, b protocol.RemoteSandbox, req protocol.RemoteActionRequest, m ProviderMachine) (remoteWork, error) {
-	if err := s.authorizeIdentity(&a); err != nil {
+	if err := s.authorizeIdentity(r, &a, a.project); err != nil {
 		return nil, err
 	}
 	current, err := s.remoteSandbox(a, b.ID, true)
@@ -602,7 +608,7 @@ func (s *Server) dispatchRemote(r *http.Request, j remoteJournal, firstSubmissio
 		return nil, databaseUnavailable()
 	}
 	if j.Action == "create" || j.Action == "start" || j.Action == "resume" {
-		if err := s.remoteOwnerActive(b.Owner); err != nil {
+		if err := s.remoteOwnerActive(b); err != nil {
 			return nil, err
 		}
 	}
@@ -719,7 +725,7 @@ func applyRemoteMachine(b *protocol.RemoteSandbox, m ProviderMachine, now time.T
 }
 
 func (s *Server) prepareRemoteExec(r *http.Request, a actor, b protocol.RemoteSandbox) (remoteWork, error) {
-	if err := s.remoteOwnerActive(b.Owner); err != nil {
+	if err := s.remoteOwnerActive(b); err != nil {
 		return nil, err
 	}
 	if b.MachineID == "" || b.State == "deleted" {

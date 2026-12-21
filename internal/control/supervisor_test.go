@@ -434,6 +434,18 @@ func TestRecoveryRefusesEmptyOrChangedBindingsWithoutWrites(t *testing.T) {
 	if err := validateRecoveryStore(db, f.cfg); err != nil {
 		t.Fatal(err)
 	}
+	if err := put(db, "node", "secondary", protocol.Node{ID: "secondary", Project: "secondary", Owner: "alice"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateRecoveryStore(db, f.cfg); err == nil {
+		t.Fatal("unregistered project accepted")
+	}
+	if _, err := db.Exec("INSERT INTO projects VALUES('secondary','org','slug','Secondary','alice',1,0)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateRecoveryStore(db, f.cfg); err != nil {
+		t.Fatal(err)
+	}
 	for _, kind := range []string{"node", "sandbox", "operation"} {
 		if _, err := db.Exec("INSERT INTO objects(kind,id,data) VALUES($1,'malformed',$2)", kind, []byte("{")); err != nil {
 			t.Fatal(err)

@@ -124,6 +124,9 @@ func (p NetworkPolicy) Validate() error {
 			return fmt.Errorf("creator egress requires a valid node ID")
 		}
 	case "", EgressModeHost, EgressModeDisabled:
+		if p.EgressMode == EgressModeDisabled && (p.AllowPublicInternet || len(p.L4Allowlist) > 0) {
+			return fmt.Errorf("disabled egress cannot allow network destinations")
+		}
 		if p.EgressNodeID != "" {
 			return fmt.Errorf("egress node requires creator mode")
 		}

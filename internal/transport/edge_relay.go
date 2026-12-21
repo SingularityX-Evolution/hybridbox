@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"tailscale.com/derp/derpserver"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
@@ -36,9 +37,15 @@ type EdgeRelay struct {
 }
 
 type EdgeRelayOptions struct {
-	STUNAddr       string
-	DisableSTUN    bool
-	PublicSTUNHost string
+	STUNAddr              string
+	DisableSTUN           bool
+	PublicSTUNHost        string
+	PublicSTUNPort        int
+	STUNMaxPPS            int
+	STUNBurst             int
+	RelayReportURL        string
+	RelayReportSecretFile string
+	RelayUsageSink        func(context.Context, protocol.RelayUsageReport) error
 }
 
 func NewEdgeRelay(parent context.Context, address, hostname string, port int, keyFile string, cfg client.Config) (*EdgeRelay, error) {

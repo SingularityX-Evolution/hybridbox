@@ -58,14 +58,11 @@ func (s *Server) relayAdmission(w http.ResponseWriter, r *http.Request) error {
 		if g.SourcePeerKey != req.NodePublic || revokedIDs[g.ID] || !s.now().Before(g.ExpiresAt) || g.IssuedAt.After(s.now()) {
 			continue
 		}
-		requester := actor{subject: g.Actor, project: g.Project}
-		if err := s.tenant.AuthorizeActor(s.store.db, &requester, g.Project); err != nil {
-			if denied, ok := err.(*apiError); ok && denied.status == http.StatusForbidden {
-				continue
-			}
+		role, err := s.tenant.MemberRole(s.store.db, s.projectOf(g.Project), g.Actor)
+		if err != nil {
 			return err
 		}
-		if requester.role != "owner" && requester.role != "operator" {
+		if role != "owner" && role != "operator" {
 			continue
 		}
 		target, ok := byID[g.TargetNodeID]

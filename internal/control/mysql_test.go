@@ -44,6 +44,9 @@ func TestMySQLStatementTranslation(t *testing.T) {
 		input, want    string
 		args, wantArgs []any
 	}{
+		{"CREATE TABLE t(id2 TEXT PRIMARY KEY)", "CREATE TABLE t(id2 TEXT PRIMARY KEY)", nil, nil},
+		{"INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO NOTHING", "INSERT INTO settings(`key`,value) VALUES(?,?) ON DUPLICATE KEY UPDATE `key`=`key`", []any{"a", "b"}, []any{"a", "b"}},
+		{"INSERT INTO t(id2,A1) VALUES(1,2) ON CONFLICT(id2) DO UPDATE SET A1=EXCLUDED.A1", "INSERT INTO t(id2,A1) VALUES(1,2) ON DUPLICATE KEY UPDATE A1=VALUES(A1)", nil, nil},
 		{"INSERT INTO metering_ledger(idem_key) VALUES($1) ON CONFLICT(idem_key) DO NOTHING", "INSERT INTO metering_ledger(idem_key) VALUES(?) ON DUPLICATE KEY UPDATE idem_key=idem_key", []any{"x"}, []any{"x"}},
 		{"INSERT INTO metering_balances VALUES($1,$2,$3,$4) ON CONFLICT(scope_kind, scope_id, metric_kind) DO UPDATE SET balance_units=balance_units+excluded.balance_units", "INSERT INTO metering_balances VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE balance_units=balance_units+VALUES(balance_units)", []any{"user", "x", "relay_bytes", -1}, []any{"user", "x", "relay_bytes", -1}},
 		{"SELECT 'ON CONFLICT(idem_key) DO NOTHING'", "SELECT 'ON CONFLICT(idem_key) DO NOTHING'", nil, nil},
@@ -55,6 +58,23 @@ func TestMySQLStatementTranslation(t *testing.T) {
 		q, args := mysqlStatement(tc.input, tc.args)
 		if q != tc.want || !reflect.DeepEqual(args, tc.wantArgs) {
 			t.Fatalf("query %q / %#v, want %q / %#v", q, args, tc.want, tc.wantArgs)
+		}
+	}
+}
+
+func TestMySQLConflictLimits(t *testing.T) {
+	for _, stmt := range []string{
+		"INSERT INTO organizations VALUES($1) ON CONFLICT(org_id) DO NOTHING",
+		"INSERT INTO projects VALUES($1) ON CONFLICT(project_id) DO UPDATE SET slug=excluded.slug",
+		"INSERT INTO quota_limits VALUES($1) ON CONFLICT(scope_id) DO UPDATE SET n=excluded.n WHERE n>0",
+	} {
+		if got, _ := mysqlStatement(stmt, []any{1}); got != stmt {
+			t.Fatalf("unsupported conflict rewritten: %s", got)
+		}
+	}
+	for _, table := range schemaV2 {
+		if !strings.HasSuffix(table.ddl(true)[0], " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin") {
+			t.Fatal(table.name)
 		}
 	}
 }

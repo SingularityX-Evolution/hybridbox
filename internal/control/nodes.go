@@ -1,6 +1,7 @@
 package control
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
@@ -10,6 +11,7 @@ import (
 )
 
 func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error {
+	a.project = s.projectOf(a.node.Project)
 	instance, epoch := leaseRequestProof(r)
 	lease, err := s.checkNodeLease(*a.node, instance, epoch)
 	if err != nil {
@@ -47,17 +49,23 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 	out.LeaseEpoch = lease.Epoch
 	byID := map[string]protocol.Sandbox{}
 	for _, b := range sandboxes {
-		if b.NodeID == a.node.ID {
+		if s.inProject(a, b.Project) && b.NodeID == a.node.ID {
 			out.Sandboxes = append(out.Sandboxes, b)
 			byID[b.ID] = b
 		}
 	}
 	for _, v := range services {
+		if !s.inProject(a, v.Project) {
+			continue
+		}
 		if _, ok := byID[v.SandboxID]; ok {
 			out.Services = append(out.Services, v)
 		}
 	}
 	for _, v := range links {
+		if !s.inProject(a, v.Project) {
+			continue
+		}
 		if _, ok := byID[v.SourceSandboxID]; ok {
 			out.Links = append(out.Links, v)
 		} else if _, ok := byID[v.TargetSandboxID]; ok {
@@ -71,7 +79,7 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 		if op.Deferred {
 			revision++
 		}
-		if op.NodeID == a.node.ID && (op.State == "pending" || op.State == "running" || op.State == "unknown") && ok && op.ExpectedRevision == revision {
+		if s.inProject(a, op.Project) && op.NodeID == a.node.ID && (op.State == "pending" || op.State == "running" || op.State == "unknown") && ok && op.ExpectedRevision == revision {
 			pending = append(pending, op)
 		}
 	}
@@ -87,13 +95,11 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 		for _, queued := range pending {
 			op := queued.Operation
 			b := byID[op.SandboxID]
-			requester := actor{subject: op.Actor, project: b.Project, orgID: b.OrgID}
-			if err := s.tenant.AuthorizeActor(tx, &requester, b.Project); err != nil {
-				if denied, ok := err.(*apiError); !ok || denied.status != http.StatusForbidden {
-					return err
-				}
-				requester.role = ""
+			role, err := s.tenant.MemberRole(tx, a.project, op.Actor)
+			if err != nil {
+				return err
 			}
+			requester := actor{subject: op.Actor, project: a.project, orgID: b.OrgID, role: role}
 			access, err := s.sandboxAccess(tx, requester, b)
 			if err != nil {
 				return err
@@ -152,7 +158,7 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 			if !allowed || (b.AccessRevoked && (op.Action == "create" || op.Action == "start")) {
 				op.State = "cancelled"
 				op.Error = "operation actor is no longer authorized"
-				if !queued.Deferred && (op.Action == "create" || op.Action == "start") {
+				if queued.hasPendingQuota() {
 					if err := s.tenant.ReleaseQuota(tx, b.ID, "cancelled"); err != nil {
 						return err
 					}
@@ -166,8 +172,29 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 			if queued.Deferred {
 				s.applyLifecycleAction(&b, op.Action)
 				if op.Action == "start" {
-					if err := s.reserveRun(tx, requester, b); err != nil {
+					// A denied reservation must not commit partial hook writes.
+					if _, err := tx.Exec("SAVEPOINT deferred_run"); err != nil {
 						return err
+					}
+					err := s.reserveRun(tx, requester, b)
+					var denied *apiError
+					if err != nil {
+						if !errors.As(err, &denied) || denied.status < 400 || denied.status >= 500 {
+							return err
+						}
+						if _, err := tx.Exec("ROLLBACK TO SAVEPOINT deferred_run"); err != nil {
+							return err
+						}
+					}
+					if _, releaseErr := tx.Exec("RELEASE SAVEPOINT deferred_run"); releaseErr != nil {
+						return releaseErr
+					}
+					if err != nil {
+						op.State, op.Error, op.UpdatedAt = "cancelled", denied.msg, s.now()
+						if err := put(tx, "operation", op.ID, op); err != nil {
+							return err
+						}
+						continue
 					}
 				}
 				if e := put(tx, "sandbox", b.ID, b); e != nil {
@@ -196,6 +223,9 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 				p, e := get[protocol.StorageProfile](tx, "storage", m.Dataset)
 				if e != nil {
 					return e
+				}
+				if !s.inProject(a, p.Project) {
+					return databaseUnavailable()
 				}
 				c.StorageProfiles = append(c.StorageProfiles, p)
 			}
@@ -316,14 +346,14 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 		}
 		for _, res := range req.Results {
 			op, e := get[protocol.Operation](tx, "operation", res.OperationID)
-			if e != nil || op.NodeID != n.ID {
+			if e != nil || !s.inProject(a, op.Project) || op.NodeID != n.ID {
 				return fail(403, "forbidden", "operation does not belong to node")
 			}
 			b, e := get[protocol.Sandbox](tx, "sandbox", op.SandboxID)
 			if e != nil {
 				return e
 			}
-			if b.NodeID != n.ID || res.Runtime.ID != b.ID {
+			if !s.inProject(a, b.Project) || b.NodeID != n.ID || res.Runtime.ID != b.ID {
 				return fail(403, "forbidden", "runtime does not match operation")
 			}
 			if op.ExpectedRevision != b.Revision {
@@ -365,7 +395,11 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 			op.UpdatedAt = s.now()
 			applyRuntime(&b, res.Runtime)
 			b.UpdatedAt = s.now()
-			if err := s.recordRuntime(tx, b, res.State == "succeeded", b.UpdatedAt); err != nil {
+			if (op.Action == "create" || op.Action == "start") && res.State == "failed" && b.Observed != "running" {
+				if err := s.closeRun(tx, b, "failed", b.UpdatedAt); err != nil {
+					return err
+				}
+			} else if err := s.recordRuntime(tx, b, res.State == "succeeded", b.UpdatedAt); err != nil {
 				return err
 			}
 			if e = put(tx, "operation", op.ID, op); e != nil {
@@ -381,7 +415,7 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 		}
 		for _, obs := range req.Observations {
 			b, e := get[protocol.Sandbox](tx, "sandbox", obs.SandboxID)
-			if e != nil || b.NodeID != n.ID || obs.Runtime.ID != b.ID {
+			if e != nil || !s.inProject(a, b.Project) || b.NodeID != n.ID || obs.Runtime.ID != b.ID {
 				return fail(403, "forbidden", "observation does not belong to node")
 			}
 			if obs.Generation != b.Generation || obs.Revision != b.Revision {
@@ -446,12 +480,13 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 			if e = s.applyWorkloadObservation(tx, b, obs); e != nil {
 				return e
 			}
+			wasReady := b.Observed == "running" && b.Readiness == "ready" && b.BootID != ""
 			applyRuntime(&b, obs.Runtime)
 			if b.Desired != "running" {
 				b.Readiness = "notready"
 			}
 			b.UpdatedAt = s.now()
-			if err := s.recordRuntime(tx, b, false, b.UpdatedAt); err != nil {
+			if err := s.recordRuntime(tx, b, !wasReady, b.UpdatedAt); err != nil {
 				return err
 			}
 			if e = put(tx, "sandbox", b.ID, b); e != nil {

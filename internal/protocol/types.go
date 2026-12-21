@@ -35,7 +35,7 @@ type Capability struct {
 }
 type Node struct {
 	Role             NodeRole         `json:"role,omitempty"`
-	ComputeQuota     int              `json:"compute_quota,omitempty"`
+	ComputeQuota     *int             `json:"compute_quota,omitempty"`
 	OrgID            string           `json:"org_id,omitempty"`
 	ID               string           `json:"id"`
 	Name             string           `json:"name"`

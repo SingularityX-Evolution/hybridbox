@@ -54,9 +54,11 @@ type Config struct {
 	// It is called at admission and every second for existing streams. It must
 	// not grant access when its local policy snapshot is absent or invalid.
 	Authorize func(context.Context, protocol.Grant) error
-	Exec      func(context.Context, protocol.Sandbox, protocol.ExecRequest) (protocol.ExecResult, error)
-	Terminal  func(context.Context, protocol.Sandbox, protocol.TerminalRequest, func() (protocol.TerminalMessage, error), func(protocol.TerminalMessage) error) (protocol.ExecResult, error)
-	Dial      func(context.Context, protocol.Sandbox, protocol.Service) (net.Conn, error)
+	// Egress owns the authenticated stream after the success frame.
+	Egress   func(context.Context, protocol.Sandbox, protocol.Grant, net.Conn) error
+	Exec     func(context.Context, protocol.Sandbox, protocol.ExecRequest) (protocol.ExecResult, error)
+	Terminal func(context.Context, protocol.Sandbox, protocol.TerminalRequest, func() (protocol.TerminalMessage, error), func(protocol.TerminalMessage) error) (protocol.ExecResult, error)
+	Dial     func(context.Context, protocol.Sandbox, protocol.Service) (net.Conn, error)
 }
 
 type Server struct {
@@ -215,7 +217,24 @@ func (s *Server) validate(ctx context.Context, g protocol.Grant, peer string) (p
 	if err != nil {
 		return zero, svc, err
 	}
-	if sb.AccessRevoked || sb.ID != g.TargetSandboxID || sb.NodeID != g.TargetNodeID || sb.Generation != g.TargetGeneration || sb.Project != g.Project || sb.Desired != "running" || sb.Observed != "running" || sb.Readiness != "ready" {
+	target := sb.NodeID == g.TargetNodeID
+	ready := sb.Observed == "running" && sb.Readiness == "ready"
+	if g.Action == "egress" {
+		if s.cfg.Egress == nil {
+			return zero, svc, errors.New("egress unavailable")
+		}
+		// Establishing this tunnel may itself be a readiness prerequisite.
+		ready = true
+		policy := sb.NetworkPolicy
+		if policy != nil && policy.EgressMode == protocol.EgressModeCreator {
+			if g.TargetNodeID == policy.EgressNodeID {
+				target = g.SourceNodeID == "" || g.SourceNodeID == sb.NodeID
+			} else if g.SourceNodeID != "" {
+				target = target && g.SourceNodeID == policy.EgressNodeID
+			}
+		}
+	}
+	if sb.AccessRevoked || sb.ID != g.TargetSandboxID || !target || sb.Generation != g.TargetGeneration || sb.Project != g.Project || sb.Desired != "running" || !ready {
 		return zero, svc, errors.New("target is not ready or generation changed")
 	}
 	if g.Action == "connect" && (svc.ID != g.ServiceID || svc.SandboxID != sb.ID || svc.Project != g.Project || svc.Port < 1 || svc.Port > 65535) {
@@ -310,6 +329,12 @@ func (s *Server) handle(parent context.Context, c net.Conn) {
 			result.Error = "guest execution result unavailable"
 		}
 		_ = writeFrame(c, response{Result: &result})
+		return
+	}
+	if g.Action == "egress" {
+		if err := writeFrame(c, response{OK: true}); err == nil {
+			_ = s.cfg.Egress(ctx, sb, g, c)
+		}
 		return
 	}
 	if s.cfg.Dial == nil {

@@ -149,6 +149,9 @@ func (c *Client) Do(ctx context.Context, method, path string, body, out any, ide
 	if e != nil {
 		return e
 	}
+	if c.cfg.Project != "" && c.cfg.KeyFile == "" {
+		r.Header.Set("X-HBX-Project", c.cfg.Project)
+	}
 	if c.cfg.Token != "" {
 		r.Header.Set("Authorization", "Bearer "+c.cfg.Token)
 	}

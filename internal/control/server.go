@@ -250,10 +250,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	a.project = s.cfg.Project
+	requestedProject := strings.TrimSpace(r.Header.Get("X-HBX-Project"))
 	_, static := s.tenant.(staticTenant)
-	if !static && a.node == nil && r.Header.Get("X-HBX-Project") != "" {
-		a.project = r.Header.Get("X-HBX-Project")
+	if static {
+		a.project = s.cfg.Project
+		requestedProject = ""
 	}
 	// Token verification above still runs for every call. Membership identity
 	// reads do not wait behind inventory/report transactions or query cloud SQL.
@@ -268,7 +269,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/v1/remote/") {
-		s.serveRemote(w, r, a)
+		s.serveRemote(w, r, a, requestedProject)
 		return
 	}
 	s.mu.Lock()
@@ -287,8 +288,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if !public && !a.relayReporter {
-		if e = s.authorizeIdentity(&a); e != nil {
+	if !public && !a.relayReporter && (static || a.node != nil || !tenantRoute(r.URL.Path)) {
+		if e = s.authorizeIdentity(r, &a, requestedProject); e != nil {
 			writeError(w, e)
 			return
 		}
@@ -331,7 +332,7 @@ func (s *Server) authenticate(r *http.Request) (actor, error) {
 	}
 	return actor{}, fail(401, "unauthorized", "authentication required")
 }
-func (s *Server) authorizeIdentity(a *actor) error {
+func (s *Server) authorizeIdentity(r *http.Request, a *actor, requestedProject string) error {
 	if a.node != nil {
 		n, e := get[protocol.Node](s.store.db, "node", a.node.ID)
 		if e != nil && !errors.Is(e, sql.ErrNoRows) {
@@ -344,19 +345,20 @@ func (s *Server) authorizeIdentity(a *actor) error {
 			return e
 		}
 		a.node = &n
-		a.project = n.Project
+		a.project, a.orgID = s.projectOf(n.Project), n.OrgID
+		return nil
 	}
-	if a.project == "" {
-		a.project = s.cfg.Project
+	a.role = ""
+	if err := s.tenant.AuthorizeActor(s.store.db, r, a, requestedProject); err != nil {
+		return err
 	}
-	return s.tenant.AuthorizeActor(s.store.db, a, a.project)
+	if !protocol.ValidID(a.project) || (requestedProject != "" && requestedProject != a.project) || (a.role != "owner" && a.role != "operator" && a.role != "viewer") {
+		return fail(403, "forbidden", "project membership required")
+	}
+	return nil
 }
 func databaseUnavailable() error {
 	return fail(http.StatusServiceUnavailable, "database_unavailable", "control database is temporarily unavailable")
-}
-
-func (s *Server) memberRole(subject string) (string, error) {
-	return s.memberRoleFrom(s.store.db, subject)
 }
 
 func (s *Server) memberRoleFrom(q querier, subject string) (string, error) {
@@ -425,7 +427,9 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, a actor) error {
 			if err != nil {
 				return err
 			}
-			a.projects = projects
+			// Never apply a role from one project to another, even if the
+			// underlying directory returns memberships in several projects.
+			a.projects = map[string]bool{a.project: projects[a.project], "": a.project == s.cfg.Project && projects[a.project]}
 		}
 	}
 	if relative, ok := strings.CutPrefix(path, "/v1/sandboxes/"); ok {
@@ -448,7 +452,12 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, a actor) error {
 	}
 	switch {
 	case path == "/v1/members" && r.Method == "GET":
-		return s.members(w)
+		members, err := s.tenant.ListMembers(s.store.db, a)
+		if err != nil {
+			return err
+		}
+		write(w, 200, members)
+		return nil
 	case path == "/v1/identity" && r.Method == "GET":
 		out := map[string]any{"subject": a.subject, "role": a.role, "project": a.project}
 		if err := s.tenant.EnrichIdentity(s.store.db, a, out); err != nil {
@@ -473,7 +482,7 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, a actor) error {
 		if err != nil {
 			return databaseUnavailable()
 		}
-		allowed, err := s.tenant.AllowsProject(s.store.db, a, n.Project)
+		allowed, err := s.allowsProject(a, n.Project)
 		if err != nil {
 			return err
 		}
@@ -514,7 +523,7 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, a actor) error {
 		if e != nil {
 			return databaseUnavailable()
 		}
-		allowed, e := s.tenant.AllowsProject(s.store.db, a, op.Project)
+		allowed, e := s.allowsProject(a, op.Project)
 		if e != nil {
 			return e
 		}

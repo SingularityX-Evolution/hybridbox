@@ -95,7 +95,7 @@ func (s *Server) createEnrollmentSession(w http.ResponseWriter, r *http.Request,
 	if err := read(r, &req); err != nil {
 		return err
 	}
-	if req.Project != "" && req.Project != s.cfg.Project {
+	if req.Project != "" && req.Project != a.project {
 		return fail(403, "forbidden", "wrong project")
 	}
 	if req.TTLSeconds == 0 {
@@ -118,7 +118,7 @@ func (s *Server) createEnrollmentSession(w http.ResponseWriter, r *http.Request,
 		return fail(429, "too_many_sessions", "cancel or wait for existing pairing sessions")
 	}
 	now := s.now()
-	rec := enrollmentRecord{Session: protocol.EnrollmentSession{ID: protocol.NewID("pair"), Project: s.cfg.Project, CreatedBy: a.subject, State: "waiting", CreatedAt: now, ExpiresAt: now.Add(time.Duration(req.TTLSeconds) * time.Second), Claims: []protocol.EnrollmentClaimSummary{}, Limits: protocol.DefaultNodeLimits()}, Claims: []enrollmentClaim{}}
+	rec := enrollmentRecord{Session: protocol.EnrollmentSession{ID: protocol.NewID("pair"), Project: a.project, CreatedBy: a.subject, State: "waiting", CreatedAt: now, ExpiresAt: now.Add(time.Duration(req.TTLSeconds) * time.Second), Claims: []protocol.EnrollmentClaimSummary{}, Limits: protocol.DefaultNodeLimits()}, Claims: []enrollmentClaim{}}
 	if err := s.tx(func(tx *storeTx) error {
 		if err := put(tx, enrollmentKind, rec.Session.ID, rec); err != nil {
 			return err
@@ -136,7 +136,7 @@ func (s *Server) loadEnrollment(id string) (enrollmentRecord, error) {
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return rec, databaseUnavailable()
 	}
-	if err != nil || rec.Session.Project != s.cfg.Project {
+	if err != nil || !protocol.ValidID(rec.Session.Project) {
 		return rec, fail(404, "not_found", "pairing session not found")
 	}
 	return rec, nil
@@ -157,7 +157,14 @@ func (s *Server) enrollmentActive(rec enrollmentRecord) error {
 	if rec.ApprovedBy != "" {
 		approver = rec.ApprovedBy
 	}
-	role, err := s.memberRole(approver)
+	active, err := s.tenant.ProjectActive(s.store.db, rec.Session.Project)
+	if err != nil {
+		return err
+	}
+	if !active {
+		return fail(403, "approval_unavailable", "project unavailable")
+	}
+	role, err := s.tenant.MemberRole(s.store.db, rec.Session.Project, approver)
 	if err != nil {
 		return err
 	}
@@ -175,6 +182,9 @@ func (s *Server) enrollmentSession(w http.ResponseWriter, r *http.Request, a act
 	if err != nil {
 		return err
 	}
+	if rec.Session.Project != a.project {
+		return fail(404, "not_found", "pairing session not found")
+	}
 	if action == "" && r.Method == http.MethodGet {
 		out := rec.Session
 		if err := s.enrollmentActive(rec); err != nil && rec.Session.State != "enrolled" && rec.Session.State != "cancelled" {
@@ -187,6 +197,9 @@ func (s *Server) enrollmentSession(w http.ResponseWriter, r *http.Request, a act
 			n, err := get[protocol.Node](s.store.db, "node", out.NodeID)
 			if err != nil {
 				return err
+			}
+			if n.Project != a.project {
+				return fail(404, "not_found", "node not found")
 			}
 			n = publicNode(n)
 			out.Node = &n
@@ -327,6 +340,9 @@ func (s *Server) enrollmentResultEligible(rec enrollmentRecord) error {
 		}
 		return databaseUnavailable()
 	}
+	if n.Project != rec.Session.Project || rec.Enrollment.Node.Project != n.Project {
+		return fail(403, "device_unavailable", "enrolled device is unavailable")
+	}
 	return s.nodeEligible(n)
 }
 
@@ -374,7 +390,7 @@ func (s *Server) exchangeEnrollment(w http.ResponseWriter, r *http.Request, id s
 		write(w, 200, protocol.EnrollmentExchangeResponse{State: "enrolled", Enrollment: rec.Enrollment, Limits: rec.Session.Limits})
 		return nil
 	}
-	n := protocol.Node{ID: protocol.NewID("node"), Name: claim.Summary.Name, Project: s.cfg.Project, Owner: s.cfg.Project, OwnerKind: "project", EnrolledBy: rec.ApprovedBy, Limits: &rec.Session.Limits}
+	n := protocol.Node{ID: protocol.NewID("node"), Name: claim.Summary.Name, Project: rec.Session.Project, Owner: rec.Session.Project, OwnerKind: "project", EnrolledBy: rec.ApprovedBy, Limits: &rec.Session.Limits}
 	// A key can only identify one project node. A fresh approved pairing with
 	// the original key recovers that identity instead of silently duplicating it.
 	oldID, err := get[string](s.store.db, "node-key", claim.Summary.Fingerprint)
@@ -385,6 +401,9 @@ func (s *Server) exchangeEnrollment(w http.ResponseWriter, r *http.Request, id s
 		old, err := get[protocol.Node](s.store.db, "node", oldID)
 		if err != nil {
 			return databaseUnavailable()
+		}
+		if old.Project != rec.Session.Project {
+			return fail(409, "existing_identity", "device key already registered")
 		}
 		if err := s.nodeEligible(old); err != nil {
 			return err
@@ -419,16 +438,24 @@ func (s *Server) exchangeEnrollment(w http.ResponseWriter, r *http.Request, id s
 }
 
 func (s *Server) nodeEligible(n protocol.Node) error {
-	if n.Revoked || n.Project != s.cfg.Project {
+	if n.Revoked {
 		return fail(403, "forbidden", "device unavailable")
 	}
-	if n.OwnerKind == "project" && n.Owner == s.cfg.Project {
+	project := s.projectOf(n.Project)
+	active, err := s.tenant.ProjectActive(s.store.db, project)
+	if err != nil {
+		return err
+	}
+	if !active {
+		return fail(403, "forbidden", "device unavailable")
+	}
+	if n.OwnerKind == "project" && n.Owner == project {
 		return nil
 	}
 	if n.OwnerKind != "" && n.OwnerKind != "legacy_member" {
 		return fail(403, "forbidden", "device ownership unavailable")
 	}
-	role, err := s.memberRole(n.Owner)
+	role, err := s.tenant.MemberRole(s.store.db, project, n.Owner)
 	if err != nil {
 		return err
 	}

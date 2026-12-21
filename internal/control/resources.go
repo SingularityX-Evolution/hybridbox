@@ -45,7 +45,7 @@ func (s *Server) services(w http.ResponseWriter, r *http.Request, a actor) error
 		return e
 	}
 	b, e := get[protocol.Sandbox](s.store.db, "sandbox", v.SandboxID)
-	if e != nil || !canWrite(a, b.Owner) {
+	if e != nil || !s.inProject(a, b.Project) || !canWrite(a, b.Owner) {
 		return fail(403, "forbidden", "sandbox write permission required")
 	}
 	if b.AccessRevoked {
@@ -54,7 +54,7 @@ func (s *Server) services(w http.ResponseWriter, r *http.Request, a actor) error
 	if b.Desired == "deleted" || !protocol.ValidID(v.Name) || v.Port < 1 || v.Port > 65535 {
 		return fail(400, "invalid_request", "valid guest service required")
 	}
-	if v.ID != "" || v.Owner != "" || (v.Project != "" && v.Project != s.cfg.Project) {
+	if v.ID != "" || v.Owner != "" || (v.Project != "" && v.Project != a.project) {
 		return fail(400, "invalid_request", "service identity is assigned by server")
 	}
 	all, e := list[protocol.Service](s.store.db, "service")
@@ -62,7 +62,7 @@ func (s *Server) services(w http.ResponseWriter, r *http.Request, a actor) error
 		return e
 	}
 	for _, old := range all {
-		if old.SandboxID == v.SandboxID && old.Name == v.Name {
+		if s.inProject(a, old.Project) && old.SandboxID == v.SandboxID && old.Name == v.Name {
 			if old.Port == v.Port {
 				write(w, 200, old)
 				return nil
@@ -72,7 +72,7 @@ func (s *Server) services(w http.ResponseWriter, r *http.Request, a actor) error
 	}
 	v.ID = protocol.NewID("svc")
 	v.Owner = b.Owner
-	v.Project = s.cfg.Project
+	v.Project = a.project
 	e = s.tx(func(tx *storeTx) error {
 		if e := put(tx, "service", v.ID, v); e != nil {
 			return e
@@ -108,21 +108,21 @@ func (s *Server) links(w http.ResponseWriter, r *http.Request, a actor) error {
 		return e
 	}
 	src, e := get[protocol.Sandbox](s.store.db, "sandbox", v.SourceSandboxID)
-	if e != nil || !canWrite(a, src.Owner) {
+	if e != nil || !s.inProject(a, src.Project) || !canWrite(a, src.Owner) {
 		return fail(403, "forbidden", "source write permission required")
 	}
 	dst, e := get[protocol.Sandbox](s.store.db, "sandbox", v.TargetSandboxID)
-	if e != nil || !canWrite(a, dst.Owner) {
+	if e != nil || !s.inProject(a, dst.Project) || !canWrite(a, dst.Owner) {
 		return fail(403, "forbidden", "target write permission required")
 	}
 	if src.AccessRevoked || dst.AccessRevoked {
 		return fail(403, "access_revoked", "sandbox access is revoked")
 	}
 	service, e := get[protocol.Service](s.store.db, "service", v.ServiceID)
-	if e != nil || service.SandboxID != dst.ID {
+	if e != nil || !s.inProject(a, service.Project) || service.SandboxID != dst.ID {
 		return fail(400, "invalid_service", "target service not found")
 	}
-	if src.Desired == "deleted" || dst.Desired == "deleted" || v.SourceSandboxID == v.TargetSandboxID || v.ListenPort < 1024 || v.ListenPort > 65535 || v.ID != "" || v.Owner != "" || v.Revoked || (v.Project != "" && v.Project != s.cfg.Project) {
+	if src.Desired == "deleted" || dst.Desired == "deleted" || v.SourceSandboxID == v.TargetSandboxID || v.ListenPort < 1024 || v.ListenPort > 65535 || v.ID != "" || v.Owner != "" || v.Revoked || (v.Project != "" && v.Project != a.project) {
 		return fail(400, "invalid_request", "invalid link specification")
 	}
 	all, e := list[protocol.Link](s.store.db, "link")
@@ -130,7 +130,7 @@ func (s *Server) links(w http.ResponseWriter, r *http.Request, a actor) error {
 		return e
 	}
 	for _, old := range all {
-		if !old.Revoked && old.SourceSandboxID == src.ID && old.ListenPort == v.ListenPort {
+		if s.inProject(a, old.Project) && !old.Revoked && old.SourceSandboxID == src.ID && old.ListenPort == v.ListenPort {
 			if old.TargetSandboxID == dst.ID && old.ServiceID == service.ID {
 				write(w, 200, old)
 				return nil
@@ -139,7 +139,7 @@ func (s *Server) links(w http.ResponseWriter, r *http.Request, a actor) error {
 		}
 	}
 	v.ID = protocol.NewID("link")
-	v.Project = s.cfg.Project
+	v.Project = a.project
 	v.Owner = src.Owner
 	e = s.tx(func(tx *storeTx) error {
 		if e := put(tx, "link", v.ID, v); e != nil {
@@ -172,7 +172,7 @@ func (s *Server) storageProfiles(w http.ResponseWriter, r *http.Request, a actor
 	if e := read(r, &v); e != nil {
 		return e
 	}
-	if !protocol.ValidID(v.ID) || !protocol.ValidID(v.Name) || (v.SecretRef != "" && !protocol.ValidID(v.SecretRef)) || (v.Project != "" && v.Project != s.cfg.Project) {
+	if !protocol.ValidID(v.ID) || !protocol.ValidID(v.Name) || (v.SecretRef != "" && !protocol.ValidID(v.SecretRef)) || (v.Project != "" && v.Project != a.project) {
 		return fail(400, "invalid_request", "valid storage IDs and secret reference required")
 	}
 	u, e := url.Parse(v.MetaURL)
@@ -184,19 +184,23 @@ func (s *Server) storageProfiles(w http.ResponseWriter, r *http.Request, a actor
 	default:
 		return fail(400, "invalid_request", "unsupported JuiceFS metadata scheme")
 	}
-	v.Project = s.cfg.Project
+	v.Project = a.project
 	if e := storage.ValidateProfile(v); e != nil {
 		return fail(400, "invalid_request", e.Error())
 	}
 	if old, e := get[protocol.StorageProfile](s.store.db, "storage", v.ID); e == nil {
-		v.Project = s.cfg.Project
+		if !s.inProject(a, old.Project) {
+			return fail(404, "not_found", "storage profile not found")
+		}
+		old.Project = s.projectOf(old.Project)
 		if old == v {
 			write(w, 200, old)
 			return nil
 		}
 		return fail(409, "immutable_profile", "create a new profile ID to change storage configuration")
+	} else if !errors.Is(e, sql.ErrNoRows) {
+		return databaseUnavailable()
 	}
-	v.Project = s.cfg.Project
 	e = s.tx(func(tx *storeTx) error {
 		if e := put(tx, "storage", v.ID, v); e != nil {
 			return e
@@ -224,8 +228,11 @@ func (s *Server) connection(w http.ResponseWriter, r *http.Request, a actor) err
 		}
 		return fail(404, "not_found", "sandbox not found")
 	}
+	if !s.inProject(a, dst.Project) {
+		return fail(404, "not_found", "sandbox not found")
+	}
 	now := s.now()
-	g := protocol.Grant{ID: protocol.NewID("grant"), Project: s.cfg.Project, Actor: a.subject, SourcePeerKey: req.SourcePeerKey, TargetNodeID: dst.NodeID, TargetSandboxID: dst.ID, TargetGeneration: dst.Generation, Action: req.Action, ServiceID: req.ServiceID, IssuedAt: now, ExpiresAt: now.Add(5 * time.Minute)}
+	g := protocol.Grant{ID: protocol.NewID("grant"), Project: a.project, Actor: a.subject, SourcePeerKey: req.SourcePeerKey, TargetNodeID: dst.NodeID, TargetSandboxID: dst.ID, TargetGeneration: dst.Generation, Action: req.Action, ServiceID: req.ServiceID, IssuedAt: now, ExpiresAt: now.Add(5 * time.Minute)}
 	if a.node != nil {
 		if req.LinkID == "" || req.Action != "connect" || req.SourcePeerKey != a.node.PeerKey {
 			return fail(403, "forbidden", "device connections require matching link and peer")
@@ -234,17 +241,17 @@ func (s *Server) connection(w http.ResponseWriter, r *http.Request, a actor) err
 		if e != nil && !errors.Is(e, sql.ErrNoRows) {
 			return databaseUnavailable()
 		}
-		if e != nil || link.Revoked || link.TargetSandboxID != dst.ID || link.ServiceID != req.ServiceID {
+		if e != nil || !s.inProject(a, link.Project) || link.Revoked || link.TargetSandboxID != dst.ID || link.ServiceID != req.ServiceID {
 			return fail(403, "forbidden", "link unavailable")
 		}
 		src, e := get[protocol.Sandbox](s.store.db, "sandbox", link.SourceSandboxID)
 		if e != nil && !errors.Is(e, sql.ErrNoRows) {
 			return databaseUnavailable()
 		}
-		if e != nil || src.AccessRevoked || src.NodeID != a.node.ID || src.Observed != "running" || src.Readiness != "ready" || src.Desired != "running" {
+		if e != nil || !s.inProject(a, src.Project) || src.AccessRevoked || src.NodeID != a.node.ID || src.Observed != "running" || src.Readiness != "ready" || src.Desired != "running" {
 			return fail(403, "forbidden", "source sandbox unavailable")
 		}
-		role, e := s.memberRole(link.Owner)
+		role, e := s.tenant.MemberRole(s.store.db, a.project, link.Owner)
 		if e != nil {
 			return e
 		}
@@ -284,7 +291,7 @@ func (s *Server) connection(w http.ResponseWriter, r *http.Request, a actor) err
 		if e != nil && !errors.Is(e, sql.ErrNoRows) {
 			return databaseUnavailable()
 		}
-		if e != nil || v.SandboxID != dst.ID {
+		if e != nil || !s.inProject(a, v.Project) || v.SandboxID != dst.ID {
 			return fail(403, "forbidden", "target service unavailable")
 		}
 	default:
@@ -293,6 +300,9 @@ func (s *Server) connection(w http.ResponseWriter, r *http.Request, a actor) err
 	n, e := get[protocol.Node](s.store.db, "node", dst.NodeID)
 	if e != nil && !errors.Is(e, sql.ErrNoRows) {
 		return databaseUnavailable()
+	}
+	if e == nil && !s.inProject(a, n.Project) {
+		return fail(404, "not_found", "node not found")
 	}
 	if e != nil || !s.online(n) {
 		return fail(409, "node_offline", "target node unavailable")
@@ -353,17 +363,16 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 		if e := requireOwner(a); e != nil {
 			return e
 		}
-		if _, ok := s.cfg.Members[req.ID]; !ok {
-			return fail(404, "not_found", "member not found")
-		}
 		if req.ID == a.subject {
 			return fail(409, "self_revocation", "owner cannot revoke their own active membership")
 		}
 		// Stop cached allows before any blocking read or uncertain mutation.
 		// Even a failed commit can have persisted: only a new database read
 		// may make this projection available again.
-		s.identityPolicy.invalidate()
-		defer func() { _ = s.loadIdentityPolicy(r.Context(), time.Now()) }()
+		if _, static := s.tenant.(staticTenant); static {
+			s.identityPolicy.invalidate()
+			defer func() { _ = s.loadIdentityPolicy(r.Context(), time.Now()) }()
+		}
 	}
 	grants, e := list[protocol.Grant](s.store.db, "grant")
 	if e != nil {
@@ -377,7 +386,7 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 				return e
 			}
 			n, e := get[protocol.Node](tx, "node", req.ID)
-			if e != nil {
+			if e != nil || !s.inProject(a, n.Project) {
 				return fail(404, "not_found", "node not found")
 			}
 			n.Revoked = true
@@ -389,7 +398,7 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 				return err
 			}
 			for _, b := range sandboxes {
-				if b.NodeID != n.ID {
+				if !s.inProject(a, b.Project) || b.NodeID != n.ID {
 					continue
 				}
 				if err := s.metering.OnSandboxWindowClose(tx, b, "NodeRevoked", s.now()); err != nil {
@@ -407,7 +416,7 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 			}
 			match = func(g protocol.Grant) bool { return g.TargetNodeID == req.ID || g.SourceNodeID == req.ID }
 		case "member":
-			if e := put(tx, "revoked-member", req.ID, true); e != nil {
+			if e := s.tenant.RevokeMember(tx, a, req.ID); e != nil {
 				return e
 			}
 			match = func(g protocol.Grant) bool { return g.Actor == req.ID }
@@ -417,7 +426,7 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 			}
 			revokedNodes := map[string]bool{}
 			for _, n := range nodes {
-				if n.Owner == req.ID && n.OwnerKind != "project" {
+				if s.inProject(a, n.Project) && n.Owner == req.ID && n.OwnerKind != "project" {
 					n.Revoked = true
 					revokedNodes[n.ID] = true
 					if e = put(tx, "node", n.ID, n); e != nil {
@@ -431,7 +440,7 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 			}
 			revokedSandboxes := map[string]bool{}
 			for _, b := range sandboxes {
-				if b.Owner != req.ID {
+				if !s.inProject(a, b.Project) || b.Owner != req.ID {
 					continue
 				}
 				b.AccessRevoked = true
@@ -455,23 +464,26 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 					return e
 				}
 			}
-			ops, e := list[protocol.Operation](tx, "operation")
+			ops, e := list[queuedOperation](tx, "operation")
 			if e != nil {
 				return e
 			}
 			for _, op := range ops {
+				if !s.inProject(a, op.Project) {
+					continue
+				}
 				active := op.State == "pending" || op.State == "running" || op.State == "unknown"
 				creating := op.Action == "create" || op.Action == "start"
 				if op.Action == "resize" && op.State != "pending" {
 					continue // Resolve the node's possible commit before releasing the resize.
 				}
 				if active && (op.Actor == req.ID || (revokedSandboxes[op.SandboxID] && creating)) {
-					op.State, op.Error, op.UpdatedAt = "cancelled", "access revoked", s.now()
-					if creating && !revokedSandboxes[op.SandboxID] {
+					if op.hasPendingQuota() && !revokedSandboxes[op.SandboxID] {
 						if err := s.tenant.ReleaseQuota(tx, op.SandboxID, "cancelled"); err != nil {
 							return err
 						}
 					}
+					op.State, op.Error, op.UpdatedAt = "cancelled", "access revoked", s.now()
 					if e = put(tx, "operation", op.ID, op); e != nil {
 						return e
 					}
@@ -482,6 +494,9 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 				return e
 			}
 			for _, l := range links {
+				if !s.inProject(a, l.Project) {
+					continue
+				}
 				if l.Owner == req.ID || revokedSandboxes[l.SourceSandboxID] || revokedSandboxes[l.TargetSandboxID] {
 					l.Revoked = true
 					if e = put(tx, "link", l.ID, l); e != nil {
@@ -494,7 +509,7 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 			}
 		case "link":
 			l, e := get[protocol.Link](tx, "link", req.ID)
-			if e != nil || !canWrite(a, l.Owner) {
+			if e != nil || !s.inProject(a, l.Project) || !canWrite(a, l.Owner) {
 				return fail(403, "forbidden", "link write permission required")
 			}
 			l.Revoked = true
@@ -504,7 +519,7 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 			match = func(g protocol.Grant) bool { return g.LinkID == req.ID }
 		case "grant":
 			g, e := get[protocol.Grant](tx, "grant", req.ID)
-			if e != nil || !canWrite(a, g.Actor) {
+			if e != nil || !s.inProject(a, g.Project) || !canWrite(a, g.Actor) {
 				return fail(403, "forbidden", "grant ownership required")
 			}
 			match = func(g protocol.Grant) bool { return g.ID == req.ID }
@@ -512,7 +527,7 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 			return fail(400, "invalid_request", "revocation kind must be node, member, link or grant")
 		}
 		for _, g := range grants {
-			if match(g) && s.now().Before(g.ExpiresAt) {
+			if s.inProject(a, g.Project) && match(g) && s.now().Before(g.ExpiresAt) {
 				if e := put(tx, "revoked-grant", g.ID, g.ID); e != nil {
 					return e
 				}

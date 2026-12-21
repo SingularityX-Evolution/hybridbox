@@ -14,7 +14,7 @@ func TestM1NetworkPolicy(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, p := range []NetworkPolicy{{EgressMode: "invalid"}, {EgressMode: EgressModeHost, EgressNodeID: "a"}, {EgressNodeID: "a"}, {EgressMode: EgressModeCreator}, {EgressMode: EgressModeCreator, EgressNodeID: "user@host"}} {
+	for _, p := range []NetworkPolicy{{EgressMode: EgressModeDisabled, AllowPublicInternet: true}, {EgressMode: EgressModeDisabled, L4Allowlist: []L4Endpoint{{Address: "1.1.1.1", Port: 443}}}, {EgressMode: "invalid"}, {EgressMode: EgressModeHost, EgressNodeID: "a"}, {EgressNodeID: "a"}, {EgressMode: EgressModeCreator}, {EgressMode: EgressModeCreator, EgressNodeID: "user@host"}} {
 		if p.Validate() == nil {
 			t.Errorf("accepted %+v", p)
 		}
@@ -22,6 +22,11 @@ func TestM1NetworkPolicy(t *testing.T) {
 }
 
 func TestM1WireContracts(t *testing.T) {
+	zero := 0
+	encoded, err := json.Marshal(Node{Role: NodeRoleEgressOnly, ComputeQuota: &zero})
+	if err != nil || !strings.Contains(string(encoded), `"compute_quota":0`) {
+		t.Fatal(string(encoded), err)
+	}
 	for _, v := range []any{Node{}, NodeStatus{}, Sandbox{}, Operation{}, NetworkPolicy{}, IdentityInfo{}} {
 		raw, err := json.Marshal(v)
 		if err != nil {

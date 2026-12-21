@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
 )
@@ -164,13 +165,13 @@ func (a *app) login(ctx context.Context, args []string) error {
 		return e
 	}
 	defer c.Close()
-	var identity map[string]string
+	var identity protocol.IdentityInfo
 	if e = c.Do(ctx, "GET", "/v1/identity", nil, &identity, ""); e != nil {
 		return e
 	}
-	saved.Project = identity["project"]
+	saved.Project = identity.Project
 	if e = client.Save(a.config, saved); e != nil {
 		return e
 	}
-	return a.print(map[string]string{"subject": id.Subject, "role": identity["role"], "project": saved.Project, "config": a.config})
+	return a.print(map[string]string{"subject": id.Subject, "role": identity.Role, "project": saved.Project, "config": a.config})
 }

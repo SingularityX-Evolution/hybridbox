@@ -134,3 +134,93 @@ func TestM1ScopedRoutes(t *testing.T) {
 		}
 	}
 }
+
+func TestM1DeferredReservationAndRevocation(t *testing.T) {
+	for _, mode := range []string{"denied", "member", "share"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newFixture(t, "operator")
+			n, device := f.readyNode()
+			db := f.s.store.db
+			b := spec(n.ID, "delegated")
+			b.ID, b.Project, b.Owner, b.Desired, b.Observed, b.Generation, b.Revision = "delegated", "poc", "alice", "stopped", "stopped", 1, 1
+			if err := put(db, "sandbox", b.ID, b); err != nil {
+				t.Fatal(err)
+			}
+			if err := put(db, "sandbox-shares", b.ID, protocol.SandboxShares{Shares: []protocol.SandboxShare{{Subject: "bob", Permission: "manage"}}}); err != nil {
+				t.Fatal(err)
+			}
+			op := queuedOperation{Operation: protocol.Operation{ID: "delegated-start", Actor: "bob", Project: b.Project, NodeID: n.ID, SandboxID: b.ID, ExpectedRevision: 2, Action: "start", State: "pending"}, Deferred: true}
+			if err := put(db, "operation", op.ID, op); err != nil {
+				t.Fatal(err)
+			}
+			f.s.tenant = testQuota{f.s.tenant, true}
+			want := 0
+			if mode != "denied" {
+				// The owner already holds a reservation. A delegated request has none.
+				if _, err := db.Exec("INSERT INTO quota_reservations VALUES($1,'','poc','alice','reserved',1,1,1,1)", b.ID); err != nil {
+					t.Fatal(err)
+				}
+				want = 1
+				path, req := "/v1/revocations", map[string]string{"kind": "member", "id": "bob"}
+				if mode == "share" {
+					path, req = "/v1/sandboxes/"+b.ID+"/shares/revoke", map[string]string{"subject": "bob"}
+				}
+				if status, body := f.request(f.client, f.alice, "POST", path, "", req); status != 200 {
+					t.Fatalf("%d %s", status, body)
+				}
+			}
+			status, body := f.request(device, "", "GET", "/v1/nodes/self/commands", "", nil)
+			if desired := decode[protocol.Desired](t, status, body, 200); len(desired.Commands) != 0 {
+				t.Fatal(desired.Commands)
+			}
+			got, err := get[protocol.Operation](db, "operation", op.ID)
+			if err != nil || got.State != "cancelled" || (mode == "denied" && got.Error != "quota exceeded") {
+				t.Fatal(got, err)
+			}
+			if v, err := get[protocol.Sandbox](db, "sandbox", b.ID); err != nil || v.Revision != 1 || v.Desired != "stopped" {
+				t.Fatal(v, err)
+			}
+			var count int
+			if err := db.QueryRow("SELECT COUNT(*) FROM quota_reservations").Scan(&count); err != nil || count != want {
+				t.Fatal(count, err)
+			}
+		})
+	}
+}
+
+func TestM1FailedRunAndFirstReadyObservation(t *testing.T) {
+	f := newFixture(t, "operator")
+	n, device := f.readyNode()
+	f.s.tenant = testQuota{f.s.tenant, false}
+	f.s.metering = testRecorder{}
+	failed := f.create(n, "failed", f.bob, "create-failed")
+	pending := f.create(n, "pending", f.bob, "create-pending")
+	db := f.s.store.db
+	if _, err := db.Exec("INSERT INTO metering_balances VALUES('sandbox',$1,'vcpu_seconds',0)", failed.SandboxID); err != nil {
+		t.Fatal(err)
+	}
+	send := func(r protocol.Report) {
+		t.Helper()
+		status, body := f.request(device, "", "POST", "/v1/nodes/self/reports", "", r)
+		if status != 200 {
+			t.Fatalf("%d %s", status, body)
+		}
+	}
+	send(protocol.Report{Results: []protocol.OperationResult{
+		{OperationID: failed.ID, State: "failed", Runtime: protocol.RuntimeState{ID: failed.SandboxID, State: "unknown"}},
+		{OperationID: pending.ID, State: "unknown", Runtime: protocol.RuntimeState{ID: pending.SandboxID, State: "unknown"}},
+	}})
+	var id string
+	if err := db.QueryRow("SELECT sandbox_id FROM quota_reservations").Scan(&id); err != nil || id != pending.SandboxID {
+		t.Fatal(id, err)
+	}
+	obs := protocol.Observation{SandboxID: pending.SandboxID, Generation: 1, Revision: pending.ExpectedRevision, Runtime: protocol.RuntimeState{ID: pending.SandboxID, State: "running", Ready: true, BootID: "boot"}}
+	send(protocol.Report{Observations: []protocol.Observation{obs}})
+	send(protocol.Report{Observations: []protocol.Observation{obs}})
+	for sandbox, want := range map[string]int{failed.SandboxID: 10, pending.SandboxID: 1} {
+		var units int
+		if err := db.QueryRow("SELECT balance_units FROM metering_balances WHERE scope_id=$1", sandbox).Scan(&units); err != nil || units != want {
+			t.Fatal(sandbox, units, err)
+		}
+	}
+}

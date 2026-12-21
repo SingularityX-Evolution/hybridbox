@@ -79,6 +79,7 @@ func TestEgressGrantScope(t *testing.T) {
 	now := time.Now().UTC()
 	g := validGrant(now)
 	g.Action = "egress"
+	g.SourceNodeID = "compute-one"
 	g.ExpiresAt = now.Add(MaxGrantTTL)
 	signed, err := Sign(priv, g)
 	if err != nil {
@@ -92,6 +93,9 @@ func TestEgressGrantScope(t *testing.T) {
 	}
 	for _, change := range []func(*protocol.Grant){
 		func(v *protocol.Grant) { v.TargetNodeID = "bad/id" },
+		func(v *protocol.Grant) { v.SourceNodeID = "bad/id" },
+		func(v *protocol.Grant) { v.SourceSandboxID = "sbx-source" },
+		func(v *protocol.Grant) { v.SourceGeneration = 1 },
 		func(v *protocol.Grant) { v.Actor = " " },
 		func(v *protocol.Grant) { v.Actor = "a\nb" },
 		func(v *protocol.Grant) { v.Project = "a/b" },

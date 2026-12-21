@@ -49,7 +49,7 @@ func (t schemaTable) ddl(mysql bool) []string {
 	}
 	suffix := ""
 	if mysql {
-		suffix = " ENGINE=InnoDB"
+		suffix = " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
 		if t.index != "" {
 			cols = append(cols, "INDEX idx_"+t.name+"("+t.index+")")
 		}

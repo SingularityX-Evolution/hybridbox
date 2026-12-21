@@ -25,7 +25,7 @@ type storedProcess struct {
 
 func (s *Server) workloadSandbox(a actor, id string) (protocol.Sandbox, error) {
 	b, err := get[protocol.Sandbox](s.store.db, "sandbox", id)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && !canRead(a, b.Owner)) {
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && (!s.inProject(a, b.Project) || !canRead(a, b.Owner))) {
 		return b, fail(404, "not_found", "sandbox not found")
 	}
 	return b, err

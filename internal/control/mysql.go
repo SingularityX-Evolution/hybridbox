@@ -192,15 +192,29 @@ func initMySQLSchema(db *storeDB) error {
 	return migrateSchemaV2(db, min)
 }
 
-var mysqlConflict = regexp.MustCompile(`(?i)^ON\s+CONFLICT\s*\(\s*([a-z_]+)(?:\s*,\s*[a-z_]+)*\s*\)\s+DO\s+(NOTHING|UPDATE\s+SET)\b`)
+var mysqlConflict = regexp.MustCompile(`(?i)^ON\s+CONFLICT\s*\(\s*([a-z_][a-z0-9_]*)(?:\s*,\s*[a-z_][a-z0-9_]*)*\s*\)\s+DO\s+(NOTHING|UPDATE\s+SET)\b`)
 
+var mysqlAmbiguousConflict = regexp.MustCompile(`(?i)^\s*INSERT\s+INTO\s+(organizations|projects)\b`)
+
+func mysqlIdentifier(name string) string {
+	if strings.EqualFold(name, "key") {
+		return "`" + name + "`"
+	}
+	return name
+}
+
+// MySQL matches every unique index. Never translate an upsert on
+// organizations or projects (a different slug could match), or conditional
+// updates with WHERE. Leave unsupported statements untranslated to fail closed.
 // Only the store's fixed SQL vocabulary is adapted. Values remain parameters;
 // quoted SQL literals/identifiers are copied verbatim and never rewritten.
 func mysqlStatement(q string, args []any) (string, []any) {
+	original := q
 	upsert := false
 	q = strings.ReplaceAll(q, "CAST(CAST(value AS BIGINT)+1 AS TEXT)", "CAST(CAST(value AS SIGNED)+1 AS CHAR)")
 	var b strings.Builder
 	var bound []any
+	var previousWord string
 	for i := 0; i < len(q); {
 		if q[i] == '\'' || q[i] == '"' || q[i] == '`' {
 			start, quote := i, q[i]
@@ -247,13 +261,20 @@ func mysqlStatement(q string, args []any) (string, []any) {
 				i++
 			}
 			word := q[start:i]
+			if upsert && strings.EqualFold(word, "WHERE") {
+				return original, args
+			}
 			if strings.EqualFold(word, "ON") {
 				if match := mysqlConflict.FindStringSubmatch(q[start:]); match != nil {
+					if mysqlAmbiguousConflict.MatchString(q) {
+						return original, args
+					}
 					i = start + len(match[0])
 					b.WriteString("ON DUPLICATE KEY UPDATE")
 					if strings.EqualFold(match[2], "NOTHING") {
 						// A self-assignment keeps strict-mode errors visible.
-						b.WriteString(" " + match[1] + "=" + match[1])
+						name := mysqlIdentifier(match[1])
+						b.WriteString(" " + name + "=" + name)
 					} else {
 						upsert = true
 					}
@@ -263,17 +284,19 @@ func mysqlStatement(q string, args []any) (string, []any) {
 			if upsert && strings.EqualFold(word, "excluded") && i < len(q) && q[i] == '.' {
 				i++
 				col := i
-				for i < len(q) && (q[i] >= 'a' && q[i] <= 'z' || q[i] == '_') {
+				for i < len(q) && (q[i] >= 'a' && q[i] <= 'z' || q[i] >= 'A' && q[i] <= 'Z' || q[i] >= '0' && q[i] <= '9' || q[i] == '_') {
 					i++
 				}
-				b.WriteString("VALUES(" + q[col:i] + ")")
+				b.WriteString("VALUES(" + mysqlIdentifier(q[col:i]) + ")")
 				continue
 			}
-			if word == "key" {
-				b.WriteString("`key`")
-			} else {
+			// KEY in PRIMARY KEY is SQL syntax, not a column name.
+			if strings.EqualFold(word, "key") && strings.EqualFold(previousWord, "PRIMARY") {
 				b.WriteString(word)
+			} else {
+				b.WriteString(mysqlIdentifier(word))
 			}
+			previousWord = word
 			continue
 		}
 		b.WriteByte(q[i])

@@ -103,6 +103,10 @@ func validate(g protocol.Grant, now time.Time) error {
 		if !protocol.ValidID(g.LinkID) || !protocol.ValidID(g.SourceSandboxID) || !protocol.ValidID(g.SourceNodeID) || g.SourceGeneration < 1 {
 			return errors.New("link source identity is incomplete")
 		}
+	} else if g.Action == "egress" {
+		if (g.SourceNodeID != "" && !protocol.ValidID(g.SourceNodeID)) || g.SourceSandboxID != "" || g.SourceGeneration != 0 {
+			return errors.New("invalid egress source identity")
+		}
 	} else if g.SourceSandboxID != "" || g.SourceNodeID != "" || g.SourceGeneration != 0 {
 		return errors.New("sandbox source requires a link")
 	}

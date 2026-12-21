@@ -105,6 +105,9 @@ func (s *Server) queueResize(w http.ResponseWriter, a actor, b protocol.Sandbox,
 	if err != nil {
 		return databaseUnavailable()
 	}
+	if !s.inProject(a, n.Project) {
+		return fail(404, "not_found", "node not found")
+	}
 	if err := s.nodeEligible(n); err != nil {
 		return err
 	}
