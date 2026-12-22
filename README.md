@@ -2,37 +2,65 @@
 
 [![License MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-236653)](LICENSE)
 
-Hybridbox runs Linux sandboxes on machines you manage. A single control plane tracks identities, permissions and asynchronous operations. Node agents run VMs with Lima/VZ on Apple silicon or Firecracker/KVM on Linux. A separate work disk keeps files across stops and starts.
+Hybridbox is a self-hosted, multi-tenant Linux sandbox orchestration platform for developers and AI coding agents. A single control plane manages identities, organizations, atomic quotas, authoritative `int64` usage metering, and asynchronous lifecycle operations, while node agents run isolated Linux microVMs on **Firecracker/KVM (Linux `amd64`/`arm64`)** and **Lima/VZ (Apple Silicon macOS)**. Users interact from macOS, Linux, and Windows through the pure-client **`hbx`** CLI or the Web console.
 
-[架构](docs/hybridbox-architecture.md) · [命令行](cmd/sbx/README.md) · [部署模板](deploy/README.md) · [控制台](docs/web-console.md) · [中文文档站](sites/docs/README.md)
+[架构总览](docs/hybridbox-architecture.md) · [创建者出口](docs/m1-creator-egress.md) · [多租户与计量](docs/m1-multi-tenant-metering.md) · [CoW / 预热池 / 快照](docs/m2-cow-warmpool-snapshots.md) · [验证指南](docs/hybridbox-verification.md) · [命令行](cmd/sbx/README.md) · [部署模板](deploy/README.md) · [控制台](docs/web-console.md) · [中文文档站](sites/docs/README.md)
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    CLI["hbx / sbx"] -->|HTTPS| Control["sbx control"]
-    Web["Web console"] --> Gateway["OIDC gateway"]
-    Gateway --> Control
-    Control --> State[("Project state")]
-    Agent["sbx agent"] -->|mTLS, heartbeat and reconciliation| Control
-    CLI <-->|short-lived grant| Agent
-    Agent --> Runtime["Lima/VZ or Firecracker"]
-    Runtime --> VM["Linux guest"]
-    VM --> Disk[("Work disk")]
+    subgraph ClientPlane["Client Plane (macOS / Linux / Windows)"]
+        HBX["hbx pure client"]
+        Daemon["hbx daemon<br/>(creator egress, optional upstream proxy)"]
+        Web["Web console / OIDC gateway"]
+    end
+
+    subgraph ControlPlane["Control Plane (sbx control · Schema v3)"]
+        Control["API & Scheduler<br/>Orgs/Projects · Atomic Quotas · int64 Ledger<br/>Snapshot Registry · WarmPool View"]
+        DB[("SQLite / PostgreSQL / MySQL")]
+        ObjStore[("S3-Compatible CAS<br/>Encrypted Snapshot Chunks")]
+        Control --> DB
+        Control -.->|short-lived presigned tickets| ObjStore
+    end
+
+    subgraph TransportPlane["Authorized Transport Plane"]
+        Relay["sbx-relay<br/>Opt-in STUN P2P + DERP Metering"]
+    end
+
+    subgraph ComputePlane["Compute Nodes (sbx agent)"]
+        Agent["Node Agent<br/>CoW Disk · One-Way Warm Pool<br/>Type A Snapshot Engine"]
+        Runtime["Firecracker/KVM (Linux)<br/>or Lima/VZ (macOS)"]
+        VM["Linux Guest (/workspace)<br/>/run/sbx-secrets on RAM tmpfs"]
+        Agent --> Runtime --> VM
+    end
+
+    HBX -->|HTTPS + OIDC| Control
+    Web -->|HTTPS| Control
+    Daemon -->|200ms heartbeat / <1s Fail-Closed| Control
+    Agent -->|Device mTLS| Control
+    HBX <-->|Short-lived grant via STUN P2P or DERP| Relay
+    Relay <--> Agent
+    Agent <-->|Creator egress tunnel| Daemon
+    Agent <-->|AEAD encrypted chunks| ObjStore
 ```
 
-| Component | Responsibility |
-| --- | --- |
-| [hbx](cmd/hbx/main.go) | Lightweight client for macOS, Linux and Windows |
-| [sbx](cmd/sbx/README.md) | Client commands, control plane, node enrollment and agent |
-| [Control](internal/control/server.go) | Membership, operation journal, device identity and grants |
-| [Agent](internal/agent) | Reconcile desired state, enforce access and manage guest connections |
-| [Transport](internal/transport) | Authorized streams for terminals, exec and private services |
-| [Runtime images](images/README.md) | Pinned guest inputs and host helper requirements |
+### Core Capabilities
+
+| Layer | Highlights | Reference |
+| --- | --- | --- |
+| **Isolated Runtimes** | Firecracker v1.17.0 + Jailer + seccomp mode 2 + cgroup v2 `io.max` + per-VM netns/`nftables` on Linux; Lima 2.2.1 + Apple Virtualization + Seatbelt on macOS; non-sparse host disk protection | [Runtime images](images/README.md) · [Firecracker limits](internal/runtime/firecracker/README.md) |
+| **Cross-Platform Pure Client (`hbx`)** | Native binaries for `darwin/arm64`, `linux/amd64`, `linux/arm64`, and `windows/amd64`; statically gated to exclude server, node, runtime, guest, snapshot-engine, and warm-pool internals | [cmd/hbx](cmd/hbx/main.go) |
+| **Creator-Side Egress Separation (M1)** | `hbx daemon` registers an `egress-only` (`compute_quota=0`) node routing sandbox HTTP/HTTPS egress through the creator's own network or local Clash/HTTP/HTTPS/SOCKS5 upstream proxy; credentials never leave the creator host; `<1s` Fail-Closed lease/grant revocation; Firecracker NAT bypass prevention | [m1-creator-egress.md](docs/m1-creator-egress.md) |
+| **Opt-in Authenticated STUN P2P + DERP Metering (M1)** | Rate-limited, anti-amplification edge STUN for direct P2P hole punching with seamless DERP fallback and authenticated `PeerKey`-scoped relay byte accounting | [m1-multi-tenant-metering.md](docs/m1-multi-tenant-metering.md) |
+| **Multi-Tenant Organizations, Projects & Atomic Quotas (M1)** | Organizations, projects, `closed`/`oidc-domain`/`open` registration modes, RBAC (`owner`/`operator`/`viewer`), and single-writer transaction-atomic quota reservations across user/project/org | [m1-multi-tenant-metering.md](docs/m1-multi-tenant-metering.md) |
+| **Pure `int64` Authoritative Metering Ledger (M1)** | Append-only `metering_ledger` and `metering_balances` tracking exact integer resource units (`vcpu_seconds`, `memory_mib_seconds`, `relay_bytes`, `storage_mib_seconds`, `gpu_seconds`) with zero floating-point drift and strictly unit-only accounting | [m1-multi-tenant-metering.md](docs/m1-multi-tenant-metering.md) |
+| **CoW Disk & One-Way Warm Pool (M2)** | Linux read-only shared rootfs + bounded preallocated overlay delta + 1 MiB seed drive (eliminating `debugfs -w`) + optional XFS Reflink; macOS APFS `clonefile(2)` golden templates; zero-tenant offline Warm Pool with strict single-use no-recycle lifecycle | [m2-cow-warmpool-snapshots.md](docs/m2-cow-warmpool-snapshots.md) |
+| **Type A Cross-Platform Encrypted Snapshots (M2)** | Canonical File-Tree + FastCDC content-defined chunking + zstd + AES-256-GCM random DEK/KEK envelope encryption + Ed25519 signed manifest on S3-compatible CAS; restores cleanly across `linux-firecracker` <-> `mac-vz` and `amd64` <-> `arm64`, strictly rooted at `/workspace` | [m2-cow-warmpool-snapshots.md](docs/m2-cow-warmpool-snapshots.md) |
 
 ## Build
 
-Use Go 1.27.2. To build just the client and the full CLI on macOS or Linux, run these commands from the repository root.
+Use Go 1.27.2. To build the lightweight client and full CLI on macOS or Linux from the repository root:
 
 ```sh
 mkdir -p bin
@@ -41,26 +69,26 @@ go build -mod=readonly -o bin/sbx ./cmd/sbx
 bin/hbx version
 ```
 
-For the four release targets, run `./scripts/build.sh` in a Git checkout with Python 3.12 and at least 20 GiB free. The script builds 15 binaries, checks client dependencies on each platform and writes hashes to `bin/manifest.json`. Windows receives only `hbx.exe`. On Apple silicon, `python3 scripts/bootstrap.py` optionally installs the pinned Go toolchain inside the checkout.
+For all four release targets, run `./scripts/build.sh` in a Git checkout with Python 3.12 (defaults to requiring 20 GiB free; override via `SBX_BUILD_MIN_FREE_GB=4` in CI). The script builds 15 binaries, verifies `hbx` dependency purity on every target, and writes SHA-256 checksums to `bin/manifest.json`. Windows receives only `hbx.exe`. On Apple Silicon, `python3 scripts/bootstrap.py` optionally installs the pinned Go toolchain inside the checkout.
 
-## Try the control plane without a VM
+## Quickstart: Try the Control Plane Without a VM
 
-Use a fresh checkout and three terminals in the same directory. Keep the development identity provider and control process on loopback. Leave the first two commands running while you log in.
+Use a fresh checkout and three terminals in the same directory. Keep the development identity provider and control process on loopback. Leave the first two terminals running while you sign in.
 
-**Terminal 1** starts a development OIDC issuer.
+**Terminal 1** starts a development OIDC issuer:
 
 ```sh
 bin/sbx dev-idp serve --listen 127.0.0.1:9000
 ```
 
-**Terminal 2** starts a single-project SQLite control plane.
+**Terminal 2** starts a SQLite control plane (Schema v3):
 
 ```sh
 bin/sbx control serve --state .sbx/control --listen 127.0.0.1:8443 \
   --issuer http://127.0.0.1:9000 --project demo --members alice=owner,bob=operator
 ```
 
-**Terminal 3** signs in with PKCE and lists the project inventory.
+**Terminal 3** signs in with PKCE and inspects inventory:
 
 ```sh
 bin/hbx --config .sbx/client.json login --url https://127.0.0.1:8443 \
@@ -69,19 +97,73 @@ bin/hbx --config .sbx/client.json --json nodes
 bin/hbx --config .sbx/client.json --json list
 ```
 
-An empty inventory is expected until you [enroll a node](cmd/sbx/README.md) and configure an approved image and relay. Stop the development processes with Ctrl+C. Treat `.sbx` as private state.
+An empty inventory is expected until you [enroll a node](cmd/sbx/README.md) and configure an approved image and relay. Stop the development processes with Ctrl+C and treat `.sbx` as private state.
 
-## Security model
+## Practical Workflows (M1 & M2)
 
-- Users authenticate with OIDC. Nodes enroll with a one-time token and then use mutual TLS. Keep device keys, control state and storage credentials outside version control.
-- A grant binds access to a sandbox and its generation. Review [sharing permissions](docs/sandbox-sharing.md) and [network policy](docs/controlled-egress.md) before granting access.
-- Keep the same idempotency key when recovering a lifecycle request. Inspect the guest before deciding how to handle an unknown command result.
-- Workload labels appear in certificates. Use public metadata only. Preserve the [PKI settings](deploy/README.md) when reopening an existing store.
-- Remote compute is disabled until a server integration [registers a provider](docs/architecture/core-enterprise-boundary.md).
+### 1. Creator-Side Egress (`hbx daemon`)
+
+Store your private upstream specification (`direct`, `http://...`, `https://...`, `socks5://...`, or `socks5h://...`, such as a local Clash proxy) in a mode-`0600` file, then start the creator egress daemon on your workstation:
+
+```sh
+chmod 600 ~/.hybridbox/upstream.txt
+bin/hbx --config .sbx/client.json daemon \
+  --node creator-laptop \
+  --derp-map https://relay.example.com/derpmap.json \
+  --upstream-file ~/.hybridbox/upstream.txt
+```
+
+### 2. Multi-Tenant Organizations, Projects & Atomic Quotas (`sbx tenant`)
+
+```sh
+bin/sbx --config .sbx/client.json tenant orgs create --slug acme --name "Acme Engineering"
+bin/sbx --config .sbx/client.json tenant projects create --org org-acme --slug agents --name "Agent Pool"
+bin/sbx --config .sbx/client.json tenant projects use --project proj-agents
+bin/sbx --config .sbx/client.json tenant members set --member bob --role operator
+bin/sbx --config .sbx/client.json tenant quotas set --scope project \
+  --max-sandboxes 8 --max-vcpu 16 --max-memory-mib 32768 --max-disk-gib 128
+```
+
+### 3. Resource Metering (`hbx metering`)
+
+```sh
+bin/hbx --config .sbx/client.json metering summary --scope project
+bin/hbx --config .sbx/client.json metering ledger --metric vcpu_seconds --limit 50
+```
+
+### 4. Cross-Platform Encrypted Workspace Snapshots (`hbx snapshot`)
+
+```sh
+# Create a Type A encrypted snapshot of /workspace (excludes /run/sbx-secrets)
+bin/hbx --config .sbx/client.json snapshot create dev-box --name before-refactor --wait
+
+# List and inspect snapshots in the active project
+bin/hbx --config .sbx/client.json snapshot list
+bin/hbx --config .sbx/client.json snapshot get snap-example
+
+# Restore into a new sandbox (cross-platform Linux <-> macOS, amd64 <-> arm64)
+bin/hbx --config .sbx/client.json create dev-box-clone \
+  --node node-linux-01 --runtime linux-firecracker \
+  --environment /path/to/env.json \
+  --from-snapshot snap-example --wait
+
+# Delete snapshot (triggers refcount decrement and grace-period GC)
+bin/hbx --config .sbx/client.json snapshot delete snap-example
+```
+
+## Security Model & Transparent Boundaries
+
+- **Authentication & Grants**: Users authenticate with OIDC; nodes enroll with a one-time token and use mutual TLS. Short-lived grants bind access to a specific sandbox, generation, and action; revocations actively close connections. See [sharing permissions](docs/sandbox-sharing.md) and [controlled egress](docs/controlled-egress.md).
+- **Two-Way Host/Guest Physical Boundary**: Standard virtualization (Firecracker/KVM and Mac VZ) strongly isolates guests from one another and from the host, and Type A snapshots encrypt `/workspace` at rest and in transit. However, **encryption at rest or in transit does not stop a malicious or compromised compute host from reading live guest memory or decrypted workspace files during execution**. Classify workloads accordingly:
+  - **`S0` (public / sanitized workloads)**: Safe to run on shared or community-contributed compute nodes.
+  - **`S1 / S2` (confidential source code, regulated data, or sensitive credentials)**: Must run exclusively on self-owned or organization-controlled compute node pools.
+- **Secret Isolation**: Runtime workload credentials and mounts live under `/run/sbx-secrets` and `/run/sbx-mounts`, physically enforced as RAM-only `tmpfs` (`TMPFS_MAGIC`) and strictly excluded from workspace snapshots.
+- **Pure `int64` Accounting**: Hybridbox records authoritative integer resource usage units (`vcpu_seconds`, `memory_mib_seconds`, `relay_bytes`, `storage_mib_seconds`, `gpu_seconds`) for capacity governance and auditability, strictly unbound from any external valuation or unit-conversion system.
+- **Idempotency & Extensions**: Reuse the same idempotency key when recovering lifecycle requests; never blindly recreate on an `unknown` result. Remote compute remains disabled until a custom server registers a [remote provider](docs/architecture/core-enterprise-boundary.md).
 
 ## Verification
 
-With Go 1.27.2, Python 3.12, Node.js 22 and a C compiler for the Go race detector, run the full local suite or individual checks.
+With Go 1.27.2, Python 3.12, Node.js 22, and a C compiler for the Go race detector, run the full local suite or individual checks:
 
 ```sh
 ./scripts/verify.sh
@@ -92,7 +174,13 @@ python3 -m unittest discover -s scripts -p 'test_*.py'
 node --test sites/console/app.test.cjs sites/login/app.test.cjs
 ```
 
-[CI](.github/workflows/ci.yml) runs on pull requests and pushes to `main`. [Hardware acceptance](docs/hybridbox-verification.md) requires separate hosts, images and storage.
+[CI](.github/workflows/ci.yml) runs on pull requests and pushes to `main`. [Release workflow](.github/workflows/release.yml) publishes signed checksums and all 15 binaries on `v*` tags. [Hardware acceptance & M2 benchmarks](docs/hybridbox-verification.md) require dedicated KVM / Apple Silicon hosts.
+
+## Contributing & Security
+
+- Read [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) before opening a pull request.
+- Report security vulnerabilities privately following [SECURITY.md](SECURITY.md).
+- Track milestone releases in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

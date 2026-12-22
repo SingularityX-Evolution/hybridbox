@@ -1,0 +1,108 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build 15 release binaries and check 4-platform hbx purity
+        env:
+          SBX_BUILD_MIN_FREE_GB: '4'
+        run: ./scripts/build.sh
+
+      - name: Verify artifact manifest and stage release assets
+        shell: python
+        run: |
+          import hashlib
+          import json
+          import pathlib
+          import shutil
+
+          manifest_path = pathlib.Path("bin/manifest.json")
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          files = manifest.get("files", {})
+
+          expected_binaries = [
+              "darwin-arm64/hbx",
+              "darwin-arm64/sbx",
+              "darwin-arm64/sbx-relay",
+              "darwin-arm64/sbx-runtime-smoke",
+              "linux-amd64/hbx",
+              "linux-amd64/sbx",
+              "linux-amd64/sbx-guest-helper",
+              "linux-amd64/sbx-host-helper",
+              "linux-amd64/sbx-relay",
+              "linux-arm64/hbx",
+              "linux-arm64/sbx",
+              "linux-arm64/sbx-guest-helper",
+              "linux-arm64/sbx-host-helper",
+              "linux-arm64/sbx-relay",
+              "windows-amd64/hbx.exe",
+          ]
+          missing = [name for name in expected_binaries if name not in files]
+          extra = [name for name in files if name not in expected_binaries]
+          if missing or extra or len(files) != 15:
+              raise SystemExit(
+                  f"release artifact mismatch: count={len(files)}, missing={missing}, extra={extra}"
+              )
+
+          stage = pathlib.Path("release-assets")
+          if stage.exists():
+              shutil.rmtree(stage)
+          stage.mkdir(parents=True)
+
+          checksum_lines = []
+          for rel in sorted(expected_binaries):
+              target, filename = rel.split("/", 1)
+              src = pathlib.Path("bin") / rel
+              if filename.endswith(".exe"):
+                  asset_name = f"{filename[:-4]}-{target}.exe"
+              else:
+                  asset_name = f"{filename}-{target}"
+              dst = stage / asset_name
+              shutil.copy2(src, dst)
+              digest = hashlib.file_digest(dst.open("rb"), "sha256").hexdigest()
+              if digest != files[rel]["sha256"]:
+                  raise SystemExit(f"checksum mismatch for {rel}")
+              checksum_lines.append(f"{digest}  {asset_name}")
+
+          manifest_dst = stage / "manifest.json"
+          shutil.copy2(manifest_path, manifest_dst)
+          manifest_digest = hashlib.file_digest(manifest_dst.open("rb"), "sha256").hexdigest()
+          checksum_lines.append(f"{manifest_digest}  manifest.json")
+
+          (stage / "SHA256SUMS").write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
+          print(f"staged {len(expected_binaries)} binaries, manifest.json, and SHA256SUMS")
+
+      - name: Verify staged SHA256SUMS
+        working-directory: release-assets
+        run: sha256sum -c SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            release-assets/* \
+            --verify-tag \
+            --title "Hybridbox ${GITHUB_REF_NAME}" \
+            --generate-notes

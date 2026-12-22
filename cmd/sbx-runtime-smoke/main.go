@@ -43,6 +43,7 @@ func main() {
 	result := map[string]any{"status": "running", "layer": "real-mac-vz", "sandbox_id": s.ID, "state_dir": *state, "trusted_lab": *trusted}
 	save := func() {
 		result["events"] = events
+		result["m2_timing_summary"] = summarizeEventTimings(s.Runtime, s.Environment.Arch, events)
 		if err := runtimeutil.AtomicJSON(*evidence, result); err != nil {
 			evidenceErr = err
 			cancel()

@@ -23,6 +23,26 @@ It records installed guest package versions and output SHA256. `build-kernel.sh`
 enables built-in virtio, ext4, FUSE and kernel IP setup. Package resolution at image
 build time is recorded, not claimed bit-reproducible; release only the hashed output.
 
+## Developer & AI agent toolchain base image
+
+`dev-toolchain.json` and `build-dev-toolchain.sh` define a read-only golden base
+image tailored for coding agents and developer workspaces on top of the same
+checksum-pinned Ubuntu 24.04 LTS cloud image in `manifest.json`. It pre-installs:
+
+- Core CLI utilities: `git`, `curl`, `jq`, `ripgrep`, `ca-certificates`, `openssh-server`, `fuse3`, `sudo`, `build-essential`, `pkg-config`
+- Language toolchains: Python 3.12 (Ubuntu 24.04 apt), Node.js 22 LTS (verified pinned tarball via `--node-tarball` + `--node-sha256`), and Go 1.27.2 (verified pinned tarball via `--go-tarball` + `--go-sha256`)
+- Pre-installed native `sbx-guest-helper` with recorded `/etc/hybridbox/guest-helper.sha256` to avoid first-boot upload overhead
+- Non-root user `sbx` (UID/GID `1000`), `/workspace` mount point (`nodev,nosuid`), and RAM-only `tmpfs` mounts for `/run/sbx-secrets` (`mode=0700`) and `/run/sbx-mounts`
+
+The builder also supports an optional pluggable hook under `images/cow/` (or
+supplied via `--cow-hook`) so overlayfs and read-only seed-drive early boot units
+can be layered cleanly without modifying this script. Inspect the deterministic
+build plan on any platform without root or KVM:
+
+```sh
+images/build-dev-toolchain.sh --dry-run --print-plan --arch amd64
+```
+
 Use `fetch.py firecracker-arm64 FILE.tgz` (or `firecracker-amd64`) to fetch the
 checksum-pinned Firecracker 1.17.0 release. Install its same-version Firecracker and
 jailer statically linked upstream binaries at
