@@ -55,8 +55,8 @@ flowchart LR
 | **Opt-in Edge STUN Discovery + Authenticated DERP Metering (M1)** | Rate-limited, anti-amplification RFC 5389 edge STUN assists P2P endpoint discovery, while grant-authorized WireGuard/tailcat sessions and `/verify`-authenticated DERP connections enforce access control and `PeerKey`-scoped relay byte accounting | [m1-multi-tenant-metering.md](docs/m1-multi-tenant-metering.md) |
 | **Multi-Tenant Organizations, Projects & Atomic Quotas (M1)** | Organizations, projects, `closed`/`oidc-domain`/`open` registration modes, RBAC (`owner`/`operator`/`viewer`), and single-writer transaction-atomic quota reservations across user/project/org | [m1-multi-tenant-metering.md](docs/m1-multi-tenant-metering.md) |
 | **Pure `int64` Authoritative Metering Ledger (M1)** | Append-only `metering_ledger` and `metering_balances` tracking exact integer resource units (`vcpu_seconds`, `memory_mib_seconds`, `relay_bytes`, `storage_mib_seconds`, `gpu_seconds`) with zero floating-point drift and strictly unit-only accounting | [m1-multi-tenant-metering.md](docs/m1-multi-tenant-metering.md) |
-| **CoW Disk & One-Way Warm Pool (M2 contract + runtime modules)** | Frozen protocol/control/CLI hooks for Linux read-only shared rootfs + bounded overlay delta + seed drive (optional XFS Reflink), macOS APFS `clonefile(2)`, and zero-tenant offline single-use Warm Pool; fail-closed (`unavailable`) until M2-A/M2-B runtime modules are integrated and configured | [m2-cow-warmpool-snapshots.md](docs/m2-cow-warmpool-snapshots.md) |
-| **Type A Cross-Platform Encrypted Snapshots (M2 contract + engine modules)** | Frozen Schema v3, Canonical File-Tree (`filetree-cdc-v1`), envelope encryption, and CLI/control hooks (`hbx snapshot`, `create --from-snapshot`); fail-closed (`501 snapshots_unavailable`) until M2-B snapshot engine is linked and `--snapshot-store-*` / `--snapshot-kek-path` are configured | [m2-cow-warmpool-snapshots.md](docs/m2-cow-warmpool-snapshots.md) |
+| **CoW Disk & One-Way Warm Pool (M2 contract + planned runtime modules)** | Frozen protocol/control/CLI hooks for Linux read-only shared rootfs + bounded overlay delta + seed drive (optional XFS Reflink), macOS APFS `clonefile(2)`, and zero-tenant offline single-use Warm Pool. Unwired baseline behavior: agent with no `--warm-pool-config` is a silent no-op (`nil`), unwired CLI hooks return local `command unavailable in this build`, and control warm-pool HTTP checks RBAC (`403`) then returns `501 warm_pool_unavailable` | [m2-cow-warmpool-snapshots.md](docs/m2-cow-warmpool-snapshots.md) |
+| **Type A Cross-Platform Encrypted Snapshots (M2 contract + planned engine modules)** | Frozen Schema v3, Canonical File-Tree (`filetree-cdc-v1`), `create --from-snapshot`, and control/CLI hooks. Unwired baseline behavior: snapshot HTTP routes return `501 snapshots_unavailable`, `create --from-snapshot` returns `400 snapshots_unavailable` at restore reservation, and `hbx snapshot` placeholder returns local `command unavailable in this build` until M2-B is integrated and configured | [m2-cow-warmpool-snapshots.md](docs/m2-cow-warmpool-snapshots.md) |
 
 ## Build
 
@@ -133,26 +133,22 @@ bin/hbx --config .sbx/client.json metering summary --scope project
 bin/hbx --config .sbx/client.json metering ledger --metric vcpu_seconds --limit 50
 ```
 
-### 4. Cross-Platform Encrypted Workspace Snapshots (`hbx snapshot`, M2)
+### 4. Cross-Platform Encrypted Workspace Snapshots (`hbx create --from-snapshot` + Planned M2-B `hbx snapshot` CLI)
 
-> **Activation boundary**: On builds containing only the frozen M2 contract hooks (without linked M2-A/M2-B implementation modules or server `--snapshot-store-*` / `--snapshot-kek-path` configuration), `hbx snapshot` and `sbx node warm-pool` fail closed (`unavailable` / `501`). Once M2-A/M2-B modules are integrated and configured, the locked CLI contract is:
+> **Activation & contract boundary**: `hbx create --from-snapshot` is already wired in the frozen contract CLI (`cmd/hbx/operations.go`) and fails closed at control restore reservation with `400 snapshots_unavailable` when no snapshot manager is linked. The `hbx snapshot ...` subcommands below represent the planned M2-B CLI interface; on contract-only builds without M2-B linked, `hbx snapshot` returns the local placeholder error `command unavailable in this build`, and direct HTTP calls to `/v1/snapshots*` return `501 snapshots_unavailable`.
 
 ```sh
-# Create a Type A encrypted snapshot of /workspace (excludes /run/sbx-secrets)
-bin/hbx --config .sbx/client.json snapshot create dev-box --name before-refactor --wait
+# Planned M2-B snapshot CLI (active once M2-B module is linked & configured):
+# bin/hbx --config .sbx/client.json snapshot create "$SANDBOX_ID" --name before-refactor --wait
+# bin/hbx --config .sbx/client.json snapshot list
+# bin/hbx --config .sbx/client.json snapshot get "$SNAPSHOT_ID"
+# bin/hbx --config .sbx/client.json snapshot delete "$SNAPSHOT_ID"
 
-# List and inspect snapshots in the active project
-bin/hbx --config .sbx/client.json snapshot list --sandbox dev-box
-bin/hbx --config .sbx/client.json snapshot get <snapshot-id>
-
-# Restore into a new sandbox (cross-platform Linux <-> macOS, amd64 <-> arm64)
+# Frozen-contract create flag for restoring into a new sandbox (requires active M2-B server):
 bin/hbx --config .sbx/client.json create dev-box-clone \
-  --node node-linux-01 --runtime linux-firecracker \
+  --node "$NODE_ID" --runtime linux-firecracker \
   --environment /path/to/env.json \
-  --from-snapshot <snapshot-id> --wait
-
-# Delete snapshot (triggers refcount decrement and grace-period GC)
-bin/hbx --config .sbx/client.json snapshot delete <snapshot-id>
+  --from-snapshot "$SNAPSHOT_ID" --wait
 ```
 
 ## Security Model & Transparent Boundaries

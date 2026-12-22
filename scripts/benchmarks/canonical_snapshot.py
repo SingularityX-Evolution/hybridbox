@@ -1,8 +1,9 @@
 """Shared canonical Type A workspace snapshot helpers matching Go protocol.SnapshotManifest.
 
-Implements exact field ordering, omitempty semantics, validation rules, and
-Go encoding/json.Marshal HTML escaping (<, >, &, U+2028, U+2029) from
-internal/protocol/snapshot.go:CanonicalTreeSHA256.
+Implements exact field ordering, omitempty semantics, validation rules (strict
+64-char lowercase hex SHA-256 without whitespace, Go int64 bounds for size and
+mod_time_ns), and Go encoding/json.Marshal HTML escaping (<, >, &, U+2028,
+U+2029) from internal/protocol/snapshot.go:CanonicalTreeSHA256.
 """
 
 from __future__ import annotations
@@ -10,18 +11,41 @@ from __future__ import annotations
 import hashlib
 import json
 import posixpath
+import re
 from typing import Any
 
 ALLOWED_ENTRY_TYPES = ("file", "dir", "symlink")
-FORBIDDEN_SNAPSHOT_PREFIXES = (
+ALLOWED_RUNTIME_ARCH_PAIRS = frozenset({
+    ("linux-firecracker", "amd64"),
+    ("linux-firecracker", "arm64"),
+    ("mac-vz", "arm64"),
+})
+REQUIRED_BIDIRECTIONAL_RESTORES = frozenset({
+    ("mac-vz", "arm64", "linux-firecracker", "amd64"),
+    ("linux-firecracker", "amd64", "mac-vz", "arm64"),
+})
+
+INT64_MIN = -(1 << 63)
+INT64_MAX = (1 << 63) - 1
+SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
+
+# Exact path component prefixes forbidden inside a /workspace snapshot if
+# leaked from guest runtime/system mounts (matched by path segments, NOT raw
+# string prefix, so normal workspace paths like data/report.txt or
+# run_notes/a.txt are allowed).
+FORBIDDEN_RELATIVE_COMPONENT_PREFIXES = (
+    ("run", "sbx-secrets"),
+    ("run", "sbx-mounts"),
+    ("etc", "hybridbox"),
+)
+
+# Guest mount origins outside /workspace that must never appear as an entry's
+# source_mount / mount_point metadata or included_mounts list.
+FORBIDDEN_EXTERNAL_MOUNT_ROOTS = (
     "/run/sbx-secrets",
-    "run/sbx-secrets",
     "/run/sbx-mounts",
-    "run/sbx-mounts",
     "/etc/hybridbox",
-    "etc/hybridbox",
-    "/data/",
-    "data/",
+    "/data",
 )
 
 
@@ -34,13 +58,12 @@ def is_strict_int(value: Any) -> bool:
 
 
 def is_valid_sha256(value: Any) -> bool:
-    if not isinstance(value, str) or len(value) != 64 or value != value.lower():
-        return False
-    try:
-        bytes.fromhex(value)
-    except ValueError:
-        return False
-    return True
+    """Strictly match 64 lowercase hexadecimal digits (rejects ASCII whitespace)."""
+    return isinstance(value, str) and bool(SHA256_RE.match(value))
+
+
+def is_valid_runtime_arch(runtime: Any, arch: Any) -> bool:
+    return (runtime, arch) in ALLOWED_RUNTIME_ARCH_PAIRS
 
 
 def is_valid_fs_path(rel_path: str) -> bool:
@@ -59,23 +82,33 @@ def is_valid_fs_path(rel_path: str) -> bool:
 
 
 def _go_path_clean(p: str) -> str:
-    """Match Go path.Clean for relative POSIX paths."""
     if p == "":
         return "."
     return posixpath.normpath(p)
 
 
 def _go_path_dir(p: str) -> str:
-    """Match Go path.Dir for relative POSIX paths."""
     d = posixpath.dirname(p)
     return d if d else "."
 
 
 def _go_path_join(a: str, b: str) -> str:
-    """Match Go path.Join for two path segments."""
     if a == "" and b == "":
         return ""
     return _go_path_clean(posixpath.join(a, b))
+
+
+def _is_forbidden_external_mount(mount_path: str) -> bool:
+    if not isinstance(mount_path, str) or not mount_path.startswith("/"):
+        return True
+    norm = posixpath.normpath(mount_path)
+    if norm == "/workspace":
+        return False
+    for root in FORBIDDEN_EXTERNAL_MOUNT_ROOTS:
+        if norm == root or norm.startswith(root + "/"):
+            return True
+    # Any mount outside /workspace is external to the Type A workspace snapshot.
+    return not norm.startswith("/workspace/")
 
 
 def go_json_marshal(obj: Any) -> bytes:
@@ -119,10 +152,10 @@ def normalize_snapshot_entries(
             raise ValueError(f"invalid relative workspace path: {rel!r}")
         if not is_strict_int(mode) or mode < 0 or (mode & ~0o1777) != 0:
             raise ValueError(f"invalid snapshot permissions for {rel!r}: {mode!r}")
-        if not is_strict_int(size) or size < 0:
-            raise ValueError(f"invalid snapshot size for {rel!r}: {size!r}")
-        if not is_strict_int(mod_time_ns):
-            raise ValueError(f"invalid snapshot mod_time_ns for {rel!r}: {mod_time_ns!r}")
+        if not is_strict_int(size) or size < 0 or size > INT64_MAX:
+            raise ValueError(f"invalid int64 snapshot size for {rel!r}: {size!r}")
+        if not is_strict_int(mod_time_ns) or mod_time_ns < INT64_MIN or mod_time_ns > INT64_MAX:
+            raise ValueError(f"invalid int64 snapshot mod_time_ns for {rel!r}: {mod_time_ns!r}")
         if not isinstance(entry_type, str) or entry_type not in ALLOWED_ENTRY_TYPES:
             raise ValueError(f"unsupported snapshot entry type for {rel!r}: {entry_type!r}")
         if link_target is None:
@@ -202,8 +235,15 @@ def check_workspace_hygiene(
     *,
     root_path: str = "/workspace",
     require_non_empty: bool = True,
+    included_mounts: list[str] | None = None,
 ) -> tuple[str, list[str]]:
-    """Validate canonical structure, non-emptiness, and forbidden secret/external paths."""
+    """Validate canonical structure, non-emptiness, and zero secret/external mount leaks.
+
+    Matches forbidden guest system prefixes strictly by path component tuple and
+    rejects external mount origins (such as /data/*, /run/sbx-secrets,
+    /run/sbx-mounts) without falsely rejecting legitimate workspace-relative
+    directories such as data/report.txt or run_notes/a.txt.
+    """
     errors: list[str] = []
     if root_path != "/workspace":
         errors.append(f"snapshot root_path must be /workspace, got {root_path!r}")
@@ -215,16 +255,27 @@ def check_workspace_hygiene(
         errors.append("workspace snapshot entries must be non-empty")
         return "", errors
 
+    if included_mounts is not None:
+        if not isinstance(included_mounts, list):
+            errors.append("included_mounts must be a list")
+        else:
+            for mnt in included_mounts:
+                if _is_forbidden_external_mount(mnt):
+                    errors.append(f"external mount leaked into snapshot: {mnt!r}")
+
     for entry in entries:
         if not isinstance(entry, dict):
             continue
         rel = entry.get("path")
         if isinstance(rel, str):
-            for forbidden in FORBIDDEN_SNAPSHOT_PREFIXES:
-                trimmed = forbidden.rstrip("/")
-                if rel == trimmed or rel.startswith(forbidden) or f"/{rel}".startswith(forbidden):
-                    errors.append(f"forbidden secret or external path leaked in manifest: {rel!r}")
+            parts = tuple(p for p in rel.lstrip("/").split("/") if p)
+            for forbidden_parts in FORBIDDEN_RELATIVE_COMPONENT_PREFIXES:
+                if parts[: len(forbidden_parts)] == forbidden_parts:
+                    errors.append(f"forbidden secret or runtime path leaked in manifest: {rel!r}")
                     break
+        source_mount = entry.get("source_mount")
+        if source_mount is not None and _is_forbidden_external_mount(source_mount):
+            errors.append(f"entry {rel!r} originates from external mount {source_mount!r}")
 
     digest = ""
     try:

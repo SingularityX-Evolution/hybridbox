@@ -3,8 +3,8 @@
 # dedicated native Linux image builder. No host packages are installed.
 #
 # Supports --dry-run / --print-plan / --verify-inputs on any host (no root or
-# KVM required) to emit a deterministic JSON build plan and exercise real
-# input checksum/ELF verification without modifying disk.
+# KVM required) to validate the recipe, emit a deterministic JSON build plan,
+# and exercise real input checksum/ELF verification without modifying disk.
 set -euo pipefail
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -48,6 +48,7 @@ Plan / dry-run / input-verification mode (no root or Linux builder required):
     [--node-tarball PATH --node-sha256 HEX] [--cow-hook PATH]
 
   images/build-dev-toolchain.sh --verify-inputs --arch amd64|arm64 \
+    [--recipe images/dev-toolchain.json] \
     --input INPUT.img --helper HELPER \
     --go-tarball PATH --go-sha256 HEX \
     --node-tarball PATH --node-sha256 HEX
@@ -136,21 +137,91 @@ if [ -n "$node_sha256" ] && ! printf '%s' "$node_sha256" | grep -Eq '^[0-9a-f]{6
   exit 2
 fi
 
-# Load all recipe-driven fields once so plan output and real execution share a
-# single source of truth (no Python assert; explicit error checking).
-eval "$(python3 - "$recipe" <<'PY'
-import json, pathlib, shlex, sys
+# Validate and load ALL recipe fields once BEFORE any mount, write, or plan
+# emission. Propagate parse/validation exit status explicitly (never swallow
+# errors inside eval).
+recipe_env=$(python3 - "$recipe" "$arch" <<'PY'
+import json, pathlib, posixpath, re, shlex, sys
 
-r = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+recipe_path, arch = sys.argv[1], sys.argv[2]
+
+def fail(msg):
+    sys.stderr.write(f"recipe validation failed: {msg}\n")
+    sys.exit(2)
+
+try:
+    r = json.loads(pathlib.Path(recipe_path).read_text(encoding="utf-8"))
+except Exception as exc:
+    fail(f"cannot parse recipe JSON: {exc}")
+
+if not isinstance(r, dict):
+    fail("recipe root must be a JSON object")
+
+supported_arches = r.get("supported_arches")
+if not isinstance(supported_arches, list) or arch not in supported_arches:
+    fail(f"architecture {arch!r} is not in recipe supported_arches {supported_arches!r}")
+
+FORBIDDEN_INSTALL_DIRS = {
+    "/", "/dev", "/proc", "/sys", "/usr", "/usr/local",
+    "/usr/local/bin", "/usr/local/lib", "/usr/local/sbin",
+    "/opt", "/etc", "/var", "/run", "/home", "/root", "/tmp",
+}
+SAFE_SEG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+def validate_install_dir(label, raw):
+    if not isinstance(raw, str) or not raw.startswith("/") or raw.endswith("/"):
+        fail(f"{label} must be a normalized absolute path without trailing slash: {raw!r}")
+    if any(ch.isspace() or ord(ch) < 32 for ch in raw):
+        fail(f"{label} contains whitespace or control characters: {raw!r}")
+    if posixpath.normpath(raw) != raw:
+        fail(f"{label} must not contain '..' or non-canonical segments: {raw!r}")
+    if raw in FORBIDDEN_INSTALL_DIRS:
+        fail(f"{label} cannot target system directory: {raw!r}")
+    parts = [p for p in raw.split("/") if p]
+    if any(p in (".", "..") or not SAFE_SEG_RE.match(p) for p in parts):
+        fail(f"{label} contains unsafe path components: {raw!r}")
+    # Restrict tool installation strictly to dedicated subdirectories under
+    # /usr/local/ (excluding /usr/local/bin|/lib|/sbin roots) or /opt/<tool>.
+    in_usr_local = raw.startswith("/usr/local/") and len(parts) >= 3
+    in_opt = raw.startswith("/opt/") and len(parts) >= 2
+    if not (in_usr_local or in_opt):
+        fail(f"{label} must reside in a dedicated subdirectory under /usr/local/ or /opt/: {raw!r}")
+    return raw
+
+def validate_binary_path(label, raw):
+    if not isinstance(raw, str) or not raw.startswith("/") or posixpath.normpath(raw) != raw:
+        fail(f"{label} must be a normalized absolute file path: {raw!r}")
+    if not (raw.startswith("/usr/local/bin/") or raw.startswith("/opt/")):
+        fail(f"{label} must reside under /usr/local/bin/ or /opt/: {raw!r}")
+    return raw
+
+try:
+    user = r["user"]
+    mounts = r["mounts"]
+    toolchains = r["toolchains"]
+    gh = r["guest_helper"]
+    jfs = r["juicefs"]
+    cow = r["cow_hook"]
+except KeyError as exc:
+    fail(f"missing required recipe section: {exc}")
+
+if mounts["rootfs"].get("fstype") != "ext4":
+    fail(f"unsupported rootfs fstype (only ext4 supported): {mounts['rootfs'].get('fstype')!r}")
+if mounts["workspace"].get("fstype") != "ext4":
+    fail(f"unsupported workspace fstype (only ext4 supported): {mounts['workspace'].get('fstype')!r}")
+if mounts["secrets_tmpfs"].get("fstype") != "tmpfs" or mounts["mounts_tmpfs"].get("fstype") != "tmpfs":
+    fail("secrets_tmpfs and mounts_tmpfs must use tmpfs")
+
+go_dir = validate_install_dir("toolchains.go.install_dir", toolchains["go"].get("install_dir"))
+node_dir = validate_install_dir("toolchains.node.install_dir", toolchains["node"].get("install_dir"))
+if go_dir == node_dir or go_dir.startswith(node_dir + "/") or node_dir.startswith(go_dir + "/"):
+    fail(f"toolchains.go.install_dir ({go_dir}) and toolchains.node.install_dir ({node_dir}) must not overlap")
+
+helper_install = validate_binary_path("guest_helper.install_path", gh.get("install_path"))
+juicefs_install = validate_binary_path("juicefs.install_path", jfs.get("install_path"))
 
 def emit(name, value):
     print(f"{name}={shlex.quote(str(value))}")
-
-user = r["user"]
-mounts = r["mounts"]
-toolchains = r["toolchains"]
-gh = r["guest_helper"]
-jfs = r["juicefs"]
 
 emit("RECIPE_ROOTFS_SIZE", f"{int(r['rootfs_size_gib'])}G")
 emit("RECIPE_USER_NAME", user["name"])
@@ -180,20 +251,21 @@ emit("RECIPE_MOUNTS_OPTS", mounts["mounts_tmpfs"]["options"])
 emit("RECIPE_APT_PACKAGES", " ".join(r["apt_packages"]))
 emit("RECIPE_PY_VERSION", toolchains["python"]["version"])
 emit("RECIPE_GO_VERSION", toolchains["go"]["version"])
-emit("RECIPE_GO_DIR", toolchains["go"]["install_dir"])
+emit("RECIPE_GO_DIR", go_dir)
 emit("RECIPE_GO_SYMLINKS", " ".join(toolchains["go"]["bin_symlinks"]))
 emit("RECIPE_NODE_MAJOR", int(toolchains["node"]["major"]))
-emit("RECIPE_NODE_DIR", toolchains["node"]["install_dir"])
+emit("RECIPE_NODE_DIR", node_dir)
 emit("RECIPE_NODE_SYMLINKS", " ".join(toolchains["node"]["bin_symlinks"]))
 
-emit("RECIPE_HELPER_PATH", gh["install_path"])
+emit("RECIPE_HELPER_PATH", helper_install)
 emit("RECIPE_HELPER_DIGEST_PATH", gh["digest_path"])
 emit("RECIPE_HELPER_MODE", gh["mode"])
-emit("RECIPE_JUICEFS_PATH", jfs["install_path"])
+emit("RECIPE_JUICEFS_PATH", juicefs_install)
 emit("RECIPE_JUICEFS_MODE", jfs["mode"])
-emit("RECIPE_COW_CANDIDATES", " ".join(r["cow_hook"]["default_candidates"]))
+emit("RECIPE_COW_CANDIDATES", " ".join(cow["default_candidates"]))
 PY
-)"
+)
+eval "$recipe_env"
 
 if [ -z "$rootfs_size" ]; then
   rootfs_size="$RECIPE_ROOTFS_SIZE"
@@ -302,10 +374,6 @@ import json, pathlib, sys
 recipe = json.loads(pathlib.Path(recipe_path).read_text(encoding="utf-8"))
 manifest = json.loads(pathlib.Path(manifest_path).read_text(encoding="utf-8"))
 
-if arch not in recipe.get("supported_arches", []):
-    sys.stderr.write(f"unsupported arch {arch} in recipe\n")
-    sys.exit(2)
-
 plan = {
     "mode": "dry-run",
     "recipe_id": recipe["id"],
@@ -359,14 +427,15 @@ plan = {
     },
     "output_dir": output_dir or "<required-for-build>",
     "steps": [
+        "validate_recipe_paths_and_fstypes",
         "verify_native_linux_root_and_host_arch",
         "verify_input_cloud_image_sha256",
         "verify_native_elf_guest_helper",
         "verify_pinned_go_and_node_tarballs",
         "fetch_pinned_juicefs_archive",
         "convert_qcow2_to_ext4_rootfs",
+        "install_go_and_node_toolchains_before_host_bind_mounts",
         "install_apt_packages_and_python312",
-        "install_go_and_node_toolchains",
         "configure_non_root_sbx_user_and_ssh",
         "configure_workspace_and_0711_tmpfs_secrets_mounts",
         "preinstall_verified_guest_helper_and_digest",
@@ -456,6 +525,36 @@ if remaining:
 PY
 }
 
+# Confirm that a target directory inside $stage/root does not traverse symlinks
+# outside $stage/root and does not already exist (no blind recursive rm -rf).
+prepare_fresh_guest_install_dir() {
+  local guest_rel_dir=$1
+  python3 - "$stage/root" "$guest_rel_dir" <<'PY'
+import os, pathlib, sys
+
+root = pathlib.Path(sys.argv[1]).resolve()
+rel = sys.argv[2].lstrip("/")
+cur = root
+for part in rel.split("/")[:-1]:
+    cur = cur / part
+    if cur.is_symlink():
+        sys.stderr.write(f"refusing symlink ancestor in guest rootfs: {cur}\n")
+        sys.exit(1)
+    if not cur.exists():
+        cur.mkdir(mode=0o755)
+    elif not cur.is_dir():
+        sys.stderr.write(f"non-directory ancestor in guest rootfs: {cur}\n")
+        sys.exit(1)
+target = root / rel
+if target.exists() or target.is_symlink():
+    sys.stderr.write(f"refusing to overwrite pre-existing guest install directory: {target}\n")
+    sys.exit(1)
+if not str(target.parent.resolve()).startswith(str(root) + os.sep):
+    sys.stderr.write(f"install directory escapes guest rootfs: {target}\n")
+    sys.exit(1)
+PY
+}
+
 # Strict teardown: never ignore umount errors and never rm -rf $stage while
 # any bind/proc/loop mount remains attached.
 unmount_stage() {
@@ -524,6 +623,62 @@ mkfs.ext4 -F "$out/rootfs.ext4"
 mount -o loop "$out/rootfs.ext4" "$stage/root"
 rsync -aHAX "$stage/source/" "$stage/root/"
 
+# Install verified Go and Node.js toolchains BEFORE bind-mounting host /dev or
+# /proc, unpacking into isolated staging subdirectories and moving into fresh,
+# non-preexisting validated install directories (zero recursive rm -rf on guest).
+prepare_fresh_guest_install_dir "$RECIPE_GO_DIR"
+mkdir "$stage/go-unpack"
+tar -C "$stage/go-unpack" -xzf "$go_tarball"
+python3 - "$stage/go-unpack" "${stage}/root${RECIPE_GO_DIR}" <<'PY'
+import pathlib, shutil, sys
+src_root = pathlib.Path(sys.argv[1])
+dst = pathlib.Path(sys.argv[2])
+children = list(src_root.iterdir())
+if len(children) == 1 and children[0].is_dir():
+    shutil.move(str(children[0]), str(dst))
+else:
+    dst.mkdir(mode=0o755)
+    for child in children:
+        shutil.move(str(child), str(dst / child.name))
+PY
+for bin in $RECIPE_GO_SYMLINKS; do
+  ln -sf "${RECIPE_GO_DIR}/bin/${bin}" "${stage}/root/usr/local/bin/${bin}"
+done
+
+prepare_fresh_guest_install_dir "$RECIPE_NODE_DIR"
+mkdir "$stage/node-unpack"
+tar -C "$stage/node-unpack" --strip-components=1 -xJf "$node_tarball"
+mv "$stage/node-unpack" "${stage}/root${RECIPE_NODE_DIR}"
+for bin in $RECIPE_NODE_SYMLINKS; do
+  ln -sf "${RECIPE_NODE_DIR}/bin/${bin}" "${stage}/root/usr/local/bin/${bin}"
+done
+
+cat > "$stage/root/etc/profile.d/sbx-toolchain.sh" <<PROFILE
+export PATH="${RECIPE_GO_DIR}/bin:${RECIPE_NODE_DIR}/bin:/usr/local/bin:\$PATH"
+PROFILE
+chmod 644 "$stage/root/etc/profile.d/sbx-toolchain.sh"
+
+# Pre-install verified sbx-guest-helper and record its SHA-256 digest.
+install -m "$RECIPE_HELPER_MODE" "$helper" "${stage}/root${RECIPE_HELPER_PATH}"
+helper_sha=$(sha256sum "$helper" | awk '{print $1}')
+install -d -m 755 "$stage/root/etc/hybridbox"
+printf '%s\n' "$helper_sha" > "${stage}/root${RECIPE_HELPER_DIGEST_PATH}"
+chmod 644 "${stage}/root${RECIPE_HELPER_DIGEST_PATH}"
+
+# Extract pinned JuiceFS binary.
+python3 - "$out/juicefs.tar.gz" "${stage}/root${RECIPE_JUICEFS_PATH}" "$RECIPE_JUICEFS_MODE" <<'PY'
+import pathlib, shutil, sys, tarfile
+with tarfile.open(sys.argv[1]) as archive:
+    member = next((m for m in archive.getmembers() if m.name in ("juicefs", "./juicefs") and m.isfile()), None)
+    if member is None:
+        sys.stderr.write("juicefs binary not found in pinned archive\n")
+        sys.exit(1)
+    path = pathlib.Path(sys.argv[2])
+    with archive.extractfile(member) as src, path.open("wb") as dst:
+        shutil.copyfileobj(src, dst)
+    path.chmod(int(sys.argv[3], 8))
+PY
+
 mount --rbind /dev "$stage/root/dev"
 mount --make-rslave "$stage/root/dev"
 mount -t proc proc "$stage/root/proc"
@@ -582,48 +737,6 @@ printf 'PasswordAuthentication no\nPermitRootLogin no\n' > /etc/ssh/sshd_config.
 apt-get clean
 rm -f /usr/sbin/policy-rc.d
 GUEST
-
-# Install verified Go toolchain to recipe install_dir.
-go_parent=$(dirname "$RECIPE_GO_DIR")
-rm -rf "${stage}/root${RECIPE_GO_DIR}"
-mkdir -p "${stage}/root${go_parent}"
-tar -C "${stage}/root${go_parent}" -xzf "$go_tarball"
-for bin in $RECIPE_GO_SYMLINKS; do
-  ln -sf "${RECIPE_GO_DIR}/bin/${bin}" "${stage}/root/usr/local/bin/${bin}"
-done
-
-# Install verified Node.js toolchain to recipe install_dir.
-rm -rf "${stage}/root${RECIPE_NODE_DIR}"
-mkdir -p "${stage}/root${RECIPE_NODE_DIR}"
-tar -C "${stage}/root${RECIPE_NODE_DIR}" --strip-components=1 -xJf "$node_tarball"
-for bin in $RECIPE_NODE_SYMLINKS; do
-  ln -sf "${RECIPE_NODE_DIR}/bin/${bin}" "${stage}/root/usr/local/bin/${bin}"
-done
-
-cat > "$stage/root/etc/profile.d/sbx-toolchain.sh" <<PROFILE
-export PATH="${RECIPE_GO_DIR}/bin:${RECIPE_NODE_DIR}/bin:/usr/local/bin:\$PATH"
-PROFILE
-chmod 644 "$stage/root/etc/profile.d/sbx-toolchain.sh"
-
-# Pre-install verified sbx-guest-helper and record its SHA-256 digest.
-install -m "$RECIPE_HELPER_MODE" "$helper" "${stage}/root${RECIPE_HELPER_PATH}"
-helper_sha=$(sha256sum "$helper" | awk '{print $1}')
-printf '%s\n' "$helper_sha" > "${stage}/root${RECIPE_HELPER_DIGEST_PATH}"
-chmod 644 "${stage}/root${RECIPE_HELPER_DIGEST_PATH}"
-
-# Extract pinned JuiceFS binary.
-python3 - "$out/juicefs.tar.gz" "${stage}/root${RECIPE_JUICEFS_PATH}" "$RECIPE_JUICEFS_MODE" <<'PY'
-import pathlib, shutil, sys, tarfile
-with tarfile.open(sys.argv[1]) as archive:
-    member = next((m for m in archive.getmembers() if m.name in ("juicefs", "./juicefs") and m.isfile()), None)
-    if member is None:
-        sys.stderr.write("juicefs binary not found in pinned archive\n")
-        sys.exit(1)
-    path = pathlib.Path(sys.argv[2])
-    with archive.extractfile(member) as src, path.open("wb") as dst:
-        shutil.copyfileobj(src, dst)
-    path.chmod(int(sys.argv[3], 8))
-PY
 
 cat > "$stage/root/etc/systemd/system/sbx-workspace.service" <<UNIT
 [Unit]

@@ -23,10 +23,13 @@ if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
 from canonical_snapshot import (
+    ALLOWED_RUNTIME_ARCH_PAIRS,
+    REQUIRED_BIDIRECTIONAL_RESTORES,
     canonical_tree_sha256,
     check_workspace_hygiene,
     is_strict_bool,
     is_strict_int,
+    is_valid_runtime_arch,
     is_valid_sha256,
 )
 
@@ -135,7 +138,6 @@ def evaluate_startup_comparison(
         if runtime == "linux-firecracker"
         else DOD_WARM_POOL_P95_MAX_MS
     )
-    # Evaluate all DoD gates strictly against unrounded floats.
     cow_gate_passed = raw_reduction_pct >= DOD_COW_REDUCTION_MIN_PCT
     warm_gate_passed = raw_warm_p95 < DOD_WARM_POOL_P95_MAX_MS
     warm_stretch_passed = raw_warm_p95 < warm_target_ms
@@ -159,12 +161,7 @@ def evaluate_startup_comparison(
 
 
 def extract_runtime_smoke_sample(smoke_evidence: dict[str, Any]) -> dict[str, Any]:
-    """Convert cmd/sbx-runtime-smoke JSON evidence into a validated hardware latency sample.
-
-    A single smoke run provides one create/restart sample and must be combined
-    with full-copy, CoW, Warm Pool, dedup, and bidirectional restore evidence
-    to assemble a complete hardware benchmark bundle.
-    """
+    """Convert cmd/sbx-runtime-smoke JSON evidence into a validated hardware latency sample."""
     if not isinstance(smoke_evidence, dict):
         raise ValueError("smoke evidence must be a JSON object")
     if smoke_evidence.get("status") != "passed":
@@ -174,8 +171,8 @@ def extract_runtime_smoke_sample(smoke_evidence: dict[str, Any]) -> dict[str, An
         raise ValueError("smoke evidence missing hardware m2_timing_summary")
     runtime = timing.get("runtime")
     arch = timing.get("arch")
-    if runtime not in VALID_RUNTIMES or arch not in VALID_ARCHES:
-        raise ValueError(f"invalid smoke runtime/arch: {runtime!r}/{arch!r}")
+    if not is_valid_runtime_arch(runtime, arch):
+        raise ValueError(f"invalid smoke runtime/arch pair: {runtime!r}/{arch!r}")
     phase_ms = timing.get("phase_ms")
     if not isinstance(phase_ms, dict) or "create" not in phase_ms:
         raise ValueError("smoke timing summary missing 'create' phase duration")
@@ -312,6 +309,8 @@ def run_simulated_snapshot_dedup(
         reused_chunk_count=len(reused_keys),
         new_chunk_count=len(new_keys),
         mutation_ratio_pct=(mutated_count / file_count) * 100.0,
+        mutation_numerator=mutated_count,
+        mutation_denominator=file_count,
         enforce_five_percent_band=False,
     )
 
@@ -327,8 +326,11 @@ def evaluate_snapshot_dedup(
     reused_chunk_count: int,
     new_chunk_count: int,
     mutation_ratio_pct: float,
+    mutation_numerator: int | None = None,
+    mutation_denominator: int | None = None,
     enforce_five_percent_band: bool = False,
 ) -> dict[str, Any]:
+    """Validate snapshot dedup telemetry consistency and evaluate unrounded DoD gates."""
     for name, val in (
         ("full_logical_bytes", full_logical_bytes),
         ("full_uploaded_bytes", full_uploaded_bytes),
@@ -347,21 +349,47 @@ def evaluate_snapshot_dedup(
     if math.isnan(raw_mutation) or math.isinf(raw_mutation) or raw_mutation < 0.0 or raw_mutation > 100.0:
         raise ValueError("mutation_ratio_pct must be in [0, 100]")
 
+    if mutation_numerator is not None or mutation_denominator is not None:
+        if not is_strict_int(mutation_numerator) or not is_strict_int(mutation_denominator):
+            raise ValueError("mutation_numerator and mutation_denominator must both be integers")
+        if mutation_denominator <= 0 or mutation_numerator < 0 or mutation_numerator > mutation_denominator:
+            raise ValueError("invalid mutation_numerator/mutation_denominator bounds")
+        computed_pct = (mutation_numerator / mutation_denominator) * 100.0
+        if abs(computed_pct - raw_mutation) > 0.05:
+            raise ValueError(
+                f"mutation_ratio_pct ({raw_mutation}) inconsistent with "
+                f"{mutation_numerator}/{mutation_denominator} ({computed_pct:.2f}%)"
+            )
+        raw_mutation = computed_pct
+    elif enforce_five_percent_band:
+        raise ValueError("hardware snapshot_dedup must include mutation_numerator and mutation_denominator")
+
     if full_logical_bytes <= 0 or incremental_logical_bytes <= 0:
         raise ValueError("logical bytes must be positive")
     if (
-        full_uploaded_bytes < 0
+        full_uploaded_bytes <= 0
         or full_chunk_count <= 0
         or incremental_uploaded_bytes < 0
         or incremental_reused_bytes < 0
         or reused_chunk_count < 0
         or new_chunk_count < 0
     ):
-        raise ValueError("snapshot counts and byte totals must be non-negative (full_chunk_count > 0)")
+        raise ValueError("snapshot counts and byte totals must be non-negative (full snapshot must be > 0)")
     if reused_chunk_count + new_chunk_count == 0:
         raise ValueError("incremental snapshot must reference at least one chunk")
     if incremental_uploaded_bytes + incremental_reused_bytes == 0:
         raise ValueError("incremental snapshot byte totals cannot both be zero")
+
+    # Enforce chunk-count vs byte-total consistency for each category (without
+    # assuming compressed stored bytes equal uncompressed logical bytes).
+    if (new_chunk_count == 0) != (incremental_uploaded_bytes == 0):
+        raise ValueError(
+            f"inconsistent new chunks ({new_chunk_count}) vs new uploaded bytes ({incremental_uploaded_bytes})"
+        )
+    if (reused_chunk_count == 0) != (incremental_reused_bytes == 0):
+        raise ValueError(
+            f"inconsistent reused chunks ({reused_chunk_count}) vs reused bytes ({incremental_reused_bytes})"
+        )
 
     # Unrounded threshold evaluation.
     raw_new_upload_ratio_pct = (incremental_uploaded_bytes / incremental_logical_bytes) * 100.0
@@ -376,6 +404,8 @@ def evaluate_snapshot_dedup(
 
     return {
         "mutation_ratio_pct": round(raw_mutation, 2),
+        "mutation_numerator": mutation_numerator,
+        "mutation_denominator": mutation_denominator,
         "full_snapshot": {
             "logical_bytes": full_logical_bytes,
             "uploaded_bytes": full_uploaded_bytes,
@@ -417,14 +447,13 @@ def verify_cross_arch_restore(
     """Compare source and restored canonical file trees across platforms/arches."""
     mismatches: list[str] = []
 
-    if source_runtime not in VALID_RUNTIMES or target_runtime not in VALID_RUNTIMES:
-        mismatches.append(f"invalid_runtime_pair:{source_runtime}->{target_runtime}")
-    elif require_cross_platform and source_runtime == target_runtime:
+    if not is_valid_runtime_arch(source_runtime, source_arch):
+        mismatches.append(f"invalid_source_platform:{source_runtime}/{source_arch}")
+    if not is_valid_runtime_arch(target_runtime, target_arch):
+        mismatches.append(f"invalid_target_platform:{target_runtime}/{target_arch}")
+    if require_cross_platform and source_runtime == target_runtime:
         mismatches.append(f"same_runtime_not_cross_platform:{source_runtime}")
-
-    if source_arch not in VALID_ARCHES or target_arch not in VALID_ARCHES:
-        mismatches.append(f"invalid_arch_pair:{source_arch}->{target_arch}")
-    elif require_cross_arch and source_arch == target_arch:
+    if require_cross_arch and source_arch == target_arch:
         mismatches.append(f"same_arch_not_cross_arch:{source_arch}")
 
     if not is_strict_bool(secrets_excluded):
@@ -535,12 +564,12 @@ def build_hardware_report(evidence: dict[str, Any]) -> dict[str, Any]:
             "hardware mode requires measurement_mode='hardware' and strict boolean is_hardware_measurement=true"
         )
     host_meta = evidence.get("host_metadata")
-    if (
-        not isinstance(host_meta, dict)
-        or host_meta.get("runtime") not in VALID_RUNTIMES
-        or host_meta.get("arch") not in VALID_ARCHES
+    if not isinstance(host_meta, dict) or not is_valid_runtime_arch(
+        host_meta.get("runtime"), host_meta.get("arch")
     ):
-        raise ValueError("hardware evidence must include host_metadata with valid runtime and arch")
+        raise ValueError(
+            f"hardware evidence host_metadata must use an allowed (runtime, arch) pair: {sorted(ALLOWED_RUNTIME_ARCH_PAIRS)}"
+        )
 
     startup_in = evidence.get("startup_samples_ms")
     if not isinstance(startup_in, dict):
@@ -565,6 +594,8 @@ def build_hardware_report(evidence: dict[str, Any]) -> dict[str, Any]:
         reused_chunk_count=dedup_in.get("reused_chunk_count"),
         new_chunk_count=dedup_in.get("new_chunk_count"),
         mutation_ratio_pct=dedup_in.get("mutation_ratio_pct"),
+        mutation_numerator=dedup_in.get("mutation_numerator"),
+        mutation_denominator=dedup_in.get("mutation_denominator"),
         enforce_five_percent_band=True,
     )
 
@@ -601,11 +632,9 @@ def build_hardware_report(evidence: dict[str, Any]) -> dict[str, Any]:
                 res["target"]["arch"],
             ))
 
-    required_directions = {
-        ("mac-vz", "arm64", "linux-firecracker", "amd64"),
-        ("linux-firecracker", "amd64", "mac-vz", "arm64"),
-    }
-    bidirectional_passed = all(r["passed"] for r in restore_results) and required_directions.issubset(directions_seen)
+    bidirectional_passed = all(r["passed"] for r in restore_results) and REQUIRED_BIDIRECTIONAL_RESTORES.issubset(
+        directions_seen
+    )
 
     all_passed = bool(startup["passed"] and dedup["passed"] and bidirectional_passed)
     return {
@@ -679,7 +708,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         "",
         "## 2. Type A Snapshot Deduplication (Full vs 5%-Modified Incremental)",
         "",
-        f"- Mutation ratio: **{dedup['mutation_ratio_pct']}%**",
+        f"- Mutation ratio: **{dedup['mutation_ratio_pct']}%** "
+        f"(`{dedup['mutation_numerator']}/{dedup['mutation_denominator']}`)",
         f"- Full snapshot: `{dedup['full_snapshot']['logical_bytes']}` logical bytes, "
         f"`{dedup['full_snapshot']['uploaded_bytes']}` uploaded bytes, "
         f"`{dedup['full_snapshot']['chunk_count']}` chunks",

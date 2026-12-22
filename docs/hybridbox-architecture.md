@@ -1,6 +1,6 @@
 # Hybridbox 架构
 
-Hybridbox 由统一控制面、授权传输层（可选边缘 STUN 发现 + 认证 DERP 中继）、跨平台纯客户端 `hbx`、运维全功能 `sbx` 与计算节点 Agent 组成。控制面维护多租户组织/项目、权限、原子配额、纯 `int64` 计量账本、Schema v3 快照目录与异步操作日志；节点 Agent 维护隔离运行时（Apple Silicon Lima/VZ 与 Linux Firecracker/KVM）、来宾连接与工作盘，并通过可插拔 M2 钩子接入 CoW 磁盘、单向预热池与 Type A 加密快照模块（未集成或未配置时默认 Fail-Closed 返回 `unavailable`）。
+Hybridbox 由统一控制面、授权传输层（可选边缘 STUN 发现 + 认证 DERP 中继）、跨平台纯客户端 `hbx`、运维全功能 `sbx` 与计算节点 Agent 组成。控制面维护多租户组织/项目、权限、原子配额、纯 `int64` 计量账本、Schema v3 快照目录与异步操作日志；节点 Agent 维护隔离运行时（Apple Silicon Lima/VZ 与 Linux Firecracker/KVM）、来宾连接与工作盘，并通过可插拔 M2 钩子接入 CoW 磁盘、单向预热池与 Type A 加密快照模块（未接线时：Agent 未配置预热池默认静默返回 `nil`，占位 CLI 返回本地错误，控制面快照/预热池路由在 RBAC 校验后返回 `501`，带 `--from-snapshot` 创建返回 `400 snapshots_unavailable`）。
 
 ```mermaid
 flowchart TB
@@ -26,7 +26,7 @@ flowchart TB
 
 1. [CLI](../cmd/sbx/README.md) 或纯客户端 `hbx` 提交目标项目、节点、镜像、资源规格、可选网络出口模式、可选 `--from-snapshot` 与幂等键。控制面在单写者事务内核对身份、项目成员角色、镜像白名单、出口策略与原子配额。
 2. [生命周期处理](../internal/control/lifecycle.go) 记录请求摘要、实例与异步操作；同一幂等键携带不同参数会被拒绝。
-3. [节点](../internal/agent) 保存意图；当节点启用 M2 预热池/CoW/快照模块时，优先尝试从单向预热池认领空白 VM，未命中则走 CoW 磁盘冷启动，并按短期预签名票据解密验签还原 `/workspace`（未启用 M2 快照模块时带 `--from-snapshot` 的创建请求由控制面 Fail-Closed 拒绝）。就绪要求运行时、来宾身份、工作盘与必需挂载均正常。
+3. [节点](../internal/agent) 保存意图；当节点启用 M2 预热池/CoW/快照模块时，优先尝试从单向预热池认领空白 VM，未命中则走 CoW 磁盘冷启动，并按短期预签名票据解密验签还原 `/workspace`（未接线 M2 快照管理器时，带 `--from-snapshot` 的创建请求由控制面恢复预留阶段返回 `400 snapshots_unavailable`）。就绪要求运行时、来宾身份、工作盘与必需挂载均正常。
 4. 控制面根据操作 ID、修订号与 generation 合并观测结果，仅在实例确认 `running + ready` 后开启纯 `int64` 资源计量窗。客户端轮询操作终态，避免在回包丢失后重复创建。
 
 ## 连接、出口与数据边界

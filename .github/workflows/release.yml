@@ -16,8 +16,18 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
+      - name: Validate strict SemVer release tag
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if ! printf '%s' "$RELEASE_TAG" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'; then
+            echo "refusing non-SemVer tag: $RELEASE_TAG" >&2
+            exit 1
+          fi
+
       # Official GitHub Actions match .github/workflows/ci.yml major tags.
-      # Pin to full 40-char commit SHAs when promoting to hardened release policies.
+      # Maintainers should pin these to verified 40-char upstream commit SHAs
+      # when promoting to hardened production release policies.
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -103,18 +113,67 @@ jobs:
         working-directory: release-assets
         run: sha256sum -c SHA256SUMS
 
-      - name: Publish or update GitHub Release (idempotent)
+      - name: Publish or update GitHub Release (idempotent, distinguishing 404 from API errors)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          REPO_SLUG: ${{ github.repository }}
         run: |
-          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" \
+          set +e
+          api_err=$(gh api "repos/${REPO_SLUG}/releases/tags/${RELEASE_TAG}" --silent 2>&1)
+          api_rc=$?
+          set -e
+          if [ "$api_rc" -eq 0 ]; then
+            gh release upload "${RELEASE_TAG}" \
               release-assets/* \
               --clobber
-          else
-            gh release create "${GITHUB_REF_NAME}" \
+          elif printf '%s' "$api_err" | grep -Eq 'HTTP 404|Not Found'; then
+            gh release create "${RELEASE_TAG}" \
               release-assets/* \
               --verify-tag \
-              --title "Hybridbox ${GITHUB_REF_NAME}" \
+              --title "Hybridbox ${RELEASE_TAG}" \
               --generate-notes
+          else
+            echo "GitHub Releases lookup failed (refusing to create blindly): $api_err" >&2
+            exit 1
           fi
+
+      - name: Verify remote GitHub Release asset consistency
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        shell: python
+        run: |
+          import json
+          import os
+          import pathlib
+          import subprocess
+
+          tag = os.environ["RELEASE_TAG"]
+          stage = pathlib.Path("release-assets")
+          expected = {p.name: p.stat().st_size for p in sorted(stage.iterdir()) if p.is_file()}
+          if len(expected) != 17:
+              raise SystemExit(f"expected 17 local staged assets, found {len(expected)}")
+
+          proc = subprocess.run(
+              ["gh", "release", "view", tag, "--json", "assets"],
+              capture_output=True,
+              text=True,
+              encoding="utf-8",
+              check=True,
+          )
+          remote_assets = {
+              a["name"]: int(a["size"])
+              for a in json.loads(proc.stdout).get("assets", [])
+          }
+          missing = sorted(set(expected) - set(remote_assets))
+          size_mismatches = [
+              f"{name}: local={expected[name]} remote={remote_assets[name]}"
+              for name in sorted(set(expected) & set(remote_assets))
+              if remote_assets[name] != expected[name]
+          ]
+          if missing or size_mismatches:
+              raise SystemExit(
+                  f"remote release asset verification failed: missing={missing}, size_mismatches={size_mismatches}"
+              )
+          print(f"verified {len(expected)} remote release assets match local sizes for {tag}")
