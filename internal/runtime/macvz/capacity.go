@@ -23,6 +23,9 @@ var ErrCapacityBusy = errors.New("runtime operation in progress")
 // Capacity reads only this installation's records and dedicated Lima home.
 // The same runtime lock protects this snapshot and create/start admission.
 func (a *Adapter) Capacity(ctx context.Context) (protocol.NodeCapacity, error) {
+	return a.capacity(ctx, true)
+}
+func (a *Adapter) capacity(ctx context.Context, tenant bool) (protocol.NodeCapacity, error) {
 	if err := ctx.Err(); err != nil {
 		return protocol.NodeCapacity{}, err
 	}
@@ -38,10 +41,13 @@ func (a *Adapter) Capacity(ctx context.Context) (protocol.NodeCapacity, error) {
 		return protocol.NodeCapacity{}, ErrCapacityBusy
 	}
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
-	return a.capacityLocked(ctx, "")
+	return a.measureCapacity(ctx, "", tenant)
 }
 
 func (a *Adapter) capacityLocked(ctx context.Context, exclude string) (protocol.NodeCapacity, error) {
+	return a.measureCapacity(ctx, exclude, false)
+}
+func (a *Adapter) measureCapacity(ctx context.Context, exclude string, tenant bool) (protocol.NodeCapacity, error) {
 	c, err := runtimeutil.HostCapacity(a.cfg.StateDir)
 	if err != nil {
 		return c, err
@@ -107,6 +113,7 @@ func (a *Adapter) capacityLocked(ctx context.Context, exclude string) (protocol.
 	}
 	known := map[string]bool{}
 	retained := map[string]bool{}
+	var shared int64
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return c, err
@@ -120,11 +127,21 @@ func (a *Adapter) capacityLocked(ctx context.Context, exclude string) (protocol.
 			if _, diskErr := os.Stat(filepath.Join(a.home(), "_disks", r.Disk)); diskErr == nil {
 				retained[r.Disk] = true
 				c.CommittedDiskBytes += int64(r.Sandbox.Resources.DiskGiB) * gib
+				if r.SourceLabel != "" {
+					shared += int64(r.Sandbox.Resources.DiskGiB) * gib
+				}
 			} else if !errors.Is(diskErr, os.ErrNotExist) {
 				return c, diskErr
 			}
 		}
-		if r.Deleted || r.Sandbox.ID == exclude {
+		if r.Deleted {
+			continue
+		}
+		if r.SourceLabel != "" && !r.ClonePending {
+			shared += 5 * gib
+			c.CommittedDiskBytes += 5 * gib
+		}
+		if r.Sandbox.ID == exclude || tenant && r.Blank {
 			continue
 		}
 		switch {
@@ -153,6 +170,12 @@ func (a *Adapter) capacityLocked(ctx context.Context, exclude string) (protocol.
 		if !known[name] {
 			return c, errors.New("unregistered VM exists in managed Lima directory")
 		}
+	}
+	// APFS st_blocks can include shared extents, including the template.
+	// Never credit those bytes against a clone's future private writes.
+	if shared > 0 {
+		// The existing sparse charge may already cover part of this amount.
+		c.ReservedDiskBytes += max(0, shared-max(0, c.CommittedDiskBytes-c.ManagedDiskBytes))
 	}
 	return c, nil
 }

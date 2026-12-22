@@ -123,14 +123,20 @@ func (h *Helper) bootCalls(r fcRecord) []bootCall {
 		console = "console=ttyAMA0 reboot=k panic=1"
 	}
 	args := console + " root=/dev/vda rw ip=172.30.0.2::172.30.0.1:255.255.255.252:sbx:eth0:off"
+	if r.overlay() {
+		args = strings.Replace(args, "/dev/vda rw", "/dev/vda ro init=/sbin/hybridbox-init", 1)
+		if r.Origin == "" {
+			args += " hybridbox.seed=" + r.SeedSHA
+		}
+	}
 	disk, network := h.Config.rates()
 	drive := func(name string) bootCall {
 		return bootCall{"/drives/" + name, map[string]any{
 			"drive_id": name, "path_on_host": "/" + name + ".ext4", "is_root_device": name == "rootfs",
-			"is_read_only": false, "rate_limiter": disk.limiter(),
+			"is_read_only": name == "rootfs" && r.overlay(), "rate_limiter": disk.limiter(),
 		}}
 	}
-	return []bootCall{
+	calls := []bootCall{
 		{"/machine-config", map[string]any{"vcpu_count": r.Sandbox.Resources.VCPU, "mem_size_mib": r.Sandbox.Resources.MemoryMiB}},
 		{"/boot-source", map[string]any{"kernel_image_path": "/vmlinux", "boot_args": args}},
 		drive("rootfs"), drive("workspace"),
@@ -139,6 +145,18 @@ func (h *Helper) bootCalls(r fcRecord) []bootCall {
 			"rx_rate_limiter": network.limiter(), "tx_rate_limiter": network.limiter(),
 		}},
 	}
+	if r.overlay() {
+		if r.Origin == "" {
+			seed := drive("seed")
+			seed.body["path_on_host"] = "/seed.img"
+			seed.body["is_read_only"] = true
+			calls = append(calls, seed)
+		}
+		overlay := drive("overlay")
+		overlay.body["path_on_host"] = "/rootfs-delta.ext4"
+		calls = append(calls, overlay)
+	}
+	return calls
 }
 
 func cgroupLimits(r protocol.Resources) []string {

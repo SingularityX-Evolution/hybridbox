@@ -16,11 +16,14 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/hoststorage"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
+	"github.com/SingularityX-Evolution/hybridbox/internal/warmpool"
 )
 
 type Config struct {
@@ -36,16 +39,22 @@ type Config struct {
 	Runner         runtimeutil.Runner
 }
 type Adapter struct {
-	cfg Config
-	run runtimeutil.Runner
+	pool     warmpool.Manager
+	cow      atomic.Value
+	goldenMu sync.Mutex
+	cfg      Config
+	run      runtimeutil.Runner
 }
 type record struct {
-	Sandbox          protocol.Sandbox
-	Name, Disk, Dir  string
-	Port             int
-	Deleted, Unclean bool
-	HelperSHA256     string
-	HostMounts       []hoststorage.Mount `json:"host_mounts,omitempty"`
+	Blank, Builder      bool
+	Origin, SourceLabel string
+	ClonePending        bool
+	Sandbox             protocol.Sandbox
+	Name, Disk, Dir     string
+	Port                int
+	Deleted, Unclean    bool
+	HelperSHA256        string
+	HostMounts          []hoststorage.Mount `json:"host_mounts,omitempty"`
 	// Allocation survives an interrupted create/start, including a transient
 	// Lima Stopped observation while its host agent is still starting.
 	Allocation *allocationReservation `json:",omitempty"`
@@ -66,7 +75,7 @@ func New(c Config) *Adapter {
 	if r == nil {
 		r = runtimeutil.ExecRunner{}
 	}
-	return &Adapter{c, r}
+	return &Adapter{cfg: c, run: r}
 }
 func (a *Adapter) home() string { return filepath.Join(a.cfg.StateDir, "lima") }
 func (a *Adapter) env() []string {
@@ -139,7 +148,7 @@ func (a *Adapter) read(id string) (record, error) {
 	if e != nil {
 		return r, e
 	}
-	if r.Sandbox.ID != id || r.Name != runtimeutil.ShortID("s", id) || r.Dir != filepath.Dir(a.recPath(id)) {
+	if r.Sandbox.ID != id || r.Name != runtimeutil.ShortID("s", r.machineID()) || r.Origin != "" && (!protocol.ValidID(r.Origin) || r.Disk != runtimeutil.ShortID("w", r.Origin)) || r.Dir != filepath.Dir(a.recPath(id)) {
 		return r, errors.New("sandbox ownership mismatch")
 	}
 	if r.Allocation != nil && (r.Allocation.DiskBytes < gib || r.Allocation.DiskBytes > allocationDiskBytes(r.Sandbox, true)) {
@@ -183,6 +192,17 @@ func (a *Adapter) validate(ctx context.Context, s protocol.Sandbox) error {
 	return nil
 }
 func (a *Adapter) Create(ctx context.Context, s protocol.Sandbox) (protocol.RuntimeState, error) {
+	resume, err := a.pool.Yield(ctx, s)
+	if err != nil {
+		return protocol.RuntimeState{}, err
+	}
+	defer resume()
+	if err = a.ensureGolden(ctx, s); err != nil {
+		return protocol.RuntimeState{}, err
+	}
+	return a.create(ctx, s, false, false)
+}
+func (a *Adapter) create(ctx context.Context, s protocol.Sandbox, blank, builder bool) (protocol.RuntimeState, error) {
 	if err := a.checkLocalStop(s.ID, true); err != nil {
 		return protocol.RuntimeState{}, err
 	}
@@ -202,7 +222,7 @@ func (a *Adapter) Create(ctx context.Context, s protocol.Sandbox) (protocol.Runt
 		return protocol.RuntimeState{}, e
 	}
 	if old, e := a.read(s.ID); e == nil {
-		if old.Deleted {
+		if old.Deleted || blank || old.Blank {
 			return protocol.RuntimeState{}, errors.New("deleted sandbox ID cannot be reused")
 		}
 		if !runtimeutil.SameMachine(old.Sandbox, s) {
@@ -256,7 +276,22 @@ func (a *Adapter) Create(ctx context.Context, s protocol.Sandbox) (protocol.Runt
 	if e != nil {
 		return protocol.RuntimeState{}, e
 	}
-	r := record{HostMounts: hostMounts, Sandbox: s, Name: runtimeutil.ShortID("s", s.ID), Disk: runtimeutil.ShortID("w", s.WorkDiskID), Dir: filepath.Dir(a.recPath(s.ID)), Port: port, HelperSHA256: helper.SHA256}
+	r := record{Blank: blank, Builder: builder, HostMounts: hostMounts, Sandbox: s, Name: runtimeutil.ShortID("s", s.ID), Disk: runtimeutil.ShortID("w", s.WorkDiskID), Dir: filepath.Dir(a.recPath(s.ID)), Port: port, HelperSHA256: helper.SHA256}
+	if blank && len(hostMounts) > 0 {
+		return protocol.RuntimeState{}, errors.New("blank may not use host storage")
+	}
+	if _, err := os.Lstat(filepath.Join(a.home(), "_disks", r.Disk)); errors.Is(err, os.ErrNotExist) {
+		if !builder && a.cow.Load() == protocol.CoWModeReflink && len(s.Mounts) == 0 && !s.TrustedLab {
+			g, err := a.golden(a.goldenKey(s, helper.SHA256))
+			if err != nil {
+				return protocol.RuntimeState{}, err
+			}
+			r.SourceLabel = g.Label
+			r.ClonePending = true
+		}
+	} else if err != nil || blank {
+		return protocol.RuntimeState{}, errors.New("workspace unavailable")
+	}
 	r.Allocation = &allocationReservation{DiskBytes: allocationDiskBytes(s, true)}
 	if len(filepath.Join(a.home(), r.Name, "ha.sock")) > 100 {
 		return protocol.RuntimeState{}, errors.New("LIMA_HOME path too long for Unix sockets; choose shorter runtime StateDir")
@@ -270,6 +305,11 @@ func (a *Adapter) Create(ctx context.Context, s protocol.Sandbox) (protocol.Runt
 	return a.start(ctx, r, helper)
 }
 func (a *Adapter) Start(ctx context.Context, s protocol.Sandbox) (protocol.RuntimeState, error) {
+	resume, err := a.pool.Yield(ctx, s)
+	if err != nil {
+		return protocol.RuntimeState{}, err
+	}
+	defer resume()
 	if err := a.checkLocalStop(s.ID, true); err != nil {
 		return protocol.RuntimeState{}, err
 	}
@@ -285,7 +325,7 @@ func (a *Adapter) Start(ctx context.Context, s protocol.Sandbox) (protocol.Runti
 	if e != nil {
 		return protocol.RuntimeState{}, e
 	}
-	if !runtimeutil.SameMachine(r.Sandbox, s) {
+	if r.Blank || !runtimeutil.SameMachine(r.Sandbox, s) {
 		return protocol.RuntimeState{}, errors.New("machine definition cannot change on restart")
 	}
 	if _, e = a.checkHostRecipe(r, s); e != nil {
@@ -306,6 +346,13 @@ func (a *Adapter) Start(ctx context.Context, s protocol.Sandbox) (protocol.Runti
 // The persisted record supplies the Lima configuration on the next boot.
 // Updating only this record keeps the stopped VM and both disks intact.
 func (a *Adapter) ResizeStopped(ctx context.Context, original protocol.Sandbox, target protocol.VMSizing, recoveryOnly bool) (protocol.RuntimeState, error) {
+	request := original
+	request.Resources = target.Apply(request.Resources)
+	resume, err := a.pool.Yield(ctx, request)
+	if err != nil {
+		return protocol.RuntimeState{}, err
+	}
+	defer resume()
 	unlock, err := a.begin()
 	if err != nil {
 		return protocol.RuntimeState{}, err
@@ -348,8 +395,8 @@ func (a *Adapter) ResizeStopped(ctx context.Context, original protocol.Sandbox, 
 	if err != nil || !system.Mode().IsRegular() {
 		return state, fmt.Errorf("%w: existing system disk is unavailable", protocol.ErrResizeRejected)
 	}
-	work, err := os.Stat(filepath.Join(a.home(), "_disks", runtimeutil.ShortID("w", original.WorkDiskID), "datadisk"))
-	if r.Disk != runtimeutil.ShortID("w", original.WorkDiskID) || err != nil || !work.Mode().IsRegular() {
+	work, err := os.Stat(filepath.Join(a.home(), "_disks", r.Disk, "datadisk"))
+	if r.Disk != runtimeutil.ShortID("w", r.diskID()) || err != nil || !work.Mode().IsRegular() {
 		return state, fmt.Errorf("%w: existing work disk is unavailable", protocol.ErrResizeRejected)
 	}
 	if err = target.Validate(sized.Runtime); err == nil {
@@ -385,7 +432,7 @@ func (a *Adapter) start(ctx context.Context, r record, helper runtimeutil.GuestH
 	if _, err := a.checkHostRecipe(r, r.Sandbox); err != nil {
 		return protocol.RuntimeState{}, err
 	}
-	if len(r.HostMounts) > 0 {
+	if len(r.HostMounts) > 0 || r.Blank || r.Origin != "" || r.SourceLabel != "" {
 		if err := a.rejectHostOverrides(); err != nil {
 			return protocol.RuntimeState{}, err
 		}
@@ -418,7 +465,11 @@ func (a *Adapter) start(ctx context.Context, r record, helper runtimeutil.GuestH
 	}
 	diskPath := filepath.Join(a.home(), "_disks", r.Disk)
 	if _, e = os.Stat(diskPath); errors.Is(e, os.ErrNotExist) {
-		if _, e = a.lima(ctx, "disk", "create", r.Disk, "--size", fmt.Sprintf("%dGiB", r.Sandbox.Resources.DiskGiB), "--format", "raw"); e != nil {
+		if r.ClonePending {
+			if e = os.MkdirAll(diskPath, 0700); e != nil {
+				return protocol.RuntimeState{}, e
+			}
+		} else if _, e = a.lima(ctx, "disk", "create", r.Disk, "--size", fmt.Sprintf("%dGiB", r.Sandbox.Resources.DiskGiB), "--format", "raw"); e != nil {
 			return protocol.RuntimeState{}, e
 		}
 	}
@@ -431,6 +482,19 @@ func (a *Adapter) start(ctx context.Context, r record, helper runtimeutil.GuestH
 		return protocol.RuntimeState{}, e
 	}
 	if _, e = os.Stat(filepath.Join(a.home(), r.Name, "lima.yaml")); errors.Is(e, os.ErrNotExist) {
+		if r.ClonePending {
+			// Register only the stopped machine first. Lima must not create or
+			// format a workspace before both template clones are in place.
+			var initial map[string]any
+			if e = json.Unmarshal(template, &initial); e != nil {
+				return protocol.RuntimeState{}, e
+			}
+			delete(initial, "additionalDisks")
+			path = filepath.Join(r.Dir, "initial.yaml")
+			if e = runtimeutil.AtomicJSON(path, initial); e != nil {
+				return protocol.RuntimeState{}, e
+			}
+		}
 		if _, e = a.lima(ctx, "create", "--name", r.Name, path); e != nil {
 			return protocol.RuntimeState{}, e
 		}
@@ -441,6 +505,21 @@ func (a *Adapter) start(ctx context.Context, r record, helper runtimeutil.GuestH
 			return state, errors.New("cannot update runtime configuration unless observed stopped")
 		}
 		if e = runtimeutil.AtomicWrite(filepath.Join(a.home(), r.Name, "lima.yaml"), template, 0600); e != nil {
+			return protocol.RuntimeState{}, e
+		}
+	}
+	if r.ClonePending {
+		if e = a.stopped(ctx, r); e != nil {
+			return protocol.RuntimeState{}, e
+		}
+		if e = runtimeutil.AtomicWrite(filepath.Join(a.home(), r.Name, "lima.yaml"), template, 0600); e != nil {
+			return protocol.RuntimeState{}, e
+		}
+		if e = a.cloneGolden(ctx, r); e != nil {
+			return protocol.RuntimeState{}, e
+		}
+		r.ClonePending = false
+		if e = a.write(r); e != nil {
 			return protocol.RuntimeState{}, e
 		}
 	}
@@ -468,7 +547,14 @@ func (a *Adapter) start(ctx context.Context, r record, helper runtimeutil.GuestH
 	if e != nil {
 		return protocol.RuntimeState{ID: r.Sandbox.ID, State: "unknown", Reason: "start failed; reconcile before retry"}, e
 	}
-	if e = runtimeutil.InstallGuestHelper(ctx, a.run, a.endpoint(r), helper); e != nil {
+	if r.SourceLabel != "" {
+		out, err := a.ssh(ctx, r, nil, runtimeutil.HelperDigestCommand)
+		if err != nil || runtimeutil.CheckHelperDigest(out, helper.SHA256) != nil {
+			if e = runtimeutil.InstallGuestHelper(ctx, a.run, a.endpoint(r), helper); e != nil {
+				return protocol.RuntimeState{}, e
+			}
+		}
+	} else if e = runtimeutil.InstallGuestHelper(ctx, a.run, a.endpoint(r), helper); e != nil {
 		return protocol.RuntimeState{}, e
 	}
 	r.Unclean = false
@@ -492,6 +578,9 @@ func (a *Adapter) clearAllocation(r *record) error {
 	return a.write(*r)
 }
 func (a *Adapter) ensureKeys(ctx context.Context, r record) error {
+	if r.Origin != "" {
+		return nil
+	}
 	for _, key := range []string{"host_key", "user_key"} {
 		path := filepath.Join(r.Dir, key)
 		if _, e := os.Stat(path); errors.Is(e, os.ErrNotExist) {
@@ -515,7 +604,7 @@ func (a *Adapter) ensureKeys(ctx context.Context, r record) error {
 }
 func (a *Adapter) template(r record) ([]byte, error) {
 	host, e := os.ReadFile(filepath.Join(r.Dir, "host_key"))
-	if e != nil {
+	if e != nil && r.Origin == "" {
 		return nil, e
 	}
 	pub, e := os.ReadFile(filepath.Join(r.Dir, "user_key.pub"))
@@ -562,12 +651,34 @@ printf '%%s\n' '%s' > /etc/hybridbox/sandbox-id
 printf '%%s\n' '%s' > /etc/hybridbox/environment-id
 systemctl reload ssh.service
 `, base64.StdEncoding.EncodeToString(host), base64.StdEncoding.EncodeToString(pub), int64(r.Sandbox.Resources.DiskGiB)<<30, r.Disk, r.Disk, r.Sandbox.ID, r.Sandbox.Environment.ID)
+	if r.Blank {
+		script = strings.Replace(script, ">> /home/sbx/.ssh/authorized_keys", "> /home/sbx/.ssh/authorized_keys", 1)
+		script = strings.Replace(script, fmt.Sprintf("printf '%%s\\n' '%s' > /etc/hybridbox/sandbox-id", r.Sandbox.ID), "test ! -e /etc/hybridbox/sandbox-id\nchown sbx:sbx /workspace\ntouch /run/hybridbox-blank", 1)
+	}
+	if r.Origin != "" {
+		// The new host key only exists inside the claimed guest.
+		script = "#!/bin/sh\nset -eu\ntest -s /etc/ssh/ssh_host_ed25519_key\n" + script[strings.Index(script, "mkdir -p /workspace"):]
+	}
+	if r.SourceLabel != "" {
+		if !protocol.ValidID(r.SourceLabel) {
+			return nil, errors.New("invalid template label")
+		}
+		relabel := fmt.Sprintf(`if [ "$(blkid -s LABEL -o value /dev/vdb)" = '%s' ]; then
+  e2label /dev/vdb '%s'
+  tune2fs -U random /dev/vdb
+fi
+`, r.SourceLabel, r.Disk)
+		script = strings.Replace(script, `fs="$(blkid`, relabel+`fs="$(blkid`, 1)
+	}
 	cfg := map[string]any{"vmType": "vz", "plain": true, "arch": arch, "cpus": r.Sandbox.Resources.VCPU, "memory": fmt.Sprintf("%dMiB", r.Sandbox.Resources.MemoryMiB), "disk": "5GiB", "images": []any{map[string]any{"location": r.Sandbox.Environment.Image, "arch": arch, "digest": "sha256:" + r.Sandbox.Environment.ImageSHA256}}, "mounts": []any{}, "networks": []any{}, "containerd": map[string]any{"system": false, "user": false}, "rosetta": map[string]any{"enabled": false, "binfmt": false}, "user": map[string]any{"name": "sbx", "uid": 1000, "home": "/home/sbx", "shell": "/bin/bash"}, "ssh": map[string]any{"localPort": r.Port, "loadDotSSHPubKeys": false, "forwardAgent": false, "forwardX11": false, "overVsock": true}, "additionalDisks": []any{map[string]any{"name": r.Disk, "format": true, "fsType": "ext4"}}, "provision": []any{map[string]any{"mode": "dependency", "skipDefaultDependencyResolution": true, "script": "#!/bin/sh\nexit 0\n"}, map[string]any{"mode": "system", "script": script}}, "hostResolver": map[string]any{"enabled": false}, "dns": []string{"192.0.2.1"}}
 	// JSON is a strict YAML subset and prevents template-value injection.
 	if r.Sandbox.TrustedLab {
 		cfg["dns"] = []string{"1.1.1.1", "8.8.8.8"}
 	}
 	cfg["propagateProxyEnv"] = false
+	if r.SourceLabel != "" {
+		cfg["additionalDisks"] = []any{map[string]any{"name": r.Disk, "format": false, "fsType": "ext4"}}
+	}
 	if e := a.hostTemplate(r, cfg, script); e != nil {
 		return nil, e
 	}
@@ -680,6 +791,11 @@ func (a *Adapter) inspect(ctx context.Context, r record) (protocol.RuntimeState,
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	command := "set -e; cat /etc/hybridbox/sandbox-id /proc/sys/kernel/random/boot_id; mountpoint -q /workspace; test -x /usr/local/bin/sbx-guest-helper" + hostMountHealthCommand(r.HostMounts)
+	expected := r.Sandbox.ID
+	if r.Blank {
+		command = runtimeutil.BlankProbe
+		expected = "blank"
+	}
 	if r.HelperSHA256 != "" {
 		command += "; " + runtimeutil.HelperDigestCommand
 	}
@@ -696,7 +812,7 @@ func (a *Adapter) inspect(ctx context.Context, r record) (protocol.RuntimeState,
 	if r.HelperSHA256 != "" {
 		wantFields = 4
 	}
-	if len(lines) != wantFields || lines[0] != r.Sandbox.ID {
+	if len(lines) != wantFields || lines[0] != expected {
 		state.Reason = "guest identity mismatch"
 		return state, nil
 	}
