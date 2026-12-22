@@ -469,6 +469,7 @@ func publicNode(n protocol.Node) protocol.Node {
 	n.Address, n.PeerKey = "", ""
 	if n.Status != nil {
 		status := *n.Status
+		status.WarmPool = nil
 		status.Environments = append([]protocol.Environment{}, status.Environments...)
 		for i := range status.Environments {
 			env := &status.Environments[i]

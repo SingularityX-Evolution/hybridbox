@@ -368,6 +368,9 @@ func (d *tenantDirectory) demoteMember(tx *storeTx, m protocol.ProjectMember) er
 				return err
 			}
 		}
+		if err := d.s.cancelTransfer(tx, op.Operation); err != nil {
+			return err
+		}
 		op.State, op.Error, op.UpdatedAt = "cancelled", "project role changed", d.s.now()
 		if err := put(tx, "operation", op.ID, op); err != nil {
 			return err

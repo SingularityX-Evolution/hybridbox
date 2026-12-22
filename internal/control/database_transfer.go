@@ -132,7 +132,7 @@ func readDump(q querier) (databaseDump, error) {
 			return d, err
 		}
 	}
-	for _, table := range schemaV2 {
+	for _, table := range schemaTables {
 		data, err := readTable(q, table)
 		if err != nil {
 			return d, err
@@ -189,10 +189,16 @@ func (d databaseDump) validateTables() error {
 	if d.Version == 1 && d.Tables == nil {
 		return nil
 	}
-	if d.Version != schemaVersion || len(d.Tables) != len(schemaV2) {
+	tables := schemaTables
+	if d.Version == 2 {
+		tables = schemaV2
+	} else if d.Version != schemaVersion {
+		return errors.New("unsupported database dump version")
+	}
+	if len(d.Tables) != len(tables) {
 		return errors.New("unsupported or incomplete database dump")
 	}
-	for _, t := range schemaV2 {
+	for _, t := range tables {
 		rows, ok := d.Tables[t.name]
 		if !ok || rows == nil {
 			return errors.New("missing database table")
@@ -331,7 +337,7 @@ var errTargetNotEmpty = errors.New("target database already contains control sta
 
 func targetEmpty(q querier) error {
 	tables := []string{"objects", "enrollments", "idempotency", "audit"}
-	for _, t := range schemaV2 {
+	for _, t := range schemaTables {
 		tables = append(tables, t.name)
 	}
 	for _, table := range tables {
@@ -390,7 +396,7 @@ func importDump(q querier, d databaseDump) error {
 			return err
 		}
 	}
-	for _, t := range schemaV2 {
+	for _, t := range schemaTables {
 		params := make([]string, strings.Count(t.columns(), ",")+1)
 		for i := range params {
 			params[i] = "$" + strconv.Itoa(i+1)
@@ -649,7 +655,7 @@ func VerifyBackup(bundle string) (DatabaseManifest, error) {
 	if err != nil {
 		return m, err
 	}
-	if err = json.Unmarshal(raw, &m); err != nil || m.FormatVersion != 1 || (m.SchemaVersion != 1 && m.SchemaVersion != schemaVersion) {
+	if err = json.Unmarshal(raw, &m); err != nil || m.FormatVersion != 1 || (m.SchemaVersion < 1 || m.SchemaVersion > schemaVersion) {
 		return m, errors.New("invalid or unsupported backup manifest")
 	}
 	raw, err = os.ReadFile(filepath.Join(bundle, "database.json"))
@@ -697,8 +703,8 @@ func RestoreDatabaseToSQLite(bundle, stateDir string) (DatabaseManifest, error) 
 		return m, err
 	}
 	var d databaseDump
-	if err = json.Unmarshal(raw, &d); err != nil {
-		return m, err
+	if digestBytes(raw) != m.SHA256 || json.Unmarshal(raw, &d) != nil || d.Version != m.SchemaVersion {
+		return m, errors.New("database changed during restore")
 	}
 	st, err := openSQLiteStore(stateDir, true)
 	if err != nil {
@@ -717,15 +723,18 @@ func RestoreDatabaseToSQLite(bundle, stateDir string) (DatabaseManifest, error) 
 	if err != nil {
 		return m, err
 	}
-	if m.SchemaVersion == 1 {
-		// Compare the original v1 byte representation after verifying the
-		// migration left every new table empty.
-		for _, rows := range check.Tables {
+	// Check newly added tables before comparing the original wire format.
+	for name, rows := range check.Tables {
+		if _, existed := d.Tables[name]; !existed {
 			if len(rows) != 0 {
 				return m, errors.New("unexpected rows in upgraded backup")
 			}
+			delete(check.Tables, name)
 		}
-		check.Version, check.Tables = 1, nil
+	}
+	check.Version = d.Version
+	if d.Version == 1 {
+		check.Tables = nil
 	}
 	checkRaw, _ := dumpBytes(check)
 	if digestBytes(checkRaw) != m.SHA256 {

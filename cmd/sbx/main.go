@@ -92,6 +92,8 @@ func run(ctx context.Context, args []string, in io.Reader, out, errout io.Writer
 		return a.sharing(ctx, args[0], args[1:])
 	case "nodes", "list", "operations", "catalog":
 		return a.list(ctx, args[0], args[1:])
+	case "snapshot":
+		return snapshotCommand(&a, ctx, args[1:])
 	case "create":
 		return a.create(ctx, args[1:])
 	case "start", "stop", "force-stop", "delete", "resize":
@@ -121,6 +123,7 @@ func (a *app) usage() error {
   node enrollment create    Issue one-use node enrollment (token is explicit output)
   node join                 Exchange --token-stdin for a device identity
   node connect              Pair and install a Mac node with --server and --pair
+  node warm-pool            Inspect node warm pool status (optional)
   node status|doctor        Inspect the installed node and Mac prerequisites
   node service              Install, start or stop the node's background service
   agent                     Run an enrolled node agent
@@ -130,7 +133,8 @@ func (a *app) usage() error {
   share list NAME            List an instance's member permissions
   share set NAME --member SUBJECT --permission view|use|manage
   share revoke NAME --member SUBJECT
-  create NAME               Create on --node with --runtime and --environment JSON
+  snapshot                  Manage workspace snapshots (optional)
+  create NAME               Create on --node with --runtime and --environment JSON [--from-snapshot ID]
   start|stop|force-stop|delete NAME [--wait]
   resize NAME --cpu N --memory MIB [--wait]    Resize confirmed stopped compute
   operations [ID] [--wait]   Inspect asynchronous results

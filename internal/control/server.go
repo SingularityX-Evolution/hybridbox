@@ -26,6 +26,10 @@ import (
 )
 
 type Config struct {
+	SnapshotStoreURL, SnapshotStoreBucket, SnapshotStorePrefix  string
+	SnapshotStoreRegion, SnapshotStoreLocalDir, SnapshotKEKPath string
+	DefaultMaxSnapshots, DefaultMaxSnapshotMiB                  int
+
 	RegistrationMode                     protocol.RegistrationMode
 	RegistrationDomains                  []string
 	DefaultQuota                         protocol.QuotaSpec
@@ -43,6 +47,8 @@ type Config struct {
 	RemoteFactories                      map[string]RemoteProviderFactory
 }
 type Server struct {
+	snapshots          snapshotManager
+	warmPool           warmPoolTracker
 	tenant             tenantAuthorizer
 	metering           meteringRecorder
 	egress             egressPolicyHook
@@ -89,6 +95,9 @@ func newServer(parent context.Context, cfg Config, recovery bool) (*Server, erro
 	}
 	if cfg.StateDir == "" || cfg.Issuer == "" || cfg.ClientID == "" || !protocol.ValidID(cfg.Project) {
 		return nil, fmt.Errorf("state directory, issuer, client ID and valid project are required")
+	}
+	if err := (protocol.SnapshotQuotaSpec{MaxSnapshots: cfg.DefaultMaxSnapshots, MaxSnapshotMiB: cfg.DefaultMaxSnapshotMiB}).Validate(); err != nil {
+		return nil, err
 	}
 	if err := cfg.configureM1(); err != nil {
 		return nil, err
@@ -151,6 +160,8 @@ func newServer(parent context.Context, cfg Config, recovery bool) (*Server, erro
 	s.metering = newMeteringRecorder(s)
 	s.egress = newEgressPolicyHook(s)
 	s.relay = newTransportRelayHook(s)
+	s.snapshots = newSnapshotManager(s)
+	s.warmPool = newWarmPoolTracker(s)
 	if e = s.loadKeys(); e != nil {
 		_ = st.close()
 		return nil, e
@@ -419,6 +430,9 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, a actor) error {
 		default:
 			return fail(403, "forbidden", "endpoint requires user identity")
 		}
+	}
+	if handled, err := s.m2Route(w, r, a); handled || err != nil {
+		return err
 	}
 	if r.Method == http.MethodGet {
 		switch path {

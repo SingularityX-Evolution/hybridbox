@@ -131,6 +131,8 @@ type NodeCapacity struct {
 }
 
 type NodeStatus struct {
+	WarmPool      *WarmPoolStatus      `json:"warm_pool,omitempty"`
+	CoWMode       string               `json:"cow_mode,omitempty"`
 	TransportPath *TransportPathStatus `json:"transport_path,omitempty"`
 	*NodeCapabilities
 	Platform     string        `json:"platform"`

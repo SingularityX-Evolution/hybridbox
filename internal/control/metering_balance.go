@@ -63,10 +63,11 @@ var (
 )
 
 type metricTotals struct {
-	vcpuSeconds      int64
-	memoryMiBSeconds int64
-	relayBytes       int64
-	gpuSeconds       int64
+	vcpuSeconds       int64
+	memoryMiBSeconds  int64
+	relayBytes        int64
+	gpuSeconds        int64
+	storageMiBSeconds int64
 }
 
 func (t *metricTotals) add(kind protocol.MetricKind, delta int64) error {
@@ -78,6 +79,8 @@ func (t *metricTotals) add(kind protocol.MetricKind, delta int64) error {
 		t.memoryMiBSeconds, err = checkedAddInt64(t.memoryMiBSeconds, delta)
 	case protocol.MetricRelayBytes:
 		t.relayBytes, err = checkedAddInt64(t.relayBytes, delta)
+	case protocol.MetricStorageMiBSeconds:
+		t.storageMiBSeconds, err = checkedAddInt64(t.storageMiBSeconds, delta)
 	case protocol.MetricGPUSeconds:
 		t.gpuSeconds, err = checkedAddInt64(t.gpuSeconds, delta)
 	default:
@@ -88,7 +91,7 @@ func (t *metricTotals) add(kind protocol.MetricKind, delta int64) error {
 
 func validMetricKind(kind protocol.MetricKind) bool {
 	switch kind {
-	case protocol.MetricVCPUSeconds, protocol.MetricMemoryMiBSeconds, protocol.MetricRelayBytes, protocol.MetricGPUSeconds:
+	case protocol.MetricVCPUSeconds, protocol.MetricMemoryMiBSeconds, protocol.MetricRelayBytes, protocol.MetricGPUSeconds, protocol.MetricStorageMiBSeconds:
 		return true
 	default:
 		return false
@@ -99,7 +102,7 @@ func maxAdjustmentAbsDelta(kind protocol.MetricKind) int64 {
 	switch kind {
 	case protocol.MetricVCPUSeconds:
 		return maxAdjustmentVCPUSeconds
-	case protocol.MetricMemoryMiBSeconds:
+	case protocol.MetricMemoryMiBSeconds, protocol.MetricStorageMiBSeconds:
 		return maxAdjustmentMemoryMiBSeconds
 	case protocol.MetricRelayBytes:
 		return maxAdjustmentRelayBytes
@@ -201,10 +204,11 @@ func buildMeteringSummary(scope, scopeID string, from, to time.Time, totals metr
 		MemoryMiBSeconds:     totals.memoryMiBSeconds,
 		RelayBytes:           totals.relayBytes,
 		GPUSeconds:           totals.gpuSeconds,
+		StorageMiBSeconds:    totals.storageMiBSeconds,
 		CPUHoursDisplay:      formatScaledInt64(totals.vcpuSeconds, secondsPerHour),
 		MemoryGBHoursDisplay: formatScaledInt64(totals.memoryMiBSeconds, mibSecondsPerGBHour),
 		GPUHoursDisplay:      formatScaledInt64(totals.gpuSeconds, secondsPerHour),
-		NegativeBalance:      totals.vcpuSeconds < 0 || totals.memoryMiBSeconds < 0 || totals.relayBytes < 0 || totals.gpuSeconds < 0,
+		NegativeBalance:      totals.vcpuSeconds < 0 || totals.memoryMiBSeconds < 0 || totals.relayBytes < 0 || totals.gpuSeconds < 0 || totals.storageMiBSeconds < 0,
 	}
 }
 

@@ -54,6 +54,8 @@ func TestMySQLStatementTranslation(t *testing.T) {
 		{"INSERT INTO t(id2,A1) VALUES(1,2) ON CONFLICT(id2) DO UPDATE SET A1=EXCLUDED.A1", "INSERT INTO t(id2,A1) VALUES(1,2) ON DUPLICATE KEY UPDATE A1=VALUES(A1)", nil, nil},
 		{"INSERT INTO metering_ledger(idem_key) VALUES($1) ON CONFLICT(idem_key) DO NOTHING", "INSERT INTO metering_ledger(idem_key) VALUES(?) ON DUPLICATE KEY UPDATE idem_key=idem_key", []any{"x"}, []any{"x"}},
 		{"INSERT INTO metering_balances VALUES($1,$2,$3,$4) ON CONFLICT(scope_kind, scope_id, metric_kind) DO UPDATE SET balance_units=balance_units+excluded.balance_units", "INSERT INTO metering_balances VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE balance_units=balance_units+VALUES(balance_units)", []any{"user", "x", "relay_bytes", -1}, []any{"user", "x", "relay_bytes", -1}},
+		{"INSERT INTO snapshot_chunk_refs(snapshot_id,chunk_key) VALUES($1,$2) ON CONFLICT(snapshot_id,chunk_key) DO NOTHING", "INSERT INTO snapshot_chunk_refs(snapshot_id,chunk_key) VALUES(?,?) ON DUPLICATE KEY UPDATE snapshot_id=snapshot_id", []any{"s", "k"}, []any{"s", "k"}},
+		{"INSERT INTO snapshot_chunks(chunk_key,ref_count) VALUES($1,$2) ON CONFLICT(chunk_key) DO UPDATE SET ref_count=ref_count+excluded.ref_count", "INSERT INTO snapshot_chunks(chunk_key,ref_count) VALUES(?,?) ON DUPLICATE KEY UPDATE ref_count=ref_count+VALUES(ref_count)", []any{"k", 1}, []any{"k", 1}},
 		{"SELECT 'ON CONFLICT(idem_key) DO NOTHING'", "SELECT 'ON CONFLICT(idem_key) DO NOTHING'", nil, nil},
 		{"SELECT key,value FROM settings WHERE key=$1", "SELECT `key`,value FROM settings WHERE `key`=?", []any{"project"}, []any{"project"}},
 		{"SELECT '$1 key',\"key\",`key` FROM settings WHERE key=$2 OR key=$1 OR key=$2", "SELECT '$1 key',\"key\",`key` FROM settings WHERE `key`=? OR `key`=? OR `key`=?", []any{"one", "two"}, []any{"two", "one", "two"}},
@@ -77,7 +79,7 @@ func TestMySQLConflictLimits(t *testing.T) {
 			t.Fatalf("unsupported conflict rewritten: %s", got)
 		}
 	}
-	for _, table := range schemaV2 {
+	for _, table := range schemaTables {
 		if !strings.HasSuffix(table.ddl(true)[0], " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin") {
 			t.Fatal(table.name)
 		}

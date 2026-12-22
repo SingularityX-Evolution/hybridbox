@@ -126,6 +126,11 @@ func (s *Server) serveTerminalSession(parent context.Context, conn net.Conn, san
 		return nil
 	}
 	result, err := s.cfg.Terminal(ctx, sandbox, request, receive, send)
+	// Cancellation can wake the shell before the idle monitor closes the
+	// connection. Never race that close with a final exit frame.
+	if ctx.Err() != nil {
+		return
+	}
 	message := protocol.TerminalMessage{Type: "exit", State: result.State, ExitCode: result.ExitCode}
 	if err != nil || result.State != "completed" {
 		message.State, message.ExitCode = "unknown", -1

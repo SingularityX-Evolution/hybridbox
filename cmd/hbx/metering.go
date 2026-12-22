@@ -100,7 +100,7 @@ func (a *app) meteringLedger(ctx context.Context, args []string) error {
 	fs := a.flags("metering ledger")
 	subject := fs.String("subject", "", "filter by member subject")
 	sandbox := fs.String("sandbox", "", "filter by sandbox ID")
-	metric := fs.String("metric", "", "vcpu_seconds, memory_mib_seconds, relay_bytes or gpu_seconds")
+	metric := fs.String("metric", "", "vcpu_seconds, memory_mib_seconds, relay_bytes, storage_mib_seconds or gpu_seconds")
 	from := fs.String("from", "", "start timestamp (RFC3339)")
 	to := fs.String("to", "", "end timestamp (RFC3339)")
 	limit := fs.Int("limit", 100, "maximum ledger entries (1-1000)")
@@ -130,7 +130,7 @@ func (a *app) meteringLedger(ctx context.Context, args []string) error {
 	}
 	if *metric != "" {
 		if !validCLIMetric(*metric) {
-			return errors.New("--metric must be vcpu_seconds, memory_mib_seconds, relay_bytes or gpu_seconds")
+			return errors.New("--metric must be vcpu_seconds, memory_mib_seconds, relay_bytes, storage_mib_seconds or gpu_seconds")
 		}
 		params.Set("metric_kind", *metric)
 	}
@@ -164,7 +164,7 @@ func (a *app) meteringLedger(ctx context.Context, args []string) error {
 
 func validCLIMetric(m string) bool {
 	switch protocol.MetricKind(m) {
-	case protocol.MetricVCPUSeconds, protocol.MetricMemoryMiBSeconds, protocol.MetricRelayBytes, protocol.MetricGPUSeconds:
+	case protocol.MetricVCPUSeconds, protocol.MetricMemoryMiBSeconds, protocol.MetricRelayBytes, protocol.MetricGPUSeconds, protocol.MetricStorageMiBSeconds:
 		return true
 	default:
 		return false
@@ -186,6 +186,9 @@ func (a *app) printMeteringSummary(s protocol.MeteringSummary) error {
 	fmt.Fprintf(w, "CPU HOURS\t%s\n", s.CPUHoursDisplay)
 	fmt.Fprintf(w, "MEMORY MIB SECONDS\t%d\n", s.MemoryMiBSeconds)
 	fmt.Fprintf(w, "MEMORY GB HOURS\t%s\n", s.MemoryGBHoursDisplay)
+	if s.StorageMiBSeconds != 0 {
+		fmt.Fprintf(w, "STORAGE MIB SECONDS\t%d\n", s.StorageMiBSeconds)
+	}
 	fmt.Fprintf(w, "GPU SECONDS\t%d\n", s.GPUSeconds)
 	fmt.Fprintf(w, "GPU HOURS\t%s\n", s.GPUHoursDisplay)
 	fmt.Fprintf(w, "RELAY BYTES\t%d\n", s.RelayBytes)

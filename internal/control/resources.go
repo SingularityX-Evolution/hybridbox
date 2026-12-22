@@ -473,7 +473,7 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 					continue
 				}
 				active := op.State == "pending" || op.State == "running" || op.State == "unknown"
-				creating := op.Action == "create" || op.Action == "start"
+				creating := op.Action == "create" || op.Action == "start" || op.Action == "snapshot-create"
 				if op.Action == "resize" && op.State != "pending" {
 					continue // Resolve the node's possible commit before releasing the resize.
 				}
@@ -482,6 +482,9 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 						if err := s.tenant.ReleaseQuota(tx, op.SandboxID, "cancelled"); err != nil {
 							return err
 						}
+					}
+					if err := s.cancelTransfer(tx, op.Operation); err != nil {
+						return err
 					}
 					op.State, op.Error, op.UpdatedAt = "cancelled", "access revoked", s.now()
 					if e = put(tx, "operation", op.ID, op); e != nil {

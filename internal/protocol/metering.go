@@ -5,10 +5,11 @@ import "time"
 type MetricKind string
 
 const (
-	MetricVCPUSeconds      MetricKind = "vcpu_seconds"
-	MetricMemoryMiBSeconds MetricKind = "memory_mib_seconds"
-	MetricRelayBytes       MetricKind = "relay_bytes"
-	MetricGPUSeconds       MetricKind = "gpu_seconds"
+	MetricStorageMiBSeconds MetricKind = "storage_mib_seconds"
+	MetricVCPUSeconds       MetricKind = "vcpu_seconds"
+	MetricMemoryMiBSeconds  MetricKind = "memory_mib_seconds"
+	MetricRelayBytes        MetricKind = "relay_bytes"
+	MetricGPUSeconds        MetricKind = "gpu_seconds"
 )
 
 type MeteringLedgerEntry struct {
@@ -28,6 +29,7 @@ type MeteringLedgerEntry struct {
 }
 
 type MeteringSummary struct {
+	StorageMiBSeconds    int64     `json:"storage_mib_seconds,omitempty"`
 	Scope                string    `json:"scope"`
 	ScopeID              string    `json:"scope_id"`
 	From                 time.Time `json:"from"`

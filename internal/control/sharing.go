@@ -315,6 +315,9 @@ func (s *Server) sharing(w http.ResponseWriter, r *http.Request, a actor, id, ac
 							return err
 						}
 					}
+					if err := s.cancelTransfer(tx, op.Operation); err != nil {
+						return err
+					}
 					op.State, op.Error, op.UpdatedAt = "cancelled", "sandbox sharing permission changed", s.now()
 					if err := put(tx, "operation", op.ID, op); err != nil {
 						return err

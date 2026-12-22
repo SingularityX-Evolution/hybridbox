@@ -10,8 +10,9 @@ import (
 )
 
 type savedSandbox struct {
-	Sandbox  protocol.Sandbox          `json:"sandbox"`
-	Profiles []protocol.StorageProfile `json:"profiles"`
+	RestoredFrom string                    `json:"restored_from,omitempty"`
+	Sandbox      protocol.Sandbox          `json:"sandbox"`
+	Profiles     []protocol.StorageProfile `json:"profiles"`
 }
 type savedOperation struct {
 	Command protocol.Command          `json:"command"`

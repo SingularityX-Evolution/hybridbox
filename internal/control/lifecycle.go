@@ -188,6 +188,11 @@ func (s *Server) idempotency(a actor, r *http.Request, scope string, payload any
 func (s *Server) saveOperation(a actor, scope, key, digest string, b protocol.Sandbox, op protocol.Operation) error {
 	return s.tx(func(tx *storeTx) error {
 		deferred := !canWrite(a, b.Owner)
+		if op.Action == "create" && b.FromSnapshotID != "" {
+			if err := s.snapshots.ReserveRestore(tx, a, b, op); err != nil {
+				return err
+			}
+		}
 		if !deferred && (op.Action == "create" || op.Action == "start") {
 			if err := s.reserveRun(tx, a, b); err != nil {
 				return err
@@ -429,6 +434,11 @@ func (s *Server) action(w http.ResponseWriter, r *http.Request, a actor, id stri
 	case "resize":
 		return s.queueResize(w, a, b, *req.Resize, scope, key, digest)
 	case "start":
+		if ok, err := restoreConfirmed(s.store.db, b); err != nil {
+			return err
+		} else if !ok {
+			return fail(409, "state_conflict", "snapshot restore incomplete")
+		}
 		if b.AccessRevoked {
 			return fail(403, "access_revoked", "sandbox access is revoked; only cleanup is permitted")
 		}

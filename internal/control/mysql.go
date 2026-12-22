@@ -189,7 +189,7 @@ func initMySQLSchema(db *storeDB) error {
 			return err
 		}
 	}
-	return migrateSchemaV2(db, min)
+	return migrateSchema(db, min)
 }
 
 var mysqlConflict = regexp.MustCompile(`(?i)^ON\s+CONFLICT\s*\(\s*([a-z_][a-z0-9_]*)(?:\s*,\s*[a-z_][a-z0-9_]*)*\s*\)\s+DO\s+(NOTHING|UPDATE\s+SET)\b`)

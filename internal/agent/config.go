@@ -18,6 +18,8 @@ import (
 )
 
 type Config struct {
+	WarmPoolConfig                                                       string
+	CoWMode                                                              protocol.CoWMode
 	StateDir                                                             string
 	Client                                                               client.Config
 	HelperPath, JuiceFSPath, RuntimeStateDir, SecretDir, EnvironmentFile string

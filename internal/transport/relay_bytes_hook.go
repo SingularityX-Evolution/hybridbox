@@ -66,7 +66,7 @@ type relayUsageHookConfig struct {
 // pendingReport holds an immutable sealed RelayUsageReport decoupled from any
 // connection lifecycle. Once sealed and queued for delivery, its ReportID,
 // WindowStart, WindowEnd, and byte counts never mutate across retries so
-// downstream M1-D control-plane idempotency guarantees zero double-billing.
+// the control plane can count each report once.
 type pendingReport struct {
 	report      protocol.RelayUsageReport
 	attempts    int

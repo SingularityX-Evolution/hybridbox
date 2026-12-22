@@ -132,13 +132,16 @@ func Run(parent context.Context, c Config) (returnErr error) {
 	a.ensureStorage = func(ctx context.Context, endpoint protocol.GuestEndpoint, arch string) error {
 		return storage.EnsureJuiceFS(ctx, endpoint, c.JuiceFSPath, arch)
 	}
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	if err := a.configureM2(ctx); err != nil {
+		return err
+	}
 	for _, r := range a.runtimes {
 		ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 		a.capabilities = append(a.capabilities, r.Probe(ctx))
 		cancel()
 	}
-	ctx, cancel := context.WithCancel(parent)
-	defer cancel()
 	storageContext, storageCancel := context.WithCancel(context.Background())
 	defer storageCancel()
 	a.runContext = storageContext
@@ -245,6 +248,7 @@ func (a *agent) sync(ctx context.Context) error {
 	}
 	a.mu.RUnlock()
 	r.Status = a.nodeStatus(ctx)
+	a.reportM2(ctx, r.Status)
 	if a.transport != nil {
 		r.Address = a.transport.Address()
 		r.PeerKey = a.transport.PeerKey()

@@ -352,6 +352,11 @@ func (d *tenantDirectory) closeDisabledReservations(tx *storeTx, isOrg bool, id 
 	} else {
 		projects[id] = true
 	}
+	for project := range projects {
+		if err := d.s.snapshots.OnProjectDisabled(tx, project); err != nil {
+			return err
+		}
+	}
 	boxes, err := list[protocol.Sandbox](tx, "sandbox")
 	if err != nil {
 		return err
