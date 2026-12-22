@@ -70,6 +70,7 @@ def _build_full_hardware_fixture(tmp_dir: pathlib.Path) -> tuple[dict, pathlib.P
         "transcript_sha256": transcript_sha,
     }
     ev["hbx_purity_receipt"] = {
+        "source_kind": "git",
         "commit": SAMPLE_COMMIT,
         "source_commit_before": SAMPLE_COMMIT,
         "source_commit_after": SAMPLE_COMMIT,
@@ -431,6 +432,377 @@ class M2CrossPlatformSnapshotAcceptanceTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue((out / "m2-acceptance-report.json").is_file())
             self.assertTrue((out / "m2-acceptance-report.md").is_file())
+
+    def test_hardware_transcript_rejects_empty_array_blank_file_and_missing_event_and_accepts_json_array_relative(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            ev, manifest_path, transcript_path = _build_full_hardware_fixture(root)
+
+            # 1. Valid JSON empty array '[]' with matching SHA-256 MUST FAIL and exit non-zero via CLI.
+            ev_empty = copy.deepcopy(ev)
+            empty_t = root / "empty.json"
+            empty_bytes = b"[]\n"
+            empty_t.write_bytes(empty_bytes)
+            ev_empty["collector"]["transcript_path"] = str(empty_t)
+            ev_empty["collector"]["transcript_sha256"] = hashlib.sha256(empty_bytes).hexdigest()
+            rep_empty = acc.run_acceptance_checks(
+                mode="hardware", evidence=ev_empty, repo_root=REPO_ROOT,
+                manifest_path=manifest_path, expected_commit=SAMPLE_COMMIT,
+            )
+            self.assertFalse(rep_empty["overall_passed"])
+            self.assertEqual(rep_empty["hardware_acceptance_verdict"], "SCHEMA_ONLY_NOT_HARDWARE_VERIFIED")
+            prov_empty = next(c for c in rep_empty["checks"] if c["id"] == "collector_provenance")
+            self.assertEqual(prov_empty["events_verified"], 0)
+            self.assertTrue(any("zero events" in e for e in prov_empty["errors"]))
+
+            ev_empty_file = root / "ev_empty.json"
+            ev_empty_file.write_text(json.dumps(ev_empty), encoding="utf-8")
+            out_dir = root / "out_empty"
+            rc_empty = acc.main([
+                "--mode", "hardware",
+                "--evidence", str(ev_empty_file),
+                "--manifest", str(manifest_path),
+                "--expected-commit", SAMPLE_COMMIT,
+                "--output-dir", str(out_dir),
+            ])
+            self.assertEqual(rc_empty, 1)
+
+            # 2. Blank whitespace-only transcript file with matching SHA-256 MUST FAIL.
+            ev_blank = copy.deepcopy(ev)
+            blank_t = root / "blank.jsonl"
+            blank_bytes = b"   \n\t\n"
+            blank_t.write_bytes(blank_bytes)
+            ev_blank["collector"]["transcript_path"] = str(blank_t)
+            ev_blank["collector"]["transcript_sha256"] = hashlib.sha256(blank_bytes).hexdigest()
+            rep_blank = acc.run_acceptance_checks(
+                mode="hardware", evidence=ev_blank, repo_root=REPO_ROOT,
+                manifest_path=manifest_path, expected_commit=SAMPLE_COMMIT,
+            )
+            self.assertFalse(rep_blank["overall_passed"])
+            self.assertEqual(rep_blank["hardware_acceptance_verdict"], "SCHEMA_ONLY_NOT_HARDWARE_VERIFIED")
+
+            # 3. Missing one required event (drop tree_digest) with matching SHA-256 MUST FAIL.
+            ev_drop = copy.deepcopy(ev)
+            all_events = [json.loads(line) for line in transcript_path.read_text(encoding="utf-8").splitlines()]
+            dropped = [e for e in all_events if not (e.get("event_type") == "tree_digest" and e.get("migration_id") == "mig-mac-to-linux")]
+            drop_t = root / "dropped.jsonl"
+            drop_bytes = ("\n".join(json.dumps(x) for x in dropped) + "\n").encode("utf-8")
+            drop_t.write_bytes(drop_bytes)
+            ev_drop["collector"]["transcript_path"] = str(drop_t)
+            ev_drop["collector"]["transcript_sha256"] = hashlib.sha256(drop_bytes).hexdigest()
+            rep_drop = acc.run_acceptance_checks(
+                mode="hardware", evidence=ev_drop, repo_root=REPO_ROOT,
+                manifest_path=manifest_path, expected_commit=SAMPLE_COMMIT,
+            )
+            self.assertFalse(rep_drop["overall_passed"])
+            prov_drop = next(c for c in rep_drop["checks"] if c["id"] == "collector_provenance")
+            self.assertTrue(any("tree_digest" in e for e in prov_drop["errors"]))
+
+            # 4. Positive: JSON array transcript via relative path resolved from evidence directory -> PASS & exit 0.
+            ev_rel = copy.deepcopy(ev)
+            sub_dir = root / "bundle"
+            (sub_dir / "logs").mkdir(parents=True)
+            arr_t = sub_dir / "logs" / "transcript.json"
+            arr_bytes = json.dumps(all_events, indent=2).encode("utf-8")
+            arr_t.write_bytes(arr_bytes)
+            ev_rel["collector"]["transcript_path"] = "logs/transcript.json"
+            ev_rel["collector"]["transcript_sha256"] = hashlib.sha256(arr_bytes).hexdigest()
+            ev_rel_file = sub_dir / "evidence.json"
+            ev_rel_file.write_text(json.dumps(ev_rel), encoding="utf-8")
+            out_ok = root / "out_ok"
+            rc_ok = acc.main([
+                "--mode", "hardware",
+                "--evidence", str(ev_rel_file),
+                "--manifest", str(manifest_path),
+                "--expected-commit", SAMPLE_COMMIT,
+                "--output-dir", str(out_ok),
+            ])
+            self.assertEqual(rc_ok, 0)
+            rep_ok = json.loads((out_ok / "m2-acceptance-report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep_ok["hardware_acceptance_verdict"], "HARDWARE_ACCEPTANCE_PASSED")
+
+    def test_bidirectional_host_swap_boot_id_causal_order_and_conflicting_events(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            ev, manifest_path, transcript_path = _build_full_hardware_fixture(root)
+
+            # 1. Same-direction hosts (no swap between forward and reverse migrations) MUST FAIL.
+            ev_noswap = copy.deepcopy(ev)
+            ev_noswap["migrations"][1]["source_host_id"] = "host-mac-arm64-01"
+            ev_noswap["migrations"][1]["target_host_id"] = "host-kvm-amd64-01"
+            noswap_events = acc.build_transcript_events_from_evidence(ev_noswap)
+            noswap_t = root / "noswap.jsonl"
+            noswap_bytes = ("\n".join(json.dumps(x) for x in noswap_events) + "\n").encode("utf-8")
+            noswap_t.write_bytes(noswap_bytes)
+            ev_noswap["collector"]["transcript_path"] = str(noswap_t)
+            ev_noswap["collector"]["transcript_sha256"] = hashlib.sha256(noswap_bytes).hexdigest()
+            rep_noswap = acc.run_acceptance_checks(
+                mode="hardware", evidence=ev_noswap, repo_root=REPO_ROOT,
+                manifest_path=manifest_path, expected_commit=SAMPLE_COMMIT,
+            )
+            self.assertFalse(rep_noswap["overall_passed"])
+            mig_ns = next(c for c in rep_noswap["checks"] if c["id"] == "bidirectional_cross_platform_migrations")
+            self.assertTrue(any("must swap hosts" in e for e in mig_ns["errors"]))
+
+            # 2. Wrong boot_id in tree_digest transcript event MUST FAIL.
+            ev_boot = copy.deepcopy(ev)
+            parsed = [json.loads(line) for line in transcript_path.read_text(encoding="utf-8").splitlines()]
+            for item in parsed:
+                if item.get("event_type") == "tree_digest":
+                    item["boot_id"] = "boot-wrong-in-tree"
+                    break
+            boot_t = root / "bad_boot.jsonl"
+            boot_bytes = ("\n".join(json.dumps(x) for x in parsed) + "\n").encode("utf-8")
+            boot_t.write_bytes(boot_bytes)
+            ev_boot["collector"]["transcript_path"] = str(boot_t)
+            ev_boot["collector"]["transcript_sha256"] = hashlib.sha256(boot_bytes).hexdigest()
+            rep_boot = acc.run_acceptance_checks(
+                mode="hardware", evidence=ev_boot, repo_root=REPO_ROOT,
+                manifest_path=manifest_path, expected_commit=SAMPLE_COMMIT,
+            )
+            self.assertFalse(rep_boot["overall_passed"])
+            prov_b = next(c for c in rep_boot["checks"] if c["id"] == "collector_provenance")
+            self.assertTrue(any("tree_digest" in e for e in prov_b["errors"]))
+
+            # 3. Premature delete (snapshot_delete seq < restore_create seq) MUST FAIL.
+            ev_order = copy.deepcopy(ev)
+            parsed_ord = [json.loads(line) for line in transcript_path.read_text(encoding="utf-8").splitlines()]
+            r_ev = next(x for x in parsed_ord if x.get("migration_id") == "mig-mac-to-linux" and x.get("kind") == "restore_create")
+            d_ev = next(x for x in parsed_ord if x.get("migration_id") == "mig-mac-to-linux" and x.get("kind") == "snapshot_delete")
+            r_ev["seq"], d_ev["seq"] = d_ev["seq"], r_ev["seq"]
+            ord_t = root / "bad_order.jsonl"
+            ord_bytes = ("\n".join(json.dumps(x) for x in parsed_ord) + "\n").encode("utf-8")
+            ord_t.write_bytes(ord_bytes)
+            ev_order["collector"]["transcript_path"] = str(ord_t)
+            ev_order["collector"]["transcript_sha256"] = hashlib.sha256(ord_bytes).hexdigest()
+            rep_ord = acc.run_acceptance_checks(
+                mode="hardware", evidence=ev_order, repo_root=REPO_ROOT,
+                manifest_path=manifest_path, expected_commit=SAMPLE_COMMIT,
+            )
+            self.assertFalse(rep_ord["overall_passed"])
+            prov_o = next(c for c in rep_ord["checks"] if c["id"] == "collector_provenance")
+            self.assertTrue(any("causal violation" in e for e in prov_o["errors"]))
+
+            # 4. Conflicting duplicate event for the same (migration_id, kind) MUST FAIL.
+            ev_conf = copy.deepcopy(ev)
+            parsed_conf = [json.loads(line) for line in transcript_path.read_text(encoding="utf-8").splitlines()]
+            dup_ev = copy.deepcopy(next(x for x in parsed_conf if x.get("kind") == "snapshot_viewer_denied"))
+            dup_ev["seq"] = max(x["seq"] for x in parsed_conf) + 1
+            dup_ev["error_code"] = "different_error"
+            parsed_conf.append(dup_ev)
+            conf_t = root / "conflicting.jsonl"
+            conf_bytes = ("\n".join(json.dumps(x) for x in parsed_conf) + "\n").encode("utf-8")
+            conf_t.write_bytes(conf_bytes)
+            ev_conf["collector"]["transcript_path"] = str(conf_t)
+            ev_conf["collector"]["transcript_sha256"] = hashlib.sha256(conf_bytes).hexdigest()
+            rep_conf = acc.run_acceptance_checks(
+                mode="hardware", evidence=ev_conf, repo_root=REPO_ROOT,
+                manifest_path=manifest_path, expected_commit=SAMPLE_COMMIT,
+            )
+            self.assertFalse(rep_conf["overall_passed"])
+            prov_c = next(c for c in rep_conf["checks"] if c["id"] == "collector_provenance")
+            self.assertTrue(any("conflicting duplicate" in e for e in prov_c["errors"]))
+
+    def test_async_wait_enforcement_unique_operation_ids_and_sync_reject(self):
+        # 1. Normal restore without --wait and without paired restore_wait_receipt MUST FAIL.
+        ev_nowait = acc.build_simulated_evidence()
+        ev_nowait["migrations"][0]["restore_receipt"]["argv"] = [
+            tok for tok in ev_nowait["migrations"][0]["restore_receipt"]["argv"] if tok != "--wait"
+        ]
+        rep_nw = acc.run_acceptance_checks(mode="simulated", evidence=ev_nowait, repo_root=REPO_ROOT)
+        self.assertFalse(rep_nw["overall_passed"])
+        mig_nw = next(c for c in rep_nw["checks"] if c["id"] == "bidirectional_cross_platform_migrations")
+        self.assertTrue(any("restore_wait_receipt" in e for e in mig_nw["errors"]))
+
+        # 2. Normal restore without --wait WITH paired restore_wait_receipt PASSES (including hardware transcript).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            ev_pair, manifest_path, _ = _build_full_hardware_fixture(root)
+            ev_pair["migrations"][0]["restore_receipt"]["argv"] = [
+                tok for tok in ev_pair["migrations"][0]["restore_receipt"]["argv"] if tok != "--wait"
+            ]
+            ev_pair["migrations"][0]["restore_receipt"]["operation_state"] = "pending"
+            op_id = ev_pair["migrations"][0]["restore_receipt"]["operation_id"]
+            ev_pair["migrations"][0]["restore_wait_receipt"] = {
+                "argv": ["hbx", "operations", op_id, "--wait"],
+                "exit_code": 0,
+                "operation_id": op_id,
+                "operation_state": "succeeded",
+                "stdout_sha256": hashlib.sha256(b"restore-wait-ok").hexdigest(),
+            }
+            pair_events = acc.build_transcript_events_from_evidence(ev_pair)
+            pair_t = root / "pair.jsonl"
+            pair_bytes = ("\n".join(json.dumps(x) for x in pair_events) + "\n").encode("utf-8")
+            pair_t.write_bytes(pair_bytes)
+            ev_pair["collector"]["transcript_path"] = str(pair_t)
+            ev_pair["collector"]["transcript_sha256"] = hashlib.sha256(pair_bytes).hexdigest()
+            rep_pair = acc.run_acceptance_checks(
+                mode="hardware", evidence=ev_pair, repo_root=REPO_ROOT,
+                manifest_path=manifest_path, expected_commit=SAMPLE_COMMIT,
+            )
+            self.assertTrue(rep_pair["overall_passed"], rep_pair)
+
+        # 3. Async tamper without --wait AND without wait_receipt MUST FAIL.
+        ev_tnw = acc.build_simulated_evidence()
+        del ev_tnw["tamper_rejection"]["cases"]["manifest_signature_invalid"]["wait_receipt"]
+        rep_tnw = acc.run_acceptance_checks(mode="simulated", evidence=ev_tnw, repo_root=REPO_ROOT)
+        self.assertFalse(rep_tnw["overall_passed"])
+        t_nw = next(c for c in rep_tnw["checks"] if c["id"] == "tamper_rejection")
+        self.assertTrue(any("wait_receipt" in e for e in t_nw["errors"]))
+
+        # 4. Cross-attempt duplicate operation_id MUST FAIL.
+        ev_dupop = acc.build_simulated_evidence()
+        ev_dupop["tamper_rejection"]["cases"]["plain_chunk_digest_mismatch"]["operation_id"] = (
+            ev_dupop["migrations"][0]["restore_receipt"]["operation_id"]
+        )
+        rep_dupop = acc.run_acceptance_checks(mode="simulated", evidence=ev_dupop, repo_root=REPO_ROOT)
+        self.assertFalse(rep_dupop["overall_passed"])
+        t_dupop = next(c for c in rep_dupop["checks"] if c["id"] == "tamper_rejection")
+        self.assertTrue(any("reuses operation_id" in e for e in t_dupop["errors"]))
+
+        # 5. Contradictory operation_state='succeeded' on async tamper MUST FAIL.
+        ev_state = acc.build_simulated_evidence()
+        ev_state["tamper_rejection"]["cases"]["ciphertext_bit_flip"]["operation_state"] = "succeeded"
+        rep_state = acc.run_acceptance_checks(mode="simulated", evidence=ev_state, repo_root=REPO_ROOT)
+        self.assertFalse(rep_state["overall_passed"])
+        t_state = next(c for c in rep_state["checks"] if c["id"] == "tamper_rejection")
+        self.assertTrue(any("async operation_state must be 'failed'" in e for e in t_state["errors"]))
+
+        # 6. Synchronous rejection mode works without operation_id, but rejects invented operation_id.
+        ev_sync = acc.build_simulated_evidence()
+        ev_sync["tamper_rejection"]["cases"]["manifest_signature_invalid"] = {
+            "attempt_id": "att-tamper-3",
+            "rejection_mode": "sync_reject",
+            "snapshot_id": "snap-sim-linux2mac",
+            "target_sandbox_id": "sb-tamper-3",
+            "target_node_id": "node-mac-01",
+            "target_runtime": "mac-vz",
+            "argv": [
+                "hbx", "create", "t3", "--node", "node-mac-01", "--runtime", "mac-vz",
+                "--environment", "/etc/hybridbox/env.json", "--from-snapshot", "snap-sim-linux2mac",
+            ],
+            "rejected_fail_closed": True,
+            "workspace_mutated": False,
+            "exit_code": 1,
+            "http_status": 400,
+            "failed_stage": "manifest_verify",
+            "error_code": "manifest_signature_invalid",
+            "stderr_sha256": hashlib.sha256(b"sync-err").hexdigest(),
+            "before_workspace_sha256": ev_sync["migrations"][1]["reported_tree_sha256"],
+            "after_workspace_sha256": ev_sync["migrations"][1]["reported_tree_sha256"],
+        }
+        rep_sync_ok = acc.run_acceptance_checks(mode="simulated", evidence=ev_sync, repo_root=REPO_ROOT)
+        self.assertTrue(rep_sync_ok["overall_passed"], rep_sync_ok)
+
+        ev_sync_bad = copy.deepcopy(ev_sync)
+        ev_sync_bad["tamper_rejection"]["cases"]["manifest_signature_invalid"]["operation_id"] = "op-invented"
+        rep_sync_bad = acc.run_acceptance_checks(mode="simulated", evidence=ev_sync_bad, repo_root=REPO_ROOT)
+        self.assertFalse(rep_sync_bad["overall_passed"])
+        t_sb = next(c for c in rep_sync_bad["checks"] if c["id"] == "tamper_rejection")
+        self.assertTrue(any("must not invent an operation_id" in e for e in t_sb["errors"]))
+
+    def test_collect_hbx_purity_receipt_rejects_non_git_dir_and_unknown_source_kind(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            non_git = root / "plain-export"
+            non_git.mkdir()
+            (non_git / "README.md").write_text("exported\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "requires a real Git checkout"):
+                acc.collect_hbx_purity_receipt(non_git, expected_commit=SAMPLE_COMMIT)
+
+            ev, manifest_path, _ = _build_full_hardware_fixture(root)
+            ev["hbx_purity_receipt"]["source_kind"] = "export"
+            rep = acc.run_acceptance_checks(
+                mode="hardware", evidence=ev, repo_root=REPO_ROOT,
+                manifest_path=manifest_path, expected_commit=SAMPLE_COMMIT,
+            )
+            self.assertFalse(rep["overall_passed"])
+            purity = next(c for c in rep["checks"] if c["id"] == "hbx_four_platform_purity")
+            self.assertTrue(any("source_kind must be 'git'" in e for e in purity["errors"]))
+
+    def test_restored_regressions_wrong_get_snap_wrong_node_missing_reported_sha_and_restored_only_secret(self):
+        # 1. snapshot get pointing to wrong snapshot ID MUST FAIL.
+        ev_get = acc.build_simulated_evidence()
+        for rec in ev_get["migrations"][0]["snapshot_cli_lifecycle"]["executions"]:
+            if rec["command"] == "get":
+                rec["argv"] = ["hbx", "--json", "snapshot", "get", "snap-other-999"]
+        rep_get = acc.run_acceptance_checks(mode="simulated", evidence=ev_get, repo_root=REPO_ROOT)
+        self.assertFalse(rep_get["overall_passed"])
+        mig_g = next(c for c in rep_get["checks"] if c["id"] == "bidirectional_cross_platform_migrations")
+        self.assertTrue(any("snapshot get positional" in e for e in mig_g["errors"]))
+
+        # 2. restore --node mismatch MUST FAIL.
+        ev_node = acc.build_simulated_evidence()
+        argv = ev_node["migrations"][0]["restore_receipt"]["argv"]
+        argv[argv.index("--node") + 1] = "node-wrong-99"
+        rep_node = acc.run_acceptance_checks(mode="simulated", evidence=ev_node, repo_root=REPO_ROOT)
+        self.assertFalse(rep_node["overall_passed"])
+        mig_n = next(c for c in rep_node["checks"] if c["id"] == "bidirectional_cross_platform_migrations")
+        self.assertTrue(any("restore_receipt --node" in e for e in mig_n["errors"]))
+
+        # 3. Missing reported_tree_sha256 MUST FAIL.
+        ev_sha = acc.build_simulated_evidence()
+        del ev_sha["migrations"][0]["reported_tree_sha256"]
+        rep_sha = acc.run_acceptance_checks(mode="simulated", evidence=ev_sha, repo_root=REPO_ROOT)
+        self.assertFalse(rep_sha["overall_passed"])
+        mig_s = next(c for c in rep_sha["checks"] if c["id"] == "bidirectional_cross_platform_migrations")
+        self.assertTrue(any("missing required valid reported_tree_sha256" in e for e in mig_s["errors"]))
+
+        # 4. Secret entry added ONLY to restored_entries (clean source_entries) MUST FAIL on restored_entries specifically.
+        ev_ro = acc.build_simulated_evidence()
+        leak = {
+            "path": "run/sbx-secrets/only-restored",
+            "type": "file",
+            "mode": 0o600,
+            "size": 6,
+            "mod_time_ns": 0,
+            "chunk_digests": [hashlib.sha256(b"secret").hexdigest()],
+        }
+        ev_ro["migrations"][0]["restored_entries"].append(leak)
+        rep_ro = acc.run_acceptance_checks(mode="simulated", evidence=ev_ro, repo_root=REPO_ROOT)
+        self.assertFalse(rep_ro["overall_passed"])
+        mig_ro = next(c for c in rep_ro["checks"] if c["id"] == "bidirectional_cross_platform_migrations")
+        self.assertTrue(
+            any("restored_entries:" in e and "forbidden secret" in e for e in mig_ro["errors"]),
+            mig_ro["errors"],
+        )
+
+    def test_strict_cli_parser_rejects_non_numeric_resources_and_invalid_protocol_ids(self):
+        # 1. Non-numeric --cpu MUST FAIL.
+        ev_cpu = acc.build_simulated_evidence()
+        argv = ev_cpu["migrations"][0]["restore_receipt"]["argv"]
+        argv[argv.index("--cpu") + 1] = "two"
+        rep_cpu = acc.run_acceptance_checks(mode="simulated", evidence=ev_cpu, repo_root=REPO_ROOT)
+        self.assertFalse(rep_cpu["overall_passed"])
+        mig_cpu = next(c for c in rep_cpu["checks"] if c["id"] == "bidirectional_cross_platform_migrations")
+        self.assertTrue(any("requires positive integer" in e for e in mig_cpu["errors"]))
+
+        # 2. Zero --memory MUST FAIL.
+        ev_mem = acc.build_simulated_evidence()
+        argv_m = ev_mem["migrations"][0]["restore_receipt"]["argv"]
+        argv_m[argv_m.index("--memory") + 1] = "0"
+        rep_mem = acc.run_acceptance_checks(mode="simulated", evidence=ev_mem, repo_root=REPO_ROOT)
+        self.assertFalse(rep_mem["overall_passed"])
+        mig_mem = next(c for c in rep_mem["checks"] if c["id"] == "bidirectional_cross_platform_migrations")
+        self.assertTrue(any("requires positive integer" in e for e in mig_mem["errors"]))
+
+        # 3. Invalid protocol.ValidID on --from-snapshot MUST FAIL.
+        ev_id = acc.build_simulated_evidence()
+        argv_id = ev_id["migrations"][0]["restore_receipt"]["argv"]
+        argv_id[argv_id.index("--from-snapshot") + 1] = "Bad_Snap!"
+        rep_id = acc.run_acceptance_checks(mode="simulated", evidence=ev_id, repo_root=REPO_ROOT)
+        self.assertFalse(rep_id["overall_passed"])
+        mig_id = next(c for c in rep_id["checks"] if c["id"] == "bidirectional_cross_platform_migrations")
+        self.assertTrue(any("requires valid protocol ID" in e for e in mig_id["errors"]))
+
+        # 4. Invalid protocol.ValidID on --node MUST FAIL.
+        ev_nid = acc.build_simulated_evidence()
+        argv_nid = ev_nid["migrations"][0]["restore_receipt"]["argv"]
+        argv_nid[argv_nid.index("--node") + 1] = "NODE_UPPER"
+        rep_nid = acc.run_acceptance_checks(mode="simulated", evidence=ev_nid, repo_root=REPO_ROOT)
+        self.assertFalse(rep_nid["overall_passed"])
+        mig_nid = next(c for c in rep_nid["checks"] if c["id"] == "bidirectional_cross_platform_migrations")
+        self.assertTrue(any("requires valid protocol ID" in e for e in mig_nid["errors"]))
 
 
 if __name__ == "__main__":

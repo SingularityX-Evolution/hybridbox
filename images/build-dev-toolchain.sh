@@ -227,7 +227,10 @@ if user.get("ssh_dir_mode") != "0700":
 if mounts["workspace"].get("owner") != f"{uname}:{uname}":
     fail(f"workspace.owner must match '{uname}:{uname}', got {mounts['workspace'].get('owner')!r}")
 
-# Validate tmpfs mount paths, modes, and option consistency (aligned with internal/guest/workload_linux.go).
+# Validate tmpfs mount paths, modes, and key-value option consistency (aligned
+# with internal/guest/workload_linux.go). Duplicate or conflicting keys (e.g.
+# two mode= tokens) are rejected, and normalized options are written back so
+# both --print-plan and generated /etc/fstab emit the identical validated value.
 def validate_tmpfs_mount(label, cfg, expected_path, expected_mode):
     if cfg.get("path") != expected_path:
         fail(f"{label}.path must be {expected_path!r}, got {cfg.get('path')!r}")
@@ -235,11 +238,37 @@ def validate_tmpfs_mount(label, cfg, expected_path, expected_mode):
         fail(f"{label}.fstype must be 'tmpfs', got {cfg.get('fstype')!r}")
     if cfg.get("mode") != expected_mode:
         fail(f"{label}.mode must be {expected_mode!r}, got {cfg.get('mode')!r}")
-    opts = {tok.strip() for tok in str(cfg.get("options", "")).split(",") if tok.strip()}
-    required_opts = {f"mode={expected_mode}", "uid=0", "gid=0", "noexec", "nosuid", "nodev"}
-    missing_opts = sorted(required_opts - opts)
-    if missing_opts:
-        fail(f"{label}.options missing required tmpfs option(s) {missing_opts!r}: {cfg.get('options')!r}")
+    raw_opts = cfg.get("options")
+    if not isinstance(raw_opts, str) or not raw_opts.strip():
+        fail(f"{label}.options must be a non-empty comma-separated string")
+    parsed = {}
+    for raw_tok in raw_opts.split(","):
+        tok = raw_tok.strip()
+        if not tok:
+            fail(f"{label}.options contains empty mount option token: {raw_opts!r}")
+        if any(ch.isspace() or ord(ch) < 32 for ch in tok):
+            fail(f"{label}.options contains whitespace/control characters: {tok!r}")
+        if "=" in tok:
+            key, val = tok.split("=", 1)
+            if not re.match(r"^[a-z][a-z0-9_]*\Z", key) or not re.match(r"^[A-Za-z0-9._-]+\Z", val):
+                fail(f"{label}.options contains malformed key=value option: {tok!r}")
+        else:
+            key, val = tok, None
+            if not re.match(r"^[a-z][a-z0-9_]*\Z", key):
+                fail(f"{label}.options contains malformed flag option: {tok!r}")
+        if key in parsed:
+            fail(f"{label}.options contains duplicate or conflicting option key {key!r}: {raw_opts!r}")
+        parsed[key] = val
+
+    if parsed.get("mode") != expected_mode:
+        fail(f"{label}.options must set mode={expected_mode}, got {parsed.get('mode')!r}")
+    if parsed.get("uid") != "0" or parsed.get("gid") != "0":
+        fail(f"{label}.options must set uid=0 and gid=0: {raw_opts!r}")
+    for req_flag in ("noexec", "nosuid", "nodev"):
+        if req_flag not in parsed or parsed[req_flag] is not None:
+            fail(f"{label}.options missing required tmpfs flag {req_flag!r}: {raw_opts!r}")
+
+    cfg["options"] = ",".join(k if v is None else f"{k}={v}" for k, v in parsed.items())
 
 validate_tmpfs_mount("mounts.secrets_tmpfs", mounts["secrets_tmpfs"], "/run/sbx-secrets", "0711")
 validate_tmpfs_mount("mounts.mounts_tmpfs", mounts["mounts_tmpfs"], "/run/sbx-mounts", "0755")
@@ -251,6 +280,11 @@ if not isinstance(go_ver, str) or not re.match(r"^[0-9]+\.[0-9]+(\.[0-9]+)?\Z", 
 node_major = toolchains["node"].get("major")
 if type(node_major) is not int or node_major < 18:
     fail(f"invalid toolchains.node.major: {node_major!r}")
+node_ver = toolchains["node"].get("version")
+if not isinstance(node_ver, str) or not re.match(r"^[0-9]+\.([0-9]+|x)(\.([0-9]+|x))?\Z", node_ver):
+    fail(f"invalid toolchains.node.version: {node_ver!r}")
+if node_ver.split(".", 1)[0] != str(node_major):
+    fail(f"toolchains.node.version ({node_ver!r}) does not match toolchains.node.major ({node_major})")
 py_ver = toolchains["python"].get("version")
 if not isinstance(py_ver, str) or not re.match(r"^[0-9]+\.[0-9]+\Z", py_ver):
     fail(f"invalid toolchains.python.version: {py_ver!r}")

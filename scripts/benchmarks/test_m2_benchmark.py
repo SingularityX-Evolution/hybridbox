@@ -459,6 +459,89 @@ class M2BenchmarkTest(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("invalid --go-sha256", proc.stderr)
 
+    def test_dev_toolchain_rejects_duplicate_conflicting_tmpfs_options_and_node_version_mismatch(self):
+        script = REPO_ROOT / "images" / "build-dev-toolchain.sh"
+        base_recipe = json.loads((REPO_ROOT / "images" / "dev-toolchain.json").read_text(encoding="utf-8"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+
+            # 1. Conflicting duplicate mode= options in secrets_tmpfs MUST FAIL.
+            bad_dup = json.loads(json.dumps(base_recipe))
+            bad_dup["mounts"]["secrets_tmpfs"]["options"] = (
+                "mode=0711,mode=0700,uid=0,gid=0,size=16m,noexec,nosuid,nodev"
+            )
+            rp_dup = root / "bad_dup.json"
+            rp_dup.write_text(json.dumps(bad_dup), encoding="utf-8")
+            proc_dup = subprocess.run(
+                ["bash", str(script), "--dry-run", "--arch", "amd64", "--recipe", str(rp_dup)],
+                capture_output=True, text=True, encoding="utf-8", timeout=30,
+            )
+            self.assertNotEqual(proc_dup.returncode, 0)
+            self.assertIn("duplicate or conflicting option key", proc_dup.stderr)
+
+            # 2. Mismatched node.version vs node.major MUST FAIL.
+            bad_node = json.loads(json.dumps(base_recipe))
+            bad_node["toolchains"]["node"]["version"] = "20.x"
+            bad_node["toolchains"]["node"]["major"] = 22
+            rp_node = root / "bad_node.json"
+            rp_node.write_text(json.dumps(bad_node), encoding="utf-8")
+            proc_node = subprocess.run(
+                ["bash", str(script), "--dry-run", "--arch", "amd64", "--recipe", str(rp_node)],
+                capture_output=True, text=True, encoding="utf-8", timeout=30,
+            )
+            self.assertNotEqual(proc_node.returncode, 0)
+            self.assertIn("does not match toolchains.node.major", proc_node.stderr)
+
+            # 3. Missing node.version MUST FAIL.
+            missing_node = json.loads(json.dumps(base_recipe))
+            del missing_node["toolchains"]["node"]["version"]
+            rp_miss = root / "missing_node.json"
+            rp_miss.write_text(json.dumps(missing_node), encoding="utf-8")
+            proc_miss = subprocess.run(
+                ["bash", str(script), "--dry-run", "--arch", "amd64", "--recipe", str(rp_miss)],
+                capture_output=True, text=True, encoding="utf-8", timeout=30,
+            )
+            self.assertNotEqual(proc_miss.returncode, 0)
+            self.assertIn("invalid toolchains.node.version", proc_miss.stderr)
+
+            # 4. Valid options with spaces normalize cleanly in emitted plan.
+            norm_recipe = json.loads(json.dumps(base_recipe))
+            norm_recipe["mounts"]["secrets_tmpfs"]["options"] = (
+                "mode=0711, uid=0, gid=0, size=16m, noexec, nosuid, nodev"
+            )
+            rp_norm = root / "norm.json"
+            rp_norm.write_text(json.dumps(norm_recipe), encoding="utf-8")
+            proc_norm = subprocess.run(
+                ["bash", str(script), "--dry-run", "--arch", "amd64", "--recipe", str(rp_norm)],
+                capture_output=True, text=True, encoding="utf-8", timeout=30, check=True,
+            )
+            plan = json.loads(proc_norm.stdout)
+            self.assertEqual(
+                plan["mounts"]["secrets_tmpfs"]["options"],
+                "mode=0711,uid=0,gid=0,size=16m,noexec,nosuid,nodev",
+            )
+
+    def test_release_workflow_semver_regex_rejects_leading_zero_prerelease_and_build_metadata(self):
+        import re
+
+        wf_text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        m = re.search(r"grep -Eq '([^']+)'", wf_text)
+        self.assertIsNotNone(m, "SemVer grep pattern missing in release.yml")
+        pat = re.compile(m.group(1))
+        for good in ("v1.2.3", "v0.1.0", "v1.2.3-rc.1", "v1.2.3-rc.0", "v1.2.3-01a", "v2.0.0-alpha.1.beta"):
+            self.assertIsNotNone(pat.fullmatch(good), f"expected valid SemVer tag {good!r}")
+        for bad in (
+            "v1.2.3-rc.01",
+            "v1.2.3-00",
+            "v1.2.3-",
+            "v1.2.3-rc..1",
+            "v01.2.3",
+            "v1.2.3+build.1",
+            "v1.2.3-rc.1+sha.abc",
+        ):
+            self.assertIsNone(pat.fullmatch(bad), f"expected invalid SemVer tag {bad!r} to be rejected")
+
 
 if __name__ == "__main__":
     unittest.main()
