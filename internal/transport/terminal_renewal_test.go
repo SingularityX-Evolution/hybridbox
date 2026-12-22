@@ -71,77 +71,107 @@ func signedRenewal(t *testing.T, private ed25519.PrivateKey, original protocol.G
 }
 
 func TestTerminalRenewsSameShellAndStillExpires(t *testing.T) {
-	_, stream, g, private, shells := renewableTerminal(t, 300*time.Millisecond, time.Second)
-	if !stream.Renewable() {
-		t.Fatal("capability missing")
-	}
-	if err := stream.Renew(signedRenewal(t, private, g, 700*time.Millisecond)); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(time.Until(g.ExpiresAt) + 30*time.Millisecond)
-	if err := stream.Send(protocol.TerminalMessage{Type: "input", Data: []byte("same shell")}); err != nil {
-		t.Fatal(err)
-	}
-	if m, err := stream.Receive(); err != nil || string(m.Data) != "same shell" || shells.Load() != 1 {
-		t.Fatalf("renewed shell = %+v, %v; shells = %d", m, err, shells.Load())
-	}
-	if _, err := stream.Receive(); err == nil {
-		t.Fatal("renewed terminal outlived new expiry")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		_, stream, g, private, shells := renewableTerminal(t, 300*time.Millisecond, time.Second)
+		if !stream.Renewable() {
+			t.Fatal("capability missing")
+		}
+		// A later expiry alone cannot renew a grant issued in the same tick.
+		const ttl = 700 * time.Millisecond
+		if err := stream.Renew(signedRenewal(t, private, g, ttl)); err == nil {
+			t.Fatal("same-tick renewal accepted")
+		}
+		time.Sleep(time.Nanosecond)
+		expires := time.Now().Add(ttl)
+		if err := stream.Renew(signedRenewal(t, private, g, ttl)); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Until(g.ExpiresAt))
+		if err := stream.Send(protocol.TerminalMessage{Type: "input", Data: []byte("same shell")}); err != nil {
+			t.Fatal(err)
+		}
+		if m, err := stream.Receive(); err != nil || string(m.Data) != "same shell" || shells.Load() != 1 {
+			t.Fatalf("renewed shell = %+v, %v; shells = %d", m, err, shells.Load())
+		}
+		// Observe the node closing the stream, not the client's own deadline.
+		if err := stream.conn.SetReadDeadline(expires.Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stream.Receive(); !errors.Is(err, io.EOF) || !time.Now().Equal(expires) {
+			t.Fatalf("expected EOF at renewed expiry, got %v at offset %s", err, time.Since(expires))
+		}
+	})
 }
 
 func TestTerminalRenewalRejectsScopeSignatureAndRevocation(t *testing.T) {
-	for _, mode := range []string{"scope", "signature", "replay", "revoked", "policy", "expired"} {
+	for _, mode := range []string{"scope", "signature", "replay", "same-issue", "same-expiry", "revoked", "policy", "expired", "slow-policy"} {
 		t.Run(mode, func(t *testing.T) {
-			s, stream, g, private, _ := renewableTerminal(t, 250*time.Millisecond, time.Second)
-			next := g
-			if mode == "scope" {
-				next.Actor = "another-user"
-			}
-			signed := signedRenewal(t, private, next, time.Second)
-			if mode == "signature" {
-				signed.Signature = base64.RawURLEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))
-			}
-			if mode == "replay" {
-				signed, _ = authz.Sign(private, g)
-			}
-			if mode == "revoked" {
-				s.Revoke(g.ID)
-			}
-			if mode == "policy" {
-				s.cfg.Authorize = func(context.Context, protocol.Grant) error { return errors.New("denied") }
-			}
-			if mode == "expired" {
-				time.Sleep(300 * time.Millisecond)
-			}
-			// Bypass client validation to exercise node authorization directly.
-			_ = writeFrame(stream.conn, terminalControl{Type: "renew", Grant: &signed})
-			_ = stream.conn.SetReadDeadline(time.Now().Add(time.Second))
-			if _, err := stream.Receive(); err == nil {
-				t.Fatal("invalid renewal kept terminal open")
-			}
+			synctest.Test(t, func(t *testing.T) {
+				s, stream, g, private, _ := renewableTerminal(t, 250*time.Millisecond, time.Second)
+				if mode != "same-issue" {
+					time.Sleep(time.Nanosecond)
+				}
+				next := g
+				if mode == "scope" {
+					next.Actor = "another-user"
+				}
+				ttl := time.Second
+				if mode == "same-expiry" {
+					ttl = time.Until(g.ExpiresAt)
+				}
+				signed := signedRenewal(t, private, next, ttl)
+				switch mode {
+				case "signature":
+					signed.Signature = base64.RawURLEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))
+				case "replay":
+					signed, _ = authz.Sign(private, g)
+				case "revoked":
+					s.Revoke(g.ID)
+				case "policy":
+					s.cfg.Authorize = func(context.Context, protocol.Grant) error { return errors.New("denied") }
+				case "expired":
+					time.Sleep(time.Until(g.ExpiresAt))
+				case "slow-policy":
+					s.cfg.Authorize = func(context.Context, protocol.Grant) error {
+						time.Sleep(time.Until(g.ExpiresAt))
+						return nil
+					}
+				}
+				// Bypass client validation to exercise node authorization directly.
+				wantClose := time.Now()
+				if mode == "slow-policy" {
+					wantClose = g.ExpiresAt
+				}
+				if err := writeFrame(stream.conn, terminalControl{Type: "renew", Grant: &signed}); err != nil && mode != "revoked" && mode != "expired" {
+					t.Fatal(err)
+				}
+				if _, err := stream.Receive(); !errors.Is(err, io.EOF) || !time.Now().Equal(wantClose) {
+					t.Fatalf("expected EOF at rejection, got %v at offset %s", err, time.Since(wantClose))
+				}
+			})
 		})
 	}
 }
 
 func TestTerminalIdleIgnoresRenewalAndResize(t *testing.T) {
-	_, stream, g, private, _ := renewableTerminal(t, time.Second, 120*time.Millisecond)
-	started := time.Now()
-	for i := 0; i < 3; i++ {
-		if err := stream.Send(protocol.TerminalMessage{Type: "resize", Cols: 100, Rows: 30}); err != nil {
-			t.Fatal(err)
+	synctest.Test(t, func(t *testing.T) {
+		const idle = 120 * time.Millisecond
+		_, stream, g, private, _ := renewableTerminal(t, time.Second, idle)
+		started := time.Now()
+		for i := 0; i < 3; i++ {
+			// Advance before every issuance, including the first renewal.
+			time.Sleep(25 * time.Millisecond)
+			if err := stream.Send(protocol.TerminalMessage{Type: "resize", Cols: 100, Rows: 30}); err != nil {
+				t.Fatal(err)
+			}
+			if err := stream.Renew(signedRenewal(t, private, g, 2*time.Second)); err != nil {
+				t.Fatal(err)
+			}
 		}
-		if err := stream.Renew(signedRenewal(t, private, g, 2*time.Second)); err != nil {
-			t.Fatal(err)
+		if _, err := stream.Receive(); !errors.Is(err, io.EOF) || time.Since(started) != idle {
+			t.Fatalf("expected EOF at idle deadline, got %v after %s", err, time.Since(started))
 		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if _, err := stream.Receive(); err == nil {
-		t.Fatal("idle terminal remained open")
-	}
-	if time.Since(started) > 400*time.Millisecond {
-		t.Fatal("control traffic extended idle timeout")
-	}
+	})
 }
 
 func TestTerminalInputAndOutputKeepSessionActive(t *testing.T) {
@@ -164,25 +194,27 @@ func TestTerminalInputAndOutputKeepSessionActive(t *testing.T) {
 }
 
 func TestMaintainTerminalAuthorizationRetriesThenClosesOnDenial(t *testing.T) {
-	_, stream, g, private, _ := renewableTerminal(t, 300*time.Millisecond, 2*time.Second)
-	initial, _ := authz.Sign(private, g)
-	var calls int
-	err := MaintainTerminalAuthorization(context.Background(), stream, initial, func(context.Context) (protocol.SignedGrant, error) {
-		calls++
-		if calls == 1 {
-			return protocol.SignedGrant{}, errors.New("temporary outage")
+	synctest.Test(t, func(t *testing.T) {
+		_, stream, g, private, _ := renewableTerminal(t, 300*time.Millisecond, 2*time.Second)
+		initial, _ := authz.Sign(private, g)
+		var calls int
+		err := MaintainTerminalAuthorization(context.Background(), stream, initial, func(context.Context) (protocol.SignedGrant, error) {
+			calls++
+			if calls == 1 {
+				return protocol.SignedGrant{}, errors.New("temporary outage")
+			}
+			if calls == 2 {
+				return signedRenewal(t, private, g, 500*time.Millisecond), nil
+			}
+			return protocol.SignedGrant{}, ErrTerminalAuthorizationDenied
+		})
+		if !errors.Is(err, ErrTerminalAuthorizationDenied) || calls != 3 {
+			t.Fatalf("calls=%d, err=%v", calls, err)
 		}
-		if calls == 2 {
-			return signedRenewal(t, private, g, 500*time.Millisecond), nil
+		if _, err := stream.Receive(); err == nil {
+			t.Fatal("denied terminal not closed")
 		}
-		return protocol.SignedGrant{}, ErrTerminalAuthorizationDenied
 	})
-	if !errors.Is(err, ErrTerminalAuthorizationDenied) || calls != 3 {
-		t.Fatalf("calls=%d, err=%v", calls, err)
-	}
-	if _, err := stream.Receive(); err == nil {
-		t.Fatal("denied terminal not closed")
-	}
 }
 
 func TestTerminalIdleRequiresOnlyInputOrOnlyOutput(t *testing.T) {
@@ -240,44 +272,48 @@ func TestTerminalIdleRequiresOnlyInputOrOnlyOutput(t *testing.T) {
 }
 
 func TestMaintainTerminalAuthorizationRetriesTimeoutWithoutOverlap(t *testing.T) {
-	_, stream, g, private, _ := renewableTerminal(t, 450*time.Millisecond, 2*time.Second)
-	initial, _ := authz.Sign(private, g)
-	var calls, running atomic.Int64
-	err := maintainTerminalAuthorization(context.Background(), stream, initial, func(ctx context.Context) (protocol.SignedGrant, error) {
-		if running.Add(1) != 1 {
-			t.Error("concurrent renewal callbacks")
+	synctest.Test(t, func(t *testing.T) {
+		_, stream, g, private, _ := renewableTerminal(t, 450*time.Millisecond, 2*time.Second)
+		initial, _ := authz.Sign(private, g)
+		var calls, running atomic.Int64
+		err := maintainTerminalAuthorization(context.Background(), stream, initial, func(ctx context.Context) (protocol.SignedGrant, error) {
+			if running.Add(1) != 1 {
+				t.Error("concurrent renewal callbacks")
+			}
+			defer running.Add(-1)
+			switch calls.Add(1) {
+			case 1:
+				<-ctx.Done()
+				return protocol.SignedGrant{}, ctx.Err()
+			case 2:
+				return signedRenewal(t, private, g, 300*time.Millisecond), nil
+			default:
+				return protocol.SignedGrant{}, ErrTerminalAuthorizationDenied
+			}
+		}, 25*time.Millisecond)
+		if !errors.Is(err, ErrTerminalAuthorizationDenied) || calls.Load() != 3 {
+			t.Fatalf("calls=%d err=%v", calls.Load(), err)
 		}
-		defer running.Add(-1)
-		switch calls.Add(1) {
-		case 1:
-			<-ctx.Done()
-			return protocol.SignedGrant{}, ctx.Err()
-		case 2:
-			return signedRenewal(t, private, g, 300*time.Millisecond), nil
-		default:
-			return protocol.SignedGrant{}, ErrTerminalAuthorizationDenied
-		}
-	}, 25*time.Millisecond)
-	if !errors.Is(err, ErrTerminalAuthorizationDenied) || calls.Load() != 3 {
-		t.Fatalf("calls=%d err=%v", calls.Load(), err)
-	}
+	})
 }
 
 func TestMaintainTerminalAuthorizationBoundsUncooperativeCallback(t *testing.T) {
-	_, stream, g, private, _ := renewableTerminal(t, 200*time.Millisecond, time.Second)
-	initial, _ := authz.Sign(private, g)
-	release := make(chan struct{})
-	defer close(release)
-	var calls atomic.Int64
-	started := time.Now()
-	err := maintainTerminalAuthorization(context.Background(), stream, initial, func(context.Context) (protocol.SignedGrant, error) {
-		calls.Add(1)
-		<-release
-		return protocol.SignedGrant{}, errors.New("late result")
-	}, 10*time.Millisecond)
-	if err == nil || calls.Load() != 1 || time.Since(started) > 500*time.Millisecond {
-		t.Fatalf("calls=%d elapsed=%s err=%v", calls.Load(), time.Since(started), err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		_, stream, g, private, _ := renewableTerminal(t, 200*time.Millisecond, time.Second)
+		initial, _ := authz.Sign(private, g)
+		release := make(chan struct{})
+		defer close(release)
+		var calls atomic.Int64
+		started := time.Now()
+		err := maintainTerminalAuthorization(context.Background(), stream, initial, func(context.Context) (protocol.SignedGrant, error) {
+			calls.Add(1)
+			<-release
+			return protocol.SignedGrant{}, errors.New("late result")
+		}, 10*time.Millisecond)
+		if err == nil || calls.Load() != 1 || time.Since(started) > 500*time.Millisecond {
+			t.Fatalf("calls=%d elapsed=%s err=%v", calls.Load(), time.Since(started), err)
+		}
+	})
 }
 
 func TestMaintainTerminalAuthorizationClosesBlockedWriteOnCancel(t *testing.T) {

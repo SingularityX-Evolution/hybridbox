@@ -15,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/testutil"
 )
 
 func caFile(t *testing.T, s *httptest.Server) string {
@@ -109,25 +111,28 @@ func TestPinnedTLSHeadersErrorsAndRedirect(t *testing.T) {
 	}
 }
 func TestInvalidCAAndSymlinkConfig(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "bad.pem")
-	if e := os.WriteFile(p, []byte("not-a-certificate"), 0600); e != nil {
-		t.Fatal(e)
-	}
-	if _, e := New(Config{URL: "https://localhost", CAFile: p}); e == nil {
-		t.Fatal("invalid CA accepted")
-	}
-	target := filepath.Join(t.TempDir(), "target.json")
-	if e := Save(target, Config{}); e != nil {
-		t.Fatal(e)
-	}
-	link := filepath.Join(t.TempDir(), "config.json")
-	if e := os.Symlink(target, link); e != nil {
-		t.Fatal(e)
-	}
-	if _, e := Load(link); e == nil {
-		t.Fatal("symlink config loaded")
-	}
-	if e := Save(link, Config{Token: "secret"}); e == nil {
-		t.Fatal("symlink config overwritten")
-	}
+	t.Run("invalid_ca", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "bad.pem")
+		if e := os.WriteFile(p, []byte("not-a-certificate"), 0600); e != nil {
+			t.Fatal(e)
+		}
+		if _, e := New(Config{URL: "https://localhost", CAFile: p}); e == nil {
+			t.Fatal("invalid CA accepted")
+		}
+	})
+	t.Run("symlink_config", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "target.json")
+		if e := Save(target, Config{}); e != nil {
+			t.Fatal(e)
+		}
+		link := filepath.Join(dir, "config.json")
+		testutil.Symlink(t, target, link)
+		if _, e := Load(link); e == nil {
+			t.Fatal("symlink config loaded")
+		}
+		if e := Save(link, Config{Token: "secret"}); e == nil {
+			t.Fatal("symlink config overwritten")
+		}
+	})
 }
