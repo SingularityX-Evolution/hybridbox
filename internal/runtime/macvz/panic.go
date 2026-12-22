@@ -173,7 +173,7 @@ func (a *Adapter) confirmDisconnected(ctx context.Context, r record) error {
 }
 
 func (a *Adapter) destroyWorkspace(ctx context.Context, r record) error {
-	if !protocol.ValidID(r.Sandbox.WorkDiskID) || r.Disk != runtimeutil.ShortID("w", r.Sandbox.WorkDiskID) {
+	if !protocol.ValidID(r.Sandbox.WorkDiskID) || r.Disk != runtimeutil.ShortID("w", r.diskID()) {
 		return errors.New("workspace identity mismatch")
 	}
 	entries, err := os.ReadDir(filepath.Join(a.cfg.StateDir, "instances"))

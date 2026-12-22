@@ -44,12 +44,18 @@ type HostConfig struct {
 	MaxVMs              int                  `json:"max_vms"`
 }
 type Helper struct {
-	Config      HostConfig
-	Run         runtimeutil.Runner
-	reserveDisk func(*os.File, int64) error // injectable only by package tests
-	kernel      kernelAccess
+	verifiedBase bool
+	mode         protocol.CoWMode
+	blank        bool
+	Config       HostConfig
+	Run          runtimeutil.Runner
+	reserveDisk  func(*os.File, int64) error // injectable only by package tests
+	kernel       kernelAccess
 }
 type fcRecord struct {
+	CoW              protocol.CoWMode
+	SeedSHA, Origin  string
+	Blank            bool
 	Sandbox          protocol.Sandbox
 	Name             string
 	Endpoint         protocol.GuestEndpoint
@@ -130,7 +136,7 @@ func (h Helper) Handle(ctx context.Context, q Request) Response {
 			return r
 		}
 	}
-	if q.Action == "probe" || q.Action == "create" || q.Action == "start" || q.Action == "capacity" || q.Action == "resize" {
+	if q.Action == "claim-blank" || q.Action == "probe" || q.Action == "create" || q.Action == "start" || q.Action == "capacity" || q.Action == "resize" {
 		if err := h.restrict(q); err != nil {
 			r.Error = err.Error()
 			return r
@@ -156,7 +162,11 @@ func (h Helper) Handle(ctx context.Context, q Request) Response {
 			return r
 		}
 		f.Close()
-		for _, b := range []string{"ip", "nft", "debugfs", "mkfs.ext4", "ssh", "ssh-keygen"} {
+		tools := []string{"ip", "nft", "mkfs.ext4", "ssh", "ssh-keygen"}
+		if q.CoW == "" || q.CoW == protocol.CoWModeCopy {
+			tools = append(tools, "debugfs")
+		}
+		for _, b := range tools {
 			if _, e = exec.LookPath(b); e != nil {
 				r.Capability.Reason = e.Error()
 				return r
@@ -192,8 +202,25 @@ func (h Helper) Handle(ctx context.Context, q Request) Response {
 		return r
 	}
 	defer unlock()
+	if q.Action == "cow" {
+		r.CoW, e = h.resolveCoW(q.CoW)
+		if e == nil && r.CoW != protocol.CoWModeCopy {
+			e = h.probeVolume()
+		}
+		if e != nil {
+			r.Error = e.Error()
+		}
+		return r
+	}
+	if q.Action == "sweep-blanks" {
+		if err := h.sweepBlanks(ctx); err != nil {
+			r.Error = err.Error()
+		}
+		return r
+	}
 	if q.Action == "capacity" {
-		r.Capacity, e = h.capacity("")
+		r.Capability.ResourceLimits = h.effectiveLimits()
+		r.Capacity, e = h.measureCapacity("", q.TenantCapacity)
 		if e != nil {
 			r.Error = e.Error()
 		}
@@ -205,6 +232,13 @@ func (h Helper) Handle(ctx context.Context, q Request) Response {
 	}
 	if !protocol.ValidID(id) {
 		r.Error = "invalid sandbox ID"
+		return r
+	}
+	if q.Action == "workspace-exists" {
+		r.WorkspaceExists, e = h.workspaceExists(ctx, id)
+		if e != nil {
+			r.Error = e.Error()
+		}
 		return r
 	}
 	if (q.Action == "create" || q.Action == "start") && !runtimeutil.ValidSHA(q.HelperSHA256) {
@@ -219,7 +253,14 @@ func (h Helper) Handle(ctx context.Context, q Request) Response {
 		}
 	}
 	if q.Action == "create" {
-		rec, e = h.create(ctx, q.Sandbox)
+		h.mode, e = h.resolveCoW(q.CoW)
+		if e == nil && q.Blank {
+			h.blank = true
+			e = h.validateBlank(q.Sandbox)
+		}
+		if e == nil {
+			rec, e = h.create(ctx, q.Sandbox)
+		}
 	} else {
 		rec, e = h.read(id)
 	}
@@ -227,7 +268,7 @@ func (h Helper) Handle(ctx context.Context, q Request) Response {
 		r.State = protocol.RuntimeState{ID: id, State: "absent"}
 		return r
 	}
-	if errors.Is(e, os.ErrNotExist) && q.Action == "delete" {
+	if errors.Is(e, os.ErrNotExist) && (q.Action == "delete" || q.Action == "discard-blank") {
 		return r
 	}
 	if e != nil {
@@ -235,7 +276,15 @@ func (h Helper) Handle(ctx context.Context, q Request) Response {
 		return r
 	}
 	switch q.Action {
+	case "claim-blank":
+		r.State, e = h.claimBlank(ctx, rec, q)
+	case "discard-blank":
+		e = h.discardBlank(ctx, rec)
 	case "create", "start":
+		if rec.Blank != q.Blank || q.Action == "start" && rec.Blank {
+			e = errors.New("invalid pool lifecycle")
+			break
+		}
 		// Only the hash is consumed by the privileged host. HelperPath remains
 		// opaque metadata; the unprivileged adapter uploads its validated bytes.
 		if rec, e = h.prepareHelperUpdate(rec, q); e == nil {
@@ -359,7 +408,7 @@ func (h *Helper) read(id string) (fcRecord, error) {
 		return r, errors.New("invalid sandbox ID")
 	}
 	e := runtimeutil.ReadJSON(filepath.Join(h.dir(id), "record.json"), &r)
-	if e == nil && (r.Sandbox.ID != id || r.Name != runtimeutil.ShortID("s", id)) {
+	if e == nil && (r.Sandbox.ID != id || r.Name != runtimeutil.ShortID("s", r.machineID()) || (r.Origin != "" && !protocol.ValidID(r.Origin))) {
 		e = errors.New("sandbox ownership mismatch")
 	}
 	return r, e
@@ -402,6 +451,7 @@ func (h *Helper) create(ctx context.Context, s protocol.Sandbox) (fcRecord, erro
 	if e := h.approvedImage(s.Environment.Image, s.Environment.ImageSHA256); e != nil {
 		return r, e
 	}
+	h.verifiedBase = true
 	if e := h.approvedImage(s.Environment.Kernel, s.Environment.KernelSHA256); e != nil {
 		return r, e
 	}
@@ -430,7 +480,7 @@ func (h *Helper) create(ctx context.Context, s protocol.Sandbox) (fcRecord, erro
 	if e := h.admit(s); e != nil {
 		return r, e
 	}
-	r = fcRecord{Sandbox: s, Name: runtimeutil.ShortID("s", s.ID)}
+	r = fcRecord{CoW: h.mode, Blank: h.blank, Sandbox: s, Name: runtimeutil.ShortID("s", s.ID)}
 	if e := os.MkdirAll(h.dir(s.ID), 0700); e != nil {
 		return r, e
 	}
@@ -439,6 +489,9 @@ func (h *Helper) create(ctx context.Context, s protocol.Sandbox) (fcRecord, erro
 	return r, h.save(r)
 }
 func (h *Helper) ensureKeys(ctx context.Context, r fcRecord) error {
+	if r.Origin != "" {
+		return nil
+	}
 	for _, key := range []string{"user_key", "host_key"} {
 		p := filepath.Join(h.dir(r.Sandbox.ID), key)
 		if _, e := os.Stat(p); errors.Is(e, os.ErrNotExist) {
@@ -615,7 +668,11 @@ func (h *Helper) prepareDisks(ctx context.Context, r fcRecord) error {
 		return e
 	}
 	rootfs := filepath.Join(root, "rootfs.ext4")
-	if _, e := os.Stat(rootfs); errors.Is(e, os.ErrNotExist) {
+	if r.overlay() {
+		if err := h.prepareOverlay(ctx, r); err != nil {
+			return err
+		}
+	} else if _, e := os.Stat(rootfs); errors.Is(e, os.ErrNotExist) {
 		finalRootfs := rootfs
 		rootfs = filepath.Join(h.dir(r.Sandbox.ID), "prepared-rootfs.partial")
 		_ = os.Remove(rootfs)
@@ -699,7 +756,7 @@ func (h *Helper) prepareDisks(ctx context.Context, r fcRecord) error {
 	if e := os.MkdirAll(filepath.Dir(work), 0700); e != nil {
 		return e
 	}
-	if err := h.ensureWorkDisk(ctx, work, int64(r.Sandbox.Resources.DiskGiB)<<30); err != nil {
+	if err := h.prepareWork(ctx, r, work, int64(r.Sandbox.Resources.DiskGiB)<<30); err != nil {
 		return err
 	}
 	link := filepath.Join(root, "workspace.ext4")
@@ -713,7 +770,11 @@ func (h *Helper) prepareDisks(ctx context.Context, r fcRecord) error {
 	if diskErr != nil || linkErr != nil || !diskInfo.Mode().IsRegular() || !os.SameFile(diskInfo, linkInfo) {
 		return errors.New("jail workspace does not reference the assigned disk")
 	}
-	for _, p := range []string{rootfs, kernel, work} {
+	paths := []string{kernel, work}
+	if !r.overlay() {
+		paths = append(paths, rootfs)
+	}
+	for _, p := range paths {
 		if e := os.Chown(p, h.Config.UID, h.Config.GID); e != nil {
 			return e
 		}
@@ -770,6 +831,22 @@ func (h *Helper) start(ctx context.Context, r fcRecord) (state protocol.RuntimeS
 	}
 	if e = h.ensureKeys(ctx, r); e != nil {
 		return state, e
+	}
+	if r.overlay() && !h.verifiedBase {
+		// An image may have been replaced between installation and restart.
+		if e = h.approvedImage(r.Sandbox.Environment.Image, r.Sandbox.Environment.ImageSHA256); e != nil {
+			return state, e
+		}
+	}
+	if r.overlay() && r.Origin == "" {
+		data, err := seedImage(h.dir(r.Sandbox.ID), r.seedID())
+		if err != nil {
+			return state, err
+		}
+		r.SeedSHA = ImageDigest(data)
+		if err = h.save(r); err != nil {
+			return state, err
+		}
 	}
 	if e = h.prepareDisks(ctx, r); e != nil {
 		return state, e
@@ -928,6 +1005,11 @@ func (h *Helper) inspect(ctx context.Context, r fcRecord) (protocol.RuntimeState
 		return s, err
 	}
 	command := "set -e; cat /etc/hybridbox/sandbox-id /proc/sys/kernel/random/boot_id; mountpoint -q /workspace; test -x /usr/local/bin/sbx-guest-helper"
+	expected := r.Sandbox.ID
+	if r.Blank {
+		command = runtimeutil.BlankProbe
+		expected = "blank"
+	}
 	if r.HelperSHA256 != "" {
 		command += "; " + runtimeutil.HelperDigestCommand
 	}
@@ -941,7 +1023,7 @@ func (h *Helper) inspect(ctx context.Context, r fcRecord) (protocol.RuntimeState
 	if r.HelperSHA256 != "" {
 		wantFields = 4
 	}
-	if len(parts) != wantFields || parts[0] != r.Sandbox.ID {
+	if len(parts) != wantFields || parts[0] != expected {
 		s.Reason = "guest identity mismatch"
 		return s, nil
 	}

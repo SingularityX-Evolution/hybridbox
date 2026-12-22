@@ -10,9 +10,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/hoststorage"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
 )
@@ -416,5 +418,158 @@ func TestWP1aMacCapacityAllowsLargerVMWithinNodeLocks(t *testing.T) {
 	next.ID, next.Name, next.WorkDiskID = "sb-next", "next", "disk-next"
 	if _, err := a.Create(context.Background(), next); err == nil || !strings.Contains(err.Error(), "vCPU budget") {
 		t.Fatalf("aggregate CPU lock bypassed: %v", err)
+	}
+}
+
+type ledgerInventory []byte
+
+func (inv ledgerInventory) Run(_ context.Context, _ []string, _ []byte, _ string, args ...string) ([]byte, error) {
+	if strings.Join(args, " ") != "--tty=false list --json" {
+		return nil, errors.New("unexpected inventory command")
+	}
+	return inv, nil
+}
+
+func allocated(t *testing.T, path string) int64 {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.Sys().(*syscall.Stat_t).Blocks * 512
+}
+
+// Use actual shared extents when available. The accounting rules are also
+// testable with ordinary files on volumes without clone support.
+func ledgerFixture(t *testing.T, clones int, withSparse bool) (*Adapter, []string, string, string) {
+	t.Helper()
+	a, _, s := fixture(t)
+	a.cfg.AccountingRoot = filepath.Dir(a.cfg.StateDir)
+	unlock, err := a.begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	template := filepath.Join(a.goldenPath("fixture"), "disk")
+	data := bytes.Repeat([]byte("root"), 16384)
+	if err := runtimeutil.AtomicWrite(template, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	canClone := runtimeutil.ProbeClone(a.cfg.StateDir) == nil
+	var inv bytes.Buffer
+	var paths []string
+	var raw string
+	for i := 0; i < clones || i == clones && withSparse; i++ {
+		s.ID = fmt.Sprintf("sb-%d", i)
+		s.WorkDiskID = fmt.Sprintf("workspace-%d", i)
+		s.Resources.DiskGiB = 10
+		r := record{Sandbox: s, Name: runtimeutil.ShortID("s", s.ID), Disk: runtimeutil.ShortID("w", s.WorkDiskID), Dir: filepath.Dir(a.recPath(s.ID)), SourceLabel: "template"}
+		if err := json.NewEncoder(&inv).Encode(map[string]string{"name": r.Name, "status": "Stopped"}); err != nil {
+			t.Fatal(err)
+		}
+		work := filepath.Join(a.home(), "_disks", r.Disk, "datadisk")
+		if i == clones {
+			raw = work
+			r.SourceLabel = ""
+			r.HostMounts = []hoststorage.Mount{{Dataset: "shared", Target: "/data/shared"}}
+			r.Sandbox.Resources.DiskGiB = 18
+			if err := runtimeutil.AtomicWrite(raw, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Truncate(raw, 18*gib); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			for _, path := range []string{filepath.Join(a.home(), r.Name, "disk"), work} {
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if canClone {
+					err = runtimeutil.CloneDisk(template, path)
+				} else {
+					err = os.WriteFile(path, data, 0600)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				paths = append(paths, path)
+			}
+		}
+		if err := a.write(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.run = ledgerInventory(inv.Bytes())
+	return a, paths, template, raw
+}
+
+func TestMixedClonesNeverOffsetSparseHostWorkspace(t *testing.T) {
+	a, _, _, raw := ledgerFixture(t, 5, true)
+	c, err := a.Capacity(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	private := allocated(t, raw)
+	liability := (5*(10+5)+18)*gib - private
+	if private <= 0 || private >= 18*gib || c.ReservedDiskBytes != 0 || c.CommittedDiskBytes-c.ManagedDiskBytes != liability {
+		t.Fatalf("incorrect mixed ledger, private=%d: %+v", private, c)
+	}
+	limits := protocol.DefaultNodeLimits()
+	limits.MaxDiskGiB = 128
+	s := protocol.Sandbox{Resources: protocol.Resources{VCPU: 1, MemoryMiB: 512, DiskGiB: 1}}
+	c.DiskFreeBytes = int64(limits.MinFreeDiskGiB)*gib + liability + allocationDiskBytes(s, true)
+	if err := checkAdmission(limits, c, s, true); err != nil {
+		t.Fatalf("at free floor: %v", err)
+	}
+	c.DiskFreeBytes--
+	if err := checkAdmission(limits, c, s, true); err == nil {
+		t.Fatal("shared extents masked a sparse workspace commitment")
+	}
+}
+
+func TestCloneGrowthChargesTemplateOnce(t *testing.T) {
+	a, paths, template, _ := ledgerFixture(t, 4, false)
+	before, err := a.Capacity(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial := allocated(t, template)
+	for _, path := range append(paths, template) {
+		if err := os.WriteFile(path, bytes.Repeat([]byte("growth"), 65536), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	growth := allocated(t, template) - initial
+	c, err := a.Capacity(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := before.ManagedDiskBytes + growth
+	if growth <= 0 || c.ManagedDiskBytes != base || c.CommittedDiskBytes != base+60*gib || c.ReservedDiskBytes != 0 {
+		t.Fatalf("clone blocks or reservations counted twice: before=%+v after=%+v", before, c)
+	}
+	limits := protocol.DefaultNodeLimits()
+	limits.MaxDiskGiB = 80
+	c.DiskFreeBytes = 160 * gib
+	reserve := 20*gib - base
+	if err := checkAdmissionBytes(limits, c, protocol.Sandbox{}, reserve); err != nil {
+		t.Fatalf("refused exact disk budget: %v", err)
+	}
+	if err := checkAdmissionBytes(limits, c, protocol.Sandbox{}, reserve+1); err == nil {
+		t.Fatal("exceeded disk budget")
+	}
+	// The last six GiB can still accommodate one VZ machine without
+	// evicting a ready blank. Other pending creates occupy the remainder.
+	c.ReservedDiskBytes = reserve - 6*gib
+	c.TotalVCPU, c.TotalMemoryMiB = 8, 16384
+	s := protocol.Sandbox{Runtime: "mac-vz", Environment: protocol.Environment{ID: "dev", Arch: runtime.GOARCH}, Resources: protocol.Resources{VCPU: 2, MemoryMiB: 2048, DiskGiB: 1}}
+	readyTestPool(t, a, s, limits, c)
+	resume, err := a.pool.Yield(t.Context(), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resume()
+	if a.WarmPoolStatus(t.Context()).Buckets[0].Ready != 1 {
+		t.Fatal("clone growth drained the pool")
 	}
 }

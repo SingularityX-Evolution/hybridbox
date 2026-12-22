@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"sync/atomic"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
+	"github.com/SingularityX-Evolution/hybridbox/internal/warmpool"
 )
 
 type Config struct {
@@ -20,27 +22,35 @@ type Config struct {
 	Runner                 runtimeutil.Runner
 }
 type Adapter struct {
-	cfg Config
-	run runtimeutil.Runner
+	cow  atomic.Value
+	pool warmpool.Manager
+	cfg  Config
+	run  runtimeutil.Runner
 }
 type Request struct {
-	Limits       *protocol.NodeLimits `json:"limits,omitempty"`
-	VMLimits     *protocol.VMLimits   `json:"vm_limits,omitempty"`
-	Action       string               `json:"action"`
-	ID           string               `json:"id,omitempty"`
-	Sandbox      protocol.Sandbox     `json:"sandbox,omitempty"`
-	Force        bool                 `json:"force,omitempty"`
-	HelperSHA256 string               `json:"helper_sha256,omitempty"`
-	Resize       *protocol.VMSizing   `json:"resize,omitempty"`
-	RecoveryOnly bool                 `json:"recovery_only,omitempty"`
+	TenantCapacity bool                 `json:"tenant_capacity,omitempty"`
+	CoW            protocol.CoWMode     `json:"cow,omitempty"`
+	Blank          bool                 `json:"blank,omitempty"`
+	BootID         string               `json:"boot_id,omitempty"`
+	Limits         *protocol.NodeLimits `json:"limits,omitempty"`
+	VMLimits       *protocol.VMLimits   `json:"vm_limits,omitempty"`
+	Action         string               `json:"action"`
+	ID             string               `json:"id,omitempty"`
+	Sandbox        protocol.Sandbox     `json:"sandbox,omitempty"`
+	Force          bool                 `json:"force,omitempty"`
+	HelperSHA256   string               `json:"helper_sha256,omitempty"`
+	Resize         *protocol.VMSizing   `json:"resize,omitempty"`
+	RecoveryOnly   bool                 `json:"recovery_only,omitempty"`
 }
 type Response struct {
-	Capacity       protocol.NodeCapacity  `json:"capacity,omitempty"`
-	State          protocol.RuntimeState  `json:"state"`
-	Endpoint       protocol.GuestEndpoint `json:"endpoint"`
-	Capability     protocol.Capability    `json:"capability"`
-	Error          string                 `json:"error,omitempty"`
-	ResizeRejected bool                   `json:"resize_rejected,omitempty"`
+	WorkspaceExists bool                   `json:"workspace_exists,omitempty"`
+	CoW             protocol.CoWMode       `json:"cow,omitempty"`
+	Capacity        protocol.NodeCapacity  `json:"capacity,omitempty"`
+	State           protocol.RuntimeState  `json:"state"`
+	Endpoint        protocol.GuestEndpoint `json:"endpoint"`
+	Capability      protocol.Capability    `json:"capability"`
+	Error           string                 `json:"error,omitempty"`
+	ResizeRejected  bool                   `json:"resize_rejected,omitempty"`
 }
 
 func New(c Config) *Adapter {
@@ -54,7 +64,7 @@ func New(c Config) *Adapter {
 	if r == nil {
 		r = runtimeutil.ExecRunner{}
 	}
-	return &Adapter{c, r}
+	return &Adapter{cfg: c, run: r}
 }
 func (a *Adapter) call(ctx context.Context, q Request) (Response, error) {
 	var r Response
@@ -92,17 +102,29 @@ func (a *Adapter) Probe(ctx context.Context) protocol.Capability {
 	return r.Capability
 }
 func (a *Adapter) Capacity(ctx context.Context) (protocol.NodeCapacity, error) {
-	r, err := a.call(ctx, a.resourceRequest("capacity"))
+	return a.capacity(ctx, len(a.pool.Status().Buckets) > 0)
+}
+func (a *Adapter) capacity(ctx context.Context, tenant bool) (protocol.NodeCapacity, error) {
+	q := a.resourceRequest("capacity")
+	q.TenantCapacity = tenant
+	r, err := a.call(ctx, q)
 	return r.Capacity, err
 }
 
 func (a *Adapter) Create(ctx context.Context, s protocol.Sandbox) (protocol.RuntimeState, error) {
-	return a.start(ctx, "create", s)
+	return a.foreground(ctx, "create", s)
 }
 func (a *Adapter) Start(ctx context.Context, s protocol.Sandbox) (protocol.RuntimeState, error) {
-	return a.start(ctx, "start", s)
+	return a.foreground(ctx, "start", s)
 }
 func (a *Adapter) ResizeStopped(ctx context.Context, original protocol.Sandbox, target protocol.VMSizing, recoveryOnly bool) (protocol.RuntimeState, error) {
+	s := original
+	s.Resources = target.Apply(s.Resources)
+	resume, err := a.pool.Yield(ctx, s)
+	if err != nil {
+		return protocol.RuntimeState{}, err
+	}
+	defer resume()
 	q := a.resourceRequest("resize")
 	q.ID, q.Sandbox, q.Resize, q.RecoveryOnly = original.ID, original, &target, recoveryOnly
 	response, err := a.call(ctx, q)
@@ -111,7 +133,7 @@ func (a *Adapter) ResizeStopped(ctx context.Context, original protocol.Sandbox, 
 	}
 	return response.State, err
 }
-func (a *Adapter) start(ctx context.Context, action string, s protocol.Sandbox) (protocol.RuntimeState, error) {
+func (a *Adapter) start(ctx context.Context, action string, s protocol.Sandbox, blank bool) (protocol.RuntimeState, error) {
 	if e := s.Validate(); e != nil {
 		return protocol.RuntimeState{}, e
 	}
@@ -121,6 +143,7 @@ func (a *Adapter) start(ctx context.Context, action string, s protocol.Sandbox) 
 	}
 	q := a.resourceRequest(action)
 	q.ID, q.Sandbox, q.HelperSHA256 = s.ID, s, helper.SHA256
+	q.Blank = blank
 	r, e := a.call(ctx, q)
 	r.State.Ready = false
 	if e != nil {
@@ -128,6 +151,12 @@ func (a *Adapter) start(ctx context.Context, action string, s protocol.Sandbox) 
 	}
 	if r.State.State != "running" {
 		return r.State, fmt.Errorf("guest did not reach running state for helper installation")
+	}
+	if q.CoW == protocol.CoWModeOverlayRO || q.CoW == protocol.CoWModeReflink {
+		// Seed-enabled images may already include the approved binary.
+		if state, err := a.Inspect(ctx, s.ID); err == nil && state.Ready && state.ID == s.ID && state.BootID == r.State.BootID {
+			return state, nil
+		}
 	}
 	endpoint, e := a.Endpoint(ctx, s.ID)
 	if e != nil {
@@ -159,7 +188,7 @@ func (a *Adapter) Endpoint(ctx context.Context, id string) (protocol.GuestEndpoi
 var _ protocol.Runtime = (*Adapter)(nil)
 
 func (a *Adapter) resourceRequest(action string) Request {
-	q := Request{Action: action, Limits: a.cfg.NodeLimits}
+	q := Request{Action: action, CoW: a.mode(), Limits: a.cfg.NodeLimits}
 	if a.cfg.VMLimits != (protocol.VMLimits{}) {
 		q.VMLimits = &a.cfg.VMLimits
 	}

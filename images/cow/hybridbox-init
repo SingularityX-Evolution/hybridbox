@@ -1,0 +1,24 @@
+#!/bin/sh
+# Early PID 1 on a read-only ext4 base with devtmpfs already mounted.
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc
+mount --make-rprivate /
+case " $(cat /proc/cmdline) " in
+  *" hybridbox.seed="*) delta=/dev/vdd ;;
+  *) delta=/dev/vdc ;;
+esac
+mount -t tmpfs -o mode=0700,size=1m tmpfs /mnt
+mkdir /mnt/delta /mnt/root
+mount -t ext4 -o nosuid,nodev "$delta" /mnt/delta
+mkdir -p /mnt/delta/upper /mnt/delta/work
+mount -t overlay overlay -o lowerdir=/,upperdir=/mnt/delta/upper,workdir=/mnt/delta/work /mnt/root
+cd /mnt/root
+mkdir -p .lower
+pivot_root . .lower
+cd /
+mount --move /.lower/dev /dev
+mount --move /.lower/proc /proc
+# Overlay retains references to both backing mounts.
+umount -l /.lower
+exec /sbin/init

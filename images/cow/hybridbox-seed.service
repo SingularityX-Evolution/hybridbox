@@ -1,0 +1,12 @@
+[Unit]
+Description=Load verified guest identity before SSH
+After=local-fs.target sbx-workspace.service
+Before=ssh.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hybridbox-seed
+RemainAfterExit=yes
+
+[Install]
+RequiredBy=ssh.service

@@ -1,0 +1,38 @@
+#!/bin/sh
+set -eu
+umask 077
+expected=
+for arg in $(cat /proc/cmdline); do
+    case "$arg" in hybridbox.seed=*) expected=${arg#*=} ;; esac
+done
+if [ -z "$expected" ]; then
+    # A previously claimed machine persists its own identity in the delta.
+    test -s /etc/hybridbox/sandbox-id
+    test -s /etc/ssh/ssh_host_ed25519_key
+    test -s /home/sbx/.ssh/authorized_keys
+    exit 0
+fi
+test "${#expected}" = 64
+test "$(blockdev --getsize64 /dev/vdc)" = 1048576
+test "$(blockdev --getro /dev/vdc)" = 1
+dir=/run/hybridbox-seed
+mkdir -p "$dir"
+mount -t tmpfs -o size=2m,mode=0711,nosuid,nodev,noexec tmpfs "$dir"
+cd "$dir"
+dd if=/dev/vdc of=seed bs=1M count=1 iflag=fullblock status=none
+test "$(sha256sum seed | cut -d' ' -f1)" = "$expected"
+tar --extract --file=seed --no-same-owner --no-same-permissions
+rm seed
+chmod 600 host_key authorized_keys
+chmod 644 host_key.pub
+chown sbx:sbx authorized_keys
+ln -sfn "$dir/host_key" /etc/ssh/ssh_host_ed25519_key
+ln -sfn "$dir/host_key.pub" /etc/ssh/ssh_host_ed25519_key.pub
+ln -sfn "$dir/authorized_keys" /home/sbx/.ssh/authorized_keys
+if [ -f sandbox-id ]; then
+    chmod 644 sandbox-id
+    ln -sfn "$dir/sandbox-id" /etc/hybridbox/sandbox-id
+else
+    test ! -e /etc/hybridbox/sandbox-id
+    touch /run/hybridbox-blank
+fi
