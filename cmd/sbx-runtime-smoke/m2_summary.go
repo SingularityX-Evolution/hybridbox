@@ -2,8 +2,11 @@ package main
 
 import "math"
 
-// m2TimingSummary captures real phase durations recorded during a runtime smoke
-// run so hardware evidence can be ingested directly by scripts/benchmarks/m2_benchmark.py.
+// m2TimingSummary captures real phase durations recorded during a single
+// runtime smoke run. Use scripts/benchmarks/m2_benchmark.py's
+// extract_runtime_smoke_sample helper to convert this record into one hardware
+// latency sample before combining it with full-copy, CoW, Warm Pool, dedup,
+// and bidirectional restore evidence.
 type m2TimingSummary struct {
 	MeasurementMode string             `json:"measurement_mode"`
 	Runtime         string             `json:"runtime"`

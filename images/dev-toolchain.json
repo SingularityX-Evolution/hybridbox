@@ -2,7 +2,7 @@
   "recipe_version": 1,
   "id": "hybridbox-dev-toolchain-ubuntu2404",
   "name": "Hybridbox Developer & AI Agent Toolchain Base Image",
-  "description": "Read-only golden Linux rootfs recipe for coding agents and developers on Firecracker/KVM and Mac VZ. Pins base image verification to images/manifest.json, enforces non-root user sbx, isolates /run/sbx-secrets on RAM-only tmpfs, pre-installs verified sbx-guest-helper, and supports an optional pluggable images/cow/ hook.",
+  "description": "Read-only golden Linux rootfs recipe for coding agents and developers on Firecracker/KVM and Mac VZ. Pins base image verification to images/manifest.json, enforces non-root user sbx, isolates /run/sbx-secrets on RAM-only tmpfs with mode 0711 matching internal/guest/workload_linux.go, pre-installs verified sbx-guest-helper, and supports an optional pluggable images/cow/ hook.",
   "distribution": "Ubuntu 24.04 LTS",
   "base_manifest": "manifest.json",
   "supported_arches": [
@@ -35,11 +35,13 @@
     "secrets_tmpfs": {
       "path": "/run/sbx-secrets",
       "fstype": "tmpfs",
-      "options": "mode=0700,uid=0,gid=0,size=16m,noexec,nosuid,nodev"
+      "mode": "0711",
+      "options": "mode=0711,uid=0,gid=0,size=16m,noexec,nosuid,nodev"
     },
     "mounts_tmpfs": {
       "path": "/run/sbx-mounts",
       "fstype": "tmpfs",
+      "mode": "0755",
       "options": "mode=0755,uid=0,gid=0,size=8m,noexec,nosuid,nodev"
     }
   },
@@ -114,6 +116,7 @@
   },
   "cow_hook": {
     "optional": true,
+    "require_executable": true,
     "default_candidates": [
       "cow/install-guest-units.sh",
       "cow/install.sh",
@@ -125,13 +128,14 @@
       "SBX_RECIPE_FILE",
       "SBX_OUTPUT_DIR"
     ],
-    "note": "If an executable hook exists under images/cow/ (or is supplied via --cow-hook), build-dev-toolchain.sh invokes it after base provisioning to install overlayfs and seed-drive early boot units."
+    "contract": "Hook is active only when a regular executable file exists under images/cow/ or is explicitly passed via --cow-hook (non-executable explicit paths fail closed). The hook owns overlayfs and seed-drive early boot unit installation inside SBX_ROOTFS_STAGE and must not leave active mounts behind."
   },
   "security_invariants": [
     "No floating latest-image download; input cloud image SHA-256 must match images/manifest.json.",
-    "External Go and Node.js archives require explicit SHA-256 verification before extraction.",
+    "External Go and Node.js archives require explicit SHA-256 verification before extraction without relying on Python assert.",
     "Non-root interactive user sbx (UID/GID 1000); root SSH login and password authentication disabled.",
-    "/run/sbx-secrets and /run/sbx-mounts are mounted as RAM-only tmpfs and excluded from workspace snapshots.",
-    "SSH host keys and /etc/machine-id are cleared before finalizing the read-only golden image."
+    "/run/sbx-secrets is root-owned mode 0711 on RAM-only tmpfs (aligned with internal/guest/workload_linux.go) and /run/sbx-mounts is mode 0755 on RAM-only tmpfs; both are excluded from workspace snapshots.",
+    "SSH host keys and /etc/machine-id are cleared before finalizing the read-only golden image.",
+    "Staging directories are never removed while any submount (/dev, /proc, root, source) remains mounted."
   ]
 }

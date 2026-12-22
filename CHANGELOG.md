@@ -28,8 +28,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Creator-Side Egress Separation**:
   - Added `hbx daemon` (`egress-only`, `compute_quota=0`) with private `--upstream-file` support (`direct`, `http`, `https`, `socks5`, `socks5h`) keeping credentials strictly on the creator host.
   - Enforced `<1s` Fail-Closed lease/grant revocation (`200ms` heartbeat, `650ms` timeout, monotonic lease epoch) and blocked Firecracker host NAT bypass combinations.
-- **Opt-in Authenticated STUN P2P & DERP Metering**:
-  - Added rate-limited, anti-amplification edge STUN listener (`internal/transport/edge_stun.go`) and authenticated `PeerKey` DERP byte-accounting hook (`internal/transport/relay_bytes_hook.go`) with bounded shutdown drain and replay-safe relay reporting.
+- **Opt-in Edge STUN Discovery & Authenticated DERP Metering**:
+  - Added rate-limited, anti-amplification RFC 5389 edge STUN Binding listener (`internal/transport/edge_stun.go`) paired with grant-authorized connections and `/verify`-authenticated `PeerKey` DERP byte-accounting (`internal/transport/relay_bytes_hook.go`) with bounded shutdown drain and replay-safe relay reporting.
 - **Multi-Tenant Organizations, Projects & Atomic Quotas**:
   - Added Schema v2 tables (`organizations`, `projects`, `memberships`, `quota_limits`, `quota_reservations`), `closed` / `oidc-domain` / `open` registration modes, `sbx tenant` CLI, and single-writer transaction-atomic concurrency quota enforcement.
 - **Pure `int64` Authoritative Metering Ledger**:

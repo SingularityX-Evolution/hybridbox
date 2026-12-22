@@ -2,7 +2,9 @@
 
 M2 在不引入同构硬件绑定和内存快照熵池风险的前提下，将沙箱创建从全量拷贝数 GiB 系统盘的冷启动路径优化为秒级体验，同时交付**跨平台（Linux Firecracker <-> macOS Mac VZ）**、**跨架构（`amd64` <-> `arm64`）**、**端到端加密**的 Type A 工作盘快照与一键克隆能力。
 
-> **分期边界说明**：M2 专注 CoW 磁盘、单向一次性预热池与 **Type A 加密工作盘快照**（跨平台通用）。绑定同构 CPU 的 Firecracker 含内存运行态快照（`vmstate` + `mem_file` / UFFD，Type B）属于后续专项里程碑范围，不在 M2 引入。
+> **契约冻结与激活边界说明**：
+> 1. **分期边界**：M2 专注 CoW 磁盘、单向一次性预热池与 **Type A 加密工作盘快照**（跨平台通用）。绑定同构 CPU 的 Firecracker 含内存运行态快照（`vmstate` + `mem_file` / UFFD，Type B）属于后续专项里程碑范围，不在 M2 引入。
+> 2. **模块激活与 Fail-Closed 行为**：在仅含冻结契约钩子（`cmd/hbx/m2_hooks.go`、`cmd/sbx/m2_hooks.go`、`internal/control/m2_hooks.go` 默认绑定 `unavailableCommand` / `unavailableSnapshots` / `unavailableWarmPool`）或服务端未配置 `--snapshot-store-*` / `--snapshot-kek-path`、节点未配置 `--warm-pool-config` / `--cow-mode` 时，相关路由与 CLI 命令均 Fail-Closed 返回 `unavailable` / `501 not_implemented`。本文档记录完整 M2-A/M2-B 实施模块整合并配置启用后的锁定接口与架构规格。
 
 ## 总体架构
 
@@ -72,10 +74,10 @@ stateDiagram-v2
 ]
 ```
 
-运维侧可查看池水位（仅 `owner` / `operator` 可见）：
+运维侧在集成 M2-A 预热池模块后可查看池水位（仅 `owner` / `operator` 可见；未启用模块时返回 `unavailable`）：
 
 ```sh
-sbx node warm-pool status
+sbx node warm-pool status [--node ID] [--json]
 ```
 
 ## 3. Type A 跨平台加密工作盘快照（`filetree-cdc-v1`）
@@ -92,7 +94,7 @@ sbx node warm-pool status
 
 ### 端到端信封加密与防篡改校验
 
-- **严格根目录限定**：`SnapshotManifest.RootPath` 必须为 `/workspace`。`/run/sbx-secrets` 与 `/run/sbx-mounts` 物理强制为 RAM-only `tmpfs`（`TMPFS_MAGIC`），绝不落盘、绝不进入快照；`/etc/hybridbox`、SSH 密钥与 `/data/*` 外部挂载均被排除。
+- **严格根目录限定**：`SnapshotManifest.RootPath` 必须为 `/workspace`。`/run/sbx-secrets`（root 属主、`0711` 权限，对齐 `internal/guest/workload_linux.go`）与 `/run/sbx-mounts` 物理强制为 RAM-only `tmpfs`（`TMPFS_MAGIC`），绝不落盘、绝不进入快照；`/etc/hybridbox`、SSH 密钥与 `/data/*` 外部挂载均被排除。
 - **随机 DEK + KEK 封装 + 项目作用域隔离**：每份快照使用独立随机 32 字节 DEK 进行 `zstd` 压缩与 `AES-256-GCM` AEAD 加密（AAD 强绑定快照与块摘要），DEK 由控制面/KMS KEK 封装为 `wrapped_dek`；对象存储键绑定项目作用域，彻底消除跨租户收敛加密去重侧信道。同项目增量快照通过继承父快照加密块引用实现高去重。
 - **控制面签名与短期预签名票据**：控制面使用 Ed25519 签发 Manifest 摘要签名，并在下发 `snapshot-create` 或 `create --from-snapshot` 指令时动态生成 TTL 不超过 15 分钟的 `SnapshotTransferTicket`（仅存节点内存，绝不进入 Guest VM 或日志）。
 - **Fail-Closed 恢复校验**：恢复前校验控制面签名、逐块验证密文摘要与 AEAD Tag、验证明文块 SHA-256 与规范化 `CanonicalTreeSHA256`；任意单比特篡改、块替换或越界路径均立即中止恢复。解包采用 `os.OpenRoot` / `openat2(RESOLVE_BENEATH)` 语义，统一归属 `sbx (1000:1000)` 并剥离特殊权限位。
@@ -125,22 +127,22 @@ Schema v3（`internal/control/schema_v3.go`）在 SQLite / PostgreSQL / MySQL �
 - `--snapshot-kek-path`（私有 KEK 封装密钥文件）
 - `--default-max-snapshots`、`--default-max-snapshot-mib`
 
-CLI 使用示例（保持 `hbx` 四平台零 `internal/guest` / `internal/snapshot` / `internal/warmpool` 纯客户端边界）：
+CLI 锁定契约（需合并 M2-B 实现模块并配置控制面存储与 KEK 后激活；未激活构建返回 `command unavailable in this build`；始终保持 `hbx` 四平台零 `internal/guest` / `internal/snapshot` / `internal/warmpool` 纯客户端边界）：
 
 ```sh
 # 1. 创建快照（支持 --name、--parent、--idempotency-key 与 --wait）
 hbx snapshot create my-dev --name before-refactor --wait
 
-# 2. 列出与查看快照详情
-hbx snapshot list
-hbx snapshot get snap-9f2a10
+# 2. 列出与查看快照详情（支持可选 --sandbox 过滤）
+hbx snapshot list [--sandbox my-dev]
+hbx snapshot get <snapshot-id>
 
 # 3. 从快照恢复新沙箱（支持跨平台与跨架构）
 hbx create my-dev-fork --node node-01 --runtime linux-firecracker \
-  --environment /path/to/env.json --from-snapshot snap-9f2a10 --wait
+  --environment /path/to/env.json --from-snapshot <snapshot-id> --wait
 
 # 4. 删除快照
-hbx snapshot delete snap-9f2a10
+hbx snapshot delete <snapshot-id>
 ```
 
 ## 4. 安全边界透明声明

@@ -1,6 +1,6 @@
-# M1 多租户、原子配额、STUN P2P 与纯 `int64` 计量
+# M1 多租户、原子配额、STUN 发现与纯 `int64` 计量
 
-M1 将 Hybridbox 从单项目原型演进为完整的多租户与资源治理平台，覆盖四项核心能力：**多租户组织/项目目录**、**事务原子并发配额**、**可选认证 STUN P2P 与 DERP 中继流量归属**、以及**纯 `int64` 权威资源计量账本**。
+M1 将 Hybridbox 从单项目原型演进为完整的多租户与资源治理平台，覆盖四项核心能力：**多租户组织/项目目录**、**事务原子并发配额**、**可选边缘 STUN P2P 发现与认证 DERP 中继流量归属**、以及**纯 `int64` 权威资源计量账本**。
 
 ## 1. 多租户目录与注册模式
 
@@ -15,16 +15,18 @@ M1 将 Hybridbox 从单项目原型演进为完整的多租户与资源治理平
 
 ### 常用 `sbx tenant` 命令
 
+`tenant orgs create` 与 `tenant projects create` 会生成随机不透明 `id`（而非直接使用 `slug`）；后续命令须使用响应返回的真实 `id`：
+
 ```sh
 # 启用多租户目录后自助注册（oidc-domain / open 模式）
 sbx tenant register
 
-# 组织与项目管理
+# 组织与项目管理（读取响应中的真实 id）
 sbx tenant orgs list
-sbx tenant orgs create --slug acme --name "Acme Lab"
-sbx tenant projects create --org org-acme --slug dev --name "Dev Sandboxes"
-sbx tenant projects use --project proj-dev
-sbx tenant projects disable --project proj-dev
+ORG_ID=$(sbx --json tenant orgs create --slug acme --name "Acme Lab" | jq -r .id)
+PROJ_ID=$(sbx --json tenant projects create --org "$ORG_ID" --slug dev --name "Dev Sandboxes" | jq -r .id)
+sbx tenant projects use --project "$PROJ_ID"
+sbx tenant projects disable --project "$PROJ_ID"
 
 # 项目成员管理
 sbx tenant members list
@@ -36,7 +38,10 @@ sbx tenant members revoke --member bob
 
 配额配置保存在 `quota_limits`，实时预占记录保存在 `quota_reservations`（按 `sandbox_id` 主键约束），所有检查与写入均在控制面单写者事务内原子执行，避免并发创建导致的超卖竞态：
 
-- **三级作用域**：`user`（限定在单个项目内，键为 `<project>/<sha256(subject)>`）、`project`、`org`；未显式设置或设为 `0` 的维度自动继承服务端 `--default-max-*` 默认上限。
+- **三级作用域与语义（与 `internal/control/quota_impl.go` 一致）**：
+  - `user`（限定在单个项目内，键为 `<project>/<sha256(subject)>`）：任一维度未显式设置或为 `0` 时，按字段回退继承服务端 `--default-max-*` 默认上限；
+  - `project` 与 `org`：各自作为独立显式上限进行校验（对应字段为 `0` 表示该上级作用域未单独加严，而不回退继承服务端默认值）；
+  - 准入时在单写者事务内按 `user` → `project` → `org` 依次校验共享消耗，身份查询接口展示各维度最严格的有效上限。
 - **四个计算维度**（M2 另在 `snapshot_quota_limits` 扩展快照数量与容量维度）：
   - `max_active_sandboxes`
   - `max_active_vcpu`
@@ -51,16 +56,16 @@ sbx tenant quotas set --scope user --member bob \
   --max-sandboxes 4 --max-vcpu 8 --max-memory-mib 16384 --max-disk-gib 64
 ```
 
-## 3. Opt-in 认证 STUN P2P 与 DERP 流量归属
+## 3. Opt-in 边缘 STUN 发现与认证 DERP 流量归属
 
-为了在 NAT 环境下降低延迟并准确归集跨节点中继带宽，`internal/transport/` 提供双路径传输与计量机制：
+为了在 NAT 环境下降低延迟并准确归集跨节点中继带宽，`internal/transport/` 明确区分**无状态地址发现层**与**认证连接及计量层**：
 
-- **边缘 STUN 直连加速（`internal/transport/edge_stun.go`）**：
-  - 支持显式开启（Opt-in）UDP STUN 反射监听，协助客户端与计算节点建立点对点直连；
+- **边缘 STUN 地址发现层（`internal/transport/edge_stun.go`，无状态 RFC 5389 Binding）**：
+  - 支持显式开启（Opt-in）UDP STUN 反射监听，仅响应 RFC 5389 Binding 请求以协助对端发现公网映射地址；STUN 协议本身不承载业务身份认证，真正的访问授权在后续建立 WireGuard/tailcat 隧道时由控制面签发的短期 Grant 强制校验；
   - 内置防放大与防洪保护：限制请求包大小（`<= 512` 字节）、固定小响应（`<= 44` 字节）、单源 IP 令牌桶限速（默认 `20 pps` / burst `40`）、全局限速（至少 `1000 pps`）、最大追踪源表上限（`16384`）与并发处理上限（`64`）；
   - 可观测快照 `STUNStats` 严格脱敏，不包含对端 IP、节点密钥或任何敏感凭据。
-- **DERP 认证边界字节计量（`internal/transport/relay_bytes_hook.go`）**：
-  - 当直连不可达而回退至 `sbx-relay` 时，在 HTTP DERP / WebSocket 升级握手（`FrameClientInfo` + `/verify` 准入确认）完成后，按认证 `PeerKey` 精确统计上下行字节；
+- **认证 DERP 边界字节计量（`internal/transport/relay_bytes_hook.go`）**：
+  - 当直连不可达而回退至 `sbx-relay` 时，在 HTTP DERP / WebSocket 升级握手（`FrameClientInfo` + 控制面 `/verify` 准入认证确认）完成后，在已认证 `PeerKey` 边界精确统计上下行字节；
   - 按时间窗口（默认 `30s`）封装为不可变 `RelayUsageReport`（带唯一 `ReportID`、`WindowStart`、`WindowEnd`、`BytesUp`、`BytesDown`），异步重试投递至控制面并在优雅退出时执行有界排空（drain），确保单份报告只入账一次、绝不重复累计。
 
 ## 4. 纯 `int64` 权威资源计量账本

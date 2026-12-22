@@ -25,7 +25,7 @@ flowchart LR
     end
 
     subgraph TransportPlane["Authorized Transport Plane"]
-        Relay["sbx-relay<br/>Opt-in STUN P2P + DERP Metering"]
+        Relay["sbx-relay<br/>Opt-in Edge STUN Discovery +<br/>Authenticated DERP Metering"]
     end
 
     subgraph ComputePlane["Compute Nodes (sbx agent)"]
@@ -52,11 +52,11 @@ flowchart LR
 | **Isolated Runtimes** | Firecracker v1.17.0 + Jailer + seccomp mode 2 + cgroup v2 `io.max` + per-VM netns/`nftables` on Linux; Lima 2.2.1 + Apple Virtualization + Seatbelt on macOS; non-sparse host disk protection | [Runtime images](images/README.md) · [Firecracker limits](internal/runtime/firecracker/README.md) |
 | **Cross-Platform Pure Client (`hbx`)** | Native binaries for `darwin/arm64`, `linux/amd64`, `linux/arm64`, and `windows/amd64`; statically gated to exclude server, node, runtime, guest, snapshot-engine, and warm-pool internals | [cmd/hbx](cmd/hbx/main.go) |
 | **Creator-Side Egress Separation (M1)** | `hbx daemon` registers an `egress-only` (`compute_quota=0`) node routing sandbox HTTP/HTTPS egress through the creator's own network or local Clash/HTTP/HTTPS/SOCKS5 upstream proxy; credentials never leave the creator host; `<1s` Fail-Closed lease/grant revocation; Firecracker NAT bypass prevention | [m1-creator-egress.md](docs/m1-creator-egress.md) |
-| **Opt-in Authenticated STUN P2P + DERP Metering (M1)** | Rate-limited, anti-amplification edge STUN for direct P2P hole punching with seamless DERP fallback and authenticated `PeerKey`-scoped relay byte accounting | [m1-multi-tenant-metering.md](docs/m1-multi-tenant-metering.md) |
+| **Opt-in Edge STUN Discovery + Authenticated DERP Metering (M1)** | Rate-limited, anti-amplification RFC 5389 edge STUN assists P2P endpoint discovery, while grant-authorized WireGuard/tailcat sessions and `/verify`-authenticated DERP connections enforce access control and `PeerKey`-scoped relay byte accounting | [m1-multi-tenant-metering.md](docs/m1-multi-tenant-metering.md) |
 | **Multi-Tenant Organizations, Projects & Atomic Quotas (M1)** | Organizations, projects, `closed`/`oidc-domain`/`open` registration modes, RBAC (`owner`/`operator`/`viewer`), and single-writer transaction-atomic quota reservations across user/project/org | [m1-multi-tenant-metering.md](docs/m1-multi-tenant-metering.md) |
 | **Pure `int64` Authoritative Metering Ledger (M1)** | Append-only `metering_ledger` and `metering_balances` tracking exact integer resource units (`vcpu_seconds`, `memory_mib_seconds`, `relay_bytes`, `storage_mib_seconds`, `gpu_seconds`) with zero floating-point drift and strictly unit-only accounting | [m1-multi-tenant-metering.md](docs/m1-multi-tenant-metering.md) |
-| **CoW Disk & One-Way Warm Pool (M2)** | Linux read-only shared rootfs + bounded preallocated overlay delta + 1 MiB seed drive (eliminating `debugfs -w`) + optional XFS Reflink; macOS APFS `clonefile(2)` golden templates; zero-tenant offline Warm Pool with strict single-use no-recycle lifecycle | [m2-cow-warmpool-snapshots.md](docs/m2-cow-warmpool-snapshots.md) |
-| **Type A Cross-Platform Encrypted Snapshots (M2)** | Canonical File-Tree + FastCDC content-defined chunking + zstd + AES-256-GCM random DEK/KEK envelope encryption + Ed25519 signed manifest on S3-compatible CAS; restores cleanly across `linux-firecracker` <-> `mac-vz` and `amd64` <-> `arm64`, strictly rooted at `/workspace` | [m2-cow-warmpool-snapshots.md](docs/m2-cow-warmpool-snapshots.md) |
+| **CoW Disk & One-Way Warm Pool (M2 contract + runtime modules)** | Frozen protocol/control/CLI hooks for Linux read-only shared rootfs + bounded overlay delta + seed drive (optional XFS Reflink), macOS APFS `clonefile(2)`, and zero-tenant offline single-use Warm Pool; fail-closed (`unavailable`) until M2-A/M2-B runtime modules are integrated and configured | [m2-cow-warmpool-snapshots.md](docs/m2-cow-warmpool-snapshots.md) |
+| **Type A Cross-Platform Encrypted Snapshots (M2 contract + engine modules)** | Frozen Schema v3, Canonical File-Tree (`filetree-cdc-v1`), envelope encryption, and CLI/control hooks (`hbx snapshot`, `create --from-snapshot`); fail-closed (`501 snapshots_unavailable`) until M2-B snapshot engine is linked and `--snapshot-store-*` / `--snapshot-kek-path` are configured | [m2-cow-warmpool-snapshots.md](docs/m2-cow-warmpool-snapshots.md) |
 
 ## Build
 
@@ -115,10 +115,12 @@ bin/hbx --config .sbx/client.json daemon \
 
 ### 2. Multi-Tenant Organizations, Projects & Atomic Quotas (`sbx tenant`)
 
+`tenant orgs create` and `tenant projects create` return generated opaque `id` values; pass those returned IDs (not slugs) to subsequent commands:
+
 ```sh
-bin/sbx --config .sbx/client.json tenant orgs create --slug acme --name "Acme Engineering"
-bin/sbx --config .sbx/client.json tenant projects create --org org-acme --slug agents --name "Agent Pool"
-bin/sbx --config .sbx/client.json tenant projects use --project proj-agents
+ORG_ID=$(bin/sbx --config .sbx/client.json --json tenant orgs create --slug acme --name "Acme Engineering" | jq -r .id)
+PROJ_ID=$(bin/sbx --config .sbx/client.json --json tenant projects create --org "$ORG_ID" --slug agents --name "Agent Pool" | jq -r .id)
+bin/sbx --config .sbx/client.json tenant projects use --project "$PROJ_ID"
 bin/sbx --config .sbx/client.json tenant members set --member bob --role operator
 bin/sbx --config .sbx/client.json tenant quotas set --scope project \
   --max-sandboxes 8 --max-vcpu 16 --max-memory-mib 32768 --max-disk-gib 128
@@ -131,24 +133,26 @@ bin/hbx --config .sbx/client.json metering summary --scope project
 bin/hbx --config .sbx/client.json metering ledger --metric vcpu_seconds --limit 50
 ```
 
-### 4. Cross-Platform Encrypted Workspace Snapshots (`hbx snapshot`)
+### 4. Cross-Platform Encrypted Workspace Snapshots (`hbx snapshot`, M2)
+
+> **Activation boundary**: On builds containing only the frozen M2 contract hooks (without linked M2-A/M2-B implementation modules or server `--snapshot-store-*` / `--snapshot-kek-path` configuration), `hbx snapshot` and `sbx node warm-pool` fail closed (`unavailable` / `501`). Once M2-A/M2-B modules are integrated and configured, the locked CLI contract is:
 
 ```sh
 # Create a Type A encrypted snapshot of /workspace (excludes /run/sbx-secrets)
 bin/hbx --config .sbx/client.json snapshot create dev-box --name before-refactor --wait
 
 # List and inspect snapshots in the active project
-bin/hbx --config .sbx/client.json snapshot list
-bin/hbx --config .sbx/client.json snapshot get snap-example
+bin/hbx --config .sbx/client.json snapshot list --sandbox dev-box
+bin/hbx --config .sbx/client.json snapshot get <snapshot-id>
 
 # Restore into a new sandbox (cross-platform Linux <-> macOS, amd64 <-> arm64)
 bin/hbx --config .sbx/client.json create dev-box-clone \
   --node node-linux-01 --runtime linux-firecracker \
   --environment /path/to/env.json \
-  --from-snapshot snap-example --wait
+  --from-snapshot <snapshot-id> --wait
 
 # Delete snapshot (triggers refcount decrement and grace-period GC)
-bin/hbx --config .sbx/client.json snapshot delete snap-example
+bin/hbx --config .sbx/client.json snapshot delete <snapshot-id>
 ```
 
 ## Security Model & Transparent Boundaries
@@ -174,7 +178,7 @@ python3 -m unittest discover -s scripts -p 'test_*.py'
 node --test sites/console/app.test.cjs sites/login/app.test.cjs
 ```
 
-[CI](.github/workflows/ci.yml) runs on pull requests and pushes to `main`. [Release workflow](.github/workflows/release.yml) publishes signed checksums and all 15 binaries on `v*` tags. [Hardware acceptance & M2 benchmarks](docs/hybridbox-verification.md) require dedicated KVM / Apple Silicon hosts.
+[CI](.github/workflows/ci.yml) runs on pull requests and pushes to `main`. [Release workflow](.github/workflows/release.yml) publishes all 15 release binaries, `manifest.json`, and `SHA256SUMS` for SHA-256 verification on semantic `v*` tags. [Hardware acceptance & M2 benchmarks](docs/hybridbox-verification.md) require dedicated KVM / Apple Silicon hosts.
 
 ## Contributing & Security
 

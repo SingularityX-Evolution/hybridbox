@@ -3,15 +3,21 @@ name: Release
 on:
   push:
     tags:
-      - 'v*'
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   release:
     runs-on: ubuntu-latest
     steps:
+      # Official GitHub Actions match .github/workflows/ci.yml major tags.
+      # Pin to full 40-char commit SHAs when promoting to hardened release policies.
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -97,12 +103,18 @@ jobs:
         working-directory: release-assets
         run: sha256sum -c SHA256SUMS
 
-      - name: Publish GitHub Release
+      - name: Publish or update GitHub Release (idempotent)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
-            release-assets/* \
-            --verify-tag \
-            --title "Hybridbox ${GITHUB_REF_NAME}" \
-            --generate-notes
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" \
+              release-assets/* \
+              --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              release-assets/* \
+              --verify-tag \
+              --title "Hybridbox ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi

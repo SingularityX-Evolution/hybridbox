@@ -32,12 +32,24 @@ checksum-pinned Ubuntu 24.04 LTS cloud image in `manifest.json`. It pre-installs
 - Core CLI utilities: `git`, `curl`, `jq`, `ripgrep`, `ca-certificates`, `openssh-server`, `fuse3`, `sudo`, `build-essential`, `pkg-config`
 - Language toolchains: Python 3.12 (Ubuntu 24.04 apt), Node.js 22 LTS (verified pinned tarball via `--node-tarball` + `--node-sha256`), and Go 1.27.2 (verified pinned tarball via `--go-tarball` + `--go-sha256`)
 - Pre-installed native `sbx-guest-helper` with recorded `/etc/hybridbox/guest-helper.sha256` to avoid first-boot upload overhead
-- Non-root user `sbx` (UID/GID `1000`), `/workspace` mount point (`nodev,nosuid`), and RAM-only `tmpfs` mounts for `/run/sbx-secrets` (`mode=0700`) and `/run/sbx-mounts`
+- Non-root user `sbx` (UID/GID `1000`), `/workspace` mount point (`nodev,nosuid`), and RAM-only `tmpfs` mounts for `/run/sbx-secrets` (`mode=0711`, root-owned, matching `internal/guest/workload_linux.go`) and `/run/sbx-mounts` (`mode=0755`)
 
-The builder also supports an optional pluggable hook under `images/cow/` (or
-supplied via `--cow-hook`) so overlayfs and read-only seed-drive early boot units
-can be layered cleanly without modifying this script. Inspect the deterministic
-build plan on any platform without root or KVM:
+All user IDs, mount paths/modes, and toolchain versions are read from
+`images/dev-toolchain.json` for both plan inspection and native Linux builds.
+Real builds require a native-architecture Linux root builder (cross-architecture
+`chroot` is rejected), verify all pinned checksums and ELF headers with explicit
+non-`assert` checks, assert installed versions/UID/GID/mode inside the guest
+before finalizing, and refuse to delete the staging directory unless `/proc/mounts`
+confirms every bind/proc/loop submount has detached cleanly. Live guest workload
+credential installation and verification remain part of hardware KVM/VZ
+acceptance.
+
+The builder supports an optional pluggable hook under `images/cow/` (not present
+in the base tree; active only when a regular executable script exists or is
+explicitly passed via `--cow-hook`, failing closed if an explicit `--cow-hook`
+is missing or non-executable) so overlayfs and read-only seed-drive early boot
+units can be layered cleanly without modifying this script. Inspect the
+deterministic build plan on any platform without root or KVM:
 
 ```sh
 images/build-dev-toolchain.sh --dry-run --print-plan --arch amd64

@@ -9,25 +9,39 @@ labeled as hardware evidence.
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
 import datetime as dt
 import hashlib
 import json
 import math
 import pathlib
-import posixpath
 import statistics
 import sys
 from typing import Any
 
-SCHEMA_VERSION = 1
-MEASUREMENT_MODES = ("simulated", "hardware")
+_THIS_DIR = pathlib.Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
 
-# M2 Definition-of-Done quantitative thresholds.
+from canonical_snapshot import (
+    canonical_tree_sha256,
+    check_workspace_hygiene,
+    is_strict_bool,
+    is_strict_int,
+    is_valid_sha256,
+)
+
+SCHEMA_VERSION = 2
+MEASUREMENT_MODES = ("simulated", "hardware")
+VALID_RUNTIMES = ("linux-firecracker", "mac-vz")
+VALID_ARCHES = ("amd64", "arm64")
+
+# M2 Definition-of-Done quantitative thresholds (evaluated on unrounded floats).
 DOD_COW_REDUCTION_MIN_PCT = 50.0
 DOD_WARM_POOL_P95_MAX_MS = 1500.0
 DOD_WARM_POOL_FIRECRACKER_TARGET_MS = 500.0
 DOD_INCREMENTAL_UPLOAD_MAX_PCT = 15.0
+DOD_MUTATION_RATIO_MIN_PCT = 4.5
+DOD_MUTATION_RATIO_MAX_PCT = 5.5
 
 # Deterministic Gear hash table for pure-stdlib FastCDC-style content chunking.
 _GEAR_TABLE = [
@@ -52,20 +66,46 @@ def percentile(values: list[float], pct: float) -> float:
     return ordered[lower] * (1.0 - weight) + ordered[upper] * weight
 
 
+def _validate_sample_floats(samples_ms: list[Any]) -> list[float]:
+    if not isinstance(samples_ms, list) or not samples_ms:
+        raise ValueError("latency sample list must be a non-empty list")
+    vals: list[float] = []
+    for x in samples_ms:
+        if is_strict_bool(x) or not isinstance(x, (int, float)):
+            raise ValueError(f"latency sample must be a number, got {x!r}")
+        v = float(x)
+        if v < 0.0 or math.isnan(v) or math.isinf(v):
+            raise ValueError("latency samples must be finite non-negative numbers")
+        vals.append(v)
+    return vals
+
+
 def summarize_latencies(samples_ms: list[float]) -> dict[str, Any]:
-    if not samples_ms:
-        raise ValueError("latency sample list must not be empty")
-    vals = [float(x) for x in samples_ms]
-    if any(v < 0 or math.isnan(v) or math.isinf(v) for v in vals):
-        raise ValueError("latency samples must be finite non-negative numbers")
+    vals = _validate_sample_floats(samples_ms)
+    raw_min = min(vals)
+    raw_mean = statistics.fmean(vals)
+    raw_p50 = percentile(vals, 50.0)
+    raw_p95 = percentile(vals, 95.0)
+    raw_max = max(vals)
     return {
         "count": len(vals),
-        "min_ms": round(min(vals), 2),
-        "mean_ms": round(statistics.fmean(vals), 2),
-        "p50_ms": round(percentile(vals, 50.0), 2),
-        "p95_ms": round(percentile(vals, 95.0), 2),
-        "max_ms": round(max(vals), 2),
+        "min_ms": round(raw_min, 2),
+        "mean_ms": round(raw_mean, 2),
+        "p50_ms": round(raw_p50, 2),
+        "p95_ms": round(raw_p95, 2),
+        "max_ms": round(raw_max, 2),
+        "_raw": {
+            "min_ms": raw_min,
+            "mean_ms": raw_mean,
+            "p50_ms": raw_p50,
+            "p95_ms": raw_p95,
+            "max_ms": raw_max,
+        },
     }
+
+
+def _strip_raw(summary: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in summary.items() if k != "_raw"}
 
 
 def evaluate_startup_comparison(
@@ -74,30 +114,38 @@ def evaluate_startup_comparison(
     warm_pool_claim_ms: list[float],
     runtime: str = "linux-firecracker",
 ) -> dict[str, Any]:
-    """Compare cold full-copy vs CoW cold start vs Warm Pool claim latency."""
+    """Compare cold full-copy vs CoW cold start vs Warm Pool claim latency using unrounded thresholds."""
+    if runtime not in VALID_RUNTIMES:
+        raise ValueError(f"unsupported runtime: {runtime!r}")
+
     cold = summarize_latencies(cold_copy_ms)
     cow = summarize_latencies(cow_cold_ms)
     warm = summarize_latencies(warm_pool_claim_ms)
 
-    reduction_pct = 0.0
-    if cold["p50_ms"] > 0:
-        reduction_pct = round(((cold["p50_ms"] - cow["p50_ms"]) / cold["p50_ms"]) * 100.0, 2)
+    raw_cold_p50 = cold["_raw"]["p50_ms"]
+    raw_cow_p50 = cow["_raw"]["p50_ms"]
+    raw_warm_p95 = warm["_raw"]["p95_ms"]
+
+    raw_reduction_pct = 0.0
+    if raw_cold_p50 > 0.0:
+        raw_reduction_pct = ((raw_cold_p50 - raw_cow_p50) / raw_cold_p50) * 100.0
 
     warm_target_ms = (
         DOD_WARM_POOL_FIRECRACKER_TARGET_MS
         if runtime == "linux-firecracker"
         else DOD_WARM_POOL_P95_MAX_MS
     )
-    cow_gate_passed = reduction_pct >= DOD_COW_REDUCTION_MIN_PCT
-    warm_gate_passed = warm["p95_ms"] < DOD_WARM_POOL_P95_MAX_MS
-    warm_stretch_passed = warm["p95_ms"] < warm_target_ms
+    # Evaluate all DoD gates strictly against unrounded floats.
+    cow_gate_passed = raw_reduction_pct >= DOD_COW_REDUCTION_MIN_PCT
+    warm_gate_passed = raw_warm_p95 < DOD_WARM_POOL_P95_MAX_MS
+    warm_stretch_passed = raw_warm_p95 < warm_target_ms
 
     return {
         "runtime": runtime,
-        "cold_full_copy": cold,
-        "cow_cold_start": cow,
-        "warm_pool_claim": warm,
-        "cow_vs_full_copy_p50_reduction_pct": reduction_pct,
+        "cold_full_copy": _strip_raw(cold),
+        "cow_cold_start": _strip_raw(cow),
+        "warm_pool_claim": _strip_raw(warm),
+        "cow_vs_full_copy_p50_reduction_pct": round(raw_reduction_pct, 2),
         "gates": {
             "cow_reduction_min_pct": DOD_COW_REDUCTION_MIN_PCT,
             "cow_reduction_passed": cow_gate_passed,
@@ -107,6 +155,43 @@ def evaluate_startup_comparison(
             "runtime_target_passed": warm_stretch_passed,
         },
         "passed": cow_gate_passed and warm_gate_passed,
+    }
+
+
+def extract_runtime_smoke_sample(smoke_evidence: dict[str, Any]) -> dict[str, Any]:
+    """Convert cmd/sbx-runtime-smoke JSON evidence into a validated hardware latency sample.
+
+    A single smoke run provides one create/restart sample and must be combined
+    with full-copy, CoW, Warm Pool, dedup, and bidirectional restore evidence
+    to assemble a complete hardware benchmark bundle.
+    """
+    if not isinstance(smoke_evidence, dict):
+        raise ValueError("smoke evidence must be a JSON object")
+    if smoke_evidence.get("status") != "passed":
+        raise ValueError(f"cannot import failed or incomplete smoke run: status={smoke_evidence.get('status')!r}")
+    timing = smoke_evidence.get("m2_timing_summary")
+    if not isinstance(timing, dict) or timing.get("measurement_mode") != "hardware":
+        raise ValueError("smoke evidence missing hardware m2_timing_summary")
+    runtime = timing.get("runtime")
+    arch = timing.get("arch")
+    if runtime not in VALID_RUNTIMES or arch not in VALID_ARCHES:
+        raise ValueError(f"invalid smoke runtime/arch: {runtime!r}/{arch!r}")
+    phase_ms = timing.get("phase_ms")
+    if not isinstance(phase_ms, dict) or "create" not in phase_ms:
+        raise ValueError("smoke timing summary missing 'create' phase duration")
+    create_ms = _validate_sample_floats([phase_ms["create"]])[0]
+    restart_ms = (
+        _validate_sample_floats([phase_ms["restart"]])[0]
+        if "restart" in phase_ms
+        else None
+    )
+    return {
+        "measurement_mode": "hardware",
+        "runtime": runtime,
+        "arch": arch,
+        "create_ms": create_ms,
+        "restart_ms": restart_ms,
+        "total_ms": _validate_sample_floats([timing.get("total_ms", 0.0)])[0],
     }
 
 
@@ -174,10 +259,12 @@ def run_simulated_snapshot_dedup(
     file_size_bytes: int = 131072,
     mutation_fraction: float = 0.05,
 ) -> dict[str, Any]:
-    """Build a synthetic workspace, take full + 5%-mutated incremental snapshots."""
+    """Build a synthetic workspace, take full + mutated incremental snapshots."""
     if file_count < 1 or file_size_bytes < 1024:
         raise ValueError("invalid synthetic workspace dimensions")
-    if not (0.0 <= mutation_fraction <= 1.0):
+    if is_strict_bool(mutation_fraction) or not isinstance(mutation_fraction, (int, float)):
+        raise ValueError("mutation_fraction must be a number")
+    if not (0.0 <= float(mutation_fraction) <= 1.0):
         raise ValueError("mutation_fraction must be between 0.0 and 1.0")
 
     base_files = {
@@ -194,7 +281,10 @@ def run_simulated_snapshot_dedup(
             full_chunks[digest] = len(chunk)
 
     mutated_files = dict(base_files)
-    mutated_count = max(1, int(round(file_count * mutation_fraction)))
+    if float(mutation_fraction) == 0.0:
+        mutated_count = 0
+    else:
+        mutated_count = max(1, int(round(file_count * float(mutation_fraction))))
     for i in range(mutated_count):
         key = f"src/module_{i:02d}.bin"
         mutated_files[key] = _deterministic_payload(f"mutated-file-{i}", file_size_bytes)
@@ -221,7 +311,8 @@ def run_simulated_snapshot_dedup(
         incremental_reused_bytes=reused_bytes,
         reused_chunk_count=len(reused_keys),
         new_chunk_count=len(new_keys),
-        mutation_ratio_pct=round((mutated_count / file_count) * 100.0, 2),
+        mutation_ratio_pct=(mutated_count / file_count) * 100.0,
+        enforce_five_percent_band=False,
     )
 
 
@@ -236,20 +327,55 @@ def evaluate_snapshot_dedup(
     reused_chunk_count: int,
     new_chunk_count: int,
     mutation_ratio_pct: float,
+    enforce_five_percent_band: bool = False,
 ) -> dict[str, Any]:
+    for name, val in (
+        ("full_logical_bytes", full_logical_bytes),
+        ("full_uploaded_bytes", full_uploaded_bytes),
+        ("full_chunk_count", full_chunk_count),
+        ("incremental_logical_bytes", incremental_logical_bytes),
+        ("incremental_uploaded_bytes", incremental_uploaded_bytes),
+        ("incremental_reused_bytes", incremental_reused_bytes),
+        ("reused_chunk_count", reused_chunk_count),
+        ("new_chunk_count", new_chunk_count),
+    ):
+        if not is_strict_int(val):
+            raise ValueError(f"{name} must be an integer")
+    if is_strict_bool(mutation_ratio_pct) or not isinstance(mutation_ratio_pct, (int, float)):
+        raise ValueError("mutation_ratio_pct must be a finite number")
+    raw_mutation = float(mutation_ratio_pct)
+    if math.isnan(raw_mutation) or math.isinf(raw_mutation) or raw_mutation < 0.0 or raw_mutation > 100.0:
+        raise ValueError("mutation_ratio_pct must be in [0, 100]")
+
     if full_logical_bytes <= 0 or incremental_logical_bytes <= 0:
         raise ValueError("logical bytes must be positive")
-    if incremental_uploaded_bytes < 0 or full_uploaded_bytes < 0:
-        raise ValueError("uploaded bytes must be non-negative")
+    if (
+        full_uploaded_bytes < 0
+        or full_chunk_count <= 0
+        or incremental_uploaded_bytes < 0
+        or incremental_reused_bytes < 0
+        or reused_chunk_count < 0
+        or new_chunk_count < 0
+    ):
+        raise ValueError("snapshot counts and byte totals must be non-negative (full_chunk_count > 0)")
+    if reused_chunk_count + new_chunk_count == 0:
+        raise ValueError("incremental snapshot must reference at least one chunk")
+    if incremental_uploaded_bytes + incremental_reused_bytes == 0:
+        raise ValueError("incremental snapshot byte totals cannot both be zero")
 
-    new_upload_ratio_pct = round((incremental_uploaded_bytes / incremental_logical_bytes) * 100.0, 2)
-    dedup_savings_pct = round(
-        (1.0 - (incremental_uploaded_bytes / incremental_logical_bytes)) * 100.0, 2
+    # Unrounded threshold evaluation.
+    raw_new_upload_ratio_pct = (incremental_uploaded_bytes / incremental_logical_bytes) * 100.0
+    raw_dedup_savings_pct = (1.0 - (incremental_uploaded_bytes / incremental_logical_bytes)) * 100.0
+    upload_gate_passed = raw_new_upload_ratio_pct < DOD_INCREMENTAL_UPLOAD_MAX_PCT
+    mutation_band_passed = (
+        DOD_MUTATION_RATIO_MIN_PCT <= raw_mutation <= DOD_MUTATION_RATIO_MAX_PCT
+        if enforce_five_percent_band
+        else True
     )
-    gate_passed = new_upload_ratio_pct < DOD_INCREMENTAL_UPLOAD_MAX_PCT
+    gate_passed = upload_gate_passed and mutation_band_passed
 
     return {
-        "mutation_ratio_pct": mutation_ratio_pct,
+        "mutation_ratio_pct": round(raw_mutation, 2),
         "full_snapshot": {
             "logical_bytes": full_logical_bytes,
             "uploaded_bytes": full_uploaded_bytes,
@@ -262,108 +388,17 @@ def evaluate_snapshot_dedup(
             "reused_chunk_count": reused_chunk_count,
             "new_chunk_count": new_chunk_count,
         },
-        "new_upload_ratio_pct": new_upload_ratio_pct,
-        "dedup_savings_pct": dedup_savings_pct,
+        "new_upload_ratio_pct": round(raw_new_upload_ratio_pct, 2),
+        "dedup_savings_pct": round(raw_dedup_savings_pct, 2),
         "gates": {
             "incremental_upload_max_pct": DOD_INCREMENTAL_UPLOAD_MAX_PCT,
+            "upload_ratio_passed": upload_gate_passed,
+            "five_percent_band_enforced": enforce_five_percent_band,
+            "five_percent_band_passed": mutation_band_passed,
             "passed": gate_passed,
         },
         "passed": gate_passed,
     }
-
-
-def _is_valid_relative_workspace_path(rel_path: str) -> bool:
-    if not rel_path or rel_path in (".", "/") or rel_path.startswith("/"):
-        return False
-    if any(ch in rel_path for ch in ("\\", ":", "\x00")):
-        return False
-    parts = rel_path.split("/")
-    if any(p in ("", ".", "..") for p in parts):
-        return False
-    return True
-
-
-def _is_valid_sha256(value: str) -> bool:
-    if len(value) != 64 or value != value.lower():
-        return False
-    try:
-        bytes.fromhex(value)
-    except ValueError:
-        return False
-    return True
-
-
-def canonical_tree_sha256(entries: list[dict[str, Any]], root_path: str = "/workspace") -> str:
-    """Compute canonical /workspace tree digest matching protocol.SnapshotManifest."""
-    if root_path != "/workspace":
-        raise ValueError("snapshot root_path must be /workspace")
-
-    normalized: list[dict[str, Any]] = []
-    for raw in entries:
-        rel = str(raw.get("path", ""))
-        entry_type = str(raw.get("type", ""))
-        mode = int(raw.get("mode", 0))
-        size = int(raw.get("size", 0))
-        mod_time_ns = int(raw.get("mod_time_ns", 0))
-        link_target = str(raw.get("link_target", ""))
-        chunk_digests = list(raw.get("chunk_digests", []))
-
-        if not _is_valid_relative_workspace_path(rel):
-            raise ValueError(f"invalid relative workspace path: {rel!r}")
-        if (mode & ~0o1777) != 0 or size < 0:
-            raise ValueError(f"invalid mode or size for {rel!r}")
-        if entry_type not in ("file", "dir", "symlink"):
-            raise ValueError(f"unsupported snapshot entry type: {entry_type!r}")
-        if entry_type != "file" and (size != 0 or chunk_digests):
-            raise ValueError(f"non-file entry carries content: {rel!r}")
-        if entry_type != "symlink" and link_target:
-            raise ValueError(f"non-symlink carries link_target: {rel!r}")
-        if entry_type == "file":
-            if (size == 0) != (len(chunk_digests) == 0):
-                raise ValueError(f"file size and chunk list mismatch: {rel!r}")
-            for d in chunk_digests:
-                if not _is_valid_sha256(str(d)):
-                    raise ValueError(f"invalid chunk digest for {rel!r}")
-        if entry_type == "symlink":
-            if (
-                not link_target
-                or link_target.startswith("/")
-                or any(ch in link_target for ch in ("\\", ":", "\x00"))
-                or posixpath.normpath(link_target) != link_target
-            ):
-                raise ValueError(f"invalid symlink target for {rel!r}: {link_target!r}")
-            resolved = posixpath.normpath(posixpath.join(posixpath.dirname(rel), link_target))
-            if resolved == ".." or resolved.startswith("../") or resolved.startswith("/"):
-                raise ValueError(f"symlink escapes /workspace: {rel!r} -> {link_target!r}")
-
-        item: dict[str, Any] = {
-            "path": rel,
-            "type": entry_type,
-            "mode": mode,
-            "size": size,
-            "mod_time_ns": mod_time_ns,
-        }
-        if link_target:
-            item["link_target"] = link_target
-        if chunk_digests:
-            item["chunk_digests"] = chunk_digests
-        normalized.append(item)
-
-    normalized.sort(key=lambda e: e["path"].encode("utf-8"))
-    seen: dict[str, str] = {}
-    for item in normalized:
-        p = item["path"]
-        if p in seen:
-            raise ValueError(f"duplicate snapshot path: {p!r}")
-        parent = posixpath.dirname(p)
-        while parent and parent != ".":
-            if parent in seen and seen[parent] != "dir":
-                raise ValueError(f"non-directory ancestor {parent!r} for {p!r}")
-            parent = posixpath.dirname(parent)
-        seen[p] = item["type"]
-
-    encoded = json.dumps(normalized, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def verify_cross_arch_restore(
@@ -374,34 +409,55 @@ def verify_cross_arch_restore(
     target_arch: str,
     source_entries: list[dict[str, Any]],
     restored_entries: list[dict[str, Any]],
-    secrets_excluded: bool = True,
+    secrets_excluded: Any,
+    require_cross_platform: bool = True,
+    require_cross_arch: bool = True,
+    expected_tree_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Compare source and restored canonical file trees across platforms/arches."""
     mismatches: list[str] = []
-    source_digest = ""
-    restored_digest = ""
-    try:
-        source_digest = canonical_tree_sha256(source_entries)
-    except ValueError as exc:
-        mismatches.append(f"source_manifest_invalid: {exc}")
-    try:
-        restored_digest = canonical_tree_sha256(restored_entries)
-    except ValueError as exc:
-        mismatches.append(f"restored_manifest_invalid: {exc}")
+
+    if source_runtime not in VALID_RUNTIMES or target_runtime not in VALID_RUNTIMES:
+        mismatches.append(f"invalid_runtime_pair:{source_runtime}->{target_runtime}")
+    elif require_cross_platform and source_runtime == target_runtime:
+        mismatches.append(f"same_runtime_not_cross_platform:{source_runtime}")
+
+    if source_arch not in VALID_ARCHES or target_arch not in VALID_ARCHES:
+        mismatches.append(f"invalid_arch_pair:{source_arch}->{target_arch}")
+    elif require_cross_arch and source_arch == target_arch:
+        mismatches.append(f"same_arch_not_cross_arch:{source_arch}")
+
+    if not is_strict_bool(secrets_excluded):
+        mismatches.append("secrets_excluded_must_be_strict_bool")
+        secrets_flag = False
+    else:
+        secrets_flag = secrets_excluded
+        if not secrets_flag:
+            mismatches.append("secrets_tmpfs_not_excluded")
+
+    source_digest, source_errs = check_workspace_hygiene(source_entries, require_non_empty=True)
+    for err in source_errs:
+        mismatches.append(f"source_invalid: {err}")
+
+    restored_digest, restored_errs = check_workspace_hygiene(restored_entries, require_non_empty=True)
+    for err in restored_errs:
+        mismatches.append(f"restored_invalid: {err}")
 
     if source_digest and restored_digest and source_digest != restored_digest:
         mismatches.append("canonical_tree_sha256_mismatch")
-    if not secrets_excluded:
-        mismatches.append("secrets_tmpfs_not_excluded")
+
+    if expected_tree_sha256 is not None:
+        if not is_valid_sha256(expected_tree_sha256) or source_digest != expected_tree_sha256:
+            mismatches.append("expected_tree_sha256_mismatch")
 
     return {
         "source": {"runtime": source_runtime, "arch": source_arch},
         "target": {"runtime": target_runtime, "arch": target_arch},
-        "entry_count_source": len(source_entries),
-        "entry_count_restored": len(restored_entries),
+        "entry_count_source": len(source_entries) if isinstance(source_entries, list) else 0,
+        "entry_count_restored": len(restored_entries) if isinstance(restored_entries, list) else 0,
         "source_tree_sha256": source_digest,
         "restored_tree_sha256": restored_digest,
-        "secrets_excluded": bool(secrets_excluded),
+        "secrets_excluded": secrets_flag,
         "mismatches": mismatches,
         "passed": len(mismatches) == 0,
     }
@@ -420,7 +476,6 @@ def _sample_workspace_entries() -> list[dict[str, Any]]:
 
 def build_simulated_report(runtime: str = "linux-firecracker") -> dict[str, Any]:
     """Generate a clearly labeled local simulated benchmark report."""
-    # Synthetic representative timing arrays for harness verification ONLY.
     startup = evaluate_startup_comparison(
         cold_copy_ms=[6200.0, 6450.0, 6100.0, 6800.0, 6320.0],
         cow_cold_ms=[1850.0, 1920.0, 1780.0, 2050.0, 1890.0],
@@ -429,7 +484,7 @@ def build_simulated_report(runtime: str = "linux-firecracker") -> dict[str, Any]
     )
     dedup = run_simulated_snapshot_dedup(file_count=20, file_size_bytes=131072, mutation_fraction=0.05)
     sample_tree = _sample_workspace_entries()
-    cross_arch = verify_cross_arch_restore(
+    mac_to_linux = verify_cross_arch_restore(
         source_runtime="mac-vz",
         source_arch="arm64",
         target_runtime="linux-firecracker",
@@ -438,7 +493,17 @@ def build_simulated_report(runtime: str = "linux-firecracker") -> dict[str, Any]
         restored_entries=list(sample_tree),
         secrets_excluded=True,
     )
-    all_passed = bool(startup["passed"] and dedup["passed"] and cross_arch["passed"])
+    linux_to_mac = verify_cross_arch_restore(
+        source_runtime="linux-firecracker",
+        source_arch="amd64",
+        target_runtime="mac-vz",
+        target_arch="arm64",
+        source_entries=sample_tree,
+        restored_entries=list(sample_tree),
+        secrets_excluded=True,
+    )
+    bidirectional_passed = bool(mac_to_linux["passed"] and linux_to_mac["passed"])
+    all_passed = bool(startup["passed"] and dedup["passed"] and bidirectional_passed)
     return {
         "schema_version": SCHEMA_VERSION,
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -451,54 +516,98 @@ def build_simulated_report(runtime: str = "linux-firecracker") -> dict[str, Any]
         ),
         "startup_comparison": startup,
         "snapshot_dedup": dedup,
-        "cross_arch_restore": cross_arch,
+        "cross_arch_restore": mac_to_linux,
+        "cross_arch_restores": [mac_to_linux, linux_to_mac],
+        "bidirectional_restore_passed": bidirectional_passed,
         "overall_passed": all_passed,
     }
 
 
 def build_hardware_report(evidence: dict[str, Any]) -> dict[str, Any]:
     """Validate and summarize real Firecracker/KVM or Mac VZ hardware evidence."""
-    if evidence.get("measurement_mode") != "hardware" or evidence.get("is_hardware_measurement") is not True:
+    if not isinstance(evidence, dict):
+        raise ValueError("hardware evidence must be a JSON object")
+    if evidence.get("measurement_mode") != "hardware" or not (
+        is_strict_bool(evidence.get("is_hardware_measurement"))
+        and evidence["is_hardware_measurement"] is True
+    ):
         raise ValueError(
-            "hardware mode requires evidence with measurement_mode='hardware' and is_hardware_measurement=true"
+            "hardware mode requires measurement_mode='hardware' and strict boolean is_hardware_measurement=true"
         )
     host_meta = evidence.get("host_metadata")
-    if not isinstance(host_meta, dict) or not host_meta.get("runtime") or not host_meta.get("arch"):
-        raise ValueError("hardware evidence must include host_metadata with runtime and arch")
+    if (
+        not isinstance(host_meta, dict)
+        or host_meta.get("runtime") not in VALID_RUNTIMES
+        or host_meta.get("arch") not in VALID_ARCHES
+    ):
+        raise ValueError("hardware evidence must include host_metadata with valid runtime and arch")
 
-    startup_in = evidence["startup_samples_ms"]
+    startup_in = evidence.get("startup_samples_ms")
+    if not isinstance(startup_in, dict):
+        raise ValueError("hardware evidence missing startup_samples_ms")
     startup = evaluate_startup_comparison(
-        cold_copy_ms=startup_in["cold_full_copy"],
-        cow_cold_ms=startup_in["cow_cold_start"],
-        warm_pool_claim_ms=startup_in["warm_pool_claim"],
-        runtime=str(host_meta["runtime"]),
+        cold_copy_ms=startup_in.get("cold_full_copy"),
+        cow_cold_ms=startup_in.get("cow_cold_start"),
+        warm_pool_claim_ms=startup_in.get("warm_pool_claim"),
+        runtime=host_meta["runtime"],
     )
 
-    dedup_in = evidence["snapshot_dedup"]
+    dedup_in = evidence.get("snapshot_dedup")
+    if not isinstance(dedup_in, dict):
+        raise ValueError("hardware evidence missing snapshot_dedup")
     dedup = evaluate_snapshot_dedup(
-        full_logical_bytes=int(dedup_in["full_logical_bytes"]),
-        full_uploaded_bytes=int(dedup_in["full_uploaded_bytes"]),
-        full_chunk_count=int(dedup_in["full_chunk_count"]),
-        incremental_logical_bytes=int(dedup_in["incremental_logical_bytes"]),
-        incremental_uploaded_bytes=int(dedup_in["incremental_uploaded_bytes"]),
-        incremental_reused_bytes=int(dedup_in["incremental_reused_bytes"]),
-        reused_chunk_count=int(dedup_in["reused_chunk_count"]),
-        new_chunk_count=int(dedup_in["new_chunk_count"]),
-        mutation_ratio_pct=float(dedup_in["mutation_ratio_pct"]),
+        full_logical_bytes=dedup_in.get("full_logical_bytes"),
+        full_uploaded_bytes=dedup_in.get("full_uploaded_bytes"),
+        full_chunk_count=dedup_in.get("full_chunk_count"),
+        incremental_logical_bytes=dedup_in.get("incremental_logical_bytes"),
+        incremental_uploaded_bytes=dedup_in.get("incremental_uploaded_bytes"),
+        incremental_reused_bytes=dedup_in.get("incremental_reused_bytes"),
+        reused_chunk_count=dedup_in.get("reused_chunk_count"),
+        new_chunk_count=dedup_in.get("new_chunk_count"),
+        mutation_ratio_pct=dedup_in.get("mutation_ratio_pct"),
+        enforce_five_percent_band=True,
     )
 
-    restore_in = evidence["cross_arch_restore"]
-    cross_arch = verify_cross_arch_restore(
-        source_runtime=str(restore_in["source_runtime"]),
-        source_arch=str(restore_in["source_arch"]),
-        target_runtime=str(restore_in["target_runtime"]),
-        target_arch=str(restore_in["target_arch"]),
-        source_entries=list(restore_in["source_entries"]),
-        restored_entries=list(restore_in["restored_entries"]),
-        secrets_excluded=bool(restore_in.get("secrets_excluded", False)),
-    )
+    restores_raw = evidence.get("cross_arch_restores")
+    if restores_raw is None:
+        single = evidence.get("cross_arch_restore")
+        restores_raw = [single] if isinstance(single, dict) else []
+    if not isinstance(restores_raw, list) or not restores_raw:
+        raise ValueError("hardware evidence must include non-empty cross_arch_restores")
 
-    all_passed = bool(startup["passed"] and dedup["passed"] and cross_arch["passed"])
+    restore_results: list[dict[str, Any]] = []
+    directions_seen: set[tuple[str, str, str, str]] = set()
+    for item in restores_raw:
+        if not isinstance(item, dict):
+            raise ValueError("each cross_arch_restores item must be a JSON object")
+        res = verify_cross_arch_restore(
+            source_runtime=item.get("source_runtime", ""),
+            source_arch=item.get("source_arch", ""),
+            target_runtime=item.get("target_runtime", ""),
+            target_arch=item.get("target_arch", ""),
+            source_entries=item.get("source_entries"),
+            restored_entries=item.get("restored_entries"),
+            secrets_excluded=item.get("secrets_excluded"),
+            require_cross_platform=True,
+            require_cross_arch=True,
+            expected_tree_sha256=item.get("expected_tree_sha256"),
+        )
+        restore_results.append(res)
+        if res["passed"]:
+            directions_seen.add((
+                res["source"]["runtime"],
+                res["source"]["arch"],
+                res["target"]["runtime"],
+                res["target"]["arch"],
+            ))
+
+    required_directions = {
+        ("mac-vz", "arm64", "linux-firecracker", "amd64"),
+        ("linux-firecracker", "amd64", "mac-vz", "arm64"),
+    }
+    bidirectional_passed = all(r["passed"] for r in restore_results) and required_directions.issubset(directions_seen)
+
+    all_passed = bool(startup["passed"] and dedup["passed"] and bidirectional_passed)
     return {
         "schema_version": SCHEMA_VERSION,
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -507,7 +616,9 @@ def build_hardware_report(evidence: dict[str, Any]) -> dict[str, Any]:
         "host_metadata": host_meta,
         "startup_comparison": startup,
         "snapshot_dedup": dedup,
-        "cross_arch_restore": cross_arch,
+        "cross_arch_restore": restore_results[0],
+        "cross_arch_restores": restore_results,
+        "bidirectional_restore_passed": bidirectional_passed,
         "overall_passed": all_passed,
     }
 
@@ -517,7 +628,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     is_hw = report["is_hardware_measurement"]
     startup = report["startup_comparison"]
     dedup = report["snapshot_dedup"]
-    restore = report["cross_arch_restore"]
+    restores = report.get("cross_arch_restores") or [report["cross_arch_restore"]]
 
     lines = [
         "# Hybridbox M2 Benchmark Report",
@@ -566,7 +677,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"(gate `< {startup['gates']['warm_pool_p95_max_ms']} ms`: "
         f"`{'PASS' if startup['gates']['warm_pool_p95_passed'] else 'FAIL'}`)",
         "",
-        "## 2. Type A Snapshot Deduplication (Full vs Modified Incremental)",
+        "## 2. Type A Snapshot Deduplication (Full vs 5%-Modified Incremental)",
         "",
         f"- Mutation ratio: **{dedup['mutation_ratio_pct']}%**",
         f"- Full snapshot: `{dedup['full_snapshot']['logical_bytes']}` logical bytes, "
@@ -579,17 +690,19 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"(dedup savings **{dedup['dedup_savings_pct']}%**, gate `< {dedup['gates']['incremental_upload_max_pct']}%`: "
         f"`{'PASS' if dedup['gates']['passed'] else 'FAIL'}`)",
         "",
-        "## 3. Cross-Platform & Cross-Architecture Restore Integrity",
+        "## 3. Bidirectional Cross-Platform & Cross-Architecture Restore Integrity",
         "",
-        f"- Source: `{restore['source']['runtime']}` (`{restore['source']['arch']}`) -> "
-        f"Target: `{restore['target']['runtime']}` (`{restore['target']['arch']}`)",
-        f"- Source Canonical Tree SHA-256: `{restore['source_tree_sha256']}`",
-        f"- Restored Canonical Tree SHA-256: `{restore['restored_tree_sha256']}`",
-        f"- `/run/sbx-secrets` Excluded: `{str(restore['secrets_excluded']).lower()}`",
-        f"- Integrity Status: `{'PASS' if restore['passed'] else 'FAIL'}`",
+        f"- Bidirectional Restore Gate: `{'PASS' if report.get('bidirectional_restore_passed') else 'FAIL'}`",
     ])
-    if restore["mismatches"]:
-        lines.append(f"- Mismatches: `{', '.join(restore['mismatches'])}`")
+    for restore in restores:
+        lines.extend([
+            f"- `{restore['source']['runtime']}` (`{restore['source']['arch']}`) -> "
+            f"`{restore['target']['runtime']}` (`{restore['target']['arch']}`): "
+            f"`{'PASS' if restore['passed'] else 'FAIL'}` "
+            f"(tree `{restore['restored_tree_sha256'][:16]}...`, secrets_excluded=`{str(restore['secrets_excluded']).lower()}`)",
+        ])
+        if restore["mismatches"]:
+            lines.append(f"  - Mismatches: `{', '.join(restore['mismatches'])}`")
     lines.append("")
     return "\n".join(lines)
 
@@ -597,7 +710,7 @@ def render_markdown(report: dict[str, Any]) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Hybridbox M2 benchmark harness")
     parser.add_argument("--mode", choices=MEASUREMENT_MODES, default="simulated")
-    parser.add_argument("--runtime", default="linux-firecracker", choices=("linux-firecracker", "mac-vz"))
+    parser.add_argument("--runtime", default="linux-firecracker", choices=VALID_RUNTIMES)
     parser.add_argument("--input-json", type=pathlib.Path, help="Hardware evidence JSON (required for --mode hardware)")
     parser.add_argument("--format", choices=("json", "markdown", "both"), default="json")
     parser.add_argument("--output-dir", type=pathlib.Path, help="Directory to write report.json / report.md")

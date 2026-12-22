@@ -18,8 +18,8 @@
 | --- | --- | --- |
 | Apple Silicon Mac | 来宾启动、交互终端、撤权、工作盘持久化与 APFS CoW / Warm Pool 耗时 | [Mac VZ 验收指南](../scripts/acceptance/mac-vz/README.md) · `cmd/sbx-runtime-smoke` |
 | Linux KVM | 独立网络命名空间、受限 `sbx-host-helper`、RO RootFS + Overlay Delta、来宾重启与删除计算 | [镜像与 Linux 宿主指南](../images/README.md) · `images/verify-linux.py` |
-| M2 端到端基准（实机） | 冷全拷贝 vs CoW vs Warm Pool 认领耗时（目标 CoW 降幅 `>= 50%`、Warm Pool p95 `< 1.5s`）、5% 修改增量快照新上传体积 `< 15%` | `python3 scripts/benchmarks/m2_benchmark.py --mode hardware --input-json <evidence.json> --format both` |
-| M2 跨平台加密快照验收（实机） | `mac-vz (arm64)` <-> `linux-firecracker (amd64)` 互迁、`hbx snapshot` 全链路、篡改 Fail-Closed 与 `/run/sbx-secrets` 零泄漏 | `python3 scripts/acceptance/m2_cross_platform_snapshot.py --mode hardware --evidence <evidence.json> --manifest bin/manifest.json` |
+| M2 端到端基准（实机） | 冷全拷贝 vs CoW vs Warm Pool 认领耗时（目标 CoW 降幅 `>= 50%`、Warm Pool p95 `< 1.5s`）、5% 修改增量快照新上传体积 `< 15%`、双向跨架构恢复 | `python3 scripts/benchmarks/m2_benchmark.py --mode hardware --input-json <evidence.json> --format both`（单次 `sbx-runtime-smoke` 耗时可由 `extract_runtime_smoke_sample` 提取合并） |
+| M2 跨平台加密快照验收（实机） | `mac-vz (arm64)` <-> `linux-firecracker (amd64)` 互迁、`hbx snapshot` 真实 CLI 回执、篡改 Fail-Closed、`/run/sbx-secrets`（`0711` `tmpfs`）零泄漏与四平台传递依赖及二进制摘要校验 | `python3 scripts/acceptance/m2_cross_platform_snapshot.py --mode hardware --evidence <evidence.json> --manifest bin/manifest.json` |
 | 资源调整 | 对照运行时和来宾实际规格，核对文件与实例标识 | [资源调整发布说明](releases/sandbox-resource-sizing.md) |
 | 存储与控制台 | 检查真实 FUSE 类型、读写权限和重启后数据 | [Web 控制台演练](web-console-walkthrough.md) |
 | 多节点与创建者出口 | 记录宿主、STUN P2P / DERP 中继计量、`hbx daemon` `<1s` 断流与连接撤销结果 | [创建者出口](m1-creator-egress.md) · [多租户与计量](m1-multi-tenant-metering.md) |
