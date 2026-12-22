@@ -57,7 +57,7 @@ func newSnapshotFixture(t *testing.T, bobRole string, maxSnaps, maxMiB int) (*fi
 	return f, mgr
 }
 
-func presignChunkViaNode(t *testing.T, f *fixture, nodeClient *http.Client, opID, chunkKey string, sizeBytes int64) (int, []byte) {
+func sessionCallViaNode(t *testing.T, f *fixture, nodeClient *http.Client, opID string, payload map[string]any) (int, []byte, string) {
 	t.Helper()
 	status, raw := f.request(nodeClient, "", "GET", "/v1/nodes/self/commands", "", nil)
 	desired := decode[protocol.Desired](t, status, raw, 200)
@@ -85,12 +85,7 @@ func presignChunkViaNode(t *testing.T, f *fixture, nodeClient *http.Client, opID
 	u.Scheme = base.Scheme
 	u.Host = base.Host
 
-	body, _ := json.Marshal(map[string]any{
-		"action": "presign",
-		"presign": []map[string]any{
-			{"chunk_key": chunkKey, "size_bytes": sizeBytes},
-		},
-	})
+	body, _ := json.Marshal(payload)
 	req, err := http.NewRequest(http.MethodPut, u.String(), bytes.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
@@ -103,7 +98,18 @@ func presignChunkViaNode(t *testing.T, f *fixture, nodeClient *http.Client, opID
 	defer resp.Body.Close()
 	var buf bytes.Buffer
 	_, _ = buf.ReadFrom(resp.Body)
-	return resp.StatusCode, buf.Bytes()
+	return resp.StatusCode, buf.Bytes(), u.String()
+}
+
+func presignChunkViaNode(t *testing.T, f *fixture, nodeClient *http.Client, opID, chunkKey string, sizeBytes int64) (int, []byte) {
+	t.Helper()
+	st, raw, _ := sessionCallViaNode(t, f, nodeClient, opID, map[string]any{
+		"action": "presign",
+		"presign": []map[string]any{
+			{"chunk_key": chunkKey, "size_bytes": sizeBytes},
+		},
+	})
+	return st, raw
 }
 
 type hookObjectStore struct {
@@ -391,6 +397,54 @@ func TestSnapshotMySQLDialectTranslation(t *testing.T) {
 			forbidSub: []string{"$1", "$2"},
 			wantArgs:  []any{"k", "id"},
 		},
+		{
+			name:      "list_objects_by_prefix",
+			query:     sqlListObjectsByPrefix,
+			args:      []any{"k", "op1/", "op10"},
+			wantSub:   []string{"SELECT id,data FROM objects WHERE kind=? AND id>=? AND id<? ORDER BY id ASC"},
+			forbidSub: []string{"$1", "$2", "$3"},
+			wantArgs:  []any{"k", "op1/", "op10"},
+		},
+		{
+			name:      "delete_objects_by_prefix",
+			query:     sqlDeleteObjectsByPrefix,
+			args:      []any{"k", "op1/", "op10"},
+			wantSub:   []string{"DELETE FROM objects WHERE kind=? AND id>=? AND id<?"},
+			forbidSub: []string{"$1", "$2", "$3"},
+			wantArgs:  []any{"k", "op1/", "op10"},
+		},
+		{
+			name:      "list_objects_page_after",
+			query:     sqlListObjectsPageAfter,
+			args:      []any{"k", "", 100},
+			wantSub:   []string{"SELECT id,data FROM objects WHERE kind=? AND id>? ORDER BY id ASC LIMIT ?"},
+			forbidSub: []string{"$1", "$2", "$3"},
+			wantArgs:  []any{"k", "", 100},
+		},
+		{
+			name:      "list_object_ids_by_kind",
+			query:     sqlListObjectIDsByKind,
+			args:      []any{"k"},
+			wantSub:   []string{"SELECT id FROM objects WHERE kind=? ORDER BY id ASC"},
+			forbidSub: []string{"$1"},
+			wantArgs:  []any{"k"},
+		},
+		{
+			name:      "batch_insert_chunk_refs_3",
+			query:     batchInsertSnapshotChunkRefsSQL(3),
+			args:      []any{"s1", "k1", "s1", "k2", "s1", "k3"},
+			wantSub:   []string{"VALUES(?,?),(?,?),(?,?) ON DUPLICATE KEY UPDATE snapshot_id=snapshot_id"},
+			forbidSub: []string{"$1", "$6", "ON CONFLICT", "DO NOTHING"},
+			wantArgs:  []any{"s1", "k1", "s1", "k2", "s1", "k3"},
+		},
+		{
+			name:      "batch_upsert_chunks_2",
+			query:     batchUpsertSnapshotChunksSQL(2),
+			args:      []any{"k1", "p1", "c1", int64(10), int64(1), int64(5), int64(0), "k2", "p1", "c2", int64(20), int64(1), int64(5), int64(0)},
+			wantSub:   []string{"VALUES(?,?,?,?,?,?,?),(?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE ref_count=snapshot_chunks.ref_count+VALUES(ref_count),unreferenced_at=0"},
+			forbidSub: []string{"$1", "$14", "ON CONFLICT", "excluded."},
+			wantArgs:  []any{"k1", "p1", "c1", int64(10), int64(1), int64(5), int64(0), "k2", "p1", "c2", int64(20), int64(1), int64(5), int64(0)},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -536,6 +590,11 @@ func TestSnapshotPermissionsActiveRestore409AndGC(t *testing.T) {
 	writeLocalObj(c2Key, make([]byte, 1<<20))
 	m1Key, _ := mgr.manifestObjectKey("poc", resp1.SnapshotID)
 	writeLocalObj(m1Key, []byte(`{"v":1}`))
+	for _, ck := range []string{c1Key, cOnly1Key} {
+		if psSt, psBody := presignChunkViaNode(t, f, nodeClient, resp1.Operation.ID, ck, 1<<20); psSt != 200 {
+			t.Fatalf("presign S1 chunk %s failed: %d %s", ck, psSt, string(psBody))
+		}
+	}
 
 	// Node reports S1 succeeded.
 	status, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
@@ -708,6 +767,9 @@ func TestSnapshotIncrementalParentPinAndGCClaimRace(t *testing.T) {
 	// Create and finish parent snapshot P1 using chunk K.
 	status, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+opBox.SandboxID+"/snapshots", "p1-idem-key-1", protocol.SnapshotCreateRequest{Name: "p1"})
 	p1 := decode[snapshotCreateResponse](t, status, raw, 202)
+	if psSt, psBody := presignChunkViaNode(t, f, nodeClient, p1.Operation.ID, cKey, 15); psSt != 200 {
+		t.Fatalf("presign P1 chunk failed: %d %s", psSt, string(psBody))
+	}
 	status, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
 		Results: []protocol.OperationResult{{
 			OperationID: p1.Operation.ID,
@@ -845,8 +907,8 @@ func TestSnapshotIncrementalParentPinAndGCClaimRace(t *testing.T) {
 	decode[map[string]bool](t, status, raw, 200)
 	status, raw = f.request(f.client, f.alice, "GET", "/v1/snapshots/"+c2.SnapshotID, "", nil)
 	c2After := decode[protocol.Snapshot](t, status, raw, 200)
-	if c2After.State != protocol.SnapshotStateFailed || c2After.Reason != "parent_chunk_unavailable" {
-		t.Fatalf("expected C2 failed with parent_chunk_unavailable, got state=%s reason=%q", c2After.State, c2After.Reason)
+	if c2After.State != protocol.SnapshotStateFailed || c2After.Reason != "chunk_unavailable" {
+		t.Fatalf("expected C2 failed with chunk_unavailable, got state=%s reason=%q", c2After.State, c2After.Reason)
 	}
 
 	// Case (d): Simulate crash leaving a persisted gcClaim on disk for k3Key -> next runGCOnce resumes and deletes it!
@@ -881,9 +943,9 @@ func TestSnapshotIncrementalParentPinAndGCClaimRace(t *testing.T) {
 }
 
 func TestSnapshotFinalStorageQuotaExceededFailsOperationAtomically(t *testing.T) {
-	// P1-3: When final reported StoredBytes exceeds quota, BOTH snapshot AND operation
-	// MUST become failed atomically (no succeeded operation with failed snapshot).
-	f, mgr := newSnapshotFixture(t, "operator", 10, 1) // 1 MiB storage cap
+	// P1-3: When final reported StoredBytes exceeds quota (e.g. quota tightened while
+	// export was in flight), BOTH snapshot AND operation MUST become failed atomically.
+	f, mgr := newSnapshotFixture(t, "operator", 10, 10) // start with 10 MiB cap so presign succeeds
 	n, nodeClient := f.readyNode()
 	opBox := f.create(n, "quota-box", f.alice, "qbox-idem-1")
 	status, raw := f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
@@ -900,6 +962,19 @@ func TestSnapshotFinalStorageQuotaExceededFailsOperationAtomically(t *testing.T)
 	prefix, _ := mgr.chunkKeyPrefix("poc")
 	bigDigest := strings.Repeat("a", 64)
 	bigKey := prefix + bigDigest
+	if psSt, psBody := presignChunkViaNode(t, f, nodeClient, resp.Operation.ID, bigKey, 2<<20); psSt != 200 {
+		t.Fatalf("presign big chunk failed: %d %s", psSt, string(psBody))
+	}
+	// Lower project storage cap to 1 MiB before final report arrives.
+	f.s.mu.Lock()
+	if err := f.s.tx(func(tx *storeTx) error {
+		_, err := tx.Exec(sqlUpsertSnapshotQuotaLimit, "project", "poc", 10, 1, f.s.now().UnixMilli())
+		return err
+	}); err != nil {
+		f.s.mu.Unlock()
+		t.Fatal(err)
+	}
+	f.s.mu.Unlock()
 
 	// Node reports 2 MiB (> 1 MiB quota).
 	status, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
@@ -977,6 +1052,9 @@ func TestSnapshotPartialUploadOrphanCandidatesCleanedByGC(t *testing.T) {
 	// Create and finish live snapshot S_live referencing sharedKey.
 	status, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+opBox.SandboxID+"/snapshots", "live-snap-1", protocol.SnapshotCreateRequest{Name: "live"})
 	liveResp := decode[snapshotCreateResponse](t, status, raw, 202)
+	if psSt, psBody := presignChunkViaNode(t, f, nodeClient, liveResp.Operation.ID, sharedKey, 16); psSt != 200 {
+		t.Fatalf("presign shared chunk failed: %d %s", psSt, string(psBody))
+	}
 	status, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
 		Results: []protocol.OperationResult{{
 			OperationID: liveResp.Operation.ID,
@@ -1022,7 +1100,19 @@ func TestSnapshotPartialUploadOrphanCandidatesCleanedByGC(t *testing.T) {
 	})
 	decode[map[string]bool](t, status, raw, 200)
 
-	// Run GC -> orphan1, orphan2, and failed manifest MUST be deleted, while sharedKey MUST survive!
+	// P1-2: Before presigned URL expires + safety margin, GC does NOT delete candidates yet.
+	if err := mgr.runGCOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(f.cfg.SnapshotStoreLocalDir, filepath.FromSlash(orphan1))); err != nil {
+		t.Fatalf("orphan1 deleted before URL expiry safety window: %v", err)
+	}
+
+	// Advance clock past URL expiration + safety margin and run GC -> orphan1, orphan2,
+	// and failed manifest MUST be deleted, while sharedKey MUST survive!
+	nowMu.Lock()
+	now = now.Add(15 * time.Minute)
+	nowMu.Unlock()
 	if err := mgr.runGCOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -1079,6 +1169,9 @@ func TestSnapshotStorageQuotaByteBoundariesAndConcurrentRelease(t *testing.T) {
 	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+box1.SandboxID+"/snapshots", "s1-idem-key", protocol.SnapshotCreateRequest{Name: "one-byte"})
 	s1 := decode[snapshotCreateResponse](t, st, raw, 202)
 	d1 := strings.Repeat("1", 64)
+	if psSt, psBody := presignChunkViaNode(t, f, nodeClient, s1.Operation.ID, prefix+d1, 1); psSt != 200 {
+		t.Fatalf("presign 1-byte chunk failed: %d %s", psSt, string(psBody))
+	}
 	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
 		Results: []protocol.OperationResult{{
 			OperationID: s1.Operation.ID,
@@ -1168,6 +1261,9 @@ func TestSnapshotPeriodicStorageMeteringBeforeDelete(t *testing.T) {
 	resp := decode[snapshotCreateResponse](t, st, raw, 202)
 	prefix, _ := mgr.chunkKeyPrefix("poc")
 	d := strings.Repeat("a", 64)
+	if psSt, psBody := presignChunkViaNode(t, f, nodeClient, resp.Operation.ID, prefix+d, 3<<20); psSt != 200 {
+		t.Fatalf("presign meter chunk failed: %d %s", psSt, string(psBody))
+	}
 	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
 		Results: []protocol.OperationResult{{
 			OperationID: resp.Operation.ID,
@@ -1488,6 +1584,9 @@ func TestSnapshotCrossProjectIsolationAndSharePermissions(t *testing.T) {
 	mgr := f.s.snapshots.(*snapshotManagerImpl)
 	prefix, _ := mgr.chunkKeyPrefix("poc")
 	ck := prefix + strings.Repeat("7", 64)
+	if psSt, psBody := presignChunkViaNode(t, f, nodeClient, resp.Operation.ID, ck, 512); psSt != 200 {
+		t.Fatalf("presign bob chunk failed: %d %s", psSt, string(psBody))
+	}
 	status, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
 		Results: []protocol.OperationResult{{
 			OperationID: resp.Operation.ID,
@@ -1527,5 +1626,648 @@ func TestSnapshotCrossProjectIsolationAndSharePermissions(t *testing.T) {
 	status, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+b.ID+"/snapshots", "revoked-node-snap", protocol.SnapshotCreateRequest{Name: "after-revoke"})
 	if status != 403 {
 		t.Fatalf("revoked node create snapshot status %d want 403: %s", status, string(raw))
+	}
+}
+
+func TestSnapshotParentlessOfflineReplayRejectedAfterGCClaimAndDelete(t *testing.T) {
+	// P0-1: Real paginated PARENTLESS full snapshot replayed after node offline:
+	// (1) Replayed BEFORE AbandonAtMS (even after 10m URL TTL expires) -> succeeds ready AND object is physically readable!
+	// (2) Replayed while GC holds active claim (paused before physical delete) -> rejected (chunk_gc_claimed / snapshot_attempt_expired)!
+	// (3) Replayed AFTER GC physically deleted the chunk & cleared claim -> rejected, NEVER marked ready!
+	f, mgr := newSnapshotFixture(t, "operator", 0, 0)
+	var nowMu sync.Mutex
+	now := time.Now().UTC()
+	advanceNow := func(d time.Duration) {
+		nowMu.Lock()
+		now = now.Add(d)
+		nowMu.Unlock()
+	}
+	f.s.now = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	mgr.opAbandonTimeout = 30 * time.Minute
+	mgr.deleteSafetyMargin = 1 * time.Minute
+
+	n, nodeClient := f.readyNode()
+	opBox := f.create(n, "full-replay-box", f.alice, "full-replay-box-1")
+	st, raw := f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
+		Results: []protocol.OperationResult{{
+			OperationID: opBox.ID,
+			State:       "succeeded",
+			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-fr1"},
+		}},
+	})
+	decode[map[string]bool](t, st, raw, 200)
+
+	prefix, _ := mgr.chunkKeyPrefix("poc")
+	writeObj := func(k string, b []byte) {
+		p := filepath.Join(f.cfg.SnapshotStoreLocalDir, filepath.FromSlash(k))
+		_ = os.MkdirAll(filepath.Dir(p), 0700)
+		_ = os.WriteFile(p, b, 0600)
+	}
+	startPaginatedFull := func(t *testing.T, idem, name, digestSeed string) (snapshotCreateResponse, string, string) {
+		t.Helper()
+		st, raw := f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+opBox.SandboxID+"/snapshots", idem, protocol.SnapshotCreateRequest{Name: name})
+		resp := decode[snapshotCreateResponse](t, st, raw, 202)
+		stOpen, rawOpen, _ := sessionCallViaNode(t, f, nodeClient, resp.Operation.ID, map[string]any{"action": "open"})
+		if stOpen != 200 {
+			t.Fatalf("open failed: %d %s", stOpen, string(rawOpen))
+		}
+		d := strings.Repeat(digestSeed, 64)
+		ck := prefix + d
+		payload := []byte("full-chunk-data-" + digestSeed)
+		writeObj(ck, payload)
+		mk, _ := mgr.manifestObjectKey("poc", resp.SnapshotID)
+		writeObj(mk, []byte(`{"manifest":1}`))
+		if psSt, psBody := presignChunkViaNode(t, f, nodeClient, resp.Operation.ID, ck, int64(len(payload))); psSt != 200 {
+			t.Fatalf("presign failed: %d %s", psSt, string(psBody))
+		}
+		mSHA := strings.Repeat(digestSeed, 64)
+		regSt, regBody, _ := sessionCallViaNode(t, f, nodeClient, resp.Operation.ID, map[string]any{
+			"action":          "register_chunks",
+			"manifest_sha256": mSHA,
+			"page":            0,
+			"total_chunks":    1,
+			"chunks": []protocol.SnapshotChunkRef{{
+				ChunkKey:     ck,
+				CipherSHA256: d,
+				PlainSHA256:  strings.Repeat("b", 64),
+				SizeBytes:    int64(len(payload)),
+			}},
+		})
+		if regSt != 200 {
+			t.Fatalf("register_chunks failed: %d %s", regSt, string(regBody))
+		}
+		return resp, ck, mSHA
+	}
+
+	// Case 1: Node offline for 15 minutes (past 10m URL TTL, STILL within 30m AbandonAtMS).
+	// GC runs during offline window -> MUST NOT sweep active attempt's candidates;
+	// node reconnects & replays -> ready AND chunk physically readable!
+	resp1, ck1, m1 := startPaginatedFull(t, "full-case-1", "survives-short-offline", "1")
+	advanceNow(15 * time.Minute)
+	if err := mgr.runGCOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
+		Results: []protocol.OperationResult{{
+			OperationID: resp1.Operation.ID,
+			State:       "succeeded",
+			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-fr1"},
+			Snapshot: &protocol.SnapshotOperationResult{
+				SnapshotID:      resp1.SnapshotID,
+				ManifestSHA256:  m1,
+				PlainTreeSHA256: strings.Repeat("c", 64),
+				LogicalBytes:    17,
+				StoredBytes:     17,
+				ChunkCount:      0,
+			},
+		}},
+	})
+	decode[map[string]bool](t, st, raw, 200)
+	st, raw = f.request(f.client, f.alice, "GET", "/v1/snapshots/"+resp1.SnapshotID, "", nil)
+	snap1 := decode[protocol.Snapshot](t, st, raw, 200)
+	if snap1.State != protocol.SnapshotStateReady || snap1.ChunkCount != 1 {
+		t.Fatalf("expected case 1 ready with 1 chunk, got %+v", snap1)
+	}
+	// Verify physical chunk is actually present and readable!
+	if data, err := os.ReadFile(filepath.Join(f.cfg.SnapshotStoreLocalDir, filepath.FromSlash(ck1))); err != nil || string(data) != "full-chunk-data-1" {
+		t.Fatalf("ready snapshot chunk unreadable: %q err=%v", string(data), err)
+	}
+
+	// Case 2: Node offline past AbandonAtMS; GC claims chunk and pauses BEFORE physical delete;
+	// late parentless replay arrives mid-claim -> MUST be rejected (NOT ready)!
+	resp2, ck2, m2 := startPaginatedFull(t, "full-case-2", "late-mid-claim", "2")
+	advanceNow(40 * time.Minute)
+
+	delEntered := make(chan struct{})
+	delRelease := make(chan struct{})
+	origStore := mgr.store
+	mgr.store = &hookObjectStore{
+		inner: origStore,
+		onDelete: func(ctx context.Context, key string) error {
+			if key == ck2 {
+				close(delEntered)
+				<-delRelease
+			}
+			return origStore.DeleteObject(ctx, key)
+		},
+	}
+	gcDone := make(chan error, 1)
+	go func() { gcDone <- mgr.runGCOnce(context.Background()) }()
+	<-delEntered
+
+	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
+		Results: []protocol.OperationResult{{
+			OperationID: resp2.Operation.ID,
+			State:       "succeeded",
+			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-fr1"},
+			Snapshot: &protocol.SnapshotOperationResult{
+				SnapshotID:      resp2.SnapshotID,
+				ManifestSHA256:  m2,
+				PlainTreeSHA256: strings.Repeat("d", 64),
+				LogicalBytes:    17,
+				StoredBytes:     17,
+			},
+		}},
+	})
+	decode[map[string]bool](t, st, raw, 200)
+	close(delRelease)
+	if err := <-gcDone; err != nil {
+		t.Fatal(err)
+	}
+	mgr.store = origStore
+
+	st, raw = f.request(f.client, f.alice, "GET", "/v1/snapshots/"+resp2.SnapshotID, "", nil)
+	snap2 := decode[protocol.Snapshot](t, st, raw, 200)
+	if snap2.State != protocol.SnapshotStateFailed {
+		t.Fatalf("parentless snapshot became %s during GC claim; want failed", snap2.State)
+	}
+	if _, err := os.Stat(filepath.Join(f.cfg.SnapshotStoreLocalDir, filepath.FromSlash(ck2))); !os.IsNotExist(err) {
+		t.Fatalf("claimed chunk ck2 not physically deleted: %v", err)
+	}
+
+	// Case 3: Node offline past AbandonAtMS; GC completes physical delete AND clears claim;
+	// late parentless replay arrives AFTER claim cleared -> MUST be rejected (NEVER ready)!
+	resp3, ck3, m3 := startPaginatedFull(t, "full-case-3", "late-after-delete", "3")
+	advanceNow(40 * time.Minute)
+	if err := mgr.runGCOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(f.cfg.SnapshotStoreLocalDir, filepath.FromSlash(ck3))); !os.IsNotExist(err) {
+		t.Fatalf("expired candidate ck3 was not deleted by GC: %v", err)
+	}
+	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
+		Results: []protocol.OperationResult{{
+			OperationID: resp3.Operation.ID,
+			State:       "succeeded",
+			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-fr1"},
+			Snapshot: &protocol.SnapshotOperationResult{
+				SnapshotID:      resp3.SnapshotID,
+				ManifestSHA256:  m3,
+				PlainTreeSHA256: strings.Repeat("e", 64),
+				LogicalBytes:    17,
+				StoredBytes:     17,
+			},
+		}},
+	})
+	decode[map[string]bool](t, st, raw, 200)
+	st, raw = f.request(f.client, f.alice, "GET", "/v1/snapshots/"+resp3.SnapshotID, "", nil)
+	snap3 := decode[protocol.Snapshot](t, st, raw, 200)
+	if snap3.State != protocol.SnapshotStateFailed {
+		t.Fatalf("parentless snapshot became %s AFTER physical delete; want failed", snap3.State)
+	}
+}
+
+func TestSnapshotStalledAndUnknownOperationsAbandonedAfterDeadline(t *testing.T) {
+	// P1-1: Verify stalled/unknown incremental export & stalled restore operations
+	// are atomically abandoned after AbandonAtMS (even across server restart),
+	// releasing export/restore pins, snapshot count quota, and staged pages so
+	// parent snapshots can be deleted cleanly.
+	f, mgr := newSnapshotFixture(t, "operator", 2, 0)
+	var nowMu sync.Mutex
+	now := time.Now().UTC()
+	advanceNow := func(d time.Duration) {
+		nowMu.Lock()
+		now = now.Add(d)
+		nowMu.Unlock()
+	}
+	f.s.now = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	mgr.opAbandonTimeout = 10 * time.Minute
+	mgr.deleteSafetyMargin = 1 * time.Minute
+
+	n, nodeClient := f.readyNode()
+	opBox := f.create(n, "stall-box", f.alice, "stall-box-1")
+	st, raw := f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
+		Results: []protocol.OperationResult{{
+			OperationID: opBox.ID,
+			State:       "succeeded",
+			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-st1"},
+		}},
+	})
+	decode[map[string]bool](t, st, raw, 200)
+
+	// Create and finalize parent snapshot P1.
+	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+opBox.SandboxID+"/snapshots", "stall-p1-key", protocol.SnapshotCreateRequest{Name: "p1"})
+	p1 := decode[snapshotCreateResponse](t, st, raw, 202)
+	prefix, _ := mgr.chunkKeyPrefix("poc")
+	d1 := strings.Repeat("a", 64)
+	if psSt, _ := presignChunkViaNode(t, f, nodeClient, p1.Operation.ID, prefix+d1, 100); psSt != 200 {
+		t.Fatalf("presign P1 failed: %d", psSt)
+	}
+	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
+		Results: []protocol.OperationResult{{
+			OperationID: p1.Operation.ID,
+			State:       "succeeded",
+			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-st1"},
+			Snapshot: &protocol.SnapshotOperationResult{
+				SnapshotID:      p1.SnapshotID,
+				ManifestSHA256:  strings.Repeat("1", 64),
+				PlainTreeSHA256: strings.Repeat("2", 64),
+				LogicalBytes:    100,
+				StoredBytes:     100,
+				ChunkCount:      1,
+				Chunks:          []protocol.SnapshotChunkRef{{ChunkKey: prefix + d1, CipherSHA256: d1, PlainSHA256: strings.Repeat("3", 64), SizeBytes: 100}},
+			},
+		}},
+	})
+	decode[map[string]bool](t, st, raw, 200)
+
+	// Start incremental child C1 (pins P1, consumes slot 2/2 of count quota), then node reports "unknown" and vanishes!
+	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+opBox.SandboxID+"/snapshots", "stall-c1-key", protocol.SnapshotCreateRequest{
+		Name:             "stalled-child",
+		ParentSnapshotID: p1.SnapshotID,
+	})
+	c1 := decode[snapshotCreateResponse](t, st, raw, 202)
+	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
+		Results: []protocol.OperationResult{{
+			OperationID: c1.Operation.ID,
+			State:       "unknown",
+			Error:       "SnapshotCreateFailed",
+			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-st1"},
+		}},
+	})
+	decode[map[string]bool](t, st, raw, 200)
+
+	// Before AbandonAtMS: DELETE P1 returns 409!
+	st, _ = f.request(f.client, f.alice, "DELETE", "/v1/snapshots/"+p1.SnapshotID, "", nil)
+	if st != http.StatusConflict {
+		t.Fatalf("expected 409 while stalled child within deadline, got %d", st)
+	}
+
+	// Simulate control-plane process restart!
+	f.http.Close()
+	if err := f.s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.start()
+	f.s.now = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	mgr = f.s.snapshots.(*snapshotManagerImpl)
+	mgr.opAbandonTimeout = 10 * time.Minute
+	mgr.deleteSafetyMargin = 1 * time.Minute
+
+	// Advance clock past AbandonAtMS and run GC -> stalled unknown child MUST be atomically abandoned!
+	advanceNow(15 * time.Minute)
+	if err := mgr.runGCOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	st, raw = f.request(f.client, f.alice, "GET", "/v1/snapshots/"+c1.SnapshotID, "", nil)
+	c1After := decode[protocol.Snapshot](t, st, raw, 200)
+	if c1After.State != protocol.SnapshotStateFailed || c1After.Reason != "snapshot_operation_timed_out" {
+		t.Fatalf("expected stalled child failed/snapshot_operation_timed_out, got %+v", c1After)
+	}
+	st, raw = f.request(f.client, f.alice, "GET", "/v1/operations/"+c1.Operation.ID, "", nil)
+	c1Op := decode[protocol.Operation](t, st, raw, 200)
+	if c1Op.State != "failed" || c1Op.Error != "snapshot_operation_timed_out" {
+		t.Fatalf("expected stalled child op failed, got %+v", c1Op)
+	}
+
+	// Now start a stalled restore from P1 -> blocks DELETE P1 (409), then advance past AbandonAtMS -> GC releases restore pin!
+	cloneSpec := spec(n.ID, "stalled-clone")
+	cloneSpec.FromSnapshotID = p1.SnapshotID
+	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes", "stall-restore-1", cloneSpec)
+	rOp := decode[protocol.Operation](t, st, raw, 202)
+	st, _ = f.request(f.client, f.alice, "DELETE", "/v1/snapshots/"+p1.SnapshotID, "", nil)
+	if st != http.StatusConflict {
+		t.Fatalf("expected 409 while restore active, got %d", st)
+	}
+	advanceNow(15 * time.Minute)
+	if err := mgr.runGCOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	st, raw = f.request(f.client, f.alice, "GET", "/v1/operations/"+rOp.ID, "", nil)
+	rOpAfter := decode[protocol.Operation](t, st, raw, 200)
+	if rOpAfter.State != "failed" || rOpAfter.Error != "snapshot_operation_timed_out" {
+		t.Fatalf("expected stalled restore failed/snapshot_operation_timed_out, got %+v", rOpAfter)
+	}
+	// After both stalled child export & stalled restore timed out, DELETE P1 succeeds!
+	st, raw = f.request(f.client, f.alice, "DELETE", "/v1/snapshots/"+p1.SnapshotID, "", nil)
+	decode[protocol.Snapshot](t, st, raw, 200)
+}
+
+func TestSnapshotInFlightLocalPutAfterCancelZeroOrphans(t *testing.T) {
+	// P1-2: Real HTTP PUT to LocalStore paused right before final Rename;
+	// cancel operation + run GC -> release PUT -> run GC -> ZERO orphans in store
+	// and shared referenced chunk remains 100% readable!
+	f, mgr := newSnapshotFixture(t, "operator", 0, 0)
+	var nowMu sync.Mutex
+	now := time.Now().UTC()
+	advanceNow := func(d time.Duration) {
+		nowMu.Lock()
+		now = now.Add(d)
+		nowMu.Unlock()
+	}
+	f.s.now = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	mgr.deleteSafetyMargin = 1 * time.Minute
+
+	n, nodeClient := f.readyNode()
+	opBox := f.create(n, "inflight-box", f.alice, "inflight-box-1")
+	st, raw := f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
+		Results: []protocol.OperationResult{{
+			OperationID: opBox.ID,
+			State:       "succeeded",
+			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-if1"},
+		}},
+	})
+	decode[map[string]bool](t, st, raw, 200)
+
+	prefix, _ := mgr.chunkKeyPrefix("poc")
+	payload := []byte("in-flight-cancelled-upload-bytes")
+	sum := sha256.Sum256(payload)
+	digest := hex.EncodeToString(sum[:])
+	ck := prefix + digest
+
+	// Create snapshot op and presign ck to get real /v1/snapshot-objects/obj/ PUT URL.
+	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+opBox.SandboxID+"/snapshots", "inflight-snap-1", protocol.SnapshotCreateRequest{Name: "cancelled-mid-put"})
+	resp := decode[snapshotCreateResponse](t, st, raw, 202)
+	psSt, psRaw := presignChunkViaNode(t, f, nodeClient, resp.Operation.ID, ck, int64(len(payload)))
+	if psSt != 200 {
+		t.Fatalf("presign failed: %d %s", psSt, string(psRaw))
+	}
+	var psResp struct {
+		Chunks []protocol.SnapshotPresignedURL `json:"chunks"`
+	}
+	if err := json.Unmarshal(psRaw, &psResp); err != nil || len(psResp.Chunks) != 1 {
+		t.Fatalf("bad presign resp: %s", string(psRaw))
+	}
+	putU, err := url.Parse(psResp.Chunks[0].URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseU, _ := url.Parse(f.http.URL)
+	putU.Scheme = baseU.Scheme
+	putU.Host = baseU.Host
+
+	// Hook LocalStore.BeforeCommit to pause the real HTTP PUT right before Rename!
+	enteredCommit := make(chan struct{})
+	releaseCommit := make(chan struct{})
+	mgr.localStore.BeforeCommit = func(_ context.Context, key string) {
+		if key == ck {
+			close(enteredCommit)
+			<-releaseCommit
+		}
+	}
+
+	putStatus := make(chan int, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodPut, putU.String(), bytes.NewReader(payload))
+		r, err := nodeClient.Do(req)
+		if err != nil {
+			putStatus <- -1
+			return
+		}
+		_ = r.Body.Close()
+		putStatus <- r.StatusCode
+	}()
+	<-enteredCommit
+
+	// Cancel operation while PUT is paused right before Rename!
+	f.s.mu.Lock()
+	if err := f.s.tx(func(tx *storeTx) error {
+		return mgr.CancelOperation(tx, resp.Operation)
+	}); err != nil {
+		f.s.mu.Unlock()
+		t.Fatal(err)
+	}
+	f.s.mu.Unlock()
+
+	// Run GC immediately (before URL expires + safety margin): candidate MUST stay tracked!
+	if err := mgr.runGCOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Now advance clock past URL expiry + safety margin, start GC (which waits on LocalStore per-key lock),
+	// then release the paused PUT -> PUT renames, GC immediately removes it!
+	advanceNow(15 * time.Minute)
+	gcDone := make(chan error, 1)
+	go func() { gcDone <- mgr.runGCOnce(context.Background()) }()
+	time.Sleep(40 * time.Millisecond)
+	close(releaseCommit)
+
+	if code := <-putStatus; code != http.StatusNoContent {
+		t.Fatalf("paused PUT status=%d want 204", code)
+	}
+	if err := <-gcDone; err != nil {
+		t.Fatalf("GC after in-flight PUT failed: %v", err)
+	}
+	// Run one more GC pass to confirm clean convergence -> ZERO orphan file on disk!
+	if err := mgr.runGCOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(f.cfg.SnapshotStoreLocalDir, filepath.FromSlash(ck))); !os.IsNotExist(err) {
+		t.Fatalf("orphan chunk survived cancel + in-flight PUT + GC: %v", err)
+	}
+}
+
+func TestSnapshotRetrySameOperationReplacesReservationAndNonEmptyToEmpty(t *testing.T) {
+	// P2-1: Under a 1 MiB storage cap:
+	// (a) Attempt 1 opens and presigns 600 KiB, then interrupts.
+	// (b) Attempt 2 opens on the SAME operation -> atomically replaces old 600 KiB
+	//     reservation (0 KiB) so presigning a DIFFERENT 600 KiB + 400 KiB succeeds
+	//     (1000 KiB <= 1 MiB, zero 600+600=1200 KiB double-count!), while a concurrent
+	//     second operation sees the exact remaining 24 KiB budget.
+	// (c) Attempt 3 opens on the SAME operation after non-empty staged pages and
+	//     registers an empty 0-chunk tree -> settles cleanly as 0-chunk ready snapshot!
+	f, mgr := newSnapshotFixture(t, "operator", 10, 1) // 1 MiB = 1024 KiB cap
+	n, nodeClient := f.readyNode()
+	box1 := f.create(n, "retry-b1", f.alice, "retry-b1-key")
+	box2 := f.create(n, "retry-b2", f.alice, "retry-b2-key")
+	for _, op := range []protocol.Operation{box1, box2} {
+		st, raw := f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
+			Results: []protocol.OperationResult{{
+				OperationID: op.ID,
+				State:       "succeeded",
+				Runtime:     protocol.RuntimeState{ID: op.SandboxID, State: "running", Ready: true, BootID: "boot-" + op.SandboxID},
+			}},
+		})
+		decode[map[string]bool](t, st, raw, 200)
+	}
+
+	st, raw := f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+box1.SandboxID+"/snapshots", "retry-op-1", protocol.SnapshotCreateRequest{Name: "retryable"})
+	s1 := decode[snapshotCreateResponse](t, st, raw, 202)
+	prefix, _ := mgr.chunkKeyPrefix("poc")
+
+	// Attempt 1: open -> presign 600 KiB -> register 1 page -> interrupt!
+	if st, body, _ := sessionCallViaNode(t, f, nodeClient, s1.Operation.ID, map[string]any{"action": "open"}); st != 200 {
+		t.Fatalf("attempt 1 open failed: %d %s", st, string(body))
+	}
+	dA := strings.Repeat("1", 64)
+	if st, body := presignChunkViaNode(t, f, nodeClient, s1.Operation.ID, prefix+dA, 600<<10); st != 200 {
+		t.Fatalf("attempt 1 presign 600 KiB failed: %d %s", st, string(body))
+	}
+	if st, body, _ := sessionCallViaNode(t, f, nodeClient, s1.Operation.ID, map[string]any{
+		"action":          "register_chunks",
+		"manifest_sha256": strings.Repeat("a", 64),
+		"page":            0,
+		"total_chunks":    1,
+		"chunks":          []protocol.SnapshotChunkRef{{ChunkKey: prefix + dA, CipherSHA256: dA, PlainSHA256: strings.Repeat("9", 64), SizeBytes: 600 << 10}},
+	}); st != 200 {
+		t.Fatalf("attempt 1 register_chunks failed: %d %s", st, string(body))
+	}
+
+	// Attempt 2: fresh "open" on SAME op replaces 600 KiB reservation with 0!
+	if st, body, _ := sessionCallViaNode(t, f, nodeClient, s1.Operation.ID, map[string]any{"action": "open"}); st != 200 {
+		t.Fatalf("attempt 2 open failed: %d %s", st, string(body))
+	}
+	dB := strings.Repeat("2", 64)
+	dC := strings.Repeat("3", 64)
+	// Presign DIFFERENT 600 KiB chunk + 400 KiB chunk = 1000 KiB <= 1024 KiB!
+	if st, body := presignChunkViaNode(t, f, nodeClient, s1.Operation.ID, prefix+dB, 600<<10); st != 200 {
+		t.Fatalf("attempt 2 presign 600 KiB failed (stale reservation leaked?): %d %s", st, string(body))
+	}
+	if st, body := presignChunkViaNode(t, f, nodeClient, s1.Operation.ID, prefix+dC, 400<<10); st != 200 {
+		t.Fatalf("attempt 2 presign +400 KiB failed (total 1000 KiB <= 1 MiB): %d %s", st, string(body))
+	}
+
+	// Concurrent second op on box2 tries to presign 100 KiB (1000+100 > 1024 KiB) -> MUST fail 409!
+	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+box2.SandboxID+"/snapshots", "retry-op-2", protocol.SnapshotCreateRequest{Name: "concurrent"})
+	s2 := decode[snapshotCreateResponse](t, st, raw, 202)
+	if st, _ := presignChunkViaNode(t, f, nodeClient, s2.Operation.ID, prefix+strings.Repeat("4", 64), 100<<10); st != http.StatusConflict {
+		t.Fatalf("expected 409 for concurrent op exceeding remaining 24 KiB, got %d", st)
+	}
+
+	// Attempt 3: SAME op retries after workspace became empty -> open + register_chunks(total=0) + report 0 bytes!
+	if st, body, _ := sessionCallViaNode(t, f, nodeClient, s1.Operation.ID, map[string]any{"action": "open"}); st != 200 {
+		t.Fatalf("attempt 3 open failed: %d %s", st, string(body))
+	}
+	emptyManifestSHA := strings.Repeat("e", 64)
+	if st, body, _ := sessionCallViaNode(t, f, nodeClient, s1.Operation.ID, map[string]any{
+		"action":          "register_chunks",
+		"manifest_sha256": emptyManifestSHA,
+		"page":            0,
+		"total_chunks":    0,
+		"chunks":          []protocol.SnapshotChunkRef{},
+	}); st != 200 {
+		t.Fatalf("attempt 3 empty register_chunks failed: %d %s", st, string(body))
+	}
+	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
+		Results: []protocol.OperationResult{{
+			OperationID: s1.Operation.ID,
+			State:       "succeeded",
+			Runtime:     protocol.RuntimeState{ID: box1.SandboxID, State: "running", Ready: true, BootID: "boot-" + box1.SandboxID},
+			Snapshot: &protocol.SnapshotOperationResult{
+				SnapshotID:      s1.SnapshotID,
+				ManifestSHA256:  emptyManifestSHA,
+				PlainTreeSHA256: strings.Repeat("f", 64),
+				LogicalBytes:    0,
+				StoredBytes:     0,
+			},
+		}},
+	})
+	decode[map[string]bool](t, st, raw, 200)
+	st, raw = f.request(f.client, f.alice, "GET", "/v1/snapshots/"+s1.SnapshotID, "", nil)
+	finalSnap := decode[protocol.Snapshot](t, st, raw, 200)
+	if finalSnap.State != protocol.SnapshotStateReady || finalSnap.ChunkCount != 0 || finalSnap.ManifestSHA256 != emptyManifestSHA {
+		t.Fatalf("non-empty->empty retry failed: %+v", finalSnap)
+	}
+}
+
+func TestSnapshotCloseRealGCLoopDeterministicSync(t *testing.T) {
+	// P2-3: Drive the REAL mgr.gcLoop goroutine via controllable gcTickCh with
+	// 3 synchronization points (entered I/O -> Close() cancels ctx -> Close()
+	// returns only AFTER gcLoop exited and closed mgr.gcDone).
+	f, mgr := newSnapshotFixture(t, "operator", 0, 0)
+	// Stop the initial default ticker goroutine cleanly, then restart gcLoop with controllable tick channel.
+	mgr.gcCancel()
+	mgr.gcWG.Wait()
+
+	now := time.Now().UTC()
+	f.s.now = func() time.Time { return now }
+	mgr.gcGracePeriod = 1 * time.Minute
+
+	prefix, _ := mgr.chunkKeyPrefix("poc")
+	d := strings.Repeat("c", 64)
+	key := prefix + d
+	expiredMS := now.Add(-10 * time.Minute).UnixMilli()
+	f.s.mu.Lock()
+	if err := f.s.tx(func(tx *storeTx) error {
+		_, err := tx.Exec(sqlInsertOrphanSnapshotChunk, key, "poc", d, int64(10), expiredMS, expiredMS)
+		return err
+	}); err != nil {
+		f.s.mu.Unlock()
+		t.Fatal(err)
+	}
+	f.s.mu.Unlock()
+
+	enteredIO := make(chan struct{})
+	ioCancelled := make(chan struct{})
+	releaseIO := make(chan struct{})
+	origStore := mgr.store
+	mgr.store = &hookObjectStore{
+		inner: origStore,
+		onDelete: func(ctx context.Context, k string) error {
+			if k == key {
+				close(enteredIO)
+				<-ctx.Done()
+				close(ioCancelled)
+				<-releaseIO
+				return ctx.Err()
+			}
+			return origStore.DeleteObject(ctx, k)
+		},
+	}
+
+	tickCh := make(chan time.Time, 1)
+	gcCtx, gcCancel := context.WithCancel(context.Background())
+	mgr.gcCtx = gcCtx
+	mgr.gcCancel = gcCancel
+	mgr.gcTickCh = tickCh
+	mgr.gcDone = make(chan struct{})
+	mgr.closeMu = sync.Once{}
+	mgr.gcWG.Add(1)
+	go mgr.gcLoop(gcCtx)
+
+	// Trigger real gcLoop tick -> wait until real gcLoop enters store.DeleteObject.
+	tickCh <- now
+	select {
+	case <-enteredIO:
+	case <-time.After(2 * time.Second):
+		t.Fatal("real gcLoop never entered store.DeleteObject")
+	}
+
+	// Start Close() -> must cancel ctx AND stay blocked until gcLoop exits!
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- mgr.Close() }()
+
+	select {
+	case <-ioCancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close() did not cancel real gcLoop context")
+	}
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close() returned prematurely before real gcLoop exited I/O: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Release I/O -> Close() returns and mgr.gcDone MUST already be closed synchronously!
+	close(releaseIO)
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close() timed out after releasing I/O")
+	}
+	select {
+	case <-mgr.gcDone:
+	default:
+		t.Fatal("mgr.gcDone was NOT closed before Close() returned (defer ordering bug)")
 	}
 }

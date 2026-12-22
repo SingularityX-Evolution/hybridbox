@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,6 +31,171 @@ const (
 	chunkRegisterPageSize   = 256
 	restoreChunkURLPageSize = 256
 )
+
+var (
+	// reportPayloadBudgetBytes bounds each heartbeat POST /v1/nodes/self/reports
+	// payload well below the 1 MiB server MaxBytesReader limit, counting status,
+	// capabilities, observations, and operation results together (P2-2).
+	reportPayloadBudgetBytes = 768 << 10
+
+	pendingOverflowMu sync.Mutex
+	pendingOverflow   = map[*agent]map[string]protocol.OperationResult{}
+)
+
+// sanitizeAndBudgetPending migrates any legacy oversized inline snapshot results
+// persisted in the local journal before sync runs, then partitions pending results
+// by real encoded Report byte budget so sync never hits 1 MiB 4xx errors (P2-2).
+func (a *agent) sanitizeAndBudgetPending(ctx context.Context) error {
+	a.mu.Lock()
+	journalChanged := false
+	for opID, saved := range a.journal.Operations {
+		if saved.Result == nil {
+			continue
+		}
+		if migrated, changed := migrateOversizedSnapshotResult(*saved.Result); changed {
+			cp := migrated
+			saved.Result = &cp
+			a.journal.Operations[opID] = saved
+			if _, ok := a.pending[opID]; ok {
+				a.pending[opID] = migrated
+			}
+			journalChanged = true
+		}
+	}
+	for opID, res := range a.pending {
+		if migrated, changed := migrateOversizedSnapshotResult(res); changed {
+			a.pending[opID] = migrated
+		}
+	}
+	var saveErr error
+	if journalChanged && a.journalDir != "" {
+		saveErr = a.journal.save(a.journalDir)
+	}
+	a.mu.Unlock()
+	if saveErr != nil {
+		return saveErr
+	}
+	a.rebalancePendingBudget(ctx, nil)
+	return nil
+}
+
+func migrateOversizedSnapshotResult(r protocol.OperationResult) (protocol.OperationResult, bool) {
+	if r.Snapshot == nil {
+		return r, false
+	}
+	raw, err := json.Marshal(r)
+	if err == nil && len(raw) <= maxSnapshotOperationResultBytes {
+		return r, false
+	}
+	return protocol.OperationResult{
+		OperationID: r.OperationID,
+		State:       "failed",
+		Error:       "SnapshotResultMigrationRequired",
+		Runtime:     r.Runtime,
+	}, true
+}
+
+func (a *agent) rebalancePendingBudget(ctx context.Context, status *protocol.NodeStatus) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.rebalancePendingBudgetLocked(status)
+}
+
+func (a *agent) refillPendingFromOverflow(_ context.Context, status *protocol.NodeStatus) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.pending) > 0 {
+		return
+	}
+	pendingOverflowMu.Lock()
+	hasOverflow := len(pendingOverflow[a]) > 0
+	pendingOverflowMu.Unlock()
+	if !hasOverflow {
+		return
+	}
+	a.rebalancePendingBudgetLocked(status)
+}
+
+func (a *agent) pendingTotalCount() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	pendingOverflowMu.Lock()
+	defer pendingOverflowMu.Unlock()
+	return len(a.pending) + len(pendingOverflow[a])
+}
+
+func (a *agent) rebalancePendingBudgetLocked(status *protocol.NodeStatus) {
+	pendingOverflowMu.Lock()
+	defer pendingOverflowMu.Unlock()
+
+	combined := make(map[string]protocol.OperationResult, len(a.pending)+len(pendingOverflow[a]))
+	for k, v := range pendingOverflow[a] {
+		combined[k] = v
+	}
+	for k, v := range a.pending {
+		combined[k] = v
+	}
+	if len(combined) == 0 {
+		delete(pendingOverflow, a)
+		return
+	}
+
+	ids := make([]string, 0, len(combined))
+	for id := range combined {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+
+	base := protocol.Report{
+		Capabilities: a.capabilities,
+		InstanceID:   a.instanceID,
+		LeaseEpoch:   a.lease.Epoch,
+		Status:       status,
+	}
+	for _, obs := range a.observations {
+		if len(base.Observations) < 1000 {
+			base.Observations = append(base.Observations, obs)
+		}
+	}
+	baseRaw, err := json.Marshal(base)
+	baseBytes := len(baseRaw)
+	if err != nil {
+		baseBytes = 0
+	}
+	// Reserve headroom for transport peer key / address / JSON envelope overhead.
+	const envelopeHeadroom = 4096
+	budget := reportPayloadBudgetBytes
+	if budget <= envelopeHeadroom {
+		budget = 768 << 10
+	}
+
+	nextPending := make(map[string]protocol.OperationResult)
+	nextOverflow := make(map[string]protocol.OperationResult)
+	usedBytes := baseBytes + envelopeHeadroom
+
+	for _, id := range ids {
+		res := combined[id]
+		res, _ = migrateOversizedSnapshotResult(res)
+		itemRaw, merr := json.Marshal(res)
+		itemBytes := len(itemRaw) + 2
+		if merr != nil {
+			itemBytes = maxSnapshotOperationResultBytes
+		}
+		if len(nextPending) < 100 && (len(nextPending) == 0 || usedBytes+itemBytes <= budget) {
+			nextPending[id] = res
+			usedBytes += itemBytes
+		} else {
+			nextOverflow[id] = res
+		}
+	}
+
+	a.pending = nextPending
+	if len(nextOverflow) == 0 {
+		delete(pendingOverflow, a)
+	} else {
+		pendingOverflow[a] = nextOverflow
+	}
+}
 
 func init() {
 	snapshotExecute = executeSnapshot
@@ -364,10 +530,25 @@ func executeSnapshot(ctx context.Context, a *agent, rt protocol.Runtime, c proto
 		return protocol.SnapshotOperationResult{}, err
 	}
 
-	// Register the full chunk inventory out-of-band in bounded pages so the
-	// heartbeat OperationResult stays strictly O(1) and never approaches the
-	// 1 MiB node report body cap even for snapshots with thousands of chunks.
+	// Register the full chunk inventory out-of-band in bounded pages (always
+	// sending at least page 0 even for empty 0-chunk trees so retries cleanly
+	// overwrite prior attempts' staged metadata, P2-1).
 	total := len(res.Chunks)
+	if total == 0 {
+		regBody, err := json.Marshal(map[string]any{
+			"action":          "register_chunks",
+			"manifest_sha256": res.ManifestSHA256,
+			"page":            0,
+			"total_chunks":    0,
+			"chunks":          []protocol.SnapshotChunkRef{},
+		})
+		if err != nil {
+			return protocol.SnapshotOperationResult{}, err
+		}
+		if _, err := tx.putBytes(ctx, sessionURL, regBody, "application/json"); err != nil {
+			return protocol.SnapshotOperationResult{}, err
+		}
+	}
 	for page, start := 0, 0; start < total; page, start = page+1, start+chunkRegisterPageSize {
 		end := start + chunkRegisterPageSize
 		if end > total {

@@ -30,23 +30,27 @@ const (
 	snapshotTicketTTL         = 10 * time.Minute
 	defaultSnapshotGCInterval = 1 * time.Minute
 	defaultSnapshotGCGrace    = 1 * time.Hour
+	defaultOpAbandonTimeout   = 30 * time.Minute
+	defaultDeleteSafetyMargin = 1 * time.Minute
 	snapshotControlHost       = "https://control.internal"
 	snapshotSessionChunkKey   = "__control_session__"
 	snapshotKeyChunkKey       = "__control_key__"
 
-	kindSnapshotOp            = "snapshot-op"
-	kindSnapshotRestorePin    = "snapshot-restore-pin"
-	kindSnapshotExportPin     = "snapshot-export-pin"
-	kindSnapshotGCClaim       = "snapshot-gc-claim"
-	kindSnapshotCandidate     = "snapshot-candidate"
-	kindSnapshotOpReservation = "snapshot-op-reservation"
-	kindSnapshotStagedChunks  = "snapshot-staged-chunks"
-	kindSnapshotStagedMeta    = "snapshot-staged-meta"
-	kindSnapshotMeterCursor   = "snapshot-meter-cursor"
+	kindSnapshotOp           = "snapshot-op"
+	kindSnapshotOpAttempt    = "snapshot-op-attempt"
+	kindSnapshotRestorePin   = "snapshot-restore-pin"
+	kindSnapshotExportPin    = "snapshot-export-pin"
+	kindSnapshotGCClaim      = "snapshot-gc-claim"
+	kindSnapshotCandidate    = "snapshot-candidate"
+	kindSnapshotStagedChunks = "snapshot-staged-chunks"
+	kindSnapshotStagedMeta   = "snapshot-staged-meta"
+	kindSnapshotMeterCursor  = "snapshot-meter-cursor"
 
 	maxPresignBatch        = 256
 	maxChunkRegisterBatch  = 256
 	maxRestoreURLPageSize  = 256
+	commitBatchSize        = 128
+	gcBatchLimit           = 100
 	gcBaseRetryBackoff     = 30 * time.Second
 	gcMaxRetryBackoff      = 30 * time.Minute
 	maxStagedChunksPerSnap = 200_000
@@ -81,31 +85,41 @@ type gcClaim struct {
 }
 
 type candidateObject struct {
-	ID           string `json:"id"`
-	OperationID  string `json:"operation_id"`
-	SnapshotID   string `json:"snapshot_id"`
-	OrgID        string `json:"org_id,omitempty"`
-	Project      string `json:"project"`
-	Owner        string `json:"owner"`
-	ObjectKey    string `json:"object_key"`
-	IsChunk      bool   `json:"is_chunk"`
-	CipherSHA256 string `json:"cipher_sha256,omitempty"`
-	SizeBytes    int64  `json:"size_bytes"`
-	LeaseUntilMS int64  `json:"lease_until_ms"`
-	CreatedAtMS  int64  `json:"created_at_ms"`
-}
-
-type opReservation struct {
+	ID            string `json:"id"`
 	OperationID   string `json:"operation_id"`
+	AttemptID     string `json:"attempt_id"`
+	SnapshotID    string `json:"snapshot_id"`
 	OrgID         string `json:"org_id,omitempty"`
 	Project       string `json:"project"`
 	Owner         string `json:"owner"`
-	ReservedBytes int64  `json:"reserved_bytes"`
-	LeaseUntilMS  int64  `json:"lease_until_ms"`
+	ObjectKey     string `json:"object_key"`
+	IsChunk       bool   `json:"is_chunk"`
+	CipherSHA256  string `json:"cipher_sha256,omitempty"`
+	SizeBytes     int64  `json:"size_bytes"`
+	URLExpiresMS  int64  `json:"url_expires_ms"`
+	DeleteAfterMS int64  `json:"delete_after_ms"`
+	Superseded    bool   `json:"superseded,omitempty"`
+	CreatedAtMS   int64  `json:"created_at_ms"`
+}
+
+type snapshotOpAttempt struct {
+	OperationID    string `json:"operation_id"`
+	SnapshotID     string `json:"snapshot_id"`
+	SandboxID      string `json:"sandbox_id"`
+	OrgID          string `json:"org_id,omitempty"`
+	Project        string `json:"project"`
+	Owner          string `json:"owner"`
+	Action         string `json:"action"` // "snapshot-create" or "create"
+	AttemptID      string `json:"attempt_id"`
+	LastProgressMS int64  `json:"last_progress_ms"`
+	AbandonAtMS    int64  `json:"abandon_at_ms"`
+	ReservedBytes  int64  `json:"reserved_bytes"`
+	Closed         bool   `json:"closed,omitempty"`
 }
 
 type stagedChunkMeta struct {
 	OperationID    string `json:"operation_id"`
+	AttemptID      string `json:"attempt_id"`
 	SnapshotID     string `json:"snapshot_id"`
 	ManifestSHA256 string `json:"manifest_sha256"`
 	TotalChunks    int    `json:"total_chunks"`
@@ -132,6 +146,7 @@ type activeTransferSession struct {
 	Owner       string
 	NodeID      string
 	OperationID string
+	AttemptID   string
 	Action      string // "export" or "restore"
 	WrappedDEK  string
 	ExpiresAt   time.Time
@@ -149,14 +164,17 @@ type gcRetryEntry struct {
 }
 
 type snapshotManagerImpl struct {
-	s             *Server
-	kek           *snapshot.KEKRing
-	store         snapshot.ObjectStore
-	localStore    *snapshot.LocalStore
-	explicitBase  string
-	sessionHMAC   []byte
-	gcInterval    time.Duration
-	gcGracePeriod time.Duration
+	s                  *Server
+	kek                *snapshot.KEKRing
+	store              snapshot.ObjectStore
+	localStore         *snapshot.LocalStore
+	explicitBase       string
+	sessionHMAC        []byte
+	gcInterval         time.Duration
+	gcGracePeriod      time.Duration
+	opAbandonTimeout   time.Duration
+	deleteSafetyMargin time.Duration
+	gcTickCh           <-chan time.Time
 
 	originMu       sync.RWMutex
 	observedOrigin string
@@ -164,12 +182,15 @@ type snapshotManagerImpl struct {
 	sessMu   sync.RWMutex
 	sessions map[string]activeTransferSession
 
-	gcStateMu        sync.Mutex
-	gcChunkCursor    string
-	gcManifestCursor string
-	gcMeterCursor    string
-	gcBackoff        map[string]gcRetryEntry
-	gcFailures       atomic.Int64
+	gcStateMu         sync.Mutex
+	gcChunkCursor     string
+	gcManifestCursor  string
+	gcMeterCursor     string
+	gcClaimCursor     string
+	gcCandidateCursor string
+	gcAttemptCursor   string
+	gcBackoff         map[string]gcRetryEntry
+	gcFailures        atomic.Int64
 
 	gcCtx    context.Context
 	gcCancel context.CancelFunc
@@ -241,19 +262,21 @@ func buildSnapshotManager(ctx context.Context, s *Server) (snapshotManager, erro
 
 	gcCtx, gcCancel := context.WithCancel(ctx)
 	mgr := &snapshotManagerImpl{
-		s:             s,
-		kek:           kek,
-		store:         objStore,
-		localStore:    localStore,
-		explicitBase:  explicitBase,
-		sessionHMAC:   kek.DeriveSigningKey("control-session"),
-		gcInterval:    defaultSnapshotGCInterval,
-		gcGracePeriod: defaultSnapshotGCGrace,
-		sessions:      make(map[string]activeTransferSession),
-		gcBackoff:     make(map[string]gcRetryEntry),
-		gcCtx:         gcCtx,
-		gcCancel:      gcCancel,
-		gcDone:        make(chan struct{}),
+		s:                  s,
+		kek:                kek,
+		store:              objStore,
+		localStore:         localStore,
+		explicitBase:       explicitBase,
+		sessionHMAC:        kek.DeriveSigningKey("control-session"),
+		gcInterval:         defaultSnapshotGCInterval,
+		gcGracePeriod:      defaultSnapshotGCGrace,
+		opAbandonTimeout:   defaultOpAbandonTimeout,
+		deleteSafetyMargin: defaultDeleteSafetyMargin,
+		sessions:           make(map[string]activeTransferSession),
+		gcBackoff:          make(map[string]gcRetryEntry),
+		gcCtx:              gcCtx,
+		gcCancel:           gcCancel,
+		gcDone:             make(chan struct{}),
 	}
 	mgr.gcWG.Add(1)
 	go mgr.gcLoop(gcCtx)
@@ -326,12 +349,35 @@ func (m *snapshotManagerImpl) chunkKeyPrefix(projectID string) (string, error) {
 	return k + "/", nil
 }
 
-func candidateKey(opID, objectKey string) string {
-	return opID + ":" + objectKey
+func candidateKey(opID, attemptID, objectKey string) string {
+	return opID + "/" + attemptID + "/" + objectKey
 }
 
 func stagedPageKey(opID, manifestSHA string, page int) string {
-	return opID + ":" + manifestSHA + ":" + strconv.Itoa(page)
+	return opID + "/" + manifestSHA + "/" + strconv.Itoa(page)
+}
+
+func maxInt64(a, b int64) int64 {
+	if a >= b {
+		return a
+	}
+	return b
+}
+
+func (m *snapshotManagerImpl) abandonDeadlineMS(now time.Time) int64 {
+	d := m.opAbandonTimeout
+	if d <= 0 {
+		d = defaultOpAbandonTimeout
+	}
+	return now.Add(d).UTC().UnixMilli()
+}
+
+func (m *snapshotManagerImpl) safeDeleteAfterMS(urlExpMS int64) int64 {
+	margin := m.deleteSafetyMargin
+	if margin < 0 {
+		margin = 0
+	}
+	return urlExpMS + margin.Milliseconds()
 }
 
 func (m *snapshotManagerImpl) signSession(action, tokenID, snapshotID, nodeID string, exp int64) string {
@@ -504,10 +550,106 @@ func (m *snapshotManagerImpl) serveTransferSession(w http.ResponseWriter, r *htt
 			http.Error(w, "unable to unwrap snapshot key", http.StatusInternalServerError)
 			return
 		}
+		now := m.s.now().UTC()
+		nowMS := now.UnixMilli()
+		abandonMS := m.abandonDeadlineMS(now)
+		urlExpMS := sess.ExpiresAt.UTC().UnixMilli()
+		delAfterMS := maxInt64(abandonMS, m.safeDeleteAfterMS(urlExpMS))
+		newAttemptID := protocol.NewID("att")
+		manifestKey, err := m.manifestObjectKey(sess.Project, sess.SnapshotID)
+		if err != nil {
+			http.Error(w, "manifest key unavailable", http.StatusInternalServerError)
+			return
+		}
+
+		// Start a fresh export attempt atomically: release prior attempt logical quota
+		// reservations (P2-1), mark superseded attempt candidates for safe delayed GC
+		// after URL expiration (P1-2), and clear stale staged chunk pages.
+		if err := m.s.mu.LockContext(r.Context()); err != nil {
+			http.Error(w, "request cancelled", http.StatusRequestTimeout)
+			return
+		}
+		txErr := m.s.tx(func(tx *storeTx) error {
+			snap, found, err := getSnapshotByID(tx, sess.SnapshotID)
+			if err != nil {
+				return err
+			}
+			if !found || !snap.DeletedAt.IsZero() || snap.State != protocol.SnapshotStateCreating {
+				return fail(409, "snapshot_conflict", "snapshot is no longer creating")
+			}
+			attempt, aerr := get[snapshotOpAttempt](tx, kindSnapshotOpAttempt, sess.OperationID)
+			if errors.Is(aerr, sql.ErrNoRows) {
+				attempt = snapshotOpAttempt{
+					OperationID: sess.OperationID,
+					SnapshotID:  sess.SnapshotID,
+					SandboxID:   snap.SourceSandboxID,
+					OrgID:       sess.OrgID,
+					Project:     sess.Project,
+					Owner:       sess.Owner,
+					Action:      "snapshot-create",
+				}
+			} else if aerr != nil {
+				return aerr
+			} else if attempt.Closed {
+				return fail(409, "snapshot_conflict", "snapshot operation already closed")
+			}
+			// Mark prior attempt's candidates superseded for safe post-URL-expiry GC.
+			oldCands, err := listObjectsByPrefix[candidateObject](tx, kindSnapshotCandidate, sess.OperationID+"/")
+			if err != nil {
+				return err
+			}
+			for _, item := range oldCands {
+				c := item.Value
+				if !c.Superseded {
+					c.Superseded = true
+					c.DeleteAfterMS = m.safeDeleteAfterMS(c.URLExpiresMS)
+					if err := put(tx, kindSnapshotCandidate, c.ID, c); err != nil {
+						return err
+					}
+				}
+			}
+			if err := m.cleanupStagedForOperation(tx, sess.OperationID); err != nil {
+				return err
+			}
+			attempt.AttemptID = newAttemptID
+			attempt.ReservedBytes = 0
+			attempt.LastProgressMS = nowMS
+			attempt.AbandonAtMS = maxInt64(attempt.AbandonAtMS, abandonMS)
+			if err := put(tx, kindSnapshotOpAttempt, sess.OperationID, attempt); err != nil {
+				return err
+			}
+			mCandID := candidateKey(sess.OperationID, newAttemptID, manifestKey)
+			return put(tx, kindSnapshotCandidate, mCandID, candidateObject{
+				ID:            mCandID,
+				OperationID:   sess.OperationID,
+				AttemptID:     newAttemptID,
+				SnapshotID:    sess.SnapshotID,
+				OrgID:         sess.OrgID,
+				Project:       sess.Project,
+				Owner:         sess.Owner,
+				ObjectKey:     manifestKey,
+				IsChunk:       false,
+				URLExpiresMS:  urlExpMS,
+				DeleteAfterMS: delAfterMS,
+				CreatedAtMS:   nowMS,
+			})
+		})
+		m.s.mu.Unlock()
+		if txErr != nil {
+			writeError(w, txErr)
+			return
+		}
+		m.sessMu.Lock()
+		if cur, ok := m.sessions[sess.TokenID]; ok {
+			cur.AttemptID = newAttemptID
+			m.sessions[sess.TokenID] = cur
+		}
+		m.sessMu.Unlock()
 		write(w, http.StatusOK, map[string]any{
 			"dek_bundle":         bundle,
 			"project_scope_hmac": m.kek.ProjectScopeHMAC(sess.Project),
 			"chunk_prefix":       m.store.Prefix(),
+			"attempt_id":         newAttemptID,
 		})
 	case "presign":
 		if len(req.Presign) == 0 || len(req.Presign) > maxPresignBatch {
@@ -543,9 +685,9 @@ func (m *snapshotManagerImpl) serveTransferSession(w http.ResponseWriter, r *htt
 			}
 		}
 
-		// Persist candidate keys with lease BEFORE issuing presigned PUT URLs so
+		// Persist attempt-scoped candidate keys BEFORE issuing presigned PUT URLs so
 		// failed/cancelled/restarted uploads are always discoverable by GC, and
-		// check growing storage byte reservations against quotas.
+		// enforce exact byte reservations against quotas without carrying over old attempts.
 		if err := m.s.mu.LockContext(r.Context()); err != nil {
 			http.Error(w, "request cancelled", http.StatusRequestTimeout)
 			return
@@ -558,8 +700,40 @@ func (m *snapshotManagerImpl) serveTransferSession(w http.ResponseWriter, r *htt
 			if !found || !snap.DeletedAt.IsZero() || snap.State != protocol.SnapshotStateCreating {
 				return fail(409, "snapshot_conflict", "snapshot is no longer creating")
 			}
+			attempt, aerr := get[snapshotOpAttempt](tx, kindSnapshotOpAttempt, sess.OperationID)
+			if errors.Is(aerr, sql.ErrNoRows) {
+				attempt = snapshotOpAttempt{
+					OperationID: sess.OperationID,
+					SnapshotID:  sess.SnapshotID,
+					SandboxID:   snap.SourceSandboxID,
+					OrgID:       sess.OrgID,
+					Project:     sess.Project,
+					Owner:       sess.Owner,
+					Action:      "snapshot-create",
+					AttemptID:   sess.AttemptID,
+				}
+			} else if aerr != nil {
+				return aerr
+			} else if attempt.Closed {
+				return fail(409, "snapshot_conflict", "snapshot operation already closed")
+			}
+			activeAttempt := sess.AttemptID
+			if activeAttempt == "" {
+				activeAttempt = attempt.AttemptID
+			}
+			if activeAttempt == "" {
+				activeAttempt = protocol.NewID("att")
+				attempt.AttemptID = activeAttempt
+			}
+			if attempt.AttemptID != "" && attempt.AttemptID != activeAttempt {
+				return fail(409, "snapshot_attempt_superseded", "export attempt was superseded by a newer retry")
+			}
+
 			nowMS := now.UnixMilli()
-			leaseMS := sess.ExpiresAt.UTC().UnixMilli()
+			urlExpMS := sess.ExpiresAt.UTC().UnixMilli()
+			abandonMS := maxInt64(attempt.AbandonAtMS, m.abandonDeadlineMS(now))
+			delAfterMS := maxInt64(abandonMS, m.safeDeleteAfterMS(urlExpMS))
+
 			var newlyReserved int64
 			for _, item := range req.Presign {
 				// Reject uploading over a key currently claimed for physical GC deletion.
@@ -568,7 +742,7 @@ func (m *snapshotManagerImpl) serveTransferSession(w http.ResponseWriter, r *htt
 				} else if !errors.Is(claimErr, sql.ErrNoRows) {
 					return claimErr
 				}
-				ckID := candidateKey(sess.OperationID, item.ChunkKey)
+				ckID := candidateKey(sess.OperationID, activeAttempt, item.ChunkKey)
 				if _, existErr := get[candidateObject](tx, kindSnapshotCandidate, ckID); errors.Is(existErr, sql.ErrNoRows) {
 					newlyReserved, err = checkedAddInt64(newlyReserved, item.SizeBytes)
 					if err != nil {
@@ -584,47 +758,37 @@ func (m *snapshotManagerImpl) serveTransferSession(w http.ResponseWriter, r *htt
 				}
 			}
 			for _, item := range req.Presign {
-				ckID := candidateKey(sess.OperationID, item.ChunkKey)
+				ckID := candidateKey(sess.OperationID, activeAttempt, item.ChunkKey)
 				cand := candidateObject{
-					ID:           ckID,
-					OperationID:  sess.OperationID,
-					SnapshotID:   sess.SnapshotID,
-					OrgID:        sess.OrgID,
-					Project:      sess.Project,
-					Owner:        sess.Owner,
-					ObjectKey:    item.ChunkKey,
-					IsChunk:      true,
-					CipherSHA256: path.Base(item.ChunkKey),
-					SizeBytes:    item.SizeBytes,
-					LeaseUntilMS: leaseMS,
-					CreatedAtMS:  nowMS,
+					ID:            ckID,
+					OperationID:   sess.OperationID,
+					AttemptID:     activeAttempt,
+					SnapshotID:    sess.SnapshotID,
+					OrgID:         sess.OrgID,
+					Project:       sess.Project,
+					Owner:         sess.Owner,
+					ObjectKey:     item.ChunkKey,
+					IsChunk:       true,
+					CipherSHA256:  path.Base(item.ChunkKey),
+					SizeBytes:     item.SizeBytes,
+					URLExpiresMS:  urlExpMS,
+					DeleteAfterMS: delAfterMS,
+					CreatedAtMS:   nowMS,
 				}
 				if err := put(tx, kindSnapshotCandidate, ckID, cand); err != nil {
 					return err
 				}
 			}
+			attempt.AttemptID = activeAttempt
+			attempt.LastProgressMS = nowMS
+			attempt.AbandonAtMS = abandonMS
 			if newlyReserved > 0 {
-				resRec, rerr := get[opReservation](tx, kindSnapshotOpReservation, sess.OperationID)
-				if errors.Is(rerr, sql.ErrNoRows) {
-					resRec = opReservation{
-						OperationID: sess.OperationID,
-						OrgID:       sess.OrgID,
-						Project:     sess.Project,
-						Owner:       sess.Owner,
-					}
-				} else if rerr != nil {
-					return rerr
-				}
-				resRec.ReservedBytes, err = checkedAddInt64(resRec.ReservedBytes, newlyReserved)
+				attempt.ReservedBytes, err = checkedAddInt64(attempt.ReservedBytes, newlyReserved)
 				if err != nil {
 					return fail(409, "quota_exceeded", "snapshot storage quota exceeded")
 				}
-				resRec.LeaseUntilMS = leaseMS
-				if err := put(tx, kindSnapshotOpReservation, sess.OperationID, resRec); err != nil {
-					return err
-				}
 			}
-			return nil
+			return put(tx, kindSnapshotOpAttempt, sess.OperationID, attempt)
 		})
 		m.s.mu.Unlock()
 		if txErr != nil {
@@ -664,6 +828,8 @@ func (m *snapshotManagerImpl) serveTransferSession(w http.ResponseWriter, r *htt
 				return
 			}
 		}
+		now := m.s.now().UTC()
+		nowMS := now.UnixMilli()
 		if err := m.s.mu.LockContext(r.Context()); err != nil {
 			http.Error(w, "request cancelled", http.StatusRequestTimeout)
 			return
@@ -676,15 +842,39 @@ func (m *snapshotManagerImpl) serveTransferSession(w http.ResponseWriter, r *htt
 			if !found || !snap.DeletedAt.IsZero() || snap.State != protocol.SnapshotStateCreating {
 				return fail(409, "snapshot_conflict", "snapshot is no longer creating")
 			}
+			attempt, aerr := get[snapshotOpAttempt](tx, kindSnapshotOpAttempt, sess.OperationID)
+			if aerr != nil && !errors.Is(aerr, sql.ErrNoRows) {
+				return aerr
+			}
+			if aerr == nil && attempt.Closed {
+				return fail(409, "snapshot_conflict", "snapshot operation already closed")
+			}
+			activeAttempt := sess.AttemptID
+			if activeAttempt == "" {
+				activeAttempt = attempt.AttemptID
+			}
+			if attempt.AttemptID != "" && activeAttempt != "" && attempt.AttemptID != activeAttempt {
+				return fail(409, "snapshot_attempt_superseded", "export attempt was superseded by a newer retry")
+			}
+			// Advance attempt progress & abandonment deadline as chunk pages register.
+			if aerr == nil {
+				attempt.LastProgressMS = nowMS
+				attempt.AbandonAtMS = maxInt64(attempt.AbandonAtMS, m.abandonDeadlineMS(now))
+				if err := put(tx, kindSnapshotOpAttempt, sess.OperationID, attempt); err != nil {
+					return err
+				}
+			}
+
 			meta, err := get[stagedChunkMeta](tx, kindSnapshotStagedMeta, sess.OperationID)
-			if errors.Is(err, sql.ErrNoRows) || meta.ManifestSHA256 != req.ManifestSHA256 {
-				if err == nil && meta.ManifestSHA256 != req.ManifestSHA256 {
-					if cerr := m.deleteStagedChunks(tx, sess.OperationID, meta); cerr != nil {
+			if errors.Is(err, sql.ErrNoRows) || meta.ManifestSHA256 != req.ManifestSHA256 || meta.AttemptID != activeAttempt {
+				if err == nil {
+					if cerr := m.cleanupStagedForOperation(tx, sess.OperationID); cerr != nil {
 						return cerr
 					}
 				}
 				meta = stagedChunkMeta{
 					OperationID:    sess.OperationID,
+					AttemptID:      activeAttempt,
 					SnapshotID:     sess.SnapshotID,
 					ManifestSHA256: req.ManifestSHA256,
 					TotalChunks:    req.TotalChunks,
@@ -1092,6 +1282,20 @@ func (m *snapshotManagerImpl) createSnapshot(w http.ResponseWriter, r *http.Requ
 		if err := put(tx, kindSnapshotOp, op.ID, snap.SnapshotID); err != nil {
 			return err
 		}
+		if err := put(tx, kindSnapshotOpAttempt, op.ID, snapshotOpAttempt{
+			OperationID:    op.ID,
+			SnapshotID:     snap.SnapshotID,
+			SandboxID:      b.ID,
+			OrgID:          orgID,
+			Project:        a.project,
+			Owner:          a.subject,
+			Action:         "snapshot-create",
+			AttemptID:      protocol.NewID("att"),
+			LastProgressMS: nowMS,
+			AbandonAtMS:    m.abandonDeadlineMS(now),
+		}); err != nil {
+			return err
+		}
 		if parentSnap != nil {
 			if err := put(tx, kindSnapshotExportPin, op.ID, exportPin{
 				OperationID:      op.ID,
@@ -1300,14 +1504,29 @@ func (m *snapshotManagerImpl) ReserveRestore(tx *storeTx, a actor, b protocol.Sa
 	if snap.LogicalBytes > diskBytes {
 		return fail(409, "disk_too_small", "target workspace disk is smaller than snapshot logical size")
 	}
+	now := m.s.now().UTC()
 	pin := restorePin{
 		OperationID: op.ID,
 		SnapshotID:  snap.SnapshotID,
 		SandboxID:   b.ID,
 		Project:     a.project,
-		CreatedAt:   m.s.now().UTC(),
+		CreatedAt:   now,
 	}
-	return put(tx, kindSnapshotRestorePin, op.ID, pin)
+	if err := put(tx, kindSnapshotRestorePin, op.ID, pin); err != nil {
+		return err
+	}
+	return put(tx, kindSnapshotOpAttempt, op.ID, snapshotOpAttempt{
+		OperationID:    op.ID,
+		SnapshotID:     snap.SnapshotID,
+		SandboxID:      b.ID,
+		OrgID:          b.OrgID,
+		Project:        a.project,
+		Owner:          a.subject,
+		Action:         "create",
+		AttemptID:      protocol.NewID("att"),
+		LastProgressMS: now.UnixMilli(),
+		AbandonAtMS:    m.abandonDeadlineMS(now),
+	})
 }
 
 func (m *snapshotManagerImpl) Transfer(tx *storeTx, a actor, b protocol.Sandbox, op protocol.Operation) (protocol.Snapshot, protocol.SnapshotTransferTicket, error) {
@@ -1353,20 +1572,49 @@ func (m *snapshotManagerImpl) Transfer(tx *storeTx, a actor, b protocol.Sandbox,
 		if err != nil {
 			return protocol.Snapshot{}, protocol.SnapshotTransferTicket{}, err
 		}
+		attempt, aerr := get[snapshotOpAttempt](tx, kindSnapshotOpAttempt, op.ID)
+		if errors.Is(aerr, sql.ErrNoRows) {
+			attempt = snapshotOpAttempt{
+				OperationID: op.ID,
+				SnapshotID:  snap.SnapshotID,
+				SandboxID:   b.ID,
+				OrgID:       snap.OrgID,
+				Project:     snap.Project,
+				Owner:       snap.Owner,
+				Action:      "snapshot-create",
+				AttemptID:   protocol.NewID("att"),
+			}
+		} else if aerr != nil {
+			return protocol.Snapshot{}, protocol.SnapshotTransferTicket{}, aerr
+		} else if attempt.Closed {
+			return protocol.Snapshot{}, protocol.SnapshotTransferTicket{}, fail(409, "snapshot_conflict", "snapshot operation already closed")
+		}
+		if attempt.AttemptID == "" {
+			attempt.AttemptID = protocol.NewID("att")
+		}
+		attempt.LastProgressMS = now.UnixMilli()
+		attempt.AbandonAtMS = maxInt64(attempt.AbandonAtMS, m.abandonDeadlineMS(now))
+		if err := put(tx, kindSnapshotOpAttempt, op.ID, attempt); err != nil {
+			return protocol.Snapshot{}, protocol.SnapshotTransferTicket{}, err
+		}
 		// Persist manifest candidate key BEFORE issuing PUT URL so abandoned uploads are GC'd.
-		manifestCandID := candidateKey(op.ID, manifestKey)
+		urlExpMS := exp.UnixMilli()
+		delAfterMS := maxInt64(attempt.AbandonAtMS, m.safeDeleteAfterMS(urlExpMS))
+		manifestCandID := candidateKey(op.ID, attempt.AttemptID, manifestKey)
 		if err := put(tx, kindSnapshotCandidate, manifestCandID, candidateObject{
-			ID:           manifestCandID,
-			OperationID:  op.ID,
-			SnapshotID:   snap.SnapshotID,
-			OrgID:        snap.OrgID,
-			Project:      snap.Project,
-			Owner:        snap.Owner,
-			ObjectKey:    manifestKey,
-			IsChunk:      false,
-			SizeBytes:    0,
-			LeaseUntilMS: exp.UnixMilli(),
-			CreatedAtMS:  now.UnixMilli(),
+			ID:            manifestCandID,
+			OperationID:   op.ID,
+			AttemptID:     attempt.AttemptID,
+			SnapshotID:    snap.SnapshotID,
+			OrgID:         snap.OrgID,
+			Project:       snap.Project,
+			Owner:         snap.Owner,
+			ObjectKey:     manifestKey,
+			IsChunk:       false,
+			SizeBytes:     0,
+			URLExpiresMS:  urlExpMS,
+			DeleteAfterMS: delAfterMS,
+			CreatedAtMS:   now.UnixMilli(),
 		}); err != nil {
 			return protocol.Snapshot{}, protocol.SnapshotTransferTicket{}, err
 		}
@@ -1415,6 +1663,7 @@ func (m *snapshotManagerImpl) Transfer(tx *storeTx, a actor, b protocol.Sandbox,
 			Owner:       snap.Owner,
 			NodeID:      b.NodeID,
 			OperationID: op.ID,
+			AttemptID:   attempt.AttemptID,
 			Action:      "export",
 			WrappedDEK:  snap.WrappedDEK,
 			ExpiresAt:   exp,
@@ -1456,6 +1705,18 @@ func (m *snapshotManagerImpl) Transfer(tx *storeTx, a actor, b protocol.Sandbox,
 		}
 		if pin.SnapshotID != b.FromSnapshotID || pin.Project != a.project {
 			return protocol.Snapshot{}, protocol.SnapshotTransferTicket{}, fail(403, "forbidden", "restore pin mismatch")
+		}
+		if attempt, aerr := get[snapshotOpAttempt](tx, kindSnapshotOpAttempt, op.ID); aerr == nil {
+			if attempt.Closed {
+				return protocol.Snapshot{}, protocol.SnapshotTransferTicket{}, fail(409, "snapshot_conflict", "restore operation already closed")
+			}
+			attempt.LastProgressMS = now.UnixMilli()
+			attempt.AbandonAtMS = maxInt64(attempt.AbandonAtMS, m.abandonDeadlineMS(now))
+			if err := put(tx, kindSnapshotOpAttempt, op.ID, attempt); err != nil {
+				return protocol.Snapshot{}, protocol.SnapshotTransferTicket{}, err
+			}
+		} else if !errors.Is(aerr, sql.ErrNoRows) {
+			return protocol.Snapshot{}, protocol.SnapshotTransferTicket{}, aerr
 		}
 		snap, found, err := getSnapshotByID(tx, b.FromSnapshotID)
 		if err != nil {
@@ -1562,7 +1823,7 @@ func (m *snapshotManagerImpl) ResolveSnapshotResult(tx *storeTx, b protocol.Sand
 		if err := m.releaseExportPin(tx, op.ID); err != nil {
 			return "", "", err
 		}
-		if err := m.expireOperationCandidates(tx, op.ID); err != nil {
+		if err := m.closeAttemptAndDeferCandidates(tx, op.ID); err != nil {
 			return "", "", err
 		}
 		if err := m.cleanupStagedForOperation(tx, op.ID); err != nil {
@@ -1587,7 +1848,16 @@ func (m *snapshotManagerImpl) ResolveSnapshotResult(tx *storeTx, b protocol.Sand
 		return "failed", snap.Reason, nil
 	}
 
-	chunks, err := m.resolveResultChunks(tx, op.ID, *res.Snapshot)
+	attempt, aerr := get[snapshotOpAttempt](tx, kindSnapshotOpAttempt, op.ID)
+	if aerr != nil && !errors.Is(aerr, sql.ErrNoRows) {
+		return "", "", aerr
+	}
+	if aerr == nil && attempt.Closed {
+		return failSnapshot("snapshot_attempt_expired")
+	}
+	activeAttemptID := attempt.AttemptID
+
+	chunks, err := m.resolveResultChunks(tx, op.ID, activeAttemptID, *res.Snapshot)
 	if err != nil {
 		var apiErr *apiError
 		if errors.As(err, &apiErr) && apiErr.status >= 400 && apiErr.status < 500 {
@@ -1619,101 +1889,151 @@ func (m *snapshotManagerImpl) ResolveSnapshotResult(tx *storeTx, b protocol.Sand
 		return "", "", fail(400, "invalid_request", "stored bytes total does not match chunk sizes")
 	}
 
-	// Collect fresh candidate objects uploaded by this operation to distinguish
-	// freshly uploaded chunks from parent-reused chunks.
-	opCandidates, err := m.listOperationCandidates(tx, op.ID)
+	// P2-4: Load all active GC claims in 1 query and load ONLY this operation's
+	// indexed candidates via prefix range query (zero global scans or per-chunk SELECTs).
+	activeClaims, err := listObjectIDsByKind(tx, kindSnapshotGCClaim)
 	if err != nil {
 		return "", "", err
 	}
-	freshKeys := make(map[string]candidateObject, len(opCandidates))
-	for _, cand := range opCandidates {
-		if cand.IsChunk {
-			freshKeys[cand.ObjectKey] = cand
-		}
+	manifestKey, err := m.manifestObjectKey(snap.Project, snap.SnapshotID)
+	if err != nil {
+		return "", "", err
+	}
+	if activeClaims[manifestKey] {
+		return failSnapshot("manifest_gc_claimed")
 	}
 
-	// P0-1 mutual exclusion check: forbid adopting any chunk that is currently
-	// claimed by GC, or any non-fresh (parent-reused) chunk that is no longer
-	// live with ref_count > 0 in snapshot_chunks.
+	opCandRows, err := listObjectsByPrefix[candidateObject](tx, kindSnapshotCandidate, op.ID+"/")
+	if err != nil {
+		return "", "", err
+	}
+	freshKeys := make(map[string]candidateObject, len(opCandRows))
+	hasLiveManifestCand := false
+	for _, row := range opCandRows {
+		cand := row.Value
+		if cand.Superseded {
+			continue
+		}
+		if activeAttemptID != "" && cand.AttemptID != activeAttemptID {
+			continue
+		}
+		if cand.IsChunk {
+			freshKeys[cand.ObjectKey] = cand
+		} else if cand.ObjectKey == manifestKey {
+			hasLiveManifestCand = true
+		}
+	}
+	// If a non-empty snapshot was staged via Transfer/session, require its manifest
+	// candidate to still exist (not swept by GC). For empty 0-chunk snapshots with
+	// a Transfer session, manifest candidate is also present.
+	if len(chunks) > 0 && !hasLiveManifestCand && len(opCandRows) > 0 {
+		return failSnapshot("manifest_unavailable")
+	}
+
+	// P0-1 ironclad mutual exclusion check (NO parentless test bypass!):
+	// Every chunk MUST either:
+	//  (a) be an un-swept fresh candidate belonging to this active attempt, OR
+	//  (b) be an already-live chunk in snapshot_chunks (same project, ref_count > 0, unreferenced_at == 0),
+	// AND must NEVER be under an active GC claim.
 	for _, c := range chunks {
-		if _, claimErr := get[gcClaim](tx, kindSnapshotGCClaim, c.ChunkKey); claimErr == nil {
+		if activeClaims[c.ChunkKey] {
 			return failSnapshot("chunk_gc_claimed")
-		} else if !errors.Is(claimErr, sql.ErrNoRows) {
-			return "", "", claimErr
 		}
 		if _, isFresh := freshKeys[c.ChunkKey]; !isFresh {
 			var chunkProj string
 			var refCount, unrefAt int64
 			err := tx.QueryRow(sqlSelectSnapshotChunkState, c.ChunkKey).Scan(&chunkProj, &refCount, &unrefAt)
 			if errors.Is(err, sql.ErrNoRows) {
-				// Allow inline test callers that didn't go through presign ONLY when
-				// this snapshot has no parent and chunk wasn't previously GC'd; for
-				// incremental child snapshots, any non-fresh chunk MUST still be live!
-				if snap.ParentSnapshotID != "" {
-					return failSnapshot("parent_chunk_unavailable")
-				}
-			} else if err != nil {
+				return failSnapshot("chunk_unavailable")
+			}
+			if err != nil {
 				return "", "", err
-			} else {
-				if chunkProj != snap.Project || refCount <= 0 || unrefAt > 0 {
-					return failSnapshot("parent_chunk_unavailable")
-				}
+			}
+			if chunkProj != snap.Project || refCount <= 0 || unrefAt > 0 {
+				return failSnapshot("chunk_unavailable")
 			}
 		}
 	}
 
 	// P1-3 & P2-1: Check final exact byte storage quota (excluding this operation's
-	// own candidate reservations so we don't double-count this snapshot's chunks).
+	// own attempt reservation so we don't double-count this snapshot's chunks).
 	if err := m.checkSnapshotStorageQuota(tx, snap.OrgID, snap.Project, snap.Owner, res.Snapshot.StoredBytes, op.ID); err != nil {
 		var apiErr *apiError
 		if errors.As(err, &apiErr) && apiErr.code == "quota_exceeded" {
-			// Ensure all chunks (including inline test ones) are registered for GC cleanup.
-			for _, c := range chunks {
-				if _, isFresh := freshKeys[c.ChunkKey]; isFresh {
-					continue
-				}
-				if _, e := tx.Exec(sqlInsertOrphanSnapshotChunk, c.ChunkKey, snap.Project, c.CipherSHA256, c.SizeBytes, nowMS, nowMS); e != nil {
-					return "", "", e
-				}
-			}
 			return failSnapshot("snapshot_quota_exceeded")
 		}
 		return "", "", err
 	}
 
-	// Commit child chunk refs and increment ref_count BEFORE releasing export pin!
-	for _, c := range chunks {
-		refRes, err := tx.Exec(sqlInsertSnapshotChunkRef, snap.SnapshotID, c.ChunkKey)
-		if err != nil {
-			return "", "", err
-		}
-		affected, err := refRes.RowsAffected()
-		if err != nil {
-			return "", "", err
-		}
-		if affected == 1 {
-			if _, err := tx.Exec(sqlUpsertSnapshotChunk, c.ChunkKey, snap.Project, c.CipherSHA256, c.SizeBytes, int64(1), nowMS, int64(0)); err != nil {
+	// P2-4: Verify no prior refs exist for this creating snapshot, then batch-insert
+	// snapshot_chunk_refs and batch-upsert snapshot_chunks (128 rows per statement)
+	// BEFORE releasing the export pin!
+	var existingRefCount int
+	if err := tx.QueryRow(sqlCountSnapshotChunkRefs, snap.SnapshotID).Scan(&existingRefCount); err != nil {
+		return "", "", err
+	}
+	if existingRefCount == 0 {
+		for start := 0; start < len(chunks); start += commitBatchSize {
+			end := start + commitBatchSize
+			if end > len(chunks) {
+				end = len(chunks)
+			}
+			batch := chunks[start:end]
+			refArgs := make([]any, 0, len(batch)*2)
+			chunkArgs := make([]any, 0, len(batch)*7)
+			for _, c := range batch {
+				refArgs = append(refArgs, snap.SnapshotID, c.ChunkKey)
+				chunkArgs = append(chunkArgs, c.ChunkKey, snap.Project, c.CipherSHA256, c.SizeBytes, int64(1), nowMS, int64(0))
+			}
+			if _, err := tx.Exec(batchInsertSnapshotChunkRefsSQL(len(batch)), refArgs...); err != nil {
 				return "", "", err
+			}
+			if _, err := tx.Exec(batchUpsertSnapshotChunksSQL(len(batch)), chunkArgs...); err != nil {
+				return "", "", err
+			}
+		}
+	} else {
+		for _, c := range chunks {
+			refRes, err := tx.Exec(sqlInsertSnapshotChunkRef, snap.SnapshotID, c.ChunkKey)
+			if err != nil {
+				return "", "", err
+			}
+			affected, err := refRes.RowsAffected()
+			if err != nil {
+				return "", "", err
+			}
+			if affected == 1 {
+				if _, err := tx.Exec(sqlUpsertSnapshotChunk, c.ChunkKey, snap.Project, c.CipherSHA256, c.SizeBytes, int64(1), nowMS, int64(0)); err != nil {
+					return "", "", err
+				}
 			}
 		}
 	}
 
-	// Remove promoted candidate entries (manifest + used chunks) and expire any
-	// leftover unused candidate chunks from earlier attempts so GC deletes them.
-	manifestKey, err := m.manifestObjectKey(snap.Project, snap.SnapshotID)
-	if err != nil {
-		return "", "", err
+	// P1-2 & P2-4: Bulk-delete promoted candidate entries of the winning attempt,
+	// while preserving any unused/superseded candidates with safe DeleteAfterMS >= URLExpiresMS + margin.
+	if activeAttemptID != "" {
+		lo, hi := prefixRangeBounds(op.ID + "/" + activeAttemptID + "/")
+		if _, err := tx.Exec(sqlDeleteObjectsByPrefix, kindSnapshotCandidate, lo, hi); err != nil {
+			return "", "", err
+		}
 	}
-	for _, cand := range opCandidates {
-		if (!cand.IsChunk && cand.ObjectKey == manifestKey) || (cand.IsChunk && seenKeys[cand.ObjectKey]) {
-			if _, err := tx.Exec(sqlDeleteObjectByKey, kindSnapshotCandidate, cand.ID); err != nil {
-				return "", "", err
+	for _, row := range opCandRows {
+		cand := row.Value
+		promoted := (!cand.IsChunk && cand.ObjectKey == manifestKey) || (cand.IsChunk && seenKeys[cand.ObjectKey])
+		if promoted {
+			if activeAttemptID == "" || cand.AttemptID != activeAttemptID {
+				if _, err := tx.Exec(sqlDeleteObjectByKey, kindSnapshotCandidate, cand.ID); err != nil {
+					return "", "", err
+				}
 			}
-		} else {
-			cand.LeaseUntilMS = 1
-			if err := put(tx, kindSnapshotCandidate, cand.ID, cand); err != nil {
-				return "", "", err
-			}
+			continue
+		}
+		// Unused or superseded candidate: keep safe DeleteAfterMS so GC cleans it after PUT window closes.
+		cand.Superseded = true
+		cand.DeleteAfterMS = m.safeDeleteAfterMS(cand.URLExpiresMS)
+		if err := put(tx, kindSnapshotCandidate, cand.ID, cand); err != nil {
+			return "", "", err
 		}
 	}
 
@@ -1748,7 +2068,7 @@ func (m *snapshotManagerImpl) ResolveSnapshotResult(tx *storeTx, b protocol.Sand
 	if err := m.releaseExportPin(tx, op.ID); err != nil {
 		return "", "", err
 	}
-	if _, err := tx.Exec(sqlDeleteObjectByKey, kindSnapshotOpReservation, op.ID); err != nil {
+	if _, err := tx.Exec(sqlDeleteObjectByKey, kindSnapshotOpAttempt, op.ID); err != nil {
 		return "", "", err
 	}
 	if err := m.cleanupStagedForOperation(tx, op.ID); err != nil {
@@ -1766,7 +2086,7 @@ func (m *snapshotManagerImpl) ResolveSnapshotResult(tx *storeTx, b protocol.Sand
 	return "succeeded", "", nil
 }
 
-func (m *snapshotManagerImpl) resolveResultChunks(tx *storeTx, opID string, res protocol.SnapshotOperationResult) ([]protocol.SnapshotChunkRef, error) {
+func (m *snapshotManagerImpl) resolveResultChunks(tx *storeTx, opID, activeAttemptID string, res protocol.SnapshotOperationResult) ([]protocol.SnapshotChunkRef, error) {
 	if len(res.Chunks) > 0 {
 		return res.Chunks, nil
 	}
@@ -1780,8 +2100,14 @@ func (m *snapshotManagerImpl) resolveResultChunks(tx *storeTx, opID string, res 
 	if err != nil {
 		return nil, err
 	}
+	if activeAttemptID != "" && meta.AttemptID != "" && meta.AttemptID != activeAttemptID {
+		return nil, fail(409, "staged_attempt_mismatch", "registered chunks belong to a superseded attempt")
+	}
 	if meta.ManifestSHA256 != res.ManifestSHA256 {
 		return nil, fail(409, "staged_manifest_mismatch", "registered chunks do not match reported manifest digest")
+	}
+	if meta.TotalChunks == 0 {
+		return nil, nil
 	}
 	out := make([]protocol.SnapshotChunkRef, 0, meta.TotalChunks)
 	for p := 0; p < meta.PageCount; p++ {
@@ -1800,25 +2126,13 @@ func (m *snapshotManagerImpl) resolveResultChunks(tx *storeTx, opID string, res 
 	return out, nil
 }
 
-func (m *snapshotManagerImpl) deleteStagedChunks(tx *storeTx, opID string, meta stagedChunkMeta) error {
-	for p := 0; p < meta.PageCount; p++ {
-		if _, err := tx.Exec(sqlDeleteObjectByKey, kindSnapshotStagedChunks, stagedPageKey(opID, meta.ManifestSHA256, p)); err != nil {
-			return err
-		}
+func (m *snapshotManagerImpl) cleanupStagedForOperation(tx *storeTx, opID string) error {
+	lo, hi := prefixRangeBounds(opID + "/")
+	if _, err := tx.Exec(sqlDeleteObjectsByPrefix, kindSnapshotStagedChunks, lo, hi); err != nil {
+		return err
 	}
 	_, err := tx.Exec(sqlDeleteObjectByKey, kindSnapshotStagedMeta, opID)
 	return err
-}
-
-func (m *snapshotManagerImpl) cleanupStagedForOperation(tx *storeTx, opID string) error {
-	meta, err := get[stagedChunkMeta](tx, kindSnapshotStagedMeta, opID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	return m.deleteStagedChunks(tx, opID, meta)
 }
 
 func (m *snapshotManagerImpl) releaseExportPin(tx *storeTx, opID string) error {
@@ -1826,30 +2140,28 @@ func (m *snapshotManagerImpl) releaseExportPin(tx *storeTx, opID string) error {
 	return err
 }
 
-func (m *snapshotManagerImpl) listOperationCandidates(q querier, opID string) ([]candidateObject, error) {
-	all, err := list[candidateObject](q, kindSnapshotCandidate)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]candidateObject, 0)
-	for _, c := range all {
-		if c.OperationID == opID {
-			out = append(out, c)
+// closeAttemptAndDeferCandidates immediately releases logical quota by closing
+// the attempt record, while deferring physical candidate deletion until after
+// each presigned PUT URL expires plus deleteSafetyMargin (P1-2).
+func (m *snapshotManagerImpl) closeAttemptAndDeferCandidates(tx *storeTx, opID string) error {
+	attempt, err := get[snapshotOpAttempt](tx, kindSnapshotOpAttempt, opID)
+	if err == nil {
+		attempt.Closed = true
+		attempt.ReservedBytes = 0
+		if err := put(tx, kindSnapshotOpAttempt, opID, attempt); err != nil {
+			return err
 		}
-	}
-	return out, nil
-}
-
-func (m *snapshotManagerImpl) expireOperationCandidates(tx *storeTx, opID string) error {
-	if _, err := tx.Exec(sqlDeleteObjectByKey, kindSnapshotOpReservation, opID); err != nil {
+	} else if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	cands, err := m.listOperationCandidates(tx, opID)
+	rows, err := listObjectsByPrefix[candidateObject](tx, kindSnapshotCandidate, opID+"/")
 	if err != nil {
 		return err
 	}
-	for _, c := range cands {
-		c.LeaseUntilMS = 1
+	for _, row := range rows {
+		c := row.Value
+		c.Superseded = true
+		c.DeleteAfterMS = m.safeDeleteAfterMS(c.URLExpiresMS)
 		if err := put(tx, kindSnapshotCandidate, c.ID, c); err != nil {
 			return err
 		}
@@ -1859,6 +2171,9 @@ func (m *snapshotManagerImpl) expireOperationCandidates(tx *storeTx, opID string
 
 func (m *snapshotManagerImpl) ReleaseRestore(tx *storeTx, op protocol.Operation) error {
 	m.revokeOperationSessions(op.ID)
+	if _, err := tx.Exec(sqlDeleteObjectByKey, kindSnapshotOpAttempt, op.ID); err != nil {
+		return err
+	}
 	_, err := tx.Exec(sqlDeleteObjectByKey, kindSnapshotRestorePin, op.ID)
 	return err
 }
@@ -1867,13 +2182,16 @@ func (m *snapshotManagerImpl) CancelOperation(tx *storeTx, op protocol.Operation
 	m.revokeOperationSessions(op.ID)
 	switch op.Action {
 	case "create":
+		if _, err := tx.Exec(sqlDeleteObjectByKey, kindSnapshotOpAttempt, op.ID); err != nil {
+			return err
+		}
 		_, err := tx.Exec(sqlDeleteObjectByKey, kindSnapshotRestorePin, op.ID)
 		return err
 	case "snapshot-create":
 		if err := m.releaseExportPin(tx, op.ID); err != nil {
 			return err
 		}
-		if err := m.expireOperationCandidates(tx, op.ID); err != nil {
+		if err := m.closeAttemptAndDeferCandidates(tx, op.ID); err != nil {
 			return err
 		}
 		if err := m.cleanupStagedForOperation(tx, op.ID); err != nil {
@@ -1920,25 +2238,16 @@ func (m *snapshotManagerImpl) OnProjectDisabled(tx *storeTx, projectID string) e
 			}
 		}
 	}
-	resList, err := list[opReservation](tx, kindSnapshotOpReservation)
+	attempts, err := list[snapshotOpAttempt](tx, kindSnapshotOpAttempt)
 	if err != nil {
 		return err
 	}
-	for _, r := range resList {
-		if r.Project == projectID {
-			if _, err := tx.Exec(sqlDeleteObjectByKey, kindSnapshotOpReservation, r.OperationID); err != nil {
+	for _, att := range attempts {
+		if att.Project == projectID {
+			if err := m.closeAttemptAndDeferCandidates(tx, att.OperationID); err != nil {
 				return err
 			}
-		}
-	}
-	cands, err := list[candidateObject](tx, kindSnapshotCandidate)
-	if err != nil {
-		return err
-	}
-	for _, c := range cands {
-		if c.Project == projectID {
-			c.LeaseUntilMS = 1
-			if err := put(tx, kindSnapshotCandidate, c.ID, c); err != nil {
+			if err := m.cleanupStagedForOperation(tx, att.OperationID); err != nil {
 				return err
 			}
 		}
@@ -2056,29 +2365,29 @@ func (m *snapshotManagerImpl) checkSnapshotStorageQuota(tx *storeTx, orgID, proj
 	}
 
 	nowMS := m.s.now().UTC().UnixMilli()
-	reservations, err := list[opReservation](tx, kindSnapshotOpReservation)
+	attempts, err := list[snapshotOpAttempt](tx, kindSnapshotOpAttempt)
 	if err != nil {
 		return err
 	}
 	var userCandBytes, projCandBytes, orgCandBytes int64
-	for _, r := range reservations {
-		if r.ReservedBytes <= 0 || r.LeaseUntilMS <= nowMS || (excludeOpID != "" && r.OperationID == excludeOpID) {
+	for _, a := range attempts {
+		if a.Closed || a.Action != "snapshot-create" || a.ReservedBytes <= 0 || (a.AbandonAtMS > 0 && a.AbandonAtMS <= nowMS) || (excludeOpID != "" && a.OperationID == excludeOpID) {
 			continue
 		}
-		if r.Project == projectID {
-			projCandBytes, err = checkedAddInt64(projCandBytes, r.ReservedBytes)
+		if a.Project == projectID {
+			projCandBytes, err = checkedAddInt64(projCandBytes, a.ReservedBytes)
 			if err != nil {
 				return fail(409, "quota_exceeded", "snapshot storage quota exceeded")
 			}
-			if r.Owner == owner {
-				userCandBytes, err = checkedAddInt64(userCandBytes, r.ReservedBytes)
+			if a.Owner == owner {
+				userCandBytes, err = checkedAddInt64(userCandBytes, a.ReservedBytes)
 				if err != nil {
 					return fail(409, "quota_exceeded", "snapshot storage quota exceeded")
 				}
 			}
 		}
-		if orgID != "" && r.OrgID == orgID {
-			orgCandBytes, err = checkedAddInt64(orgCandBytes, r.ReservedBytes)
+		if orgID != "" && a.OrgID == orgID {
+			orgCandBytes, err = checkedAddInt64(orgCandBytes, a.ReservedBytes)
 			if err != nil {
 				return fail(409, "quota_exceeded", "snapshot storage quota exceeded")
 			}
@@ -2189,19 +2498,25 @@ func (m *snapshotManagerImpl) settleSnapshotStorageMetering(tx *storeTx, snap pr
 }
 
 func (m *snapshotManagerImpl) gcLoop(ctx context.Context) {
-	defer close(m.gcDone)
+	// LIFO defer order: close(m.gcDone) runs BEFORE m.gcWG.Done() unblocks Close() (P2-3).
 	defer m.gcWG.Done()
-	interval := m.gcInterval
-	if interval <= 0 {
-		interval = defaultSnapshotGCInterval
+	defer close(m.gcDone)
+	tickCh := m.gcTickCh
+	var ticker *time.Ticker
+	if tickCh == nil {
+		interval := m.gcInterval
+		if interval <= 0 {
+			interval = defaultSnapshotGCInterval
+		}
+		ticker = time.NewTicker(interval)
+		defer ticker.Stop()
+		tickCh = ticker.C
 	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-tickCh:
 			if err := m.runMeteringOnce(ctx); err != nil && ctx.Err() == nil {
 				m.gcFailures.Add(1)
 			}
@@ -2298,9 +2613,65 @@ func (m *snapshotManagerImpl) clearGCBackoff(key string) {
 	m.gcStateMu.Unlock()
 }
 
-// runGCOnce uses persistent conditional claims (P0-1), candidate lease sweep
-// (P1-4), and cursor rotation with backoff (P2-3) to safely reclaim orphan
-// chunks and manifests without racing late result commits or starving items.
+// abandonStalledAttempt atomically terminates a stalled snapshot-create or
+// restore operation past its AbandonAtMS deadline, releasing pins, quotas,
+// staged pages, and deferring candidate deletion past URL expiry (P1-1, P0-1).
+func (m *snapshotManagerImpl) abandonStalledAttempt(tx *storeTx, att snapshotOpAttempt, now time.Time) error {
+	m.revokeOperationSessions(att.OperationID)
+	nowMS := now.UnixMilli()
+
+	qop, err := get[queuedOperation](tx, "operation", att.OperationID)
+	if err == nil && qop.active() {
+		qop.State = "failed"
+		qop.Error = "snapshot_operation_timed_out"
+		qop.UpdatedAt = now
+		if err := put(tx, "operation", qop.ID, qop); err != nil {
+			return err
+		}
+		if err := m.s.audit(tx, "control-gc", "operation.failed", qop.ID); err != nil {
+			return err
+		}
+		if att.Action == "create" && qop.hasPendingQuota() {
+			if err := m.s.tenant.ReleaseQuota(tx, qop.SandboxID, "failed"); err != nil {
+				return err
+			}
+		}
+	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+
+	switch att.Action {
+	case "snapshot-create":
+		if _, err := tx.Exec(sqlMarkSnapshotFailed, "snapshot_operation_timed_out", nowMS, att.SnapshotID); err != nil {
+			return err
+		}
+		if err := m.releaseExportPin(tx, att.OperationID); err != nil {
+			return err
+		}
+		if err := m.closeAttemptAndDeferCandidates(tx, att.OperationID); err != nil {
+			return err
+		}
+		if err := m.cleanupStagedForOperation(tx, att.OperationID); err != nil {
+			return err
+		}
+		return m.s.audit(tx, "control-gc", "snapshot.timeout", att.SnapshotID)
+	case "create":
+		if _, err := tx.Exec(sqlDeleteObjectByKey, kindSnapshotRestorePin, att.OperationID); err != nil {
+			return err
+		}
+		att.Closed = true
+		att.ReservedBytes = 0
+		return put(tx, kindSnapshotOpAttempt, att.OperationID, att)
+	default:
+		att.Closed = true
+		att.ReservedBytes = 0
+		return put(tx, kindSnapshotOpAttempt, att.OperationID, att)
+	}
+}
+
+// runGCOnce performs bounded abandonment of stalled operations (P1-1),
+// persistent conditional claims (P0-1), safe post-URL-expiry candidate sweep
+// (P1-2, P1-4), and bounded cursor-rotated batches with backoff (P2-3, P2-4).
 func (m *snapshotManagerImpl) runGCOnce(ctx context.Context) error {
 	if err := m.s.mu.LockContext(ctx); err != nil {
 		return err
@@ -2312,6 +2683,9 @@ func (m *snapshotManagerImpl) runGCOnce(ctx context.Context) error {
 	m.gcStateMu.Lock()
 	chunkCursor := m.gcChunkCursor
 	manifestCursor := m.gcManifestCursor
+	claimCursor := m.gcClaimCursor
+	candCursor := m.gcCandidateCursor
+	attemptCursor := m.gcAttemptCursor
 	m.gcStateMu.Unlock()
 
 	type deadManifest struct {
@@ -2321,16 +2695,50 @@ func (m *snapshotManagerImpl) runGCOnce(ctx context.Context) error {
 	}
 	var claimedWork []gcClaim
 	var deadManifests []deadManifest
-	var nextChunkCursor, nextManifestCursor string
+	var nextChunkCursor, nextManifestCursor, nextClaimCursor, nextCandCursor, nextAttemptCursor string
 
 	phase1Err := m.s.tx(func(tx *storeTx) error {
-		// 1. Resume any previously persisted GC claims (crash/restart recovery).
-		existingClaims, err := list[gcClaim](tx, kindSnapshotGCClaim)
+		// 0. P1-1: Bounded scan of stalled export/restore attempts past AbandonAtMS.
+		attPage, err := listObjectsPageAfter[snapshotOpAttempt](tx, kindSnapshotOpAttempt, attemptCursor, gcBatchLimit)
 		if err != nil {
 			return err
 		}
+		if len(attPage) == gcBatchLimit {
+			nextAttemptCursor = attPage[len(attPage)-1].ID
+		}
+		for _, row := range attPage {
+			att := row.Value
+			if att.Closed {
+				// Reclaim closed attempt metadata once all its candidates are gone.
+				rem, rerr := listObjectsByPrefix[candidateObject](tx, kindSnapshotCandidate, att.OperationID+"/")
+				if rerr != nil {
+					return rerr
+				}
+				if len(rem) == 0 {
+					if _, derr := tx.Exec(sqlDeleteObjectByKey, kindSnapshotOpAttempt, att.OperationID); derr != nil {
+						return derr
+					}
+				}
+				continue
+			}
+			if att.AbandonAtMS > 0 && att.AbandonAtMS <= nowMS {
+				if err := m.abandonStalledAttempt(tx, att, now); err != nil {
+					return err
+				}
+			}
+		}
+
+		// 1. P2-4: Bounded resume of previously persisted GC claims (crash/restart recovery).
+		existingClaims, err := listObjectsPageAfter[gcClaim](tx, kindSnapshotGCClaim, claimCursor, gcBatchLimit)
+		if err != nil {
+			return err
+		}
+		if len(existingClaims) == gcBatchLimit {
+			nextClaimCursor = existingClaims[len(existingClaims)-1].ID
+		}
 		claimedSet := make(map[string]bool, len(existingClaims))
-		for _, cl := range existingClaims {
+		for _, row := range existingClaims {
+			cl := row.Value
 			claimedSet[cl.ObjectKey] = true
 			if !m.inBackoff(cl.ObjectKey, now) {
 				claimedWork = append(claimedWork, cl)
@@ -2360,12 +2768,18 @@ func (m *snapshotManagerImpl) runGCOnce(ctx context.Context) error {
 		if rowsErr != nil {
 			return rowsErr
 		}
-		if len(chunkBatch) == 100 {
+		if len(chunkBatch) == gcBatchLimit {
 			nextChunkCursor = chunkBatch[len(chunkBatch)-1].key
 		}
 		for _, c := range chunkBatch {
 			if claimedSet[c.key] || m.inBackoff(c.key, now) {
 				continue
+			}
+			if _, existsErr := get[gcClaim](tx, kindSnapshotGCClaim, c.key); existsErr == nil {
+				claimedSet[c.key] = true
+				continue
+			} else if !errors.Is(existsErr, sql.ErrNoRows) {
+				return existsErr
 			}
 			cl := gcClaim{
 				ObjectKey:        c.key,
@@ -2380,14 +2794,38 @@ func (m *snapshotManagerImpl) runGCOnce(ctx context.Context) error {
 			claimedWork = append(claimedWork, cl)
 		}
 
-		// 3. Sweep expired/abandoned pre-upload candidate objects (chunks + manifests).
-		cands, err := list[candidateObject](tx, kindSnapshotCandidate)
+		// 3. P0-1, P1-2, P2-4: Bounded sweep of candidate objects eligible for physical deletion.
+		candPage, err := listObjectsPageAfter[candidateObject](tx, kindSnapshotCandidate, candCursor, gcBatchLimit)
 		if err != nil {
 			return err
 		}
-		for _, cand := range cands {
-			if cand.LeaseUntilMS > nowMS || m.inBackoff(cand.ObjectKey, now) {
+		if len(candPage) == gcBatchLimit {
+			nextCandCursor = candPage[len(candPage)-1].ID
+		}
+		for _, row := range candPage {
+			cand := row.Value
+			if m.inBackoff(cand.ObjectKey, now) {
 				continue
+			}
+			// P1-2: Never physically delete before URLExpiresMS + deleteSafetyMargin!
+			minDelMS := maxInt64(cand.DeleteAfterMS, m.safeDeleteAfterMS(cand.URLExpiresMS))
+			if nowMS < minDelMS {
+				continue
+			}
+			// P0-1: Never sweep an active attempt's candidates without atomically
+			// closing/abandoning that attempt first in the same write transaction!
+			if !cand.Superseded {
+				att, aerr := get[snapshotOpAttempt](tx, kindSnapshotOpAttempt, cand.OperationID)
+				if aerr == nil && !att.Closed {
+					if att.AbandonAtMS > nowMS {
+						continue
+					}
+					if err := m.abandonStalledAttempt(tx, att, now); err != nil {
+						return err
+					}
+				} else if aerr != nil && !errors.Is(aerr, sql.ErrNoRows) {
+					return aerr
+				}
 			}
 			if cand.IsChunk {
 				// Never delete a chunk that is actively referenced by any snapshot.
@@ -2403,17 +2841,29 @@ func (m *snapshotManagerImpl) runGCOnce(ctx context.Context) error {
 					return err
 				}
 			} else {
-				// Never delete a manifest owned by a live creating or ready snapshot.
+				// Never delete a manifest owned by a live ready snapshot or an open creating attempt.
 				snap, found, err := getSnapshotByID(tx, cand.SnapshotID)
 				if err != nil {
 					return err
 				}
-				if found && snap.DeletedAt.IsZero() && (snap.State == protocol.SnapshotStateReady || snap.State == protocol.SnapshotStateCreating) {
+				if found && snap.DeletedAt.IsZero() && snap.State == protocol.SnapshotStateReady {
+					if _, derr := tx.Exec(sqlDeleteObjectByKey, kindSnapshotCandidate, cand.ID); derr != nil {
+						return derr
+					}
+					continue
+				}
+				if found && snap.DeletedAt.IsZero() && snap.State == protocol.SnapshotStateCreating {
 					continue
 				}
 			}
 			if claimedSet[cand.ObjectKey] {
 				continue
+			}
+			if _, existsErr := get[gcClaim](tx, kindSnapshotGCClaim, cand.ObjectKey); existsErr == nil {
+				claimedSet[cand.ObjectKey] = true
+				continue
+			} else if !errors.Is(existsErr, sql.ErrNoRows) {
+				return existsErr
 			}
 			cl := gcClaim{
 				ObjectKey:   cand.ObjectKey,
@@ -2447,7 +2897,7 @@ func (m *snapshotManagerImpl) runGCOnce(ctx context.Context) error {
 		if mrowsErr != nil {
 			return mrowsErr
 		}
-		if len(mBatch) == 100 {
+		if len(mBatch) == gcBatchLimit {
 			nextManifestCursor = mBatch[len(mBatch)-1].snapshotID
 		}
 		for _, dm := range mBatch {
@@ -2469,6 +2919,9 @@ func (m *snapshotManagerImpl) runGCOnce(ctx context.Context) error {
 	m.gcStateMu.Lock()
 	m.gcChunkCursor = nextChunkCursor
 	m.gcManifestCursor = nextManifestCursor
+	m.gcClaimCursor = nextClaimCursor
+	m.gcCandidateCursor = nextCandCursor
+	m.gcAttemptCursor = nextAttemptCursor
 	m.gcStateMu.Unlock()
 
 	// Phase 2: Perform physical object deletions outside Server.mu.

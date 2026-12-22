@@ -327,6 +327,7 @@ func TestGuestImportTwoPhaseSwapRollbackAndCrashRecovery(t *testing.T) {
 	}
 
 	// 3. Simulated crash mid moving_new (partial swap left on disk) -> RecoverWorkspaceImport restores full OLD tree.
+	stateDir := t.TempDir()
 	dstCrashMid, oldExpectedMid := seedOld(t)
 	stageName := ".sbx-snapshot-stage-crashmid"
 	backupName := ".sbx-snapshot-backup-crashmid"
@@ -342,6 +343,10 @@ func TestGuestImportTwoPhaseSwapRollbackAndCrashRecovery(t *testing.T) {
 	// Put one promoted new item into root and keep one in stage.
 	_ = os.WriteFile(filepath.Join(dstCrashMid, "shared.txt"), []byte("new-shared"), 0644)
 	_ = os.WriteFile(filepath.Join(dstCrashMid, stageName, "only-new.txt"), []byte("new-only"), 0644)
+	_, jPathMid, err := resolveCommitJournalLocation(dstCrashMid, stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	jBytes, _ := json.Marshal(importCommitRecord{
 		State:      "moving_new",
 		StageName:  stageName,
@@ -349,10 +354,10 @@ func TestGuestImportTwoPhaseSwapRollbackAndCrashRecovery(t *testing.T) {
 		OldEntries: oldNames,
 		NewEntries: []string{"shared.txt", "only-new.txt"},
 	})
-	if err := os.WriteFile(filepath.Join(dstCrashMid, importCommitJournalName), jBytes, 0600); err != nil {
+	if err := os.WriteFile(jPathMid, jBytes, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := RecoverWorkspaceImport(dstCrashMid); err != nil {
+	if err := recoverWorkspaceImportWithStateDir(dstCrashMid, stateDir); err != nil {
 		t.Fatalf("RecoverWorkspaceImport moving_new failed: %v", err)
 	}
 	if got := readTreeMap(t, dstCrashMid); !equalMaps(got, oldExpectedMid) {
@@ -370,6 +375,10 @@ func TestGuestImportTwoPhaseSwapRollbackAndCrashRecovery(t *testing.T) {
 	_ = os.MkdirAll(filepath.Join(dstCrashDone, doneStage), 0700)
 	_ = os.MkdirAll(filepath.Join(dstCrashDone, doneBackup), 0700)
 	_ = os.WriteFile(filepath.Join(dstCrashDone, doneBackup, "only-old.txt"), []byte("old-only"), 0644)
+	_, jPathDone, err := resolveCommitJournalLocation(dstCrashDone, stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	jDone, _ := json.Marshal(importCommitRecord{
 		State:      "committed",
 		StageName:  doneStage,
@@ -377,13 +386,256 @@ func TestGuestImportTwoPhaseSwapRollbackAndCrashRecovery(t *testing.T) {
 		OldEntries: []string{"only-old.txt"},
 		NewEntries: []string{"common", "only-new.txt", "shared.txt"},
 	})
-	if err := os.WriteFile(filepath.Join(dstCrashDone, importCommitJournalName), jDone, 0600); err != nil {
+	if err := os.WriteFile(jPathDone, jDone, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := RecoverWorkspaceImport(dstCrashDone); err != nil {
+	if err := recoverWorkspaceImportWithStateDir(dstCrashDone, stateDir); err != nil {
 		t.Fatalf("RecoverWorkspaceImport committed failed: %v", err)
 	}
 	if got := readTreeMap(t, dstCrashDone); !equalMaps(got, newExpected) {
 		t.Fatalf("crash recovery (committed) mismatch: got=%v want=%v", got, newExpected)
+	}
+}
+
+func TestGuestRollbackReinterruptedAtEveryCleanupStagePreservesOldTree(t *testing.T) {
+	// P1-3: Crash during rollback cleanup AFTER old tree was restored must NEVER
+	// move restored old files (like shared.txt) back into stage and delete them!
+	stateDir := t.TempDir()
+	seedRestored := func(t *testing.T) (string, map[string]string, string, string, string) {
+		t.Helper()
+		dst := t.TempDir()
+		_ = os.MkdirAll(filepath.Join(dst, "common"), 0755)
+		_ = os.WriteFile(filepath.Join(dst, "common", "file.txt"), []byte("old-common"), 0644)
+		_ = os.WriteFile(filepath.Join(dst, "shared.txt"), []byte("old-shared"), 0644)
+		_ = os.WriteFile(filepath.Join(dst, "only-old.txt"), []byte("old-only"), 0644)
+		expected := readTreeMap(t, dst)
+		stage := ".sbx-snapshot-stage-rb"
+		backup := ".sbx-snapshot-backup-rb"
+		_, jPath, err := resolveCommitJournalLocation(dst, stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return dst, expected, stage, backup, jPath
+	}
+
+	// Case A: Interrupted right after old tree restored & rolled_back persisted, before any cleanup.
+	t.Run("after_rolled_back_before_cleanup", func(t *testing.T) {
+		dst, expected, stage, backup, jPath := seedRestored(t)
+		_ = os.MkdirAll(filepath.Join(dst, stage), 0700)
+		_ = os.MkdirAll(filepath.Join(dst, backup), 0700)
+		_ = os.WriteFile(filepath.Join(dst, stage, "shared.txt"), []byte("new-shared"), 0644)
+		rec := importCommitRecord{
+			State:      "rolled_back",
+			StageName:  stage,
+			BackupName: backup,
+			OldEntries: []string{"common", "only-old.txt", "shared.txt"},
+			NewEntries: []string{"common", "only-new.txt", "shared.txt"},
+		}
+		if err := writeCommitJournal(stateDir, jPath, rec); err != nil {
+			t.Fatal(err)
+		}
+		// Run recovery repeatedly (idempotent) and verify old tree & shared.txt intact.
+		for i := 0; i < 2; i++ {
+			if err := recoverWorkspaceImportWithStateDir(dst, stateDir); err != nil {
+				t.Fatalf("iter %d recovery failed: %v", i, err)
+			}
+		}
+		if got := readTreeMap(t, dst); !equalMaps(got, expected) {
+			t.Fatalf("old tree damaged: got=%v want=%v", got, expected)
+		}
+	})
+
+	// Case B: Exact R2 P1-3 crash point — backup already deleted AND stage/shared.txt
+	// already deleted, leaving empty stage dir + rolled_back journal on disk!
+	t.Run("mid_cleanup_backup_and_stage_shared_already_gone", func(t *testing.T) {
+		dst, expected, stage, backup, jPath := seedRestored(t)
+		_ = os.MkdirAll(filepath.Join(dst, stage), 0700)
+		// Note: backup is gone, stage/shared.txt is gone, only stage dir + journal remain!
+		rec := importCommitRecord{
+			State:      "rolled_back",
+			StageName:  stage,
+			BackupName: backup,
+			OldEntries: []string{"common", "only-old.txt", "shared.txt"},
+			NewEntries: []string{"common", "only-new.txt", "shared.txt"},
+		}
+		if err := writeCommitJournal(stateDir, jPath, rec); err != nil {
+			t.Fatal(err)
+		}
+		if err := recoverWorkspaceImportWithStateDir(dst, stateDir); err != nil {
+			t.Fatalf("mid-cleanup recovery failed: %v", err)
+		}
+		if got := readTreeMap(t, dst); !equalMaps(got, expected) {
+			t.Fatalf("restored old shared.txt lost during cleanup replay: got=%v want=%v", got, expected)
+		}
+		if _, err := os.Stat(jPath); !os.IsNotExist(err) {
+			t.Fatalf("journal not cleaned after recovery: %v", err)
+		}
+	})
+
+	// Case C: Both backup and stage already removed, interrupted right before removing journal.
+	t.Run("before_removing_journal", func(t *testing.T) {
+		dst, expected, stage, backup, jPath := seedRestored(t)
+		rec := importCommitRecord{
+			State:      "rolled_back",
+			StageName:  stage,
+			BackupName: backup,
+			OldEntries: []string{"common", "only-old.txt", "shared.txt"},
+			NewEntries: []string{"common", "only-new.txt", "shared.txt"},
+		}
+		if err := writeCommitJournal(stateDir, jPath, rec); err != nil {
+			t.Fatal(err)
+		}
+		if err := recoverWorkspaceImportWithStateDir(dst, stateDir); err != nil {
+			t.Fatalf("pre-journal-unlink recovery failed: %v", err)
+		}
+		if got := readTreeMap(t, dst); !equalMaps(got, expected) {
+			t.Fatalf("old tree damaged: got=%v want=%v", got, expected)
+		}
+	})
+
+	// Case D: Unified nested-mount precheck also blocks export!
+	t.Run("export_rejects_nested_mount", func(t *testing.T) {
+		dst := t.TempDir()
+		_ = os.WriteFile(filepath.Join(dst, "a.txt"), []byte("x"), 0644)
+		resolved, _ := filepath.EvalSymlinks(dst)
+		if resolved == "" {
+			resolved = filepath.Clean(dst)
+		}
+		miPath := filepath.Join(t.TempDir(), "mountinfo")
+		mi := "10 1 8:1 / " + resolved + " rw - ext4 /dev/vda rw\n" +
+			"11 10 8:2 / " + filepath.Join(resolved, "nested") + " rw - ext4 /dev/vdb rw\n"
+		_ = os.WriteFile(miPath, []byte(mi), 0600)
+		var out bytes.Buffer
+		err := exportWorkspaceDirWithOptions(context.Background(), dst, &out, importStreamOptions{
+			mountInfoPath: miPath,
+			stateDir:      stateDir,
+		})
+		if err == nil || !strings.Contains(err.Error(), "nested mount") {
+			t.Fatalf("expected export to reject nested mount, got: %v", err)
+		}
+	})
+}
+
+func TestGuestUserFilesNamedLikeCommitJournalPreserved(t *testing.T) {
+	// P1-4: Ordinary user files named ".sbx-snapshot-commit.json" and
+	// ".sbx-snapshot-commit.json.tmp" MUST NEVER conflict with import state.
+	stateDir := t.TempDir()
+	const (
+		fJournal = ".sbx-snapshot-commit.json"
+		fTmp     = ".sbx-snapshot-commit.json.tmp"
+	)
+
+	// 1. Source contains both user files -> export & full round-trip preserves them byte-for-byte.
+	src := t.TempDir()
+	srcJ := []byte("user-source-journal-payload")
+	srcT := []byte("user-source-tmp-payload")
+	_ = os.WriteFile(filepath.Join(src, fJournal), srcJ, 0644)
+	_ = os.WriteFile(filepath.Join(src, fTmp), srcT, 0644)
+	_ = os.WriteFile(filepath.Join(src, "app.txt"), []byte("app"), 0644)
+
+	var stream1 bytes.Buffer
+	if err := exportWorkspaceDirWithOptions(context.Background(), src, &stream1, importStreamOptions{stateDir: stateDir}); err != nil {
+		t.Fatalf("export with user commit-named files failed: %v", err)
+	}
+
+	// 2. Target contains its own ordinary user files with those exact names -> aborted/truncated import leaves BOTH untouched!
+	dst := t.TempDir()
+	dstJ := []byte("target-existing-journal-data")
+	dstT := []byte("target-existing-tmp-data")
+	_ = os.WriteFile(filepath.Join(dst, fJournal), dstJ, 0644)
+	_ = os.WriteFile(filepath.Join(dst, fTmp), dstT, 0644)
+
+	truncated := stream1.Bytes()[:len(stream1.Bytes())-12]
+	if err := importWorkspaceDirWithOptions(context.Background(), dst, bytes.NewReader(truncated), importStreamOptions{stateDir: stateDir}); err == nil {
+		t.Fatal("truncated stream unexpectedly succeeded")
+	}
+	if got, err := os.ReadFile(filepath.Join(dst, fJournal)); err != nil || !bytes.Equal(got, dstJ) {
+		t.Fatalf("aborted import damaged target %s: %q err=%v", fJournal, string(got), err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dst, fTmp)); err != nil || !bytes.Equal(got, dstT) {
+		t.Fatalf("aborted import damaged target %s: %q err=%v", fTmp, string(got), err)
+	}
+
+	// 3. Mid-swap rename failure rolls back and preserves target's original files byte-for-byte!
+	calls := 0
+	if err := importWorkspaceDirWithOptions(context.Background(), dst, bytes.NewReader(stream1.Bytes()), importStreamOptions{
+		stateDir: stateDir,
+		renameFn: func(wsRoot *os.Root, oldName, newName string) error {
+			calls++
+			if calls == 3 {
+				return errors.New("injected failure")
+			}
+			return wsRoot.Rename(oldName, newName)
+		},
+	}); err == nil {
+		t.Fatal("expected injected rename failure")
+	}
+	if got, err := os.ReadFile(filepath.Join(dst, fJournal)); err != nil || !bytes.Equal(got, dstJ) {
+		t.Fatalf("rollback damaged target %s: %q err=%v", fJournal, string(got), err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dst, fTmp)); err != nil || !bytes.Equal(got, dstT) {
+		t.Fatalf("rollback damaged target %s: %q err=%v", fTmp, string(got), err)
+	}
+
+	// 4. Full successful import + re-export preserves source's user files byte-for-byte!
+	if err := importWorkspaceDirWithOptions(context.Background(), dst, bytes.NewReader(stream1.Bytes()), importStreamOptions{stateDir: stateDir}); err != nil {
+		t.Fatalf("full import with user commit-named files failed: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dst, fJournal)); err != nil || !bytes.Equal(got, srcJ) {
+		t.Fatalf("imported %s mismatch: %q err=%v", fJournal, string(got), err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dst, fTmp)); err != nil || !bytes.Equal(got, srcT) {
+		t.Fatalf("imported %s mismatch: %q err=%v", fTmp, string(got), err)
+	}
+	var stream2 bytes.Buffer
+	if err := exportWorkspaceDirWithOptions(context.Background(), dst, &stream2, importStreamOptions{stateDir: stateDir}); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(stream1.Bytes(), stream2.Bytes()) {
+		t.Fatal("re-exported canonical stream differed after full round-trip")
+	}
+}
+
+func TestGuestStreamUnixEpochZeroModTimePreserved(t *testing.T) {
+	// P1-5: File, directory, and symlink with Unix epoch ModTimeNS == 0 must
+	// round-trip through Guest frame stream with exact UnixNano() == 0!
+	src := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(src, "repro"), 0755)
+	_ = os.WriteFile(filepath.Join(src, "repro", "out.bin"), []byte("reproducible"), 0644)
+	_ = os.Symlink("out.bin", filepath.Join(src, "repro", "cur"))
+	epoch := time.Unix(0, 0).UTC()
+	if err := os.Chtimes(filepath.Join(src, "repro", "out.bin"), epoch, epoch); err != nil {
+		t.Fatal(err)
+	}
+	if err := setGuestSymlinkModTime(src, "repro/cur", epoch); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(filepath.Join(src, "repro"), epoch, epoch); err != nil {
+		t.Fatal(err)
+	}
+
+	var s1 bytes.Buffer
+	if err := ExportWorkspaceDir(context.Background(), src, &s1); err != nil {
+		t.Fatal(err)
+	}
+	dst := t.TempDir()
+	if err := ImportWorkspaceDir(context.Background(), dst, bytes.NewReader(s1.Bytes()), false); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"repro", "repro/out.bin", "repro/cur"} {
+		st, err := os.Lstat(filepath.Join(dst, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.ModTime().UTC().UnixNano() != 0 {
+			t.Fatalf("%s mtime=%d want 0", rel, st.ModTime().UTC().UnixNano())
+		}
+	}
+	var s2 bytes.Buffer
+	if err := ExportWorkspaceDir(context.Background(), dst, &s2); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(s1.Bytes(), s2.Bytes()) {
+		t.Fatal("epoch-zero canonical stream mismatch after round-trip")
 	}
 }

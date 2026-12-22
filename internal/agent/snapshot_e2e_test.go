@@ -755,6 +755,20 @@ func TestEndToEndLargeSnapshot6000ChunksPaginationAndReplay(t *testing.T) {
 			t.Fatalf("restored file %d mismatch: got=%q want=%q err=%v", idx, string(got), want, err)
 		}
 	}
+	// P2-5: Assert positive restore terminal state, journal RestoredFrom, and control-plane restoreConfirmed (pin released).
+	var finalRestoreOp protocol.Operation
+	if err := h.userClient.Do(ctx, http.MethodGet, "/v1/operations/"+restoreOp.ID, nil, &finalRestoreOp, ""); err != nil {
+		t.Fatal(err)
+	}
+	if finalRestoreOp.State != "succeeded" {
+		t.Fatalf("6100-chunk restore operation state=%s err=%q want succeeded", finalRestoreOp.State, finalRestoreOp.Error)
+	}
+	if got := restarted.journal.Sandboxes[restoreOp.SandboxID].RestoredFrom; got != snap1.SnapshotID {
+		t.Fatalf("journal RestoredFrom=%q want %q", got, snap1.SnapshotID)
+	}
+	if deleted, err := h.userClient.DeleteSnapshot(ctx, snap1.SnapshotID); err != nil || deleted.State != protocol.SnapshotStateDeleting {
+		t.Fatalf("expected restore pin released after restoreConfirmed so DELETE snap1 succeeds, got %+v err=%v", deleted, err)
+	}
 }
 
 type silentDropRuntime struct {
@@ -900,6 +914,13 @@ func TestEndToEndRealFrameStreamGuestExportImport(t *testing.T) {
 	_ = os.MkdirAll(filepath.Join(srcDir, "nested"), 0750)
 	_ = os.WriteFile(filepath.Join(srcDir, "nested", "data.bin"), bytes.Repeat([]byte("frame-stream-"), 4096), 0640)
 	_ = os.Symlink("data.bin", filepath.Join(srcDir, "nested", "alias"))
+	// P1-5: Include Unix epoch ModTimeNS == 0 entries (file, dir, symlink) in real frame E2E!
+	_ = os.MkdirAll(filepath.Join(srcDir, "epoch"), 0755)
+	_ = os.WriteFile(filepath.Join(srcDir, "epoch", "zero.bin"), []byte("epoch-zero-repro"), 0644)
+	_ = os.Symlink("zero.bin", filepath.Join(srcDir, "epoch", "zlink"))
+	epoch := time.Unix(0, 0).UTC()
+	_ = os.Chtimes(filepath.Join(srcDir, "epoch", "zero.bin"), epoch, epoch)
+	_ = os.Chtimes(filepath.Join(srcDir, "epoch"), epoch, epoch)
 
 	snapResp, err := h.userClient.CreateSnapshot(ctx, srcOp.SandboxID, protocol.SnapshotCreateRequest{Name: "guest-frame"}, "gsnap-idem-1")
 	if err != nil {
@@ -931,5 +952,220 @@ func TestEndToEndRealFrameStreamGuestExportImport(t *testing.T) {
 	link, err := os.Readlink(filepath.Join(dstDir, "nested", "alias"))
 	if err != nil || link != "data.bin" {
 		t.Fatalf("guest-frame restored symlink mismatch: %q %v", link, err)
+	}
+	stZero, err := os.Lstat(filepath.Join(dstDir, "epoch", "zero.bin"))
+	if err != nil || stZero.ModTime().UTC().UnixNano() != 0 {
+		t.Fatalf("epoch-zero file mtime mismatch: err=%v ns=%d", err, stZero.ModTime().UTC().UnixNano())
+	}
+	stZeroDir, err := os.Lstat(filepath.Join(dstDir, "epoch"))
+	if err != nil || stZeroDir.ModTime().UTC().UnixNano() != 0 {
+		t.Fatalf("epoch-zero dir mtime mismatch: err=%v ns=%d", err, stZeroDir.ModTime().UTC().UnixNano())
+	}
+	// P2-5: Assert positive restore terminal state, journal RestoredFrom, and control-plane restoreConfirmed (pin released).
+	var finalOp protocol.Operation
+	if err := h.userClient.Do(ctx, http.MethodGet, "/v1/operations/"+dstOp.ID, nil, &finalOp, ""); err != nil {
+		t.Fatal(err)
+	}
+	if finalOp.State != "succeeded" {
+		t.Fatalf("guest-frame restore op state=%s err=%q want succeeded", finalOp.State, finalOp.Error)
+	}
+	if got := a.journal.Sandboxes[dstOp.SandboxID].RestoredFrom; got != snap.SnapshotID {
+		t.Fatalf("guest-frame RestoredFrom=%q want %q", got, snap.SnapshotID)
+	}
+	if deleted, err := h.userClient.DeleteSnapshot(ctx, snap.SnapshotID); err != nil || deleted.State != protocol.SnapshotStateDeleting {
+		t.Fatalf("expected restore pin released after guest-frame restoreConfirmed, got %+v err=%v", deleted, err)
+	}
+}
+
+func TestAgentRestartReplayByteBudgetAndLegacyOversizedMigration(t *testing.T) {
+	// P2-2: Verify restart replay migrates legacy >1 MiB inline snapshot results
+	// without breaking sync, and batches >100 results + many observations strictly
+	// within the encoded Report byte budget across multiple sync rounds.
+	ctx := context.Background()
+	tmp := t.TempDir()
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var maxReportBytes int
+	var reportBodies []int
+	receivedResults := map[string]protocol.OperationResult{}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/nodes/self/reports":
+			raw, err := io.ReadAll(io.LimitReader(r.Body, (1<<20)+1))
+			if err != nil {
+				http.Error(w, "read failed", http.StatusBadRequest)
+				return
+			}
+			if len(raw) > 1<<20 {
+				http.Error(w, "report exceeds 1 MiB server limit", http.StatusRequestEntityTooLarge)
+				return
+			}
+			var rep protocol.Report
+			if err := json.Unmarshal(raw, &rep); err != nil {
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			reportBodies = append(reportBodies, len(raw))
+			if len(raw) > maxReportBytes {
+				maxReportBytes = len(raw)
+			}
+			for _, res := range rep.Results {
+				receivedResults[res.OperationID] = res
+			}
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/nodes/self/commands"):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(protocol.Desired{
+				GrantPublicKey: base64.StdEncoding.EncodeToString(pub),
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	caFile := filepath.Join(tmp, "ca.pem")
+	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	nodeClient, err := client.New(client.Config{URL: srv.URL, CAFile: caFile, Project: "poc", NodeID: "node-replay"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nodeClient.Close()
+
+	// Seed a persisted journal containing 1 legacy >1 MiB inline snapshot result + 120 normal results.
+	jdir := filepath.Join(tmp, "journal")
+	_ = os.MkdirAll(jdir, 0700)
+	j := journal{Version: 1, Sandboxes: map[string]savedSandbox{}, Operations: map[string]savedOperation{}}
+
+	legacyChunks := make([]protocol.SnapshotChunkRef, 4500)
+	for i := range legacyChunks {
+		d := fmt.Sprintf("%064x", i+1)
+		legacyChunks[i] = protocol.SnapshotChunkRef{
+			ChunkKey:     "chunks/legacy/" + d,
+			CipherSHA256: d,
+			PlainSHA256:  d,
+			SizeBytes:    1024,
+		}
+	}
+	legacyRes := protocol.OperationResult{
+		OperationID: "op-legacy-oversized",
+		State:       "succeeded",
+		Snapshot: &protocol.SnapshotOperationResult{
+			SnapshotID:      "snap-legacy",
+			ManifestSHA256:  strings.Repeat("a", 64),
+			PlainTreeSHA256: strings.Repeat("b", 64),
+			LogicalBytes:    int64(len(legacyChunks)) * 1024,
+			StoredBytes:     int64(len(legacyChunks)) * 1024,
+			ChunkCount:      len(legacyChunks),
+			Chunks:          legacyChunks,
+		},
+	}
+	legacyRaw, _ := json.Marshal(legacyRes)
+	if len(legacyRaw) <= 1<<20 {
+		t.Fatalf("expected legacy result > 1 MiB, got %d bytes", len(legacyRaw))
+	}
+	j.Operations["op-legacy-oversized"] = savedOperation{Result: &legacyRes}
+
+	for i := 0; i < 120; i++ {
+		opID := fmt.Sprintf("op-replay-%03d", i)
+		r := protocol.OperationResult{
+			OperationID: opID,
+			State:       "succeeded",
+			Runtime:     protocol.RuntimeState{ID: fmt.Sprintf("sbx-%03d", i), State: "running", Ready: true, BootID: "boot-r"},
+		}
+		j.Operations[opID] = savedOperation{Result: &r}
+	}
+	if err := j.save(jdir); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate restart: load journal into fresh agent, populate a.pending + 400 observations,
+	// then run configureM2 (which migrates legacy record and applies byte-budget batching).
+	origBudget := reportPayloadBudgetBytes
+	reportPayloadBudgetBytes = 64 << 10 // tight 64 KiB budget to force multi-round byte-budgeted batches
+	t.Cleanup(func() { reportPayloadBudgetBytes = origBudget })
+
+	loadedJ, err := loadJournal(jdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := newWorkspaceMockRuntime(filepath.Join(tmp, "workspaces"))
+	a := &agent{
+		cfg:          Config{StateDir: tmp, RuntimeStateDir: filepath.Join(tmp, "rt"), Client: client.Config{URL: srv.URL, Project: "poc", NodeID: "node-replay"}},
+		control:      nodeClient,
+		runtimes:     map[string]protocol.Runtime{"mac-vz": rt, "linux-firecracker": rt},
+		public:       pub,
+		journal:      loadedJ,
+		journalDir:   jdir,
+		local:        map[string]observed{},
+		pending:      map[string]protocol.OperationResult{},
+		observations: map[string]protocol.Observation{},
+		forwards:     map[string]*storage.ForwardSet{},
+		forwardBoot:  map[string]string{},
+		prepared:     map[string]string{},
+		runContext:   ctx,
+	}
+	for opID, saved := range a.journal.Operations {
+		if saved.Result != nil {
+			a.pending[opID] = *saved.Result
+		}
+	}
+	for i := 0; i < 400; i++ {
+		id := fmt.Sprintf("sbx-obs-%03d", i)
+		a.observations[id] = protocol.Observation{
+			SandboxID: id,
+			Runtime:   protocol.RuntimeState{ID: id, State: "running", Ready: true, BootID: "boot-obs"},
+		}
+	}
+	if err := a.configureM2(ctx); err != nil {
+		t.Fatalf("configureM2 failed on legacy oversized journal: %v", err)
+	}
+
+	// Verify legacy oversized record was migrated on disk and in memory!
+	reloaded, err := loadJournal(jdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mig := reloaded.Operations["op-legacy-oversized"].Result
+	if mig == nil || mig.State != "failed" || mig.Error != "SnapshotResultMigrationRequired" || mig.Snapshot != nil {
+		t.Fatalf("legacy oversized result not migrated cleanly: %+v", mig)
+	}
+	if len(a.pending) >= 121 || a.pendingTotalCount() != 121 {
+		t.Fatalf("expected byte-budgeted split of 121 results, got active=%d total=%d", len(a.pending), a.pendingTotalCount())
+	}
+
+	// Drain all 121 results via real sync() calls while asserting every report stays within budget!
+	rounds := 0
+	for a.pendingTotalCount() > 0 && rounds < 20 {
+		if err := a.sync(ctx); err != nil {
+			t.Fatalf("sync round %d failed (must not 4xx on report size): %v", rounds, err)
+		}
+		rounds++
+	}
+	if a.pendingTotalCount() != 0 {
+		t.Fatalf("failed to drain all 121 results within %d rounds; remaining=%d", rounds, a.pendingTotalCount())
+	}
+	if rounds < 3 {
+		t.Fatalf("expected multi-round byte-budgeted drain, completed in only %d rounds", rounds)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if maxReportBytes > reportPayloadBudgetBytes {
+		t.Fatalf("report body %d exceeded byte budget %d (bodies=%v)", maxReportBytes, reportPayloadBudgetBytes, reportBodies)
+	}
+	if len(receivedResults) != 121 {
+		t.Fatalf("received %d distinct operation results want 121", len(receivedResults))
+	}
+	if got := receivedResults["op-legacy-oversized"]; got.State != "failed" || got.Error != "SnapshotResultMigrationRequired" {
+		t.Fatalf("migrated legacy result reported unexpectedly: %+v", got)
 	}
 }

@@ -34,6 +34,9 @@ func nativeRuntime() string {
 }
 
 func (a *agent) configureM2(ctx context.Context) error {
+	if err := a.sanitizeAndBudgetPending(ctx); err != nil {
+		return err
+	}
 	rt := a.runtimes[nativeRuntime()]
 	if mode := a.cfg.CoWMode; mode != "" {
 		cow, ok := rt.(protocol.CoWRuntime)
@@ -77,6 +80,7 @@ func (a *agent) configureM2(ctx context.Context) error {
 }
 
 func (a *agent) reportM2(ctx context.Context, status *protocol.NodeStatus) {
+	a.refillPendingFromOverflow(ctx, status)
 	if status == nil {
 		return
 	}
@@ -134,7 +138,11 @@ func (a *agent) exportSnapshot(ctx context.Context, rt protocol.Runtime, c proto
 	} else if ctx.Err() != nil {
 		r.State = "unknown"
 	}
-	return a.finish(c, r)
+	if err := a.finish(c, r); err != nil {
+		return err
+	}
+	a.rebalancePendingBudget(ctx, nil)
+	return nil
 }
 
 func (a *agent) restoreWorkspace(ctx context.Context, rt protocol.Runtime, c protocol.Command) error {

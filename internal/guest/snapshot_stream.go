@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"os/user"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,14 +26,13 @@ import (
 )
 
 const (
-	workspaceRootPath       = "/workspace"
-	importCommitJournalName = ".sbx-snapshot-commit.json"
+	workspaceRootPath = "/workspace"
 )
 
 type importCommitRecord struct {
 	StageName  string   `json:"stage_name"`
 	BackupName string   `json:"backup_name"`
-	State      string   `json:"state"` // "staging", "moving_old", "moving_new", "committed"
+	State      string   `json:"state"` // "staging", "moving_old", "moving_new", "rolled_back", "committed"
 	OldEntries []string `json:"old_entries,omitempty"`
 	NewEntries []string `json:"new_entries,omitempty"`
 }
@@ -39,6 +40,7 @@ type importCommitRecord struct {
 type importStreamOptions struct {
 	chownSBX      bool
 	mountInfoPath string
+	stateDir      string
 	renameFn      func(wsRoot *os.Root, oldName, newName string) error
 }
 
@@ -49,10 +51,16 @@ func ExportWorkspaceStream(ctx context.Context, out io.Writer) error {
 	return ExportWorkspaceDir(ctx, workspaceRootPath, out)
 }
 
-// ExportWorkspaceDir recovers any interrupted prior import and exports rootDir
-// as a canonical snapshot frame stream.
+// ExportWorkspaceDir validates mount topology, recovers any interrupted prior
+// import, and exports rootDir as a canonical snapshot frame stream.
 func ExportWorkspaceDir(ctx context.Context, rootDir string, out io.Writer) error {
-	if err := RecoverWorkspaceImport(rootDir); err != nil {
+	return exportWorkspaceDirWithOptions(ctx, rootDir, out, importStreamOptions{
+		mountInfoPath: defaultMountInfoPath,
+	})
+}
+
+func exportWorkspaceDirWithOptions(ctx context.Context, rootDir string, out io.Writer, opts importStreamOptions) error {
+	if err := prepareWorkspaceRecovery(rootDir, opts.stateDir, opts.mountInfoPath); err != nil {
 		return err
 	}
 	fw := snapshot.NewFrameWriter(out)
@@ -88,10 +96,52 @@ func ImportWorkspaceDir(ctx context.Context, rootDir string, in io.Reader, chown
 	})
 }
 
-// RecoverWorkspaceImport replays or rolls back any interrupted two-phase import
-// journal left in rootDir, guaranteeing either the complete old tree or complete new tree.
+// RecoverWorkspaceImport validates mount topology and replays or rolls back any
+// interrupted two-phase import journal for rootDir, guaranteeing either the
+// complete old tree or complete new tree.
 func RecoverWorkspaceImport(rootDir string) error {
-	journalPath := filepath.Join(rootDir, importCommitJournalName)
+	return prepareWorkspaceRecovery(rootDir, "", defaultMountInfoPath)
+}
+
+func defaultImportStateDir() string {
+	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
+		if info, err := os.Stat("/var/lib"); err == nil && info.IsDir() {
+			return "/var/lib/sbx-snapshot-state"
+		}
+	}
+	return filepath.Join(os.TempDir(), "sbx-snapshot-state")
+}
+
+func resolveCommitJournalLocation(rootDir, stateDir string) (string, string, error) {
+	if stateDir == "" {
+		stateDir = defaultImportStateDir()
+	}
+	cleanRoot := filepath.Clean(rootDir)
+	if abs, err := filepath.Abs(cleanRoot); err == nil {
+		cleanRoot = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(cleanRoot); err == nil {
+		cleanRoot = filepath.Clean(resolved)
+	}
+	sum := sha256.Sum256([]byte(cleanRoot))
+	name := "commit-" + hex.EncodeToString(sum[:16]) + ".json"
+	return stateDir, filepath.Join(stateDir, name), nil
+}
+
+// prepareWorkspaceRecovery enforces shared preconditions (mount-topology check
+// plus journal recovery) for both workspace export and workspace import.
+func prepareWorkspaceRecovery(rootDir, stateDir, mountInfoPath string) error {
+	if err := checkNoNestedMounts(rootDir, mountInfoPath); err != nil {
+		return err
+	}
+	return recoverWorkspaceImportWithStateDir(rootDir, stateDir)
+}
+
+func recoverWorkspaceImportWithStateDir(rootDir, stateDir string) error {
+	resolvedStateDir, journalPath, err := resolveCommitJournalLocation(rootDir, stateDir)
+	if err != nil {
+		return err
+	}
 	raw, err := os.ReadFile(journalPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -112,10 +162,14 @@ func RecoverWorkspaceImport(rootDir string) error {
 	}
 	defer wsRoot.Close()
 
-	if rec.State == "committed" {
-		return cleanupCommitArtifacts(rootDir, wsRoot, rec)
+	switch rec.State {
+	case "committed", "rolled_back", "staging":
+		return cleanupCommitArtifacts(rootDir, resolvedStateDir, journalPath, wsRoot, rec)
+	case "moving_old", "moving_new":
+		return rollbackCommit(rootDir, resolvedStateDir, journalPath, wsRoot, rec)
+	default:
+		return fmt.Errorf("unknown import journal state %q", rec.State)
 	}
-	return rollbackCommit(rootDir, wsRoot, rec)
 }
 
 func isSafeTransientName(name string) bool {
@@ -136,10 +190,11 @@ func importWorkspaceDirWithOptions(ctx context.Context, rootDir string, in io.Re
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return errors.New("workspace root must be a real directory")
 	}
-	if err := checkNoNestedMounts(rootDir, opts.mountInfoPath); err != nil {
+	if err := prepareWorkspaceRecovery(rootDir, opts.stateDir, opts.mountInfoPath); err != nil {
 		return err
 	}
-	if err := RecoverWorkspaceImport(rootDir); err != nil {
+	stateDir, journalPath, err := resolveCommitJournalLocation(rootDir, opts.stateDir)
+	if err != nil {
 		return err
 	}
 
@@ -182,14 +237,14 @@ func importWorkspaceDirWithOptions(ctx context.Context, rootDir string, in io.Re
 	}
 	defer wsRoot.Close()
 
-	if err := writeCommitJournal(rootDir, rec); err != nil {
-		_ = cleanupCommitArtifacts(rootDir, wsRoot, rec)
+	if err := writeCommitJournal(stateDir, journalPath, rec); err != nil {
+		_ = cleanupCommitArtifacts(rootDir, stateDir, journalPath, wsRoot, rec)
 		return err
 	}
 
 	stageRoot, err := os.OpenRoot(stageDir)
 	if err != nil {
-		_ = cleanupCommitArtifacts(rootDir, wsRoot, rec)
+		_ = cleanupCommitArtifacts(rootDir, stateDir, journalPath, wsRoot, rec)
 		return err
 	}
 
@@ -233,30 +288,28 @@ func importWorkspaceDirWithOptions(ctx context.Context, rootDir string, in io.Re
 	})
 	if streamErr != nil {
 		_ = stageRoot.Close()
-		_ = cleanupCommitArtifacts(rootDir, wsRoot, rec)
+		_ = cleanupCommitArtifacts(rootDir, stateDir, journalPath, wsRoot, rec)
 		return streamErr
 	}
 
 	for _, entry := range symlinks {
 		if err := stageRoot.Symlink(entry.LinkTarget, entry.Path); err != nil {
 			_ = stageRoot.Close()
-			_ = cleanupCommitArtifacts(rootDir, wsRoot, rec)
+			_ = cleanupCommitArtifacts(rootDir, stateDir, journalPath, wsRoot, rec)
 			return err
 		}
 		if doChown {
 			if err := stageRoot.Lchown(entry.Path, uid, gid); err != nil {
 				_ = stageRoot.Close()
-				_ = cleanupCommitArtifacts(rootDir, wsRoot, rec)
+				_ = cleanupCommitArtifacts(rootDir, stateDir, journalPath, wsRoot, rec)
 				return err
 			}
 		}
-		if entry.ModTimeNS != 0 {
-			mt := time.Unix(0, entry.ModTimeNS).UTC()
-			if err := setGuestSymlinkModTime(stageDir, entry.Path, mt); err != nil {
-				_ = stageRoot.Close()
-				_ = cleanupCommitArtifacts(rootDir, wsRoot, rec)
-				return err
-			}
+		mt := time.Unix(0, entry.ModTimeNS).UTC()
+		if err := setGuestSymlinkModTime(stageDir, entry.Path, mt); err != nil {
+			_ = stageRoot.Close()
+			_ = cleanupCommitArtifacts(rootDir, stateDir, journalPath, wsRoot, rec)
+			return err
 		}
 	}
 
@@ -272,44 +325,42 @@ func importWorkspaceDirWithOptions(ctx context.Context, rootDir string, in io.Re
 		if doChown {
 			if err := stageRoot.Lchown(entry.Path, uid, gid); err != nil {
 				_ = stageRoot.Close()
-				_ = cleanupCommitArtifacts(rootDir, wsRoot, rec)
+				_ = cleanupCommitArtifacts(rootDir, stateDir, journalPath, wsRoot, rec)
 				return err
 			}
 		}
 		if err := stageRoot.Chmod(entry.Path, entryFileMode(entry.Mode)); err != nil {
 			_ = stageRoot.Close()
-			_ = cleanupCommitArtifacts(rootDir, wsRoot, rec)
+			_ = cleanupCommitArtifacts(rootDir, stateDir, journalPath, wsRoot, rec)
 			return err
 		}
-		if entry.ModTimeNS != 0 {
-			mt := time.Unix(0, entry.ModTimeNS).UTC()
-			if err := stageRoot.Chtimes(entry.Path, mt, mt); err != nil {
-				_ = stageRoot.Close()
-				_ = cleanupCommitArtifacts(rootDir, wsRoot, rec)
-				return err
-			}
+		mt := time.Unix(0, entry.ModTimeNS).UTC()
+		if err := stageRoot.Chtimes(entry.Path, mt, mt); err != nil {
+			_ = stageRoot.Close()
+			_ = cleanupCommitArtifacts(rootDir, stateDir, journalPath, wsRoot, rec)
+			return err
 		}
 	}
 
 	newTopNames, err := readDirNames(stageDir)
 	if err != nil {
 		_ = stageRoot.Close()
-		_ = cleanupCommitArtifacts(rootDir, wsRoot, rec)
+		_ = cleanupCommitArtifacts(rootDir, stateDir, journalPath, wsRoot, rec)
 		return err
 	}
 	if err := stageRoot.Close(); err != nil {
-		_ = cleanupCommitArtifacts(rootDir, wsRoot, rec)
+		_ = cleanupCommitArtifacts(rootDir, stateDir, journalPath, wsRoot, rec)
 		return err
 	}
 
 	existingNames, err := readDirNames(rootDir)
 	if err != nil {
-		_ = cleanupCommitArtifacts(rootDir, wsRoot, rec)
+		_ = cleanupCommitArtifacts(rootDir, stateDir, journalPath, wsRoot, rec)
 		return err
 	}
 	var oldEntries []string
 	for _, name := range existingNames {
-		if name == rec.StageName || name == rec.BackupName || name == importCommitJournalName || name == "lost+found" {
+		if name == rec.StageName || name == rec.BackupName || name == "lost+found" {
 			continue
 		}
 		oldEntries = append(oldEntries, name)
@@ -318,7 +369,7 @@ func importWorkspaceDirWithOptions(ctx context.Context, rootDir string, in io.Re
 
 	var newEntries []string
 	for _, name := range newTopNames {
-		if name == rec.StageName || name == rec.BackupName || name == importCommitJournalName || name == "lost+found" {
+		if name == rec.StageName || name == rec.BackupName || name == "lost+found" {
 			continue
 		}
 		newEntries = append(newEntries, name)
@@ -336,104 +387,158 @@ func importWorkspaceDirWithOptions(ctx context.Context, rootDir string, in io.Re
 	rec.State = "moving_old"
 	rec.OldEntries = oldEntries
 	rec.NewEntries = newEntries
-	if err := writeCommitJournal(rootDir, rec); err != nil {
-		_ = cleanupCommitArtifacts(rootDir, wsRoot, rec)
+	if err := writeCommitJournal(stateDir, journalPath, rec); err != nil {
+		_ = cleanupCommitArtifacts(rootDir, stateDir, journalPath, wsRoot, rec)
 		return err
 	}
 	for _, name := range oldEntries {
 		if err := ctx.Err(); err != nil {
-			_ = rollbackCommit(rootDir, wsRoot, rec)
+			_ = rollbackCommit(rootDir, stateDir, journalPath, wsRoot, rec)
 			return err
 		}
 		if err := renameFn(wsRoot, name, rec.BackupName+"/"+name); err != nil {
-			_ = rollbackCommit(rootDir, wsRoot, rec)
+			_ = rollbackCommit(rootDir, stateDir, journalPath, wsRoot, rec)
 			return fmt.Errorf("backup existing entry %q: %w", name, err)
 		}
 	}
 
 	// Phase 3: Move staged entries into workspace root.
 	rec.State = "moving_new"
-	if err := writeCommitJournal(rootDir, rec); err != nil {
-		_ = rollbackCommit(rootDir, wsRoot, rec)
+	if err := writeCommitJournal(stateDir, journalPath, rec); err != nil {
+		_ = rollbackCommit(rootDir, stateDir, journalPath, wsRoot, rec)
 		return err
 	}
 	for _, name := range newEntries {
 		if err := ctx.Err(); err != nil {
-			_ = rollbackCommit(rootDir, wsRoot, rec)
+			_ = rollbackCommit(rootDir, stateDir, journalPath, wsRoot, rec)
 			return err
 		}
 		if err := renameFn(wsRoot, rec.StageName+"/"+name, name); err != nil {
-			_ = rollbackCommit(rootDir, wsRoot, rec)
+			_ = rollbackCommit(rootDir, stateDir, journalPath, wsRoot, rec)
 			return fmt.Errorf("promote staged entry %q: %w", name, err)
 		}
 	}
 
-	// Phase 4: Finalize ownership, sync, mark committed, then remove backup artifacts.
+	// Phase 4: Finalize ownership, sync workspace root, persist committed, then remove backup artifacts.
 	if doChown {
 		if err := os.Lchown(rootDir, uid, gid); err != nil {
-			_ = rollbackCommit(rootDir, wsRoot, rec)
+			_ = rollbackCommit(rootDir, stateDir, journalPath, wsRoot, rec)
 			return err
 		}
 	}
-	syncWorkspace()
-	rec.State = "committed"
-	if err := writeCommitJournal(rootDir, rec); err != nil {
+	if err := syncDir(rootDir); err != nil {
+		_ = rollbackCommit(rootDir, stateDir, journalPath, wsRoot, rec)
 		return err
 	}
-	return cleanupCommitArtifacts(rootDir, wsRoot, rec)
+	syncWorkspace()
+	rec.State = "committed"
+	if err := writeCommitJournal(stateDir, journalPath, rec); err != nil {
+		return err
+	}
+	return cleanupCommitArtifacts(rootDir, stateDir, journalPath, wsRoot, rec)
 }
 
-func rollbackCommit(rootDir string, wsRoot *os.Root, rec importCommitRecord) error {
-	var firstErr error
-	// Step 1: Move any already-promoted new entries back into StageName.
-	for _, name := range rec.NewEntries {
-		if _, err := wsRoot.Lstat(rec.StageName + "/" + name); errors.Is(err, os.ErrNotExist) {
-			if _, err2 := wsRoot.Lstat(name); err2 == nil {
-				if err := wsRoot.Rename(name, rec.StageName+"/"+name); err != nil && firstErr == nil {
-					firstErr = err
-				}
+func rollbackCommit(rootDir, stateDir, journalPath string, wsRoot *os.Root, rec importCommitRecord) error {
+	// Step 1: Only if Phase 3 (moving_new) began, return any already-promoted new
+	// entries from rootDir back into StageName before restoring old entries.
+	if rec.State == "moving_new" {
+		for _, name := range rec.NewEntries {
+			_, stageErr := wsRoot.Lstat(rec.StageName + "/" + name)
+			if stageErr == nil {
+				continue
+			}
+			if !errors.Is(stageErr, os.ErrNotExist) {
+				return fmt.Errorf("stat staged entry %q during rollback: %w", name, stageErr)
+			}
+			_, rootErr := wsRoot.Lstat(name)
+			if errors.Is(rootErr, os.ErrNotExist) {
+				continue
+			}
+			if rootErr != nil {
+				return fmt.Errorf("stat root entry %q during rollback: %w", name, rootErr)
+			}
+			if err := wsRoot.Rename(name, rec.StageName+"/"+name); err != nil {
+				return fmt.Errorf("revert promoted entry %q during rollback: %w", name, err)
 			}
 		}
 	}
 	// Step 2: Restore every backed-up old entry back into workspace root.
 	for _, name := range rec.OldEntries {
-		if _, err := wsRoot.Lstat(rec.BackupName + "/" + name); err == nil {
-			if err := wsRoot.Rename(rec.BackupName+"/"+name, name); err != nil && firstErr == nil {
-				firstErr = err
-			}
+		_, bakErr := wsRoot.Lstat(rec.BackupName + "/" + name)
+		if errors.Is(bakErr, os.ErrNotExist) {
+			continue
+		}
+		if bakErr != nil {
+			return fmt.Errorf("stat backup entry %q during rollback: %w", name, bakErr)
+		}
+		if err := wsRoot.Rename(rec.BackupName+"/"+name, name); err != nil {
+			return fmt.Errorf("restore backup entry %q during rollback: %w", name, err)
 		}
 	}
-	if firstErr != nil {
-		return firstErr
+	// Step 3: Fsync restored root directory and durably transition journal to
+	// "rolled_back" BEFORE removing BackupName or StageName so a subsequent crash
+	// during cleanup NEVER moves restored old entries back into StageName.
+	if err := syncDir(rootDir); err != nil {
+		return err
 	}
-	return cleanupCommitArtifacts(rootDir, wsRoot, rec)
+	rec.State = "rolled_back"
+	if err := writeCommitJournal(stateDir, journalPath, rec); err != nil {
+		return err
+	}
+	return cleanupCommitArtifacts(rootDir, stateDir, journalPath, wsRoot, rec)
 }
 
-func cleanupCommitArtifacts(rootDir string, wsRoot *os.Root, rec importCommitRecord) error {
-	var firstErr error
+func cleanupCommitArtifacts(rootDir, stateDir, journalPath string, wsRoot *os.Root, rec importCommitRecord) error {
 	for _, name := range []string{rec.BackupName, rec.StageName} {
 		if name == "" {
 			continue
 		}
-		_ = makeTreeWritable(filepath.Join(rootDir, name))
-		if err := wsRoot.RemoveAll(name); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
-			firstErr = err
+		if err := makeTreeWritable(filepath.Join(rootDir, name)); err != nil {
+			return err
+		}
+		if err := wsRoot.RemoveAll(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
 	}
-	if err := wsRoot.Remove(importCommitJournalName); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
-		firstErr = err
+	if err := syncDir(rootDir); err != nil {
+		return err
 	}
-	return firstErr
+	if err := os.Remove(journalPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return syncDir(stateDir)
 }
 
-func writeCommitJournal(rootDir string, rec importCommitRecord) error {
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
+func writeCommitJournal(stateDir, journalPath string, rec importCommitRecord) error {
+	if err := os.MkdirAll(stateDir, 0700); err != nil {
+		return err
+	}
 	raw, err := json.Marshal(rec)
 	if err != nil {
 		return err
 	}
-	tmpPath := filepath.Join(rootDir, importCommitJournalName+".tmp")
-	finalPath := filepath.Join(rootDir, importCommitJournalName)
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	var rnd [12]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return err
+	}
+	tmpPath := filepath.Join(stateDir, ".journal-"+hex.EncodeToString(rnd[:])+".tmp")
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
@@ -451,15 +556,11 @@ func writeCommitJournal(rootDir string, rec importCommitRecord) error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	if err := os.Rename(tmpPath, finalPath); err != nil {
+	if err := os.Rename(tmpPath, journalPath); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	if d, err := os.Open(rootDir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
-	return nil
+	return syncDir(stateDir)
 }
 
 // checkNoNestedMounts inspects Linux /proc/self/mountinfo and refuses to modify
@@ -609,11 +710,9 @@ func writeStagedFile(root *os.Root, entry protocol.SnapshotEntry, r io.Reader, d
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if entry.ModTimeNS != 0 {
-		mt := time.Unix(0, entry.ModTimeNS).UTC()
-		if err := root.Chtimes(entry.Path, mt, mt); err != nil {
-			return err
-		}
+	mt := time.Unix(0, entry.ModTimeNS).UTC()
+	if err := root.Chtimes(entry.Path, mt, mt); err != nil {
+		return err
 	}
 	return nil
 }
@@ -629,18 +728,25 @@ func entryFileMode(mode uint32) fs.FileMode {
 func makeTreeWritable(p string) error {
 	st, err := os.Lstat(p)
 	if err != nil {
-		return nil
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
 	}
 	if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
 		return nil
 	}
-	_ = os.Chmod(p, 0700)
+	if err := os.Chmod(p, 0700); err != nil {
+		return err
+	}
 	entries, err := os.ReadDir(p)
 	if err != nil {
-		return nil
+		return err
 	}
 	for _, e := range entries {
-		_ = makeTreeWritable(filepath.Join(p, e.Name()))
+		if err := makeTreeWritable(filepath.Join(p, e.Name())); err != nil {
+			return err
+		}
 	}
 	return nil
 }

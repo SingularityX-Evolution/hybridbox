@@ -2,7 +2,11 @@ package control
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
@@ -74,7 +78,131 @@ const (
 	sqlSumReadySnapshotBytesOrg = `SELECT COALESCE(SUM(stored_bytes),0) FROM snapshots WHERE org_id=$1 AND deleted_at=0 AND state='ready'`
 
 	sqlDeleteObjectByKey = `DELETE FROM objects WHERE kind=$1 AND id=$2`
+
+	sqlListObjectsByPrefix = `SELECT id,data FROM objects WHERE kind=$1 AND id>=$2 AND id<$3 ORDER BY id ASC`
+
+	sqlDeleteObjectsByPrefix = `DELETE FROM objects WHERE kind=$1 AND id>=$2 AND id<$3`
+
+	sqlListObjectsPageAfter = `SELECT id,data FROM objects WHERE kind=$1 AND id>$2 ORDER BY id ASC LIMIT $3`
+
+	sqlListObjectIDsByKind = `SELECT id FROM objects WHERE kind=$1 ORDER BY id ASC`
 )
+
+// prefixRangeBounds returns [lower, upper) bounds for prefix matching on
+// slash-delimited object IDs (ASCII '/' = 47, '0' = 48).
+func prefixRangeBounds(prefixWithSlash string) (string, string) {
+	if !strings.HasSuffix(prefixWithSlash, "/") {
+		prefixWithSlash += "/"
+	}
+	return prefixWithSlash, prefixWithSlash[:len(prefixWithSlash)-1] + "0"
+}
+
+// batchInsertSnapshotChunkRefsSQL builds a 3-dialect multi-row INSERT for n chunk refs.
+func batchInsertSnapshotChunkRefsSQL(n int) string {
+	var b strings.Builder
+	b.WriteString("INSERT INTO snapshot_chunk_refs(snapshot_id,chunk_key) VALUES")
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		p := i*2 + 1
+		b.WriteString("($")
+		b.WriteString(strconv.Itoa(p))
+		b.WriteString(",$")
+		b.WriteString(strconv.Itoa(p + 1))
+		b.WriteByte(')')
+	}
+	b.WriteString(" ON CONFLICT(snapshot_id,chunk_key) DO NOTHING")
+	return b.String()
+}
+
+// batchUpsertSnapshotChunksSQL builds a 3-dialect multi-row UPSERT for n chunks.
+func batchUpsertSnapshotChunksSQL(n int) string {
+	var b strings.Builder
+	b.WriteString("INSERT INTO snapshot_chunks(chunk_key,project_id,cipher_sha256,size_bytes,ref_count,created_at,unreferenced_at) VALUES")
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		p := i*7 + 1
+		b.WriteString("($")
+		b.WriteString(strconv.Itoa(p))
+		for k := 1; k < 7; k++ {
+			b.WriteString(",$")
+			b.WriteString(strconv.Itoa(p + k))
+		}
+		b.WriteByte(')')
+	}
+	b.WriteString(" ON CONFLICT(chunk_key) DO UPDATE SET ref_count=snapshot_chunks.ref_count+excluded.ref_count,unreferenced_at=0")
+	return b.String()
+}
+
+type pagedObject[T any] struct {
+	ID    string
+	Value T
+}
+
+func listObjectsByPrefix[T any](q querier, kind, prefixWithSlash string) ([]pagedObject[T], error) {
+	lo, hi := prefixRangeBounds(prefixWithSlash)
+	rows, err := q.Query(sqlListObjectsByPrefix, kind, lo, hi)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]pagedObject[T], 0)
+	for rows.Next() {
+		var id string
+		var raw []byte
+		if err := rows.Scan(&id, &raw); err != nil {
+			return nil, err
+		}
+		var v T
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return nil, fmt.Errorf("invalid persisted %s: %w", kind, err)
+		}
+		out = append(out, pagedObject[T]{ID: id, Value: v})
+	}
+	return out, rows.Err()
+}
+
+func listObjectsPageAfter[T any](q querier, kind, cursor string, limit int) ([]pagedObject[T], error) {
+	rows, err := q.Query(sqlListObjectsPageAfter, kind, cursor, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]pagedObject[T], 0, limit)
+	for rows.Next() {
+		var id string
+		var raw []byte
+		if err := rows.Scan(&id, &raw); err != nil {
+			return nil, err
+		}
+		var v T
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return nil, fmt.Errorf("invalid persisted %s: %w", kind, err)
+		}
+		out = append(out, pagedObject[T]{ID: id, Value: v})
+	}
+	return out, rows.Err()
+}
+
+func listObjectIDsByKind(q querier, kind string) (map[string]bool, error) {
+	rows, err := q.Query(sqlListObjectIDsByKind, kind)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]bool)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
+}
 
 func scanSnapshotRow(scan func(...any) error) (protocol.Snapshot, error) {
 	var s protocol.Snapshot

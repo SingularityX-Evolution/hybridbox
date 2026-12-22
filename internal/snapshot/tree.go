@@ -422,12 +422,10 @@ func ImportTree(ctx context.Context, rootDir string, entries []protocol.Snapshot
 				return err
 			}
 		}
-		if e.ModTimeNS != 0 {
-			mt := time.Unix(0, e.ModTimeNS).UTC()
-			if err := setSymlinkModTime(rootDir, e.Path, mt); err != nil {
-				_ = clearRootContents(root, opts.KeepDir)
-				return err
-			}
+		mt := time.Unix(0, e.ModTimeNS).UTC()
+		if err := setSymlinkModTime(rootDir, e.Path, mt); err != nil {
+			_ = clearRootContents(root, opts.KeepDir)
+			return err
 		}
 	}
 
@@ -450,11 +448,9 @@ func ImportTree(ctx context.Context, rootDir string, entries []protocol.Snapshot
 		if err := root.Chmod(e.Path, fileModeFromEntry(e.Mode)); err != nil {
 			return err
 		}
-		if e.ModTimeNS != 0 {
-			mt := time.Unix(0, e.ModTimeNS).UTC()
-			if err := root.Chtimes(e.Path, mt, mt); err != nil {
-				return err
-			}
+		mt := time.Unix(0, e.ModTimeNS).UTC()
+		if err := root.Chtimes(e.Path, mt, mt); err != nil {
+			return err
 		}
 	}
 	if opts.Chown {
@@ -602,11 +598,9 @@ func unpackFile(ctx context.Context, root *os.Root, e protocol.SnapshotEntry, op
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if e.ModTimeNS != 0 {
-		mt := time.Unix(0, e.ModTimeNS).UTC()
-		if err := root.Chtimes(e.Path, mt, mt); err != nil {
-			return err
-		}
+	mt := time.Unix(0, e.ModTimeNS).UTC()
+	if err := root.Chtimes(e.Path, mt, mt); err != nil {
+		return err
 	}
 	return nil
 }

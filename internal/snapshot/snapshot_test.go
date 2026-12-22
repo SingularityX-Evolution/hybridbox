@@ -935,3 +935,171 @@ func TestRestorePostWriteVerificationAndMetadataConsistency(t *testing.T) {
 		t.Fatal("restore succeeded despite runtime silently omitting dir/beta.txt")
 	}
 }
+
+func TestUnixEpochModTimeZeroRoundTripAndVerify(t *testing.T) {
+	// P1-5: Reproducible build artifacts with ModTimeNS == 0 (1970-01-01T00:00:00Z)
+	// must preserve mtime=0 for files, dirs, and symlinks and pass VerifyExport!
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ring, err := ParseKEKRing([]byte(hex.EncodeToString(deterministicBytes(0x9a, 32))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcDir := t.TempDir()
+	writeWorkspaceTree(t, srcDir, map[string][]byte{
+		"repro/artifact.bin": []byte("deterministic-build-output"),
+	}, map[string]string{
+		"repro/latest": "artifact.bin",
+	})
+	epoch := time.Unix(0, 0).UTC()
+	if err := os.Chtimes(filepath.Join(srcDir, "repro", "artifact.bin"), epoch, epoch); err != nil {
+		t.Fatal(err)
+	}
+	if err := setSymlinkModTime(srcDir, "repro/latest", epoch); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(filepath.Join(srcDir, "repro"), epoch, epoch); err != nil {
+		t.Fatal(err)
+	}
+
+	dek, err := GenerateDEK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped, err := ring.WrapDEKBundle("proj-epoch", "snap-epoch", DEKBundle{Primary: dek})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := protocol.Snapshot{
+		SnapshotID:      "snap-epoch",
+		Project:         "proj-epoch",
+		Owner:           "alice",
+		SourceSandboxID: "sbx-epoch",
+		Format:          protocol.SnapshotFormatFileTreeCDC,
+		State:           protocol.SnapshotStateCreating,
+		Arch:            "amd64",
+		WrappedDEK:      wrapped,
+	}
+	objects := map[string][]byte{}
+	var manifestRaw []byte
+	res, err := Export(context.Background(), ExportParams{
+		Snapshot:         snap,
+		DEK:              dek,
+		ProjectScopeHMAC: ring.ProjectScopeHMAC("proj-epoch"),
+		UploadChunk: func(_ context.Context, k string, b []byte) error {
+			objects[k] = append([]byte(nil), b...)
+			return nil
+		},
+		UploadManifest: func(_ context.Context, raw []byte) error {
+			manifestRaw = append([]byte(nil), raw...)
+			return nil
+		},
+	}, func(ctx context.Context, emit func(protocol.SnapshotEntry, io.Reader) error) error {
+		return ExportTree(ctx, srcDir, DefaultTreeLimits(), emit)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap.State = protocol.SnapshotStateReady
+	snap.ManifestSHA256 = res.ManifestSHA256
+	snap.LogicalBytes = res.LogicalBytes
+	snap.StoredBytes = res.StoredBytes
+	snap.ChunkCount = res.ChunkCount
+	snap.Signature, err = SignSnapshot(priv, snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dstDir := t.TempDir()
+	err = Restore(context.Background(), RestoreParams{
+		Snapshot:         snap,
+		ControlPublicKey: pub,
+		DEKs:             DEKBundle{Primary: dek},
+		DownloadManifest: func(context.Context) ([]byte, error) { return manifestRaw, nil },
+		DownloadChunk:    func(_ context.Context, k string) ([]byte, error) { return objects[k], nil },
+		VerifyExport: func(ctx context.Context, emit func(protocol.SnapshotEntry, io.Reader) error) error {
+			return ExportTree(ctx, dstDir, DefaultTreeLimits(), emit)
+		},
+	}, func(ctx context.Context, entries []protocol.SnapshotEntry, open func(protocol.SnapshotEntry) (io.ReadCloser, error)) error {
+		return ImportTree(ctx, dstDir, entries, open, ImportOptions{})
+	})
+	if err != nil {
+		t.Fatalf("epoch-zero restore with VerifyExport failed: %v", err)
+	}
+	for _, rel := range []string{"repro", "repro/artifact.bin", "repro/latest"} {
+		st, err := os.Lstat(filepath.Join(dstDir, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.ModTime().UTC().UnixNano() != 0 {
+			t.Fatalf("%s mtime=%d want 0", rel, st.ModTime().UTC().UnixNano())
+		}
+	}
+}
+
+func TestLocalStoreInFlightPutCoordinatedWithDelete(t *testing.T) {
+	// P1-2: A DeleteObject racing an in-flight PUT paused right before Rename
+	// must wait for the PUT to commit and then remove the object (zero orphans).
+	dir := filepath.Join(t.TempDir(), "localstore")
+	ls, err := NewLocalStore(dir, "p1", deterministicBytes(0x77, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ls.Close()
+
+	now := time.Now().UTC()
+	payload := []byte("in-flight-chunk-bytes")
+	digest := sha256Hex(payload)
+	key, err := JoinObjectKey(ls.Prefix(), "chunks", sha256Hex([]byte("proj")), digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	putURL, err := ls.PresignPut("https://127.0.0.1:8443", key, now, 5*time.Minute, int64(len(payload)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	enteredCommit := make(chan struct{})
+	releaseCommit := make(chan struct{})
+	ls.BeforeCommit = func(_ context.Context, k string) {
+		if k == key {
+			close(enteredCommit)
+			<-releaseCommit
+		}
+	}
+
+	putDone := make(chan int, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodPut, putURL.URL, bytes.NewReader(payload))
+		w := httptest.NewRecorder()
+		ls.ServeObject(w, req, key, now)
+		putDone <- w.Code
+	}()
+	<-enteredCommit
+
+	delDone := make(chan error, 1)
+	go func() {
+		delDone <- ls.DeleteObject(context.Background(), key)
+	}()
+
+	// DeleteObject MUST wait while PUT holds the per-key in-flight guard.
+	select {
+	case err := <-delDone:
+		t.Fatalf("DeleteObject returned before in-flight PUT finished: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Release PUT -> PUT renames, then DeleteObject removes it cleanly!
+	close(releaseCommit)
+	if code := <-putDone; code != http.StatusNoContent {
+		t.Fatalf("PUT status %d want 204", code)
+	}
+	if err := <-delDone; err != nil {
+		t.Fatalf("DeleteObject failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(key))); !os.IsNotExist(err) {
+		t.Fatalf("orphan object survived coordinated DeleteObject: %v", err)
+	}
+}

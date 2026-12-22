@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
@@ -103,6 +104,124 @@ type LocalStore struct {
 	prefix     string
 	signingKey []byte
 	root       *os.Root
+
+	// BeforeCommit is an optional test hook invoked in servePut right before
+	// atomically renaming the synced temporary file onto objectKey.
+	BeforeCommit func(ctx context.Context, objectKey string)
+
+	keyMu    sync.Mutex
+	keyState map[string]*localKeyCoord
+}
+
+type localKeyCoord struct {
+	inFlightPuts int
+	deleting     bool
+	waiters      int
+	doneCh       chan struct{}
+}
+
+func (s *LocalStore) acquirePut(objectKey string) {
+	s.keyMu.Lock()
+	for {
+		st := s.keyState[objectKey]
+		if st == nil {
+			st = &localKeyCoord{}
+			s.keyState[objectKey] = st
+		}
+		if !st.deleting {
+			st.inFlightPuts++
+			s.keyMu.Unlock()
+			return
+		}
+		ch := st.doneCh
+		if ch == nil {
+			ch = make(chan struct{})
+			st.doneCh = ch
+		}
+		st.waiters++
+		s.keyMu.Unlock()
+		<-ch
+		s.keyMu.Lock()
+		st.waiters--
+		if st.inFlightPuts == 0 && !st.deleting && st.waiters == 0 {
+			delete(s.keyState, objectKey)
+		}
+	}
+}
+
+func (s *LocalStore) releasePut(objectKey string) {
+	s.keyMu.Lock()
+	defer s.keyMu.Unlock()
+	st := s.keyState[objectKey]
+	if st == nil {
+		return
+	}
+	st.inFlightPuts--
+	if st.inFlightPuts == 0 {
+		if st.doneCh != nil {
+			close(st.doneCh)
+			st.doneCh = nil
+		}
+		if !st.deleting && st.waiters == 0 {
+			delete(s.keyState, objectKey)
+		}
+	}
+}
+
+func (s *LocalStore) acquireDelete(ctx context.Context, objectKey string) error {
+	s.keyMu.Lock()
+	for {
+		st := s.keyState[objectKey]
+		if st == nil {
+			st = &localKeyCoord{}
+			s.keyState[objectKey] = st
+		}
+		if st.inFlightPuts == 0 && !st.deleting {
+			st.deleting = true
+			s.keyMu.Unlock()
+			return nil
+		}
+		ch := st.doneCh
+		if ch == nil {
+			ch = make(chan struct{})
+			st.doneCh = ch
+		}
+		st.waiters++
+		s.keyMu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			s.keyMu.Lock()
+			st.waiters--
+			if st.inFlightPuts == 0 && !st.deleting && st.waiters == 0 {
+				delete(s.keyState, objectKey)
+			}
+			s.keyMu.Unlock()
+			return ctx.Err()
+		}
+		s.keyMu.Lock()
+		st.waiters--
+		if st.inFlightPuts == 0 && !st.deleting && st.waiters == 0 {
+			delete(s.keyState, objectKey)
+		}
+	}
+}
+
+func (s *LocalStore) releaseDelete(objectKey string) {
+	s.keyMu.Lock()
+	defer s.keyMu.Unlock()
+	st := s.keyState[objectKey]
+	if st == nil {
+		return
+	}
+	st.deleting = false
+	if st.doneCh != nil {
+		close(st.doneCh)
+		st.doneCh = nil
+	}
+	if st.inFlightPuts == 0 && st.waiters == 0 {
+		delete(s.keyState, objectKey)
+	}
 }
 
 // NewLocalStore initializes a private local directory store confined with os.OpenRoot.
@@ -138,7 +257,13 @@ func NewLocalStore(dir, prefix string, signingKey []byte) (*LocalStore, error) {
 		return nil, err
 	}
 	keyCopy := append([]byte(nil), signingKey...)
-	return &LocalStore{dir: dir, prefix: prefix, signingKey: keyCopy, root: root}, nil
+	return &LocalStore{
+		dir:        dir,
+		prefix:     prefix,
+		signingKey: keyCopy,
+		root:       root,
+		keyState:   make(map[string]*localKeyCoord),
+	}, nil
 }
 
 func (s *LocalStore) Close() error {
@@ -287,6 +412,8 @@ func (s *LocalStore) serveGet(w http.ResponseWriter, objectKey string) {
 }
 
 func (s *LocalStore) servePut(w http.ResponseWriter, r *http.Request, objectKey string, maxBytes int64) {
+	s.acquirePut(objectKey)
+	defer s.releasePut(objectKey)
 	if maxBytes > MaxChunkCipherBytes {
 		maxBytes = MaxChunkCipherBytes
 	}
@@ -355,6 +482,9 @@ func (s *LocalStore) servePut(w http.ResponseWriter, r *http.Request, objectKey 
 		http.Error(w, "storage close error", http.StatusInternalServerError)
 		return
 	}
+	if s.BeforeCommit != nil {
+		s.BeforeCommit(r.Context(), objectKey)
+	}
 	if err := s.root.Rename(tmpKey, objectKey); err != nil {
 		http.Error(w, "storage commit error", http.StatusInternalServerError)
 		return
@@ -363,8 +493,15 @@ func (s *LocalStore) servePut(w http.ResponseWriter, r *http.Request, objectKey 
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *LocalStore) DeleteObject(_ context.Context, objectKey string) error {
+func (s *LocalStore) DeleteObject(ctx context.Context, objectKey string) error {
 	if err := ValidateObjectKey(objectKey); err != nil {
+		return err
+	}
+	if err := s.acquireDelete(ctx, objectKey); err != nil {
+		return err
+	}
+	defer s.releaseDelete(objectKey)
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	err := s.root.Remove(objectKey)
