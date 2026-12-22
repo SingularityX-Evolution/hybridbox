@@ -79,22 +79,63 @@ const (
 
 	sqlDeleteObjectByKey = `DELETE FROM objects WHERE kind=$1 AND id=$2`
 
-	sqlListObjectsByPrefix = `SELECT id,data FROM objects WHERE kind=$1 AND id>=$2 AND id<$3 ORDER BY id ASC`
+	sqlListObjectsByPrefix = `SELECT id,data FROM objects WHERE kind=$1 AND id LIKE $2 ESCAPE '!' ORDER BY id ASC`
 
-	sqlDeleteObjectsByPrefix = `DELETE FROM objects WHERE kind=$1 AND id>=$2 AND id<$3`
+	sqlDeleteObjectsByPrefix = `DELETE FROM objects WHERE kind=$1 AND id LIKE $2 ESCAPE '!'`
+
+	sqlHasObjectByPrefix = `SELECT 1 FROM objects WHERE kind=$1 AND id LIKE $2 ESCAPE '!' LIMIT 1`
 
 	sqlListObjectsPageAfter = `SELECT id,data FROM objects WHERE kind=$1 AND id>$2 ORDER BY id ASC LIMIT $3`
-
-	sqlListObjectIDsByKind = `SELECT id FROM objects WHERE kind=$1 ORDER BY id ASC`
 )
 
-// prefixRangeBounds returns [lower, upper) bounds for prefix matching on
-// slash-delimited object IDs (ASCII '/' = 47, '0' = 48).
-func prefixRangeBounds(prefixWithSlash string) (string, string) {
+// likePrefixPattern builds a collation-independent SQL LIKE pattern using '!'
+// as the escape character (safe identically across SQLite, PostgreSQL, and MySQL
+// regardless of collation or NO_BACKSLASH_ESCAPES mode, P2-4).
+func likePrefixPattern(prefixWithSlash string) string {
 	if !strings.HasSuffix(prefixWithSlash, "/") {
 		prefixWithSlash += "/"
 	}
-	return prefixWithSlash, prefixWithSlash[:len(prefixWithSlash)-1] + "0"
+	var b strings.Builder
+	b.Grow(len(prefixWithSlash) + 4)
+	for i := 0; i < len(prefixWithSlash); i++ {
+		c := prefixWithSlash[i]
+		if c == '!' || c == '%' || c == '_' {
+			b.WriteByte('!')
+		}
+		b.WriteByte(c)
+	}
+	b.WriteByte('%')
+	return b.String()
+}
+
+// batchSelectObjectIDsInSQL builds a 3-dialect batched IN lookup on objects(kind, id).
+func batchSelectObjectIDsInSQL(n int) string {
+	var b strings.Builder
+	b.WriteString("SELECT id FROM objects WHERE kind=$1 AND id IN (")
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte('$')
+		b.WriteString(strconv.Itoa(i + 2))
+	}
+	b.WriteByte(')')
+	return b.String()
+}
+
+// batchSelectSnapshotChunkStatesSQL builds a 3-dialect batched IN lookup on snapshot_chunks.
+func batchSelectSnapshotChunkStatesSQL(n int) string {
+	var b strings.Builder
+	b.WriteString("SELECT chunk_key,project_id,ref_count,unreferenced_at FROM snapshot_chunks WHERE chunk_key IN (")
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte('$')
+		b.WriteString(strconv.Itoa(i + 1))
+	}
+	b.WriteByte(')')
+	return b.String()
 }
 
 // batchInsertSnapshotChunkRefsSQL builds a 3-dialect multi-row INSERT for n chunk refs.
@@ -143,8 +184,8 @@ type pagedObject[T any] struct {
 }
 
 func listObjectsByPrefix[T any](q querier, kind, prefixWithSlash string) ([]pagedObject[T], error) {
-	lo, hi := prefixRangeBounds(prefixWithSlash)
-	rows, err := q.Query(sqlListObjectsByPrefix, kind, lo, hi)
+	pat := likePrefixPattern(prefixWithSlash)
+	rows, err := q.Query(sqlListObjectsByPrefix, kind, pat)
 	if err != nil {
 		return nil, err
 	}
@@ -165,6 +206,92 @@ func listObjectsByPrefix[T any](q querier, kind, prefixWithSlash string) ([]page
 	return out, rows.Err()
 }
 
+func hasObjectByPrefix(q querier, kind, prefixWithSlash string) (bool, error) {
+	var one int
+	err := q.QueryRow(sqlHasObjectByPrefix, kind, likePrefixPattern(prefixWithSlash)).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func selectExistingObjectIDsBatch(q querier, kind string, ids []string) (map[string]bool, error) {
+	out := make(map[string]bool)
+	for start := 0; start < len(ids); start += 128 {
+		end := start + 128
+		if end > len(ids) {
+			end = len(ids)
+		}
+		batch := ids[start:end]
+		args := make([]any, 0, len(batch)+1)
+		args = append(args, kind)
+		for _, id := range batch {
+			args = append(args, id)
+		}
+		rows, err := q.Query(batchSelectObjectIDsInSQL(len(batch)), args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id string
+			if scanErr := rows.Scan(&id); scanErr != nil {
+				_ = rows.Close()
+				return nil, scanErr
+			}
+			out[id] = true
+		}
+		if rerr := rows.Err(); rerr != nil {
+			_ = rows.Close()
+			return nil, rerr
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
+type chunkStateRow struct {
+	ProjectID      string
+	RefCount       int64
+	UnreferencedAt int64
+}
+
+func selectSnapshotChunkStatesBatch(q querier, keys []string) (map[string]chunkStateRow, error) {
+	out := make(map[string]chunkStateRow, len(keys))
+	for start := 0; start < len(keys); start += 128 {
+		end := start + 128
+		if end > len(keys) {
+			end = len(keys)
+		}
+		batch := keys[start:end]
+		args := make([]any, len(batch))
+		for i, k := range batch {
+			args[i] = k
+		}
+		rows, err := q.Query(batchSelectSnapshotChunkStatesSQL(len(batch)), args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var k string
+			var st chunkStateRow
+			if scanErr := rows.Scan(&k, &st.ProjectID, &st.RefCount, &st.UnreferencedAt); scanErr != nil {
+				_ = rows.Close()
+				return nil, scanErr
+			}
+			out[k] = st
+		}
+		if rerr := rows.Err(); rerr != nil {
+			_ = rows.Close()
+			return nil, rerr
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
 func listObjectsPageAfter[T any](q querier, kind, cursor string, limit int) ([]pagedObject[T], error) {
 	rows, err := q.Query(sqlListObjectsPageAfter, kind, cursor, limit)
 	if err != nil {
@@ -183,23 +310,6 @@ func listObjectsPageAfter[T any](q querier, kind, cursor string, limit int) ([]p
 			return nil, fmt.Errorf("invalid persisted %s: %w", kind, err)
 		}
 		out = append(out, pagedObject[T]{ID: id, Value: v})
-	}
-	return out, rows.Err()
-}
-
-func listObjectIDsByKind(q querier, kind string) (map[string]bool, error) {
-	rows, err := q.Query(sqlListObjectIDsByKind, kind)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := make(map[string]bool)
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		out[id] = true
 	}
 	return out, rows.Err()
 }

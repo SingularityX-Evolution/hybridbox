@@ -352,6 +352,12 @@ func importWorkspaceDirWithOptions(ctx context.Context, rootDir string, in io.Re
 		_ = cleanupCommitArtifacts(rootDir, stateDir, journalPath, wsRoot, rec)
 		return err
 	}
+	// P1-3: Fsync every directory inside stageDir so staged files, symlinks,
+	// and subdirectories are durable on the workspace disk before moving anything.
+	if err := syncTreeDirs(stageDir); err != nil {
+		_ = cleanupCommitArtifacts(rootDir, stateDir, journalPath, wsRoot, rec)
+		return err
+	}
 
 	existingNames, err := readDirNames(rootDir)
 	if err != nil {
@@ -391,44 +397,56 @@ func importWorkspaceDirWithOptions(ctx context.Context, rootDir string, in io.Re
 		_ = cleanupCommitArtifacts(rootDir, stateDir, journalPath, wsRoot, rec)
 		return err
 	}
+	joinRollback := func(origErr error) error {
+		if rbErr := rollbackCommitWithRename(rootDir, stateDir, journalPath, wsRoot, rec, renameFn); rbErr != nil {
+			return errors.Join(origErr, fmt.Errorf("rollback failed: %w", rbErr))
+		}
+		return origErr
+	}
 	for _, name := range oldEntries {
 		if err := ctx.Err(); err != nil {
-			_ = rollbackCommit(rootDir, stateDir, journalPath, wsRoot, rec)
-			return err
+			return joinRollback(err)
 		}
 		if err := renameFn(wsRoot, name, rec.BackupName+"/"+name); err != nil {
-			_ = rollbackCommit(rootDir, stateDir, journalPath, wsRoot, rec)
-			return fmt.Errorf("backup existing entry %q: %w", name, err)
+			return joinRollback(fmt.Errorf("backup existing entry %q: %w", name, err))
 		}
+	}
+
+	// P1-3: Before persisting "moving_new" to the managed journal (which may reside
+	// on the root disk), fsync stage, backup, and workspace root directories so all
+	// workspace-disk backup entries are durable BEFORE the journal advances.
+	if err := syncDir(stageDir); err != nil {
+		return joinRollback(fmt.Errorf("sync stage dir before promote: %w", err))
+	}
+	if err := syncDir(backupDir); err != nil {
+		return joinRollback(fmt.Errorf("sync backup dir before promote: %w", err))
+	}
+	if err := syncDir(rootDir); err != nil {
+		return joinRollback(fmt.Errorf("sync workspace root before promote: %w", err))
 	}
 
 	// Phase 3: Move staged entries into workspace root.
 	rec.State = "moving_new"
 	if err := writeCommitJournal(stateDir, journalPath, rec); err != nil {
-		_ = rollbackCommit(rootDir, stateDir, journalPath, wsRoot, rec)
-		return err
+		return joinRollback(err)
 	}
 	for _, name := range newEntries {
 		if err := ctx.Err(); err != nil {
-			_ = rollbackCommit(rootDir, stateDir, journalPath, wsRoot, rec)
-			return err
+			return joinRollback(err)
 		}
 		if err := renameFn(wsRoot, rec.StageName+"/"+name, name); err != nil {
-			_ = rollbackCommit(rootDir, stateDir, journalPath, wsRoot, rec)
-			return fmt.Errorf("promote staged entry %q: %w", name, err)
+			return joinRollback(fmt.Errorf("promote staged entry %q: %w", name, err))
 		}
 	}
 
 	// Phase 4: Finalize ownership, sync workspace root, persist committed, then remove backup artifacts.
 	if doChown {
 		if err := os.Lchown(rootDir, uid, gid); err != nil {
-			_ = rollbackCommit(rootDir, stateDir, journalPath, wsRoot, rec)
-			return err
+			return joinRollback(err)
 		}
 	}
 	if err := syncDir(rootDir); err != nil {
-		_ = rollbackCommit(rootDir, stateDir, journalPath, wsRoot, rec)
-		return err
+		return joinRollback(err)
 	}
 	syncWorkspace()
 	rec.State = "committed"
@@ -439,16 +457,37 @@ func importWorkspaceDirWithOptions(ctx context.Context, rootDir string, in io.Re
 }
 
 func rollbackCommit(rootDir, stateDir, journalPath string, wsRoot *os.Root, rec importCommitRecord) error {
+	return rollbackCommitWithRename(rootDir, stateDir, journalPath, wsRoot, rec, func(r *os.Root, oldName, newName string) error {
+		return r.Rename(oldName, newName)
+	})
+}
+
+func rollbackCommitWithRename(rootDir, stateDir, journalPath string, wsRoot *os.Root, rec importCommitRecord, renameFn func(*os.Root, string, string) error) error {
 	// Step 1: Only if Phase 3 (moving_new) began, return any already-promoted new
 	// entries from rootDir back into StageName before restoring old entries.
+	// P1-3 cross-disk power-loss safety: for an overlapping name present in both
+	// OldEntries and NewEntries, ONLY revert root/name if BackupName/name positively
+	// exists; otherwise root/name may be the unmoved original old file and MUST be
+	// conservatively preserved!
 	if rec.State == "moving_new" {
+		oldSet := make(map[string]bool, len(rec.OldEntries))
+		for _, n := range rec.OldEntries {
+			oldSet[n] = true
+		}
+		_, stageDirErr := wsRoot.Lstat(rec.StageName)
+		stageDirExists := stageDirErr == nil
+		if stageDirErr != nil && !errors.Is(stageDirErr, os.ErrNotExist) {
+			return fmt.Errorf("stat stage dir during rollback: %w", stageDirErr)
+		}
 		for _, name := range rec.NewEntries {
-			_, stageErr := wsRoot.Lstat(rec.StageName + "/" + name)
-			if stageErr == nil {
-				continue
-			}
-			if !errors.Is(stageErr, os.ErrNotExist) {
-				return fmt.Errorf("stat staged entry %q during rollback: %w", name, stageErr)
+			if stageDirExists {
+				_, stageErr := wsRoot.Lstat(rec.StageName + "/" + name)
+				if stageErr == nil {
+					continue
+				}
+				if !errors.Is(stageErr, os.ErrNotExist) {
+					return fmt.Errorf("stat staged entry %q during rollback: %w", name, stageErr)
+				}
 			}
 			_, rootErr := wsRoot.Lstat(name)
 			if errors.Is(rootErr, os.ErrNotExist) {
@@ -457,8 +496,29 @@ func rollbackCommit(rootDir, stateDir, journalPath string, wsRoot *os.Root, rec 
 			if rootErr != nil {
 				return fmt.Errorf("stat root entry %q during rollback: %w", name, rootErr)
 			}
-			if err := wsRoot.Rename(name, rec.StageName+"/"+name); err != nil {
-				return fmt.Errorf("revert promoted entry %q during rollback: %w", name, err)
+			if oldSet[name] {
+				_, bakErr := wsRoot.Lstat(rec.BackupName + "/" + name)
+				if errors.Is(bakErr, os.ErrNotExist) {
+					// Ambiguous cross-disk power-loss state: no backup proof for
+					// overlapping name, so conservatively keep root/name intact!
+					continue
+				}
+				if bakErr != nil {
+					return fmt.Errorf("stat backup entry %q during rollback: %w", name, bakErr)
+				}
+			}
+			if stageDirExists {
+				if err := renameFn(wsRoot, name, rec.StageName+"/"+name); err != nil {
+					return fmt.Errorf("revert promoted entry %q during rollback: %w", name, err)
+				}
+			} else if !oldSet[name] {
+				// Strictly new-only entry when stageDir itself vanished across crash.
+				if err := makeTreeWritable(filepath.Join(rootDir, name)); err != nil {
+					return err
+				}
+				if err := wsRoot.RemoveAll(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return fmt.Errorf("remove new-only entry %q during rollback: %w", name, err)
+				}
 			}
 		}
 	}
@@ -471,7 +531,7 @@ func rollbackCommit(rootDir, stateDir, journalPath string, wsRoot *os.Root, rec 
 		if bakErr != nil {
 			return fmt.Errorf("stat backup entry %q during rollback: %w", name, bakErr)
 		}
-		if err := wsRoot.Rename(rec.BackupName+"/"+name, name); err != nil {
+		if err := renameFn(wsRoot, rec.BackupName+"/"+name, name); err != nil {
 			return fmt.Errorf("restore backup entry %q during rollback: %w", name, err)
 		}
 	}
@@ -512,9 +572,6 @@ func cleanupCommitArtifacts(rootDir, stateDir, journalPath string, wsRoot *os.Ro
 func syncDir(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
 		return err
 	}
 	syncErr := d.Sync()
@@ -525,9 +582,33 @@ func syncDir(dir string) error {
 	return closeErr
 }
 
+func syncTreeDirs(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			if err := syncTreeDirs(filepath.Join(dir, e.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	return syncDir(dir)
+}
+
 func writeCommitJournal(stateDir, journalPath string, rec importCommitRecord) error {
+	createdStateDir := false
+	if _, err := os.Stat(stateDir); errors.Is(err, os.ErrNotExist) {
+		createdStateDir = true
+	}
 	if err := os.MkdirAll(stateDir, 0700); err != nil {
 		return err
+	}
+	if createdStateDir {
+		if err := syncDir(filepath.Dir(filepath.Clean(stateDir))); err != nil {
+			return err
+		}
 	}
 	raw, err := json.Marshal(rec)
 	if err != nil {

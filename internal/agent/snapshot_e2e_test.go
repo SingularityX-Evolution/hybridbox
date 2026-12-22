@@ -766,6 +766,45 @@ func TestEndToEndLargeSnapshot6000ChunksPaginationAndReplay(t *testing.T) {
 	if got := restarted.journal.Sandboxes[restoreOp.SandboxID].RestoredFrom; got != snap1.SnapshotID {
 		t.Fatalf("journal RestoredFrom=%q want %q", got, snap1.SnapshotID)
 	}
+	// P2-5: Verify real control-plane restoreConfirmed(db, b) via stop -> start lifecycle cycle
+	// (lifecycle.go:437 rejects start with 409 unless restore-confirmed[WorkDiskID] == FromSnapshotID),
+	// plus verify restore pin released so DELETE snap1 succeeds!
+	findBox := func(id string) protocol.Sandbox {
+		t.Helper()
+		var list []protocol.Sandbox
+		if err := h.userClient.Do(ctx, http.MethodGet, "/v1/sandboxes", nil, &list, ""); err != nil {
+			t.Fatal(err)
+		}
+		for _, sb := range list {
+			if sb.ID == id {
+				return sb
+			}
+		}
+		t.Fatalf("sandbox %s not found in GET /v1/sandboxes", id)
+		return protocol.Sandbox{}
+	}
+	restoredBox := findBox(restoreOp.SandboxID)
+	var stopOp protocol.Operation
+	if err := h.userClient.Do(ctx, http.MethodPost, "/v1/sandboxes/"+restoreOp.SandboxID+"/actions", protocol.ActionRequest{
+		Action:           "stop",
+		ExpectedRevision: restoredBox.Revision,
+	}, &stopOp, "stop-big-dst-1"); err != nil {
+		t.Fatalf("stop restored sandbox failed: %v", err)
+	}
+	step(restarted)
+	restoredBox = findBox(restoreOp.SandboxID)
+	var startOp protocol.Operation
+	if err := h.userClient.Do(ctx, http.MethodPost, "/v1/sandboxes/"+restoreOp.SandboxID+"/actions", protocol.ActionRequest{
+		Action:           "start",
+		ExpectedRevision: restoredBox.Revision,
+	}, &startOp, "start-big-dst-1"); err != nil {
+		t.Fatalf("start after stop failed (restoreConfirmed must be true!): %v", err)
+	}
+	step(restarted)
+	restoredBox = findBox(restoreOp.SandboxID)
+	if restoredBox.Observed != "running" || restoredBox.Readiness != "ready" {
+		t.Fatalf("restarted restored sandbox not running/ready: %+v", restoredBox)
+	}
 	if deleted, err := h.userClient.DeleteSnapshot(ctx, snap1.SnapshotID); err != nil || deleted.State != protocol.SnapshotStateDeleting {
 		t.Fatalf("expected restore pin released after restoreConfirmed so DELETE snap1 succeeds, got %+v err=%v", deleted, err)
 	}
@@ -972,15 +1011,71 @@ func TestEndToEndRealFrameStreamGuestExportImport(t *testing.T) {
 	if got := a.journal.Sandboxes[dstOp.SandboxID].RestoredFrom; got != snap.SnapshotID {
 		t.Fatalf("guest-frame RestoredFrom=%q want %q", got, snap.SnapshotID)
 	}
+	// P2-5: Verify real control-plane restoreConfirmed(db, b) via stop -> start lifecycle cycle,
+	// plus verify restore pin released so DELETE snap succeeds!
+	findGuestBox := func(id string) protocol.Sandbox {
+		t.Helper()
+		var list []protocol.Sandbox
+		if err := h.userClient.Do(ctx, http.MethodGet, "/v1/sandboxes", nil, &list, ""); err != nil {
+			t.Fatal(err)
+		}
+		for _, sb := range list {
+			if sb.ID == id {
+				return sb
+			}
+		}
+		t.Fatalf("sandbox %s not found in GET /v1/sandboxes", id)
+		return protocol.Sandbox{}
+	}
+	guestBox := findGuestBox(dstOp.SandboxID)
+	var gStopOp protocol.Operation
+	if err := h.userClient.Do(ctx, http.MethodPost, "/v1/sandboxes/"+dstOp.SandboxID+"/actions", protocol.ActionRequest{
+		Action:           "stop",
+		ExpectedRevision: guestBox.Revision,
+	}, &gStopOp, "stop-guest-dst-1"); err != nil {
+		t.Fatalf("stop guest-frame restored sandbox failed: %v", err)
+	}
+	step()
+	guestBox = findGuestBox(dstOp.SandboxID)
+	var gStartOp protocol.Operation
+	if err := h.userClient.Do(ctx, http.MethodPost, "/v1/sandboxes/"+dstOp.SandboxID+"/actions", protocol.ActionRequest{
+		Action:           "start",
+		ExpectedRevision: guestBox.Revision,
+	}, &gStartOp, "start-guest-dst-1"); err != nil {
+		t.Fatalf("start guest-frame restored sandbox failed (restoreConfirmed must be true!): %v", err)
+	}
+	step()
+	guestBox = findGuestBox(dstOp.SandboxID)
+	if guestBox.Observed != "running" || guestBox.Readiness != "ready" {
+		t.Fatalf("restarted guest-frame sandbox not running/ready: %+v", guestBox)
+	}
 	if deleted, err := h.userClient.DeleteSnapshot(ctx, snap.SnapshotID); err != nil || deleted.State != protocol.SnapshotStateDeleting {
 		t.Fatalf("expected restore pin released after guest-frame restoreConfirmed, got %+v err=%v", deleted, err)
 	}
 }
 
+type heavyWarmPoolRuntime struct {
+	*workspaceMockRuntime
+	view protocol.WarmPoolStatus
+}
+
+func (r *heavyWarmPoolRuntime) ConfigureWarmPool(context.Context, []protocol.WarmPoolBucket, map[string]protocol.Environment) error {
+	return nil
+}
+func (r *heavyWarmPoolRuntime) ClaimWarmVM(context.Context, protocol.Sandbox) (protocol.RuntimeState, bool, error) {
+	return protocol.RuntimeState{}, false, nil
+}
+func (r *heavyWarmPoolRuntime) WarmPoolStatus(context.Context) protocol.WarmPoolStatus {
+	return r.view
+}
+
 func TestAgentRestartReplayByteBudgetAndLegacyOversizedMigration(t *testing.T) {
-	// P2-2: Verify restart replay migrates legacy >1 MiB inline snapshot results
-	// without breaking sync, and batches >100 results + many observations strictly
-	// within the encoded Report byte budget across multiple sync rounds.
+	// P2-1: Verify pre-send exact-wire-bytes Report budgeting handles:
+	// (a) legacy >1 MiB inline snapshot result migration on restart,
+	// (b) heavy WarmPool status + heavy Workload.Processes observations added AFTER configureM2,
+	// (c) continuous new results arriving during multi-round drain (no overflow starvation),
+	// (d) every single POST /v1/nodes/self/reports strictly <= reportPayloadBudgetBytes (< 1 MiB)
+	//     and ALL results + ALL observations drain completely!
 	ctx := context.Background()
 	tmp := t.TempDir()
 	pub, _, err := ed25519.GenerateKey(rand.Reader)
@@ -992,6 +1087,7 @@ func TestAgentRestartReplayByteBudgetAndLegacyOversizedMigration(t *testing.T) {
 	var maxReportBytes int
 	var reportBodies []int
 	receivedResults := map[string]protocol.OperationResult{}
+	receivedObs := map[string]protocol.Observation{}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/nodes/self/reports":
@@ -1016,6 +1112,9 @@ func TestAgentRestartReplayByteBudgetAndLegacyOversizedMigration(t *testing.T) {
 			}
 			for _, res := range rep.Results {
 				receivedResults[res.OperationID] = res
+			}
+			for _, obs := range rep.Observations {
+				receivedObs[obs.SandboxID] = obs
 			}
 			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
@@ -1088,17 +1187,33 @@ func TestAgentRestartReplayByteBudgetAndLegacyOversizedMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Simulate restart: load journal into fresh agent, populate a.pending + 400 observations,
-	// then run configureM2 (which migrates legacy record and applies byte-budget batching).
 	origBudget := reportPayloadBudgetBytes
-	reportPayloadBudgetBytes = 64 << 10 // tight 64 KiB budget to force multi-round byte-budgeted batches
+	reportPayloadBudgetBytes = 48 << 10 // tight 48 KiB budget to exercise WarmPool + heavy obs + continuous new results!
 	t.Cleanup(func() { reportPayloadBudgetBytes = origBudget })
 
 	loadedJ, err := loadJournal(jdir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rt := newWorkspaceMockRuntime(filepath.Join(tmp, "workspaces"))
+	// Substantial WarmPool status populated AFTER agent.go snapshots pending/observations!
+	buckets := make([]protocol.WarmPoolBucketStatus, 80)
+	for i := range buckets {
+		buckets[i] = protocol.WarmPoolBucketStatus{
+			WarmPoolBucket: protocol.WarmPoolBucket{
+				Environment: fmt.Sprintf("env-prod-image-%03d", i),
+				VCPU:        2,
+				MemoryMiB:   2048,
+				DiskGiB:     4,
+				Target:      4,
+			},
+			Ready:   3,
+			Warming: 1,
+		}
+	}
+	rt := &heavyWarmPoolRuntime{
+		workspaceMockRuntime: newWorkspaceMockRuntime(filepath.Join(tmp, "workspaces")),
+		view:                 protocol.WarmPoolStatus{Buckets: buckets},
+	}
 	a := &agent{
 		cfg:          Config{StateDir: tmp, RuntimeStateDir: filepath.Join(tmp, "rt"), Client: client.Config{URL: srv.URL, Project: "poc", NodeID: "node-replay"}},
 		control:      nodeClient,
@@ -1119,13 +1234,6 @@ func TestAgentRestartReplayByteBudgetAndLegacyOversizedMigration(t *testing.T) {
 			a.pending[opID] = *saved.Result
 		}
 	}
-	for i := 0; i < 400; i++ {
-		id := fmt.Sprintf("sbx-obs-%03d", i)
-		a.observations[id] = protocol.Observation{
-			SandboxID: id,
-			Runtime:   protocol.RuntimeState{ID: id, State: "running", Ready: true, BootID: "boot-obs"},
-		}
-	}
 	if err := a.configureM2(ctx); err != nil {
 		t.Fatalf("configureM2 failed on legacy oversized journal: %v", err)
 	}
@@ -1139,22 +1247,58 @@ func TestAgentRestartReplayByteBudgetAndLegacyOversizedMigration(t *testing.T) {
 	if mig == nil || mig.State != "failed" || mig.Error != "SnapshotResultMigrationRequired" || mig.Snapshot != nil {
 		t.Fatalf("legacy oversized result not migrated cleanly: %+v", mig)
 	}
-	if len(a.pending) >= 121 || a.pendingTotalCount() != 121 {
-		t.Fatalf("expected byte-budgeted split of 121 results, got active=%d total=%d", len(a.pending), a.pendingTotalCount())
+
+	// P2-1: Add 60 HEAVY observations with Workload.Processes AFTER configureM2!
+	for i := 0; i < 60; i++ {
+		id := fmt.Sprintf("sbx-heavy-obs-%03d", i)
+		procs := make([]protocol.ProcessObservation, 12)
+		for p := range procs {
+			procs[p] = protocol.ProcessObservation{
+				ID:       fmt.Sprintf("proc-%03d-%02d", i, p),
+				Revision: 1,
+				Status: protocol.ProcessStatus{
+					ID:        fmt.Sprintf("proc-%03d-%02d", i, p),
+					SandboxID: id,
+					Name:      fmt.Sprintf("worker-%02d", p),
+					PID:       1000 + p,
+					Desired:   "running",
+					State:     "running",
+					Reason:    strings.Repeat("d", 64),
+				},
+			}
+		}
+		a.observations[id] = protocol.Observation{
+			SandboxID: id,
+			Runtime:   protocol.RuntimeState{ID: id, State: "running", Ready: true, BootID: "boot-obs"},
+			Workload:  &protocol.WorkloadObservation{Processes: procs},
+		}
 	}
 
-	// Drain all 121 results via real sync() calls while asserting every report stays within budget!
+	// Drain all results + observations via real sync() calls while injecting 20 NEW results
+	// during the first 2 rounds (proving continuous arrivals never starve overflow!).
 	rounds := 0
-	for a.pendingTotalCount() > 0 && rounds < 20 {
+	for (a.pendingTotalCount() > 0 || a.observationsTotalCount() > 0) && rounds < 40 {
+		if rounds == 1 || rounds == 2 {
+			a.mu.Lock()
+			for k := 0; k < 10; k++ {
+				opID := fmt.Sprintf("op-cont-r%d-%02d", rounds, k)
+				a.pending[opID] = protocol.OperationResult{
+					OperationID: opID,
+					State:       "succeeded",
+					Runtime:     protocol.RuntimeState{ID: fmt.Sprintf("sbx-c-%d-%02d", rounds, k), State: "running", Ready: true, BootID: "boot-c"},
+				}
+			}
+			a.mu.Unlock()
+		}
 		if err := a.sync(ctx); err != nil {
 			t.Fatalf("sync round %d failed (must not 4xx on report size): %v", rounds, err)
 		}
 		rounds++
 	}
-	if a.pendingTotalCount() != 0 {
-		t.Fatalf("failed to drain all 121 results within %d rounds; remaining=%d", rounds, a.pendingTotalCount())
+	if a.pendingTotalCount() != 0 || a.observationsTotalCount() != 0 {
+		t.Fatalf("failed to drain within %d rounds; pending=%d obs=%d", rounds, a.pendingTotalCount(), a.observationsTotalCount())
 	}
-	if rounds < 3 {
+	if rounds < 4 {
 		t.Fatalf("expected multi-round byte-budgeted drain, completed in only %d rounds", rounds)
 	}
 	mu.Lock()
@@ -1162,8 +1306,11 @@ func TestAgentRestartReplayByteBudgetAndLegacyOversizedMigration(t *testing.T) {
 	if maxReportBytes > reportPayloadBudgetBytes {
 		t.Fatalf("report body %d exceeded byte budget %d (bodies=%v)", maxReportBytes, reportPayloadBudgetBytes, reportBodies)
 	}
-	if len(receivedResults) != 121 {
-		t.Fatalf("received %d distinct operation results want 121", len(receivedResults))
+	if len(receivedResults) != 141 {
+		t.Fatalf("received %d distinct operation results want 141 (121 initial + 20 continuous)", len(receivedResults))
+	}
+	if len(receivedObs) != 60 {
+		t.Fatalf("received %d distinct heavy observations want 60", len(receivedObs))
 	}
 	if got := receivedResults["op-legacy-oversized"]; got.State != "failed" || got.Error != "SnapshotResultMigrationRequired" {
 		t.Fatalf("migrated legacy result reported unexpectedly: %+v", got)

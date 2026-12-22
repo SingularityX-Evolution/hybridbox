@@ -66,3 +66,15 @@ func (c *Client) DeleteSnapshot(ctx context.Context, snapshotID string) (protoco
 	err := c.Do(ctx, http.MethodDelete, "/v1/snapshots/"+snapshotID, nil, &out, "")
 	return out, err
 }
+
+// WrapTransport wraps the client's underlying HTTP RoundTripper for pre-send request shaping.
+func (c *Client) WrapTransport(wrap func(http.RoundTripper) http.RoundTripper) {
+	if c == nil || c.http == nil || wrap == nil {
+		return
+	}
+	base := c.http.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	c.http.Transport = wrap(base)
+}

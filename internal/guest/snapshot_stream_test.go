@@ -639,3 +639,128 @@ func TestGuestStreamUnixEpochZeroModTimePreserved(t *testing.T) {
 		t.Fatal("epoch-zero canonical stream mismatch after round-trip")
 	}
 }
+
+func TestGuestCrossDiskPowerLossAndRollbackErrorJoining(t *testing.T) {
+	// P1-3: Cross-disk power loss where root journal advances to moving_new
+	// before workspace disk directory entries flush must conservatively preserve
+	// existing old root files, syncDir must propagate ENOENT, and import failures
+	// must join (never discard) rollback errors.
+	stateDir := t.TempDir()
+
+	// Case A: Root journal says moving_new, but neither backup/shared.txt nor stage/shared.txt
+	// made it to the workspace disk before power loss -> conservative recovery keeps old shared.txt!
+	t.Run("cross_disk_moving_new_without_backup_preserves_old_root", func(t *testing.T) {
+		dst := t.TempDir()
+		_ = os.MkdirAll(filepath.Join(dst, "common"), 0755)
+		_ = os.WriteFile(filepath.Join(dst, "common", "file.txt"), []byte("old-common"), 0644)
+		_ = os.WriteFile(filepath.Join(dst, "shared.txt"), []byte("old-shared"), 0644)
+		_ = os.WriteFile(filepath.Join(dst, "only-old.txt"), []byte("old-only"), 0644)
+		want := readTreeMap(t, dst)
+
+		stage := ".sbx-snapshot-stage-xdisk"
+		backup := ".sbx-snapshot-backup-xdisk"
+		_ = os.MkdirAll(filepath.Join(dst, stage), 0700)
+		_ = os.MkdirAll(filepath.Join(dst, backup), 0700)
+		_, jPath, err := resolveCommitJournalLocation(dst, stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := importCommitRecord{
+			State:      "moving_new",
+			StageName:  stage,
+			BackupName: backup,
+			OldEntries: []string{"common", "only-old.txt", "shared.txt"},
+			NewEntries: []string{"common", "only-new.txt", "shared.txt"},
+		}
+		if err := writeCommitJournal(stateDir, jPath, rec); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 2; i++ {
+			if err := recoverWorkspaceImportWithStateDir(dst, stateDir); err != nil {
+				t.Fatalf("recovery iter %d failed: %v", i, err)
+			}
+		}
+		if got := readTreeMap(t, dst); !equalMaps(got, want) {
+			t.Fatalf("cross-disk recovery damaged old tree: got=%v want=%v", got, want)
+		}
+	})
+
+	// Case B: Strictly-new file in root when stage dir vanished is removed while overlapping old file is preserved.
+	t.Run("cross_disk_moving_new_removes_strictly_new_preserves_overlapping_old", func(t *testing.T) {
+		dst := t.TempDir()
+		_ = os.WriteFile(filepath.Join(dst, "shared.txt"), []byte("old-shared"), 0644)
+		_ = os.WriteFile(filepath.Join(dst, "only-new.txt"), []byte("partial-new"), 0644)
+		_, jPath, err := resolveCommitJournalLocation(dst, stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := importCommitRecord{
+			State:      "moving_new",
+			StageName:  ".sbx-snapshot-stage-gone",
+			BackupName: ".sbx-snapshot-backup-gone",
+			OldEntries: []string{"shared.txt"},
+			NewEntries: []string{"shared.txt", "only-new.txt"},
+		}
+		if err := writeCommitJournal(stateDir, jPath, rec); err != nil {
+			t.Fatal(err)
+		}
+		if err := recoverWorkspaceImportWithStateDir(dst, stateDir); err != nil {
+			t.Fatalf("recovery failed: %v", err)
+		}
+		got := readTreeMap(t, dst)
+		want := map[string]string{"shared.txt": "old-shared"}
+		if !equalMaps(got, want) {
+			t.Fatalf("unexpected tree after cross-disk recovery: got=%v want=%v", got, want)
+		}
+	})
+
+	// Case C: syncDir must NOT swallow ENOENT or other errors.
+	t.Run("syncDir_propagates_enoent", func(t *testing.T) {
+		if err := syncDir(filepath.Join(t.TempDir(), "missing-dir")); err == nil {
+			t.Fatal("expected syncDir on missing directory to return error")
+		}
+	})
+
+	// Case D: Primary failure + rollback I/O failure MUST return errors.Join of BOTH errors.
+	t.Run("rollback_error_joined_with_primary_error", func(t *testing.T) {
+		src := t.TempDir()
+		_ = os.WriteFile(filepath.Join(src, "a.txt"), []byte("new-a"), 0644)
+		_ = os.WriteFile(filepath.Join(src, "b.txt"), []byte("new-b"), 0644)
+		var stream bytes.Buffer
+		if err := ExportWorkspaceDir(context.Background(), src, &stream); err != nil {
+			t.Fatal(err)
+		}
+
+		dst := t.TempDir()
+		_ = os.WriteFile(filepath.Join(dst, "a.txt"), []byte("old-a"), 0644)
+		_ = os.WriteFile(filepath.Join(dst, "old.txt"), []byte("old-only"), 0644)
+
+		primaryErr := errors.New("injected primary rename failure")
+		rollbackErr := errors.New("injected rollback io failure")
+		calls := 0
+		primaryTriggered := false
+		err := importWorkspaceDirWithOptions(context.Background(), dst, bytes.NewReader(stream.Bytes()), importStreamOptions{
+			stateDir: stateDir,
+			renameFn: func(wsRoot *os.Root, oldName, newName string) error {
+				calls++
+				if !primaryTriggered && calls == 4 {
+					primaryTriggered = true
+					return primaryErr
+				}
+				if primaryTriggered {
+					return rollbackErr
+				}
+				return wsRoot.Rename(oldName, newName)
+			},
+		})
+		if err == nil {
+			t.Fatal("expected combined error")
+		}
+		if !errors.Is(err, primaryErr) {
+			t.Fatalf("returned error missing primary error: %v", err)
+		}
+		if !errors.Is(err, rollbackErr) {
+			t.Fatalf("returned error discarded rollback error (must use errors.Join): %v", err)
+		}
+	})
+}
