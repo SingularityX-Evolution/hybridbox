@@ -5471,3 +5471,303 @@ func TestSnapshotR6AttemptOwnershipAndIdempotentSettlement(t *testing.T) {
 		t.Fatalf("case 3 expected s3 ready with 2 chunks, got %+v", got)
 	}
 }
+
+func TestSnapshotSettlementStatusEndpointAuthAndLifecycle(t *testing.T) {
+	// P1-1: Verify GET /v1/snapshot-objects/settlements/{opID}?attempt_id=...
+	// enforces node mTLS + node ownership, reports active/superseded/settled/cancelled,
+	// and authoritatively answers settled commit & fail across +15m clock advance
+	// (>10m ticket TTL) and a real control-plane restart (empty in-memory sessions)!
+	f, mgr := newSnapshotFixture(t, "operator", 20, 4096)
+	var nowMu sync.Mutex
+	curNow := time.Now().UTC().Truncate(time.Second)
+	setClock := func() {
+		f.s.now = func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return curNow
+		}
+	}
+	setClock()
+
+	n1, nodeClient1 := f.readyNode()
+	_, nodeClient2 := f.readyNode()
+	box := f.create(n1, "r7-box", f.alice, "r7-box-1")
+	st, raw := f.request(nodeClient1, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
+		Results: []protocol.OperationResult{{
+			OperationID: box.ID,
+			State:       "succeeded",
+			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-r7"},
+		}},
+	})
+	decode[map[string]bool](t, st, raw, 200)
+
+	// (1) Create snapshot 1 -> open A, verify active -> open B, verify A superseded & B active ->
+	// commit B -> advance clock +15m (>10m session TTL) & restart Server -> old session 403,
+	// settlement status endpoint STILL returns settled:true, terminal:true, state:"succeeded"!
+	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+box.SandboxID+"/snapshots", "r7-snap-commit", protocol.SnapshotCreateRequest{Name: "r7-commit"})
+	s1 := decode[snapshotCreateResponse](t, st, raw, 202)
+	_, open1A, _, sess1A := openAttemptViaNode(t, f, nodeClient1, s1.Operation.ID)
+
+	// Auth checks: user bearer token -> 403; wrong node -> 403; invalid IDs -> 400.
+	st, _ = f.request(f.client, f.alice, "GET", "/v1/snapshot-objects/settlements/"+s1.Operation.ID+"?attempt_id="+open1A.AttemptID, "", nil)
+	if st != http.StatusForbidden {
+		t.Fatalf("expected 403 for user bearer token on settlement status, got %d", st)
+	}
+	st, _ = f.request(nodeClient2, "", "GET", "/v1/snapshot-objects/settlements/"+s1.Operation.ID+"?attempt_id="+open1A.AttemptID, "", nil)
+	if st != http.StatusForbidden {
+		t.Fatalf("expected 403 for wrong node on settlement status, got %d", st)
+	}
+	st, _ = f.request(nodeClient1, "", "GET", "/v1/snapshot-objects/settlements/"+s1.Operation.ID+"?attempt_id=bad!id", "", nil)
+	if st != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid attempt_id, got %d", st)
+	}
+
+	// Active A:
+	st, raw = f.request(nodeClient1, "", "GET", "/v1/snapshot-objects/settlements/"+s1.Operation.ID+"?attempt_id="+open1A.AttemptID, "", nil)
+	gotA := decode[snapshotSettlementStatusResponse](t, st, raw, 200)
+	if !gotA.Active || gotA.Terminal || gotA.Settled || gotA.Superseded {
+		t.Fatalf("expected active status for A, got %+v", gotA)
+	}
+
+	// Open B -> A superseded, B active:
+	_, open1B, _, sess1B := openAttemptViaNode(t, f, nodeClient1, s1.Operation.ID)
+	st, raw = f.request(nodeClient1, "", "GET", "/v1/snapshot-objects/settlements/"+s1.Operation.ID+"?attempt_id="+open1A.AttemptID, "", nil)
+	gotASup := decode[snapshotSettlementStatusResponse](t, st, raw, 200)
+	if !gotASup.Superseded || !gotASup.Terminal || gotASup.Active {
+		t.Fatalf("expected superseded+terminal for A, got %+v", gotASup)
+	}
+	st, raw = f.request(nodeClient1, "", "GET", "/v1/snapshot-objects/settlements/"+s1.Operation.ID+"?attempt_id="+open1B.AttemptID, "", nil)
+	gotBAct := decode[snapshotSettlementStatusResponse](t, st, raw, 200)
+	if !gotBAct.Active || gotBAct.Terminal || gotBAct.Settled || gotBAct.Superseded {
+		t.Fatalf("expected active for B, got %+v", gotBAct)
+	}
+
+	// Commit B cleanly:
+	mBytes1, res1 := buildValidManifestBytes(t, f, s1.Operation.ID, 0, nil)
+	p1 := filepath.Join(f.cfg.SnapshotStoreLocalDir, filepath.FromSlash(open1B.ManifestKey))
+	_ = os.MkdirAll(filepath.Dir(p1), 0700)
+	_ = os.WriteFile(p1, mBytes1, 0600)
+	if rSt, rRaw := doSessionPutWithClient(t, nodeClient1, sess1B, map[string]any{
+		"action":          "register_chunks",
+		"attempt_id":      open1B.AttemptID,
+		"manifest_sha256": res1.ManifestSHA256,
+		"page":            0,
+		"total_chunks":    0,
+		"chunks":          []protocol.SnapshotChunkRef{},
+	}); rSt != 200 {
+		t.Fatalf("register B page 0: %d %s", rSt, string(rRaw))
+	}
+	if cSt, cRaw := doSessionPutWithClient(t, nodeClient1, sess1B, map[string]any{
+		"action":     "commit",
+		"attempt_id": open1B.AttemptID,
+		"snapshot":   res1,
+	}); cSt != 200 {
+		t.Fatalf("commit B: %d %s", cSt, string(cRaw))
+	}
+
+	// (2) Create snapshot 2 -> settle fail with "DiskFull":
+	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+box.SandboxID+"/snapshots", "r7-snap-fail", protocol.SnapshotCreateRequest{Name: "r7-fail"})
+	s2 := decode[snapshotCreateResponse](t, st, raw, 202)
+	_, open2, _, sess2 := openAttemptViaNode(t, f, nodeClient1, s2.Operation.ID)
+	if fSt, fRaw := doSessionPutWithClient(t, nodeClient1, sess2, map[string]any{
+		"action":     "fail",
+		"attempt_id": open2.AttemptID,
+		"reason":     "DiskFull",
+	}); fSt != 200 {
+		t.Fatalf("fail s2: %d %s", fSt, string(fRaw))
+	}
+
+	// (3) Create snapshot 3 -> open attempt -> cancel operation:
+	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+box.SandboxID+"/snapshots", "r7-snap-cancel", protocol.SnapshotCreateRequest{Name: "r7-cancel"})
+	s3 := decode[snapshotCreateResponse](t, st, raw, 202)
+	_, open3, _, _ := openAttemptViaNode(t, f, nodeClient1, s3.Operation.ID)
+	f.s.mu.Lock()
+	if err := f.s.tx(func(tx *storeTx) error {
+		qop, err := get[queuedOperation](tx, "operation", s3.Operation.ID)
+		if err != nil {
+			return err
+		}
+		qop.State = "cancelled"
+		qop.Error = "cancelled by test"
+		if err := put(tx, "operation", qop.ID, qop); err != nil {
+			return err
+		}
+		return mgr.CancelOperation(tx, s3.Operation)
+	}); err != nil {
+		f.s.mu.Unlock()
+		t.Fatalf("cancel s3: %v", err)
+	}
+	f.s.mu.Unlock()
+
+	// Advance clock +15 minutes (well past 10m ticket expiry!) AND verify old session returns 403!
+	nowMu.Lock()
+	curNow = curNow.Add(15 * time.Minute)
+	nowMu.Unlock()
+	if expSt, _ := doSessionPutWithClient(t, nodeClient1, sess1A, map[string]any{"action": "fail", "attempt_id": open1A.AttemptID, "reason": "late"}); expSt != http.StatusForbidden {
+		t.Fatalf("expected 403 on expired session URL after +15m, got %d", expSt)
+	}
+
+	// Restart control plane completely (empty in-memory sessions!) with clock still +15m:
+	f.http.Close()
+	if err := f.s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.start()
+	setClock()
+
+	// Verify settled commit (s1), settled fail (s2), and cancelled (s3) ALL resolve authoritatively!
+	st, raw = f.request(nodeClient1, "", "GET", "/v1/snapshot-objects/settlements/"+s1.Operation.ID+"?attempt_id="+open1B.AttemptID, "", nil)
+	post1 := decode[snapshotSettlementStatusResponse](t, st, raw, 200)
+	if !post1.Settled || !post1.Terminal || post1.Active || post1.State != "succeeded" {
+		t.Fatalf("post-restart s1 expected settled/terminal/succeeded, got %+v", post1)
+	}
+	st, raw = f.request(nodeClient1, "", "GET", "/v1/snapshot-objects/settlements/"+s2.Operation.ID+"?attempt_id="+open2.AttemptID, "", nil)
+	post2 := decode[snapshotSettlementStatusResponse](t, st, raw, 200)
+	if !post2.Settled || !post2.Terminal || post2.Active || post2.State != "failed" || post2.Reason != "DiskFull" {
+		t.Fatalf("post-restart s2 expected settled/terminal/failed/DiskFull, got %+v", post2)
+	}
+	st, raw = f.request(nodeClient1, "", "GET", "/v1/snapshot-objects/settlements/"+s3.Operation.ID+"?attempt_id="+open3.AttemptID, "", nil)
+	post3 := decode[snapshotSettlementStatusResponse](t, st, raw, 200)
+	if !post3.Terminal || post3.Active {
+		t.Fatalf("post-restart s3 expected terminal/!active, got %+v", post3)
+	}
+}
+
+func TestSnapshotR7StaleRunningAndUnknownHeartbeatsIgnoredAfterAttemptOpen(t *testing.T) {
+	// P2-2: Once AttemptCount > 0 (active attempt B open), stale unattributed
+	// "running" and "unknown" heartbeats MUST be silently ignored: op.UpdatedAt,
+	// op.State, op.Error, audit count, and active byte reservation remain untouched,
+	// and B settles cleanly to ready with exactly 1 terminal audit!
+	f, mgr := newSnapshotFixture(t, "operator", 20, 4096)
+	var nowMu sync.Mutex
+	curNow := time.Now().UTC().Truncate(time.Second)
+	f.s.now = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	n, nodeClient := f.readyNode()
+	box := f.create(n, "r7-p22", f.alice, "r7-p22-box")
+	st, raw := f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
+		Results: []protocol.OperationResult{{
+			OperationID: box.ID,
+			State:       "succeeded",
+			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-p22"},
+		}},
+	})
+	decode[map[string]bool](t, st, raw, 200)
+
+	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+box.SandboxID+"/snapshots", "r7-p22-snap", protocol.SnapshotCreateRequest{Name: "r7-p22-snap"})
+	sc := decode[snapshotCreateResponse](t, st, raw, 202)
+	_, _, _, _ = openAttemptViaNode(t, f, nodeClient, sc.Operation.ID)          // Attempt A
+	_, openB, _, sessB := openAttemptViaNode(t, f, nodeClient, sc.Operation.ID) // Attempt B
+
+	// Presign a 128-byte chunk on B so an active candidate reservation exists.
+	prefix, _ := mgr.chunkKeyPrefix(f.cfg.Project)
+	digest := strings.Repeat("c", 64)
+	chunk := protocol.SnapshotChunkRef{ChunkKey: prefix + digest, CipherSHA256: digest, PlainSHA256: strings.Repeat("d", 64), SizeBytes: 128}
+	if pSt, pRaw := doSessionPutWithClient(t, nodeClient, sessB, map[string]any{
+		"action":     "presign",
+		"attempt_id": openB.AttemptID,
+		"presign":    []map[string]any{{"chunk_key": chunk.ChunkKey, "size_bytes": int64(128)}},
+	}); pSt != 200 {
+		t.Fatalf("presign B: %d %s", pSt, string(pRaw))
+	}
+
+	st, raw = f.request(f.client, f.alice, "GET", "/v1/operations/"+sc.Operation.ID, "", nil)
+	opBefore := decode[protocol.Operation](t, st, raw, 200)
+	var auditBefore int
+	_ = f.s.store.db.QueryRow("SELECT COUNT(*) FROM audit WHERE target=$1", sc.Operation.ID).Scan(&auditBefore)
+	candKey := candidateKey(sc.Operation.ID, openB.AttemptID, chunk.ChunkKey)
+	candBefore, err := get[candidateObject](f.s.store.db, kindSnapshotCandidate, candKey)
+	if err != nil || candBefore.SizeBytes != 128 || candBefore.Superseded {
+		t.Fatalf("expected 128-byte candidate reservation before stale heartbeats, got cand=%+v err=%v", candBefore, err)
+	}
+
+	// Advance clock so any op.UpdatedAt mutation is detectable, then send stale
+	// unattributed "running" AND "unknown" heartbeats!
+	nowMu.Lock()
+	curNow = curNow.Add(5 * time.Second)
+	nowMu.Unlock()
+	for _, stale := range []protocol.OperationResult{
+		{
+			OperationID: sc.Operation.ID,
+			State:       "running",
+			Error:       "StaleRunningFromA",
+			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-p22"},
+		},
+		{
+			OperationID: sc.Operation.ID,
+			State:       "unknown",
+			Error:       "StaleUnknownFromA",
+			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-p22"},
+		},
+	} {
+		st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
+			Results: []protocol.OperationResult{stale},
+		})
+		decode[map[string]bool](t, st, raw, 200)
+
+		st, raw = f.request(f.client, f.alice, "GET", "/v1/operations/"+sc.Operation.ID, "", nil)
+		opAfter := decode[protocol.Operation](t, st, raw, 200)
+		if !opAfter.UpdatedAt.Equal(opBefore.UpdatedAt) || opAfter.State != opBefore.State || opAfter.Error != opBefore.Error {
+			t.Fatalf("stale %q heartbeat mutated op: before=%+v after=%+v", stale.State, opBefore, opAfter)
+		}
+		var auditAfter int
+		_ = f.s.store.db.QueryRow("SELECT COUNT(*) FROM audit WHERE target=$1", sc.Operation.ID).Scan(&auditAfter)
+		if auditAfter != auditBefore {
+			t.Fatalf("stale %q heartbeat wrote audit: before=%d after=%d", stale.State, auditBefore, auditAfter)
+		}
+		candAfter, rerr := get[candidateObject](f.s.store.db, kindSnapshotCandidate, candKey)
+		if rerr != nil || candAfter.SizeBytes != 128 || candAfter.Superseded {
+			t.Fatalf("stale %q heartbeat altered candidate reservation: got %+v err=%v", stale.State, candAfter, rerr)
+		}
+	}
+
+	// Now B uploads manifest, registers page 0, and commits cleanly -> ready!
+	mBytes, resB := buildValidManifestBytes(t, f, sc.Operation.ID, 128, []protocol.SnapshotChunkRef{chunk})
+	p := filepath.Join(f.cfg.SnapshotStoreLocalDir, filepath.FromSlash(openB.ManifestKey))
+	_ = os.MkdirAll(filepath.Dir(p), 0700)
+	_ = os.WriteFile(p, mBytes, 0600)
+	if rSt, rRaw := doSessionPutWithClient(t, nodeClient, sessB, map[string]any{
+		"action":          "register_chunks",
+		"attempt_id":      openB.AttemptID,
+		"manifest_sha256": resB.ManifestSHA256,
+		"page":            0,
+		"total_chunks":    1,
+		"chunks":          []protocol.SnapshotChunkRef{chunk},
+	}); rSt != 200 {
+		t.Fatalf("register B page 0: %d %s", rSt, string(rRaw))
+	}
+	if cSt, cRaw := doSessionPutWithClient(t, nodeClient, sessB, map[string]any{
+		"action":     "commit",
+		"attempt_id": openB.AttemptID,
+		"snapshot":   resB,
+	}); cSt != 200 {
+		t.Fatalf("commit B: %d %s", cSt, string(cRaw))
+	}
+	st, raw = f.request(f.client, f.alice, "GET", "/v1/snapshots/"+sc.SnapshotID, "", nil)
+	if got := decode[protocol.Snapshot](t, st, raw, 200); got.State != protocol.SnapshotStateReady || got.ChunkCount != 1 {
+		t.Fatalf("expected B ready with 1 chunk, got %+v", got)
+	}
+	var succAudits int
+	_ = f.s.store.db.QueryRow("SELECT COUNT(*) FROM audit WHERE action='operation.succeeded' AND target=$1", sc.Operation.ID).Scan(&succAudits)
+	if succAudits != 1 {
+		t.Fatalf("expected exactly 1 operation.succeeded audit, got %d", succAudits)
+	}
+}
+
+func doSessionPutWithClient(t *testing.T, c *http.Client, sessionURL string, payload map[string]any) (int, []byte) {
+	t.Helper()
+	b, _ := json.Marshal(payload)
+	req, _ := http.NewRequest(http.MethodPut, sessionURL, bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatalf("PUT %s: %v", sessionURL, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, raw
+}

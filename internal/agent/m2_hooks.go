@@ -82,6 +82,7 @@ func (a *agent) configureM2(ctx context.Context) error {
 
 func (a *agent) reportM2(ctx context.Context, status *protocol.NodeStatus) {
 	a.installReportBudgetTransport()
+	a.reconcilePendingSettlementsOnSync(ctx)
 	if status == nil {
 		return
 	}
@@ -141,6 +142,18 @@ func (a *agent) exportSnapshot(ctx context.Context, rt protocol.Runtime, c proto
 		}
 		a.mu.Unlock()
 		return nil
+	}
+	var persistErr *snapshotSettlementPersistenceError
+	if errors.As(err, &persistErr) {
+		// Pending settlement file read/write/sync/delete failed (P2-1): clear any
+		// transient "running" entry without freezing a false local terminal result
+		// and propagate the storage error so callers/reconcile do not silently drop it.
+		a.mu.Lock()
+		if cur, ok := a.pending[c.Operation.ID]; ok && cur.State == "running" {
+			delete(a.pending, c.Operation.ID)
+		}
+		a.mu.Unlock()
+		return err
 	}
 	var settledFail *snapshotSettledFailureError
 	if errors.As(err, &settledFail) {

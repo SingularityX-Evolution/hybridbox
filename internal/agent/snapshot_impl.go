@@ -61,6 +61,22 @@ func (e *snapshotSettledFailureError) Error() string {
 	return "SnapshotCreateFailed"
 }
 
+// snapshotSettlementPersistenceError wraps local pending-settlement file
+// load/write/rename/delete/sync errors so callers never swallow I/O or
+// corruption errors and never falsely claim cross-restart retryability (P2-1).
+type snapshotSettlementPersistenceError struct {
+	Op  string
+	Err error
+}
+
+func (e *snapshotSettlementPersistenceError) Error() string {
+	return fmt.Sprintf("pending snapshot settlement %s failed: %v", e.Op, e.Err)
+}
+
+func (e *snapshotSettlementPersistenceError) Unwrap() error {
+	return e.Err
+}
+
 type transferHTTPStatusError struct {
 	StatusCode int
 	Code       string
@@ -74,23 +90,47 @@ func (e *transferHTTPStatusError) Error() string {
 	return fmt.Sprintf("snapshot transfer rejected with status %d", e.StatusCode)
 }
 
-func isRetryableSettlementErr(ctx context.Context, err error) bool {
+func isRetryableOpenErr(ctx context.Context, err error) bool {
 	if err == nil || errors.Is(err, errSnapshotAttemptSuperseded) || ctx.Err() != nil {
 		return false
 	}
 	var httpErr *transferHTTPStatusError
 	if errors.As(err, &httpErr) {
-		return httpErr.StatusCode >= 500 || httpErr.StatusCode == http.StatusTooManyRequests || httpErr.StatusCode == http.StatusRequestTimeout
+		return httpErr.StatusCode == http.StatusForbidden ||
+			httpErr.StatusCode >= 500 ||
+			httpErr.StatusCode == http.StatusTooManyRequests ||
+			httpErr.StatusCode == http.StatusRequestTimeout
 	}
 	return true
+}
+
+func stripURLsFromText(s string) string {
+	for {
+		idx := strings.Index(s, "https://")
+		if hIdx := strings.Index(s, "http://"); hIdx >= 0 && (idx < 0 || hIdx < idx) {
+			idx = hIdx
+		}
+		if idx < 0 {
+			break
+		}
+		end := idx
+		for end < len(s) && s[end] != ' ' && s[end] != '\t' && s[end] != '\n' && s[end] != '\r' && s[end] != '"' && s[end] != '\'' {
+			end++
+		}
+		s = s[:idx] + "<redacted-url>" + s[end:]
+	}
+	return s
 }
 
 func sanitizeSnapshotFailureReason(err error) string {
 	if err == nil {
 		return "SnapshotCreateFailed"
 	}
-	raw := strings.TrimSpace(err.Error())
-	if idx := strings.Index(raw, "?"); idx >= 0 && (strings.Contains(raw[:idx], "http://") || strings.Contains(raw[:idx], "https://")) {
+	raw := stripURLsFromText(strings.TrimSpace(err.Error()))
+	if idx := strings.Index(raw, "?tok="); idx >= 0 {
+		raw = strings.TrimSpace(raw[:idx])
+	}
+	if idx := strings.Index(raw, "?sig="); idx >= 0 {
 		raw = strings.TrimSpace(raw[:idx])
 	}
 	var b strings.Builder
@@ -113,28 +153,98 @@ func sanitizeSnapshotFailureReason(err error) string {
 
 const pendingSettlementFile = "snapshot-pending-settlements.json"
 
+// pendingSnapshotSettlement stores ONLY ticketless settlement intent on disk.
+// Transfer URLs and session tokens are strictly memory-only and NEVER persisted (P1-1).
 type pendingSnapshotSettlement struct {
 	OperationID string                            `json:"operation_id"`
+	SnapshotID  string                            `json:"snapshot_id,omitempty"`
 	AttemptID   string                            `json:"attempt_id"`
 	Action      string                            `json:"action"` // "commit" or "fail"
 	Reason      string                            `json:"reason,omitempty"`
 	Snapshot    *protocol.SnapshotOperationResult `json:"snapshot,omitempty"`
-	SessionURL  string                            `json:"session_url,omitempty"`
 }
 
-var pendingSettlementMu sync.Mutex
+var (
+	pendingSettlementMu sync.Mutex
 
-func loadPendingSettlementsMap(dir string) map[string]pendingSnapshotSettlement {
+	// Test hooks for deterministic fault injection and temp-file content inspection.
+	pendingSettlementRename  = os.Rename
+	pendingSettlementRemove  = os.Remove
+	pendingSettlementSyncDir = syncSettlementDir
+	onPendingSettlementWrite func(tmpPath string, raw []byte)
+)
+
+func syncSettlementDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
+// loadPendingSettlementsMapStrict loads pending settlements strictly:
+// ONLY os.ErrNotExist returns an empty map. Unreadable files, corrupt JSON,
+// JSON null, non-object payloads, or invalid entries return an error without
+// modifying the file on disk (P2-1). Legacy files containing a "session_url"
+// field are flagged with needsMigration=true and loaded without any URL (P1-1).
+func loadPendingSettlementsMapStrict(dir string) (map[string]pendingSnapshotSettlement, bool, error) {
 	out := map[string]pendingSnapshotSettlement{}
 	if dir == "" {
-		return out
+		return out, false, nil
 	}
 	raw, err := os.ReadFile(filepath.Join(dir, pendingSettlementFile))
 	if err != nil {
-		return out
+		if errors.Is(err, os.ErrNotExist) {
+			return out, false, nil
+		}
+		return nil, false, fmt.Errorf("read pending snapshot settlements: %w", err)
 	}
-	_ = json.Unmarshal(raw, &out)
-	return out
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || trimmed[0] != '{' {
+		return nil, false, errors.New("corrupt pending snapshot settlements: expected JSON object")
+	}
+	var rawEntries map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &rawEntries); err != nil {
+		return nil, false, fmt.Errorf("decode pending snapshot settlements: %w", err)
+	}
+	if rawEntries == nil {
+		return nil, false, errors.New("corrupt pending snapshot settlements: null map")
+	}
+	needsMigration := false
+	for key, entryRaw := range rawEntries {
+		entryTrim := bytes.TrimSpace(entryRaw)
+		if len(entryTrim) == 0 || bytes.Equal(entryTrim, []byte("null")) || entryTrim[0] != '{' {
+			return nil, false, fmt.Errorf("corrupt pending snapshot settlement entry %q", key)
+		}
+		var fieldMap map[string]json.RawMessage
+		if err := json.Unmarshal(entryTrim, &fieldMap); err != nil {
+			return nil, false, fmt.Errorf("decode pending snapshot settlement entry %q: %w", key, err)
+		}
+		if _, hasLegacyURL := fieldMap["session_url"]; hasLegacyURL {
+			needsMigration = true
+		}
+		var rec pendingSnapshotSettlement
+		if err := json.Unmarshal(entryTrim, &rec); err != nil {
+			return nil, false, fmt.Errorf("decode pending snapshot settlement %q: %w", key, err)
+		}
+		if rec.OperationID == "" || rec.OperationID != key || rec.AttemptID == "" || (rec.Action != "commit" && rec.Action != "fail") {
+			return nil, false, fmt.Errorf("invalid pending snapshot settlement entry %q", key)
+		}
+		if rec.Action == "fail" && rec.Reason != "" {
+			cleaned := sanitizeSnapshotFailureReason(errors.New(rec.Reason))
+			if cleaned != rec.Reason {
+				rec.Reason = cleaned
+				needsMigration = true
+			}
+		}
+		out[key] = rec
+	}
+	return out, needsMigration, nil
 }
 
 func savePendingSettlementsMap(dir string, m map[string]pendingSnapshotSettlement) error {
@@ -146,11 +256,14 @@ func savePendingSettlementsMap(dir string, m map[string]pendingSnapshotSettlemen
 	}
 	target := filepath.Join(dir, pendingSettlementFile)
 	if len(m) == 0 {
-		err := os.Remove(target)
+		err := pendingSettlementRemove(target)
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		return pendingSettlementSyncDir(dir)
 	}
 	raw, err := json.Marshal(m)
 	if err != nil {
@@ -161,6 +274,9 @@ func savePendingSettlementsMap(dir string, m map[string]pendingSnapshotSettlemen
 		return err
 	}
 	tmpPath := tmp.Name()
+	if onPendingSettlementWrite != nil {
+		onPendingSettlementWrite(tmpPath, raw)
+	}
 	if _, err := tmp.Write(raw); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
@@ -179,60 +295,135 @@ func savePendingSettlementsMap(dir string, m map[string]pendingSnapshotSettlemen
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	return os.Rename(tmpPath, target)
+	if err := pendingSettlementRename(tmpPath, target); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return pendingSettlementSyncDir(dir)
 }
 
 func putPendingSnapshotSettlement(dir string, rec pendingSnapshotSettlement) error {
+	if rec.OperationID == "" || rec.AttemptID == "" || (rec.Action != "commit" && rec.Action != "fail") {
+		return errors.New("invalid pending snapshot settlement record")
+	}
+	if rec.Action == "fail" && rec.Reason != "" {
+		rec.Reason = sanitizeSnapshotFailureReason(errors.New(rec.Reason))
+	}
 	pendingSettlementMu.Lock()
 	defer pendingSettlementMu.Unlock()
-	m := loadPendingSettlementsMap(dir)
+	m, _, err := loadPendingSettlementsMapStrict(dir)
+	if err != nil {
+		return err
+	}
 	m[rec.OperationID] = rec
 	return savePendingSettlementsMap(dir, m)
 }
 
-func getPendingSnapshotSettlement(dir, opID string) (pendingSnapshotSettlement, bool) {
+func getPendingSnapshotSettlement(dir, opID string) (pendingSnapshotSettlement, bool, error) {
 	pendingSettlementMu.Lock()
 	defer pendingSettlementMu.Unlock()
-	m := loadPendingSettlementsMap(dir)
+	m, _, err := loadPendingSettlementsMapStrict(dir)
+	if err != nil {
+		return pendingSnapshotSettlement{}, false, err
+	}
 	rec, ok := m[opID]
-	return rec, ok
+	return rec, ok, nil
 }
 
-func deletePendingSnapshotSettlement(dir, opID, attemptID string) {
+func deletePendingSnapshotSettlement(dir, opID, attemptID string) error {
 	pendingSettlementMu.Lock()
 	defer pendingSettlementMu.Unlock()
-	m := loadPendingSettlementsMap(dir)
+	m, _, err := loadPendingSettlementsMapStrict(dir)
+	if err != nil {
+		return err
+	}
 	if cur, ok := m[opID]; ok && (attemptID == "" || cur.AttemptID == attemptID) {
 		delete(m, opID)
-		_ = savePendingSettlementsMap(dir, m)
+		return savePendingSettlementsMap(dir, m)
 	}
+	return nil
 }
 
-func (a *agent) flushPendingSnapshotSettlements(ctx context.Context) {
-	if a.journalDir == "" || a.cfg.Client.URL == "" {
+type nodeSettlementStatusResponse struct {
+	OperationID string `json:"operation_id"`
+	AttemptID   string `json:"attempt_id"`
+	Settled     bool   `json:"settled"`
+	Superseded  bool   `json:"superseded"`
+	Terminal    bool   `json:"terminal"`
+	Active      bool   `json:"active"`
+	State       string `json:"state"`
+	Reason      string `json:"reason"`
+}
+
+func (a *agent) reconcilePendingSettlementsOnSync(ctx context.Context) {
+	if a == nil || a.journalDir == "" || a.control == nil {
 		return
+	}
+	if _, err := os.Stat(filepath.Join(a.journalDir, pendingSettlementFile)); errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	_ = a.flushPendingSnapshotSettlements(ctx)
+}
+
+// flushPendingSnapshotSettlements migrates any legacy session_url fields off
+// disk and reconciles persisted ticketless pending settlements against the
+// control plane's node-authenticated settlement status endpoint (P1-1, P2-1).
+// Already settled, superseded, cancelled, or expired items are cleared without
+// waiting for command re-dispatch; active items are kept for the next poll's
+// fresh in-memory session ticket.
+func (a *agent) flushPendingSnapshotSettlements(ctx context.Context) error {
+	if a.journalDir == "" {
+		return nil
 	}
 	pendingSettlementMu.Lock()
-	snapMap := loadPendingSettlementsMap(a.journalDir)
+	snapMap, needsMigration, err := loadPendingSettlementsMapStrict(a.journalDir)
+	if err == nil && needsMigration {
+		err = savePendingSettlementsMap(a.journalDir, snapMap)
+	}
 	pendingSettlementMu.Unlock()
-	if len(snapMap) == 0 {
-		return
-	}
-	tx, err := newTransferTransport(a.cfg.Client)
 	if err != nil {
-		return
+		return err
 	}
-	defer tx.close()
-	for _, rec := range snapMap {
-		if rec.SessionURL == "" {
+	if len(snapMap) == 0 || a.control == nil {
+		return nil
+	}
+	opIDs := make([]string, 0, len(snapMap))
+	for opID := range snapMap {
+		opIDs = append(opIDs, opID)
+	}
+	slices.Sort(opIDs)
+
+	var errs []error
+	for _, opID := range opIDs {
+		rec := snapMap[opID]
+		reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		var status nodeSettlementStatusResponse
+		qPath := fmt.Sprintf("%ssettlements/%s?attempt_id=%s", snapshotObjectPathPref, url.PathEscape(rec.OperationID), url.QueryEscape(rec.AttemptID))
+		callErr := a.control.Do(reqCtx, http.MethodGet, qPath, nil, &status, "")
+		cancel()
+		if callErr != nil {
+			errs = append(errs, fmt.Errorf("check settlement status for %s: %w", rec.OperationID, callErr))
 			continue
 		}
-		_, _, _ = submitPendingSettlement(ctx, a.journalDir, tx, rec.SessionURL, rec, false)
+		if status.OperationID != rec.OperationID || status.AttemptID != rec.AttemptID {
+			errs = append(errs, fmt.Errorf("invalid settlement status response for %s", rec.OperationID))
+			continue
+		}
+		if status.Terminal || status.Settled || status.Superseded {
+			if derr := deletePendingSnapshotSettlement(a.journalDir, rec.OperationID, rec.AttemptID); derr != nil {
+				errs = append(errs, fmt.Errorf("delete settled pending record %s: %w", rec.OperationID, derr))
+			}
+			continue
+		}
+		if !status.Active {
+			errs = append(errs, fmt.Errorf("unconfirmed settlement status for %s", rec.OperationID))
+		}
 	}
+	return errors.Join(errs...)
 }
 
 // sanitizeAndBudgetPending migrates any legacy oversized inline snapshot results
-// persisted in the local journal before sync runs.
+// persisted in the local journal and reconciles persisted pending settlements.
 func (a *agent) sanitizeAndBudgetPending(ctx context.Context) error {
 	a.mu.Lock()
 	journalChanged := false
@@ -260,8 +451,8 @@ func (a *agent) sanitizeAndBudgetPending(ctx context.Context) error {
 		saveErr = a.journal.save(a.journalDir)
 	}
 	a.mu.Unlock()
-	a.flushPendingSnapshotSettlements(ctx)
-	return saveErr
+	flushErr := a.flushPendingSnapshotSettlements(ctx)
+	return errors.Join(saveErr, flushErr)
 }
 
 func migrateOversizedSnapshotResult(r protocol.OperationResult) (protocol.OperationResult, bool) {
@@ -927,11 +1118,12 @@ func submitPendingSettlement(
 	tx *transferTransport,
 	sessionURL string,
 	rec pendingSnapshotSettlement,
-	persistBefore bool,
 ) (string, string, error) {
-	if persistBefore {
-		rec.SessionURL = sessionURL
-		_ = putPendingSnapshotSettlement(journalDir, rec)
+	// Persist ticketless intent BEFORE attempting network I/O. If durability
+	// fails, surface the storage error immediately and never claim cross-restart
+	// retryability (P1-1, P2-1).
+	if err := putPendingSnapshotSettlement(journalDir, rec); err != nil {
+		return "", "", &snapshotSettlementPersistenceError{Op: "persist", Err: err}
 	}
 	payload := map[string]any{
 		"action":     rec.Action,
@@ -953,31 +1145,43 @@ func submitPendingSettlement(
 			State   string `json:"state"`
 			Reason  string `json:"reason"`
 		}
-		_ = json.Unmarshal(raw, &resp)
-		deletePendingSnapshotSettlement(journalDir, rec.OperationID, rec.AttemptID)
+		// P1-2: Require a complete, valid JSON confirmation with settled==true
+		// and a known terminal state ("succeeded"|"failed") before deleting the
+		// pending record or ending retry. Empty 2xx, malformed JSON, settled!=true,
+		// or unknown states stay pending for retry!
+		if len(bytes.TrimSpace(raw)) == 0 || json.Unmarshal(raw, &resp) != nil || !resp.Settled || (resp.State != "succeeded" && resp.State != "failed") {
+			return "", "", errSnapshotSettlementRetryable
+		}
+		if derr := deletePendingSnapshotSettlement(journalDir, rec.OperationID, rec.AttemptID); derr != nil {
+			return "", "", &snapshotSettlementPersistenceError{Op: "delete", Err: derr}
+		}
 		return resp.State, resp.Reason, nil
 	}
+	// P2-1: Never drop persisted settlement intent when an in-flight request is
+	// cancelled mid-way; keep it on disk for subsequent confirmation or retry.
+	if ctx.Err() != nil {
+		return "", "", errSnapshotSettlementRetryable
+	}
 	if errors.Is(err, errSnapshotAttemptSuperseded) {
-		deletePendingSnapshotSettlement(journalDir, rec.OperationID, rec.AttemptID)
+		if derr := deletePendingSnapshotSettlement(journalDir, rec.OperationID, rec.AttemptID); derr != nil {
+			return "", "", &snapshotSettlementPersistenceError{Op: "delete", Err: derr}
+		}
 		return "", "", errSnapshotAttemptSuperseded
 	}
 	var httpErr *transferHTTPStatusError
 	if errors.As(err, &httpErr) {
 		if httpErr.StatusCode == http.StatusConflict && (httpErr.Code == "snapshot_conflict" || httpErr.Code == "snapshot_operation_timed_out") {
-			deletePendingSnapshotSettlement(journalDir, rec.OperationID, rec.AttemptID)
+			if derr := deletePendingSnapshotSettlement(journalDir, rec.OperationID, rec.AttemptID); derr != nil {
+				return "", "", &snapshotSettlementPersistenceError{Op: "delete", Err: derr}
+			}
 			return "failed", httpErr.Code, nil
 		}
-		// Keep pending record when an old saved SessionURL expired (403) during
-		// startup flush so the next poll's fresh sessionURL can finish settling it.
-		if httpErr.StatusCode == http.StatusForbidden && !persistBefore {
-			return "", "", errSnapshotSettlementRetryable
-		}
 	}
-	if isRetryableSettlementErr(ctx, err) {
-		return "", "", errSnapshotSettlementRetryable
-	}
-	deletePendingSnapshotSettlement(journalDir, rec.OperationID, rec.AttemptID)
-	return "", "", err
+	// P1-2: Any unconfirmed failure (including 403 expired/restarted session,
+	// 5xx, 429, 408, or network transport errors) retains the ticketless pending
+	// record so the next poll's fresh in-memory session URL or normal-sync
+	// authoritative status check finishes settlement without short-circuiting.
+	return "", "", errSnapshotSettlementRetryable
 }
 
 func executeSnapshot(ctx context.Context, a *agent, rt protocol.Runtime, c protocol.Command) (protocol.SnapshotOperationResult, error) {
@@ -1005,15 +1209,23 @@ func executeSnapshot(ctx context.Context, a *agent, rt protocol.Runtime, c proto
 	}
 	defer tx.close()
 
-	// P2-1: Before opening a new attempt, finish any persisted attempt-attributed
-	// commit/fail settlement that previously hit a transient 5xx or network error!
-	if prev, ok := getPendingSnapshotSettlement(a.journalDir, c.Operation.ID); ok {
-		st, reason, serr := submitPendingSettlement(ctx, a.journalDir, tx, sessionURL, prev, true)
+	// P1-2 & P2-1: Before opening a new attempt, strictly load any persisted
+	// ticketless settlement. Never swallow corrupt/unreadable file errors or
+	// silently open a fresh attempt when the pending file cannot be read!
+	prev, ok, perr := getPendingSnapshotSettlement(a.journalDir, c.Operation.ID)
+	if perr != nil {
+		return protocol.SnapshotOperationResult{}, &snapshotSettlementPersistenceError{Op: "load", Err: perr}
+	}
+	if ok {
+		st, reason, serr := submitPendingSettlement(ctx, a.journalDir, tx, sessionURL, prev)
 		if serr != nil {
 			return protocol.SnapshotOperationResult{}, serr
 		}
-		if st == "succeeded" && prev.Snapshot != nil {
-			return *prev.Snapshot, nil
+		if st == "succeeded" {
+			if prev.Snapshot != nil {
+				return *prev.Snapshot, nil
+			}
+			return protocol.SnapshotOperationResult{SnapshotID: c.Snapshot.SnapshotID}, nil
 		}
 		return protocol.SnapshotOperationResult{}, &snapshotSettledFailureError{Reason: reason}
 	}
@@ -1021,7 +1233,7 @@ func executeSnapshot(ctx context.Context, a *agent, rt protocol.Runtime, c proto
 	openReq, _ := json.Marshal(map[string]string{"action": "open"})
 	openRaw, err := tx.putBytes(ctx, sessionURL, openReq, "application/json")
 	if err != nil {
-		if isRetryableSettlementErr(ctx, err) {
+		if isRetryableOpenErr(ctx, err) {
 			return protocol.SnapshotOperationResult{}, errSnapshotSettlementRetryable
 		}
 		return protocol.SnapshotOperationResult{}, err
@@ -1042,8 +1254,8 @@ func executeSnapshot(ctx context.Context, a *agent, rt protocol.Runtime, c proto
 	}
 
 	// P1-2 & P2-1: Settle genuine export failures via attempt-attributed action="fail"
-	// carrying explicit attempt_id, persisting the settlement so transient 5xx/network
-	// failures retry idempotently after recovery or Agent restart!
+	// carrying explicit attempt_id, persisting ticketless intent so 403/5xx/network
+	// failures retry idempotently with a fresh in-memory session URL!
 	failAttempt := func(err error) (protocol.SnapshotOperationResult, error) {
 		if errors.Is(err, errSnapshotAttemptSuperseded) {
 			return protocol.SnapshotOperationResult{}, errSnapshotAttemptSuperseded
@@ -1052,14 +1264,18 @@ func executeSnapshot(ctx context.Context, a *agent, rt protocol.Runtime, c proto
 			return protocol.SnapshotOperationResult{}, err
 		}
 		reason := sanitizeSnapshotFailureReason(err)
-		_, settledReason, serr := submitPendingSettlement(ctx, a.journalDir, tx, sessionURL, pendingSnapshotSettlement{
+		st, settledReason, serr := submitPendingSettlement(ctx, a.journalDir, tx, sessionURL, pendingSnapshotSettlement{
 			OperationID: c.Operation.ID,
+			SnapshotID:  c.Snapshot.SnapshotID,
 			AttemptID:   sessionInfo.AttemptID,
 			Action:      "fail",
 			Reason:      reason,
-		}, true)
+		})
 		if serr != nil {
 			return protocol.SnapshotOperationResult{}, serr
+		}
+		if st == "succeeded" {
+			return protocol.SnapshotOperationResult{SnapshotID: c.Snapshot.SnapshotID}, nil
 		}
 		if settledReason == "" {
 			settledReason = reason
@@ -1257,10 +1473,11 @@ func executeSnapshot(ctx context.Context, a *agent, rt protocol.Runtime, c proto
 	// P1-2 & P2-1: Atomically settle commit via attempt-attributed action="commit"!
 	st, reason, cerr := submitPendingSettlement(ctx, a.journalDir, tx, sessionURL, pendingSnapshotSettlement{
 		OperationID: c.Operation.ID,
+		SnapshotID:  c.Snapshot.SnapshotID,
 		AttemptID:   sessionInfo.AttemptID,
 		Action:      "commit",
 		Snapshot:    &summary,
-	}, true)
+	})
 	if cerr != nil {
 		return protocol.SnapshotOperationResult{}, cerr
 	}

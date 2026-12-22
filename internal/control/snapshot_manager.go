@@ -563,10 +563,156 @@ func (m *snapshotManagerImpl) ServeObjectTransfer(w http.ResponseWriter, r *http
 	case strings.HasPrefix(rel, "key/"):
 		m.serveRestoreKey(w, r, strings.TrimPrefix(rel, "key/"))
 		return true
+	case strings.HasPrefix(rel, "settlements/"):
+		m.serveSettlementStatus(w, r, strings.TrimPrefix(rel, "settlements/"))
+		return true
 	default:
 		http.Error(w, "unknown snapshot transfer endpoint", http.StatusNotFound)
 		return true
 	}
+}
+
+type snapshotSettlementStatusResponse struct {
+	OperationID string `json:"operation_id"`
+	AttemptID   string `json:"attempt_id"`
+	Settled     bool   `json:"settled"`
+	Superseded  bool   `json:"superseded,omitempty"`
+	Terminal    bool   `json:"terminal"`
+	Active      bool   `json:"active"`
+	State       string `json:"state,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+}
+
+// serveSettlementStatus provides a node-mTLS authenticated, read-only status
+// lookup for persisted ticketless pending settlements. Because it relies on the
+// node's device certificate and durable database state (not the in-memory
+// transfer session table), nodes can authoritatively clear settled, cancelled,
+// superseded, or expired records across control-plane restarts and after
+// short-lived transfer ticket expiration without ever persisting session URLs.
+func (m *snapshotManagerImpl) serveSettlementStatus(w http.ResponseWriter, r *http.Request, opID string) {
+	if r.Method != http.MethodGet {
+		writeError(w, fail(405, "method", "unsupported method"))
+		return
+	}
+	a, err := m.s.authenticate(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if a.node == nil {
+		writeError(w, fail(403, "forbidden", "node identity required"))
+		return
+	}
+	if !protocol.ValidID(opID) {
+		writeError(w, fail(400, "invalid_request", "invalid operation ID"))
+		return
+	}
+	attemptID := strings.TrimSpace(r.URL.Query().Get("attempt_id"))
+	if !protocol.ValidID(attemptID) {
+		writeError(w, fail(400, "invalid_request", "invalid attempt ID"))
+		return
+	}
+	if err := m.s.mu.LockContext(r.Context()); err != nil {
+		writeError(w, fail(http.StatusRequestTimeout, "request_cancelled", "request cancelled"))
+		return
+	}
+	defer m.s.mu.Unlock()
+	if err := m.s.authorizeIdentity(r, &a, ""); err != nil {
+		writeError(w, err)
+		return
+	}
+	qop, err := get[queuedOperation](m.s.store.db, "operation", opID)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, fail(404, "not_found", "snapshot operation not found"))
+		return
+	}
+	if err != nil {
+		writeError(w, databaseUnavailable())
+		return
+	}
+	if qop.NodeID != a.node.ID || !m.s.inProject(a, qop.Project) || qop.Action != "snapshot-create" {
+		writeError(w, fail(403, "forbidden", "snapshot operation does not belong to node"))
+		return
+	}
+	settled, setErr := get[snapshotSettlement](m.s.store.db, kindSnapshotSettlement, opID)
+	if setErr != nil && !errors.Is(setErr, sql.ErrNoRows) {
+		writeError(w, databaseUnavailable())
+		return
+	}
+	attempt, attErr := get[snapshotOpAttempt](m.s.store.db, kindSnapshotOpAttempt, opID)
+	if attErr != nil && !errors.Is(attErr, sql.ErrNoRows) {
+		writeError(w, databaseUnavailable())
+		return
+	}
+	var snap protocol.Snapshot
+	var foundSnap bool
+	snapID, snapOpErr := get[string](m.s.store.db, kindSnapshotOp, opID)
+	if snapOpErr != nil && !errors.Is(snapOpErr, sql.ErrNoRows) {
+		writeError(w, databaseUnavailable())
+		return
+	}
+	if snapOpErr == nil {
+		var gErr error
+		snap, foundSnap, gErr = getSnapshotByID(m.s.store.db, snapID)
+		if gErr != nil {
+			writeError(w, databaseUnavailable())
+			return
+		}
+	}
+	resp := snapshotSettlementStatusResponse{
+		OperationID: opID,
+		AttemptID:   attemptID,
+	}
+	nowMS := m.s.now().UTC().UnixMilli()
+	switch {
+	case setErr == nil:
+		resp.Settled = true
+		resp.Terminal = true
+		resp.Active = false
+		resp.State = settled.State
+		resp.Reason = settled.Reason
+		if settled.AttemptID != attemptID {
+			resp.Superseded = true
+		}
+	case qop.State != "pending" && qop.State != "running" && qop.State != "unknown":
+		resp.Terminal = true
+		resp.Active = false
+		resp.State = qop.State
+		resp.Reason = qop.Error
+	case foundSnap && (snap.State != protocol.SnapshotStateCreating || !snap.DeletedAt.IsZero()):
+		resp.Terminal = true
+		resp.Active = false
+		if snap.State == protocol.SnapshotStateReady && snap.DeletedAt.IsZero() {
+			resp.State = "succeeded"
+		} else {
+			resp.State = "failed"
+			resp.Reason = snap.Reason
+		}
+	case errors.Is(attErr, sql.ErrNoRows):
+		resp.Terminal = true
+		resp.Superseded = true
+		resp.Active = false
+		resp.State = qop.State
+	case attempt.AttemptID != "" && attempt.AttemptID != attemptID:
+		resp.Terminal = true
+		resp.Superseded = true
+		resp.Active = false
+		resp.State = qop.State
+	case attempt.Closed:
+		resp.Terminal = true
+		resp.Active = false
+		resp.State = "failed"
+		resp.Reason = "snapshot_attempt_expired"
+	case attempt.isExpired(nowMS):
+		resp.Terminal = true
+		resp.Active = false
+		resp.State = "failed"
+		resp.Reason = "snapshot_operation_timed_out"
+	default:
+		resp.Active = true
+		resp.State = qop.State
+	}
+	write(w, http.StatusOK, resp)
 }
 
 func (m *snapshotManagerImpl) verifyNodeTLS(r *http.Request, expectedNodeID string) error {
@@ -2549,12 +2695,22 @@ func (m *snapshotManagerImpl) ResolveSnapshotResult(tx *storeTx, b protocol.Sand
 	if !found || snap.Project != m.s.projectOf(b.Project) || snap.SourceSandboxID != b.ID {
 		return "", "", false, fail(403, "forbidden", "snapshot result mismatch")
 	}
-	if res.State == "running" || res.State == "unknown" {
-		return res.State, res.Error, false, nil
-	}
 	if snap.State != protocol.SnapshotStateCreating || !snap.DeletedAt.IsZero() {
 		// Already settled via attempt-attributed commit/fail/timeout/cancel: ignore cleanly!
 		return "", "", true, nil
+	}
+	attempt, aerr := get[snapshotOpAttempt](tx, kindSnapshotOpAttempt, op.ID)
+	if aerr != nil && !errors.Is(aerr, sql.ErrNoRows) {
+		return "", "", false, aerr
+	}
+	if res.State == "running" || res.State == "unknown" {
+		// P2-2: Once any attempt has been opened (AttemptCount > 0), unattributed
+		// running/unknown heartbeats must also be silently ignored so stale progress
+		// from an older attempt cannot rewrite op.UpdatedAt, state, error, or audit.
+		if aerr == nil && attempt.AttemptCount > 0 {
+			return "", "", true, nil
+		}
+		return res.State, res.Error, false, nil
 	}
 	now := m.s.now().UTC()
 	nowMS := now.UnixMilli()
@@ -2579,10 +2735,6 @@ func (m *snapshotManagerImpl) ResolveSnapshotResult(tx *storeTx, b protocol.Sand
 		return "failed", reason, false, nil
 	}
 
-	attempt, aerr := get[snapshotOpAttempt](tx, kindSnapshotOpAttempt, op.ID)
-	if aerr != nil && !errors.Is(aerr, sql.ErrNoRows) {
-		return "", "", false, aerr
-	}
 	if aerr == nil && attempt.isExpired(nowMS) {
 		if attempt.Closed {
 			return failSnapshot("snapshot_attempt_expired")
