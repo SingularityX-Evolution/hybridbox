@@ -42,7 +42,9 @@ func New(t *testing.T) string {
 	cfg.Host, cfg.Port = u.Hostname(), uint16(port)
 	cfg.User, cfg.Password = u.User.Username(), password
 	cfg.ConnectTimeout = 5 * time.Second
-	cfg.RuntimeParams = map[string]string{"statement_timeout": "20000"}
+	// Database creation and removal can wait for disk checkpoints on shared
+	// runners. This deadline applies only to the test administration connection.
+	cfg.RuntimeParams = map[string]string{"statement_timeout": "60s"}
 	cfg.Fallbacks = nil
 	admin, err := pgx.ConnectConfig(t.Context(), cfg)
 	if err != nil {
@@ -59,7 +61,7 @@ func New(t *testing.T) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
 		defer cancel()
 		if _, err := admin.Exec(ctx, "DROP DATABASE "+identifier); err != nil {
 			t.Error("release test database", err)

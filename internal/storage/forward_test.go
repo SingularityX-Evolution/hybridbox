@@ -14,7 +14,10 @@ func TestApprovedEndpointValidation(t *testing.T) {
 			t.Fatalf("%s: %v", raw, err)
 		}
 	}
-	for _, raw := range []string{"https://user:secret@a.example", "https://a.example?token=secret", "https://127.0.0.1", "file:///a", "https://a.example:0", "https://a.example:65536", "https://a.example/#fragment"} {
+	if ep, err := parseEndpoint("postgresql://db.example"); err != nil || ep.host != "db.example" || ep.port != 5432 {
+		t.Fatalf("unexpected PostgreSQL endpoint: %v %v", ep, err)
+	}
+	for _, raw := range []string{"https://user:secret@a.example", "https://a.example?token=secret", "https://127.0.0.1", "file:///a", "https://a.example:0", "https://a.example:65536", "https://a.example/#fragment", "mysql://db.example"} {
 		if _, err := parseEndpoint(raw); err == nil {
 			t.Fatalf("accepted %s", raw)
 		}

@@ -97,6 +97,9 @@ func newServer(parent context.Context, cfg Config, recovery bool) (*Server, erro
 	if err := parent.Err(); err != nil {
 		return nil, err
 	}
+	if err := checkDatabasePaths(cfg.StateDir, cfg.DatabaseConfigFile); err != nil {
+		return nil, err
+	}
 	if cfg.StateDir == "" || cfg.Issuer == "" || cfg.ClientID == "" || !protocol.ValidID(cfg.Project) {
 		return nil, fmt.Errorf("state directory, issuer, client ID and valid project are required")
 	}

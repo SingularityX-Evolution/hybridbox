@@ -51,8 +51,14 @@ func (a *app) control(ctx context.Context, args []string) error {
 		return e
 	}
 	// Reject stray DSNs before a missing configuration can select local state.
-	if fs.NArg() != 0 || strings.Contains(*state, "://") || strings.Contains(*databaseConfig, "://") || strings.Contains(*sourceDatabaseConfig, "://") {
-		return errors.New("control takes no positional arguments or database URLs; use sqlite by default or postgres/postgresql via a private --database-config file")
+	paths := []string{*state, *databaseConfig, *sourceDatabaseConfig, *input, *output}
+	for _, path := range append(paths, fs.Args()...) {
+		if err := control.CheckDatabasePath(path); err != nil {
+			return err
+		}
+	}
+	if fs.NArg() != 0 {
+		return errors.New("control takes no positional arguments")
 	}
 	if *remoteProvider != "" && args[0] != "serve" {
 		return errors.New("--remote-provider is only valid for control serve")
@@ -171,7 +177,7 @@ func (a *app) control(ctx context.Context, args []string) error {
 	defer ln.Close()
 	server := &http.Server{Handler: s.Handler(), TLSConfig: tc, ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout: 30 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 60 * time.Second}
-	fmt.Fprintf(a.errout, "Control listening with TLS on %s; state %s\n", ln.Addr(), *state)
+	fmt.Fprintf(a.errout, "Control listening with TLS on %s\n", ln.Addr())
 	if *deviceListen != "" {
 		deviceTLS, err := s.DeviceTLSConfig(strings.Split(*deviceNames, ","))
 		if err != nil {

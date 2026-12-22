@@ -109,15 +109,22 @@ class M2CrossPlatformSnapshotAcceptanceTest(unittest.TestCase):
             original, manifest, transcript = _build_full_hardware_fixture(pathlib.Path(tmp))
             original_data = transcript.read_bytes()
             events = [json.loads(line) for line in original_data.splitlines()]
-            for bad in (123, ["id"], {"id": "invalid"}):
+            for bad in (123, ["id"], {"id": "invalid"}, True, False, None):
                 for field in ("migration_id", "source_host_id", "target_host_id", "snapshot_id",
                               "tamper_snapshot_id", "operation_id", "transcript_id"):
                     with self.subTest(field=field, value=bad):
                         ev = copy.deepcopy(original)
                         mig = ev["migrations"][0]
                         if field == "transcript_id":
-                            extra = {"seq": len(events) + 1, "operation_id": bad}
-                            data = json.dumps(events + [extra]).encode()
+                            if bad is None:
+                                # Null is valid for some events, but create requires an operation ID.
+                                mutated = copy.deepcopy(events)
+                                create = next(e for e in mutated if e.get("kind") == "snapshot_create")
+                                create["operation_id"] = bad
+                            else:
+                                # Exercise ID lookups for events outside the matched lifecycle.
+                                mutated = events + [{"seq": len(events) + 1, "operation_id": bad}]
+                            data = json.dumps(mutated).encode()
                             transcript.write_bytes(data)
                             ev["collector"]["transcript_sha256"] = hashlib.sha256(data).hexdigest()
                         elif field == "tamper_snapshot_id":

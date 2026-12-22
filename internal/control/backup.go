@@ -12,6 +12,9 @@ import (
 // The destination must not exist; incomplete failures are retained for diagnosis
 // and must not be used for restore. Backups contain secrets and stay mode 0700.
 func (s *Server) Backup(destination string) error {
+	if err := CheckDatabasePath(destination); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.store.db.cloud() {
@@ -45,10 +48,10 @@ func (s *Server) Backup(destination string) error {
 
 // BackupState performs an offline backup and refuses a live control state lock.
 func BackupState(state, destination string) error {
-	if err := checkDatabasePath(state); err != nil {
+	if err := checkDatabasePaths(state, destination); err != nil {
 		return err
 	}
-	if _, err := os.Stat(filepath.Join(state, "control.sqlite")); err != nil {
+	if err := requireSQLiteState(state); err != nil {
 		return err
 	}
 	st, err := openStore(state)

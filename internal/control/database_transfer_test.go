@@ -27,15 +27,15 @@ func TestUnsupportedDatabaseNeverFallsBack(t *testing.T) {
 			dsn := driver + "://user:never-print-this@localhost/db"
 			path := configFile(t, DatabaseConfig{Driver: driver, Password: "never-print-this"})
 			for _, config := range []string{path, dsn} {
-				state := t.TempDir()
+				state := filepath.Join(t.TempDir(), "state")
 				if st, err := openConfiguredStore(state, config); err != errDatabaseDriver {
 					if st != nil {
 						_ = st.close()
 					}
 					t.Fatalf("unexpected database open result: %v", err)
 				}
-				if _, err := os.Stat(filepath.Join(state, "control.sqlite")); !os.IsNotExist(err) {
-					t.Fatal("unexpected local database")
+				if _, err := os.Stat(state); !os.IsNotExist(err) {
+					t.Fatal("unexpected local state directory")
 				}
 				if _, err := CheckDatabase(t.Context(), config); err != errDatabaseDriver {
 					t.Fatal("database check", err)
@@ -55,6 +55,98 @@ func TestUnsupportedDatabaseNeverFallsBack(t *testing.T) {
 				t.Fatal("DSN treated as a local directory", err)
 			}
 		})
+	}
+}
+
+func TestDatabasePathPatterns(t *testing.T) {
+	for _, path := range []string{
+		"name@tcp(server)/db", "name@TCP4(server)/db", "name@Tcp6(server)/db",
+		"name@Unix(/tmp/db)/db", "name@UNIXGRAM(/tmp/db)/db", "name@(server)/db",
+		"dir/user:private-value@host/db", "local?key=private-value",
+		"HOST=server", "port=5432", "User=admin", "password=private-value",
+		"prefix PASSFILE=private-value", "prefix\tdbname=db", "prefix\nSslMode=disable",
+	} {
+		if CheckDatabasePath(path) != errDatabaseDriver {
+			t.Fatal("connection string accepted as a path")
+		}
+	}
+	for _, path := range []string{"", "workspace@2", "dir:name/workspace@2", "user@host/data", "myhost=server"} {
+		if err := CheckDatabasePath(path); err != nil {
+			t.Fatalf("ordinary path %q rejected: %v", path, err)
+		}
+	}
+	st, err := openStore(filepath.Join(t.TempDir(), "workspace@2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDatabasePathsRejectConnectionStringsBeforeIO(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for i, dsn := range []string{
+		"user:private-value@tcp(127.0.0.1:3306)/db?tls=true",
+		"user:private-value@tcp(127.0.0.1:3306)/db",
+		"user:private-value@unix(/tmp/mysql.sock)/db",
+		"MYSQL://user:private-value@localhost/db",
+		"host=127.0.0.1 user=admin password=private-value dbname=db",
+	} {
+		rejected := func(operation string, err error) {
+			t.Helper()
+			if err != errDatabaseDriver || strings.Contains(err.Error(), "private-value") {
+				t.Fatalf("case %d: %s did not reject the connection string safely", i, operation)
+			}
+		}
+		_, err := openStore(dsn)
+		rejected("openStore", err)
+		_, err = openConfiguredStore("state", dsn)
+		rejected("openConfiguredStore", err)
+		_, err = CheckDatabase(t.Context(), dsn)
+		rejected("db-check", err)
+		for _, cfg := range []Config{{StateDir: dsn}, {StateDir: "state", DatabaseConfigFile: dsn}} {
+			_, err = New(cfg)
+			rejected("New", err)
+			_, err = NewSupervisor(t.Context(), cfg)
+			rejected("NewSupervisor", err)
+		}
+		rejected("backup state", BackupState(dsn, "backup"))
+		rejected("backup destination", BackupState("state", dsn))
+		_, err = ExportDatabase(dsn, "", "backup")
+		rejected("export state", err)
+		_, err = ExportDatabase("state", dsn, "backup")
+		rejected("export config", err)
+		_, err = ExportDatabase("state", "", dsn)
+		rejected("export destination", err)
+		for _, tc := range []struct{ state, source, target string }{
+			{dsn, "", "target.json"}, {"state", dsn, "target.json"}, {"state", "", dsn},
+		} {
+			_, err = MigrateConfiguredDatabase(tc.state, tc.source, tc.target, "backup")
+			rejected("db-migrate", err)
+			_, err = VerifyConfiguredDatabase(tc.state, tc.source, tc.target)
+			rejected("db-verify", err)
+		}
+		_, err = MigrateDatabase("state", "target.json", dsn)
+		rejected("migration destination", err)
+		_, err = VerifyBackup(dsn)
+		rejected("verify backup", err)
+		_, err = RestoreDatabaseToSQLite("backup", dsn)
+		rejected("restore", err)
+		if files, err := os.ReadDir("."); err != nil || len(files) != 0 {
+			t.Fatalf("case %d: rejected connection string left files or directories", i)
+		}
+	}
+}
+
+func TestDatabasePathErrorsOmitInput(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "private-value")
+	_, configErr := readDatabaseConfig(missing)
+	_, exportErr := ExportDatabase(missing, "", "backup")
+	for _, err := range []error{configErr, exportErr, BackupState(missing, "backup")} {
+		if err == nil || strings.Contains(err.Error(), "private-value") {
+			t.Fatal("expected a path-free diagnostic")
+		}
 	}
 }
 

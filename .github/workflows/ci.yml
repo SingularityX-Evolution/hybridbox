@@ -28,6 +28,7 @@ jobs:
 
   postgres-checks:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     services:
       postgres:
         image: postgres:17-alpine
@@ -38,7 +39,7 @@ jobs:
         ports:
           - 5432/tcp
         options: >-
-          --health-cmd "pg_isready -U hybridbox -d hybridbox_test"
+          --health-cmd "pg_isready -h 127.0.0.1 -U hybridbox -d hybridbox_test"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 12
@@ -54,7 +55,7 @@ jobs:
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/postgres.log"
-          go test -mod=readonly -race -count=1 -v -run '^TestPostgres' ./internal/control ./internal/agent | tee "$log"
+          go test -mod=readonly -race -count=1 -timeout 20m -v -run '^TestPostgres' ./internal/control ./internal/agent | tee "$log"
           for suite in Schema MigrationContract Lifecycle AgentSnapshotPaginationAndReplay; do
             grep -q "^--- PASS: TestPostgres$suite " "$log"
           done

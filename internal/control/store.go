@@ -103,14 +103,24 @@ func openConfiguredStoreChecked(ctx context.Context, dir, configFile string, val
 	if configFile == "" {
 		return openStore(dir)
 	}
-	if err := checkDatabasePath(configFile); err != nil {
+	if err := checkDatabasePaths(dir, configFile); err != nil {
+		return nil, err
+	}
+	// An interrupted restore takes precedence over configuration errors.
+	// The lock holder must check again to cover a concurrent restore.
+	if err := checkRestoreComplete(dir); err != nil {
+		return nil, err
+	}
+	// Validate the configuration before creating the state directory or lock.
+	cfg, err := readDatabaseConfig(configFile)
+	if err != nil {
 		return nil, err
 	}
 	lock, err := lockState(dir)
 	if err != nil {
 		return nil, err
 	}
-	st, err := openPostgresChecked(ctx, configFile, validate)
+	st, err := openPostgresConfig(ctx, cfg, validate)
 	if err != nil {
 		_ = lock.Close()
 		return nil, err
@@ -122,10 +132,19 @@ func lockState(dir string) (*os.File, error) {
 	return lockStateForRestore(dir, false)
 }
 
+func checkRestoreComplete(dir string) error {
+	if _, err := os.Lstat(filepath.Join(dir, "RESTORE_IN_PROGRESS")); err == nil {
+		return errors.New("control state restore is incomplete; restore the verified backup into a new directory")
+	} else if !os.IsNotExist(err) {
+		return errors.New("cannot verify control restore completion")
+	}
+	return nil
+}
+
 // Only the offline restore path may open a directory marked incomplete. All
 // normal starts, exports and migrations fail closed while this marker exists.
 func lockStateForRestore(dir string, restoring bool) (*os.File, error) {
-	if err := checkDatabasePath(dir); err != nil {
+	if err := CheckDatabasePath(dir); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -143,12 +162,9 @@ func lockStateForRestore(dir string, restoring bool) (*os.File, error) {
 		return nil, fmt.Errorf("control state is already in use: %w", err)
 	}
 	if !restoring {
-		if _, err = os.Lstat(filepath.Join(dir, "RESTORE_IN_PROGRESS")); err == nil {
+		if err = checkRestoreComplete(dir); err != nil {
 			_ = f.Close()
-			return nil, errors.New("control state restore is incomplete; restore the verified backup into a new directory")
-		} else if !os.IsNotExist(err) {
-			_ = f.Close()
-			return nil, errors.New("cannot verify control restore completion")
+			return nil, err
 		}
 	}
 	return f, nil

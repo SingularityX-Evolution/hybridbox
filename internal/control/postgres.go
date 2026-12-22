@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -38,22 +39,39 @@ type DatabaseConfig struct {
 
 var errDatabaseDriver = errors.New("unsupported database configuration: only sqlite (omit --database-config) and postgres/postgresql (private JSON file) are supported")
 
-func checkDatabasePath(path string) error {
-	// A DSN may contain credentials. Never pass it to filesystem diagnostics.
-	if strings.Contains(path, "://") {
+var (
+	databaseNetwork     = regexp.MustCompile(`(?i)@(tcp[46]?|unix(gram)?)?\(`)
+	databaseCredentials = regexp.MustCompile(`:[^/\\]*@`)
+	databaseSetting     = regexp.MustCompile(`(?i)(^|[[:space:]])(host|port|user|password|passfile|dbname|sslmode)[[:space:]]*=`)
+)
+
+// CheckDatabasePath rejects connection strings before any path resolution,
+// logging or filesystem access. A bare @ in a directory name is valid.
+func CheckDatabasePath(path string) error {
+	if strings.Contains(path, "://") || strings.Contains(path, "?") ||
+		databaseNetwork.MatchString(path) || databaseCredentials.MatchString(path) || databaseSetting.MatchString(path) {
 		return errDatabaseDriver
+	}
+	return nil
+}
+
+func checkDatabasePaths(paths ...string) error {
+	for _, path := range paths {
+		if err := CheckDatabasePath(path); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
 func readDatabaseConfig(path string) (DatabaseConfig, error) {
 	var cfg DatabaseConfig
-	if err := checkDatabasePath(path); err != nil {
+	if err := CheckDatabasePath(path); err != nil {
 		return cfg, err
 	}
 	fi, err := os.Lstat(path)
 	if err != nil {
-		return cfg, fmt.Errorf("read private database configuration: %w", err)
+		return cfg, errors.New("cannot access private database configuration file")
 	}
 	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0077 != 0 {
 		return cfg, errors.New("database configuration must be a regular private file (mode 0600)")
@@ -163,6 +181,10 @@ func openPostgresChecked(ctx context.Context, configFile string, validate func(*
 	if err != nil {
 		return nil, err
 	}
+	return openPostgresConfig(ctx, cfg, validate)
+}
+
+func openPostgresConfig(ctx context.Context, cfg DatabaseConfig, validate func(*storeDB) error) (*store, error) {
 	pool, err := pgPool(cfg)
 	if err != nil {
 		return nil, err

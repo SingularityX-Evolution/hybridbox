@@ -107,7 +107,7 @@ func likePrefixPattern(prefixWithSlash string) string {
 	return b.String()
 }
 
-// batchSelectObjectIDsInSQL builds a 3-dialect batched IN lookup on objects(kind, id).
+// batchSelectObjectIDsInSQL builds a batched IN lookup on objects(kind, id) for PostgreSQL and SQLite.
 func batchSelectObjectIDsInSQL(n int) string {
 	var b strings.Builder
 	b.WriteString("SELECT id FROM objects WHERE kind=$1 AND id IN (")
@@ -122,7 +122,7 @@ func batchSelectObjectIDsInSQL(n int) string {
 	return b.String()
 }
 
-// batchSelectSnapshotChunkStatesSQL builds a 3-dialect batched IN lookup on snapshot_chunks.
+// batchSelectSnapshotChunkStatesSQL builds a batched IN lookup on snapshot_chunks for PostgreSQL and SQLite.
 func batchSelectSnapshotChunkStatesSQL(n int) string {
 	var b strings.Builder
 	b.WriteString("SELECT chunk_key,project_id,ref_count,unreferenced_at FROM snapshot_chunks WHERE chunk_key IN (")
@@ -137,7 +137,7 @@ func batchSelectSnapshotChunkStatesSQL(n int) string {
 	return b.String()
 }
 
-// batchInsertSnapshotChunkRefsSQL builds a 3-dialect multi-row INSERT for n chunk refs.
+// batchInsertSnapshotChunkRefsSQL inserts multiple chunk references on PostgreSQL and SQLite.
 func batchInsertSnapshotChunkRefsSQL(n int) string {
 	var b strings.Builder
 	b.WriteString("INSERT INTO snapshot_chunk_refs(snapshot_id,chunk_key) VALUES")
@@ -156,7 +156,7 @@ func batchInsertSnapshotChunkRefsSQL(n int) string {
 	return b.String()
 }
 
-// batchUpsertSnapshotChunksSQL builds a 3-dialect multi-row UPSERT for n chunks.
+// batchUpsertSnapshotChunksSQL builds a multi-row UPSERT for PostgreSQL and SQLite.
 func batchUpsertSnapshotChunksSQL(n int) string {
 	var b strings.Builder
 	b.WriteString("INSERT INTO snapshot_chunks(chunk_key,project_id,cipher_sha256,size_bytes,ref_count,created_at,unreferenced_at) VALUES")
