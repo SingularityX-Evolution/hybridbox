@@ -23,6 +23,44 @@ It records installed guest package versions and output SHA256. `build-kernel.sh`
 enables built-in virtio, ext4, FUSE and kernel IP setup. Package resolution at image
 build time is recorded, not claimed bit-reproducible; release only the hashed output.
 
+## Developer & AI agent toolchain base image
+
+`dev-toolchain.json` and `build-dev-toolchain.sh` define a read-only golden base
+image tailored for coding agents and developer workspaces on top of the same
+checksum-pinned Ubuntu 24.04 LTS cloud image in `manifest.json`. It pre-installs:
+
+- Core CLI utilities: `git`, `curl`, `jq`, `ripgrep`, `ca-certificates`, `openssh-server`, `fuse3`, `sudo`, `build-essential`, `pkg-config`
+- Language toolchains: Python 3.12 (Ubuntu 24.04 apt), Node.js 22 LTS (verified pinned tarball via `--node-tarball` + `--node-sha256`), and Go 1.27.2 (verified pinned tarball via `--go-tarball` + `--go-sha256`)
+- Pre-installed native `sbx-guest-helper` baked into `/usr/local/bin/sbx-guest-helper` with its SHA-256 recorded in `/etc/hybridbox/guest-helper.sha256` (note: current Firecracker and Mac VZ runtimes still upload/verify the configured helper over SSH during startup; skipping SSH upload when the pre-installed digest matches is a separate future runtime optimization and is not claimed as active yet)
+- Non-root user `sbx` (UID/GID `1000`), `/workspace` mount point (`nodev,nosuid`), and RAM-only `tmpfs` mounts for `/run/sbx-secrets` (`mode=0711`, root-owned, matching `internal/guest/workload_linux.go`) and `/run/sbx-mounts` (`mode=0755`)
+
+All non-root user IDs (`uid`/`gid` in `1..65533`), required mount paths and
+modes (`/workspace` on `ext4`, `/run/sbx-secrets` on `tmpfs` with matching
+`mode=0711,uid=0,gid=0,noexec,nosuid,nodev`, `/run/sbx-mounts` on `tmpfs` with
+`mode=0755`), toolchain version formats, and safe dedicated `install_dir`
+subdirectories (under `/usr/local/` or `/opt/`) are validated once from
+`images/dev-toolchain.json` before any mount or write and shared directly by
+both plan inspection and native Linux builds (installing Go/Node into fresh
+directories before bind-mounting host `/dev` and `/proc`).
+Real builds require a native-architecture Linux root builder (cross-architecture
+`chroot` is rejected), verify all pinned checksums and ELF headers with explicit
+non-`assert` checks, assert installed versions/UID/GID/mode inside the guest
+before finalizing, and refuse to delete the staging directory unless `/proc/mounts`
+confirms every bind/proc/loop submount has detached cleanly. Live guest workload
+credential installation and verification remain part of hardware KVM/VZ
+acceptance.
+
+The builder supports an optional pluggable hook under `images/cow/` (not present
+in the base tree; active only when a regular executable script exists or is
+explicitly passed via `--cow-hook`, failing closed if an explicit `--cow-hook`
+is missing or non-executable) so overlayfs and read-only seed-drive early boot
+units can be layered cleanly without modifying this script. Inspect the
+deterministic build plan on any platform without root or KVM:
+
+```sh
+images/build-dev-toolchain.sh --dry-run --print-plan --arch amd64
+```
+
 Use `fetch.py firecracker-arm64 FILE.tgz` (or `firecracker-amd64`) to fetch the
 checksum-pinned Firecracker 1.17.0 release. Install its same-version Firecracker and
 jailer statically linked upstream binaries at

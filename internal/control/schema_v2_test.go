@@ -17,7 +17,7 @@ func TestSchemaV1Upgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = st.close() }()
-	for _, table := range schemaV2 {
+	for _, table := range schemaTables {
 		if _, err := st.db.Exec("DROP TABLE " + table.name); err != nil {
 			t.Fatal(err)
 		}
@@ -37,17 +37,17 @@ func TestSchemaV1Upgrade(t *testing.T) {
 	}
 	st = upgraded
 	var version int
-	if err := st.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 2 {
+	if err := st.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
 		t.Fatal(version, err)
 	}
 	var project string
 	if err := st.db.QueryRow("SELECT value FROM settings WHERE key='project'").Scan(&project); err != nil || project != "legacy" {
 		t.Fatal(project, err)
 	}
-	if err := validateV2Tables(st.db); err != nil {
+	if err := validateTables(st.db, schemaTables); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.db.Exec("PRAGMA user_version=3"); err != nil {
+	if _, err := st.db.Exec("PRAGMA user_version=4"); err != nil {
 		t.Fatal(err)
 	}
 	if err = st.close(); err != nil {
@@ -78,7 +78,7 @@ func TestSchemaV2PortableRows(t *testing.T) {
 	}
 	bundle := filepath.Join(t.TempDir(), "bundle")
 	m, err := exportStore(f.s.store, f.cfg.StateDir, bundle)
-	if err != nil || m.SchemaVersion != 2 {
+	if err != nil || m.SchemaVersion != schemaVersion {
 		t.Fatal(m, err)
 	}
 	for _, table := range schemaV2 {
@@ -137,7 +137,7 @@ func TestSchemaV1BackupImport(t *testing.T) {
 	}
 	defer st.close()
 	got, err := readDump(st.db)
-	if err != nil || got.Version != 2 || len(got.Tables) != 8 {
+	if err != nil || got.Version != schemaVersion || len(got.Tables) != len(schemaTables) {
 		t.Fatal(err)
 	}
 	for name, rows := range got.Tables {

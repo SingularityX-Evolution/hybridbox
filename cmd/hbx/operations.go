@@ -92,6 +92,14 @@ func (a *app) list(ctx context.Context, kind string, args []string) error {
 }
 func (a *app) create(ctx context.Context, args []string) error {
 	fs := a.flags("create")
+	var fromSnapshot string
+	fs.Func("from-snapshot", "restore the workspace from a snapshot ID", func(id string) error {
+		if !protocol.ValidID(id) {
+			return errors.New("invalid snapshot ID")
+		}
+		fromSnapshot = id
+		return nil
+	})
 	node := fs.String("node", "", "node ID or name")
 	runtime := fs.String("runtime", "", "mac-vz or linux-firecracker")
 	environment := fs.String("environment", "", "environment manifest JSON file")
@@ -123,7 +131,7 @@ func (a *app) create(ctx context.Context, args []string) error {
 	if e != nil {
 		return e
 	}
-	b := protocol.Sandbox{Name: fs.Arg(0), NodeID: n.ID, Runtime: *runtime, Environment: env, Resources: protocol.Resources{VCPU: *cpu, MemoryMiB: *memory, DiskGiB: *disk}, TrustedLab: *trusted}
+	b := protocol.Sandbox{Name: fs.Arg(0), FromSnapshotID: fromSnapshot, NodeID: n.ID, Runtime: *runtime, Environment: env, Resources: protocol.Resources{VCPU: *cpu, MemoryMiB: *memory, DiskGiB: *disk}, TrustedLab: *trusted}
 	for _, v := range mounts {
 		parts := strings.SplitN(v, "=", 2)
 		if len(parts) != 2 {

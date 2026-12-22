@@ -24,6 +24,7 @@ const MaxOutput = 4 << 20
 var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 type Request struct {
+	WarmClaim      *WarmClaim                   `json:"warm_claim,omitempty"`
 	LowPortForward *LowPortForward              `json:"low_port_forward,omitempty"`
 	BootID         string                       `json:"boot_id,omitempty"`
 	Processes      []protocol.ProcessCommand    `json:"processes,omitempty"`
@@ -47,6 +48,8 @@ type MountRequest struct {
 	Network  []EndpointMapping `json:"network,omitempty"`
 }
 type Reply struct {
+	HostKey        string                        `json:"host_key,omitempty"`
+	SandboxID      string                        `json:"sandbox_id,omitempty"`
 	ProcessUpdates []protocol.ProcessObservation `json:"process_updates,omitempty"`
 	Result         *protocol.ExecResult          `json:"result,omitempty"`
 	BootID         string                        `json:"boot_id,omitempty"`
@@ -76,6 +79,8 @@ func ServeHelper(ctx context.Context, in io.Reader, out io.Writer) error {
 }
 func Handle(ctx context.Context, req Request) Reply {
 	switch req.Action {
+	case "claim-warm-vm":
+		return claimWarmVM(ctx, req)
 	case "managed-processes", "install-credential", "credential-status", "configure-low-port-forward":
 		return handleWorkload(ctx, req)
 	case "juicefs-ready":

@@ -236,7 +236,7 @@ func openSQLiteStore(dir string, restoring bool) (*store, error) {
 		return nil, e
 	}
 	wrapped := &storeDB{pool: db}
-	if e = migrateSchemaV2(wrapped, version); e != nil {
+	if e = migrateSchema(wrapped, version); e != nil {
 		_ = db.Close()
 		return nil, e
 	}

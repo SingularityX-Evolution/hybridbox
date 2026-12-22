@@ -59,6 +59,18 @@ func (h *Helper) ioMax(r fcRecord) (string, error) {
 	if err != nil || work != device {
 		return "", errors.New("work and root drives must share a verifiable block device")
 	}
+	if r.overlay() {
+		extra := []string{"rootfs-delta.ext4"}
+		if r.Origin == "" {
+			extra = append(extra, "seed.img")
+		}
+		for _, name := range extra {
+			dev, err := resolve(filepath.Join(h.root(r), name))
+			if err != nil || dev != device {
+				return "", errors.New("overlay drive on unexpected device")
+			}
+		}
+	}
 	disk, _ := h.Config.rates()
 	return disk.ioMax(device), nil
 }

@@ -414,6 +414,11 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 					return err
 				}
 			}
+			if err := s.cancelActiveOperations(tx, "node revoked", func(op protocol.Operation) bool {
+				return op.NodeID == n.ID
+			}); err != nil {
+				return err
+			}
 			match = func(g protocol.Grant) bool { return g.TargetNodeID == req.ID || g.SourceNodeID == req.ID }
 		case "member":
 			if e := s.tenant.RevokeMember(tx, a, req.ID); e != nil {
@@ -472,20 +477,18 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 				if !s.inProject(a, op.Project) {
 					continue
 				}
-				active := op.State == "pending" || op.State == "running" || op.State == "unknown"
-				creating := op.Action == "create" || op.Action == "start"
+				creating := op.Action == "create" || op.Action == "start" || op.Action == "snapshot-create"
 				if op.Action == "resize" && op.State != "pending" {
 					continue // Resolve the node's possible commit before releasing the resize.
 				}
-				if active && (op.Actor == req.ID || (revokedSandboxes[op.SandboxID] && creating)) {
+				if op.active() && (op.Actor == req.ID || (revokedSandboxes[op.SandboxID] && creating)) {
 					if op.hasPendingQuota() && !revokedSandboxes[op.SandboxID] {
 						if err := s.tenant.ReleaseQuota(tx, op.SandboxID, "cancelled"); err != nil {
 							return err
 						}
 					}
-					op.State, op.Error, op.UpdatedAt = "cancelled", "access revoked", s.now()
-					if e = put(tx, "operation", op.ID, op); e != nil {
-						return e
+					if err := s.cancelOperation(tx, op, "access revoked"); err != nil {
+						return err
 					}
 				}
 			}

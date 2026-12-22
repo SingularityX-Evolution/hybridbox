@@ -36,6 +36,8 @@ func privateFile(path string, b []byte) error {
 func (a *app) node(ctx context.Context, args []string) error {
 	if len(args) > 0 {
 		switch args[0] {
+		case "warm-pool":
+			return warmPoolNodeCommand(a, ctx, args[1:])
 		case "panic-stop", "drain":
 			return a.nodeEmergency(ctx, args[0], args[1:])
 		case "connect":
@@ -170,6 +172,8 @@ func (a *app) node(ctx context.Context, args []string) error {
 }
 func (a *app) agent(ctx context.Context, args []string) error {
 	fs := a.flags("agent")
+	warmConfig := fs.String("warm-pool-config", "", "node warm pool bucket array JSON file")
+	cowMode := fs.String("cow-mode", "", "auto, overlay-ro, reflink or copy")
 	path := fs.String("config", a.config, "enrolled node.json")
 	helper := fs.String("helper", "", "verified guest helper binary")
 	juice := fs.String("juicefs", "", "staged official JuiceFS 1.3.1 archive (pinned SHA256)")
@@ -195,10 +199,14 @@ func (a *app) agent(ctx context.Context, args []string) error {
 	if e := parse(fs, args); e != nil {
 		return e
 	}
+	if *cowMode != "" && !protocol.ValidCoWMode(protocol.CoWMode(*cowMode)) {
+		return errors.New("invalid --cow-mode")
+	}
 	cfg, e := agent.LoadConfig(*path)
 	if e != nil {
 		return e
 	}
+	cfg.WarmPoolConfig, cfg.CoWMode = *warmConfig, protocol.CoWMode(*cowMode)
 	cfg.HelperPath = *helper
 	cfg.JuiceFSPath = *juice
 	if *runtimeState != "" {

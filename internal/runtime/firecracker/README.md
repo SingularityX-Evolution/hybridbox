@@ -42,9 +42,23 @@ fields in addition to the installation paths, UIDs and resource budgets.
 * Place `state_dir` on ext4 or XFS backed by a standard block device.
   Both drives must resolve to the same device. Btrfs, ZFS, overlayfs and
   other filesystems with device major number 0 are unsupported. Allow
-  enough space for full preallocation of writable root images and work
-  disks, including retained sparse files. Keep the configured free space
-  reserve available.
+  enough space for full preallocation of writable root images (or bounded
+  CoW overlay delta drives in `overlay-ro` mode) and work disks, including
+  retained sparse files. Keep the configured free space reserve available.
+* For M2 CoW disk modes (`auto`, `overlay-ro`, `reflink`, `copy`), keep the
+  shared base rootfs root-owned and read-only (`is_read_only: true`), cap
+  each sandbox writable delta with preallocated bounds under `io.max` /
+  `disk_rate`, and enable XFS `FICLONE` only on verified XFS block devices
+  with CoW-aware capacity accounting.
+* For M2 one-way Warm Pool buckets, idle pooled microVMs must remain
+  zero-tenant and offline under default-drop `nftables` until claimed.
+  Any claimed, failed, or stopped microVM is destroyed and never recycled
+  into the pool.
+* For M1 creator-side egress (`egress_mode: "creator"`), never enable host
+  NAT bypass flags (`AllowPublicInternet` or `L4Allowlist`) alongside the
+  creator tunnel; control-plane admission rejects such combinations.
+  See [M1 creator egress](../../../docs/m1-creator-egress.md) and
+  [M2 CoW, Warm Pool and snapshots](../../../docs/m2-cow-warmpool-snapshots.md).
 * The host firewall drops IPv6 on the sandbox veth in input, output and
   both forwarding directions. Network setup journals the namespace and
   host table separately so cleanup can recover interrupted setup.

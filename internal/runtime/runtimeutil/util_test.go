@@ -25,6 +25,7 @@ func TestMachineIdentityBindsRetryToIsolationAndOwner(t *testing.T) {
 	for _, mutate := range []func(*protocol.Sandbox){
 		func(s *protocol.Sandbox) { s.TrustedLab = true },
 		func(s *protocol.Sandbox) { s.Owner = "bob" },
+		func(s *protocol.Sandbox) { s.FromSnapshotID = "snap-one" },
 		func(s *protocol.Sandbox) { s.Resources.VCPU = 2 },
 		func(s *protocol.Sandbox) { s.Environment.KernelSHA256 = "different" },
 	} {

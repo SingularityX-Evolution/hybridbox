@@ -693,7 +693,7 @@ func TestRelayBytesHookHandshakeBindingAndFailedHandshakeZeroAttribution(t *test
 	mu.Lock()
 	defer mu.Unlock()
 	if len(reports) != 1 {
-		t.Fatalf("expected exactly 1 report (failed handshake must not bill), got %d: %+v", len(reports), reports)
+		t.Fatalf("expected exactly 1 report (failed handshake must not count), got %d: %+v", len(reports), reports)
 	}
 	if reports[0].PeerKey != peerKey.String() || reports[0].BytesUp != int64(len(clientInfoFrame)+len("admitted-payload")) || reports[0].BytesDown != int64(len(serverKeyFrame)+len(serverInfoFrame)) {
 		t.Fatalf("unexpected report: %+v", reports[0])
@@ -704,7 +704,7 @@ func TestRelayBytesHookHandshakeBindingAndFailedHandshakeZeroAttribution(t *test
 }
 
 func TestRelayBytesHookAsyncRetryFixedReportIDSlowSinkAndClockClamp(t *testing.T) {
-	t.Run("lost receipts across 3 attempts retry same immutable ReportID with zero double-billing", func(t *testing.T) {
+	t.Run("lost receipts across 3 attempts retry same immutable ReportID without duplicate metering", func(t *testing.T) {
 		var mu sync.Mutex
 		seenIDs := []string{}
 		seenStarts := []time.Time{}
@@ -773,7 +773,7 @@ func TestRelayBytesHookAsyncRetryFixedReportIDSlowSinkAndClockClamp(t *testing.T
 			}
 		}
 		if len(ledger) != 1 || totalUp != int64(len("retry-up-payload")) || totalDown != int64(len("retry-down-payload")) {
-			t.Fatalf("double-billing or mismatch detected: ledger=%d up=%d down=%d", len(ledger), totalUp, totalDown)
+			t.Fatalf("duplicate metering or mismatch detected: ledger=%d up=%d down=%d", len(ledger), totalUp, totalDown)
 		}
 		st := hook.Stats()
 		if st.Delivered != 1 || st.Retried != 3 || st.PanicsRecovered != 1 || st.UndeliveredReports != 0 {

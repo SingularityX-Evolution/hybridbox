@@ -24,9 +24,19 @@ func (v VMSizing) IsDefault() bool {
 	return v.VCPU == 2 && v.MemoryMiB == 2048
 }
 
-func (v VMSizing) Validate(runtime string) error {
+func (v VMSizing) validateBounds() error {
 	if v.VCPU < 1 || v.VCPU > 1024 {
 		return errors.New("vCPU must be a positive integer up to 1024, subject to the target node limit")
+	}
+	if v.MemoryMiB < 512 || v.MemoryMiB > 16*1024*1024 || v.MemoryMiB%256 != 0 {
+		return errors.New("RAM must be at least 512 MiB in increments of 256 MiB, subject to the target node limit")
+	}
+	return nil
+}
+
+func (v VMSizing) Validate(runtime string) error {
+	if err := v.validateBounds(); err != nil {
+		return err
 	}
 	switch runtime {
 	case "mac-vz":
@@ -36,9 +46,6 @@ func (v VMSizing) Validate(runtime string) error {
 		}
 	default:
 		return fmt.Errorf("resource sizing is unavailable for runtime %q", runtime)
-	}
-	if v.MemoryMiB < 512 || v.MemoryMiB > 16*1024*1024 || v.MemoryMiB%256 != 0 {
-		return errors.New("RAM must be at least 512 MiB in increments of 256 MiB, subject to the target node limit")
 	}
 	return nil
 }

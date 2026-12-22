@@ -306,8 +306,8 @@ func validateRecoveryStore(db *storeDB, cfg Config) error {
 			return errors.New("control recovery could not validate existing tables")
 		}
 	}
-	if err := validateV2Tables(db); err != nil {
-		return errors.New("control recovery requires complete v2 tables")
+	if err := validateTables(db, schemaTables); err != nil {
+		return errors.New("control recovery requires all current schema tables")
 	}
 	var minimum, maximum, count int
 	if err := db.QueryRow("SELECT MIN(version),MAX(version),COUNT(*) FROM control_schema").Scan(&minimum, &maximum, &count); err != nil || minimum != schemaVersion || maximum != schemaVersion || count != 1 {

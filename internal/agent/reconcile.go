@@ -85,6 +85,9 @@ func (a *agent) reconcile(parent context.Context) error {
 					state.Ready = false
 					state.Reason = "NodeRecipeRejected"
 				}
+			} else if b.FromSnapshotID != "" && a.journal.Sandboxes[b.ID].RestoredFrom != b.FromSnapshotID {
+				state.Ready = false
+				state.Reason = "SnapshotRestoreIncomplete"
 			} else if saved, ok := a.journal.Sandboxes[b.ID]; ok && err == nil {
 				// The node journal, not a remote host path, supplies approved storage recipes.
 				state, err = a.ready(ctx, local, state, saved.Profiles)
@@ -136,17 +139,24 @@ func (a *agent) command(parent context.Context, c protocol.Command) error {
 	if op.Action == "resize" {
 		return a.resizeStopped(parent, c)
 	}
-	if b.AccessRevoked && (op.Action == "create" || op.Action == "start") {
+	if b.AccessRevoked && (op.Action == "create" || op.Action == "start" || op.Action == "snapshot-create") {
 		return a.finish(c, protocol.OperationResult{OperationID: op.ID, State: "failed", Error: "AccessRevoked", Runtime: protocol.RuntimeState{ID: b.ID, State: "unknown", Reason: "AccessRevoked"}})
 	}
 	if old, ok := a.journal.Operations[op.ID]; ok {
-		if old.Command.Operation.ExpectedRevision != op.ExpectedRevision || old.Command.Operation.Action != op.Action || old.Command.Sandbox.ID != b.ID || old.Command.Sandbox.Generation != b.Generation {
+		if old.Command.Operation.ExpectedRevision != op.ExpectedRevision || old.Command.Operation.Action != op.Action || old.Command.Sandbox.ID != b.ID || old.Command.Sandbox.Generation != b.Generation || old.Command.Sandbox.FromSnapshotID != b.FromSnapshotID || snapshotID(old.Command) != snapshotID(c) {
 			return errors.New("operation ID changed immutable command")
 		}
 		if old.Result != nil && (old.Result.State == "succeeded" || old.Result.State == "failed") {
 			a.queue(*old.Result)
 			return nil
 		}
+	}
+	if reason := snapshotRejection(c); reason != "" {
+		return a.finish(c, protocol.OperationResult{OperationID: op.ID, State: "failed", Error: reason})
+	}
+	saved := a.journal.Sandboxes[b.ID]
+	if b.FromSnapshotID != "" && saved.RestoredFrom != b.FromSnapshotID && (op.Action == "start" || op.Action == "snapshot-create") {
+		return a.finish(c, protocol.OperationResult{OperationID: op.ID, State: "failed", Error: "SnapshotRestoreIncomplete"})
 	}
 	local, err := approvedSandbox(a.cfg, a.recipes, b)
 	// Revoking an environment recipe must not prevent cleanup of a VM already
@@ -180,8 +190,10 @@ func (a *agent) command(parent context.Context, c protocol.Command) error {
 			return a.finish(c, protocol.OperationResult{OperationID: op.ID, State: "failed", Error: "HostStoragePolicyRejected", Runtime: state})
 		}
 	}
-	a.journal.Sandboxes[b.ID] = savedSandbox{Sandbox: local, Profiles: append([]protocol.StorageProfile(nil), c.StorageProfiles...)}
-	a.journal.Operations[op.ID] = savedOperation{Command: c}
+	if op.Action != "snapshot-create" {
+		a.journal.Sandboxes[b.ID] = savedSandbox{Sandbox: local, RestoredFrom: saved.RestoredFrom, Profiles: append([]protocol.StorageProfile(nil), c.StorageProfiles...)}
+	}
+	a.journal.Operations[op.ID] = savedOperation{Command: journalCommand(c)}
 	// Durable intent precedes every VM-side mutation. A replay always inspects
 	// the same VM ID first, including when a previous command outcome was lost.
 	if err = a.journal.save(a.journalDir); err != nil {
@@ -215,7 +227,11 @@ func (a *agent) command(parent context.Context, c protocol.Command) error {
 	if !a.current(c) {
 		return a.finish(c, protocol.OperationResult{OperationID: op.ID, State: "unknown", Error: "AuthorizationChanged", Runtime: state})
 	}
+	localCommand := c
+	localCommand.Sandbox = local
 	switch op.Action {
+	case "snapshot-create":
+		return a.exportSnapshot(ctx, rt, localCommand, state)
 	case "create", "start":
 		switch state.State {
 		case "running": // No duplicate create after a lost response or agent restart.
@@ -225,13 +241,26 @@ func (a *agent) command(parent context.Context, c protocol.Command) error {
 		case "stopped":
 			state, err = rt.Start(ctx, local)
 		case "absent":
-			if op.Action == "create" {
-				state, err = rt.Create(ctx, local)
+			if b.FromSnapshotID != "" && saved.RestoredFrom == b.FromSnapshotID {
+				err = errors.New("restored workspace is missing")
+			} else if op.Action == "create" {
+				var claimed bool
+				state, claimed, err = warmPoolClaim(ctx, rt, local)
+				if err == nil && !claimed {
+					state, err = rt.Create(ctx, local)
+				}
 			} else {
 				err = errors.New("start requires existing compute")
 			}
 		default:
 			err = errors.New("runtime state requires reconciliation")
+		}
+		if err == nil && op.Action == "create" && b.FromSnapshotID != "" {
+			if state.State != "running" || !state.Ready || state.ID != b.ID || !a.current(c) {
+				err = errors.New("snapshot target unavailable")
+			} else {
+				err = a.restoreWorkspace(ctx, rt, localCommand)
+			}
 		}
 		if err == nil {
 			state, err = a.ready(ctx, local, state, c.StorageProfiles)
@@ -296,7 +325,11 @@ func (a *agent) command(parent context.Context, c protocol.Command) error {
 	if op.Action != "create" && op.Action != "start" {
 		state.Ready = false
 	}
-	return a.finish(c, protocol.OperationResult{OperationID: op.ID, State: "succeeded", Runtime: state})
+	r := protocol.OperationResult{OperationID: op.ID, State: "succeeded", Runtime: state}
+	if op.Action == "create" && b.FromSnapshotID != "" {
+		r.Snapshot = &protocol.SnapshotOperationResult{SnapshotID: b.FromSnapshotID}
+	}
+	return a.finish(c, r)
 }
 
 func (a *agent) resizeStopped(parent context.Context, c protocol.Command) error {
@@ -332,7 +365,7 @@ func (a *agent) resizeStopped(parent context.Context, c protocol.Command) error 
 		return a.finish(c, protocol.OperationResult{OperationID: op.ID, State: "unknown",
 			Error: "NodeResourceSizingUnavailable", Runtime: protocol.RuntimeState{ID: b.ID, State: "unknown"}})
 	}
-	a.journal.Operations[op.ID] = savedOperation{Command: c}
+	a.journal.Operations[op.ID] = savedOperation{Command: journalCommand(c)}
 	if err := a.journal.save(a.journalDir); err != nil {
 		return err
 	}
@@ -377,7 +410,7 @@ func (a *agent) finish(c protocol.Command, r protocol.OperationResult) error {
 	if r.Runtime.State == "" {
 		r.Runtime.State = "unknown"
 	}
-	a.journal.Operations[c.Operation.ID] = savedOperation{Command: c, Result: &r}
+	a.journal.Operations[c.Operation.ID] = savedOperation{Command: journalCommand(c), Result: &r}
 	if err := a.journal.save(a.journalDir); err != nil {
 		return err
 	}
@@ -385,6 +418,10 @@ func (a *agent) finish(c protocol.Command, r protocol.OperationResult) error {
 		if err := runtimeutil.SyncDir(a.journalDir); err != nil {
 			return err
 		}
+	}
+	if c.Operation.Action == "snapshot-create" {
+		a.queue(r)
+		return nil
 	}
 	a.mu.Lock()
 	a.pending[r.OperationID] = r

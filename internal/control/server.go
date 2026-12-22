@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/oidcnet"
@@ -26,6 +27,10 @@ import (
 )
 
 type Config struct {
+	SnapshotStoreURL, SnapshotStoreBucket, SnapshotStorePrefix  string
+	SnapshotStoreRegion, SnapshotStoreLocalDir, SnapshotKEKPath string
+	DefaultMaxSnapshots, DefaultMaxSnapshotMiB                  int
+
 	RegistrationMode                     protocol.RegistrationMode
 	RegistrationDomains                  []string
 	DefaultQuota                         protocol.QuotaSpec
@@ -43,6 +48,11 @@ type Config struct {
 	RemoteFactories                      map[string]RemoteProviderFactory
 }
 type Server struct {
+	cancelM2           context.CancelFunc
+	closeOnce          sync.Once
+	closeErr           error
+	snapshots          snapshotManager
+	warmPool           warmPoolTracker
 	tenant             tenantAuthorizer
 	metering           meteringRecorder
 	egress             egressPolicyHook
@@ -89,6 +99,9 @@ func newServer(parent context.Context, cfg Config, recovery bool) (*Server, erro
 	}
 	if cfg.StateDir == "" || cfg.Issuer == "" || cfg.ClientID == "" || !protocol.ValidID(cfg.Project) {
 		return nil, fmt.Errorf("state directory, issuer, client ID and valid project are required")
+	}
+	if err := (protocol.SnapshotQuotaSpec{MaxSnapshots: cfg.DefaultMaxSnapshots, MaxSnapshotMiB: cfg.DefaultMaxSnapshotMiB}).Validate(); err != nil {
+		return nil, err
 	}
 	if err := cfg.configureM1(); err != nil {
 		return nil, err
@@ -193,16 +206,31 @@ func newServer(parent context.Context, cfg Config, recovery bool) (*Server, erro
 		return nil, fmt.Errorf("initialize membership policy: %w", err)
 	}
 	remoteRetained = true
+	if err := s.startM2(parent); err != nil {
+		return nil, errors.Join(fmt.Errorf("initialize control services: %w", err), s.Close())
+	}
 	return s, nil
 }
 func (s *Server) Close() error {
-	s.identityPolicy.closed.Store(true)
-	s.identityPolicy.invalidate()
-	s.stopIdentityPolicyRefresh()
-	if s.remote != nil {
-		s.remote.Close()
-	}
-	return s.store.close()
+	s.closeOnce.Do(func() {
+		s.identityPolicy.closed.Store(true)
+		s.identityPolicy.invalidate()
+		if s.cancelM2 != nil {
+			s.cancelM2()
+		}
+		s.stopIdentityPolicyRefresh()
+		if s.snapshots != nil {
+			s.closeErr = s.snapshots.Close()
+		}
+		if s.warmPool != nil {
+			s.closeErr = errors.Join(s.closeErr, s.warmPool.Close())
+		}
+		if s.remote != nil {
+			s.remote.Close()
+		}
+		s.closeErr = errors.Join(s.closeErr, s.store.close())
+	})
+	return s.closeErr
 }
 func (s *Server) Handler() http.Handler { return http.HandlerFunc(s.serve) }
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
@@ -226,6 +254,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		if err := s.pki(w, r); err != nil {
 			writeError(w, err)
 		}
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, snapshotObjectPrefix) && s.snapshots.ServeObjectTransfer(w, r) {
 		return
 	}
 	if r.Body != http.NoBody {
@@ -419,6 +450,9 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, a actor) error {
 		default:
 			return fail(403, "forbidden", "endpoint requires user identity")
 		}
+	}
+	if handled, err := s.m2Route(w, r, a); handled || err != nil {
+		return err
 	}
 	if r.Method == http.MethodGet {
 		switch path {

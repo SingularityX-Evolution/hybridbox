@@ -325,8 +325,7 @@ func (d *tenantDirectory) revokeGrants(tx *storeTx, projects map[string]bool, su
 }
 
 // Do not wait for an offline node to reauthorize its queue. Preserve work
-// the new role still permits and leave already-dispatched results to the
-// existing reconciliation path.
+// the new role still permits and cancel any transfer that lost access.
 func (d *tenantDirectory) demoteMember(tx *storeTx, m protocol.ProjectMember) error {
 	if err := d.revokeGrants(tx, map[string]bool{m.ProjectID: true}, m.Subject); err != nil {
 		return err
@@ -337,12 +336,15 @@ func (d *tenantDirectory) demoteMember(tx *storeTx, m protocol.ProjectMember) er
 	}
 	a := actor{subject: m.Subject, project: m.ProjectID, orgID: m.OrgID, role: m.Role}
 	for _, op := range ops {
-		if op.State != "pending" || op.Actor != a.subject || !d.s.inProject(a, op.Project) {
+		if !op.active() || op.Actor != a.subject || !d.s.inProject(a, op.Project) {
 			continue
 		}
 		b, err := get[protocol.Sandbox](tx, "sandbox", op.SandboxID)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
+		}
+		if !op.cancelOnAccessLoss(b) {
+			continue
 		}
 		if err == nil && (b.ID != op.SandboxID || !d.s.inProject(a, b.Project)) {
 			return databaseUnavailable()
@@ -356,7 +358,7 @@ func (d *tenantDirectory) demoteMember(tx *storeTx, m protocol.ProjectMember) er
 			switch op.Action {
 			case "delete-compute", "resize":
 				allowed = access.Delete
-			case "create", "start":
+			case "create", "start", "snapshot-create":
 				allowed = allowed && !b.AccessRevoked
 			}
 			if allowed {
@@ -368,8 +370,7 @@ func (d *tenantDirectory) demoteMember(tx *storeTx, m protocol.ProjectMember) er
 				return err
 			}
 		}
-		op.State, op.Error, op.UpdatedAt = "cancelled", "project role changed", d.s.now()
-		if err := put(tx, "operation", op.ID, op); err != nil {
+		if err := d.s.cancelOperation(tx, op, "project role changed"); err != nil {
 			return err
 		}
 	}

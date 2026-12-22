@@ -23,6 +23,9 @@ var ErrCapacityBusy = errors.New("runtime operation in progress")
 // Capacity reads only this installation's records and dedicated Lima home.
 // The same runtime lock protects this snapshot and create/start admission.
 func (a *Adapter) Capacity(ctx context.Context) (protocol.NodeCapacity, error) {
+	return a.capacity(ctx, true)
+}
+func (a *Adapter) capacity(ctx context.Context, tenant bool) (protocol.NodeCapacity, error) {
 	if err := ctx.Err(); err != nil {
 		return protocol.NodeCapacity{}, err
 	}
@@ -38,38 +41,14 @@ func (a *Adapter) Capacity(ctx context.Context) (protocol.NodeCapacity, error) {
 		return protocol.NodeCapacity{}, ErrCapacityBusy
 	}
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
-	return a.capacityLocked(ctx, "")
+	return a.measureCapacity(ctx, "", tenant)
 }
 
 func (a *Adapter) capacityLocked(ctx context.Context, exclude string) (protocol.NodeCapacity, error) {
+	return a.measureCapacity(ctx, exclude, false)
+}
+func (a *Adapter) measureCapacity(ctx context.Context, exclude string, tenant bool) (protocol.NodeCapacity, error) {
 	c, err := runtimeutil.HostCapacity(a.cfg.StateDir)
-	if err != nil {
-		return c, err
-	}
-	// Count actual allocated blocks, not the sparse virtual disk's maximum size.
-	accounting := a.cfg.AccountingRoot
-	if accounting == "" {
-		accounting = a.cfg.StateDir
-	}
-	err = filepath.WalkDir(accounting, func(path string, entry fs.DirEntry, err error) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err != nil {
-			return err
-		}
-		if !entry.Type().IsRegular() {
-			return nil
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		if s, ok := info.Sys().(*syscall.Stat_t); ok {
-			c.ManagedDiskBytes += s.Blocks * 512
-		}
-		return nil
-	})
 	if err != nil {
 		return c, err
 	}
@@ -106,7 +85,9 @@ func (a *Adapter) capacityLocked(ctx context.Context, exclude string) (protocol.
 		return c, err
 	}
 	known := map[string]bool{}
-	retained := map[string]bool{}
+	workspaces := map[string]int64{}
+	cloned := map[string]bool{}
+	var shared, rawCommit int64
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return c, err
@@ -116,15 +97,26 @@ func (a *Adapter) capacityLocked(ctx context.Context, exclude string) (protocol.
 			return c, errors.New("cannot verify owned machine record")
 		}
 		known[r.Name] = true
-		if !retained[r.Disk] {
-			if _, diskErr := os.Stat(filepath.Join(a.home(), "_disks", r.Disk)); diskErr == nil {
-				retained[r.Disk] = true
-				c.CommittedDiskBytes += int64(r.Sandbox.Resources.DiskGiB) * gib
+		dir := filepath.Join(a.home(), "_disks", r.Disk)
+		path := filepath.Join(dir, "datadisk")
+		if _, ok := workspaces[path]; !ok {
+			if _, diskErr := os.Stat(dir); diskErr == nil {
+				workspaces[path] = int64(r.Sandbox.Resources.DiskGiB) * gib
 			} else if !errors.Is(diskErr, os.ErrNotExist) {
 				return c, diskErr
 			}
 		}
-		if r.Deleted || r.Sandbox.ID == exclude {
+		if r.SourceLabel != "" {
+			cloned[path] = true
+		}
+		if r.Deleted {
+			continue
+		}
+		if r.SourceLabel != "" && !r.ClonePending {
+			shared += 5 * gib
+			cloned[filepath.Join(a.home(), r.Name, "disk")] = true
+		}
+		if r.Sandbox.ID == exclude || tenant && r.Blank {
 			continue
 		}
 		switch {
@@ -139,11 +131,11 @@ func (a *Adapter) capacityLocked(ctx context.Context, exclude string) (protocol.
 			c.ReservedVMs++
 			c.ReservedVCPU += r.Sandbox.Resources.VCPU
 			c.ReservedMemoryMiB += r.Sandbox.Resources.MemoryMiB
+			reserve := r.allocationBytes(true)
 			if r.Allocation != nil {
-				c.ReservedDiskBytes += r.Allocation.DiskBytes
-			} else {
-				c.ReservedDiskBytes += allocationDiskBytes(r.Sandbox, true)
+				reserve = r.Allocation.DiskBytes
 			}
+			c.ReservedDiskBytes += r.uncommittedBytes(reserve)
 		}
 	}
 	for name := range states {
@@ -154,6 +146,50 @@ func (a *Adapter) capacityLocked(ctx context.Context, exclude string) (protocol.
 			return c, errors.New("unregistered VM exists in managed Lima directory")
 		}
 	}
+	for path, size := range workspaces {
+		if cloned[path] {
+			shared += size
+		} else {
+			rawCommit += size
+		}
+	}
+	// APFS may include shared extents in st_blocks for every clone. Only
+	// private workspace blocks can offset future workspace writes. Other
+	// installation files (including templates) enter both ledgers once.
+	var base, raw int64
+	accounting := a.cfg.AccountingRoot
+	if accounting == "" {
+		accounting = a.cfg.StateDir
+	}
+	err = filepath.WalkDir(accounting, func(path string, entry fs.DirEntry, err error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err != nil {
+			return err
+		}
+		if cloned[path] || !entry.Type().IsRegular() {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if s, ok := info.Sys().(*syscall.Stat_t); ok {
+			bytes := s.Blocks * 512
+			if size, ok := workspaces[path]; ok {
+				raw += min(size, bytes)
+			} else {
+				base += bytes
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return c, err
+	}
+	c.ManagedDiskBytes = base + raw
+	c.CommittedDiskBytes = base + shared + rawCommit
 	return c, nil
 }
 
@@ -196,12 +232,30 @@ func checkAdmissionBytes(limits protocol.NodeLimits, c protocol.NodeCapacity, s 
 	return nil
 }
 
-func (a *Adapter) admitLocked(ctx context.Context, s protocol.Sandbox, newCompute bool) error {
+func (r record) allocationBytes(newCompute bool) int64 {
+	if newCompute && r.DiskOrigin != "" {
+		// The retained datadisk is already in the committed ledger.
+		return 5 * gib
+	}
+	return allocationDiskBytes(r.Sandbox, newCompute)
+}
+
+// After the record is published, the ledger already includes the system
+// commitment for a reattached clone. Keep its durable create marker, but
+// do not reserve those five GiB again on a retry or a passive observation.
+func (r record) uncommittedBytes(reserve int64) int64 {
+	if r.DiskOrigin != "" && r.SourceLabel != "" && !r.ClonePending && reserve == r.allocationBytes(true) {
+		return 0
+	}
+	return reserve
+}
+
+func (a *Adapter) admitLocked(ctx context.Context, s protocol.Sandbox, reserve int64) error {
 	c, err := a.capacityLocked(ctx, s.ID)
 	if err != nil {
 		return err
 	}
-	return checkAdmission(a.limits(), c, s, newCompute)
+	return checkAdmissionBytes(a.limits(), c, s, reserve)
 }
 
 // Persist admission while holding the same lock as the runtime mutation. A
@@ -211,11 +265,11 @@ func (a *Adapter) reserveAllocationLocked(ctx context.Context, r *record, newCom
 	if err != nil {
 		return err
 	}
-	reserve := allocationDiskBytes(r.Sandbox, newCompute)
+	reserve := r.allocationBytes(newCompute)
 	if r.Allocation != nil && r.Allocation.DiskBytes > reserve {
 		reserve = r.Allocation.DiskBytes
 	}
-	if err := checkAdmissionBytes(a.limits(), c, r.Sandbox, reserve); err != nil {
+	if err := checkAdmissionBytes(a.limits(), c, r.Sandbox, r.uncommittedBytes(reserve)); err != nil {
 		return err
 	}
 	r.Allocation = &allocationReservation{DiskBytes: reserve}

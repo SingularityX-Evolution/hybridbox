@@ -135,6 +135,9 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 			customCreate := op.Action == "create" && (b.Runtime == "mac-vz" || b.Runtime == "linux-firecracker") && !b.Resources.Sizing().IsDefault()
 			if customCreate && sizingCapability(*a.node, b) == nil {
 				if op.State == "pending" {
+					if err := s.cancelTransfer(tx, op); err != nil {
+						return err
+					}
 					op.State, op.Error, op.UpdatedAt = "cancelled", "target node no longer reports resource sizing support", s.now()
 					if err := s.tenant.ReleaseQuota(tx, b.ID, "cancelled"); err != nil {
 						return err
@@ -155,7 +158,10 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 					allowed = false
 				}
 			}
-			if !allowed || (b.AccessRevoked && (op.Action == "create" || op.Action == "start")) {
+			if !allowed || (b.AccessRevoked && (op.Action == "create" || op.Action == "start" || op.Action == "snapshot-create")) {
+				if err := s.cancelTransfer(tx, op); err != nil {
+					return err
+				}
 				op.State = "cancelled"
 				op.Error = "operation actor is no longer authorized"
 				if queued.hasPendingQuota() {
@@ -212,13 +218,19 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 				byID[b.ID] = b
 				changed = true
 			}
+			c := protocol.Command{Operation: op, Sandbox: b}
+			if dispatch, err := s.attachTransfer(tx, requester, &c); err != nil {
+				return err
+			} else if !dispatch {
+				continue
+			}
 			if customCreate && op.State == "pending" {
 				op.State, op.UpdatedAt = "running", s.now()
 				if err := put(tx, "operation", op.ID, op); err != nil {
 					return err
 				}
 			}
-			c := protocol.Command{Operation: op, Sandbox: b}
+			c.Operation = op
 			for _, m := range b.Mounts {
 				p, e := get[protocol.StorageProfile](tx, "storage", m.Dataset)
 				if e != nil {
@@ -277,6 +289,10 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 	n := *a.node
 	n.LastSeen = s.now()
 	if req.Status != nil {
+		if (req.Status.WarmPool != nil && req.Status.WarmPool.Validate() != nil) ||
+			(req.Status.CoWMode != "" && !protocol.ValidCoWMode(protocol.CoWMode(req.Status.CoWMode))) {
+			return fail(400, "invalid_status", "invalid warm pool or disk mode")
+		}
 		if path := req.Status.TransportPath; path != nil && path.Validate() != nil {
 			return fail(400, "invalid_status", "invalid transport path status")
 		}
@@ -324,6 +340,11 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 				return err
 			}
 		}
+		if req.Status != nil {
+			if err := s.warmPool.OnNodeStatus(tx, n); err != nil {
+				return err
+			}
+		}
 		appliedResults := map[string]bool{}
 		if a.node.PeerKey != "" && a.node.PeerKey != n.PeerKey {
 			grants, e := list[protocol.Grant](tx, "grant")
@@ -368,6 +389,26 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 			if !validRuntime(res.Runtime) {
 				return fail(400, "invalid_request", "invalid runtime state")
 			}
+			restore := op.Action == "create" && b.FromSnapshotID != ""
+			if b.FromSnapshotID != "" && res.Runtime.Ready && !(restore && res.State == "succeeded") {
+				if ok, err := restoreConfirmed(tx, b); err != nil {
+					return err
+				} else if !ok {
+					return fail(409, "state_conflict", "unconfirmed restore cannot be ready")
+				}
+			}
+			if op.Action == "snapshot-create" {
+				if err := s.recordSnapshot(tx, b, op, res); err != nil {
+					return err
+				}
+				continue
+			}
+			if res.Snapshot != nil && (!restore || res.Snapshot.SnapshotID != b.FromSnapshotID) {
+				return fail(400, "invalid_request", "unexpected snapshot result")
+			}
+			if restore && res.State == "succeeded" && res.Snapshot == nil {
+				return fail(409, "state_conflict", "missing snapshot restore confirmation")
+			}
 			if res.State == "succeeded" && !matchesDesired(b, res.Runtime) {
 				return fail(409, "state_conflict", "successful result does not satisfy desired lifecycle and readiness")
 			}
@@ -390,9 +431,26 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 					return err
 				}
 			}
+			if restore {
+				if expired, err := s.expireRestoreOnReport(tx, b, op); err != nil {
+					return err
+				} else if expired {
+					continue
+				}
+			}
 			op.State = res.State
 			op.Error = res.Error
 			op.UpdatedAt = s.now()
+			if restore && (res.State == "failed" || res.State == "succeeded") {
+				if res.State == "succeeded" {
+					if err := put(tx, "restore-confirmed", b.WorkDiskID, b.FromSnapshotID); err != nil {
+						return err
+					}
+				}
+				if err := s.snapshots.ReleaseRestore(tx, op); err != nil {
+					return err
+				}
+			}
 			applyRuntime(&b, res.Runtime)
 			b.UpdatedAt = s.now()
 			if (op.Action == "create" || op.Action == "start") && res.State == "failed" && b.Observed != "running" {
@@ -431,6 +489,16 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 			}
 			if b.Observed == "deleted" {
 				continue
+			}
+			if obs.Runtime.Ready && b.FromSnapshotID != "" {
+				if ok, err := restoreConfirmed(tx, b); err != nil {
+					return err
+				} else if !ok {
+					obs.Runtime.Ready = false
+					if obs.Runtime.Reason == "" {
+						obs.Runtime.Reason = "SnapshotRestoreIncomplete"
+					}
+				}
 			}
 			if !b.AccessRevoked && b.BootID != "" && obs.Runtime.BootID != "" && b.BootID != obs.Runtime.BootID && obs.Runtime.State == "running" {
 				if b.Reason != "UnexpectedGuestRestart" {

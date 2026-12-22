@@ -120,10 +120,7 @@ func (a *agent) renewCertificate(ctx context.Context) error {
 }
 
 func (a *agent) nodeStatus(ctx context.Context) *protocol.NodeStatus {
-	native := "mac-vz"
-	if runtime.GOOS == "linux" {
-		native = "linux-firecracker"
-	}
+	native := nativeRuntime()
 	limits := protocol.DefaultNodeLimits()
 	if a.cfg.Limits != nil {
 		limits = *a.cfg.Limits
@@ -150,7 +147,8 @@ func (a *agent) nodeStatus(ctx context.Context) *protocol.NodeStatus {
 		s.NodeCapabilities = &topology
 		break
 	}
-	if s.NodeCapabilities == nil && a.cfg.Limits == nil {
+	_, reportsPool := a.runtimes[native].(protocol.WarmPoolRuntime)
+	if s.NodeCapabilities == nil && a.cfg.Limits == nil && !reportsPool && a.cfg.CoWMode == "" {
 		return nil
 	}
 	if len(s.Environments) == 0 && a.cfg.Limits == nil {

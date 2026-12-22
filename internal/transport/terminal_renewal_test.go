@@ -11,6 +11,7 @@ import (
 	"os"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/authz"
@@ -187,45 +188,53 @@ func TestMaintainTerminalAuthorizationRetriesThenClosesOnDenial(t *testing.T) {
 func TestTerminalIdleRequiresOnlyInputOrOnlyOutput(t *testing.T) {
 	for _, direction := range []string{"input", "output"} {
 		t.Run(direction, func(t *testing.T) {
-			a, b := net.Pipe()
-			defer a.Close()
-			defer b.Close()
-			_ = b.SetDeadline(time.Now().Add(2 * time.Second))
-			server := &Server{cfg: Config{Terminal: func(ctx context.Context, _ protocol.Sandbox, _ protocol.TerminalRequest, receive func() (protocol.TerminalMessage, error), send func(protocol.TerminalMessage) error) (protocol.ExecResult, error) {
+			synctest.Test(t, func(t *testing.T) {
+				a, b := net.Pipe()
+				defer a.Close()
+				defer b.Close()
+				_ = b.SetDeadline(time.Now().Add(2 * time.Second))
+				server := &Server{cfg: Config{Terminal: func(ctx context.Context, _ protocol.Sandbox, _ protocol.TerminalRequest, receive func() (protocol.TerminalMessage, error), send func(protocol.TerminalMessage) error) (protocol.ExecResult, error) {
+					for i := 0; i < 6; i++ {
+						var err error
+						if direction == "input" {
+							_, err = receive()
+						} else {
+							err = send(protocol.TerminalMessage{Type: "output", Data: []byte("activity")})
+							time.Sleep(40 * time.Millisecond)
+						}
+						if err != nil {
+							return protocol.ExecResult{}, err
+						}
+					}
+					<-ctx.Done()
+					return protocol.ExecResult{}, ctx.Err()
+				}}}
+				start := time.Now()
+				go server.serveTerminalSession(context.Background(), a, protocol.Sandbox{}, protocol.TerminalRequest{Cols: 80, Rows: 24}, nil, 120*time.Millisecond)
+				var accepted response
+				if err := readFrame(b, &accepted); err != nil {
+					t.Fatal(err)
+				}
+				stream := &TerminalStream{conn: b}
 				for i := 0; i < 6; i++ {
-					var err error
 					if direction == "input" {
-						_, err = receive()
-					} else {
-						err = send(protocol.TerminalMessage{Type: "output", Data: []byte("activity")})
+						if err := stream.Send(protocol.TerminalMessage{Type: "input", Data: []byte("activity")}); err != nil {
+							t.Fatal(err)
+						}
 						time.Sleep(40 * time.Millisecond)
-					}
-					if err != nil {
-						return protocol.ExecResult{}, err
+					} else if m, err := stream.Receive(); err != nil || string(m.Data) != "activity" {
+						t.Fatalf("%+v %v", m, err)
 					}
 				}
-				<-ctx.Done()
-				return protocol.ExecResult{}, ctx.Err()
-			}}}
-			go server.serveTerminalSession(context.Background(), a, protocol.Sandbox{}, protocol.TerminalRequest{Cols: 80, Rows: 24}, nil, 120*time.Millisecond)
-			var accepted response
-			if err := readFrame(b, &accepted); err != nil {
-				t.Fatal(err)
-			}
-			stream := &TerminalStream{conn: b}
-			for i := 0; i < 6; i++ {
-				if direction == "input" {
-					if err := stream.Send(protocol.TerminalMessage{Type: "input", Data: []byte("activity")}); err != nil {
-						t.Fatal(err)
-					}
-					time.Sleep(40 * time.Millisecond)
-				} else if m, err := stream.Receive(); err != nil || string(m.Data) != "activity" {
-					t.Fatalf("%+v %v", m, err)
+				// Both directions span more than one idle interval. Only the
+				// peer closing at the last activity deadline counts as expiry.
+				if m, err := stream.Receive(); !errors.Is(err, io.EOF) {
+					t.Fatalf("silent session: got %+v, %v, want EOF", m, err)
 				}
-			}
-			if _, err := stream.Receive(); err == nil {
-				t.Fatal("silent session survived idle deadline")
-			}
+				if elapsed := time.Since(start); elapsed != 5*40*time.Millisecond+120*time.Millisecond {
+					t.Fatalf("unexpected idle disconnect at %s", elapsed)
+				}
+			})
 		})
 	}
 }

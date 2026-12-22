@@ -1,0 +1,214 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate strict SemVer release tag
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          # Strict SemVer 2.0.0 core + optional pre-release identifiers (forbidding
+          # empty segments and leading zeros on pure numeric identifiers). SemVer
+          # build metadata ('+...') is intentionally disallowed for release tags.
+          if ! printf '%s' "$RELEASE_TAG" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'; then
+            echo "refusing non-SemVer tag (build metadata '+' and leading-zero numeric pre-release IDs are disallowed): $RELEASE_TAG" >&2
+            exit 1
+          fi
+
+      # Official GitHub Actions match .github/workflows/ci.yml major tags.
+      # Maintainers should pin these to verified 40-char upstream commit SHAs
+      # when promoting to hardened production release policies.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build 15 release binaries and check 4-platform hbx purity
+        env:
+          SBX_BUILD_MIN_FREE_GB: '4'
+        run: ./scripts/build.sh
+
+      - name: Verify artifact manifest and stage release assets
+        shell: python
+        run: |
+          import hashlib
+          import json
+          import pathlib
+          import shutil
+
+          manifest_path = pathlib.Path("bin/manifest.json")
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          files = manifest.get("files", {})
+
+          expected_binaries = [
+              "darwin-arm64/hbx",
+              "darwin-arm64/sbx",
+              "darwin-arm64/sbx-relay",
+              "darwin-arm64/sbx-runtime-smoke",
+              "linux-amd64/hbx",
+              "linux-amd64/sbx",
+              "linux-amd64/sbx-guest-helper",
+              "linux-amd64/sbx-host-helper",
+              "linux-amd64/sbx-relay",
+              "linux-arm64/hbx",
+              "linux-arm64/sbx",
+              "linux-arm64/sbx-guest-helper",
+              "linux-arm64/sbx-host-helper",
+              "linux-arm64/sbx-relay",
+              "windows-amd64/hbx.exe",
+          ]
+          missing = [name for name in expected_binaries if name not in files]
+          extra = [name for name in files if name not in expected_binaries]
+          if missing or extra or len(files) != 15:
+              raise SystemExit(
+                  f"release artifact mismatch: count={len(files)}, missing={missing}, extra={extra}"
+              )
+
+          stage = pathlib.Path("release-assets")
+          if stage.exists():
+              shutil.rmtree(stage)
+          stage.mkdir(parents=True)
+
+          checksum_lines = []
+          for rel in sorted(expected_binaries):
+              target, filename = rel.split("/", 1)
+              src = pathlib.Path("bin") / rel
+              if filename.endswith(".exe"):
+                  asset_name = f"{filename[:-4]}-{target}.exe"
+              else:
+                  asset_name = f"{filename}-{target}"
+              dst = stage / asset_name
+              shutil.copy2(src, dst)
+              digest = hashlib.file_digest(dst.open("rb"), "sha256").hexdigest()
+              if digest != files[rel]["sha256"]:
+                  raise SystemExit(f"checksum mismatch for {rel}")
+              checksum_lines.append(f"{digest}  {asset_name}")
+
+          manifest_dst = stage / "manifest.json"
+          shutil.copy2(manifest_path, manifest_dst)
+          manifest_digest = hashlib.file_digest(manifest_dst.open("rb"), "sha256").hexdigest()
+          checksum_lines.append(f"{manifest_digest}  manifest.json")
+
+          (stage / "SHA256SUMS").write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
+          print(f"staged {len(expected_binaries)} binaries, manifest.json, and SHA256SUMS")
+
+      - name: Verify staged SHA256SUMS
+        working-directory: release-assets
+        run: sha256sum -c SHA256SUMS
+
+      - name: Publish or update GitHub Release (idempotent via HTTP status)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          REPO_SLUG: ${{ github.repository }}
+          API_URL: ${{ github.api_url }}
+        run: |
+          http_code=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "${API_URL}/repos/${REPO_SLUG}/releases/tags/${RELEASE_TAG}")
+          case "$http_code" in
+            200)
+              gh release upload "${RELEASE_TAG}" \
+                release-assets/* \
+                --clobber
+              ;;
+            404)
+              gh release create "${RELEASE_TAG}" \
+                release-assets/* \
+                --verify-tag \
+                --title "Hybridbox ${RELEASE_TAG}" \
+                --generate-notes
+              ;;
+            *)
+              echo "GitHub Releases API lookup returned unexpected HTTP ${http_code}; refusing blind create" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Verify remote GitHub Release asset set and SHA-256 digests
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        shell: python
+        run: |
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import tempfile
+
+          tag = os.environ["RELEASE_TAG"]
+          stage = pathlib.Path("release-assets")
+          expected = {
+              p.name: (p.stat().st_size, hashlib.file_digest(p.open("rb"), "sha256").hexdigest())
+              for p in sorted(stage.iterdir())
+              if p.is_file()
+          }
+          if len(expected) != 17:
+              raise SystemExit(f"expected 17 local staged assets, found {len(expected)}")
+
+          proc = subprocess.run(
+              ["gh", "release", "view", tag, "--json", "assets"],
+              capture_output=True,
+              text=True,
+              encoding="utf-8",
+              check=True,
+          )
+          remote_assets = {
+              a["name"]: int(a["size"])
+              for a in json.loads(proc.stdout).get("assets", [])
+          }
+          missing = sorted(set(expected) - set(remote_assets))
+          extra = sorted(set(remote_assets) - set(expected))
+          size_mismatches = [
+              f"{name}: local={expected[name][0]} remote={remote_assets[name]}"
+              for name in sorted(set(expected) & set(remote_assets))
+              if remote_assets[name] != expected[name][0]
+          ]
+          if missing or extra or size_mismatches:
+              raise SystemExit(
+                  f"remote release asset set mismatch: missing={missing}, extra={extra}, size_mismatches={size_mismatches}"
+              )
+
+          with tempfile.TemporaryDirectory() as tmp:
+              dl_dir = pathlib.Path(tmp)
+              subprocess.run(
+                  ["gh", "release", "download", tag, "--dir", str(dl_dir), "--clobber"],
+                  check=True,
+              )
+              digest_mismatches = []
+              for name, (_, local_sha) in sorted(expected.items()):
+                  dl_path = dl_dir / name
+                  if not dl_path.is_file():
+                      digest_mismatches.append(f"{name}: missing after download")
+                      continue
+                  remote_sha = hashlib.file_digest(dl_path.open("rb"), "sha256").hexdigest()
+                  if remote_sha != local_sha:
+                      digest_mismatches.append(f"{name}: local={local_sha} remote={remote_sha}")
+              if digest_mismatches:
+                  raise SystemExit(f"remote asset SHA-256 mismatch: {digest_mismatches}")
+              subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=dl_dir, check=True)
+          print(f"verified exact 17-asset set and SHA-256 digests on remote release {tag}")

@@ -5,12 +5,10 @@ import (
 	"strings"
 )
 
-const schemaVersion = 2
-
 // Column order is also the portable v2 row format. Timestamps are Unix
 // milliseconds, flags are 0/1 and an open window has closed_at = 0.
 type schemaTable struct {
-	name, textCols, intCols, primary, unique, index string
+	name, textCols, intCols, primary, unique, index, secondIndex string
 }
 
 var schemaV2 = []schemaTable{
@@ -24,23 +22,28 @@ var schemaV2 = []schemaTable{
 	{name: "metering_balances", textCols: "scope_kind,scope_id,metric_kind", intCols: "balance_units", primary: "scope_kind,scope_id,metric_kind"},
 }
 
-func (t schemaTable) columns() string { return t.textCols + "," + t.intCols }
+func (t schemaTable) columns() string {
+	if t.intCols == "" {
+		return t.textCols
+	}
+	return t.textCols + "," + t.intCols
+}
 
 func (t schemaTable) ddl(mysql bool) []string {
 	var cols []string
-	indexes := "," + t.primary + "," + t.unique + "," + t.index + ","
+	indexes := "," + t.primary + "," + t.unique + "," + t.index + "," + t.secondIndex + ","
 	for _, col := range strings.Split(t.textCols, ",") {
 		typ := "TEXT"
 		if mysql && strings.Contains(indexes, ","+col+",") {
 			typ = "VARBINARY(255)"
 			switch col {
-			case "subject", "owner_subject", "scope_id", "idem_key", "boot_id":
+			case "subject", "owner_subject", "scope_id", "idem_key", "boot_id", "chunk_key":
 				typ = "VARBINARY(1024)"
 			}
 		}
 		cols = append(cols, col+" "+typ+" NOT NULL")
 	}
-	for _, col := range strings.Split(t.intCols, ",") {
+	for _, col := range strings.FieldsFunc(t.intCols, func(r rune) bool { return r == ',' }) {
 		cols = append(cols, col+" BIGINT NOT NULL")
 	}
 	cols = append(cols, "PRIMARY KEY("+t.primary+")")
@@ -50,19 +53,28 @@ func (t schemaTable) ddl(mysql bool) []string {
 	suffix := ""
 	if mysql {
 		suffix = " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
-		if t.index != "" {
-			cols = append(cols, "INDEX idx_"+t.name+"("+t.index+")")
+	}
+	var statements []string
+	for i, index := range []string{t.index, t.secondIndex} {
+		if index == "" {
+			continue
+		}
+		name := "idx_" + t.name
+		if i > 0 {
+			name += "_2"
+		}
+		if mysql {
+			cols = append(cols, "INDEX "+name+"("+index+")")
+		} else {
+			statements = append(statements, "CREATE INDEX IF NOT EXISTS "+name+" ON "+t.name+"("+index+")")
 		}
 	}
-	statements := []string{"CREATE TABLE IF NOT EXISTS " + t.name + "(" + strings.Join(cols, ",") + ")" + suffix}
-	if t.index != "" && !mysql {
-		statements = append(statements, "CREATE INDEX IF NOT EXISTS idx_"+t.name+" ON "+t.name+"("+t.index+")")
-	}
-	return statements
+	create := "CREATE TABLE IF NOT EXISTS " + t.name + "(" + strings.Join(cols, ",") + ")" + suffix
+	return append([]string{create}, statements...)
 }
 
-func validateV2Tables(q querier) error {
-	for _, t := range schemaV2 {
+func validateTables(q querier, tables []schemaTable) error {
+	for _, t := range tables {
 		rows, err := q.Query("SELECT " + t.columns() + " FROM " + t.name + " WHERE 1=0")
 		if err != nil {
 			return err
@@ -70,46 +82,6 @@ func validateV2Tables(q querier) error {
 		if err = errors.Join(rows.Err(), rows.Close()); err != nil {
 			return err
 		}
-	}
-	return nil
-}
-
-// The writer lock covers all dialects. MySQL DDL implicitly commits, so
-// every step is restartable and the version marker is always written last.
-func migrateSchemaV2(db *storeDB, version int) error {
-	if version == schemaVersion {
-		return validateV2Tables(db)
-	}
-	var q querier = db
-	var tx *storeTx
-	if !db.mysql {
-		var err error
-		tx, err = db.Begin()
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		q = tx
-	}
-	for _, t := range schemaV2 {
-		for _, stmt := range t.ddl(db.mysql) {
-			if _, err := q.Exec(stmt); err != nil {
-				return err
-			}
-		}
-	}
-	if err := validateV2Tables(q); err != nil {
-		return err
-	}
-	stmt := "PRAGMA user_version=2"
-	if db.cloud() {
-		stmt = "UPDATE control_schema SET version=2 WHERE version=1"
-	}
-	if _, err := q.Exec(stmt); err != nil {
-		return err
-	}
-	if tx != nil {
-		return tx.Commit()
 	}
 	return nil
 }

@@ -87,6 +87,7 @@ type Mount struct {
 	ReadOnly bool   `json:"read_only"`
 }
 type Sandbox struct {
+	FromSnapshotID   string            `json:"from_snapshot_id,omitempty"`
 	OrgID            string            `json:"org_id,omitempty"`
 	ID               string            `json:"id"`
 	Name             string            `json:"name"`
@@ -114,6 +115,9 @@ type Sandbox struct {
 }
 
 func (s Sandbox) Validate() error {
+	if s.FromSnapshotID != "" && !ValidID(s.FromSnapshotID) {
+		return fmt.Errorf("invalid source snapshot ID")
+	}
 	if !ValidID(s.ID) || !ValidID(s.NodeID) || !ValidID(s.Name) || !ValidID(s.WorkDiskID) {
 		return fmt.Errorf("invalid sandbox, node, name or disk ID")
 	}
@@ -158,10 +162,12 @@ type Operation struct {
 	UpdatedAt        time.Time `json:"updated_at"`
 }
 type Command struct {
-	Operation          Operation        `json:"operation"`
-	Sandbox            Sandbox          `json:"sandbox"`
-	StorageProfiles    []StorageProfile `json:"storage_profiles,omitempty"`
-	ResizeRecoveryOnly bool             `json:"resize_recovery_only,omitempty"`
+	Snapshot           *Snapshot               `json:"snapshot,omitempty"`
+	SnapshotTicket     *SnapshotTransferTicket `json:"snapshot_ticket,omitempty"`
+	Operation          Operation               `json:"operation"`
+	Sandbox            Sandbox                 `json:"sandbox"`
+	StorageProfiles    []StorageProfile        `json:"storage_profiles,omitempty"`
+	ResizeRecoveryOnly bool                    `json:"resize_recovery_only,omitempty"`
 }
 type RuntimeState struct {
 	ID      string `json:"id"`
@@ -279,11 +285,12 @@ type Report struct {
 	Observations []Observation     `json:"observations,omitempty"`
 }
 type OperationResult struct {
-	OperationID string       `json:"operation_id"`
-	State       string       `json:"state"`
-	Error       string       `json:"error,omitempty"`
-	Runtime     RuntimeState `json:"runtime"`
-	Resized     VMSizing     `json:"resized,omitzero"`
+	Snapshot    *SnapshotOperationResult `json:"snapshot,omitempty"`
+	OperationID string                   `json:"operation_id"`
+	State       string                   `json:"state"`
+	Error       string                   `json:"error,omitempty"`
+	Runtime     RuntimeState             `json:"runtime"`
+	Resized     VMSizing                 `json:"resized,omitzero"`
 }
 type Observation struct {
 	Revision   int64                `json:"revision"`

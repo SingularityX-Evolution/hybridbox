@@ -241,7 +241,7 @@ func initPostgresSchema(db *storeDB) error {
 			return err
 		}
 	}
-	return migrateSchemaV2(db, min)
+	return migrateSchema(db, min)
 }
 
 type DatabaseCheck struct {

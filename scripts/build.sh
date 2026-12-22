@@ -44,7 +44,7 @@ build_hbx() {
 # TestDependencyPurity): hbx must never link server, node-host, runtime
 # or guest packages on any supported platform.
 hbx_module=github.com/SingularityX-Evolution/hybridbox
-hbx_forbidden='control agent runtime onboarding hoststorage devidp websso guest'
+hbx_forbidden='control agent runtime onboarding hoststorage devidp websso guest snapshot warmpool'
 # hbx_has_line LIST LINE: exact whole-line match (grep -Fqx). Returns 0 when
 # LINE is present and 1 when absent; any grep failure (status >= 2) aborts.
 hbx_has_line() {

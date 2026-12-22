@@ -32,6 +32,13 @@ func (h *Helper) vmLimits() protocol.VMLimits {
 	})
 }
 
+// Call after restrict so the returned limits match host admission.
+func (h *Helper) effectiveLimits() *protocol.NodeLimits {
+	limits := h.limits()
+	limits.VMLimits = h.vmLimits()
+	return &limits
+}
+
 func (h *Helper) restrict(q Request) error {
 	if q.Limits != nil {
 		if err := q.Limits.Validate(); err != nil {
@@ -56,6 +63,9 @@ func (h *Helper) restrict(q Request) error {
 }
 
 func (h *Helper) capacity(exclude string) (protocol.NodeCapacity, error) {
+	return h.measureCapacity(exclude, false)
+}
+func (h *Helper) measureCapacity(exclude string, tenant bool) (protocol.NodeCapacity, error) {
 	c, err := runtimeutil.HostCapacity(runtimeutil.ExistingCapacityPath(h.Config.StateDir))
 	if err != nil {
 		return c, err
@@ -69,7 +79,17 @@ func (h *Helper) capacity(exclude string) (protocol.NodeCapacity, error) {
 		if err != nil {
 			return c, err
 		}
-		if r.Deleted || r.Sandbox.ID == exclude {
+		if !r.Deleted && r.overlay() {
+			if info, err := os.Lstat(filepath.Join(h.root(r), "rootfs-delta.ext4")); err == nil && info.Mode().IsRegular() {
+				c.CommittedDiskBytes += info.Size()
+				c.ManagedDiskBytes += min(info.Size(), allocatedBytes(info))
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return c, errors.New("invalid root delta")
+			}
+		}
+		// The scheduler can reclaim pool CPU and RAM. Host admission and
+		// replenishment must still include every live blank.
+		if r.Deleted || r.Sandbox.ID == exclude || tenant && r.Blank {
 			continue
 		}
 		if _, err = h.process(r); err == nil {
@@ -93,8 +113,13 @@ func (h *Helper) capacity(exclude string) (protocol.NodeCapacity, error) {
 			return c, errors.New("cannot verify Firecracker workspace capacity")
 		}
 		c.CommittedDiskBytes += info.Size()
-		if disk, ok := info.Sys().(*syscall.Stat_t); ok {
-			c.ManagedDiskBytes += disk.Blocks * 512
+		// st_blocks includes shared XFS extents. Never count them as private.
+		if _, err = os.Lstat(filepath.Join(h.Config.StateDir, "workdisks", entry.Name()+".shared")); errors.Is(err, os.ErrNotExist) {
+			if disk, ok := info.Sys().(*syscall.Stat_t); ok {
+				c.ManagedDiskBytes += min(info.Size(), disk.Blocks*512)
+			}
+		} else if err != nil {
+			return c, err
 		}
 	}
 	return c, nil
@@ -127,6 +152,11 @@ func (h *Helper) admit(r protocol.Sandbox) error {
 		additional = int64(r.Resources.DiskGiB) * runtimeutil.GiB
 	} else if err != nil {
 		return err
+	}
+	if rec, err := h.read(r.ID); err == nil && rec.overlay() {
+		if _, err = os.Lstat(filepath.Join(h.root(rec), "rootfs-delta.ext4")); errors.Is(err, os.ErrNotExist) {
+			additional += runtimeutil.GiB
+		}
 	}
 	return checkAdmission(h.limits(), h.vmLimits(), c, r.Resources, additional)
 }

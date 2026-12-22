@@ -113,6 +113,8 @@ func run(ctx context.Context, args []string, in io.Reader, out, errout io.Writer
 		return a.sharing(ctx, args[0], args[1:])
 	case "nodes", "list", "operations", "catalog":
 		return a.list(ctx, args[0], args[1:])
+	case "snapshot":
+		return snapshotCommand(&a, ctx, args[1:])
 	case "create":
 		return a.create(ctx, args[1:])
 	case "start", "stop", "force-stop", "delete", "resize":
@@ -144,7 +146,8 @@ Hybridbox lightweight client (darwin, linux and windows).
   nodes | list              List project nodes or authorized sandboxes
   catalog                   Read the authorized node, VM, operation and storage directory
   operations [ID] [--wait]  Inspect asynchronous results
-  create NAME               Create on --node with --runtime and --environment JSON
+  snapshot                  Manage workspace snapshots (optional)
+  create NAME               Create on --node with --runtime and --environment JSON [--from-snapshot ID]
                             [--cpu N] [--memory MIB] [--disk GIB] [--wait]
   start|stop|force-stop|delete NAME [--wait]
   resize NAME --cpu N --memory MIB [--wait]    Resize confirmed stopped compute

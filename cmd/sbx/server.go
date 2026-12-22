@@ -21,6 +21,10 @@ func (a *app) control(ctx context.Context, args []string) error {
 	}
 	fs := a.flags("control " + args[0])
 	m1 := applyM1ControlFlags(fs)
+	var m2 func(*control.Config) error
+	if args[0] == "serve" {
+		m2 = applyM2ControlFlags(fs)
+	}
 	state := fs.String("state", ".sbx/control", "private state directory")
 	output := fs.String("output", "", "new backup directory")
 	input := fs.String("input", "", "completed private logical backup directory")
@@ -138,6 +142,9 @@ func (a *app) control(ctx context.Context, args []string) error {
 		WorkloadTTLSeconds: *workloadTTL, WorkloadTrustDomain: *trustDomain, WorkloadCACN: *caCN,
 		WorkloadURNPrefix: *urnPrefix, WorkloadKeyPrefix: *keyPrefix}
 	if e = m1(&cfg); e != nil {
+		return e
+	}
+	if e = m2(&cfg); e != nil {
 		return e
 	}
 	if e = configureRemoteProvider(&cfg, *remoteProvider); e != nil {
