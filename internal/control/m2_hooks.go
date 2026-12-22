@@ -222,6 +222,12 @@ func restoreConfirmed(q querier, b protocol.Sandbox) (bool, error) {
 	return id == b.FromSnapshotID, err
 }
 
+// Optional extension allowing the snapshot manager to determine the final
+// control-plane operation outcome atomically within the same transaction.
+type snapshotOutcomeResolver interface {
+	ResolveSnapshotResult(*storeTx, protocol.Sandbox, protocol.Operation, protocol.OperationResult) (state, reason string, err error)
+}
+
 // Taking a snapshot never changes the source machine's lifecycle or windows.
 func (s *Server) recordSnapshot(tx *storeTx, b protocol.Sandbox, op protocol.Operation, res protocol.OperationResult) error {
 	if res.State == "succeeded" && res.Snapshot == nil {
@@ -230,12 +236,19 @@ func (s *Server) recordSnapshot(tx *storeTx, b protocol.Sandbox, op protocol.Ope
 	if res.Snapshot != nil && res.Snapshot.Validate() != nil {
 		return fail(400, "invalid_request", "invalid snapshot result")
 	}
-	if err := s.snapshots.OnSnapshotResult(tx, b, op, res); err != nil {
+	finalState, finalError := res.State, res.Error
+	if resolver, ok := s.snapshots.(snapshotOutcomeResolver); ok {
+		var err error
+		finalState, finalError, err = resolver.ResolveSnapshotResult(tx, b, op, res)
+		if err != nil {
+			return err
+		}
+	} else if err := s.snapshots.OnSnapshotResult(tx, b, op, res); err != nil {
 		return err
 	}
-	op.State, op.Error, op.UpdatedAt = res.State, res.Error, s.now()
+	op.State, op.Error, op.UpdatedAt = finalState, finalError, s.now()
 	if err := put(tx, "operation", op.ID, op); err != nil {
 		return err
 	}
-	return s.audit(tx, b.NodeID, "operation."+res.State, op.ID)
+	return s.audit(tx, b.NodeID, "operation."+finalState, op.ID)
 }

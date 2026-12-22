@@ -2,4 +2,6 @@
 
 package guest
 
+const defaultMountInfoPath = ""
+
 func syncWorkspace() {}

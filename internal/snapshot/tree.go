@@ -146,10 +146,12 @@ func walkRootExport(ctx context.Context, root *os.Root, relDir string, limits Tr
 			if err != nil {
 				return err
 			}
+			// Symlink mode bits are non-portable across OSes (Linux always 0777,
+			// macOS umask-dependent); normalize to canonical 0777 for cross-platform trees.
 			entry := protocol.SnapshotEntry{
 				Path:       rel,
 				Type:       "symlink",
-				Mode:       perm,
+				Mode:       0777,
 				ModTimeNS:  st.ModTime().UTC().UnixNano(),
 				LinkTarget: target,
 			}
@@ -415,7 +417,17 @@ func ImportTree(ctx context.Context, rootDir string, entries []protocol.Snapshot
 			return err
 		}
 		if opts.Chown {
-			_ = root.Lchown(e.Path, opts.SetUID, opts.SetGID)
+			if err := root.Lchown(e.Path, opts.SetUID, opts.SetGID); err != nil {
+				_ = clearRootContents(root, opts.KeepDir)
+				return err
+			}
+		}
+		if e.ModTimeNS != 0 {
+			mt := time.Unix(0, e.ModTimeNS).UTC()
+			if err := setSymlinkModTime(rootDir, e.Path, mt); err != nil {
+				_ = clearRootContents(root, opts.KeepDir)
+				return err
+			}
 		}
 	}
 
@@ -440,11 +452,15 @@ func ImportTree(ctx context.Context, rootDir string, entries []protocol.Snapshot
 		}
 		if e.ModTimeNS != 0 {
 			mt := time.Unix(0, e.ModTimeNS).UTC()
-			_ = root.Chtimes(e.Path, mt, mt)
+			if err := root.Chtimes(e.Path, mt, mt); err != nil {
+				return err
+			}
 		}
 	}
 	if opts.Chown {
-		_ = os.Lchown(filepath.Clean(rootDir), opts.SetUID, opts.SetGID)
+		if err := os.Lchown(filepath.Clean(rootDir), opts.SetUID, opts.SetGID); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -588,7 +604,9 @@ func unpackFile(ctx context.Context, root *os.Root, e protocol.SnapshotEntry, op
 	}
 	if e.ModTimeNS != 0 {
 		mt := time.Unix(0, e.ModTimeNS).UTC()
-		_ = root.Chtimes(e.Path, mt, mt)
+		if err := root.Chtimes(e.Path, mt, mt); err != nil {
+			return err
+		}
 	}
 	return nil
 }

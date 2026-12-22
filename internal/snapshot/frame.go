@@ -44,7 +44,8 @@ func (w *FrameWriter) ensureHeader() error {
 }
 
 // WriteEntry writes one validated SnapshotEntry and, for regular files, copies
-// exact entry.Size bytes from content.
+// exact entry.Size bytes from content. ChunkDigests are stripped from the wire
+// header so arbitrarily large files never overflow the 64 KiB frame header cap.
 func (w *FrameWriter) WriteEntry(entry protocol.SnapshotEntry, content io.Reader) error {
 	if w.closed {
 		return errors.New("frame writer already closed")
@@ -55,7 +56,9 @@ func (w *FrameWriter) WriteEntry(entry protocol.SnapshotEntry, content io.Reader
 	if err := w.ensureHeader(); err != nil {
 		return err
 	}
-	header, err := json.Marshal(entry)
+	wireEntry := entry
+	wireEntry.ChunkDigests = nil
+	header, err := json.Marshal(wireEntry)
 	if err != nil {
 		return err
 	}

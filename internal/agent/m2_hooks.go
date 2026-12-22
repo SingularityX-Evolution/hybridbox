@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"runtime"
 	"time"
@@ -9,6 +10,8 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
 )
+
+const maxSnapshotOperationResultBytes = 4096
 
 // Snapshot implementations register during init. Both receive the approved
 // local recipe. Imports must be replayable until the journal records success.
@@ -125,6 +128,9 @@ func (a *agent) exportSnapshot(ctx context.Context, rt protocol.Runtime, c proto
 	result, err := snapshotExecute(ctx, a, rt, c)
 	if err == nil && result.SnapshotID == c.Snapshot.SnapshotID && result.Validate() == nil {
 		r.State, r.Error, r.Snapshot = "succeeded", "", &result
+		if raw, merr := json.Marshal(r); merr != nil || len(raw) > maxSnapshotOperationResultBytes {
+			r.State, r.Error, r.Snapshot = "failed", "SnapshotResultTooLarge", nil
+		}
 	} else if ctx.Err() != nil {
 		r.State = "unknown"
 	}

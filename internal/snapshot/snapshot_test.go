@@ -735,3 +735,203 @@ func TestS3StoreSigV4PresignAndDelete(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 }
+
+func TestFrameStreamStripsChunkDigestsForLargeFiles(t *testing.T) {
+	// Construct a single file entry carrying 1,500 repeated chunk digests (> 96 KiB
+	// JSON if kept on wire), verifying WriteFrameStream strips ChunkDigests so the
+	// wire frame header stays strictly under MaxFrameHeaderBytes (64 KiB).
+	payload := deterministicBytes(0x7a, 128<<10)
+	digest := sha256Hex(payload)
+	digests := make([]string, 1500)
+	for i := range digests {
+		digests[i] = digest
+	}
+	entries := []protocol.SnapshotEntry{
+		{Path: "big", Type: "dir", Mode: 0755, ModTimeNS: 1700000000_000000000},
+		{
+			Path:         "big/repeated.bin",
+			Type:         "file",
+			Mode:         0640,
+			Size:         int64(len(payload)),
+			ModTimeNS:    1700000001_000000000,
+			ChunkDigests: digests,
+		},
+	}
+
+	var buf bytes.Buffer
+	if err := WriteFrameStream(context.Background(), &buf, entries, func(e protocol.SnapshotEntry) (io.ReadCloser, error) {
+		if e.Path != "big/repeated.bin" {
+			t.Fatalf("unexpected open for %q", e.Path)
+		}
+		return io.NopCloser(bytes.NewReader(payload)), nil
+	}); err != nil {
+		t.Fatalf("WriteFrameStream failed for entry with 1500 chunk digests: %v", err)
+	}
+
+	// Verify the encoded header lengths in the stream are all well below 64 KiB.
+	dst := t.TempDir()
+	var decodedEntries []protocol.SnapshotEntry
+	err := ReadFrameStream(context.Background(), bytes.NewReader(buf.Bytes()), DefaultTreeLimits(), func(e protocol.SnapshotEntry, r io.Reader) error {
+		if len(e.ChunkDigests) != 0 {
+			t.Fatalf("wire frame unexpectedly retained %d chunk digests", len(e.ChunkDigests))
+		}
+		decodedEntries = append(decodedEntries, e)
+		if e.Type == "file" {
+			got, err := io.ReadAll(r)
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(got, payload) {
+				t.Fatalf("payload mismatch: got %d bytes want %d", len(got), len(payload))
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ReadFrameStream failed: %v", err)
+	}
+	if len(decodedEntries) != 2 {
+		t.Fatalf("decoded %d entries want 2", len(decodedEntries))
+	}
+
+	// Also verify ImportTree with the decoded payload succeeds cleanly.
+	if err := ImportTree(context.Background(), dst, entries, func(e protocol.SnapshotEntry) (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(payload)), nil
+	}, ImportOptions{}); err != nil {
+		t.Fatalf("ImportTree failed: %v", err)
+	}
+	gotOnDisk, err := os.ReadFile(filepath.Join(dst, "big", "repeated.bin"))
+	if err != nil || !bytes.Equal(gotOnDisk, payload) {
+		t.Fatalf("imported file mismatch: err=%v len=%d", err, len(gotOnDisk))
+	}
+}
+
+func TestRestorePostWriteVerificationAndMetadataConsistency(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ring, err := ParseKEKRing([]byte(hex.EncodeToString(deterministicBytes(0x88, 32))))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srcDir := t.TempDir()
+	writeWorkspaceTree(t, srcDir, map[string][]byte{
+		"dir/alpha.txt": []byte("alpha-data"),
+		"dir/beta.txt":  []byte("beta-data"),
+	}, map[string]string{
+		"dir/link.txt": "alpha.txt",
+	})
+	tsFile := time.Unix(1710000123, 456000000).UTC()
+	tsLink := time.Unix(1710000456, 789000000).UTC()
+	if err := os.Chmod(filepath.Join(srcDir, "dir", "alpha.txt"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(filepath.Join(srcDir, "dir", "alpha.txt"), tsFile, tsFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := setSymlinkModTime(srcDir, "dir/link.txt", tsLink); err != nil {
+		t.Fatal(err)
+	}
+
+	dek, err := GenerateDEK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped, err := ring.WrapDEKBundle("proj-v", "snap-v", DEKBundle{Primary: dek})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := protocol.Snapshot{
+		SnapshotID:      "snap-v",
+		Project:         "proj-v",
+		Owner:           "alice",
+		SourceSandboxID: "sbx-v",
+		Format:          protocol.SnapshotFormatFileTreeCDC,
+		State:           protocol.SnapshotStateCreating,
+		Arch:            "arm64",
+		WrappedDEK:      wrapped,
+	}
+	objects := map[string][]byte{}
+	var manifestRaw []byte
+	res, err := Export(context.Background(), ExportParams{
+		Snapshot:         snap,
+		DEK:              dek,
+		ProjectScopeHMAC: ring.ProjectScopeHMAC("proj-v"),
+		UploadChunk: func(_ context.Context, k string, b []byte) error {
+			objects[k] = append([]byte(nil), b...)
+			return nil
+		},
+		UploadManifest: func(_ context.Context, raw []byte) error {
+			manifestRaw = append([]byte(nil), raw...)
+			return nil
+		},
+	}, func(ctx context.Context, emit func(protocol.SnapshotEntry, io.Reader) error) error {
+		return ExportTree(ctx, srcDir, DefaultTreeLimits(), emit)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap.State = protocol.SnapshotStateReady
+	snap.ManifestSHA256 = res.ManifestSHA256
+	snap.LogicalBytes = res.LogicalBytes
+	snap.StoredBytes = res.StoredBytes
+	snap.ChunkCount = res.ChunkCount
+	snap.Signature, err = SignSnapshot(priv, snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Faithful import + VerifyExport passes and matches canonical tree hash & symlink mtime.
+	goodDst := t.TempDir()
+	err = Restore(context.Background(), RestoreParams{
+		Snapshot:         snap,
+		ControlPublicKey: pub,
+		DEKs:             DEKBundle{Primary: dek},
+		DownloadManifest: func(context.Context) ([]byte, error) { return manifestRaw, nil },
+		DownloadChunk:    func(_ context.Context, k string) ([]byte, error) { return objects[k], nil },
+		VerifyExport: func(ctx context.Context, emit func(protocol.SnapshotEntry, io.Reader) error) error {
+			return ExportTree(ctx, goodDst, DefaultTreeLimits(), emit)
+		},
+	}, func(ctx context.Context, entries []protocol.SnapshotEntry, open func(protocol.SnapshotEntry) (io.ReadCloser, error)) error {
+		return ImportTree(ctx, goodDst, entries, open, ImportOptions{})
+	})
+	if err != nil {
+		t.Fatalf("faithful restore with VerifyExport failed: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		li, err := os.Lstat(filepath.Join(goodDst, "dir", "link.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !li.ModTime().UTC().Equal(tsLink) {
+			t.Fatalf("symlink mtime mismatch: got %v want %v", li.ModTime().UTC(), tsLink)
+		}
+	}
+
+	// 2. Runtime that silently drops a file and returns nil MUST fail post-write verification!
+	badDst := t.TempDir()
+	err = Restore(context.Background(), RestoreParams{
+		Snapshot:         snap,
+		ControlPublicKey: pub,
+		DEKs:             DEKBundle{Primary: dek},
+		DownloadManifest: func(context.Context) ([]byte, error) { return manifestRaw, nil },
+		DownloadChunk:    func(_ context.Context, k string) ([]byte, error) { return objects[k], nil },
+		VerifyExport: func(ctx context.Context, emit func(protocol.SnapshotEntry, io.Reader) error) error {
+			return ExportTree(ctx, badDst, DefaultTreeLimits(), emit)
+		},
+	}, func(ctx context.Context, entries []protocol.SnapshotEntry, open func(protocol.SnapshotEntry) (io.ReadCloser, error)) error {
+		filtered := make([]protocol.SnapshotEntry, 0, len(entries))
+		for _, e := range entries {
+			if e.Path == "dir/beta.txt" {
+				continue // silently drop file while returning nil
+			}
+			filtered = append(filtered, e)
+		}
+		return ImportTree(ctx, badDst, filtered, open, ImportOptions{})
+	})
+	if err == nil {
+		t.Fatal("restore succeeded despite runtime silently omitting dir/beta.txt")
+	}
+}

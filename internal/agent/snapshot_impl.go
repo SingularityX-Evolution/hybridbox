@@ -12,7 +12,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
@@ -25,6 +27,8 @@ const (
 	snapshotObjectPathPref  = "/v1/snapshot-objects/"
 	snapshotSessionChunkKey = "__control_session__"
 	snapshotKeyChunkKey     = "__control_key__"
+	chunkRegisterPageSize   = 256
+	restoreChunkURLPageSize = 256
 )
 
 func init() {
@@ -43,8 +47,10 @@ func newTransferTransport(cfg client.Config) (*transferTransport, error) {
 	ext := &http.Client{
 		Timeout: 5 * time.Minute,
 		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
-			Proxy:           nil,
+			TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
+			Proxy:               nil,
+			MaxIdleConns:        32,
+			MaxIdleConnsPerHost: 16,
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
@@ -77,8 +83,10 @@ func newTransferTransport(cfg client.Config) (*transferTransport, error) {
 		ctrl = &http.Client{
 			Timeout: 5 * time.Minute,
 			Transport: &http.Transport{
-				TLSClientConfig: tc,
-				Proxy:           nil,
+				TLSClientConfig:     tc,
+				Proxy:               nil,
+				MaxIdleConns:        32,
+				MaxIdleConnsPerHost: 16,
 			},
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		}
@@ -236,12 +244,28 @@ func executeSnapshot(ctx context.Context, a *agent, rt protocol.Runtime, c proto
 		parentEnv = &env
 	}
 
-	presignAndUpload := func(ctx context.Context, chunkKey string, cipherBlob []byte) error {
+	const (
+		presignBatchMaxCount = 128
+		presignBatchMaxBytes = 16 << 20
+	)
+	type pendingUpload struct {
+		key  string
+		blob []byte
+	}
+	var pending []pendingUpload
+	var pendingBytes int64
+
+	flushUploads := func(ctx context.Context) error {
+		if len(pending) == 0 {
+			return nil
+		}
+		items := make([]map[string]any, len(pending))
+		for i, p := range pending {
+			items[i] = map[string]any{"chunk_key": p.key, "size_bytes": int64(len(p.blob))}
+		}
 		reqBody, err := json.Marshal(map[string]any{
-			"action": "presign",
-			"chunks": []map[string]any{
-				{"chunk_key": chunkKey, "size_bytes": int64(len(cipherBlob))},
-			},
+			"action":  "presign",
+			"presign": items,
 		})
 		if err != nil {
 			return err
@@ -253,19 +277,79 @@ func executeSnapshot(ctx context.Context, a *agent, rt protocol.Runtime, c proto
 		var resp struct {
 			Chunks []protocol.SnapshotPresignedURL `json:"chunks"`
 		}
-		if err := json.Unmarshal(raw, &resp); err != nil || len(resp.Chunks) != 1 || resp.Chunks[0].ChunkKey != chunkKey || resp.Chunks[0].Method != http.MethodPut {
+		if err := json.Unmarshal(raw, &resp); err != nil || len(resp.Chunks) != len(pending) {
 			return errors.New("invalid chunk presign response")
 		}
-		_, err = tx.putBytes(ctx, resp.Chunks[0].URL, cipherBlob, "application/octet-stream")
-		return err
+		for i, p := range pending {
+			u := resp.Chunks[i]
+			if u.ChunkKey != p.key || u.Method != http.MethodPut {
+				return errors.New("invalid chunk presign response")
+			}
+		}
+		const uploadWorkers = 8
+		workers := uploadWorkers
+		if len(pending) < workers {
+			workers = len(pending)
+		}
+		upCtx, cancelUp := context.WithCancel(ctx)
+		defer cancelUp()
+		jobs := make(chan int, len(pending))
+		for i := range pending {
+			jobs <- i
+		}
+		close(jobs)
+		var firstErr error
+		var errMu sync.Mutex
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					if upCtx.Err() != nil {
+						return
+					}
+					if _, err := tx.putBytes(upCtx, resp.Chunks[idx].URL, pending[idx].blob, "application/octet-stream"); err != nil {
+						errMu.Lock()
+						if firstErr == nil {
+							firstErr = err
+							cancelUp()
+						}
+						errMu.Unlock()
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if firstErr != nil {
+			return firstErr
+		}
+		pending = pending[:0]
+		pendingBytes = 0
+		return nil
+	}
+
+	presignAndUpload := func(ctx context.Context, chunkKey string, cipherBlob []byte) error {
+		cp := make([]byte, len(cipherBlob))
+		copy(cp, cipherBlob)
+		pending = append(pending, pendingUpload{key: chunkKey, blob: cp})
+		pendingBytes += int64(len(cp))
+		if len(pending) >= presignBatchMaxCount || pendingBytes >= presignBatchMaxBytes {
+			return flushUploads(ctx)
+		}
+		return nil
 	}
 
 	uploadManifest := func(ctx context.Context, rawManifest []byte) error {
+		if err := flushUploads(ctx); err != nil {
+			return err
+		}
 		_, err := tx.putBytes(ctx, c.SnapshotTicket.ManifestURL.URL, rawManifest, "application/json")
 		return err
 	}
 
-	return snapshot.Export(ctx, snapshot.ExportParams{
+	res, err := snapshot.Export(ctx, snapshot.ExportParams{
 		Snapshot:         *c.Snapshot,
 		DEK:              sessionInfo.DEKBundle.Primary,
 		ProjectScopeHMAC: sessionInfo.ProjectScopeHMAC,
@@ -276,6 +360,56 @@ func executeSnapshot(ctx context.Context, a *agent, rt protocol.Runtime, c proto
 	}, func(ctx context.Context, emit func(protocol.SnapshotEntry, io.Reader) error) error {
 		return ws.ExportWorkspaceTree(ctx, c.Sandbox, emit)
 	})
+	if err != nil {
+		return protocol.SnapshotOperationResult{}, err
+	}
+
+	// Register the full chunk inventory out-of-band in bounded pages so the
+	// heartbeat OperationResult stays strictly O(1) and never approaches the
+	// 1 MiB node report body cap even for snapshots with thousands of chunks.
+	total := len(res.Chunks)
+	for page, start := 0, 0; start < total; page, start = page+1, start+chunkRegisterPageSize {
+		end := start + chunkRegisterPageSize
+		if end > total {
+			end = total
+		}
+		regBody, err := json.Marshal(map[string]any{
+			"action":          "register_chunks",
+			"manifest_sha256": res.ManifestSHA256,
+			"page":            page,
+			"total_chunks":    total,
+			"chunks":          res.Chunks[start:end],
+		})
+		if err != nil {
+			return protocol.SnapshotOperationResult{}, err
+		}
+		if _, err := tx.putBytes(ctx, sessionURL, regBody, "application/json"); err != nil {
+			return protocol.SnapshotOperationResult{}, err
+		}
+	}
+
+	return protocol.SnapshotOperationResult{
+		SnapshotID:      res.SnapshotID,
+		ManifestSHA256:  res.ManifestSHA256,
+		PlainTreeSHA256: res.PlainTreeSHA256,
+		LogicalBytes:    res.LogicalBytes,
+		StoredBytes:     res.StoredBytes,
+		ChunkCount:      0,
+		Chunks:          nil,
+	}, nil
+}
+
+func appendQueryParams(rawURL string, params map[string]string) (string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", err
+	}
+	q := u.Query()
+	for k, v := range params {
+		q.Set(k, v)
+	}
+	u.RawQuery = q.Encode()
+	return u.String(), nil
 }
 
 func restoreSnapshot(ctx context.Context, a *agent, rt protocol.Runtime, c protocol.Command) error {
@@ -316,10 +450,50 @@ func restoreSnapshot(ctx context.Context, a *agent, rt protocol.Runtime, c proto
 		return err
 	}
 	var keyResp struct {
-		DEKBundle snapshot.DEKBundle `json:"dek_bundle"`
+		DEKBundle   snapshot.DEKBundle `json:"dek_bundle"`
+		TotalChunks int                `json:"total_chunks"`
 	}
 	if err := json.Unmarshal(keyRaw, &keyResp); err != nil {
 		return errors.New("invalid restore key response")
+	}
+
+	if len(chunkURLs) < keyResp.TotalChunks {
+		offset := 0
+		for offset >= 0 && offset < keyResp.TotalChunks {
+			pageURL, err := appendQueryParams(keyURL, map[string]string{
+				"chunks": "1",
+				"offset": strconv.Itoa(offset),
+				"limit":  strconv.Itoa(restoreChunkURLPageSize),
+			})
+			if err != nil {
+				return err
+			}
+			pageRaw, err := tx.getBytes(ctx, pageURL, 2<<20)
+			if err != nil {
+				return err
+			}
+			var pageResp struct {
+				Chunks     []protocol.SnapshotPresignedURL `json:"chunks"`
+				Total      int                             `json:"total"`
+				NextOffset int                             `json:"next_offset"`
+			}
+			if err := json.Unmarshal(pageRaw, &pageResp); err != nil {
+				return errors.New("invalid restore chunk URL page response")
+			}
+			if len(pageResp.Chunks) == 0 {
+				break
+			}
+			for _, ch := range pageResp.Chunks {
+				if ch.Method != http.MethodGet || ch.ChunkKey == "" || ch.URL == "" {
+					return errors.New("invalid presigned chunk download entry")
+				}
+				chunkURLs[ch.ChunkKey] = ch.URL
+			}
+			if pageResp.NextOffset <= offset {
+				break
+			}
+			offset = pageResp.NextOffset
+		}
 	}
 
 	return snapshot.Restore(ctx, snapshot.RestoreParams{
@@ -335,6 +509,9 @@ func restoreSnapshot(ctx context.Context, a *agent, rt protocol.Runtime, c proto
 				return nil, errors.New("missing presigned download URL for chunk")
 			}
 			return tx.getBytes(ctx, u, snapshot.MaxChunkCipherBytes)
+		},
+		VerifyExport: func(ctx context.Context, emit func(protocol.SnapshotEntry, io.Reader) error) error {
+			return ws.ExportWorkspaceTree(ctx, c.Sandbox, emit)
 		},
 	}, func(ctx context.Context, entries []protocol.SnapshotEntry, open func(protocol.SnapshotEntry) (io.ReadCloser, error)) error {
 		return ws.ImportWorkspaceTree(ctx, c.Sandbox, entries, open)

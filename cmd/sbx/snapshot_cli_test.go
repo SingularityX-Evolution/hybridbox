@@ -50,3 +50,47 @@ func TestSBXSnapshotCLICommands(t *testing.T) {
 		t.Fatalf("sbx snapshot delete failed: %s %v", out, err)
 	}
 }
+
+func TestSBXSnapshotCLIWaitFailureAndListFilterErrors(t *testing.T) {
+	cfg := remoteCLIConfig(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sandboxes":
+			_ = json.NewEncoder(w).Encode([]protocol.Sandbox{
+				{ID: "sbx-1", Name: "dup"},
+				{ID: "sbx-2", Name: "dup"},
+				{ID: "sbx-3", Name: "unique"},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes/sbx-3/snapshots":
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(client.SnapshotCreateResponse{
+				SnapshotID: "snap-err",
+				Operation:  protocol.Operation{ID: "op-err", Action: "snapshot-create", State: "pending"},
+				Snapshot:   protocol.Snapshot{SnapshotID: "snap-err", State: protocol.SnapshotStateCreating},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/operations/op-err":
+			_ = json.NewEncoder(w).Encode(protocol.Operation{ID: "op-err", Action: "snapshot-create", State: "failed", Error: "snapshot_quota_exceeded"})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/snapshots/snap-err":
+			_ = json.NewEncoder(w).Encode(protocol.Snapshot{SnapshotID: "snap-err", State: protocol.SnapshotStateFailed, Reason: "snapshot_quota_exceeded"})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/snapshots":
+			_ = json.NewEncoder(w).Encode([]protocol.Snapshot{{SnapshotID: "snap-old", SourceSandboxID: "sbx-gone", State: protocol.SnapshotStateReady}})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	out, _, err := callRemoteCLI(cfg, []string{"--json", "snapshot", "create", "unique", "--wait"}, "")
+	if err == nil || !strings.Contains(err.Error(), "op-err") || !strings.Contains(err.Error(), "snapshot_quota_exceeded") {
+		t.Fatalf("expected sbx wait failure with op ID and reason, got: %v", err)
+	}
+	if !strings.Contains(out, `"id":"op-err"`) {
+		t.Fatalf("json output missing op-err: %s", out)
+	}
+
+	if _, _, err := callRemoteCLI(cfg, []string{"snapshot", "list", "--sandbox", "dup"}, ""); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("expected ambiguous name error, got: %v", err)
+	}
+	out, _, err = callRemoteCLI(cfg, []string{"--json", "snapshot", "list", "--sandbox", "sbx-gone"}, "")
+	if err != nil || !strings.Contains(out, "snap-old") {
+		t.Fatalf("expected deleted sandbox ID filter to succeed: out=%s err=%v", out, err)
+	}
+}

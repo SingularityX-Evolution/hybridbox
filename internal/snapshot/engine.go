@@ -306,10 +306,14 @@ type RestoreParams struct {
 	Snapshot         protocol.Snapshot
 	ControlPublicKey ed25519.PublicKey
 	DEKs             DEKBundle
+	Chunker          ChunkerConfig
 	Limits           TreeLimits
 	MaxPlainChunk    int64
 	DownloadManifest func(ctx context.Context) ([]byte, error)
 	DownloadChunk    func(ctx context.Context, chunkKey string) ([]byte, error)
+	// VerifyExport, when non-nil, re-scans the written workspace after import
+	// and verifies the exact CanonicalTreeSHA256 matches the signed manifest.
+	VerifyExport func(ctx context.Context, emit func(protocol.SnapshotEntry, io.Reader) error) error
 }
 
 // Restore verifies the control-plane Ed25519 signature, verifies the manifest
@@ -376,7 +380,94 @@ func Restore(ctx context.Context, params RestoreParams, runtimeImport func(ctx c
 		}, nil
 	}
 
-	return runtimeImport(ctx, m.Entries, open)
+	if err := runtimeImport(ctx, m.Entries, open); err != nil {
+		return err
+	}
+	if params.VerifyExport != nil {
+		if err := VerifyWorkspaceMatchesManifest(ctx, m, params.Chunker, limits, params.VerifyExport); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// VerifyWorkspaceMatchesManifest re-scans the restored workspace via exportFn
+// using identical FastCDC chunking and canonical sorting, failing closed if any
+// file, directory, symlink, mode, mtime, or byte differs from expected.
+func VerifyWorkspaceMatchesManifest(ctx context.Context, expected protocol.SnapshotManifest, chunkCfg ChunkerConfig, limits TreeLimits, exportFn func(ctx context.Context, emit func(protocol.SnapshotEntry, io.Reader) error) error) error {
+	chunkCfg, err := chunkCfg.normalize()
+	if err != nil {
+		return err
+	}
+	limits = limits.normalize()
+	entries := make([]protocol.SnapshotEntry, 0, len(expected.Entries))
+	seen := make(map[string]string, len(expected.Entries))
+	var logicalBytes int64
+
+	err = exportFn(ctx, func(entry protocol.SnapshotEntry, r io.Reader) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if len(entries) >= limits.MaxEntries {
+			return errors.New("restored workspace entry count exceeds limit")
+		}
+		if err := validateEntryHeader(entry); err != nil {
+			return err
+		}
+		if seen[entry.Path] != "" {
+			return errors.New("duplicate path in restored workspace")
+		}
+		seen[entry.Path] = entry.Type
+		if entry.Type == "symlink" {
+			entry.Mode = 0777
+		}
+		if entry.Type == "file" {
+			if entry.Size > limits.MaxFileBytes || entry.Size > limits.MaxLogicalBytes-logicalBytes {
+				return errors.New("restored workspace size exceeds limit")
+			}
+			var digests []string
+			if entry.Size > 0 {
+				if r == nil {
+					return errors.New("missing file reader during restore verification")
+				}
+				n, cerr := ChunkReader(io.LimitReader(r, entry.Size+1), chunkCfg, func(chunk []byte) error {
+					digests = append(digests, sha256Hex(chunk))
+					return nil
+				})
+				if cerr != nil {
+					return cerr
+				}
+				if n != entry.Size {
+					return fmt.Errorf("restored file %q size mismatch: got %d want %d", entry.Path, n, entry.Size)
+				}
+			}
+			entry.ChunkDigests = digests
+			logicalBytes += entry.Size
+		}
+		if err := entry.Validate(); err != nil {
+			return err
+		}
+		entries = append(entries, entry)
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("post-restore workspace scan failed: %w", err)
+	}
+	if len(entries) != len(expected.Entries) || logicalBytes != expected.LogicalBytes {
+		return errors.New("restored workspace entry count or logical size mismatch")
+	}
+	actualManifest := protocol.SnapshotManifest{
+		RootPath: "/workspace",
+		Entries:  entries,
+	}
+	actualTreeSHA, err := actualManifest.CanonicalTreeSHA256()
+	if err != nil {
+		return fmt.Errorf("restored workspace canonical tree invalid: %w", err)
+	}
+	if subtle.ConstantTimeCompare([]byte(actualTreeSHA), []byte(expected.PlainTreeSHA256)) != 1 {
+		return errors.New("restored workspace canonical tree digest does not match signed manifest")
+	}
+	return nil
 }
 
 type verifiedFileReader struct {
