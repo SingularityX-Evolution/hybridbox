@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"runtime"
 	"time"
@@ -9,6 +10,8 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
 )
+
+const maxSnapshotOperationResultBytes = 4096
 
 // Snapshot implementations register during init. Both receive the approved
 // local recipe. Imports must be replayable until the journal records success.
@@ -31,6 +34,10 @@ func nativeRuntime() string {
 }
 
 func (a *agent) configureM2(ctx context.Context) error {
+	a.installReportBudgetTransport()
+	if err := a.sanitizeAndBudgetPending(ctx); err != nil {
+		return err
+	}
 	rt := a.runtimes[nativeRuntime()]
 	if mode := a.cfg.CoWMode; mode != "" {
 		cow, ok := rt.(protocol.CoWRuntime)
@@ -74,6 +81,8 @@ func (a *agent) configureM2(ctx context.Context) error {
 }
 
 func (a *agent) reportM2(ctx context.Context, status *protocol.NodeStatus) {
+	a.installReportBudgetTransport()
+	a.reconcilePendingSettlementsOnSync(ctx, status)
 	if status == nil {
 		return
 	}
@@ -123,8 +132,42 @@ func snapshotRejection(c protocol.Command) string {
 func (a *agent) exportSnapshot(ctx context.Context, rt protocol.Runtime, c protocol.Command, state protocol.RuntimeState) error {
 	r := protocol.OperationResult{OperationID: c.Operation.ID, State: "failed", Error: "SnapshotCreateFailed", Runtime: state}
 	result, err := snapshotExecute(ctx, a, rt, c)
+	if errors.Is(err, errSnapshotAttemptSuperseded) || errors.Is(err, errSnapshotSettlementRetryable) {
+		// Superseded by a newer attempt OR awaiting retryable attempt-attributed
+		// settlement (P1-2, P2-1): remove any transient "running" entry and do NOT
+		// freeze an unattributed terminal failure into the local journal.
+		a.mu.Lock()
+		if cur, ok := a.pending[c.Operation.ID]; ok && cur.State == "running" {
+			delete(a.pending, c.Operation.ID)
+		}
+		a.mu.Unlock()
+		return nil
+	}
+	var persistErr *snapshotSettlementPersistenceError
+	if errors.As(err, &persistErr) {
+		// Pending settlement file read/write/sync/delete failed (P2-1): clear any
+		// transient "running" entry without freezing a false local terminal result
+		// and propagate the storage error so callers/reconcile do not silently drop it.
+		a.mu.Lock()
+		if cur, ok := a.pending[c.Operation.ID]; ok && cur.State == "running" {
+			delete(a.pending, c.Operation.ID)
+		}
+		a.mu.Unlock()
+		return err
+	}
+	var settledFail *snapshotSettledFailureError
+	if errors.As(err, &settledFail) {
+		r.State = "failed"
+		if settledFail.Reason != "" {
+			r.Error = settledFail.Reason
+		}
+		return a.finish(c, r)
+	}
 	if err == nil && result.SnapshotID == c.Snapshot.SnapshotID && result.Validate() == nil {
 		r.State, r.Error, r.Snapshot = "succeeded", "", &result
+		if raw, merr := json.Marshal(r); merr != nil || len(raw) > maxSnapshotOperationResultBytes {
+			r.State, r.Error, r.Snapshot = "failed", "SnapshotResultTooLarge", nil
+		}
 	} else if ctx.Err() != nil {
 		r.State = "unknown"
 	}
