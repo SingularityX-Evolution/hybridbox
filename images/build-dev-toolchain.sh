@@ -260,6 +260,16 @@ def validate_tmpfs_mount(label, cfg, expected_path, expected_mode):
             fail(f"{label}.options contains duplicate or conflicting option key {key!r}: {raw_opts!r}")
         parsed[key] = val
 
+    for flag_a, flag_b in (
+        ("exec", "noexec"),
+        ("suid", "nosuid"),
+        ("dev", "nodev"),
+        ("ro", "rw"),
+        ("atime", "noatime"),
+    ):
+        if flag_a in parsed and flag_b in parsed:
+            fail(f"{label}.options contains mutually exclusive flags {flag_a!r} and {flag_b!r}: {raw_opts!r}")
+
     if parsed.get("mode") != expected_mode:
         fail(f"{label}.options must set mode={expected_mode}, got {parsed.get('mode')!r}")
     if parsed.get("uid") != "0" or parsed.get("gid") != "0":

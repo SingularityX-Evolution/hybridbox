@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import inspect
 import json
 import os
 import pathlib
+import stat
 import subprocess
 import sys
 import tempfile
@@ -130,7 +132,7 @@ class M2CrossPlatformSnapshotAcceptanceTest(unittest.TestCase):
             self.assertTrue(purity["transitive_deps_recomputed"])
             self.assertTrue(purity["binaries_hashed"])
             prov = next(c for c in report["checks"] if c["id"] == "collector_provenance")
-            self.assertGreater(prov["events_verified"], 15)
+            self.assertEqual(prov["events_verified"], 25)
 
     def test_hardware_mode_refuses_simulated_or_non_bool_flag(self):
         evidence = acc.build_simulated_evidence()
@@ -286,7 +288,7 @@ class M2CrossPlatformSnapshotAcceptanceTest(unittest.TestCase):
         self.assertFalse(rep1["overall_passed"])
 
         ev2 = acc.build_simulated_evidence()
-        ev2["tamper_rejection"]["cases"]["manifest_signature_invalid"]["failed_stage"] = "chunk_aead"
+        ev2["tamper_rejection"]["cases"]["manifest_signature_invalid"]["wait_receipt"]["failed_stage"] = "chunk_aead"
         rep2 = acc.run_acceptance_checks(mode="simulated", evidence=ev2, repo_root=REPO_ROOT)
         self.assertFalse(rep2["overall_passed"])
 
@@ -564,12 +566,15 @@ class M2CrossPlatformSnapshotAcceptanceTest(unittest.TestCase):
             prov_b = next(c for c in rep_boot["checks"] if c["id"] == "collector_provenance")
             self.assertTrue(any("tree_digest" in e for e in prov_b["errors"]))
 
-            # 3. Premature delete (snapshot_delete seq < restore_create seq) MUST FAIL.
+            # 3. Premature delete (snapshot_delete occurs before restore_create with valid monotonic seq) MUST FAIL.
             ev_order = copy.deepcopy(ev)
             parsed_ord = [json.loads(line) for line in transcript_path.read_text(encoding="utf-8").splitlines()]
-            r_ev = next(x for x in parsed_ord if x.get("migration_id") == "mig-mac-to-linux" and x.get("kind") == "restore_create")
-            d_ev = next(x for x in parsed_ord if x.get("migration_id") == "mig-mac-to-linux" and x.get("kind") == "snapshot_delete")
-            r_ev["seq"], d_ev["seq"] = d_ev["seq"], r_ev["seq"]
+            r_idx = next(i for i, x in enumerate(parsed_ord) if x.get("migration_id") == "mig-mac-to-linux" and x.get("kind") == "restore_create")
+            d_idx = next(i for i, x in enumerate(parsed_ord) if x.get("migration_id") == "mig-mac-to-linux" and x.get("kind") == "snapshot_delete")
+            d_ev = parsed_ord.pop(d_idx)
+            parsed_ord.insert(r_idx, d_ev)
+            for new_seq, item in enumerate(parsed_ord, 1):
+                item["seq"] = new_seq
             ord_t = root / "bad_order.jsonl"
             ord_bytes = ("\n".join(json.dumps(x) for x in parsed_ord) + "\n").encode("utf-8")
             ord_t.write_bytes(ord_bytes)
@@ -614,7 +619,7 @@ class M2CrossPlatformSnapshotAcceptanceTest(unittest.TestCase):
         mig_nw = next(c for c in rep_nw["checks"] if c["id"] == "bidirectional_cross_platform_migrations")
         self.assertTrue(any("restore_wait_receipt" in e for e in mig_nw["errors"]))
 
-        # 2. Normal restore without --wait WITH paired restore_wait_receipt PASSES (including hardware transcript).
+        # 2. Normal restore without --wait WITH paired restore_wait_receipt PASSES (exact events_verified=26).
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             ev_pair, manifest_path, _ = _build_full_hardware_fixture(root)
@@ -622,6 +627,7 @@ class M2CrossPlatformSnapshotAcceptanceTest(unittest.TestCase):
                 tok for tok in ev_pair["migrations"][0]["restore_receipt"]["argv"] if tok != "--wait"
             ]
             ev_pair["migrations"][0]["restore_receipt"]["operation_state"] = "pending"
+            ev_pair["migrations"][0]["restore_receipt"]["http_status"] = 202
             op_id = ev_pair["migrations"][0]["restore_receipt"]["operation_id"]
             ev_pair["migrations"][0]["restore_wait_receipt"] = {
                 "argv": ["hbx", "operations", op_id, "--wait"],
@@ -641,6 +647,8 @@ class M2CrossPlatformSnapshotAcceptanceTest(unittest.TestCase):
                 manifest_path=manifest_path, expected_commit=SAMPLE_COMMIT,
             )
             self.assertTrue(rep_pair["overall_passed"], rep_pair)
+            prov_pair = next(c for c in rep_pair["checks"] if c["id"] == "collector_provenance")
+            self.assertEqual(prov_pair["events_verified"], 26)
 
         # 3. Async tamper without --wait AND without wait_receipt MUST FAIL.
         ev_tnw = acc.build_simulated_evidence()
@@ -660,13 +668,13 @@ class M2CrossPlatformSnapshotAcceptanceTest(unittest.TestCase):
         t_dupop = next(c for c in rep_dupop["checks"] if c["id"] == "tamper_rejection")
         self.assertTrue(any("reuses operation_id" in e for e in t_dupop["errors"]))
 
-        # 5. Contradictory operation_state='succeeded' on async tamper MUST FAIL.
+        # 5. Contradictory operation_state='succeeded' on inline_wait tamper MUST FAIL.
         ev_state = acc.build_simulated_evidence()
         ev_state["tamper_rejection"]["cases"]["ciphertext_bit_flip"]["operation_state"] = "succeeded"
         rep_state = acc.run_acceptance_checks(mode="simulated", evidence=ev_state, repo_root=REPO_ROOT)
         self.assertFalse(rep_state["overall_passed"])
         t_state = next(c for c in rep_state["checks"] if c["id"] == "tamper_rejection")
-        self.assertTrue(any("async operation_state must be 'failed'" in e for e in t_state["errors"]))
+        self.assertTrue(any("inline_wait operation_state must be 'failed'" in e for e in t_state["errors"]))
 
         # 6. Synchronous rejection mode works without operation_id, but rejects invented operation_id.
         ev_sync = acc.build_simulated_evidence()
@@ -803,6 +811,284 @@ class M2CrossPlatformSnapshotAcceptanceTest(unittest.TestCase):
         self.assertFalse(rep_nid["overall_passed"])
         mig_nid = next(c for c in rep_nid["checks"] if c["id"] == "bidirectional_cross_platform_migrations")
         self.assertTrue(any("requires valid protocol ID" in e for e in mig_nid["errors"]))
+
+    def test_p1_1_tamper_after_delete_list_after_probe_and_out_of_order_file_seq_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            ev, manifest_path, transcript_path = _build_full_hardware_fixture(root)
+            base_events = [json.loads(line) for line in transcript_path.read_text(encoding="utf-8").splitlines()]
+
+            def _write_and_run(name: str, ev_list: list[dict]) -> dict:
+                ev_copy = copy.deepcopy(ev)
+                tp = root / f"{name}.jsonl"
+                raw = ("\n".join(json.dumps(x) for x in ev_list) + "\n").encode("utf-8")
+                tp.write_bytes(raw)
+                ev_copy["collector"]["transcript_path"] = str(tp)
+                ev_copy["collector"]["transcript_sha256"] = hashlib.sha256(raw).hexdigest()
+                return acc.run_acceptance_checks(
+                    mode="hardware", evidence=ev_copy, repo_root=REPO_ROOT,
+                    manifest_path=manifest_path, expected_commit=SAMPLE_COMMIT,
+                )
+
+            # 1. Tamper attempt referencing snap-sim-mac2linux moved AFTER snapshot_delete MUST FAIL.
+            after_del = copy.deepcopy(base_events)
+            t_idx = next(i for i, x in enumerate(after_del) if x.get("event_type") == "tamper_attempt" and x.get("case") == "ciphertext_bit_flip")
+            t_ev = after_del.pop(t_idx)
+            after_del.append(t_ev)
+            for new_seq, item in enumerate(after_del, 1):
+                item["seq"] = new_seq
+            rep_ad = _write_and_run("tamper_after_delete", after_del)
+            self.assertFalse(rep_ad["overall_passed"])
+            prov_ad = next(c for c in rep_ad["checks"] if c["id"] == "collector_provenance")
+            self.assertTrue(any("must precede snapshot_delete" in e for e in prov_ad["errors"]), prov_ad["errors"])
+
+            # 2. snapshot_list occurring AFTER tmpfs_probe violates grouped order MUST FAIL.
+            late_list = copy.deepcopy(base_events)
+            l_idx = next(i for i, x in enumerate(late_list) if x.get("migration_id") == "mig-mac-to-linux" and x.get("kind") == "snapshot_list")
+            l_ev = late_list.pop(l_idx)
+            p_idx = next(i for i, x in enumerate(late_list) if x.get("migration_id") == "mig-mac-to-linux" and x.get("event_type") == "tmpfs_probe")
+            late_list.insert(p_idx + 1, l_ev)
+            for new_seq, item in enumerate(late_list, 1):
+                item["seq"] = new_seq
+            rep_ll = _write_and_run("list_after_probe", late_list)
+            self.assertFalse(rep_ll["overall_passed"])
+            prov_ll = next(c for c in rep_ll["checks"] if c["id"] == "collector_provenance")
+            self.assertTrue(any("snapshot_list" in e and "causal violation" in e for e in prov_ll["errors"]), prov_ll["errors"])
+
+            # 3. Swapping two adjacent file lines while keeping their seq integers MUST FAIL file-order seq check.
+            swapped = copy.deepcopy(base_events)
+            swapped[1], swapped[2] = swapped[2], swapped[1]
+            rep_sw = _write_and_run("swapped_file_lines", swapped)
+            self.assertFalse(rep_sw["overall_passed"])
+            prov_sw = next(c for c in rep_sw["checks"] if c["id"] == "collector_provenance")
+            self.assertTrue(any("file order seq violation" in e for e in prov_sw["errors"]), prov_sw["errors"])
+
+    def test_p1_2_mutually_exclusive_modes_pending_to_failed_and_contradictory_wait_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            ev, manifest_path, transcript_path = _build_full_hardware_fixture(root)
+
+            # 1. Verify authentic paired_wait (pending 202 submit -> failed wait) in default fixture transcript.
+            base_events = [json.loads(line) for line in transcript_path.read_text(encoding="utf-8").splitlines()]
+            sub_ev = next(x for x in base_events if x.get("event_type") == "tamper_attempt" and x.get("case") == "manifest_signature_invalid")
+            wait_ev = next(x for x in base_events if x.get("event_type") == "tamper_wait" and x.get("case") == "manifest_signature_invalid")
+            self.assertEqual(sub_ev["operation_state"], "pending")
+            self.assertEqual(sub_ev["http_status"], 202)
+            self.assertNotIn("failed_stage", sub_ev)
+            self.assertEqual(wait_ev["operation_state"], "failed")
+            self.assertEqual(wait_ev["failed_stage"], "manifest_verify")
+            self.assertLess(sub_ev["seq"], wait_ev["seq"])
+
+            # 2. Inline-wait restore (--wait succeeded) with extra contradictory failed restore_wait_receipt MUST FAIL.
+            ev_contra = copy.deepcopy(ev)
+            op_id = ev_contra["migrations"][0]["restore_receipt"]["operation_id"]
+            ev_contra["migrations"][0]["restore_wait_receipt"] = {
+                "argv": ["hbx", "operations", op_id, "--wait"],
+                "exit_code": 1,
+                "operation_id": op_id,
+                "operation_state": "failed",
+                "stdout_sha256": hashlib.sha256(b"contra").hexdigest(),
+            }
+            contra_events = acc.build_transcript_events_from_evidence(ev_contra)
+            ct = root / "contra.jsonl"
+            cbytes = ("\n".join(json.dumps(x) for x in contra_events) + "\n").encode("utf-8")
+            ct.write_bytes(cbytes)
+            ev_contra["collector"]["transcript_path"] = str(ct)
+            ev_contra["collector"]["transcript_sha256"] = hashlib.sha256(cbytes).hexdigest()
+            rep_c = acc.run_acceptance_checks(
+                mode="hardware", evidence=ev_contra, repo_root=REPO_ROOT,
+                manifest_path=manifest_path, expected_commit=SAMPLE_COMMIT,
+            )
+            self.assertFalse(rep_c["overall_passed"])
+            mig_c = next(c for c in rep_c["checks"] if c["id"] == "bidirectional_cross_platform_migrations")
+            prov_c = next(c for c in rep_c["checks"] if c["id"] == "collector_provenance")
+            self.assertTrue(any("inline_wait" in e and "restore_wait_receipt" in e for e in mig_c["errors"]))
+            self.assertTrue(any("inline_wait" in e and "restore_wait" in e for e in prov_c["errors"]))
+
+            # 3. paired_wait submit pre-populating failed_stage MUST FAIL.
+            ev_pre = acc.build_simulated_evidence()
+            ev_pre["tamper_rejection"]["cases"]["manifest_signature_invalid"]["failed_stage"] = "manifest_verify"
+            rep_pre = acc.run_acceptance_checks(mode="simulated", evidence=ev_pre, repo_root=REPO_ROOT)
+            self.assertFalse(rep_pre["overall_passed"])
+            t_pre = next(c for c in rep_pre["checks"] if c["id"] == "tamper_rejection")
+            self.assertTrue(any("must not pre-populate terminal field" in e for e in t_pre["errors"]))
+
+            # 4. inline_wait tamper carrying an extra wait_receipt MUST FAIL.
+            ev_ex = acc.build_simulated_evidence()
+            ev_ex["tamper_rejection"]["cases"]["ciphertext_bit_flip"]["wait_receipt"] = {"operation_id": "op-tamper-1"}
+            rep_ex = acc.run_acceptance_checks(mode="simulated", evidence=ev_ex, repo_root=REPO_ROOT)
+            self.assertFalse(rep_ex["overall_passed"])
+            t_ex = next(c for c in rep_ex["checks"] if c["id"] == "tamper_rejection")
+            self.assertTrue(any("inline_wait must not include extra wait_receipt" in e for e in t_ex["errors"]))
+
+            # 5. sync_reject carrying wait_receipt MUST FAIL.
+            ev_sw = acc.build_simulated_evidence()
+            ev_sw["tamper_rejection"]["cases"]["manifest_signature_invalid"] = {
+                "attempt_id": "att-tamper-3",
+                "rejection_mode": "sync_reject",
+                "snapshot_id": "snap-sim-linux2mac",
+                "target_sandbox_id": "sb-tamper-3",
+                "target_node_id": "node-mac-01",
+                "target_runtime": "mac-vz",
+                "argv": ["hbx", "create", "t3", "--node", "node-mac-01", "--runtime", "mac-vz", "--environment", "/etc/hybridbox/env.json", "--from-snapshot", "snap-sim-linux2mac"],
+                "wait_receipt": {"argv": ["hbx", "operations", "op-x", "--wait"]},
+                "rejected_fail_closed": True,
+                "workspace_mutated": False,
+                "exit_code": 1,
+                "http_status": 400,
+                "failed_stage": "manifest_verify",
+                "error_code": "manifest_signature_invalid",
+                "stderr_sha256": hashlib.sha256(b"sync-w").hexdigest(),
+                "before_workspace_sha256": ev_sw["migrations"][1]["reported_tree_sha256"],
+                "after_workspace_sha256": ev_sw["migrations"][1]["reported_tree_sha256"],
+            }
+            rep_sw = acc.run_acceptance_checks(mode="simulated", evidence=ev_sw, repo_root=REPO_ROOT)
+            self.assertFalse(rep_sw["overall_passed"])
+            t_sw = next(c for c in rep_sw["checks"] if c["id"] == "tamper_rejection")
+            self.assertTrue(any("sync_reject must not include wait_receipt" in e for e in t_sw["errors"]))
+
+    def test_p1_3_hardware_transcript_binds_sync_reject_http_status_and_tamper_stderr_sha256(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            ev, manifest_path, _ = _build_full_hardware_fixture(root)
+            tree_sha = ev["migrations"][1]["reported_tree_sha256"]
+            ev["tamper_rejection"]["cases"]["manifest_signature_invalid"] = {
+                "attempt_id": "att-tamper-3",
+                "rejection_mode": "sync_reject",
+                "snapshot_id": "snap-sim-linux2mac",
+                "target_sandbox_id": "sb-tamper-3",
+                "target_node_id": "node-mac-01",
+                "target_runtime": "mac-vz",
+                "argv": ["hbx", "create", "t3", "--node", "node-mac-01", "--runtime", "mac-vz", "--environment", "/etc/hybridbox/env.json", "--from-snapshot", "snap-sim-linux2mac"],
+                "rejected_fail_closed": True,
+                "workspace_mutated": False,
+                "exit_code": 1,
+                "http_status": 400,
+                "failed_stage": "manifest_verify",
+                "error_code": "manifest_signature_invalid",
+                "stderr_sha256": hashlib.sha256(b"sync-hw-err").hexdigest(),
+                "before_workspace_sha256": tree_sha,
+                "after_workspace_sha256": tree_sha,
+            }
+            sync_events = acc.build_transcript_events_from_evidence(ev)
+
+            def _run_with_events(name: str, ev_list: list[dict]) -> dict:
+                ec = copy.deepcopy(ev)
+                tp = root / f"{name}.jsonl"
+                raw = ("\n".join(json.dumps(x) for x in ev_list) + "\n").encode("utf-8")
+                tp.write_bytes(raw)
+                ec["collector"]["transcript_path"] = str(tp)
+                ec["collector"]["transcript_sha256"] = hashlib.sha256(raw).hexdigest()
+                return acc.run_acceptance_checks(
+                    mode="hardware", evidence=ec, repo_root=REPO_ROOT,
+                    manifest_path=manifest_path, expected_commit=SAMPLE_COMMIT,
+                )
+
+            # 1. Valid hardware run with sync_reject passes with exact 24 verified events.
+            rep_ok = _run_with_events("sync_ok", sync_events)
+            self.assertTrue(rep_ok["overall_passed"], rep_ok)
+            self.assertEqual(rep_ok["hardware_acceptance_verdict"], "HARDWARE_ACCEPTANCE_PASSED")
+            prov_ok = next(c for c in rep_ok["checks"] if c["id"] == "collector_provenance")
+            self.assertEqual(prov_ok["events_verified"], 24)
+
+            # 2. Missing http_status on sync_reject transcript event (matching transcript SHA-256) MUST FAIL.
+            no_http = copy.deepcopy(sync_events)
+            for item in no_http:
+                if item.get("event_type") == "tamper_attempt" and item.get("case") == "manifest_signature_invalid":
+                    del item["http_status"]
+            rep_nh = _run_with_events("sync_no_http", no_http)
+            self.assertFalse(rep_nh["overall_passed"])
+            prov_nh = next(c for c in rep_nh["checks"] if c["id"] == "collector_provenance")
+            self.assertTrue(any("tamper.manifest_signature_invalid" in e for e in prov_nh["errors"]))
+
+            # 3. Mismatched stderr_sha256 on inline_wait tamper transcript event (matching transcript SHA-256) MUST FAIL.
+            bad_err_inline = copy.deepcopy(sync_events)
+            for item in bad_err_inline:
+                if item.get("event_type") == "tamper_attempt" and item.get("case") == "ciphertext_bit_flip":
+                    item["stderr_sha256"] = hashlib.sha256(b"different-stderr").hexdigest()
+            rep_bi = _run_with_events("inline_bad_stderr", bad_err_inline)
+            self.assertFalse(rep_bi["overall_passed"])
+            prov_bi = next(c for c in rep_bi["checks"] if c["id"] == "collector_provenance")
+            self.assertTrue(any("tamper.ciphertext_bit_flip" in e for e in prov_bi["errors"]))
+
+            # 4. Mismatched stderr_sha256 on sync_reject tamper transcript event MUST FAIL.
+            bad_err_sync = copy.deepcopy(sync_events)
+            for item in bad_err_sync:
+                if item.get("event_type") == "tamper_attempt" and item.get("case") == "manifest_signature_invalid":
+                    item["stderr_sha256"] = hashlib.sha256(b"different-sync-stderr").hexdigest()
+            rep_bs = _run_with_events("sync_bad_stderr", bad_err_sync)
+            self.assertFalse(rep_bs["overall_passed"])
+            prov_bs = next(c for c in rep_bs["checks"] if c["id"] == "collector_provenance")
+            self.assertTrue(any("tamper.manifest_signature_invalid" in e for e in prov_bs["errors"]))
+
+    def test_p2_1_collect_hbx_purity_receipt_has_no_allow_dirty_and_rejects_dirty_during_collection(self):
+        self.assertNotIn("allow_dirty", inspect.signature(acc.collect_hbx_purity_receipt).parameters)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            git_env = {
+                **dict(os.environ),
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True, timeout=30)
+            (repo / "README.md").write_text("clean\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=repo, check=True, timeout=30)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, env=git_env, check=True, timeout=30)
+            actual_head = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True, timeout=30
+            ).stdout.strip()
+
+            # Fake go executable that dirties the repo mid-collection.
+            fake_go = root / "fake-go.sh"
+            fake_go.write_text(
+                f"#!/bin/sh\ntouch {str(repo / 'mid-run-dirty.tmp')!r}\necho fmt\nexit 0\n",
+                encoding="utf-8",
+            )
+            fake_go.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+
+            with self.assertRaisesRegex(ValueError, "became dirty during purity collection"):
+                acc.collect_hbx_purity_receipt(repo, expected_commit=actual_head, go_bin=str(fake_go))
+
+    def test_p2_3_strict_cli_validates_sandbox_name_memory_minimum_and_int32_overflow(self):
+        # 1. Invalid create positional sandbox_name MUST FAIL (matches protocol.Sandbox.Validate).
+        ev_name = acc.build_simulated_evidence()
+        ev_name["migrations"][0]["restore_receipt"]["argv"][2] = "Bad_Sandbox_Name!"
+        rep_name = acc.run_acceptance_checks(mode="simulated", evidence=ev_name, repo_root=REPO_ROOT)
+        self.assertFalse(rep_name["overall_passed"])
+        mig_n = next(c for c in rep_name["checks"] if c["id"] == "bidirectional_cross_platform_migrations")
+        self.assertTrue(any("positional[0] requires valid protocol ID" in e for e in mig_n["errors"]))
+
+        # 2. --memory 1 (< 256 MiB server minimum) MUST FAIL.
+        ev_mem = acc.build_simulated_evidence()
+        argv_m = ev_mem["migrations"][0]["restore_receipt"]["argv"]
+        argv_m[argv_m.index("--memory") + 1] = "1"
+        rep_mem = acc.run_acceptance_checks(mode="simulated", evidence=ev_mem, repo_root=REPO_ROOT)
+        self.assertFalse(rep_mem["overall_passed"])
+        mig_m = next(c for c in rep_mem["checks"] if c["id"] == "bidirectional_cross_platform_migrations")
+        self.assertTrue(any("out of valid range [256" in e for e in mig_m["errors"]))
+
+        # 3. --cpu exceeding Go int32 upper bound MUST FAIL.
+        ev_cpu = acc.build_simulated_evidence()
+        argv_c = ev_cpu["migrations"][0]["restore_receipt"]["argv"]
+        argv_c[argv_c.index("--cpu") + 1] = "99999999999"
+        rep_cpu = acc.run_acceptance_checks(mode="simulated", evidence=ev_cpu, repo_root=REPO_ROOT)
+        self.assertFalse(rep_cpu["overall_passed"])
+        mig_c = next(c for c in rep_cpu["checks"] if c["id"] == "bidirectional_cross_platform_migrations")
+        self.assertTrue(any("out of valid range [1" in e for e in mig_c["errors"]))
+
+        # 4. --disk exceeding Go int32 upper bound MUST FAIL.
+        ev_disk = acc.build_simulated_evidence()
+        argv_d = ev_disk["migrations"][0]["restore_receipt"]["argv"]
+        argv_d[argv_d.index("--disk") + 1] = "3000000000"
+        rep_disk = acc.run_acceptance_checks(mode="simulated", evidence=ev_disk, repo_root=REPO_ROOT)
+        self.assertFalse(rep_disk["overall_passed"])
+        mig_d = next(c for c in rep_disk["checks"] if c["id"] == "bidirectional_cross_platform_migrations")
+        self.assertTrue(any("out of valid range [1" in e for e in mig_d["errors"]))
 
 
 if __name__ == "__main__":

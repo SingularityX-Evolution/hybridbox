@@ -542,6 +542,32 @@ class M2BenchmarkTest(unittest.TestCase):
         ):
             self.assertIsNone(pat.fullmatch(bad), f"expected invalid SemVer tag {bad!r} to be rejected")
 
+    def test_dev_toolchain_rejects_mutually_exclusive_tmpfs_flags_in_both_orders(self):
+        script = REPO_ROOT / "images" / "build-dev-toolchain.sh"
+        base_recipe = json.loads((REPO_ROOT / "images" / "dev-toolchain.json").read_text(encoding="utf-8"))
+
+        conflicting_cases = [
+            "mode=0711,uid=0,gid=0,size=16m,noexec,exec,nosuid,nodev",
+            "mode=0711,uid=0,gid=0,size=16m,exec,noexec,nosuid,nodev",
+            "mode=0711,uid=0,gid=0,size=16m,noexec,nosuid,suid,nodev",
+            "mode=0711,uid=0,gid=0,size=16m,noexec,suid,nosuid,nodev",
+            "mode=0711,uid=0,gid=0,size=16m,noexec,nosuid,nodev,dev",
+            "mode=0711,uid=0,gid=0,size=16m,noexec,nosuid,dev,nodev",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            for idx, bad_opts in enumerate(conflicting_cases):
+                bad = json.loads(json.dumps(base_recipe))
+                bad["mounts"]["secrets_tmpfs"]["options"] = bad_opts
+                rp = root / f"conflict_{idx}.json"
+                rp.write_text(json.dumps(bad), encoding="utf-8")
+                proc = subprocess.run(
+                    ["bash", str(script), "--dry-run", "--arch", "amd64", "--recipe", str(rp)],
+                    capture_output=True, text=True, encoding="utf-8", timeout=30,
+                )
+                self.assertNotEqual(proc.returncode, 0, f"expected rejection for options={bad_opts!r}")
+                self.assertIn("mutually exclusive flags", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

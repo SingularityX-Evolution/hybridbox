@@ -84,6 +84,18 @@ FROZEN_SNAPSHOT_STATES = frozenset({"creating", "ready", "deleting", "failed"})
 # Exact protocol.ValidID regex (internal/protocol/types.go:15-17).
 VALID_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}\Z")
 POS_INT_RE = re.compile(r"^[1-9][0-9]*\Z")
+MAX_GO_INT32 = (1 << 31) - 1
+
+# Exact resource bounds matching internal/protocol/types.go:127 (Sandbox.Validate)
+# and safe Go int32 upper limits.
+RESOURCE_INT_BOUNDS: dict[str, tuple[int, int]] = {
+    "--cpu": (1, MAX_GO_INT32),
+    "--memory": (256, MAX_GO_INT32),
+    "--disk": (1, MAX_GO_INT32),
+}
+
+# Mutually exclusive tamper execution/rejection modes.
+TAMPER_REJECTION_MODES = frozenset({"inline_wait", "paired_wait", "sync_reject"})
 
 # Exact cryptographic stage and expected error codes for each tamper test case.
 TAMPER_CASE_CONTRACTS: dict[str, dict[str, Any]] = {
@@ -160,8 +172,9 @@ def parse_strict_cli_argv(
     allowed_flags: dict[str, str],
     required_flags: set[str],
     expected_positionals: int,
+    positional_kinds: tuple[str, ...] | None = None,
 ) -> tuple[list[str], dict[str, Any], list[str]]:
-    """Strictly parse hbx/sbx argv matching cmd/hbx/main.go & operations.go."""
+    """Strictly parse hbx/sbx argv matching cmd/hbx/main.go, operations.go & protocol.Sandbox.Validate."""
     errors: list[str] = []
     if not isinstance(argv, list) or len(argv) < 1 + len(command_tokens):
         return [], {}, [f"invalid CLI argv length: {argv!r}"]
@@ -255,7 +268,14 @@ def parse_strict_cli_argv(
                         if not POS_INT_RE.match(raw_val):
                             errors.append(f"flag {name} requires positive integer, got {raw_val!r}")
                         else:
-                            flags[name] = int(raw_val)
+                            parsed_int = int(raw_val)
+                            min_v, max_v = RESOURCE_INT_BOUNDS.get(name, (1, MAX_GO_INT32))
+                            if parsed_int < min_v or parsed_int > max_v:
+                                errors.append(
+                                    f"flag {name} out of valid range [{min_v}, {max_v}], got {parsed_int}"
+                                )
+                            else:
+                                flags[name] = parsed_int
                     elif kind == "id":
                         if not is_valid_protocol_id(raw_val):
                             errors.append(f"flag {name} requires valid protocol ID, got {raw_val!r}")
@@ -271,6 +291,12 @@ def parse_strict_cli_argv(
         errors.append(
             f"{' '.join(command_tokens)} requires exactly {expected_positionals} positional argument(s), got {len(positionals)}: {positionals!r}"
         )
+    elif positional_kinds is not None:
+        for p_idx, (pval, pkind) in enumerate(zip(positionals, positional_kinds)):
+            if pkind == "id" and not is_valid_protocol_id(pval):
+                errors.append(
+                    f"{' '.join(command_tokens)} positional[{p_idx}] requires valid protocol ID, got {pval!r}"
+                )
     for req in sorted(required_flags):
         if req not in flags or flags[req] in ("", None, False):
             errors.append(f"{' '.join(command_tokens)} missing required flag {req}")
@@ -336,20 +362,20 @@ def collect_hbx_purity_receipt(
     repo_root: pathlib.Path,
     expected_commit: str,
     go_bin: str = "scripts/go",
-    allow_dirty: bool = False,
 ) -> dict[str, Any]:
-    """Execute 4-target `go list -mod=readonly -deps ./cmd/hbx` bound to actual Git HEAD.
+    """Execute 4-target `go list -mod=readonly -deps ./cmd/hbx` bound to a clean Git checkout.
 
     Intended to be invoked on a dedicated build host in a real clean Git
     checkout to produce a verifiable hbx_purity_receipt without modifying
-    frozen scripts/build.sh.
+    frozen scripts/build.sh. Dirty working trees before or after collection are
+    unconditionally rejected.
     """
     commit_before, dirty_before = _read_git_source_state(repo_root)
     if commit_before != expected_commit:
         raise ValueError(
             f"source HEAD before collection ({commit_before}) != expected_commit ({expected_commit})"
         )
-    if dirty_before and not allow_dirty:
+    if dirty_before:
         raise ValueError("refusing to collect purity receipt from a dirty working tree")
 
     go_exec = str((repo_root / go_bin).resolve()) if not os.path.isabs(go_bin) else go_bin
@@ -381,7 +407,7 @@ def collect_hbx_purity_receipt(
         raise ValueError(
             f"source HEAD changed during collection: before={commit_before}, after={commit_after}"
         )
-    if dirty_after and not allow_dirty:
+    if dirty_after:
         raise ValueError("working tree became dirty during purity collection")
 
     return {
@@ -389,7 +415,7 @@ def collect_hbx_purity_receipt(
         "commit": commit_before,
         "source_commit_before": commit_before,
         "source_commit_after": commit_after,
-        "working_tree_dirty": bool(dirty_before or dirty_after),
+        "working_tree_dirty": False,
         "collected_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "targets": targets,
     }
@@ -604,7 +630,7 @@ def _validate_single_migration(
             ):
                 errors.append("cross_project_denied_receipt must record exit!=0, HTTP 403/404, error_code, stderr_sha256")
 
-    # 2. Restore create --from-snapshot receipt + terminal wait verification.
+    # 2. Restore create --from-snapshot receipt + mutually exclusive inline_wait vs paired_wait.
     restore = migration.get("restore_receipt")
     restore_wait = migration.get("restore_wait_receipt")
     if not isinstance(restore, dict):
@@ -616,6 +642,7 @@ def _validate_single_migration(
             allowed_flags=CREATE_FLAGS,
             required_flags={"--node", "--runtime", "--environment", "--from-snapshot"},
             expected_positionals=1,
+            positional_kinds=("id",),
         )
         for perr in r_errs:
             errors.append(f"restore_receipt: {perr}")
@@ -643,11 +670,17 @@ def _validate_single_migration(
         waited_inline = bool(r_flags.get("--wait"))
         if waited_inline:
             if restore.get("operation_state") != "succeeded":
-                errors.append("restore_receipt with --wait must record operation_state='succeeded'")
+                errors.append("restore_receipt with --wait (inline_wait) must record operation_state='succeeded'")
+            if restore_wait is not None:
+                errors.append("restore with --wait (inline_wait) must not include extra restore_wait_receipt")
         else:
-            if restore.get("operation_state") not in ("pending", "running", "succeeded"):
+            if restore.get("operation_state") != "pending":
                 errors.append(
-                    f"restore_receipt without --wait invalid operation_state {restore.get('operation_state')!r}"
+                    f"restore_receipt without --wait (paired_wait) must record operation_state='pending', got {restore.get('operation_state')!r}"
+                )
+            if not is_strict_int(restore.get("http_status")) or restore["http_status"] != 202:
+                errors.append(
+                    f"restore_receipt without --wait (paired_wait) must record http_status=202, got {restore.get('http_status')!r}"
                 )
             if not isinstance(restore_wait, dict):
                 errors.append(
@@ -814,7 +847,7 @@ def validate_tamper_rejection(
     seen_ops: dict[str, str],
     known_snapshot_ids: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Validate stage-bound Fail-Closed tamper rejection distinguishing async_operation vs sync_reject."""
+    """Validate stage-bound Fail-Closed tamper rejection with mutually exclusive inline_wait / paired_wait / sync_reject."""
     errors: list[str] = []
     if not isinstance(record, dict):
         errors.append("tamper_rejection must be a JSON object")
@@ -839,9 +872,12 @@ def validate_tamper_rejection(
             else:
                 seen_attempts.add(attempt_id)
 
-            rejection_mode = outcome.get("rejection_mode", "async_operation")
-            if rejection_mode not in ("async_operation", "sync_reject"):
-                errors.append(f"tamper case {case_name} invalid rejection_mode {rejection_mode!r}")
+            rejection_mode = outcome.get("rejection_mode")
+            if rejection_mode not in TAMPER_REJECTION_MODES:
+                errors.append(
+                    f"tamper case {case_name} invalid rejection_mode {rejection_mode!r} "
+                    f"(must be one of {sorted(TAMPER_REJECTION_MODES)})"
+                )
                 continue
 
             snap_id = outcome.get("snapshot_id")
@@ -866,6 +902,7 @@ def validate_tamper_rejection(
                 allowed_flags=CREATE_FLAGS,
                 required_flags={"--node", "--runtime", "--environment", "--from-snapshot"},
                 expected_positionals=1,
+                positional_kinds=("id",),
             )
             for perr in t_errs:
                 errors.append(f"tamper case {case_name}: {perr}")
@@ -877,50 +914,84 @@ def validate_tamper_rejection(
                 if snap_id and t_flags["--from-snapshot"] != snap_id:
                     errors.append(f"tamper case {case_name} --from-snapshot {t_flags['--from-snapshot']!r} != {snap_id!r}")
 
-            if rejection_mode == "async_operation":
-                op_id = _register_operation_id(outcome.get("operation_id"), f"tamper.{case_name}", seen_ops, errors)
+            waited_inline = bool(t_flags.get("--wait"))
+            before_sha = outcome.get("before_workspace_sha256")
+            terminal_obj: dict[str, Any] = outcome
+
+            if rejection_mode == "inline_wait":
+                if not waited_inline:
+                    errors.append(f"tamper case {case_name} inline_wait requires --wait in argv")
+                if outcome.get("wait_receipt") is not None:
+                    errors.append(f"tamper case {case_name} inline_wait must not include extra wait_receipt")
+                _register_operation_id(outcome.get("operation_id"), f"tamper.{case_name}", seen_ops, errors)
                 if outcome.get("operation_action") != "create":
                     errors.append(f"tamper case {case_name} operation_action must be 'create'")
                 if outcome.get("operation_state") != "failed":
                     errors.append(
-                        f"tamper case {case_name} async operation_state must be 'failed', got {outcome.get('operation_state')!r}"
+                        f"tamper case {case_name} inline_wait operation_state must be 'failed', got {outcome.get('operation_state')!r}"
                     )
-                waited_inline = bool(t_flags.get("--wait"))
-                wait_rec = outcome.get("wait_receipt")
+                if not is_strict_int(outcome.get("exit_code")) or outcome["exit_code"] == 0:
+                    errors.append(f"tamper case {case_name} inline_wait must record non-zero exit_code")
+                if not is_valid_sha256(outcome.get("stderr_sha256")):
+                    errors.append(f"tamper case {case_name} inline_wait missing valid stderr_sha256")
+
+            elif rejection_mode == "paired_wait":
                 if waited_inline:
-                    if not is_strict_int(outcome.get("exit_code")) or outcome["exit_code"] == 0:
-                        errors.append(f"tamper case {case_name} with --wait must record non-zero exit_code")
-                    if not is_valid_sha256(outcome.get("stderr_sha256")):
-                        errors.append(f"tamper case {case_name} missing valid stderr_sha256")
-                else:
-                    if not is_strict_int(outcome.get("exit_code")) or outcome["exit_code"] != 0:
-                        errors.append(f"tamper case {case_name} async submit without --wait must exit 0 (202 queued)")
-                    if not isinstance(wait_rec, dict):
+                    errors.append(f"tamper case {case_name} paired_wait must not pass --wait on create argv")
+                op_id = _register_operation_id(outcome.get("operation_id"), f"tamper.{case_name}", seen_ops, errors)
+                if outcome.get("operation_action") != "create":
+                    errors.append(f"tamper case {case_name} operation_action must be 'create'")
+                if outcome.get("operation_state") != "pending":
+                    errors.append(
+                        f"tamper case {case_name} paired_wait submit must record operation_state='pending', got {outcome.get('operation_state')!r}"
+                    )
+                if not is_strict_int(outcome.get("exit_code")) or outcome["exit_code"] != 0:
+                    errors.append(f"tamper case {case_name} paired_wait submit must exit 0 (202 queued)")
+                if not is_strict_int(outcome.get("http_status")) or outcome["http_status"] != 202:
+                    errors.append(
+                        f"tamper case {case_name} paired_wait submit must record http_status=202, got {outcome.get('http_status')!r}"
+                    )
+                if not is_valid_sha256(outcome.get("stdout_sha256")):
+                    errors.append(f"tamper case {case_name} paired_wait submit missing valid stdout_sha256")
+                for forbidden_submit_key in ("failed_stage", "error_code", "stderr_sha256", "after_workspace_sha256"):
+                    if outcome.get(forbidden_submit_key) is not None:
                         errors.append(
-                            f"tamper case {case_name} without --wait must include a paired wait_receipt running 'hbx operations <id> --wait'"
+                            f"tamper case {case_name} paired_wait submit must not pre-populate terminal field {forbidden_submit_key!r}"
                         )
-                    else:
-                        w_pos, _, w_errs = parse_strict_cli_argv(
-                            wait_rec.get("argv"),
-                            command_tokens=("operations",),
-                            allowed_flags=OPERATIONS_WAIT_FLAGS,
-                            required_flags={"--wait"},
-                            expected_positionals=1,
-                        )
-                        for perr in w_errs:
-                            errors.append(f"tamper case {case_name} wait_receipt: {perr}")
-                        if not w_errs and op_id and w_pos[0] != op_id:
-                            errors.append(f"tamper case {case_name} wait_receipt positional {w_pos[0]!r} != {op_id!r}")
-                        if not is_strict_int(wait_rec.get("exit_code")) or wait_rec["exit_code"] == 0:
-                            errors.append(f"tamper case {case_name} wait_receipt must exit non-zero")
-                        if wait_rec.get("operation_id") != op_id or wait_rec.get("operation_state") != "failed":
-                            errors.append(f"tamper case {case_name} wait_receipt must record operation_state='failed'")
-                        if not is_valid_sha256(wait_rec.get("stderr_sha256")):
-                            errors.append(f"tamper case {case_name} wait_receipt missing valid stderr_sha256")
+                wait_rec = outcome.get("wait_receipt")
+                if not isinstance(wait_rec, dict):
+                    errors.append(
+                        f"tamper case {case_name} paired_wait must include a paired wait_receipt running 'hbx operations <id> --wait'"
+                    )
+                    terminal_obj = {}
+                else:
+                    terminal_obj = wait_rec
+                    w_pos, _, w_errs = parse_strict_cli_argv(
+                        wait_rec.get("argv"),
+                        command_tokens=("operations",),
+                        allowed_flags=OPERATIONS_WAIT_FLAGS,
+                        required_flags={"--wait"},
+                        expected_positionals=1,
+                    )
+                    for perr in w_errs:
+                        errors.append(f"tamper case {case_name} wait_receipt: {perr}")
+                    if not w_errs and op_id and w_pos[0] != op_id:
+                        errors.append(f"tamper case {case_name} wait_receipt positional {w_pos[0]!r} != {op_id!r}")
+                    if not is_strict_int(wait_rec.get("exit_code")) or wait_rec["exit_code"] == 0:
+                        errors.append(f"tamper case {case_name} wait_receipt must exit non-zero")
+                    if wait_rec.get("operation_id") != op_id or wait_rec.get("operation_state") != "failed":
+                        errors.append(f"tamper case {case_name} wait_receipt must record operation_state='failed'")
+                    if not is_valid_sha256(wait_rec.get("stderr_sha256")):
+                        errors.append(f"tamper case {case_name} wait_receipt missing valid stderr_sha256")
+
             else:
-                # Synchronous control-plane rejection: no queued operation ID.
-                if outcome.get("operation_id"):
+                # sync_reject: synchronous control-plane rejection with no queued operation or wait receipt.
+                if outcome.get("operation_id") is not None:
                     errors.append(f"tamper case {case_name} sync_reject must not invent an operation_id")
+                if outcome.get("operation_state") is not None:
+                    errors.append(f"tamper case {case_name} sync_reject must not include operation_state")
+                if outcome.get("wait_receipt") is not None:
+                    errors.append(f"tamper case {case_name} sync_reject must not include wait_receipt")
                 if not is_strict_int(outcome.get("exit_code")) or outcome["exit_code"] == 0:
                     errors.append(f"tamper case {case_name} sync_reject must record non-zero exit_code")
                 if outcome.get("http_status") not in (400, 403, 409, 422):
@@ -932,16 +1003,15 @@ def validate_tamper_rejection(
                 errors.append(f"tamper case {case_name} was not rejected Fail-Closed")
             if not is_strict_bool(outcome.get("workspace_mutated")) or outcome["workspace_mutated"] is not False:
                 errors.append(f"tamper case {case_name} mutated target workspace")
-            if outcome.get("failed_stage") != contract["stage"]:
+            if terminal_obj.get("failed_stage") != contract["stage"]:
                 errors.append(
-                    f"tamper case {case_name} failed_stage {outcome.get('failed_stage')!r} != expected {contract['stage']!r}"
+                    f"tamper case {case_name} failed_stage {terminal_obj.get('failed_stage')!r} != expected {contract['stage']!r}"
                 )
-            if outcome.get("error_code") not in contract["allowed_error_codes"]:
+            if terminal_obj.get("error_code") not in contract["allowed_error_codes"]:
                 errors.append(
-                    f"tamper case {case_name} error_code {outcome.get('error_code')!r} not in expected set {sorted(contract['allowed_error_codes'])}"
+                    f"tamper case {case_name} error_code {terminal_obj.get('error_code')!r} not in expected set {sorted(contract['allowed_error_codes'])}"
                 )
-            before_sha = outcome.get("before_workspace_sha256")
-            after_sha = outcome.get("after_workspace_sha256")
+            after_sha = terminal_obj.get("after_workspace_sha256")
             if not is_valid_sha256(before_sha) or not is_valid_sha256(after_sha) or before_sha != after_sha:
                 errors.append(f"tamper case {case_name} missing matching before/after workspace digests")
     return {
@@ -1065,20 +1135,22 @@ def validate_collector_transcript_and_provenance(
                         f"collector transcript SHA-256 mismatch: disk={actual_sha} != claimed={expected_sha}"
                     )
 
-    # Validate unique positive integer seq across all transcript events.
+    # Validate strictly increasing positive integer seq in file order.
     if not errors:
         if len(events) == 0:
             errors.append("collector transcript contains zero events")
         else:
-            seen_seqs: set[int] = set()
+            prev_seq = 0
             for idx_ev, ev in enumerate(events):
                 seq = ev.get("seq")
                 if not is_strict_int(seq) or seq < 1:
                     errors.append(f"transcript event[{idx_ev}] missing positive integer seq")
-                elif seq in seen_seqs:
-                    errors.append(f"transcript contains duplicate seq {seq}")
+                elif seq <= prev_seq:
+                    errors.append(
+                        f"transcript file order seq violation at index {idx_ev}: seq {seq} must be strictly greater than previous seq {prev_seq}"
+                    )
                 else:
-                    seen_seqs.add(seq)
+                    prev_seq = seq
 
     if not errors:
         collector_hosts = {collector["source_host_id"], collector["target_host_id"]}
@@ -1086,6 +1158,7 @@ def validate_collector_transcript_and_provenance(
         if len(migrations) < 2:
             errors.append("cannot verify bidirectional hardware transcript with fewer than 2 migrations")
         dir_host_pairs: dict[tuple[str, str, str, str], tuple[str, str]] = {}
+        snap_lifecycle_seqs: dict[str, tuple[int | None, int | None]] = {}
         for idx, mig in enumerate(migrations):
             if not isinstance(mig, dict):
                 continue
@@ -1144,6 +1217,7 @@ def validate_collector_transcript_and_provenance(
                 )
 
             post_del_seq: int | None = None
+            cross_proj_seq: int | None = None
             for kind_key, receipt_key in (
                 ("snapshot_get_after_delete", "get_after_delete_receipt"),
                 ("snapshot_viewer_denied", "viewer_denied_receipt"),
@@ -1172,8 +1246,14 @@ def validate_collector_transcript_and_provenance(
                 )
                 if kind_key == "snapshot_get_after_delete":
                     post_del_seq = seq
+                elif kind_key == "snapshot_cross_project_denied":
+                    cross_proj_seq = seq
 
             restore = mig.get("restore_receipt") or {}
+            restore_argv = restore.get("argv") if isinstance(restore.get("argv"), list) else []
+            restore_inline_wait = any(
+                tok == "--wait" or tok == "--wait=true" for tok in restore_argv if isinstance(tok, str)
+            )
             restore_seq = _match_unique_event(
                 events,
                 slot_pred=lambda ev, m=mig_id: (
@@ -1181,7 +1261,7 @@ def validate_collector_transcript_and_provenance(
                     and ev.get("migration_id") == m
                     and ev.get("kind") == "restore_create"
                 ),
-                full_pred=lambda ev, r=restore, s=snap_id, sh=src_host, dh=dst_host, sb=mig.get("target_sandbox_id"), bt=mig.get("target_boot_id"): (
+                full_pred=lambda ev, r=restore, s=snap_id, sh=src_host, dh=dst_host, sb=mig.get("target_sandbox_id"), bt=mig.get("target_boot_id"), inl=restore_inline_wait: (
                     ev.get("snapshot_id") == s
                     and ev.get("source_host_id") == sh
                     and ev.get("target_host_id") == dh
@@ -1192,6 +1272,7 @@ def validate_collector_transcript_and_provenance(
                     and ev.get("target_sandbox_id") == sb
                     and ev.get("target_boot_id") == bt
                     and ev.get("stdout_sha256") == r.get("stdout_sha256")
+                    and (inl or ev.get("http_status") == 202)
                 ),
                 label=f"migration[{idx}].restore_create",
                 matched_seqs=matched_seqs,
@@ -1200,30 +1281,44 @@ def validate_collector_transcript_and_provenance(
 
             restore_done_seq = restore_seq
             restore_wait = mig.get("restore_wait_receipt")
-            if isinstance(restore_wait, dict):
-                wait_seq = _match_unique_event(
-                    events,
-                    slot_pred=lambda ev, m=mig_id: (
-                        ev.get("event_type") == "cli_execution"
-                        and ev.get("migration_id") == m
-                        and ev.get("kind") == "restore_wait"
-                    ),
-                    full_pred=lambda ev, r=restore_wait, sh=src_host, dh=dst_host: (
-                        ev.get("source_host_id") == sh
-                        and ev.get("target_host_id") == dh
-                        and ev.get("argv") == r.get("argv")
-                        and ev.get("exit_code") == r.get("exit_code")
-                        and ev.get("operation_id") == r.get("operation_id")
-                        and ev.get("operation_state") == r.get("operation_state")
-                        and ev.get("stdout_sha256") == r.get("stdout_sha256")
-                    ),
-                    label=f"migration[{idx}].restore_wait",
-                    matched_seqs=matched_seqs,
-                    errors=errors,
-                )
-                if restore_seq is not None and wait_seq is not None and not (restore_seq < wait_seq):
-                    errors.append(f"migration[{idx}] causal violation: restore_create ({restore_seq}) must precede restore_wait ({wait_seq})")
-                restore_done_seq = wait_seq
+            if restore_inline_wait:
+                extra_wait_evs = [
+                    ev for ev in events
+                    if ev.get("event_type") == "cli_execution"
+                    and ev.get("migration_id") == mig_id
+                    and ev.get("kind") == "restore_wait"
+                ]
+                if extra_wait_evs or restore_wait is not None:
+                    errors.append(
+                        f"migration[{idx}] inline_wait restore must not carry extra restore_wait receipt or transcript event"
+                    )
+            else:
+                if not isinstance(restore_wait, dict):
+                    errors.append(f"migration[{idx}] paired_wait restore missing restore_wait_receipt for transcript matching")
+                else:
+                    wait_seq = _match_unique_event(
+                        events,
+                        slot_pred=lambda ev, m=mig_id: (
+                            ev.get("event_type") == "cli_execution"
+                            and ev.get("migration_id") == m
+                            and ev.get("kind") == "restore_wait"
+                        ),
+                        full_pred=lambda ev, r=restore_wait, sh=src_host, dh=dst_host: (
+                            ev.get("source_host_id") == sh
+                            and ev.get("target_host_id") == dh
+                            and ev.get("argv") == r.get("argv")
+                            and ev.get("exit_code") == r.get("exit_code")
+                            and ev.get("operation_id") == r.get("operation_id")
+                            and ev.get("operation_state") == r.get("operation_state")
+                            and ev.get("stdout_sha256") == r.get("stdout_sha256")
+                        ),
+                        label=f"migration[{idx}].restore_wait",
+                        matched_seqs=matched_seqs,
+                        errors=errors,
+                    )
+                    if restore_seq is not None and wait_seq is not None and not (restore_seq < wait_seq):
+                        errors.append(f"migration[{idx}] causal violation: restore_create ({restore_seq}) must precede restore_wait ({wait_seq})")
+                    restore_done_seq = wait_seq
 
             probe = mig.get("secrets_tmpfs_probe") or {}
             probe_seq = _match_unique_event(
@@ -1265,32 +1360,40 @@ def validate_collector_transcript_and_provenance(
                 errors=errors,
             )
 
-            # Enforce strict causal ordering:
-            # snapshot_create < (list, get, restore) < (tree_digest, tmpfs_probe) < snapshot_delete < get_after_delete
+            # Enforce strict grouped causal ordering:
+            # create < min(list, get, restore_create)
+            # max(list, get, restore_done) < min(tree_digest, tmpfs_probe)
+            # max(tree_digest, tmpfs_probe) < delete < get_after_delete
             create_seq = exec_seqs.get("create")
             list_seq = exec_seqs.get("list")
             get_seq = exec_seqs.get("get")
             delete_seq = exec_seqs.get("delete")
-            if create_seq is not None and list_seq is not None and not (create_seq < list_seq):
-                errors.append(f"migration[{idx}] causal violation: snapshot_create ({create_seq}) must precede snapshot_list ({list_seq})")
-            if create_seq is not None and get_seq is not None and not (create_seq < get_seq):
-                errors.append(f"migration[{idx}] causal violation: snapshot_create ({create_seq}) must precede snapshot_get ({get_seq})")
-            if list_seq is not None and delete_seq is not None and not (list_seq < delete_seq):
-                errors.append(f"migration[{idx}] causal violation: snapshot_list ({list_seq}) must precede snapshot_delete ({delete_seq})")
-            if get_seq is not None and delete_seq is not None and not (get_seq < delete_seq):
-                errors.append(f"migration[{idx}] causal violation: snapshot_get ({get_seq}) must precede snapshot_delete ({delete_seq})")
-            if create_seq is not None and restore_seq is not None and not (create_seq < restore_seq):
-                errors.append(f"migration[{idx}] causal violation: snapshot_create ({create_seq}) must precede restore ({restore_seq})")
-            if restore_done_seq is not None and tree_seq is not None and not (restore_done_seq < tree_seq):
-                errors.append(f"migration[{idx}] causal violation: restore ({restore_done_seq}) must precede tree_digest ({tree_seq})")
-            if restore_done_seq is not None and probe_seq is not None and not (restore_done_seq < probe_seq):
-                errors.append(f"migration[{idx}] causal violation: restore ({restore_done_seq}) must precede tmpfs_probe ({probe_seq})")
-            if tree_seq is not None and delete_seq is not None and not (tree_seq < delete_seq):
-                errors.append(f"migration[{idx}] causal violation: tree_digest ({tree_seq}) must precede snapshot_delete ({delete_seq})")
-            if probe_seq is not None and delete_seq is not None and not (probe_seq < delete_seq):
-                errors.append(f"migration[{idx}] causal violation: tmpfs_probe ({probe_seq}) must precede snapshot_delete ({delete_seq})")
-            if delete_seq is not None and post_del_seq is not None and not (delete_seq < post_del_seq):
-                errors.append(f"migration[{idx}] causal violation: snapshot_delete ({delete_seq}) must precede get_after_delete ({post_del_seq})")
+            if snap_id:
+                snap_lifecycle_seqs[snap_id] = (create_seq, delete_seq)
+
+            if create_seq is not None:
+                for lbl, sq in (("snapshot_list", list_seq), ("snapshot_get", get_seq), ("restore_create", restore_seq)):
+                    if sq is not None and not (create_seq < sq):
+                        errors.append(f"migration[{idx}] causal violation: snapshot_create ({create_seq}) must precede {lbl} ({sq})")
+                if cross_proj_seq is not None and not (create_seq < cross_proj_seq):
+                    errors.append(f"migration[{idx}] causal violation: snapshot_create ({create_seq}) must precede cross_project_denied ({cross_proj_seq})")
+
+            pre_verify_pairs = [(lbl, sq) for lbl, sq in (("snapshot_list", list_seq), ("snapshot_get", get_seq), ("restore", restore_done_seq)) if sq is not None]
+            verify_pairs = [(lbl, sq) for lbl, sq in (("tree_digest", tree_seq), ("tmpfs_probe", probe_seq)) if sq is not None]
+            for p_lbl, p_sq in pre_verify_pairs:
+                for v_lbl, v_sq in verify_pairs:
+                    if not (p_sq < v_sq):
+                        errors.append(
+                            f"migration[{idx}] causal violation: {p_lbl} ({p_sq}) must precede {v_lbl} ({v_sq})"
+                        )
+            if delete_seq is not None:
+                for v_lbl, v_sq in verify_pairs:
+                    if not (v_sq < delete_seq):
+                        errors.append(f"migration[{idx}] causal violation: {v_lbl} ({v_sq}) must precede snapshot_delete ({delete_seq})")
+                if cross_proj_seq is not None and not (cross_proj_seq < delete_seq):
+                    errors.append(f"migration[{idx}] causal violation: cross_project_denied ({cross_proj_seq}) must precede snapshot_delete ({delete_seq})")
+                if post_del_seq is not None and not (delete_seq < post_del_seq):
+                    errors.append(f"migration[{idx}] causal violation: snapshot_delete ({delete_seq}) must precede get_after_delete ({post_del_seq})")
 
         fwd_key = ("mac-vz", "arm64", "linux-firecracker", "amd64")
         rev_key = ("linux-firecracker", "amd64", "mac-vz", "arm64")
@@ -1306,50 +1409,141 @@ def validate_collector_transcript_and_provenance(
                 errors.append(f"transcript verification missing tamper case {case_name}")
                 continue
             att_id = outcome.get("attempt_id", "")
-            rmode = outcome.get("rejection_mode", "async_operation")
-            t_seq = _match_unique_event(
-                events,
-                slot_pred=lambda ev, a=att_id: (
-                    ev.get("event_type") == "tamper_attempt" and ev.get("attempt_id") == a
-                ),
-                full_pred=lambda ev, c=case_name, o=outcome, rm=rmode: (
-                    ev.get("case") == c
-                    and ev.get("rejection_mode", "async_operation") == rm
-                    and ev.get("operation_id") == o.get("operation_id")
-                    and ev.get("snapshot_id") == o.get("snapshot_id")
-                    and ev.get("target_sandbox_id") == o.get("target_sandbox_id")
-                    and ev.get("argv") == o.get("argv")
-                    and ev.get("exit_code") == o.get("exit_code")
-                    and ev.get("failed_stage") == o.get("failed_stage")
-                    and ev.get("error_code") == o.get("error_code")
-                    and ev.get("before_workspace_sha256") == o.get("before_workspace_sha256")
-                    and ev.get("after_workspace_sha256") == o.get("after_workspace_sha256")
-                    and (rm != "async_operation" or ev.get("operation_state") == o.get("operation_state"))
-                ),
-                label=f"tamper.{case_name}",
-                matched_seqs=matched_seqs,
-                errors=errors,
-            )
-            wait_rec = outcome.get("wait_receipt")
-            if isinstance(wait_rec, dict):
-                tw_seq = _match_unique_event(
+            rmode = outcome.get("rejection_mode")
+            t_snap_id = outcome.get("snapshot_id", "")
+
+            if rmode == "inline_wait":
+                t_seq = _match_unique_event(
                     events,
                     slot_pred=lambda ev, a=att_id: (
-                        ev.get("event_type") == "tamper_wait" and ev.get("attempt_id") == a
+                        ev.get("event_type") == "tamper_attempt" and ev.get("attempt_id") == a
                     ),
-                    full_pred=lambda ev, w=wait_rec: (
-                        ev.get("argv") == w.get("argv")
-                        and ev.get("exit_code") == w.get("exit_code")
-                        and ev.get("operation_id") == w.get("operation_id")
-                        and ev.get("operation_state") == w.get("operation_state")
-                        and ev.get("stderr_sha256") == w.get("stderr_sha256")
+                    full_pred=lambda ev, c=case_name, o=outcome: (
+                        ev.get("case") == c
+                        and ev.get("rejection_mode") == "inline_wait"
+                        and ev.get("operation_id") == o.get("operation_id")
+                        and ev.get("operation_state") == "failed"
+                        and ev.get("snapshot_id") == o.get("snapshot_id")
+                        and ev.get("target_sandbox_id") == o.get("target_sandbox_id")
+                        and ev.get("argv") == o.get("argv")
+                        and ev.get("exit_code") == o.get("exit_code")
+                        and ev.get("failed_stage") == o.get("failed_stage")
+                        and ev.get("error_code") == o.get("error_code")
+                        and ev.get("stderr_sha256") == o.get("stderr_sha256")
+                        and ev.get("before_workspace_sha256") == o.get("before_workspace_sha256")
+                        and ev.get("after_workspace_sha256") == o.get("after_workspace_sha256")
                     ),
-                    label=f"tamper.{case_name}.wait",
+                    label=f"tamper.{case_name}",
                     matched_seqs=matched_seqs,
                     errors=errors,
                 )
-                if t_seq is not None and tw_seq is not None and not (t_seq < tw_seq):
-                    errors.append(f"tamper.{case_name} causal violation: submit ({t_seq}) must precede wait ({tw_seq})")
+                extra_tw = [ev for ev in events if ev.get("event_type") == "tamper_wait" and ev.get("attempt_id") == att_id]
+                if extra_tw or outcome.get("wait_receipt") is not None:
+                    errors.append(f"tamper.{case_name} inline_wait must not have tamper_wait event or wait_receipt")
+                t_done_seq = t_seq
+
+            elif rmode == "paired_wait":
+                t_seq = _match_unique_event(
+                    events,
+                    slot_pred=lambda ev, a=att_id: (
+                        ev.get("event_type") == "tamper_attempt" and ev.get("attempt_id") == a
+                    ),
+                    full_pred=lambda ev, c=case_name, o=outcome: (
+                        ev.get("case") == c
+                        and ev.get("rejection_mode") == "paired_wait"
+                        and ev.get("operation_id") == o.get("operation_id")
+                        and ev.get("operation_state") == "pending"
+                        and ev.get("http_status") == 202
+                        and ev.get("snapshot_id") == o.get("snapshot_id")
+                        and ev.get("target_sandbox_id") == o.get("target_sandbox_id")
+                        and ev.get("argv") == o.get("argv")
+                        and ev.get("exit_code") == 0
+                        and ev.get("stdout_sha256") == o.get("stdout_sha256")
+                        and ev.get("before_workspace_sha256") == o.get("before_workspace_sha256")
+                        and ev.get("failed_stage") is None
+                        and ev.get("error_code") is None
+                        and ev.get("stderr_sha256") is None
+                        and ev.get("after_workspace_sha256") is None
+                    ),
+                    label=f"tamper.{case_name}",
+                    matched_seqs=matched_seqs,
+                    errors=errors,
+                )
+                wait_rec = outcome.get("wait_receipt")
+                tw_seq: int | None = None
+                if not isinstance(wait_rec, dict):
+                    errors.append(f"tamper.{case_name} paired_wait missing wait_receipt for transcript matching")
+                else:
+                    tw_seq = _match_unique_event(
+                        events,
+                        slot_pred=lambda ev, a=att_id: (
+                            ev.get("event_type") == "tamper_wait" and ev.get("attempt_id") == a
+                        ),
+                        full_pred=lambda ev, c=case_name, w=wait_rec: (
+                            ev.get("case") == c
+                            and ev.get("argv") == w.get("argv")
+                            and ev.get("exit_code") == w.get("exit_code")
+                            and ev.get("operation_id") == w.get("operation_id")
+                            and ev.get("operation_state") == "failed"
+                            and ev.get("failed_stage") == w.get("failed_stage")
+                            and ev.get("error_code") == w.get("error_code")
+                            and ev.get("stderr_sha256") == w.get("stderr_sha256")
+                            and ev.get("after_workspace_sha256") == w.get("after_workspace_sha256")
+                        ),
+                        label=f"tamper.{case_name}.wait",
+                        matched_seqs=matched_seqs,
+                        errors=errors,
+                    )
+                    if t_seq is not None and tw_seq is not None and not (t_seq < tw_seq):
+                        errors.append(f"tamper.{case_name} causal violation: submit ({t_seq}) must precede wait ({tw_seq})")
+                t_done_seq = tw_seq
+
+            elif rmode == "sync_reject":
+                t_seq = _match_unique_event(
+                    events,
+                    slot_pred=lambda ev, a=att_id: (
+                        ev.get("event_type") == "tamper_attempt" and ev.get("attempt_id") == a
+                    ),
+                    full_pred=lambda ev, c=case_name, o=outcome: (
+                        ev.get("case") == c
+                        and ev.get("rejection_mode") == "sync_reject"
+                        and ev.get("operation_id") is None
+                        and ev.get("operation_state") is None
+                        and ev.get("snapshot_id") == o.get("snapshot_id")
+                        and ev.get("target_sandbox_id") == o.get("target_sandbox_id")
+                        and ev.get("argv") == o.get("argv")
+                        and ev.get("exit_code") == o.get("exit_code")
+                        and ev.get("http_status") == o.get("http_status")
+                        and ev.get("failed_stage") == o.get("failed_stage")
+                        and ev.get("error_code") == o.get("error_code")
+                        and ev.get("stderr_sha256") == o.get("stderr_sha256")
+                        and ev.get("before_workspace_sha256") == o.get("before_workspace_sha256")
+                        and ev.get("after_workspace_sha256") == o.get("after_workspace_sha256")
+                    ),
+                    label=f"tamper.{case_name}",
+                    matched_seqs=matched_seqs,
+                    errors=errors,
+                )
+                extra_tw = [ev for ev in events if ev.get("event_type") == "tamper_wait" and ev.get("attempt_id") == att_id]
+                if extra_tw or outcome.get("wait_receipt") is not None:
+                    errors.append(f"tamper.{case_name} sync_reject must not have tamper_wait event or wait_receipt")
+                t_done_seq = t_seq
+            else:
+                errors.append(f"tamper.{case_name} invalid rejection_mode {rmode!r} for transcript matching")
+                t_seq = None
+                t_done_seq = None
+
+            # Every tamper attempt referencing snapshot S must execute strictly after create(S) and complete before delete(S).
+            if t_snap_id in snap_lifecycle_seqs:
+                s_create, s_delete = snap_lifecycle_seqs[t_snap_id]
+                if s_create is not None and t_seq is not None and not (s_create < t_seq):
+                    errors.append(
+                        f"tamper.{case_name} causal violation: snapshot_create ({s_create}) must precede tamper submit ({t_seq}) for {t_snap_id}"
+                    )
+                if s_delete is not None and t_done_seq is not None and not (t_done_seq < s_delete):
+                    errors.append(
+                        f"tamper.{case_name} causal violation: tamper completion ({t_done_seq}) must precede snapshot_delete ({s_delete}) for {t_snap_id}"
+                    )
 
     return {
         "id": "collector_provenance",
@@ -1611,11 +1805,88 @@ def _make_migration_fixture(
     }
 
 
+def _emit_tamper_transcript_events(
+    emit: Callable[[dict[str, Any]], None],
+    case_name: str,
+    outcome: dict[str, Any],
+) -> None:
+    rmode = outcome.get("rejection_mode")
+    if rmode == "inline_wait":
+        emit({
+            "event_type": "tamper_attempt",
+            "case": case_name,
+            "rejection_mode": "inline_wait",
+            "attempt_id": outcome["attempt_id"],
+            "operation_id": outcome.get("operation_id"),
+            "operation_state": outcome.get("operation_state"),
+            "snapshot_id": outcome["snapshot_id"],
+            "target_sandbox_id": outcome["target_sandbox_id"],
+            "argv": outcome["argv"],
+            "exit_code": outcome["exit_code"],
+            "failed_stage": outcome["failed_stage"],
+            "error_code": outcome["error_code"],
+            "stderr_sha256": outcome.get("stderr_sha256"),
+            "before_workspace_sha256": outcome["before_workspace_sha256"],
+            "after_workspace_sha256": outcome["after_workspace_sha256"],
+        })
+    elif rmode == "paired_wait":
+        emit({
+            "event_type": "tamper_attempt",
+            "case": case_name,
+            "rejection_mode": "paired_wait",
+            "attempt_id": outcome["attempt_id"],
+            "operation_id": outcome.get("operation_id"),
+            "operation_state": outcome.get("operation_state"),
+            "http_status": outcome.get("http_status"),
+            "snapshot_id": outcome["snapshot_id"],
+            "target_sandbox_id": outcome["target_sandbox_id"],
+            "argv": outcome["argv"],
+            "exit_code": outcome["exit_code"],
+            "stdout_sha256": outcome.get("stdout_sha256"),
+            "before_workspace_sha256": outcome["before_workspace_sha256"],
+        })
+        if isinstance(outcome.get("wait_receipt"), dict):
+            w = outcome["wait_receipt"]
+            emit({
+                "event_type": "tamper_wait",
+                "case": case_name,
+                "attempt_id": outcome["attempt_id"],
+                "argv": w["argv"],
+                "exit_code": w["exit_code"],
+                "operation_id": w["operation_id"],
+                "operation_state": w["operation_state"],
+                "failed_stage": w["failed_stage"],
+                "error_code": w["error_code"],
+                "stderr_sha256": w["stderr_sha256"],
+                "after_workspace_sha256": w["after_workspace_sha256"],
+            })
+    elif rmode == "sync_reject":
+        emit({
+            "event_type": "tamper_attempt",
+            "case": case_name,
+            "rejection_mode": "sync_reject",
+            "attempt_id": outcome["attempt_id"],
+            "snapshot_id": outcome["snapshot_id"],
+            "target_sandbox_id": outcome["target_sandbox_id"],
+            "argv": outcome["argv"],
+            "exit_code": outcome["exit_code"],
+            "http_status": outcome.get("http_status"),
+            "failed_stage": outcome["failed_stage"],
+            "error_code": outcome["error_code"],
+            "stderr_sha256": outcome.get("stderr_sha256"),
+            "before_workspace_sha256": outcome["before_workspace_sha256"],
+            "after_workspace_sha256": outcome["after_workspace_sha256"],
+        })
+
+
 def build_transcript_events_from_evidence(evidence: dict[str, Any]) -> list[dict[str, Any]]:
     """Test-fixture helper: synthesize causally ordered transcript events from evidence.
 
     Intended strictly for unit-test fixtures; real hardware acceptance runs must
     supply the actual sanitized transcript captured by the collector during execution.
+    For each snapshot S, events are emitted in strict lifecycle order:
+      create -> list/get/denials -> restore (+ restore_wait) -> tree_digest & tmpfs_probe
+      -> tamper attempts referencing S (+ tamper_wait) -> snapshot_delete -> get_after_delete 404.
     """
     events: list[dict[str, Any]] = []
     seq = 0
@@ -1624,6 +1895,9 @@ def build_transcript_events_from_evidence(evidence: dict[str, Any]) -> list[dict
         nonlocal seq
         seq += 1
         events.append({"seq": seq, **obj})
+
+    tamper_cases = evidence.get("tamper_rejection", {}).get("cases", {})
+    emitted_tampers: set[str] = set()
 
     for mig in evidence.get("migrations", []):
         mig_id = mig["migration_id"]
@@ -1670,9 +1944,9 @@ def build_transcript_events_from_evidence(evidence: dict[str, Any]) -> list[dict
                 "stderr_sha256": rec["stderr_sha256"],
             })
 
-        # 2. Restore (+ optional paired wait), then tree verification & tmpfs probe.
+        # 2. Restore (+ paired wait when present), then tree verification & tmpfs probe.
         restore = mig["restore_receipt"]
-        emit({
+        restore_ev: dict[str, Any] = {
             "event_type": "cli_execution",
             "migration_id": mig_id,
             "source_host_id": sh,
@@ -1686,7 +1960,11 @@ def build_transcript_events_from_evidence(evidence: dict[str, Any]) -> list[dict
             "target_sandbox_id": mig["target_sandbox_id"],
             "target_boot_id": mig["target_boot_id"],
             "stdout_sha256": restore["stdout_sha256"],
-        })
+        }
+        if "http_status" in restore:
+            restore_ev["http_status"] = restore["http_status"]
+        emit(restore_ev)
+
         if isinstance(mig.get("restore_wait_receipt"), dict):
             w = mig["restore_wait_receipt"]
             emit({
@@ -1727,7 +2005,15 @@ def build_transcript_events_from_evidence(evidence: dict[str, Any]) -> list[dict
             "stdout_sha256": probe["stdout_sha256"],
         })
 
-        # 3. Cleanup: snapshot_delete followed by get_after_delete 404.
+        # 3. All tamper attempts referencing this ready snapshot BEFORE snapshot_delete.
+        for case_name, outcome in tamper_cases.items():
+            if case_name in emitted_tampers:
+                continue
+            if outcome.get("snapshot_id") == snap_id:
+                _emit_tamper_transcript_events(emit, case_name, outcome)
+                emitted_tampers.add(case_name)
+
+        # 4. Cleanup: snapshot_delete followed by get_after_delete 404.
         del_rec = by_cmd["delete"]
         emit({
             "event_type": "cli_execution",
@@ -1756,36 +2042,10 @@ def build_transcript_events_from_evidence(evidence: dict[str, Any]) -> list[dict
             "stderr_sha256": pd["stderr_sha256"],
         })
 
-    # 4. Tamper attempts.
-    for case_name, outcome in evidence.get("tamper_rejection", {}).get("cases", {}).items():
-        emit({
-            "event_type": "tamper_attempt",
-            "case": case_name,
-            "rejection_mode": outcome.get("rejection_mode", "async_operation"),
-            "attempt_id": outcome["attempt_id"],
-            "operation_id": outcome.get("operation_id"),
-            "operation_state": outcome.get("operation_state"),
-            "snapshot_id": outcome["snapshot_id"],
-            "target_sandbox_id": outcome["target_sandbox_id"],
-            "argv": outcome["argv"],
-            "exit_code": outcome["exit_code"],
-            "failed_stage": outcome["failed_stage"],
-            "error_code": outcome["error_code"],
-            "before_workspace_sha256": outcome["before_workspace_sha256"],
-            "after_workspace_sha256": outcome["after_workspace_sha256"],
-            "stderr_sha256": outcome.get("stderr_sha256"),
-        })
-        if isinstance(outcome.get("wait_receipt"), dict):
-            w = outcome["wait_receipt"]
-            emit({
-                "event_type": "tamper_wait",
-                "attempt_id": outcome["attempt_id"],
-                "argv": w["argv"],
-                "exit_code": w["exit_code"],
-                "operation_id": w["operation_id"],
-                "operation_state": w["operation_state"],
-                "stderr_sha256": w["stderr_sha256"],
-            })
+    # Emit any leftover tamper cases not attached to a migration snapshot (for negative-test fixtures).
+    for case_name, outcome in tamper_cases.items():
+        if case_name not in emitted_tampers:
+            _emit_tamper_transcript_events(emit, case_name, outcome)
     return events
 
 
@@ -1820,7 +2080,7 @@ def build_simulated_evidence() -> dict[str, Any]:
     tamper_cases = {
         "ciphertext_bit_flip": {
             "attempt_id": "att-tamper-1",
-            "rejection_mode": "async_operation",
+            "rejection_mode": "inline_wait",
             "operation_id": "op-tamper-1",
             "operation_action": "create",
             "operation_state": "failed",
@@ -1840,7 +2100,7 @@ def build_simulated_evidence() -> dict[str, Any]:
         },
         "plain_chunk_digest_mismatch": {
             "attempt_id": "att-tamper-2",
-            "rejection_mode": "async_operation",
+            "rejection_mode": "inline_wait",
             "operation_id": "op-tamper-2",
             "operation_action": "create",
             "operation_state": "failed",
@@ -1860,33 +2120,35 @@ def build_simulated_evidence() -> dict[str, Any]:
         },
         "manifest_signature_invalid": {
             "attempt_id": "att-tamper-3",
-            "rejection_mode": "async_operation",
+            "rejection_mode": "paired_wait",
             "operation_id": "op-tamper-3",
             "operation_action": "create",
-            "operation_state": "failed",
+            "operation_state": "pending",
+            "http_status": 202,
             "snapshot_id": "snap-sim-linux2mac",
             "target_sandbox_id": "sb-tamper-3",
             "target_node_id": "node-mac-01",
             "target_runtime": "mac-vz",
             "argv": ["hbx", "create", "t3", "--node", "node-mac-01", "--runtime", "mac-vz", "--environment", "/etc/hybridbox/env.json", "--from-snapshot", "snap-sim-linux2mac"],
+            "exit_code": 0,
+            "stdout_sha256": _digest("out:tamper:3:submit"),
+            "before_workspace_sha256": tree_sha,
             "wait_receipt": {
                 "argv": ["hbx", "operations", "op-tamper-3", "--wait"],
                 "exit_code": 1,
                 "operation_id": "op-tamper-3",
                 "operation_state": "failed",
+                "failed_stage": "manifest_verify",
+                "error_code": "manifest_signature_invalid",
                 "stderr_sha256": _digest("err:tamper:3:wait"),
+                "after_workspace_sha256": tree_sha,
             },
             "rejected_fail_closed": True,
             "workspace_mutated": False,
-            "exit_code": 0,
-            "failed_stage": "manifest_verify",
-            "error_code": "manifest_signature_invalid",
-            "before_workspace_sha256": tree_sha,
-            "after_workspace_sha256": tree_sha,
         },
         "chunk_aad_index_swap": {
             "attempt_id": "att-tamper-4",
-            "rejection_mode": "async_operation",
+            "rejection_mode": "inline_wait",
             "operation_id": "op-tamper-4",
             "operation_action": "create",
             "operation_state": "failed",
