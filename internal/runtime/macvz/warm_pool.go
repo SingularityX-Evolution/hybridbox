@@ -22,6 +22,7 @@ func (a *Adapter) ConfigureWarmPool(ctx context.Context, specs []protocol.WarmPo
 	limits := a.limits()
 	limits.VMLimits = a.vmLimits()
 	return a.pool.Configure(ctx, specs, recipes, warmpool.Backend{Runtime: "mac-vz", Limits: limits, Capacity: func(ctx context.Context) (protocol.NodeCapacity, error) { return a.capacity(ctx, false) }, Recover: a.sweepBlanks,
+		WorkspaceExists: a.workspaceExists,
 		Boot: func(ctx context.Context, s protocol.Sandbox) (protocol.RuntimeState, error) {
 			if err := a.ensureGolden(ctx, s); err != nil {
 				return protocol.RuntimeState{}, err
@@ -36,10 +37,46 @@ func (r record) machineID() string {
 	return r.Sandbox.ID
 }
 func (r record) diskID() string {
+	if r.DiskOrigin != "" {
+		return r.DiskOrigin
+	}
 	if r.Origin != "" {
 		return r.Origin
 	}
 	return r.Sandbox.WorkDiskID
+}
+
+func (a *Adapter) workspaceExists(ctx context.Context, id string) (bool, error) {
+	unlock, err := a.begin()
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	return a.workspaceExistsLocked(ctx, id)
+}
+
+func (a *Adapter) workspaceExistsLocked(ctx context.Context, id string) (bool, error) {
+	disk := runtimeutil.ShortID("w", id)
+	if _, err := os.Lstat(filepath.Join(a.home(), "_disks", disk)); !errors.Is(err, os.ErrNotExist) {
+		return err == nil, err
+	}
+	entries, err := os.ReadDir(filepath.Join(a.cfg.StateDir, "instances"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		r, err := a.read(entry.Name())
+		if err != nil {
+			return false, err
+		}
+		if r.Sandbox.WorkDiskID == id || r.Disk == disk {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (a *Adapter) discard(ctx context.Context, s protocol.Sandbox) error {
@@ -122,18 +159,11 @@ func (a *Adapter) claim(ctx context.Context, vm warmpool.VM, s protocol.Sandbox)
 	if err != nil || helper.SHA256 != r.HelperSHA256 {
 		return zero, errors.New("guest helper changed")
 	}
-	entries, err := os.ReadDir(filepath.Dir(r.Dir))
-	if err != nil {
-		return zero, err
+	if _, err = os.Lstat(filepath.Dir(a.recPath(s.ID))); !errors.Is(err, os.ErrNotExist) {
+		return zero, errors.New("target already assigned")
 	}
-	for _, e := range entries {
-		other, err := a.read(e.Name())
-		if err != nil || other.Sandbox.ID == s.ID || other.Sandbox.WorkDiskID == s.WorkDiskID || other.Disk == runtimeutil.ShortID("w", s.WorkDiskID) {
-			return zero, errors.New("target already assigned")
-		}
-	}
-	if _, err = os.Lstat(filepath.Join(a.home(), "_disks", runtimeutil.ShortID("w", s.WorkDiskID))); !errors.Is(err, os.ErrNotExist) {
-		return zero, errors.New("target disk exists")
+	if exists, err := a.workspaceExistsLocked(ctx, s.WorkDiskID); err != nil || exists {
+		return zero, errors.Join(errors.New("target disk unavailable"), err)
 	}
 	state, err := a.inspect(ctx, r)
 	if err != nil || !state.Ready || state.BootID != vm.BootID {

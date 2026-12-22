@@ -237,3 +237,59 @@ func TestForegroundInterruptsPendingBoot(t *testing.T) {
 	}
 	resume()
 }
+
+func TestFirecrackerIdleDiskFloor(t *testing.T) {
+	const gib = int64(1 << 30)
+	h := fixture(t)
+	h.backend.Runtime = "linux-firecracker"
+	h.start(t)
+	waitFor(t, h.ready)
+	c := h.capacity.Load().(protocol.NodeCapacity)
+	c.CommittedDiskBytes, c.ManagedDiskBytes, c.ReservedDiskBytes = 4*gib, gib, gib
+	c.DiskFreeBytes = (int64(h.backend.Limits.MinFreeDiskGiB)+5)*gib + 4*gib
+	if !h.backend.fits(c, protocol.Resources{}) || h.backend.fits(c, resources(h.spec)) {
+		t.Fatal("incorrect boundary at the host free disk floor")
+	}
+	c.DiskFreeBytes--
+	h.capacity.Store(c)
+	h.load().notify()
+	waitFor(t, func() bool { return h.destroyed.Load() == 1 })
+	// Repeat the maintenance pass with pressure throughout the entire gap.
+	for i := int64(1); i < 5; i++ {
+		c.DiskFreeBytes = (int64(h.backend.Limits.MinFreeDiskGiB)+i)*gib + 4*gib
+		h.capacity.Store(c)
+		h.load().refill()
+		if h.ready() || h.boots.Load() != 1 || h.destroyed.Load() != 1 {
+			t.Fatalf("pool churn with %d GiB above minimum", i)
+		}
+	}
+}
+
+func TestCloseJoinsWorkspacePreflight(t *testing.T) {
+	h := fixture(t)
+	entered := make(chan struct{})
+	h.backend.WorkspaceExists = func(ctx context.Context, _ string) (bool, error) {
+		close(entered)
+		<-ctx.Done()
+		return false, ctx.Err()
+	}
+	h.start(t)
+	waitFor(t, h.ready)
+	done := make(chan error, 1)
+	s := h.target()
+	go func() {
+		_, _, err := h.Claim(t.Context(), s)
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("workspace check did not start")
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, context.Canceled) || h.claims.Load() != 0 || h.destroyed.Load() != 1 {
+		t.Fatal("unjoined preflight", err)
+	}
+}

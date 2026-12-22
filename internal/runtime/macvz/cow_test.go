@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/guest"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
@@ -253,5 +254,107 @@ func TestCloneRollbackOnOccupiedDestination(t *testing.T) {
 	}
 	if _, err = os.Lstat(system); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("partial clone survived")
+	}
+}
+
+func readyTestPool(t *testing.T, a *Adapter, s protocol.Sandbox, limits protocol.NodeLimits, capacity protocol.NodeCapacity) {
+	t.Helper()
+	spec := protocol.WarmPoolBucket{Environment: s.Environment.ID, VCPU: s.Resources.VCPU, MemoryMiB: s.Resources.MemoryMiB, DiskGiB: s.Resources.DiskGiB, Target: 1}
+	err := a.pool.Configure(t.Context(), []protocol.WarmPoolBucket{spec}, map[string]protocol.Environment{s.Environment.ID: s.Environment}, warmpool.Backend{
+		Runtime: s.Runtime, Limits: limits, WorkspaceExists: a.workspaceExists,
+		Capacity: func(context.Context) (protocol.NodeCapacity, error) { return capacity, nil },
+		Boot: func(_ context.Context, b protocol.Sandbox) (protocol.RuntimeState, error) {
+			return protocol.RuntimeState{ID: b.ID, State: "running", Ready: true, BootID: testBoot}, nil
+		},
+		Claim: func(context.Context, warmpool.VM, protocol.Sandbox) (protocol.RuntimeState, error) {
+			return protocol.RuntimeState{}, errors.New("unexpected claim")
+		},
+		Destroy: func(context.Context, protocol.Sandbox) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := a.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	until := time.Now().Add(3 * time.Second)
+	for a.WarmPoolStatus(t.Context()).Buckets[0].Ready == 0 {
+		if time.Now().After(until) {
+			t.Fatal("blank unavailable")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestRetainedWarmDiskMissAndColdReattach(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin runtime")
+	}
+	a, f, blank, s := warmFixture(t)
+	blank.SourceLabel = "golden"
+	if err := a.write(blank); err != nil {
+		t.Fatal(err)
+	}
+	retained := filepath.Join(a.home(), "_disks", blank.Disk, "datadisk")
+	if err := runtimeutil.AtomicWrite(retained, []byte("retained data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	old := s
+	old.ID = "sb-old"
+	if _, err := a.claim(t.Context(), warmpool.VM{Blank: blank.Sandbox, BootID: testBoot}, old); err != nil {
+		t.Fatal(err)
+	}
+	f.state = "Stopped"
+	if err := a.DeleteCompute(t.Context(), old.ID); err != nil {
+		t.Fatal(err)
+	}
+	readyTestPool(t, a, s, a.limits(), protocol.NodeCapacity{TotalVCPU: 8, TotalMemoryMiB: 16384, DiskFreeBytes: 100 * gib})
+	assertMiss := func(request protocol.Sandbox) {
+		t.Helper()
+		state, ok, err := a.ClaimWarmVM(t.Context(), request)
+		if err != nil || ok || state != (protocol.RuntimeState{}) || a.WarmPoolStatus(t.Context()).Buckets[0].Ready != 1 {
+			t.Fatal("retained workspace consumed a blank", state, ok, err)
+		}
+	}
+	assertMiss(s)
+	orphan := s
+	orphan.WorkDiskID = "orphan"
+	if err := runtimeutil.AtomicWrite(filepath.Join(a.home(), "_disks", runtimeutil.ShortID("w", orphan.WorkDiskID), "datadisk"), []byte("existing"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	assertMiss(orphan)
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// A new machine needs fresh credentials but must use the old physical
+	// workspace even when the original builder's template is unavailable.
+	a.run = &fakeRunner{}
+	a.cfg.LimaBinary = "/usr/bin/true"
+	a.cow.Store(protocol.CoWModeReflink)
+	limits := a.limits()
+	limits.MaxDiskGiB = 7 // One retained GiB, five for the system, plus metadata.
+	a.cfg.NodeLimits = &limits
+	if state, err := a.Create(t.Context(), s); err != nil || !state.Ready {
+		t.Fatal(state, err)
+	}
+	r, err := a.read(s.ID)
+	if err != nil || r.Blank || r.Origin != "" || r.Name != runtimeutil.ShortID("s", s.ID) || r.Disk != blank.Disk || r.diskID() != blank.Sandbox.ID || r.SourceLabel != blank.SourceLabel || r.ClonePending {
+		t.Fatalf("invalid retained binding: %+v %v", r, err)
+	}
+	if data, err := os.ReadFile(retained); err != nil || string(data) != "retained data" {
+		t.Fatal("retained data lost", err)
+	}
+	if _, err := os.Stat(filepath.Join(a.home(), "_disks", runtimeutil.ShortID("w", s.WorkDiskID))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("new workspace allocated", err)
+	}
+	cfg, err := a.template(r)
+	if err != nil || !strings.Contains(string(cfg), `"format": false`) || !strings.Contains(string(cfg), "base64 -d") {
+		t.Fatal("unsafe workspace or host provisioning", err)
+	}
+	c, err := a.Capacity(t.Context())
+	if err != nil || c.CommittedDiskBytes-c.ManagedDiskBytes != 6*gib || c.ReservedDiskBytes != 0 {
+		t.Fatal("retained workspace counted twice", c, err)
 	}
 }

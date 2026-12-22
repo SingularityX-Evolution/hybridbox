@@ -219,6 +219,7 @@ func (h Helper) Handle(ctx context.Context, q Request) Response {
 		return r
 	}
 	if q.Action == "capacity" {
+		r.Capability.ResourceLimits = h.effectiveLimits()
 		r.Capacity, e = h.measureCapacity("", q.TenantCapacity)
 		if e != nil {
 			r.Error = e.Error()
@@ -231,6 +232,13 @@ func (h Helper) Handle(ctx context.Context, q Request) Response {
 	}
 	if !protocol.ValidID(id) {
 		r.Error = "invalid sandbox ID"
+		return r
+	}
+	if q.Action == "workspace-exists" {
+		r.WorkspaceExists, e = h.workspaceExists(ctx, id)
+		if e != nil {
+			r.Error = e.Error()
+		}
 		return r
 	}
 	if (q.Action == "create" || q.Action == "start") && !runtimeutil.ValidSHA(q.HelperSHA256) {

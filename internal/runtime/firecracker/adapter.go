@@ -43,13 +43,14 @@ type Request struct {
 	RecoveryOnly   bool                 `json:"recovery_only,omitempty"`
 }
 type Response struct {
-	CoW            protocol.CoWMode       `json:"cow,omitempty"`
-	Capacity       protocol.NodeCapacity  `json:"capacity,omitempty"`
-	State          protocol.RuntimeState  `json:"state"`
-	Endpoint       protocol.GuestEndpoint `json:"endpoint"`
-	Capability     protocol.Capability    `json:"capability"`
-	Error          string                 `json:"error,omitempty"`
-	ResizeRejected bool                   `json:"resize_rejected,omitempty"`
+	WorkspaceExists bool                   `json:"workspace_exists,omitempty"`
+	CoW             protocol.CoWMode       `json:"cow,omitempty"`
+	Capacity        protocol.NodeCapacity  `json:"capacity,omitempty"`
+	State           protocol.RuntimeState  `json:"state"`
+	Endpoint        protocol.GuestEndpoint `json:"endpoint"`
+	Capability      protocol.Capability    `json:"capability"`
+	Error           string                 `json:"error,omitempty"`
+	ResizeRejected  bool                   `json:"resize_rejected,omitempty"`
 }
 
 func New(c Config) *Adapter {

@@ -91,6 +91,10 @@ func (a *Adapter) ensureGolden(ctx context.Context, s protocol.Sandbox) (err err
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	// Reattaching a retained disk uses a new machine, never a fresh disk pair.
+	if exists, err := a.workspaceExists(ctx, s.WorkDiskID); err != nil || exists {
+		return err
+	}
 	blank := warmpool.Blank("mac-vz", s.Environment, s.Resources)
 	defer func() {
 		clean, cancel := context.WithTimeout(context.Background(), time.Minute)

@@ -32,6 +32,13 @@ func (h *Helper) vmLimits() protocol.VMLimits {
 	})
 }
 
+// Call after restrict so the returned limits match host admission.
+func (h *Helper) effectiveLimits() *protocol.NodeLimits {
+	limits := h.limits()
+	limits.VMLimits = h.vmLimits()
+	return &limits
+}
+
 func (h *Helper) restrict(q Request) error {
 	if q.Limits != nil {
 		if err := q.Limits.Validate(); err != nil {

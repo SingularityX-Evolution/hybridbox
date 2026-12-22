@@ -48,13 +48,15 @@ type Adapter struct {
 type record struct {
 	Blank, Builder      bool
 	Origin, SourceLabel string
-	ClonePending        bool
-	Sandbox             protocol.Sandbox
-	Name, Disk, Dir     string
-	Port                int
-	Deleted, Unclean    bool
-	HelperSHA256        string
-	HostMounts          []hoststorage.Mount `json:"host_mounts,omitempty"`
+	// A reattached workspace can outlive the warm machine that named it.
+	DiskOrigin       string `json:",omitempty"`
+	ClonePending     bool
+	Sandbox          protocol.Sandbox
+	Name, Disk, Dir  string
+	Port             int
+	Deleted, Unclean bool
+	HelperSHA256     string
+	HostMounts       []hoststorage.Mount `json:"host_mounts,omitempty"`
 	// Allocation survives an interrupted create/start, including a transient
 	// Lima Stopped observation while its host agent is still starting.
 	Allocation *allocationReservation `json:",omitempty"`
@@ -151,6 +153,9 @@ func (a *Adapter) read(id string) (record, error) {
 	if r.Sandbox.ID != id || r.Name != runtimeutil.ShortID("s", r.machineID()) || r.Origin != "" && (!protocol.ValidID(r.Origin) || r.Disk != runtimeutil.ShortID("w", r.Origin)) || r.Dir != filepath.Dir(a.recPath(id)) {
 		return r, errors.New("sandbox ownership mismatch")
 	}
+	if r.DiskOrigin != "" && (r.Origin != "" || r.Blank || !protocol.ValidID(r.DiskOrigin) || r.Disk != runtimeutil.ShortID("w", r.DiskOrigin)) {
+		return r, errors.New("retained disk ownership mismatch")
+	}
 	if r.Allocation != nil && (r.Allocation.DiskBytes < gib || r.Allocation.DiskBytes > allocationDiskBytes(r.Sandbox, true)) {
 		return r, errors.New("invalid persisted allocation reservation")
 	}
@@ -240,30 +245,46 @@ func (a *Adapter) create(ctx context.Context, s protocol.Sandbox, blank, builder
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return protocol.RuntimeState{}, e
 	}
-	entries, _ := os.ReadDir(filepath.Join(a.cfg.StateDir, "instances"))
+	entries, e := os.ReadDir(filepath.Join(a.cfg.StateDir, "instances"))
+	if e != nil && !errors.Is(e, os.ErrNotExist) {
+		return protocol.RuntimeState{}, e
+	}
+	r := record{
+		Blank: blank, Builder: builder, Sandbox: s, HelperSHA256: helper.SHA256,
+		Name: runtimeutil.ShortID("s", s.ID), Disk: runtimeutil.ShortID("w", s.WorkDiskID),
+		Dir: filepath.Dir(a.recPath(s.ID)),
+	}
 	count := 0
 	for _, x := range entries {
-		r, e := a.read(x.Name())
+		old, e := a.read(x.Name())
 		if e != nil {
 			return protocol.RuntimeState{}, fmt.Errorf("cannot verify existing workspace ownership: %w", e)
 		}
-		if !r.Deleted {
+		if !old.Deleted {
 			count++
 		}
-		if r.Name == runtimeutil.ShortID("s", s.ID) && r.Sandbox.ID != s.ID {
+		if old.Name == r.Name && old.Sandbox.ID != s.ID {
 			return protocol.RuntimeState{}, errors.New("runtime instance-name collision")
 		}
-		if r.Disk == runtimeutil.ShortID("w", s.WorkDiskID) && r.Sandbox.WorkDiskID != s.WorkDiskID {
+		if old.Disk == runtimeutil.ShortID("w", s.WorkDiskID) && old.Sandbox.WorkDiskID != s.WorkDiskID {
 			return protocol.RuntimeState{}, errors.New("workspace name collision")
 		}
-		if r.Sandbox.WorkDiskID == s.WorkDiskID && (!r.Deleted || r.Sandbox.Owner != s.Owner || r.Sandbox.Project != s.Project) {
+		if old.Sandbox.WorkDiskID != s.WorkDiskID {
+			continue
+		}
+		if blank || !old.Deleted || old.Sandbox.Owner != s.Owner || old.Sandbox.Project != s.Project {
 			return protocol.RuntimeState{}, errors.New("workspace disk already assigned")
 		}
+		if old.Disk != runtimeutil.ShortID("w", old.diskID()) || old.Sandbox.Resources.DiskGiB != s.Resources.DiskGiB ||
+			(r.DiskOrigin != "" && (r.DiskOrigin != old.diskID() || r.SourceLabel != old.SourceLabel)) {
+			return protocol.RuntimeState{}, errors.New("inconsistent retained workspace")
+		}
+		r.Disk, r.DiskOrigin, r.SourceLabel = old.Disk, old.diskID(), old.SourceLabel
 	}
 	if a.cfg.NodeLimits == nil && !a.cfg.UnlimitedVMs && count >= a.cfg.MaxVMs {
 		return protocol.RuntimeState{}, errors.New("VM budget reached")
 	}
-	if e := a.admitLocked(ctx, s, true); e != nil {
+	if e := a.admitLocked(ctx, s, r.allocationBytes(true)); e != nil {
 		return protocol.RuntimeState{}, e
 	}
 	l, e := net.Listen("tcp4", "127.0.0.1:0")
@@ -276,11 +297,15 @@ func (a *Adapter) create(ctx context.Context, s protocol.Sandbox, blank, builder
 	if e != nil {
 		return protocol.RuntimeState{}, e
 	}
-	r := record{Blank: blank, Builder: builder, HostMounts: hostMounts, Sandbox: s, Name: runtimeutil.ShortID("s", s.ID), Disk: runtimeutil.ShortID("w", s.WorkDiskID), Dir: filepath.Dir(a.recPath(s.ID)), Port: port, HelperSHA256: helper.SHA256}
+	r.HostMounts, r.Port = hostMounts, port
 	if blank && len(hostMounts) > 0 {
 		return protocol.RuntimeState{}, errors.New("blank may not use host storage")
 	}
-	if _, err := os.Lstat(filepath.Join(a.home(), "_disks", r.Disk)); errors.Is(err, os.ErrNotExist) {
+	if r.DiskOrigin != "" {
+		if err := a.verifyRetainedDisk(r); err != nil {
+			return protocol.RuntimeState{}, err
+		}
+	} else if _, err := os.Lstat(filepath.Join(a.home(), "_disks", r.Disk)); errors.Is(err, os.ErrNotExist) {
 		if !builder && a.cow.Load() == protocol.CoWModeReflink && len(s.Mounts) == 0 && !s.TrustedLab {
 			g, err := a.golden(a.goldenKey(s, helper.SHA256))
 			if err != nil {
@@ -292,7 +317,7 @@ func (a *Adapter) create(ctx context.Context, s protocol.Sandbox, blank, builder
 	} else if err != nil || blank {
 		return protocol.RuntimeState{}, errors.New("workspace unavailable")
 	}
-	r.Allocation = &allocationReservation{DiskBytes: allocationDiskBytes(s, true)}
+	r.Allocation = &allocationReservation{DiskBytes: r.allocationBytes(true)}
 	if len(filepath.Join(a.home(), r.Name, "ha.sock")) > 100 {
 		return protocol.RuntimeState{}, errors.New("LIMA_HOME path too long for Unix sockets; choose shorter runtime StateDir")
 	}
@@ -304,6 +329,18 @@ func (a *Adapter) create(ctx context.Context, s protocol.Sandbox, blank, builder
 	}
 	return a.start(ctx, r, helper)
 }
+
+func (a *Adapter) verifyRetainedDisk(r record) error {
+	dir := filepath.Join(a.home(), "_disks", r.Disk)
+	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+		return errors.New("retained workspace directory unavailable")
+	}
+	if info, err := os.Lstat(filepath.Join(dir, "datadisk")); err != nil || !info.Mode().IsRegular() {
+		return errors.New("retained workspace disk unavailable")
+	}
+	return nil
+}
+
 func (a *Adapter) Start(ctx context.Context, s protocol.Sandbox) (protocol.RuntimeState, error) {
 	resume, err := a.pool.Yield(ctx, s)
 	if err != nil {
@@ -406,7 +443,7 @@ func (a *Adapter) ResizeStopped(ctx context.Context, original protocol.Sandbox, 
 		_, err = a.checkHostRecipe(r, sized)
 	}
 	if err == nil {
-		err = a.admitLocked(ctx, sized, false)
+		err = a.admitLocked(ctx, sized, allocationDiskBytes(sized, false))
 	}
 	if err != nil {
 		return state, fmt.Errorf("%w: %v", protocol.ErrResizeRejected, err)
@@ -464,7 +501,11 @@ func (a *Adapter) start(ctx context.Context, r record, helper runtimeutil.GuestH
 		return protocol.RuntimeState{}, e
 	}
 	diskPath := filepath.Join(a.home(), "_disks", r.Disk)
-	if _, e = os.Stat(diskPath); errors.Is(e, os.ErrNotExist) {
+	if r.DiskOrigin != "" {
+		if err := a.verifyRetainedDisk(r); err != nil {
+			return protocol.RuntimeState{}, err
+		}
+	} else if _, e = os.Stat(diskPath); errors.Is(e, os.ErrNotExist) {
 		if r.ClonePending {
 			if e = os.MkdirAll(diskPath, 0700); e != nil {
 				return protocol.RuntimeState{}, e
@@ -659,6 +700,11 @@ systemctl reload ssh.service
 		// The new host key only exists inside the claimed guest.
 		script = "#!/bin/sh\nset -eu\ntest -s /etc/ssh/ssh_host_ed25519_key\n" + script[strings.Index(script, "mkdir -p /workspace"):]
 	}
+	if r.DiskOrigin != "" {
+		// This workspace was already formatted by its previous machine.
+		script = strings.Replace(script, `fs="$(blkid`, `test "$(blkid -s TYPE -o value /dev/vdb)" = ext4
+fs="$(blkid`, 1)
+	}
 	if r.SourceLabel != "" {
 		if !protocol.ValidID(r.SourceLabel) {
 			return nil, errors.New("invalid template label")
@@ -676,7 +722,7 @@ fi
 		cfg["dns"] = []string{"1.1.1.1", "8.8.8.8"}
 	}
 	cfg["propagateProxyEnv"] = false
-	if r.SourceLabel != "" {
+	if r.SourceLabel != "" || r.DiskOrigin != "" {
 		cfg["additionalDisks"] = []any{map[string]any{"name": r.Disk, "format": false, "fsType": "ext4"}}
 	}
 	if e := a.hostTemplate(r, cfg, script); e != nil {

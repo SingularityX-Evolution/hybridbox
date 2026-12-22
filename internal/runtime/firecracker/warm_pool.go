@@ -36,7 +36,24 @@ func (a *Adapter) ConfigureWarmPool(ctx context.Context, specs []protocol.WarmPo
 		limits = *a.cfg.NodeLimits
 	}
 	limits.VMLimits = limits.VMLimits.Intersect(a.cfg.VMLimits)
-	return a.pool.Configure(ctx, specs, recipes, warmpool.Backend{Runtime: "linux-firecracker", Limits: limits, Capacity: func(ctx context.Context) (protocol.NodeCapacity, error) { return a.capacity(ctx, false) },
+	if len(specs) != 0 {
+		r, err := a.call(ctx, a.resourceRequest("capacity"))
+		if err != nil {
+			return err
+		}
+		if r.Capability.ResourceLimits != nil {
+			limits = *r.Capability.ResourceLimits
+		} else if a.cfg.Runner == nil {
+			return errors.New("host helper did not report effective resource limits")
+		}
+	}
+	return a.pool.Configure(ctx, specs, recipes, warmpool.Backend{
+		Runtime: "linux-firecracker", Limits: limits,
+		Capacity: func(ctx context.Context) (protocol.NodeCapacity, error) { return a.capacity(ctx, false) },
+		WorkspaceExists: func(ctx context.Context, id string) (bool, error) {
+			r, err := a.call(ctx, Request{Action: "workspace-exists", ID: id})
+			return r.WorkspaceExists, err
+		},
 		Recover: func(ctx context.Context) error { _, err := a.call(ctx, Request{Action: "sweep-blanks"}); return err },
 		Boot: func(ctx context.Context, s protocol.Sandbox) (protocol.RuntimeState, error) {
 			return a.start(ctx, "create", s, true)
@@ -46,6 +63,7 @@ func (a *Adapter) ConfigureWarmPool(ctx context.Context, specs []protocol.WarmPo
 			return err
 		}})
 }
+
 func (a *Adapter) foreground(ctx context.Context, action string, s protocol.Sandbox) (protocol.RuntimeState, error) {
 	resume, err := a.pool.Yield(ctx, s)
 	if err != nil {
@@ -82,6 +100,31 @@ func (r fcRecord) machineID() string {
 
 func (h *Helper) workPath(id string) string {
 	return filepath.Join(h.Config.StateDir, "workdisks", id+".ext4")
+}
+
+func (h *Helper) workspaceExists(ctx context.Context, id string) (bool, error) {
+	for _, path := range []string{h.workPath(id), h.workPath(id) + ".shared"} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			return err == nil, err
+		}
+	}
+	entries, err := os.ReadDir(filepath.Join(h.Config.StateDir, "instances"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		r, err := h.read(entry.Name())
+		if err != nil {
+			return false, err
+		}
+		if r.Sandbox.WorkDiskID == id {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (h *Helper) validateBlank(s protocol.Sandbox) error {
@@ -147,15 +190,8 @@ func (h *Helper) claimBlank(ctx context.Context, r fcRecord, q Request) (protoco
 	if _, err := os.Lstat(h.dir(s.ID)); !errors.Is(err, os.ErrNotExist) {
 		return zero, errors.New("target already exists")
 	}
-	entries, err := os.ReadDir(filepath.Join(h.Config.StateDir, "instances"))
-	if err != nil {
-		return zero, err
-	}
-	for _, entry := range entries {
-		other, err := h.read(entry.Name())
-		if err != nil || other.Sandbox.WorkDiskID == s.WorkDiskID {
-			return zero, errors.New("workspace unavailable")
-		}
+	if exists, err := h.workspaceExists(ctx, s.WorkDiskID); err != nil || exists {
+		return zero, errors.Join(errors.New("workspace unavailable"), err)
 	}
 	state, err := h.inspect(ctx, r)
 	if err != nil || !state.Ready || state.BootID != q.BootID {

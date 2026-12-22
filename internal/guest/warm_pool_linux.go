@@ -110,6 +110,15 @@ func claimWarmVM(ctx context.Context, q Request) Reply {
 			return denied
 		}
 	}
+	// replaceWarmFile synced the identity and authorized keys before rename.
+	// Persist the generated pair and every rename before sshd can accept a
+	// tenant connection, even if the host immediately force-stops the VM.
+	for _, path := range []string{host, host + ".pub", filepath.Dir(host), filepath.Dir(identity), filepath.Dir(keys)} {
+		f, err := os.Open(path)
+		if err != nil || errors.Join(f.Sync(), f.Close()) != nil {
+			return denied
+		}
+	}
 	if exec.CommandContext(ctx, "/usr/bin/systemctl", "reload", "ssh.service").Run() != nil {
 		return denied
 	}

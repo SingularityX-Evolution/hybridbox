@@ -23,8 +23,11 @@ type Backend struct {
 	Recover  func(context.Context) error
 	Capacity func(context.Context) (protocol.NodeCapacity, error)
 	Boot     func(context.Context, protocol.Sandbox) (protocol.RuntimeState, error)
-	Claim    func(context.Context, VM, protocol.Sandbox) (protocol.RuntimeState, error)
-	Destroy  func(context.Context, protocol.Sandbox) error
+	// WorkspaceExists runs before detaching a blank. Backends still check
+	// ownership again under their mutation lock when publishing the claim.
+	WorkspaceExists func(context.Context, string) (bool, error)
+	Claim           func(context.Context, VM, protocol.Sandbox) (protocol.RuntimeState, error)
+	Destroy         func(context.Context, protocol.Sandbox) error
 }
 
 type bucket struct {
@@ -149,36 +152,55 @@ func (p *pool) notify() {
 	}
 }
 
-func (p *pool) take(s protocol.Sandbox) (VM, bool) {
+func (p *pool) beginClaim(s protocol.Sandbox) *bucket {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.ctx.Err() != nil || s.Runtime != p.Runtime {
-		return VM{}, false
+		return nil
 	}
 	for _, b := range p.buckets {
 		if b.env == s.Environment && resources(b.spec) == s.Resources && len(b.ready) > 0 {
-			vm := b.ready[0]
-			b.ready = b.ready[1:]
 			p.claims.Add(1)
-			return vm, true
+			return b
 		}
 	}
-	return VM{}, false
+	return nil
 }
+
+func (p *pool) take(b *bucket) (VM, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.ctx.Err() != nil || len(b.ready) == 0 {
+		return VM{}, false
+	}
+	vm := b.ready[0]
+	b.ready = b.ready[1:]
+	return vm, true
+}
+
 func (m *Manager) Claim(ctx context.Context, s protocol.Sandbox) (protocol.RuntimeState, bool, error) {
 	p := m.load()
 	if p == nil || !Eligible(s) {
 		return protocol.RuntimeState{}, false, nil
 	}
-	vm, ok := p.take(s)
-	if !ok {
+	b := p.beginClaim(s)
+	if b == nil {
 		return protocol.RuntimeState{}, false, nil
 	}
 	defer p.claims.Done()
-	defer p.notify()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(p.ctx, cancel)()
+	if p.WorkspaceExists != nil {
+		if exists, err := p.WorkspaceExists(ctx, s.WorkDiskID); err != nil || exists {
+			return protocol.RuntimeState{}, false, err
+		}
+	}
+	vm, ok := p.take(b)
+	if !ok {
+		return protocol.RuntimeState{}, false, nil
+	}
+	defer p.notify()
 	state, err := p.Backend.Claim(ctx, vm, s)
 	if err == nil && (!state.Ready || state.ID != s.ID || state.State != "running" || state.BootID != vm.BootID) {
 		err = errors.New("warm claim did not confirm machine identity")
@@ -248,7 +270,7 @@ func (m *Manager) Yield(ctx context.Context, s protocol.Sandbox) (func(), error)
 		}
 	}
 	c, err := p.Capacity(ctx)
-	if err != nil || !fits(c, p.Limits, s.Resources) {
+	if err != nil || !p.fits(c, s.Resources) {
 		if err = p.drain(); err != nil {
 			resume()
 			return nil, err
@@ -257,22 +279,29 @@ func (m *Manager) Yield(ctx context.Context, s protocol.Sandbox) (func(), error)
 	return resume, nil
 }
 
-func fits(c protocol.NodeCapacity, l protocol.NodeLimits, r protocol.Resources) bool {
+func (b Backend) fits(c protocol.NodeCapacity, r protocol.Resources) bool {
+	l := b.Limits
 	const gib = int64(1 << 30)
 	if r.DiskGiB < 0 || r.DiskGiB > l.MaxDiskGiB {
 		return false
 	}
+	// Firecracker always reserves five free GiB, even for an idle pool.
+	// Its per-machine delta is one GiB. VZ reserves a five GiB system disk.
+	floor, root := int64(1), int64(5)
+	if b.Runtime == "linux-firecracker" {
+		floor, root = 5, 1
+	}
 	disk := int64(r.DiskGiB) * gib
 	extra := 0
 	if r.VCPU > 0 {
-		disk += 5 * gib
+		disk += root * gib
 		extra = 1
 	}
 	return c.RunningVMs+c.ReservedVMs+extra <= l.MaxVMs &&
 		c.AllocatedVCPU+c.ReservedVCPU+r.VCPU <= min(l.MaxVCPU, c.TotalVCPU-1) &&
 		c.AllocatedMemoryMiB+c.ReservedMemoryMiB+r.MemoryMiB <= min(l.MaxMemoryMiB, c.TotalMemoryMiB-512) &&
 		max(c.ManagedDiskBytes, c.CommittedDiskBytes)+c.ReservedDiskBytes+disk <= int64(l.MaxDiskGiB)*gib &&
-		c.DiskFreeBytes-max(0, c.CommittedDiskBytes-c.ManagedDiskBytes)-c.ReservedDiskBytes-disk >= int64(l.MinFreeDiskGiB+1)*gib
+		c.DiskFreeBytes-max(0, c.CommittedDiskBytes-c.ManagedDiskBytes)-c.ReservedDiskBytes-disk >= (int64(l.MinFreeDiskGiB)+floor)*gib
 }
 
 func (p *pool) loop() {
@@ -283,7 +312,7 @@ func (p *pool) loop() {
 	for {
 		select {
 		case <-p.ctx.Done():
-			// Synchronize with take before waiting for already detached claims.
+			// Synchronize with beginClaim before waiting for checks and claims.
 			p.mu.Lock()
 			p.mu.Unlock()
 			p.claims.Wait()
@@ -318,12 +347,12 @@ func (p *pool) refill() {
 		if err != nil {
 			return
 		}
-		if !fits(c, p.Limits, protocol.Resources{}) {
+		if !p.fits(c, protocol.Resources{}) {
 			_ = p.drain()
 			return
 		}
 		p.mu.Lock()
-		if p.paused > 0 || len(p.pending) > 0 || len(b.ready) >= b.spec.Target || !fits(c, p.Limits, resources(b.spec)) {
+		if p.paused > 0 || len(p.pending) > 0 || len(b.ready) >= b.spec.Target || !p.fits(c, resources(b.spec)) {
 			p.mu.Unlock()
 			continue
 		}
