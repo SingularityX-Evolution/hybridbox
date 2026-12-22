@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -12,14 +14,24 @@ import (
 
 type poolFixture struct {
 	*fakeRuntime
-	claimed bool
-	failure error
+	claimed              bool
+	failure              error
+	buckets              []protocol.WarmPoolBucket
+	recipes              map[string]protocol.Environment
+	requested, effective protocol.CoWMode
 }
 
 func (p *poolFixture) WarmPoolStatus(context.Context) protocol.WarmPoolStatus {
 	return protocol.WarmPoolStatus{Buckets: []protocol.WarmPoolBucketStatus{{WarmPoolBucket: protocol.WarmPoolBucket{Environment: "approved", VCPU: 2, MemoryMiB: 2048, DiskGiB: 4, Target: 1}, Ready: 1}}}
 }
-func (*poolFixture) ConfigureWarmPool(context.Context, []protocol.WarmPoolBucket) error { return nil }
+func (p *poolFixture) ConfigureWarmPool(_ context.Context, buckets []protocol.WarmPoolBucket, recipes map[string]protocol.Environment) error {
+	p.buckets, p.recipes = buckets, recipes
+	return nil
+}
+func (p *poolFixture) ConfigureCoW(_ context.Context, mode protocol.CoWMode) (protocol.CoWMode, error) {
+	p.requested = mode
+	return p.effective, p.failure
+}
 func (p *poolFixture) ClaimWarmVM(_ context.Context, b protocol.Sandbox) (protocol.RuntimeState, bool, error) {
 	p.claimed = true
 	if p.failure != nil {
@@ -27,6 +39,47 @@ func (p *poolFixture) ClaimWarmVM(_ context.Context, b protocol.Sandbox) (protoc
 	}
 	p.state = protocol.RuntimeState{ID: b.ID, State: "running", Ready: true, BootID: "boot-one"}
 	return p.state, true, nil
+}
+
+func TestM2ConfigurePool(t *testing.T) {
+	a, rt, _, _ := fixture(t)
+	pool := &poolFixture{fakeRuntime: rt, effective: protocol.CoWModeReflink}
+	a.runtimes[nativeRuntime()] = pool
+	a.cfg.CoWMode = protocol.CoWModeAuto
+	a.cfg.WarmPoolConfig = filepath.Join(t.TempDir(), "pool.json")
+	if err := os.WriteFile(a.cfg.WarmPoolConfig, []byte(`[{"environment":"approved","vcpu":2,"memory_mib":2048,"disk_gib":4,"target":1}]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	approved := a.recipes["approved"]
+	approved.Kernel, approved.KernelSHA256, approved.HelperPath = "/approved/kernel", strings.Repeat("b", 64), "/old/helper"
+	a.recipes["approved"] = approved
+	other := approved
+	other.ID, other.HelperPath = "other", ""
+	a.recipes[other.ID] = other
+	if err := a.configureM2(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var status protocol.NodeStatus
+	a.reportM2(t.Context(), &status)
+	if pool.requested != protocol.CoWModeAuto || status.CoWMode != "reflink" || len(pool.buckets) != 1 || pool.buckets[0].Environment != "approved" || len(pool.recipes) != 2 {
+		t.Fatal(pool.requested, status, pool.buckets)
+	}
+	for id, want := range a.recipes {
+		want.HelperPath = a.cfg.HelperPath
+		if pool.recipes[id] != want {
+			t.Fatal("incorrect pool recipe", id)
+		}
+		delete(pool.recipes, id)
+	}
+	if a.recipes["approved"] != approved || a.recipes["other"] != other {
+		t.Fatal("runtime modified agent recipes")
+	}
+	for _, mode := range []protocol.CoWMode{"", "auto", "invalid"} {
+		pool.effective = mode
+		if err := a.configureM2(t.Context()); err == nil {
+			t.Fatal("accepted unresolved disk mode", mode)
+		}
+	}
 }
 
 func TestM2PoolClaim(t *testing.T) {
@@ -84,6 +137,7 @@ func TestM2RestoreBeforeReadiness(t *testing.T) {
 		c.Sandbox.FromSnapshotID = "snap-one"
 		c.Snapshot = &protocol.Snapshot{SnapshotID: "snap-one", Project: c.Sandbox.Project, Owner: "alice", SourceSandboxID: "source", State: protocol.SnapshotStateReady, Format: protocol.SnapshotFormatFileTreeCDC, Arch: "amd64", ManifestSHA256: strings.Repeat("a", 64), Signature: "signature", WrappedDEK: "wrapped"}
 		c.SnapshotTicket = &protocol.SnapshotTransferTicket{SnapshotID: "snap-one", ExpiresAt: time.Now().Add(time.Minute), ManifestSHA256: c.Snapshot.ManifestSHA256, WrappedDEK: "wrapped"}
+		c.SnapshotTicket.ManifestURL = &protocol.SnapshotPresignedURL{URL: "https://example.test/manifest", Method: "GET", ExpiresAt: c.SnapshotTicket.ExpiresAt}
 		a.desired.Commands[0] = c
 		a.desired.Sandboxes[0] = c.Sandbox
 		calls := 0

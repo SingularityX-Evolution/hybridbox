@@ -389,18 +389,22 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 			if !validRuntime(res.Runtime) {
 				return fail(400, "invalid_request", "invalid runtime state")
 			}
+			restore := op.Action == "create" && b.FromSnapshotID != ""
+			if b.FromSnapshotID != "" && res.Runtime.Ready && !(restore && res.State == "succeeded") {
+				if ok, err := restoreConfirmed(tx, b); err != nil {
+					return err
+				} else if !ok {
+					return fail(409, "state_conflict", "unconfirmed restore cannot be ready")
+				}
+			}
 			if op.Action == "snapshot-create" {
 				if err := s.recordSnapshot(tx, b, op, res); err != nil {
 					return err
 				}
 				continue
 			}
-			restore := op.Action == "create" && b.FromSnapshotID != ""
 			if res.Snapshot != nil && (!restore || res.Snapshot.SnapshotID != b.FromSnapshotID) {
 				return fail(400, "invalid_request", "unexpected snapshot result")
-			}
-			if restore && res.State != "succeeded" && res.Runtime.Ready {
-				return fail(409, "state_conflict", "unconfirmed restore cannot be ready")
 			}
 			if restore && res.State == "succeeded" && res.Snapshot == nil {
 				return fail(409, "state_conflict", "missing snapshot restore confirmation")
@@ -479,11 +483,14 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 			if b.Observed == "deleted" {
 				continue
 			}
-			if obs.Runtime.Ready && b.FromSnapshotID != "" && b.Readiness != "ready" {
+			if obs.Runtime.Ready && b.FromSnapshotID != "" {
 				if ok, err := restoreConfirmed(tx, b); err != nil {
 					return err
 				} else if !ok {
-					continue
+					obs.Runtime.Ready = false
+					if obs.Runtime.Reason == "" {
+						obs.Runtime.Reason = "SnapshotRestoreIncomplete"
+					}
 				}
 			}
 			if !b.AccessRevoked && b.BootID != "" && obs.Runtime.BootID != "" && b.BootID != obs.Runtime.BootID && obs.Runtime.State == "running" {

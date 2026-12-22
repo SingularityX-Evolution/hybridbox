@@ -9,7 +9,7 @@ import (
 // destroy the claimed machine and never return it to the pool.
 type WarmPoolRuntime interface {
 	WarmPoolStatus(context.Context) WarmPoolStatus
-	ConfigureWarmPool(context.Context, []WarmPoolBucket) error
+	ConfigureWarmPool(ctx context.Context, buckets []WarmPoolBucket, recipes map[string]Environment) error
 	ClaimWarmVM(context.Context, Sandbox) (RuntimeState, bool, error)
 }
 
@@ -22,5 +22,6 @@ type SnapshotWorkspaceRuntime interface {
 
 // CoWRuntime accepts explicit node disk policy before probing capabilities.
 type CoWRuntime interface {
-	ConfigureCoW(context.Context, CoWMode) error
+	// Return the effective disk mode after host capability detection.
+	ConfigureCoW(context.Context, CoWMode) (CoWMode, error)
 }

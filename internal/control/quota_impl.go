@@ -352,6 +352,11 @@ func (d *tenantDirectory) closeDisabledReservations(tx *storeTx, isOrg bool, id 
 	} else {
 		projects[id] = true
 	}
+	if err := d.s.cancelActiveOperations(tx, "tenant disabled", func(op protocol.Operation) bool {
+		return projects[d.s.projectOf(op.Project)]
+	}); err != nil {
+		return err
+	}
 	for project := range projects {
 		if err := d.s.snapshots.OnProjectDisabled(tx, project); err != nil {
 			return err

@@ -255,6 +255,8 @@ func TestConnectAndExecRejectUnsafeInputBeforeNetwork(t *testing.T) {
 // lightweight client must never link on any platform. scripts/build.sh
 // enforces the same list before building each hbx artifact.
 var forbiddenClientDeps = []string{
+	"github.com/SingularityX-Evolution/hybridbox/internal/snapshot",
+	"github.com/SingularityX-Evolution/hybridbox/internal/warmpool",
 	"github.com/SingularityX-Evolution/hybridbox/internal/guest",
 	"github.com/SingularityX-Evolution/hybridbox/internal/control",
 	"github.com/SingularityX-Evolution/hybridbox/internal/agent",

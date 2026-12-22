@@ -1,6 +1,7 @@
 package control
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"net/http"
@@ -14,6 +15,10 @@ import (
 // project and capacity and pins by operation ID. Transfer is called on each
 // dispatch, including retries, and must recheck access before issuing URLs.
 type snapshotManager interface {
+	// This path runs without the API body limit, user authentication or
+	// writer mutex. Verify each signed request and bound the stream here.
+	ServeObjectTransfer(http.ResponseWriter, *http.Request) bool
+	Close() error
 	HandleSnapshotRoute(http.ResponseWriter, *http.Request, actor) error
 	ReserveRestore(*storeTx, actor, protocol.Sandbox, protocol.Operation) error
 	Transfer(*storeTx, actor, protocol.Sandbox, protocol.Operation) (protocol.Snapshot, protocol.SnapshotTransferTicket, error)
@@ -26,16 +31,51 @@ type snapshotManager interface {
 }
 
 type warmPoolTracker interface {
+	Close() error
 	HandleWarmPoolRoute(http.ResponseWriter, *http.Request, actor) error
 	OnNodeStatus(*storeTx, protocol.Node) error
 }
 
 var (
-	newSnapshotManager = func(*Server) snapshotManager { return unavailableSnapshots{} }
-	newWarmPoolTracker = func(*Server) warmPoolTracker { return unavailableWarmPool{} }
+	newSnapshotManager = func(context.Context, *Server) (snapshotManager, error) { return unavailableSnapshots{}, nil }
+	newWarmPoolTracker = func(context.Context, *Server) (warmPoolTracker, error) { return unavailableWarmPool{}, nil }
 )
 
+// Each server generation owns its workers. Close must wait for them to
+// finish before the store is released, including on partial startup.
+func (s *Server) startM2(parent context.Context) error {
+	ctx, cancel := context.WithCancel(parent)
+	s.cancelM2 = cancel
+	var err error
+	s.snapshots, err = newSnapshotManager(ctx, s)
+	if err != nil {
+		return err
+	}
+	if s.snapshots == nil {
+		return errors.New("missing snapshot manager")
+	}
+	s.warmPool, err = newWarmPoolTracker(ctx, s)
+	if err != nil {
+		return err
+	}
+	if s.warmPool == nil {
+		return errors.New("missing warm pool tracker")
+	}
+	return ctx.Err()
+}
+
+const snapshotObjectPrefix = "/v1/snapshot-objects/"
+
 type unavailableSnapshots struct{}
+
+func (unavailableSnapshots) Close() error { return nil }
+func (unavailableSnapshots) ServeObjectTransfer(w http.ResponseWriter, r *http.Request) bool {
+	if !strings.HasPrefix(r.URL.Path, snapshotObjectPrefix) {
+		return false
+	}
+	writeError(w, snapshotsUnavailable())
+	return true
+}
 
 func snapshotsUnavailable() error {
 	return fail(http.StatusNotImplemented, "snapshots_unavailable", "workspace snapshots unavailable")
@@ -60,6 +100,8 @@ func (unavailableSnapshots) OnProjectDisabled(*storeTx, string) error           
 
 type unavailableWarmPool struct{}
 
+func (unavailableWarmPool) Close() error { return nil }
+
 func (unavailableWarmPool) HandleWarmPoolRoute(http.ResponseWriter, *http.Request, actor) error {
 	return fail(http.StatusNotImplemented, "warm_pool_unavailable", "warm pool unavailable")
 }
@@ -80,6 +122,42 @@ func (s *Server) m2Route(w http.ResponseWriter, r *http.Request, a actor) (bool,
 		return true, s.warmPool.HandleWarmPoolRoute(w, r, a)
 	}
 	return false, nil
+}
+
+func (op queuedOperation) active() bool {
+	return op.State == "pending" || op.State == "running" || op.State == "unknown"
+}
+
+// Preserve dispatched lifecycle work for reconciliation. Transfers still
+// hold revocable authority and pins until the terminal result arrives.
+func (op queuedOperation) cancelOnAccessLoss(b protocol.Sandbox) bool {
+	return op.State == "pending" || (op.active() && (op.Action == "snapshot-create" ||
+		(op.Action == "create" && b.FromSnapshotID != "")))
+}
+
+// A disabled tenant or revoked node cannot finish even ordinary operations.
+// The caller releases sandbox quota and credentials in this transaction.
+func (s *Server) cancelActiveOperations(tx *storeTx, reason string, match func(protocol.Operation) bool) error {
+	ops, err := list[queuedOperation](tx, "operation")
+	if err != nil {
+		return err
+	}
+	for _, op := range ops {
+		if op.active() && match(op.Operation) {
+			if err := s.cancelOperation(tx, op, reason); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Server) cancelOperation(tx *storeTx, op queuedOperation, reason string) error {
+	if err := s.cancelTransfer(tx, op.Operation); err != nil {
+		return err
+	}
+	op.State, op.Error, op.UpdatedAt = "cancelled", reason, s.now()
+	return put(tx, "operation", op.ID, op)
 }
 
 func (s *Server) cancelTransfer(tx *storeTx, op protocol.Operation) error {
@@ -148,6 +226,9 @@ func restoreConfirmed(q querier, b protocol.Sandbox) (bool, error) {
 func (s *Server) recordSnapshot(tx *storeTx, b protocol.Sandbox, op protocol.Operation, res protocol.OperationResult) error {
 	if res.State == "succeeded" && res.Snapshot == nil {
 		return fail(400, "invalid_request", "missing snapshot result")
+	}
+	if res.Snapshot != nil && res.Snapshot.Validate() != nil {
+		return fail(400, "invalid_request", "invalid snapshot result")
 	}
 	if err := s.snapshots.OnSnapshotResult(tx, b, op, res); err != nil {
 		return err

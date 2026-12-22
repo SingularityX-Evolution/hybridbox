@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"net/netip"
 	"net/url"
 	"path"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -57,6 +59,9 @@ func (e SnapshotEntry) Validate() error {
 	}
 	switch e.Type {
 	case "file":
+		if (e.Size == 0) != (len(e.ChunkDigests) == 0) {
+			return errors.New("file size and chunk list mismatch")
+		}
 		for _, digest := range e.ChunkDigests {
 			if !snapshotDigest(digest) {
 				return errors.New("invalid snapshot chunk digest")
@@ -184,6 +189,18 @@ type SnapshotChunkRef struct {
 	SizeBytes    int64  `json:"size_bytes"`
 }
 
+func validChunkKey(key string) bool {
+	return key != "" && len(key) <= 1024 && utf8.ValidString(key) &&
+		strings.IndexFunc(key, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) == -1
+}
+
+func (c SnapshotChunkRef) Validate() error {
+	if !validChunkKey(c.ChunkKey) || !snapshotDigest(c.CipherSHA256) || !snapshotDigest(c.PlainSHA256) || c.SizeBytes <= 0 {
+		return errors.New("invalid snapshot chunk reference")
+	}
+	return nil
+}
+
 type SnapshotPresignedURL struct {
 	ChunkKey  string    `json:"chunk_key,omitempty"`
 	Method    string    `json:"method"`
@@ -216,11 +233,13 @@ func (c Command) ValidateSnapshotTransfer(now time.Time) error {
 	switch c.Operation.Action {
 	case "create":
 		method = "GET"
-		if s.State != SnapshotStateReady || s.SnapshotID != b.FromSnapshotID || t.ManifestSHA256 != s.ManifestSHA256 || t.WrappedDEK == "" {
+		if s.State != SnapshotStateReady || s.SnapshotID != b.FromSnapshotID || t.ManifestSHA256 != s.ManifestSHA256 || t.WrappedDEK != s.WrappedDEK {
 			return errors.New("invalid restore ticket")
 		}
 	case "snapshot-create":
-		if s.State != SnapshotStateCreating || s.SourceSandboxID != b.ID {
+		if s.State != SnapshotStateCreating || s.SourceSandboxID != b.ID ||
+			t.WrappedDEK == "" || (s.WrappedDEK != "" && t.WrappedDEK != s.WrappedDEK) || t.ManifestSHA256 != "" ||
+			(s.ParentSnapshotID == "" && (t.ParentManifestSHA256 != "" || t.ParentManifestURL != nil)) {
 			return errors.New("invalid snapshot source")
 		}
 	default:
@@ -228,15 +247,22 @@ func (c Command) ValidateSnapshotTransfer(now time.Time) error {
 	}
 	valid := func(v SnapshotPresignedURL, verb string) bool {
 		u, err := url.Parse(v.URL)
-		return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Hostname() != "" && u.User == nil && u.Fragment == "" &&
-			v.Method == verb && v.ExpiresAt.After(now) && !v.ExpiresAt.After(t.ExpiresAt)
+		if err != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" ||
+			v.Method != verb || !v.ExpiresAt.After(now) || v.ExpiresAt.After(t.ExpiresAt) {
+			return false
+		}
+		if u.Scheme == "http" {
+			ip, err := netip.ParseAddr(u.Hostname())
+			return u.Hostname() == "localhost" || (err == nil && ip.IsLoopback())
+		}
+		return u.Scheme == "https"
 	}
-	if (t.ManifestURL != nil && !valid(*t.ManifestURL, method)) ||
+	if t.ManifestURL == nil || !valid(*t.ManifestURL, method) ||
 		(t.ParentManifestURL != nil && (s.ParentSnapshotID == "" || t.ParentManifestSHA256 == "" || !valid(*t.ParentManifestURL, "GET"))) {
 		return errors.New("invalid snapshot manifest URL")
 	}
 	for _, chunk := range t.Chunks {
-		if chunk.ChunkKey == "" || !valid(chunk, method) {
+		if !validChunkKey(chunk.ChunkKey) || !valid(chunk, method) {
 			return errors.New("invalid snapshot chunk URL")
 		}
 	}
@@ -251,6 +277,20 @@ type SnapshotOperationResult struct {
 	StoredBytes     int64              `json:"stored_bytes"`
 	ChunkCount      int                `json:"chunk_count"`
 	Chunks          []SnapshotChunkRef `json:"chunks,omitempty"`
+}
+
+// Validate checks the full export result. A restore only acknowledges its ID.
+func (r SnapshotOperationResult) Validate() error {
+	if !ValidID(r.SnapshotID) || !snapshotDigest(r.ManifestSHA256) || !snapshotDigest(r.PlainTreeSHA256) ||
+		r.LogicalBytes < 0 || r.StoredBytes < 0 || r.ChunkCount != len(r.Chunks) {
+		return errors.New("invalid snapshot result")
+	}
+	for _, c := range r.Chunks {
+		if err := c.Validate(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type SnapshotQuotaSpec struct {

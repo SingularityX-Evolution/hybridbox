@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/oidcnet"
@@ -47,6 +48,9 @@ type Config struct {
 	RemoteFactories                      map[string]RemoteProviderFactory
 }
 type Server struct {
+	cancelM2           context.CancelFunc
+	closeOnce          sync.Once
+	closeErr           error
 	snapshots          snapshotManager
 	warmPool           warmPoolTracker
 	tenant             tenantAuthorizer
@@ -160,8 +164,6 @@ func newServer(parent context.Context, cfg Config, recovery bool) (*Server, erro
 	s.metering = newMeteringRecorder(s)
 	s.egress = newEgressPolicyHook(s)
 	s.relay = newTransportRelayHook(s)
-	s.snapshots = newSnapshotManager(s)
-	s.warmPool = newWarmPoolTracker(s)
 	if e = s.loadKeys(); e != nil {
 		_ = st.close()
 		return nil, e
@@ -204,16 +206,31 @@ func newServer(parent context.Context, cfg Config, recovery bool) (*Server, erro
 		return nil, fmt.Errorf("initialize membership policy: %w", err)
 	}
 	remoteRetained = true
+	if err := s.startM2(parent); err != nil {
+		return nil, errors.Join(fmt.Errorf("initialize control services: %w", err), s.Close())
+	}
 	return s, nil
 }
 func (s *Server) Close() error {
-	s.identityPolicy.closed.Store(true)
-	s.identityPolicy.invalidate()
-	s.stopIdentityPolicyRefresh()
-	if s.remote != nil {
-		s.remote.Close()
-	}
-	return s.store.close()
+	s.closeOnce.Do(func() {
+		s.identityPolicy.closed.Store(true)
+		s.identityPolicy.invalidate()
+		if s.cancelM2 != nil {
+			s.cancelM2()
+		}
+		s.stopIdentityPolicyRefresh()
+		if s.snapshots != nil {
+			s.closeErr = s.snapshots.Close()
+		}
+		if s.warmPool != nil {
+			s.closeErr = errors.Join(s.closeErr, s.warmPool.Close())
+		}
+		if s.remote != nil {
+			s.remote.Close()
+		}
+		s.closeErr = errors.Join(s.closeErr, s.store.close())
+	})
+	return s.closeErr
 }
 func (s *Server) Handler() http.Handler { return http.HandlerFunc(s.serve) }
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
@@ -237,6 +254,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		if err := s.pki(w, r); err != nil {
 			writeError(w, err)
 		}
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, snapshotObjectPrefix) && s.snapshots.ServeObjectTransfer(w, r) {
 		return
 	}
 	if r.Body != http.NoBody {

@@ -1,6 +1,7 @@
 package control
 
 import (
+	"database/sql"
 	"errors"
 	"math"
 	"reflect"
@@ -72,10 +73,14 @@ func (testSnapshotManager) OnProjectDisabled(tx *storeTx, project string) error 
 }
 func (testSnapshotManager) Transfer(_ *storeTx, _ actor, b protocol.Sandbox, op protocol.Operation) (protocol.Snapshot, protocol.SnapshotTransferTicket, error) {
 	s := protocol.Snapshot{SnapshotID: "snap-one", Project: b.Project, OrgID: b.OrgID, Owner: b.Owner, SourceSandboxID: "source", Format: protocol.SnapshotFormatFileTreeCDC, Arch: "amd64", State: protocol.SnapshotStateReady, ManifestSHA256: strings.Repeat("a", 64), WrappedDEK: "wrapped", Signature: "sig"}
+	method := "GET"
 	if op.Action == "snapshot-create" {
-		s.State, s.SourceSandboxID = protocol.SnapshotStateCreating, b.ID
+		s.State, s.SourceSandboxID, s.ManifestSHA256 = protocol.SnapshotStateCreating, b.ID, ""
+		method = "PUT"
 	}
-	return s, protocol.SnapshotTransferTicket{SnapshotID: s.SnapshotID, ExpiresAt: time.Now().Add(time.Minute), WrappedDEK: s.WrappedDEK, ManifestSHA256: s.ManifestSHA256}, nil
+	end := time.Now().Add(time.Minute)
+	url := &protocol.SnapshotPresignedURL{URL: "https://example.test/manifest", Method: method, ExpiresAt: end}
+	return s, protocol.SnapshotTransferTicket{SnapshotID: s.SnapshotID, ExpiresAt: end, WrappedDEK: s.WrappedDEK, ManifestSHA256: s.ManifestSHA256, ManifestURL: url}, nil
 }
 func (testSnapshotManager) OnSnapshotResult(tx *storeTx, _ protocol.Sandbox, op protocol.Operation, res protocol.OperationResult) error {
 	return put(tx, "snapshot-result", op.ID, res.State)
@@ -178,6 +183,13 @@ func TestM2SnapshotSourceUnchanged(t *testing.T) {
 		t.Fatal("missing transfer")
 	}
 	r := protocol.OperationResult{OperationID: op.ID, State: "succeeded", Runtime: protocol.RuntimeState{ID: op.SandboxID, State: "stopped"}, Snapshot: &protocol.SnapshotOperationResult{SnapshotID: "snap-one"}}
+	if status, raw := f.request(client, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Results: []protocol.OperationResult{r}}); status != 400 {
+		t.Fatal(status, string(raw))
+	}
+	if _, err := get[string](db, "snapshot-result", op.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("invalid result reached manager", err)
+	}
+	r.Snapshot.ManifestSHA256, r.Snapshot.PlainTreeSHA256 = strings.Repeat("a", 64), strings.Repeat("b", 64)
 	if status, raw := f.request(client, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Results: []protocol.OperationResult{r}}); status != 200 {
 		t.Fatal(status, string(raw))
 	}

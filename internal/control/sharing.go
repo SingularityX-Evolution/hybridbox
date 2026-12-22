@@ -309,17 +309,13 @@ func (s *Server) sharing(w http.ResponseWriter, r *http.Request, a actor, id, ac
 				return err
 			}
 			for _, op := range ops {
-				if s.inProject(a, op.Project) && op.Actor == req.Subject && op.SandboxID == id && op.State == "pending" {
+				if s.inProject(a, op.Project) && op.Actor == req.Subject && op.SandboxID == id && op.cancelOnAccessLoss(b) {
 					if op.hasPendingQuota() {
 						if err := s.tenant.ReleaseQuota(tx, op.SandboxID, "cancelled"); err != nil {
 							return err
 						}
 					}
-					if err := s.cancelTransfer(tx, op.Operation); err != nil {
-						return err
-					}
-					op.State, op.Error, op.UpdatedAt = "cancelled", "sandbox sharing permission changed", s.now()
-					if err := put(tx, "operation", op.ID, op); err != nil {
+					if err := s.cancelOperation(tx, op, "sandbox sharing permission changed"); err != nil {
 						return err
 					}
 				}

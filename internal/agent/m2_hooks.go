@@ -37,9 +37,14 @@ func (a *agent) configureM2(ctx context.Context) error {
 		if !ok || !protocol.ValidCoWMode(mode) {
 			return errors.New("requested disk mode unavailable")
 		}
-		if err := cow.ConfigureCoW(ctx, mode); err != nil {
+		effective, err := cow.ConfigureCoW(ctx, mode)
+		if err != nil {
 			return err
 		}
+		if !protocol.ValidCoWMode(effective) || effective == protocol.CoWModeAuto {
+			return errors.New("runtime returned unresolved disk mode")
+		}
+		a.cfg.CoWMode = effective
 	}
 	if a.cfg.WarmPoolConfig == "" {
 		return nil
@@ -60,7 +65,12 @@ func (a *agent) configureM2(ctx context.Context) error {
 			return errors.New("warm pool environment is not approved")
 		}
 	}
-	return pool.ConfigureWarmPool(ctx, buckets)
+	recipes := make(map[string]protocol.Environment, len(a.recipes))
+	for id, recipe := range a.recipes {
+		recipe.HelperPath = a.cfg.HelperPath
+		recipes[id] = recipe
+	}
+	return pool.ConfigureWarmPool(ctx, buckets, recipes)
 }
 
 func (a *agent) reportM2(ctx context.Context, status *protocol.NodeStatus) {
@@ -113,7 +123,7 @@ func snapshotRejection(c protocol.Command) string {
 func (a *agent) exportSnapshot(ctx context.Context, rt protocol.Runtime, c protocol.Command, state protocol.RuntimeState) error {
 	r := protocol.OperationResult{OperationID: c.Operation.ID, State: "failed", Error: "SnapshotCreateFailed", Runtime: state}
 	result, err := snapshotExecute(ctx, a, rt, c)
-	if err == nil && result.SnapshotID == c.Snapshot.SnapshotID {
+	if err == nil && result.SnapshotID == c.Snapshot.SnapshotID && result.Validate() == nil {
 		r.State, r.Error, r.Snapshot = "succeeded", "", &result
 	} else if ctx.Err() != nil {
 		r.State = "unknown"
