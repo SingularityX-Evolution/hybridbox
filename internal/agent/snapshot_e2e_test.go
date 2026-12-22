@@ -3482,6 +3482,1072 @@ func TestAgentPendingSettlementStrictPersistenceErrorsAndInFlightCancel(t *testi
 	}
 }
 
+func TestAgentR8StartupDecoupledFromRemote503AndHistorical404(t *testing.T) {
+	// P1-1: Verify real configureM2 + subsequent sync/reconcile chain WITHOUT a second restart:
+	// (a) First status GET returns 503 at startup -> configureM2 succeeds (nil), normal sync
+	//     heartbeats & executes other commands, then after 503 recovers & backoff elapses
+	//     the settled record is cleaned up automatically!
+	// (b) 1 historical 404 + 1 valid active operation coexist at startup -> configureM2 succeeds,
+	//     normal sync heartbeats & settles the valid op using its original attempt_id (0 new opens,
+	//     1 audit), while historical 404 remains backed off and observable without killing the Agent!
+	ctx := context.Background()
+	tmp := t.TempDir()
+	f := newE2EFixture(t, tmp)
+
+	var fakeClockMu sync.Mutex
+	fakeNow := time.Now()
+	origNow := settlementReconcileNow
+	settlementReconcileNow = func() time.Time {
+		fakeClockMu.Lock()
+		defer fakeClockMu.Unlock()
+		return fakeNow
+	}
+	defer func() { settlementReconcileNow = origNow }()
+	advanceClock := func(d time.Duration) {
+		fakeClockMu.Lock()
+		fakeNow = fakeNow.Add(d)
+		fakeClockMu.Unlock()
+	}
+
+	var status503Remaining atomic.Int32
+	var commit502Once atomic.Int32
+	var commitPre503Once atomic.Int32
+	var openCalls atomic.Int32
+	var proxyURL string
+	proxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/snapshot-objects/settlements/") {
+			if status503Remaining.Load() > 0 && status503Remaining.Add(-1) >= 0 {
+				http.Error(w, "status endpoint temporarily unavailable", http.StatusServiceUnavailable)
+				return
+			}
+		}
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/v1/snapshot-objects/") {
+			if strings.Contains(string(body), `"action":"open"`) {
+				openCalls.Add(1)
+			}
+			if strings.Contains(string(body), `"action":"commit"`) && commitPre503Once.CompareAndSwap(1, 0) {
+				http.Error(w, "commit pre-write 503", http.StatusServiceUnavailable)
+				return
+			}
+		}
+		fwd, err := http.NewRequestWithContext(r.Context(), r.Method, f.httpSrv.URL+r.URL.RequestURI(), bytes.NewReader(body))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		for k, vals := range r.Header {
+			for _, v := range vals {
+				fwd.Header.Add(k, v)
+			}
+		}
+		resp, err := f.nodeHTTP.Do(fwd)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		respBytes, _ := io.ReadAll(resp.Body)
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/v1/snapshot-objects/") && strings.Contains(string(body), `"action":"commit"`) && commit502Once.CompareAndSwap(1, 0) {
+			http.Error(w, "post-commit 502", http.StatusBadGateway)
+			return
+		}
+		if resp.StatusCode == http.StatusOK && (r.URL.Path == "/v1/nodes/self/commands" || strings.HasPrefix(r.URL.Path, "/v1/snapshot-objects/session/")) {
+			respBytes = []byte(strings.ReplaceAll(string(respBytes), f.httpSrv.URL, proxyURL))
+		}
+		for k, vals := range resp.Header {
+			for _, v := range vals {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(respBytes)
+	}))
+	defer proxy.Close()
+	proxyURL = proxy.URL
+
+	proxyCA := filepath.Join(tmp, "r8-p11-ca.pem")
+	_ = os.WriteFile(proxyCA, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: proxy.Certificate().Raw}), 0600)
+	armRecipe := protocol.Environment{ID: "env-arm", Arch: "arm64", Image: "/img/arm", ImageSHA256: strings.Repeat("a", 64), HelperPath: "/bin/helper"}
+
+	buildAgent := func(jDir string) *agent {
+		t.Helper()
+		_ = os.MkdirAll(jDir, 0700)
+		j, err := loadJournal(jDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nc, err := client.New(client.Config{URL: proxy.URL, CAFile: proxyCA, Project: "poc", NodeID: f.nodeID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { nc.Close() })
+		return &agent{
+			cfg: Config{
+				StateDir:        jDir,
+				RuntimeStateDir: filepath.Join(jDir, "rt"),
+				HelperPath:      "/bin/helper",
+				CommandTimeout:  30 * time.Second,
+				Client:          client.Config{URL: proxy.URL, CAFile: proxyCA, Project: "poc", NodeID: f.nodeID},
+			},
+			control:      nc,
+			recipes:      map[string]protocol.Environment{armRecipe.ID: armRecipe},
+			runtimes:     map[string]protocol.Runtime{"mac-vz": f.rt, "linux-firecracker": f.rt},
+			guest:        func(ep protocol.GuestEndpoint) guestAPI { return &fakeGuest{boot: ep.Address} },
+			capabilities: []protocol.Capability{{Runtime: "mac-vz", Arch: "arm64", Available: true, NetworkIsolation: true}},
+			public:       f.agent.public,
+			journal:      j,
+			journalDir:   jDir,
+			local:        map[string]observed{},
+			pending:      map[string]protocol.OperationResult{},
+			observations: map[string]protocol.Observation{},
+			forwards:     map[string]*storage.ForwardSet{},
+			forwardBoot:  map[string]string{},
+			prepared:     map[string]string{},
+			runContext:   ctx,
+		}
+	}
+
+	// (a) Lost-response 502 commit -> Agent restarts while status GET returns 503 ->
+	// configureM2 MUST succeed (no exit!), normal sync keeps running, then after recovery clears record!
+	st, raw := f.reqUser("POST", "/v1/sandboxes/"+f.sandboxID+"/snapshots", "r8-p11-a", protocol.SnapshotCreateRequest{Name: "r8-p11-a"})
+	if st != http.StatusAccepted {
+		t.Fatalf("create snap a: %d %s", st, string(raw))
+	}
+	var cA struct {
+		Operation  protocol.Operation `json:"operation"`
+		SnapshotID string             `json:"snapshot_id"`
+	}
+	_ = json.Unmarshal(raw, &cA)
+	jDirA := filepath.Join(tmp, "jdir-a")
+	agA1 := buildAgent(jDirA)
+	if err := agA1.configureM2(ctx); err != nil {
+		t.Fatal(err)
+	}
+	commit502Once.Store(1)
+	if err := agA1.sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := agA1.reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := getPendingSnapshotSettlement(jDirA, cA.Operation.ID); err != nil || !ok {
+		t.Fatalf("expected pending record after 502: ok=%v err=%v", ok, err)
+	}
+
+	// Restart Agent while first status GET returns 503:
+	status503Remaining.Store(1)
+	agA2 := buildAgent(jDirA)
+	if err := agA2.configureM2(ctx); err != nil {
+		t.Fatalf("configureM2 must NOT fail on remote 503 status GET, got: %v", err)
+	}
+	if diag := agA2.settlementDiagnostics(); diag.LastRemoteErr == nil || diag.LastLocalErr != nil {
+		t.Fatalf("expected remote diagnostic without local error after startup 503, got %+v", diag)
+	}
+	// Without a second restart, Agent enters normal sync, heartbeats cleanly, and executes another sandbox!
+	var box2Op protocol.Operation
+	st, raw = f.reqUser("POST", "/v1/sandboxes", "r8-p11-other-box", protocol.Sandbox{
+		Name:        "r8-other-box",
+		NodeID:      f.nodeID,
+		Runtime:     "mac-vz",
+		Environment: protocol.Environment{ID: armRecipe.ID, Arch: armRecipe.Arch, Image: armRecipe.Image, ImageSHA256: armRecipe.ImageSHA256},
+		Resources:   protocol.Resources{VCPU: 2, MemoryMiB: 2048, DiskGiB: 4},
+	})
+	if st != http.StatusAccepted {
+		t.Fatalf("create other sandbox: %d %s", st, string(raw))
+	}
+	_ = json.Unmarshal(raw, &box2Op)
+	if err := agA2.sync(ctx); err != nil {
+		t.Fatalf("sync after startup 503 failed: %v", err)
+	}
+	if err := agA2.reconcile(ctx); err != nil {
+		t.Fatalf("reconcile other sandbox failed: %v", err)
+	}
+	// Advance clock past 503 backoff so next sync clears settled record automatically!
+	advanceClock(10 * time.Second)
+	if err := agA2.sync(ctx); err != nil {
+		t.Fatalf("post-recovery sync failed: %v", err)
+	}
+	if _, ok, err := getPendingSnapshotSettlement(jDirA, cA.Operation.ID); err != nil || ok {
+		t.Fatalf("expected settled record cleared after 503 recovery without restart: ok=%v err=%v", ok, err)
+	}
+	st, raw = f.reqUser("GET", "/v1/operations/"+box2Op.ID, "", nil)
+	var opBox2 protocol.Operation
+	_ = json.Unmarshal(raw, &opBox2)
+	if opBox2.State != "succeeded" {
+		t.Fatalf("other sandbox operation did not succeed: %+v", opBox2)
+	}
+
+	// (b) 1 historical 404 + 1 valid active commit coexist at startup ->
+	// configureM2 succeeds, valid op settles with original attempt_id (0 new opens, 1 audit),
+	// and historical 404 stays backed off without aborting Agent!
+	st, raw = f.reqUser("POST", "/v1/sandboxes/"+f.sandboxID+"/snapshots", "r8-p11-b", protocol.SnapshotCreateRequest{Name: "r8-p11-b"})
+	if st != http.StatusAccepted {
+		t.Fatalf("create snap b: %d %s", st, string(raw))
+	}
+	var cB struct {
+		Operation  protocol.Operation `json:"operation"`
+		SnapshotID string             `json:"snapshot_id"`
+	}
+	_ = json.Unmarshal(raw, &cB)
+	jDirB := filepath.Join(tmp, "jdir-b")
+	agB1 := buildAgent(jDirB)
+	if err := agB1.configureM2(ctx); err != nil {
+		t.Fatal(err)
+	}
+	openCalls.Store(0)
+	commitPre503Once.Store(1)
+	if err := agB1.sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := agB1.reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if openCalls.Load() != 1 {
+		t.Fatalf("expected 1 open for valid op, got %d", openCalls.Load())
+	}
+	origRec, ok, err := getPendingSnapshotSettlement(jDirB, cB.Operation.ID)
+	if err != nil || !ok {
+		t.Fatalf("expected active pending record for cB: ok=%v err=%v", ok, err)
+	}
+	// Co-seed a historical non-existent op (returns 404 from control plane):
+	histRec := pendingSnapshotSettlement{
+		OperationID: "op-historical-404-0001",
+		SnapshotID:  "snap-hist-404",
+		AttemptID:   "att-hist-404",
+		Action:      "fail",
+		Reason:      "HistoricalErr",
+	}
+	if err := putPendingSnapshotSettlement(jDirB, histRec); err != nil {
+		t.Fatal(err)
+	}
+
+	// Restart Agent with BOTH records on disk -> configureM2 MUST succeed (nil)!
+	agB2 := buildAgent(jDirB)
+	if err := agB2.configureM2(ctx); err != nil {
+		t.Fatalf("configureM2 must NOT fail on historical 404, got: %v", err)
+	}
+	if err := agB2.sync(ctx); err != nil {
+		t.Fatalf("sync with historical 404 failed: %v", err)
+	}
+	if err := agB2.reconcile(ctx); err != nil {
+		t.Fatalf("reconcile valid op alongside 404 failed: %v", err)
+	}
+	if err := agB2.sync(ctx); err != nil {
+		t.Fatalf("post-settle sync failed: %v", err)
+	}
+	if openCalls.Load() != 1 {
+		t.Fatalf("valid op must reuse original attempt without extra open, got %d", openCalls.Load())
+	}
+	if settledAtt := f.settledAttemptID(t, cB.Operation.ID); settledAtt != origRec.AttemptID {
+		t.Fatalf("valid op settled wrong attempt: got %q want %q", settledAtt, origRec.AttemptID)
+	}
+	if aud := f.auditCountT(t, cB.Operation.ID, "operation.succeeded"); aud != 1 {
+		t.Fatalf("expected 1 audit for cB, got %d", aud)
+	}
+	if _, ok, err := getPendingSnapshotSettlement(jDirB, cB.Operation.ID); err != nil || ok {
+		t.Fatalf("expected valid op removed after settlement: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := getPendingSnapshotSettlement(jDirB, histRec.OperationID); err != nil || !ok {
+		t.Fatalf("expected historical 404 retained safely: ok=%v err=%v", ok, err)
+	}
+	if diag := agB2.settlementDiagnostics(); diag.RemoteErrCount == 0 || diag.LastLocalErr != nil {
+		t.Fatalf("expected observable remote diagnostic for 404 without local error, got %+v", diag)
+	}
+}
+
+func TestAgentR8ManagedNodeLeaseProtectedByBoundedRotatingReconcile(t *testing.T) {
+	// P1-2: Enable real managed-node Limits + execution lease enforcement (short 4s TTL).
+	// Seed 4 pending settlement records across 4 distinct sandboxes while GET /settlements/
+	// hangs for 5s (> lease TTL!). Assert:
+	// 1. sync completes well within lease TTL (bounded total budget + max 2 per round),
+	//    NEVER triggering 409 lease_required;
+	// 2. Heartbeat renews lease and an unrelated command executes normally;
+	// 3. All 4 slow records remain intact on disk;
+	// 4. Once GET recovers, cursor rotation cleans up ALL 4 records in bounded rounds!
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	// Tighten test budgets slightly while keeping per-req & total budget realistic so test is fast & decisive.
+	origMax := settlementReconcileMaxPerSync
+	origPerReq := settlementReconcilePerReqTimeout
+	origTotal := settlementReconcileTotalBudget
+	origBase := settlementReconcileBaseBackoff
+	origNow := settlementReconcileNow
+	settlementReconcileMaxPerSync = 2
+	settlementReconcilePerReqTimeout = 350 * time.Millisecond
+	settlementReconcileTotalBudget = 600 * time.Millisecond
+	settlementReconcileBaseBackoff = 2 * time.Second
+	var fakeMu sync.Mutex
+	fakeNow := time.Now()
+	settlementReconcileNow = func() time.Time {
+		fakeMu.Lock()
+		defer fakeMu.Unlock()
+		return fakeNow
+	}
+	defer func() {
+		settlementReconcileMaxPerSync = origMax
+		settlementReconcilePerReqTimeout = origPerReq
+		settlementReconcileTotalBudget = origTotal
+		settlementReconcileBaseBackoff = origBase
+		settlementReconcileNow = origNow
+	}()
+
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const leaseTTL = 8 * time.Second
+	var leaseMu sync.Mutex
+	var leaseEpoch int64
+	var leaseExpires time.Time
+	var slowMode atomic.Bool
+	slowMode.Store(true)
+	var getCalls atomic.Int32
+	var reportCalls atomic.Int32
+	var cmdReturned atomic.Bool
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/nodes/self/lease":
+			var req protocol.NodeLeaseRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			leaseMu.Lock()
+			leaseEpoch++
+			leaseExpires = time.Now().Add(leaseTTL)
+			resp := protocol.NodeLease{InstanceID: req.InstanceID, Epoch: leaseEpoch, ExpiresAt: leaseExpires}
+			leaseMu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(resp)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/nodes/self/reports":
+			leaseMu.Lock()
+			expired := leaseEpoch == 0 || !time.Now().Before(leaseExpires)
+			if !expired {
+				leaseExpires = time.Now().Add(leaseTTL)
+			}
+			leaseMu.Unlock()
+			if expired {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(protocol.APIError{Code: "lease_required", Message: "lease expired"})
+				return
+			}
+			reportCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/nodes/self/commands":
+			leaseMu.Lock()
+			expired := leaseEpoch == 0 || !time.Now().Before(leaseExpires)
+			ep := leaseEpoch
+			leaseMu.Unlock()
+			if expired {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(protocol.APIError{Code: "lease_required", Message: "lease expired"})
+				return
+			}
+			des := protocol.Desired{
+				LeaseEpoch:     ep,
+				GrantPublicKey: base64.StdEncoding.EncodeToString(pub),
+			}
+			if cmdReturned.CompareAndSwap(false, true) {
+				des.Sandboxes = []protocol.Sandbox{{ID: "sbx-other", NodeID: "node-managed-r8", Project: "poc"}}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(des)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/snapshot-objects/settlements/"):
+			getCalls.Add(1)
+			if slowMode.Load() {
+				select {
+				case <-time.After(9 * time.Second):
+				case <-r.Context().Done():
+					return
+				}
+			}
+			opID := strings.TrimPrefix(r.URL.Path, "/v1/snapshot-objects/settlements/")
+			attID := r.URL.Query().Get("attempt_id")
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(nodeSettlementStatusResponse{
+				OperationID: opID,
+				AttemptID:   attID,
+				Settled:     true,
+				Terminal:    true,
+				Active:      false,
+				State:       "succeeded",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	caFile := filepath.Join(tmp, "ca.pem")
+	_ = os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0600)
+	nc, err := client.New(client.Config{URL: srv.URL, CAFile: caFile, Project: "poc", NodeID: "node-managed-r8"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+
+	jDir := filepath.Join(tmp, "managed-jdir")
+	// Seed 4 pending settlements across 4 distinct sandboxes!
+	for i := 1; i <= 4; i++ {
+		if err := putPendingSnapshotSettlement(jDir, pendingSnapshotSettlement{
+			OperationID: fmt.Sprintf("op-managed-%d", i),
+			SnapshotID:  fmt.Sprintf("snap-managed-%d", i),
+			AttemptID:   fmt.Sprintf("att-managed-%d", i),
+			Action:      "fail",
+			Reason:      "SlowTest",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	limits := protocol.NodeLimits{MaxVMs: 8, MaxVCPU: 8, MaxMemoryMiB: 8192, MaxDiskGiB: 64}
+	rt := newWorkspaceMockRuntime(filepath.Join(tmp, "ws-managed"))
+	ag := &agent{
+		cfg: Config{
+			StateDir:        jDir,
+			RuntimeStateDir: filepath.Join(jDir, "rt"),
+			Limits:          &limits,
+			Client:          client.Config{URL: srv.URL, CAFile: caFile, Project: "poc", NodeID: "node-managed-r8"},
+		},
+		control:      nc,
+		instanceID:   "inst-managed-r8",
+		nextRenew:    time.Now().Add(time.Hour), // skip cert renew in test
+		runtimes:     map[string]protocol.Runtime{"mac-vz": rt, "linux-firecracker": rt},
+		public:       pub,
+		journal:      journal{Version: 1, Sandboxes: map[string]savedSandbox{}, Operations: map[string]savedOperation{}},
+		journalDir:   jDir,
+		local:        map[string]observed{},
+		pending:      map[string]protocol.OperationResult{},
+		observations: map[string]protocol.Observation{},
+		forwards:     map[string]*storage.ForwardSet{},
+		forwardBoot:  map[string]string{},
+		prepared:     map[string]string{},
+		runContext:   ctx,
+	}
+	ag.installReportBudgetTransport()
+
+	// Round 1 under slow GET (9s hang vs 8s leaseTTL): MUST hit bounded budget, execute <=2 GETs, and renew lease!
+	start := time.Now()
+	if err := ag.sync(ctx); err != nil {
+		t.Fatalf("managed sync failed under slow status GETs (lease starved?): %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed >= 2*time.Second {
+		t.Fatalf("sync took %v, expected bounded <2s well below 8s lease TTL", elapsed)
+	}
+	if reportCalls.Load() != 1 {
+		t.Fatalf("expected heartbeat report to succeed, got %d", reportCalls.Load())
+	}
+	if gotG := getCalls.Load(); gotG == 0 || gotG > 2 {
+		t.Fatalf("expected 1..2 status GETs in bounded round 1, got %d", gotG)
+	}
+	// Verify other sandbox inventory arrived cleanly and all 4 slow records remain intact:
+	if des, ok := ag.snapshot(); !ok || len(des.Sandboxes) != 1 || des.Sandboxes[0].ID != "sbx-other" {
+		t.Fatalf("other sandbox command/inventory blocked: ok=%v des=%+v", ok, des)
+	}
+	for i := 1; i <= 4; i++ {
+		if _, ok, err := getPendingSnapshotSettlement(jDir, fmt.Sprintf("op-managed-%d", i)); err != nil || !ok {
+			t.Fatalf("slow record op-managed-%d lost: ok=%v err=%v", i, ok, err)
+		}
+	}
+
+	// Recover GET endpoint and run 2 normal sync rounds (cursor rotates 2 + 2 = 4) -> ALL 4 cleared!
+	slowMode.Store(false)
+	fakeMu.Lock()
+	fakeNow = fakeNow.Add(10 * time.Second)
+	fakeMu.Unlock()
+	for round := 0; round < 3; round++ {
+		if err := ag.sync(ctx); err != nil {
+			t.Fatalf("recovery sync round %d failed: %v", round, err)
+		}
+		fakeMu.Lock()
+		fakeNow = fakeNow.Add(10 * time.Second)
+		fakeMu.Unlock()
+	}
+	for i := 1; i <= 4; i++ {
+		if _, ok, err := getPendingSnapshotSettlement(jDir, fmt.Sprintf("op-managed-%d", i)); err != nil || ok {
+			t.Fatalf("op-managed-%d was not cleared after rotation recovery: ok=%v err=%v", i, ok, err)
+		}
+	}
+}
+
+func TestAgentR8NormalSyncSurfacesLocalPersistenceErrorsWithoutBreakingHeartbeat(t *testing.T) {
+	// P2-1: Inject read/corrupt, delete, rename, and syncDir failures during NORMAL a.sync(ctx).
+	// Assert caller observes every local error via settlementDiagnostics, error callback, AND
+	// NodeStatus.Reason sent on heartbeat, while heartbeats still succeed and unconfirmed records
+	// are never overwritten!
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lastReportedReason atomic.Value
+	lastReportedReason.Store("")
+	var reportsOK atomic.Int32
+	var settleOpID atomic.Value
+	settleOpID.Store("")
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/nodes/self/lease":
+			var req protocol.NodeLeaseRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(protocol.NodeLease{
+				InstanceID: req.InstanceID, Epoch: 1, ExpiresAt: time.Now().Add(30 * time.Second),
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/nodes/self/reports":
+			var rep protocol.Report
+			_ = json.NewDecoder(r.Body).Decode(&rep)
+			if rep.Status != nil {
+				lastReportedReason.Store(rep.Status.Reason)
+			}
+			reportsOK.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/nodes/self/commands":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(protocol.Desired{
+				LeaseEpoch:     1,
+				GrantPublicKey: base64.StdEncoding.EncodeToString(pub),
+			})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/snapshot-objects/settlements/"):
+			opID := strings.TrimPrefix(r.URL.Path, "/v1/snapshot-objects/settlements/")
+			attID := r.URL.Query().Get("attempt_id")
+			if target, _ := settleOpID.Load().(string); target == "" || target == opID {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(nodeSettlementStatusResponse{
+					OperationID: opID, AttemptID: attID, Settled: true, Terminal: true, Active: false, State: "succeeded",
+				})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(nodeSettlementStatusResponse{
+				OperationID: opID, AttemptID: attID, Active: true, State: "pending",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	caFile := filepath.Join(tmp, "ca.pem")
+	_ = os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0600)
+	rt := newWorkspaceMockRuntime(filepath.Join(tmp, "ws-p21"))
+
+	newSyncAgent := func(jDir string) (*agent, *atomic.Int32) {
+		nc, err := client.New(client.Config{URL: srv.URL, CAFile: caFile, Project: "poc", NodeID: "node-p21-sync"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { nc.Close() })
+		limits := protocol.NodeLimits{MaxVMs: 4, MaxVCPU: 4, MaxMemoryMiB: 4096, MaxDiskGiB: 32}
+		ag := &agent{
+			cfg:          Config{StateDir: jDir, RuntimeStateDir: filepath.Join(jDir, "rt"), Limits: &limits, Client: client.Config{URL: srv.URL, CAFile: caFile, Project: "poc", NodeID: "node-p21-sync"}},
+			control:      nc,
+			instanceID:   "inst-p21-sync",
+			nextRenew:    time.Now().Add(time.Hour),
+			runtimes:     map[string]protocol.Runtime{"mac-vz": rt, "linux-firecracker": rt},
+			public:       pub,
+			journal:      journal{Version: 1, Sandboxes: map[string]savedSandbox{}, Operations: map[string]savedOperation{}},
+			journalDir:   jDir,
+			local:        map[string]observed{},
+			pending:      map[string]protocol.OperationResult{},
+			observations: map[string]protocol.Observation{},
+			forwards:     map[string]*storage.ForwardSet{},
+			forwardBoot:  map[string]string{},
+			prepared:     map[string]string{},
+			runContext:   ctx,
+		}
+		var cbLocalHits atomic.Int32
+		ag.setSettlementErrorHook(func(localErr, _ error) {
+			if localErr != nil {
+				cbLocalHits.Add(1)
+			}
+		})
+		return ag, &cbLocalHits
+	}
+
+	// (1) Runtime read/corrupt file during normal sync:
+	d1 := filepath.Join(tmp, "sync-corrupt")
+	_ = os.MkdirAll(d1, 0700)
+	_ = os.WriteFile(filepath.Join(d1, pendingSettlementFile), []byte("{corrupt"), 0600)
+	ag1, hits1 := newSyncAgent(d1)
+	if err := ag1.sync(ctx); err != nil {
+		t.Fatalf("normal sync must still send heartbeat on local corrupt file: %v", err)
+	}
+	if hits1.Load() != 1 || ag1.settlementDiagnostics().LastLocalErr == nil {
+		t.Fatalf("read/corrupt error not surfaced during sync: hits=%d diag=%+v", hits1.Load(), ag1.settlementDiagnostics())
+	}
+	if gotR, _ := lastReportedReason.Load().(string); !strings.Contains(gotR, "SnapshotSettlementPersistenceError") {
+		t.Fatalf("expected heartbeat NodeStatus.Reason to surface persistence error, got %q", gotR)
+	}
+	if raw, _ := os.ReadFile(filepath.Join(d1, pendingSettlementFile)); string(raw) != "{corrupt" {
+		t.Fatalf("corrupt file was overwritten during sync: %q", string(raw))
+	}
+
+	// (2) Delete (os.Remove) failure during normal sync:
+	d2 := filepath.Join(tmp, "sync-remove-fail")
+	_ = putPendingSnapshotSettlement(d2, pendingSnapshotSettlement{OperationID: "op-rm-1", AttemptID: "att-1", Action: "fail", Reason: "Err"})
+	ag2, hits2 := newSyncAgent(d2)
+	origRemove := pendingSettlementRemove
+	pendingSettlementRemove = func(string) error { return errors.New("injected remove EIO") }
+	err = ag2.sync(ctx)
+	pendingSettlementRemove = origRemove
+	if err != nil {
+		t.Fatalf("normal sync failed on remove error: %v", err)
+	}
+	if hits2.Load() != 1 || ag2.settlementDiagnostics().LastLocalErr == nil || !strings.Contains(ag2.settlementDiagnostics().LastLocalErr.Error(), "injected remove EIO") {
+		t.Fatalf("remove failure not surfaced: hits=%d diag=%+v", hits2.Load(), ag2.settlementDiagnostics())
+	}
+
+	// (3) Rename failure when deleting 1 of 2 records during normal sync (other op preserved!):
+	d3 := filepath.Join(tmp, "sync-rename-fail")
+	_ = putPendingSnapshotSettlement(d3, pendingSnapshotSettlement{OperationID: "op-rn-1", AttemptID: "att-1", Action: "fail", Reason: "Done"})
+	_ = putPendingSnapshotSettlement(d3, pendingSnapshotSettlement{OperationID: "op-rn-2", AttemptID: "att-2", Action: "fail", Reason: "KeepActive"})
+	settleOpID.Store("op-rn-1")
+	ag3, hits3 := newSyncAgent(d3)
+	origRename := pendingSettlementRename
+	pendingSettlementRename = func(string, string) error { return errors.New("injected rename EIO") }
+	err = ag3.sync(ctx)
+	pendingSettlementRename = origRename
+	settleOpID.Store("")
+	if err != nil {
+		t.Fatalf("normal sync failed on rename error: %v", err)
+	}
+	if hits3.Load() != 1 || ag3.settlementDiagnostics().LastLocalErr == nil || !strings.Contains(ag3.settlementDiagnostics().LastLocalErr.Error(), "injected rename EIO") {
+		t.Fatalf("rename failure not surfaced: hits=%d diag=%+v", hits3.Load(), ag3.settlementDiagnostics())
+	}
+	if kept, ok, kerr := getPendingSnapshotSettlement(d3, "op-rn-2"); kerr != nil || !ok || kept.Reason != "KeepActive" {
+		t.Fatalf("other op damaged by rename failure: kept=%+v ok=%v err=%v", kept, ok, kerr)
+	}
+
+	// (4) syncDir failure AFTER os.Remove succeeded -> MUST STILL be surfaced on that sync round!
+	d4 := filepath.Join(tmp, "sync-syncdir-fail")
+	_ = putPendingSnapshotSettlement(d4, pendingSnapshotSettlement{OperationID: "op-sd-1", AttemptID: "att-1", Action: "fail", Reason: "Err"})
+	ag4, hits4 := newSyncAgent(d4)
+	lastReportedReason.Store("")
+	origSyncDir := pendingSettlementSyncDir
+	pendingSettlementSyncDir = func(string) error { return errors.New("injected syncDir EIO") }
+	err = ag4.sync(ctx)
+	pendingSettlementSyncDir = origSyncDir
+	if err != nil {
+		t.Fatalf("normal sync failed on syncDir error: %v", err)
+	}
+	if hits4.Load() != 1 || ag4.settlementDiagnostics().LastLocalErr == nil || !strings.Contains(ag4.settlementDiagnostics().LastLocalErr.Error(), "injected syncDir EIO") {
+		t.Fatalf("syncDir failure after unlink was missed! hits=%d diag=%+v", hits4.Load(), ag4.settlementDiagnostics())
+	}
+	if gotR, _ := lastReportedReason.Load().(string); !strings.Contains(gotR, "injected syncDir EIO") {
+		t.Fatalf("expected heartbeat NodeStatus.Reason to carry syncDir error, got %q", gotR)
+	}
+	if reportsOK.Load() != 4 {
+		t.Fatalf("expected all 4 normal heartbeats to succeed, got %d", reportsOK.Load())
+	}
+}
+
+func TestAgentR8StatusGETStrictMatrixRejectsInconsistentResponses(t *testing.T) {
+	// P2-2: Feed every inconsistent GET /v1/snapshot-objects/settlements/{opID} response
+	// combination into normal reconciliation. Assert the original pending settlement is
+	// ALWAYS retained (never deleted), and subsequent retry settles the SAME attempt_id
+	// with ZERO additional open calls!
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	origNow := settlementReconcileNow
+	var fakeMu sync.Mutex
+	fakeNow := time.Now()
+	settlementReconcileNow = func() time.Time {
+		fakeMu.Lock()
+		defer fakeMu.Unlock()
+		return fakeNow
+	}
+	defer func() { settlementReconcileNow = origNow }()
+
+	f := newE2EFixture(t, tmp)
+	st, raw := f.reqUser("POST", "/v1/sandboxes/"+f.sandboxID+"/snapshots", "r8-p22-snap", protocol.SnapshotCreateRequest{Name: "r8-p22"})
+	if st != http.StatusAccepted {
+		t.Fatalf("create snap: %d %s", st, string(raw))
+	}
+	var created struct {
+		Operation  protocol.Operation `json:"operation"`
+		SnapshotID string             `json:"snapshot_id"`
+	}
+	_ = json.Unmarshal(raw, &created)
+
+	badMatrix := []struct {
+		name string
+		resp nodeSettlementStatusResponse
+	}{
+		{name: "settled_empty_state", resp: nodeSettlementStatusResponse{OperationID: created.Operation.ID, Settled: true, Terminal: true, Active: false, State: ""}},
+		{name: "settled_unknown_state", resp: nodeSettlementStatusResponse{OperationID: created.Operation.ID, Settled: true, Terminal: true, Active: false, State: "mystery"}},
+		{name: "settled_not_terminal", resp: nodeSettlementStatusResponse{OperationID: created.Operation.ID, Settled: true, Terminal: false, Active: false, State: "succeeded"}},
+		{name: "active_and_terminal", resp: nodeSettlementStatusResponse{OperationID: created.Operation.ID, Active: true, Terminal: true, State: "pending"}},
+		{name: "superseded_not_terminal", resp: nodeSettlementStatusResponse{OperationID: created.Operation.ID, Superseded: true, Terminal: false, Active: false, State: "pending"}},
+		{name: "superseded_and_active", resp: nodeSettlementStatusResponse{OperationID: created.Operation.ID, Superseded: true, Terminal: true, Active: true, State: "pending"}},
+		{name: "terminal_pending_without_superseded", resp: nodeSettlementStatusResponse{OperationID: created.Operation.ID, Terminal: true, Active: false, State: "pending"}},
+		{name: "terminal_empty_state", resp: nodeSettlementStatusResponse{OperationID: created.Operation.ID, Terminal: true, Active: false, State: ""}},
+		{name: "all_false", resp: nodeSettlementStatusResponse{OperationID: created.Operation.ID}},
+	}
+
+	var curBadMu sync.Mutex
+	var curBad *nodeSettlementStatusResponse
+	var commitPre503Once atomic.Int32
+	commitPre503Once.Store(1)
+	var openCalls atomic.Int32
+	var proxyURL string
+
+	proxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/snapshot-objects/settlements/") {
+			curBadMu.Lock()
+			b := curBad
+			curBadMu.Unlock()
+			if b != nil {
+				cp := *b
+				cp.AttemptID = r.URL.Query().Get("attempt_id")
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(cp)
+				return
+			}
+		}
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/v1/snapshot-objects/") {
+			if strings.Contains(string(body), `"action":"open"`) {
+				openCalls.Add(1)
+			}
+			if strings.Contains(string(body), `"action":"commit"`) && commitPre503Once.CompareAndSwap(1, 0) {
+				http.Error(w, "pre-write 503", http.StatusServiceUnavailable)
+				return
+			}
+		}
+		fwd, err := http.NewRequestWithContext(r.Context(), r.Method, f.httpSrv.URL+r.URL.RequestURI(), bytes.NewReader(body))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		for k, vals := range r.Header {
+			for _, v := range vals {
+				fwd.Header.Add(k, v)
+			}
+		}
+		resp, err := f.nodeHTTP.Do(fwd)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		respBytes, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode == http.StatusOK && (r.URL.Path == "/v1/nodes/self/commands" || strings.HasPrefix(r.URL.Path, "/v1/snapshot-objects/session/")) {
+			respBytes = []byte(strings.ReplaceAll(string(respBytes), f.httpSrv.URL, proxyURL))
+		}
+		for k, vals := range resp.Header {
+			for _, v := range vals {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(respBytes)
+	}))
+	defer proxy.Close()
+	proxyURL = proxy.URL
+
+	proxyCA := filepath.Join(tmp, "p22-ca.pem")
+	_ = os.WriteFile(proxyCA, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: proxy.Certificate().Raw}), 0600)
+	nc, err := client.New(client.Config{URL: proxy.URL, CAFile: proxyCA, Project: "poc", NodeID: f.nodeID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+
+	jDir := filepath.Join(tmp, "p22-jdir")
+	_ = os.MkdirAll(jDir, 0700)
+	j, _ := loadJournal(jDir)
+	armRecipe := protocol.Environment{ID: "env-arm", Arch: "arm64", Image: "/img/arm", ImageSHA256: strings.Repeat("a", 64), HelperPath: "/bin/helper"}
+	ag := &agent{
+		cfg:          Config{StateDir: jDir, RuntimeStateDir: filepath.Join(jDir, "rt"), HelperPath: "/bin/helper", CommandTimeout: 30 * time.Second, Client: client.Config{URL: proxy.URL, CAFile: proxyCA, Project: "poc", NodeID: f.nodeID}},
+		control:      nc,
+		recipes:      map[string]protocol.Environment{armRecipe.ID: armRecipe},
+		runtimes:     map[string]protocol.Runtime{"mac-vz": f.rt, "linux-firecracker": f.rt},
+		guest:        func(ep protocol.GuestEndpoint) guestAPI { return &fakeGuest{boot: ep.Address} },
+		capabilities: []protocol.Capability{{Runtime: "mac-vz", Arch: "arm64", Available: true, NetworkIsolation: true}},
+		public:       f.agent.public,
+		journal:      j,
+		journalDir:   jDir,
+		local:        map[string]observed{},
+		pending:      map[string]protocol.OperationResult{},
+		observations: map[string]protocol.Observation{},
+		forwards:     map[string]*storage.ForwardSet{},
+		forwardBoot:  map[string]string{},
+		prepared:     map[string]string{},
+		runContext:   ctx,
+	}
+	if err := ag.configureM2(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Run round 1 -> opens Attempt 1, hits pre-write 503 on commit -> persists ticketless commit intent!
+	if err := ag.sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := ag.reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	origRec, ok, err := getPendingSnapshotSettlement(jDir, created.Operation.ID)
+	if err != nil || !ok {
+		t.Fatalf("expected pending record after 503: ok=%v err=%v", ok, err)
+	}
+
+	// Run EVERY inconsistent GET response through reconcilePendingSettlements -> MUST retain record!
+	for _, tc := range badMatrix {
+		curBadMu.Lock()
+		cp := tc.resp
+		curBad = &cp
+		curBadMu.Unlock()
+		fakeMu.Lock()
+		fakeNow = fakeNow.Add(10 * time.Minute)
+		fakeMu.Unlock()
+		lErr, rErr := ag.reconcilePendingSettlements(ctx)
+		if lErr != nil || rErr == nil {
+			t.Fatalf("%s: expected remote rejection without local error, got lErr=%v rErr=%v", tc.name, lErr, rErr)
+		}
+		kept, kOk, kErr := getPendingSnapshotSettlement(jDir, created.Operation.ID)
+		if kErr != nil || !kOk || kept.AttemptID != origRec.AttemptID {
+			t.Fatalf("%s: inconsistent GET wrongly deleted/altered original attempt! ok=%v err=%v kept=%+v", tc.name, kOk, kErr, kept)
+		}
+	}
+
+	// Restore real GET endpoint -> sync + reconcile commits the EXACT original attempt (openCalls STILL 1)!
+	curBadMu.Lock()
+	curBad = nil
+	curBadMu.Unlock()
+	fakeMu.Lock()
+	fakeNow = fakeNow.Add(10 * time.Minute)
+	fakeMu.Unlock()
+	if err := ag.sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := ag.reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := ag.sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if openCalls.Load() != 1 {
+		t.Fatalf("expected openCalls==1 (original attempt reused), got %d", openCalls.Load())
+	}
+	if gotAtt := f.settledAttemptID(t, created.Operation.ID); gotAtt != origRec.AttemptID {
+		t.Fatalf("settled attempt mismatch: got %q want %q", gotAtt, origRec.AttemptID)
+	}
+	if aud := f.auditCountT(t, created.Operation.ID, "operation.succeeded"); aud != 1 {
+		t.Fatalf("expected 1 audit, got %d", aud)
+	}
+}
+
+func TestAgentR8LegacyTempFileCleanupOnStartup(t *testing.T) {
+	// P2-3: Verify startup cleanup of legacy .snapshot-settlement-*.tmp files in managed journal dir:
+	// (a) Only leftover .tmp file (containing legacy session_url) + unrelated keep.txt ->
+	//     .tmp deleted & syncDir called, zero tickets remain anywhere in dir, keep.txt untouched!
+	// (b) Both formal file (with legacy session_url) AND leftover .tmp coexist + keep.txt ->
+	//     .tmp deleted, formal file migrated ticketless, zero tickets anywhere in dir, keep.txt untouched!
+	// (c) Symlink matching .snapshot-settlement-*.tmp -> Lstat refuses with error without deleting target!
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	assertDirHasZeroTickets := func(t *testing.T, dir string) {
+		t.Helper()
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), pendingSettlementTmpPrefix) && strings.HasSuffix(e.Name(), pendingSettlementTmpSuffix) {
+				t.Fatalf("leftover temp file not removed: %s", e.Name())
+			}
+			if e.Type().IsRegular() {
+				b, _ := os.ReadFile(filepath.Join(dir, e.Name()))
+				assertNoTicketInBytes(t, filepath.Join(dir, e.Name()), b)
+			}
+		}
+	}
+
+	var syncDirCalls atomic.Int32
+	origSyncDir := pendingSettlementSyncDir
+	pendingSettlementSyncDir = func(dir string) error {
+		syncDirCalls.Add(1)
+		return origSyncDir(dir)
+	}
+	defer func() { pendingSettlementSyncDir = origSyncDir }()
+
+	// (a) Leftover legacy .tmp ONLY (no formal file):
+	dirA := filepath.Join(tmp, "only-tmp")
+	_ = os.MkdirAll(dirA, 0700)
+	_ = os.WriteFile(filepath.Join(dirA, ".snapshot-settlement-legacy1.tmp"), []byte(`{"op-1":{"operation_id":"op-1","attempt_id":"att-1","action":"fail","session_url":"https://ctrl/v1/snapshot-objects/session/s1?tok=secret&sig=abc"}}`), 0600)
+	_ = os.WriteFile(filepath.Join(dirA, "keep.txt"), []byte("unrelated-data"), 0600)
+	syncDirCalls.Store(0)
+	agA := &agent{journalDir: dirA, journal: journal{Version: 1, Sandboxes: map[string]savedSandbox{}, Operations: map[string]savedOperation{}}, pending: map[string]protocol.OperationResult{}}
+	if err := agA.sanitizeAndBudgetPending(ctx); err != nil {
+		t.Fatalf("case a sanitize failed: %v", err)
+	}
+	if syncDirCalls.Load() == 0 {
+		t.Fatal("case a expected syncDir after removing legacy temp file")
+	}
+	assertDirHasZeroTickets(t, dirA)
+	if _, ok, err := getPendingSnapshotSettlement(dirA, "op-1"); err != nil || ok {
+		t.Fatalf("case a leftover temp must NOT be treated as durable intent: ok=%v err=%v", ok, err)
+	}
+	if keep, _ := os.ReadFile(filepath.Join(dirA, "keep.txt")); string(keep) != "unrelated-data" {
+		t.Fatalf("case a unrelated file modified: %q", string(keep))
+	}
+
+	// (b) Both formal file (legacy session_url) AND leftover .tmp coexist:
+	dirB := filepath.Join(tmp, "both-formal-and-tmp")
+	_ = os.MkdirAll(dirB, 0700)
+	_ = os.WriteFile(filepath.Join(dirB, ".snapshot-settlement-legacy2.tmp"), []byte(`{"op-half":{"session_url":"https://ctrl/v1/snapshot-objects/session/s2?tok=half"}}`), 0600)
+	_ = os.WriteFile(filepath.Join(dirB, pendingSettlementFile), []byte(`{"op-real":{"operation_id":"op-real","attempt_id":"att-real","action":"fail","reason":"DiskFull","session_url":"https://ctrl/v1/snapshot-objects/session/s3?tok=formal&sig=xyz"}}`), 0600)
+	_ = os.WriteFile(filepath.Join(dirB, "keep.txt"), []byte("keep-b"), 0600)
+	agB := &agent{journalDir: dirB, journal: journal{Version: 1, Sandboxes: map[string]savedSandbox{}, Operations: map[string]savedOperation{}}, pending: map[string]protocol.OperationResult{}}
+	if err := agB.sanitizeAndBudgetPending(ctx); err != nil {
+		t.Fatalf("case b sanitize failed: %v", err)
+	}
+	assertDirHasZeroTickets(t, dirB)
+	rec, ok, err := getPendingSnapshotSettlement(dirB, "op-real")
+	if err != nil || !ok || rec.AttemptID != "att-real" || rec.Reason != "DiskFull" {
+		t.Fatalf("case b formal record damaged after migration: rec=%+v ok=%v err=%v", rec, ok, err)
+	}
+	if keep, _ := os.ReadFile(filepath.Join(dirB, "keep.txt")); string(keep) != "keep-b" {
+		t.Fatalf("case b unrelated file modified: %q", string(keep))
+	}
+
+	// (c) Symlink matching .snapshot-settlement-*.tmp -> refused without following or deleting target!
+	dirC := filepath.Join(tmp, "symlink-tmp")
+	_ = os.MkdirAll(dirC, 0700)
+	outsideTarget := filepath.Join(tmp, "outside-precious.txt")
+	_ = os.WriteFile(outsideTarget, []byte("precious"), 0600)
+	if err := os.Symlink(outsideTarget, filepath.Join(dirC, ".snapshot-settlement-evil.tmp")); err != nil {
+		t.Fatal(err)
+	}
+	agC := &agent{journalDir: dirC, journal: journal{Version: 1, Sandboxes: map[string]savedSandbox{}, Operations: map[string]savedOperation{}}, pending: map[string]protocol.OperationResult{}}
+	if err := agC.sanitizeAndBudgetPending(ctx); err == nil {
+		t.Fatal("case c expected error refusing symlink temp path")
+	}
+	if got, err := os.ReadFile(outsideTarget); err != nil || string(got) != "precious" {
+		t.Fatalf("case c symlink target was affected: err=%v got=%q", err, string(got))
+	}
+}
+
+func TestAgentR8CommitRecordValidationRejectsMissingOrCorruptSummary(t *testing.T) {
+	// P2-4: Shared record validation across load / put / submit:
+	// (a) Legacy R7 commit record omitting outer snapshot_id (valid Snapshot.SnapshotID) is accepted;
+	// (b) Missing Snapshot summary, (c) SnapshotID mismatch (outer or command), and
+	// (d) Invalid Snapshot summary (failing Validate()) all return snapshotSettlementPersistenceError,
+	// leave original file bytes untouched, send ZERO PUTs, and open ZERO new attempts!
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	validSummary := protocol.SnapshotOperationResult{
+		SnapshotID:      "snap-valid-1",
+		ManifestSHA256:  strings.Repeat("a", 64),
+		PlainTreeSHA256: strings.Repeat("b", 64),
+		LogicalBytes:    128,
+		StoredBytes:     64,
+	}
+
+	// (a) Legacy R7 commit record (no outer snapshot_id, valid Snapshot.SnapshotID) -> accepted!
+	dirLegacy := filepath.Join(tmp, "legacy-r7-commit")
+	_ = os.MkdirAll(dirLegacy, 0700)
+	legacyPayload := fmt.Sprintf(`{"op-r7":{"operation_id":"op-r7","attempt_id":"att-r7","action":"commit","snapshot":{"snapshot_id":"%s","manifest_sha256":"%s","plain_tree_sha256":"%s","logical_bytes":128,"stored_bytes":64}}}`,
+		validSummary.SnapshotID, validSummary.ManifestSHA256, validSummary.PlainTreeSHA256)
+	_ = os.WriteFile(filepath.Join(dirLegacy, pendingSettlementFile), []byte(legacyPayload), 0600)
+	gotLegacy, ok, err := getPendingSnapshotSettlement(dirLegacy, "op-r7")
+	if err != nil || !ok || gotLegacy.Snapshot == nil || gotLegacy.Snapshot.SnapshotID != validSummary.SnapshotID {
+		t.Fatalf("legacy R7 commit record should be accepted: got=%+v ok=%v err=%v", gotLegacy, ok, err)
+	}
+	if err := validatePendingSettlementRecord("op-r7", gotLegacy, validSummary.SnapshotID); err != nil {
+		t.Fatalf("legacy R7 commit validation against matching command failed: %v", err)
+	}
+
+	var putCalls atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		putCalls.Add(1)
+		http.Error(w, "must not be called", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	caFile := filepath.Join(tmp, "p24-ca.pem")
+	_ = os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0600)
+	rt := newWorkspaceMockRuntime(filepath.Join(tmp, "ws-p24"))
+	_ = os.MkdirAll(filepath.Join(tmp, "ws-p24", "sbx-p24"), 0755)
+
+	negCases := []struct {
+		name      string
+		fileJSON  string
+		cmdSnapID string
+	}{
+		{
+			name:      "missing_summary",
+			fileJSON:  `{"op-bad":{"operation_id":"op-bad","snapshot_id":"snap-valid-1","attempt_id":"att-1","action":"commit"}}`,
+			cmdSnapID: "snap-valid-1",
+		},
+		{
+			name: "outer_snapshot_id_mismatch",
+			fileJSON: fmt.Sprintf(`{"op-bad":{"operation_id":"op-bad","snapshot_id":"snap-other","attempt_id":"att-1","action":"commit","snapshot":{"snapshot_id":"%s","manifest_sha256":"%s","plain_tree_sha256":"%s","logical_bytes":128,"stored_bytes":64}}}`,
+				validSummary.SnapshotID, validSummary.ManifestSHA256, validSummary.PlainTreeSHA256),
+			cmdSnapID: "snap-valid-1",
+		},
+		{
+			name: "command_snapshot_id_mismatch",
+			fileJSON: fmt.Sprintf(`{"op-bad":{"operation_id":"op-bad","snapshot_id":"%s","attempt_id":"att-1","action":"commit","snapshot":{"snapshot_id":"%s","manifest_sha256":"%s","plain_tree_sha256":"%s","logical_bytes":128,"stored_bytes":64}}}`,
+				validSummary.SnapshotID, validSummary.SnapshotID, validSummary.ManifestSHA256, validSummary.PlainTreeSHA256),
+			cmdSnapID: "snap-different-cmd",
+		},
+		{
+			name:      "invalid_summary_bad_sha",
+			fileJSON:  `{"op-bad":{"operation_id":"op-bad","snapshot_id":"snap-valid-1","attempt_id":"att-1","action":"commit","snapshot":{"snapshot_id":"snap-valid-1","manifest_sha256":"not-a-sha","plain_tree_sha256":"not-a-sha"}}}`,
+			cmdSnapID: "snap-valid-1",
+		},
+	}
+
+	for _, tc := range negCases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := filepath.Join(tmp, "neg-"+tc.name)
+			_ = os.MkdirAll(d, 0700)
+			pFile := filepath.Join(d, pendingSettlementFile)
+			_ = os.WriteFile(pFile, []byte(tc.fileJSON), 0600)
+
+			ag := &agent{
+				cfg:        Config{StateDir: d, Client: client.Config{URL: srv.URL, CAFile: caFile, Project: "poc", NodeID: "node-p24"}},
+				journal:    journal{Version: 1, Sandboxes: map[string]savedSandbox{}, Operations: map[string]savedOperation{}},
+				journalDir: d,
+				pending:    map[string]protocol.OperationResult{},
+			}
+			cmd := protocol.Command{
+				Operation: protocol.Operation{ID: "op-bad", Action: "snapshot-create", SandboxID: "sbx-p24"},
+				Sandbox:   protocol.Sandbox{ID: "sbx-p24", Project: "poc", Owner: "alice", Environment: protocol.Environment{Arch: "amd64"}},
+				Snapshot:  &protocol.Snapshot{SnapshotID: tc.cmdSnapID, Project: "poc", Owner: "alice", SourceSandboxID: "sbx-p24", Arch: "amd64"},
+				SnapshotTicket: &protocol.SnapshotTransferTicket{
+					ManifestURL: &protocol.SnapshotPresignedURL{Method: http.MethodPut, URL: srv.URL + "/v1/snapshot-objects/m", ExpiresAt: time.Now().Add(10 * time.Minute)},
+					Chunks:      []protocol.SnapshotPresignedURL{{ChunkKey: snapshotSessionChunkKey, Method: http.MethodPut, URL: srv.URL + "/v1/snapshot-objects/session", ExpiresAt: time.Now().Add(10 * time.Minute)}},
+					ExpiresAt:   time.Now().Add(10 * time.Minute),
+				},
+			}
+			putCalls.Store(0)
+			err := ag.exportSnapshot(ctx, rt, cmd, protocol.RuntimeState{ID: "sbx-p24", State: "running", Ready: true})
+			var pErr *snapshotSettlementPersistenceError
+			if !errors.As(err, &pErr) {
+				t.Fatalf("%s: expected snapshotSettlementPersistenceError, got %v", tc.name, err)
+			}
+			if putCalls.Load() != 0 {
+				t.Fatalf("%s: expected 0 PUT/open calls, got %d", tc.name, putCalls.Load())
+			}
+			if afterRaw, _ := os.ReadFile(pFile); string(afterRaw) != tc.fileJSON {
+				t.Fatalf("%s: original file bytes changed! got %q want %q", tc.name, string(afterRaw), tc.fileJSON)
+			}
+		})
+	}
+}
+
 func TestAgentReportBudgetExactSingleItemBorderlineDrainsCleanly(t *testing.T) {
 	// P2-2: Verify exact incremental JSON byte accounting (no fixed +40B overestimate):
 	// When budget == EXACT real marshaled length of (baseRep + single large item),

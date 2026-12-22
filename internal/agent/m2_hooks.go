@@ -82,7 +82,7 @@ func (a *agent) configureM2(ctx context.Context) error {
 
 func (a *agent) reportM2(ctx context.Context, status *protocol.NodeStatus) {
 	a.installReportBudgetTransport()
-	a.reconcilePendingSettlementsOnSync(ctx)
+	a.reconcilePendingSettlementsOnSync(ctx, status)
 	if status == nil {
 		return
 	}
