@@ -18,7 +18,7 @@ flowchart LR
 
     subgraph ControlPlane["Control Plane (sbx control · Schema v3)"]
         Control["API & Scheduler<br/>Orgs/Projects · Atomic Quotas · int64 Ledger<br/>Snapshot Registry · WarmPool View"]
-        DB[("SQLite / PostgreSQL / MySQL")]
+        DB[("PostgreSQL / SQLite")]
         ObjStore[("S3-Compatible CAS<br/>Encrypted Snapshot Chunks")]
         Control --> DB
         Control -.->|short-lived presigned tickets| ObjStore
@@ -57,6 +57,14 @@ flowchart LR
 | **Pure `int64` Authoritative Metering Ledger (M1)** | Append-only `metering_ledger` and `metering_balances` tracking exact integer resource units (`vcpu_seconds`, `memory_mib_seconds`, `relay_bytes`, `storage_mib_seconds`, `gpu_seconds`) with zero floating-point drift and strictly unit-only accounting | [m1-multi-tenant-metering.md](docs/m1-multi-tenant-metering.md) |
 | **CoW Disk & One-Way Warm Pool (M2)** | Linux shared read-only rootfs, bounded overlay and seed drive (optional XFS reflink), macOS APFS `clonefile(2)`, and offline single-use VMs. Enable prewarming with `sbx agent --warm-pool-config FILE`. Owners and operators can inspect a node with `sbx node warm-pool status --node ID` | [m2-cow-warmpool-snapshots.md](docs/m2-cow-warmpool-snapshots.md) |
 | **Type A Cross-Platform Encrypted Snapshots (M2)** | Schema v3, canonical file trees (`filetree-cdc-v1`), encrypted local or S3-compatible storage, and `snapshot` and `create --from-snapshot` commands in both clients | [m2-cow-warmpool-snapshots.md](docs/m2-cow-warmpool-snapshots.md) |
+
+## Control database
+
+Use **PostgreSQL for production**. The control plane requires one writer and verifies an exclusive advisory lock at startup. Pass `--database-config FILE` with a private JSON file (mode `0600`) containing `driver` (`postgres` or `postgresql`), `host`, `port`, `database`, `user`, `password` and `sslmode` (`verify-full`). Use `sslrootcert` for a private CA. Keep credentials out of command arguments.
+
+**SQLite** is the default for the local Quickstart and tests. Omit `--database-config` to use it. An invalid configuration stops startup. For an offline move, stop the controller, run `sbx control db-migrate` with an empty PostgreSQL target and a new backup directory, then run `db-verify` before switching. Use `db-export` and `db-restore-sqlite` to recover a portable backup into a new local state directory. Keep the snapshot object store and its encryption key separately.
+
+The [verification guide](docs/hybridbox-verification.md) covers the PostgreSQL 17 test cluster and CI checks.
 
 ## Build
 

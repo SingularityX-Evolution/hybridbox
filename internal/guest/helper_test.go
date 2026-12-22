@@ -107,12 +107,14 @@ func TestMountValidationExcludesSecretsAndUnsafePaths(t *testing.T) {
 			t.Errorf("accepted %q", target)
 		}
 	}
-	for _, url := range []string{"redis://user:secret@host/0", "redis://host/0?password=secret", "file:///tmp/a"} {
+	for _, url := range []string{"redis://user:secret@host/0", "redis://host/0?password=secret", "file:///tmp/a", "mysql://db.example/data"} {
 		if ValidateMetaURL(url) == nil {
 			t.Errorf("accepted %s", url)
 		}
 	}
-	if err := ValidateMetaURL("sqlite3:///var/lib/sbx/data.db"); err != nil {
-		t.Fatal(err)
+	for _, raw := range []string{"sqlite3:///var/lib/sbx/data.db", "postgresql://db.example/data"} {
+		if err := ValidateMetaURL(raw); err != nil {
+			t.Fatalf("%s: %v", raw, err)
+		}
 	}
 }

@@ -48,6 +48,9 @@ type Supervisor struct {
 }
 
 func NewSupervisor(ctx context.Context, cfg Config) (*Supervisor, error) {
+	if err := checkDatabasePaths(cfg.StateDir, cfg.DatabaseConfigFile); err != nil {
+		return nil, err
+	}
 	var before map[string]string
 	var err error
 	if cfg.DatabaseConfigFile != "" {

@@ -4,7 +4,7 @@ M1 将 Hybridbox 从单项目原型演进为完整的多租户与资源治理平
 
 ## 1. 多租户目录与注册模式
 
-控制面在 Schema v2+ 中引入 `organizations`、`projects` 与 `memberships` 三张关系表（兼容 SQLite、PostgreSQL 与 MySQL）：
+控制面在 Schema v2+ 中引入 `organizations`、`projects` 与 `memberships` 三张关系表（兼容 PostgreSQL 与 SQLite）：
 
 - **组织（Organization）与项目（Project）**：项目归属于组织，是资源隔离、节点归属、共享和快照的硬权限边界；禁用组织或项目（`disabled = 1`）将同步阻断该范围内的操作下发、连接授权与快照传输。
 - **角色模型**：项目内成员分为 `owner`、`operator` 与 `viewer`；根项目（启动参数 `--project` 指定）的活跃 `owner` 具备平台管理员权限，可管理跨项目配额与中继管理接口。

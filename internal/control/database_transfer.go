@@ -317,8 +317,11 @@ func exportStore(st *store, state, destination string) (DatabaseManifest, error)
 // local/remote writer lock. Empty configFile selects SQLite. Nodes and VMs are
 // never contacted. A BACKUP_COMPLETE marker is written only after all data/keys.
 func ExportDatabase(stateDir, configFile, destination string) (DatabaseManifest, error) {
+	if err := checkDatabasePaths(stateDir, configFile, destination); err != nil {
+		return DatabaseManifest{}, err
+	}
 	if configFile == "" {
-		if _, err := os.Stat(filepath.Join(stateDir, "control.sqlite")); err != nil {
+		if err := requireSQLiteState(stateDir); err != nil {
 			return DatabaseManifest{}, err
 		}
 	}
@@ -430,6 +433,9 @@ func MigrateDatabase(stateDir, configFile, destination string) (DatabaseManifest
 // It never changes service configuration, nodes, or VM processes.
 func MigrateConfiguredDatabase(stateDir, sourceConfigFile, targetConfigFile, destination string) (DatabaseManifest, error) {
 	var m DatabaseManifest
+	if err := CheckDatabasePath(destination); err != nil {
+		return m, err
+	}
 	if err := validateTransferSource(stateDir, sourceConfigFile, targetConfigFile); err != nil {
 		return m, err
 	}
@@ -453,7 +459,7 @@ func MigrateConfiguredDatabase(stateDir, sourceConfigFile, targetConfigFile, des
 	if err != nil || digestBytes(sourceRaw) != m.SHA256 {
 		return m, errors.New("source changed after backup; refusing migration")
 	}
-	target, err := openCloudStore(context.Background(), targetConfigFile)
+	target, err := openPostgres(context.Background(), targetConfigFile)
 	if err != nil {
 		return m, err
 	}
@@ -541,7 +547,7 @@ func VerifyConfiguredDatabase(stateDir, sourceConfigFile, targetConfigFile strin
 	if err = source.verifyIdentityFiles(stateDir, false); err != nil {
 		return DatabaseManifest{}, err
 	}
-	target, err := openCloudStore(context.Background(), targetConfigFile)
+	target, err := openPostgres(context.Background(), targetConfigFile)
 	if err != nil {
 		return DatabaseManifest{}, err
 	}
@@ -549,7 +555,17 @@ func VerifyConfiguredDatabase(stateDir, sourceConfigFile, targetConfigFile strin
 	return compareStores(source, target, stateDir)
 }
 
+func requireSQLiteState(stateDir string) error {
+	if _, err := os.Stat(filepath.Join(stateDir, "control.sqlite")); err != nil {
+		return errors.New("cannot access existing SQLite control database")
+	}
+	return nil
+}
+
 func validateTransferSource(stateDir, sourceFile, targetFile string) error {
+	if err := checkDatabasePaths(stateDir, sourceFile, targetFile); err != nil {
+		return err
+	}
 	if targetFile == "" {
 		return errors.New("target database configuration is required")
 	}
@@ -558,8 +574,7 @@ func validateTransferSource(stateDir, sourceFile, targetFile string) error {
 		return err
 	}
 	if sourceFile == "" {
-		_, err = os.Stat(filepath.Join(stateDir, "control.sqlite"))
-		return err
+		return requireSQLiteState(stateDir)
 	}
 	source, err := readDatabaseConfig(sourceFile)
 	if err != nil {
@@ -648,6 +663,9 @@ func (st *store) verifyIdentityFiles(state string, initialize bool) error {
 // database. The bundle contains private keys and must not be published.
 func VerifyBackup(bundle string) (DatabaseManifest, error) {
 	var m DatabaseManifest
+	if err := CheckDatabasePath(bundle); err != nil {
+		return m, err
+	}
 	if _, err := os.Stat(filepath.Join(bundle, "BACKUP_COMPLETE")); err != nil {
 		return m, errors.New("backup is incomplete (completion marker missing)")
 	}
@@ -683,6 +701,9 @@ func VerifyBackup(bundle string) (DatabaseManifest, error) {
 // latest exported authoritative state into a NEW directory and preserves all
 // identifiers and keys. It never overwrites an older state directory.
 func RestoreDatabaseToSQLite(bundle, stateDir string) (DatabaseManifest, error) {
+	if err := CheckDatabasePath(stateDir); err != nil {
+		return DatabaseManifest{}, err
+	}
 	m, err := VerifyBackup(bundle)
 	if err != nil {
 		return m, err

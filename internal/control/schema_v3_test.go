@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"strings"
 	"testing"
 )
 
@@ -66,30 +65,6 @@ func TestSchemaV3Migration(t *testing.T) {
 				t.Fatal(indexes, err)
 			}
 		})
-	}
-}
-
-func TestSchemaV3MySQLDDL(t *testing.T) {
-	want := map[string][]string{
-		"snapshots":             {"snapshot_id VARBINARY(255)", "source_sandbox_id VARBINARY(255)", "INDEX idx_snapshots(project_id,state,created_at)", "INDEX idx_snapshots_2(source_sandbox_id)"},
-		"snapshot_chunks":       {"chunk_key VARBINARY(1024)", "INDEX idx_snapshot_chunks(ref_count,unreferenced_at)", "INDEX idx_snapshot_chunks_2(project_id)"},
-		"snapshot_chunk_refs":   {"chunk_key VARBINARY(1024)", "PRIMARY KEY(snapshot_id,chunk_key)", "INDEX idx_snapshot_chunk_refs(chunk_key)"},
-		"snapshot_quota_limits": {"scope_id VARBINARY(1024)", "max_snapshot_mib BIGINT", "PRIMARY KEY(scope_kind,scope_id)"},
-	}
-	for _, table := range schemaV3 {
-		ddl := table.ddl(true)
-		if len(ddl) != 1 {
-			t.Fatal(ddl)
-		}
-		query, _ := mysqlStatement(ddl[0], nil)
-		if query != ddl[0] {
-			t.Fatal(query)
-		}
-		for _, part := range want[table.name] {
-			if !strings.Contains(query, part) {
-				t.Fatal(query, part)
-			}
-		}
 	}
 }
 

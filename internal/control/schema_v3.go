@@ -18,8 +18,7 @@ var schemaV3 = []schemaTable{
 
 var schemaTables = slices.Concat(schemaV2, schemaV3)
 
-// The writer lock covers all dialects. MySQL DDL implicitly commits, so
-// each step is restartable and advances its marker only after validation.
+// Commit each version marker with its validated schema under the writer lock.
 func migrateSchema(db *storeDB, version int) error {
 	if version < 2 {
 		if err := migrateStep(db, 2, schemaV2); err != nil {
@@ -35,32 +34,26 @@ func migrateSchema(db *storeDB, version int) error {
 }
 
 func migrateStep(db *storeDB, next int, tables []schemaTable) error {
-	var q querier = db
-	var tx *storeTx
-	if !db.mysql {
-		var err error
-		tx, err = db.Begin()
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		q = tx
+	tx, err := db.Begin()
+	if err != nil {
+		return err
 	}
+	defer tx.Rollback()
 	for _, t := range tables {
-		for _, stmt := range t.ddl(db.mysql) {
-			if _, err := q.Exec(stmt); err != nil {
+		for _, stmt := range t.ddl() {
+			if _, err := tx.Exec(stmt); err != nil {
 				return err
 			}
 		}
 	}
-	if err := validateTables(q, tables); err != nil {
+	if err := validateTables(tx, tables); err != nil {
 		return err
 	}
 	stmt := fmt.Sprintf("PRAGMA user_version=%d", next)
 	if db.cloud() {
 		stmt = fmt.Sprintf("UPDATE control_schema SET version=%d WHERE version=%d", next, next-1)
 	}
-	result, err := q.Exec(stmt)
+	result, err := tx.Exec(stmt)
 	if err != nil {
 		return err
 	}
@@ -69,8 +62,5 @@ func migrateStep(db *storeDB, next int, tables []schemaTable) error {
 			return fmt.Errorf("could not confirm control schema version %d", next)
 		}
 	}
-	if tx != nil {
-		return tx.Commit()
-	}
-	return nil
+	return tx.Commit()
 }

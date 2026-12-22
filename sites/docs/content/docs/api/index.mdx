@@ -74,7 +74,7 @@ description: 控制面 API 的方法与路径，以及各层接口的职责。
 
 注册 StorageProfile 只保存配置和凭证引用，不执行格式化或挂载。实例创建时用 mounts 引用该 profile，节点按批准的配置完成 guest 挂载。
 
-`meta_url` 支持 redis、rediss、mysql、postgres、postgresql、sqlite3。URL 不得包含用户名密码、查询参数或 fragment。秘密通过 `secret_ref` 引用节点管理员提供的凭证；不要把密码写进 JSON 示例或文档。
+`meta_url` 支持 redis、rediss、postgres、postgresql、sqlite3。URL 不得包含用户名密码、查询参数或 fragment。秘密通过 `secret_ref` 引用节点管理员提供的凭证；不要把密码写进 JSON 示例或文档。
 
 同 ID 的配置不可修改：相同内容返回已有对象，改变内容返回 `409 immutable_profile`。修改配置需要新 profile ID。没有更新已有实例挂载声明的控制面端点。
 

@@ -28,7 +28,7 @@ func (a *app) control(ctx context.Context, args []string) error {
 	state := fs.String("state", ".sbx/control", "private state directory")
 	output := fs.String("output", "", "new backup directory")
 	input := fs.String("input", "", "completed private logical backup directory")
-	databaseConfig := fs.String("database-config", "", "private PostgreSQL/MySQL JSON connection file; omitted means SQLite")
+	databaseConfig := fs.String("database-config", "", "private PostgreSQL JSON connection file; omitted means SQLite")
 	sourceDatabaseConfig := fs.String("source-database-config", "", "migration/verification source connection file; omitted means existing SQLite")
 	listen := fs.String("listen", "127.0.0.1:8443", "TLS listen address")
 	issuer := fs.String("issuer", "", "OIDC issuer")
@@ -49,6 +49,16 @@ func (a *app) control(ctx context.Context, args []string) error {
 	remoteProvider := fs.String("remote-provider", "", "registered remote compute provider (disabled by default)")
 	if e := parse(fs, args[1:]); e != nil {
 		return e
+	}
+	// Reject stray DSNs before a missing configuration can select local state.
+	paths := []string{*state, *databaseConfig, *sourceDatabaseConfig, *input, *output}
+	for _, path := range append(paths, fs.Args()...) {
+		if err := control.CheckDatabasePath(path); err != nil {
+			return err
+		}
+	}
+	if fs.NArg() != 0 {
+		return errors.New("control takes no positional arguments")
 	}
 	if *remoteProvider != "" && args[0] != "serve" {
 		return errors.New("--remote-provider is only valid for control serve")
@@ -167,7 +177,7 @@ func (a *app) control(ctx context.Context, args []string) error {
 	defer ln.Close()
 	server := &http.Server{Handler: s.Handler(), TLSConfig: tc, ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout: 30 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 60 * time.Second}
-	fmt.Fprintf(a.errout, "Control listening with TLS on %s; state %s\n", ln.Addr(), *state)
+	fmt.Fprintf(a.errout, "Control listening with TLS on %s\n", ln.Addr())
 	if *deviceListen != "" {
 		deviceTLS, err := s.DeviceTLSConfig(strings.Split(*deviceNames, ","))
 		if err != nil {

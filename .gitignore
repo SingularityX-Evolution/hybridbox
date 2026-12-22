@@ -2,7 +2,6 @@
 .DS_Store
 
 # Project-local toolchains, VM state, secrets and verification evidence
-/.layerfs/
 /.tools/
 /.cache/
 /.sbx/

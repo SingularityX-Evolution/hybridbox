@@ -147,16 +147,19 @@ OPERATIONS_WAIT_FLAGS: dict[str, str] = {
     "--wait": "bool",
 }
 SNAPSHOT_CREATE_FLAGS: dict[str, str] = {
+    "--json": "bool",
     "--name": "str",
     "--parent": "id",
     "--idempotency-key": "str",
     "--wait": "bool",
 }
 SNAPSHOT_LIST_FLAGS: dict[str, str] = {
+    "--json": "bool",
     "--sandbox": "id",
 }
-SNAPSHOT_GET_FLAGS: dict[str, str] = {}
+SNAPSHOT_GET_FLAGS: dict[str, str] = {"--json": "bool"}
 SNAPSHOT_DELETE_FLAGS: dict[str, str] = {
+    "--json": "bool",
     "--wait": "bool",
 }
 
@@ -802,7 +805,7 @@ def validate_bidirectional_migrations(
         res, direction, host_pair, snap_id = _validate_single_migration(item, idx, seen_ops)
         details.append(res)
         mig_id = res.get("migration_id", "")
-        if mig_id:
+        if isinstance(mig_id, str) and mig_id:
             if mig_id in seen_mig_ids:
                 errors.append(f"duplicate migration_id: {mig_id!r}")
             seen_mig_ids.add(mig_id)
@@ -1177,6 +1180,9 @@ def validate_collector_transcript_and_provenance(
         else:
             prev_seq = 0
             for idx_ev, ev in enumerate(events):
+                for field, value in ev.items():
+                    if field.endswith("_id") and value is not None and not isinstance(value, str):
+                        errors.append(f"transcript event[{idx_ev}] {field} must be a string")
                 seq = ev.get("seq")
                 if not is_strict_int(seq) or seq < 1:
                     errors.append(f"transcript event[{idx_ev}] missing positive integer seq")
@@ -1200,6 +1206,9 @@ def validate_collector_transcript_and_provenance(
             mig_id = mig.get("migration_id", "")
             src_host = mig.get("source_host_id", "")
             dst_host = mig.get("target_host_id", "")
+            if not isinstance(src_host, str) or not isinstance(dst_host, str):
+                errors.append(f"migration[{idx}] host IDs must be strings")
+                continue
             if {src_host, dst_host} != collector_hosts or src_host == dst_host:
                 errors.append(f"migration[{idx}] hosts ({src_host}, {dst_host}) do not match distinct collector hosts")
             dir_key = (
@@ -1403,7 +1412,7 @@ def validate_collector_transcript_and_provenance(
             list_seq = exec_seqs.get("list")
             get_seq = exec_seqs.get("get")
             delete_seq = exec_seqs.get("delete")
-            if snap_id:
+            if is_valid_protocol_id(snap_id):
                 if snap_id in snap_lifecycle_seqs:
                     errors.append(f"transcript duplicate snapshot_id across migrations: {snap_id!r}")
                 else:
@@ -1572,7 +1581,7 @@ def validate_collector_transcript_and_provenance(
                 t_done_seq = None
 
             # Every tamper attempt referencing snapshot S must execute strictly after create(S) and complete before delete(S).
-            if t_snap_id in snap_lifecycle_seqs:
+            if is_valid_protocol_id(t_snap_id) and t_snap_id in snap_lifecycle_seqs:
                 s_create, s_delete = snap_lifecycle_seqs[t_snap_id]
                 if s_create is not None and t_seq is not None and not (s_create < t_seq):
                     errors.append(

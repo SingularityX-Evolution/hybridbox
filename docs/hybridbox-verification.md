@@ -12,6 +12,16 @@
 - 在 `sites/docs` 运行 `npm run check:content` 校验文档链接和侧栏条目。
 - [登录与控制台入口](../sites/landing/README.md)和[产品站](../sites/hybridbox/README.md)提供独立的浏览器检查。
 
+## PostgreSQL 17 空库与生命周期验证
+
+生产控制面使用 PostgreSQL，本地开发和离线测试默认使用 SQLite。CI 的 `postgres-checks` 作业使用 `postgres:17-alpine` 临时服务。手动复现时，只使用独立的本地测试实例，创建空库 `hybridbox_test`，为测试角色授予建库权限。将 `POSTGRES_DSN` 设为 `postgres://USER:PASSWORD@127.0.0.1:PORT/hybridbox_test?sslmode=disable`，再运行以下命令。
+
+```sh
+go test -mod=readonly -race -count=1 -v -run '^TestPostgres' ./internal/control ./internal/agent
+```
+
+每个控制面测试使用独立的随机命名数据库，结束后删除。用例覆盖空库升级、重启、单写者锁、SQLite 双向迁移、多租户、配额、计量、创建者出口、预热池与快照。Agent 用例通过本地对象存储传输并恢复 6,100 个加密块，使用模拟运行时，不覆盖真实 VM。任何跳过均会使该 CI 作业失败。未设置 DSN 时常规单测无需外部服务。旧迁移合约仍可通过 `SBX_TEST_DATABASE_CONFIG` 和 `SBX_TEST_DATABASE_EMPTY=1` 单独启用，仅允许指定专用空测试库。该模式保留表结构并清理测试数据。
+
 ## 需要目标硬件环境（实机验收与基准）
 
 | 目标 | 验证内容 | 入口 / 指南 |

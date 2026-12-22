@@ -33,6 +33,28 @@ func TestSBXSnapshotCLICommands(t *testing.T) {
 		}
 	})
 
+	for _, tc := range []struct{ command, id string }{
+		{"create", "my-dev"}, {"get", "snap-new"}, {"delete", "snap-new"}, {"list", ""},
+	} {
+		for _, position := range []string{"global", "trailing"} {
+			t.Run(tc.command+"/"+position, func(t *testing.T) {
+				args := []string{"snapshot", tc.command}
+				if tc.id != "" {
+					args = append(args, tc.id)
+				}
+				if position == "global" {
+					args = append([]string{"--json"}, args...)
+				} else {
+					args = append(args, "--json")
+				}
+				out, _, err := callRemoteCLI(config, args, "")
+				if err != nil || !json.Valid([]byte(out)) || !strings.Contains(out, "snap-new") {
+					t.Fatalf("args=%v output=%q err=%v", args, out, err)
+				}
+			})
+		}
+	}
+
 	out, _, err := callRemoteCLI(config, []string{"--json", "snapshot", "create", "my-dev", "--name", "cp1"}, "")
 	if err != nil || !strings.Contains(out, `"snapshot_id":"snap-new"`) {
 		t.Fatalf("sbx snapshot create failed: %s %v", out, err)

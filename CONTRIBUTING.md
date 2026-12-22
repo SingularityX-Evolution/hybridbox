@@ -12,7 +12,7 @@ Thank you for your interest in contributing to Hybridbox. Please review this gui
 ## Core Engineering Invariants
 
 1. **`hbx` Four-Platform Pure-Client Boundary**: `cmd/hbx` cross-compiles cleanly for `darwin/arm64`, `linux/amd64`, `linux/arm64`, and `windows/amd64` with `CGO_ENABLED=0`. Never import server, node, runtime, guest, snapshot-engine, or warm-pool packages (`internal/control`, `internal/agent`, `internal/runtime`, `internal/onboarding`, `internal/hoststorage`, `internal/devidp`, `internal/websso`, `internal/guest`, `internal/snapshot`, `internal/warmpool`) into `cmd/hbx`.
-2. **Schema Portability**: Control-plane database changes must remain compatible across SQLite, PostgreSQL, and MySQL, including deterministic portable export/import and lossless schema migration.
+2. **Schema Portability**: Control-plane database changes must remain compatible across SQLite and PostgreSQL, including deterministic portable export/import and lossless schema migration.
 3. **Fail-Closed Security & Clean-Room Hygiene**: Never log credentials, upstream proxy URLs, device keys, or pre-signed URLs; never commit private hostnames, internal IPs, test credentials, or local machine paths; never fabricate hardware benchmark or KVM/VZ acceptance results.
 4. **Pure `int64` Resource Accounting**: Metering code must remain strictly integer (`int64`) resource-unit accounting with overflow checks and no external valuation coupling.
 

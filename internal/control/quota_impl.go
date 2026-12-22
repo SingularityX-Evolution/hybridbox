@@ -176,7 +176,7 @@ func (c quotaScope) check(tx *storeTx, v protocol.QuotaSpec, r protocol.Resource
 }
 
 // Server.mu serializes admission inside the process and the store's writer
-// lock excludes other controllers. PostgreSQL and MySQL pin one *sql.Conn:
+// lock excludes other controllers. PostgreSQL pins one *sql.Conn:
 // callers must never run concurrent s.tx calls on it without Server.mu.
 // Multiple writers would need SELECT ... FOR UPDATE on organizations and
 // projects anchor rows (in a consistent order) before reading usage.

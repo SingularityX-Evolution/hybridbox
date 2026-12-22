@@ -181,8 +181,8 @@ func TestTenantDeferredQuotaCancelsOnPoll(t *testing.T) {
 }
 
 // This SQLite-only fixture bypasses Server.mu to exercise contention at
-// the single-connection pool. It does not model cloud transactions: PG
-// and MySQL share a pinned *sql.Conn and require Server.mu around s.tx.
+// the single-connection pool. It does not model cloud transactions: PostgreSQL
+// pins one *sql.Conn and requires Server.mu around s.tx.
 func TestTenantQuotaTransactionContention(t *testing.T) {
 	f := tenantFixture(t, protocol.RegistrationClosed, protocol.QuotaSpec{MaxActiveVCPU: 4})
 	start := make(chan struct{})

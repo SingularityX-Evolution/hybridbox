@@ -37,15 +37,16 @@ func runSnapshotCommand(a *app, ctx context.Context, args []string) error {
 }
 
 func (a *app) snapshotUsage() error {
-	_, err := fmt.Fprintln(a.out, `hbx snapshot create SANDBOX [--name NAME] [--parent SNAPSHOT_ID] [--idempotency-key KEY] [--wait]
+	_, err := fmt.Fprintln(a.out, `hbx snapshot create SANDBOX [--name NAME] [--parent SNAPSHOT_ID] [--idempotency-key KEY] [--wait] [--json]
 hbx snapshot list [--sandbox SANDBOX] [--json]
-hbx snapshot get SNAPSHOT_ID
-hbx snapshot delete SNAPSHOT_ID`)
+hbx snapshot get SNAPSHOT_ID [--json]
+hbx snapshot delete SNAPSHOT_ID [--json]`)
 	return err
 }
 
 func (a *app) snapshotCreate(ctx context.Context, args []string) error {
 	fs := a.flags("snapshot create")
+	fs.BoolVar(&a.json, "json", a.json, "machine-readable JSON output")
 	name := fs.String("name", "", "optional snapshot name")
 	parent := fs.String("parent", "", "optional parent snapshot ID for incremental snapshot")
 	idem := fs.String("idempotency-key", "", "stable retry key (8-128 bytes)")
@@ -195,6 +196,7 @@ func (a *app) snapshotList(ctx context.Context, args []string) error {
 
 func (a *app) snapshotGet(ctx context.Context, args []string) error {
 	fs := a.flags("snapshot get")
+	fs.BoolVar(&a.json, "json", a.json, "machine-readable JSON output")
 	if err := parse(fs, args); err != nil {
 		return err
 	}
@@ -219,6 +221,7 @@ func (a *app) snapshotGet(ctx context.Context, args []string) error {
 
 func (a *app) snapshotDelete(ctx context.Context, args []string) error {
 	fs := a.flags("snapshot delete")
+	fs.BoolVar(&a.json, "json", a.json, "machine-readable JSON output")
 	if err := parse(fs, args); err != nil {
 		return err
 	}

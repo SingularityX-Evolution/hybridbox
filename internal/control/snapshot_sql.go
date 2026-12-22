@@ -12,7 +12,7 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
-// Fixed SQL statements shared across SQLite, PostgreSQL, and MySQL (via mysqlStatement).
+// Fixed SQL statements shared by SQLite and PostgreSQL.
 const (
 	sqlInsertSnapshot = `INSERT INTO snapshots(snapshot_id,org_id,project_id,owner_subject,source_sandbox_id,parent_snapshot_id,name,format,state,reason,arch,manifest_sha256,wrapped_dek,signature,logical_bytes,stored_bytes,chunk_count,created_at,updated_at,deleted_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`
 
@@ -36,7 +36,7 @@ const (
 
 	sqlMarkSnapshotGCComplete = `UPDATE snapshots SET reason='gc_complete',updated_at=$1 WHERE snapshot_id=$2 AND state='deleting'`
 
-	// Explicit table qualification avoids PostgreSQL SQLSTATE 42702 while translating cleanly for MySQL.
+	// Explicit table qualification avoids PostgreSQL SQLSTATE 42702.
 	sqlUpsertSnapshotChunk = `INSERT INTO snapshot_chunks(chunk_key,project_id,cipher_sha256,size_bytes,ref_count,created_at,unreferenced_at) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(chunk_key) DO UPDATE SET ref_count=snapshot_chunks.ref_count+excluded.ref_count,unreferenced_at=0`
 
 	sqlInsertOrphanSnapshotChunk = `INSERT INTO snapshot_chunks(chunk_key,project_id,cipher_sha256,size_bytes,ref_count,created_at,unreferenced_at) VALUES($1,$2,$3,$4,0,$5,$6) ON CONFLICT(chunk_key) DO NOTHING`
@@ -88,9 +88,8 @@ const (
 	sqlListObjectsPageAfter = `SELECT id,data FROM objects WHERE kind=$1 AND id>$2 ORDER BY id ASC LIMIT $3`
 )
 
-// likePrefixPattern builds a collation-independent SQL LIKE pattern using '!'
-// as the escape character (safe identically across SQLite, PostgreSQL, and MySQL
-// regardless of collation or NO_BACKSLASH_ESCAPES mode, P2-4).
+// likePrefixPattern builds a SQL LIKE pattern using '!' to escape literal
+// wildcards in object keys on both SQLite and PostgreSQL.
 func likePrefixPattern(prefixWithSlash string) string {
 	if !strings.HasSuffix(prefixWithSlash, "/") {
 		prefixWithSlash += "/"
@@ -108,7 +107,7 @@ func likePrefixPattern(prefixWithSlash string) string {
 	return b.String()
 }
 
-// batchSelectObjectIDsInSQL builds a 3-dialect batched IN lookup on objects(kind, id).
+// batchSelectObjectIDsInSQL builds a batched IN lookup on objects(kind, id) for PostgreSQL and SQLite.
 func batchSelectObjectIDsInSQL(n int) string {
 	var b strings.Builder
 	b.WriteString("SELECT id FROM objects WHERE kind=$1 AND id IN (")
@@ -123,7 +122,7 @@ func batchSelectObjectIDsInSQL(n int) string {
 	return b.String()
 }
 
-// batchSelectSnapshotChunkStatesSQL builds a 3-dialect batched IN lookup on snapshot_chunks.
+// batchSelectSnapshotChunkStatesSQL builds a batched IN lookup on snapshot_chunks for PostgreSQL and SQLite.
 func batchSelectSnapshotChunkStatesSQL(n int) string {
 	var b strings.Builder
 	b.WriteString("SELECT chunk_key,project_id,ref_count,unreferenced_at FROM snapshot_chunks WHERE chunk_key IN (")
@@ -138,7 +137,7 @@ func batchSelectSnapshotChunkStatesSQL(n int) string {
 	return b.String()
 }
 
-// batchInsertSnapshotChunkRefsSQL builds a 3-dialect multi-row INSERT for n chunk refs.
+// batchInsertSnapshotChunkRefsSQL inserts multiple chunk references on PostgreSQL and SQLite.
 func batchInsertSnapshotChunkRefsSQL(n int) string {
 	var b strings.Builder
 	b.WriteString("INSERT INTO snapshot_chunk_refs(snapshot_id,chunk_key) VALUES")
@@ -157,7 +156,7 @@ func batchInsertSnapshotChunkRefsSQL(n int) string {
 	return b.String()
 }
 
-// batchUpsertSnapshotChunksSQL builds a 3-dialect multi-row UPSERT for n chunks.
+// batchUpsertSnapshotChunksSQL builds a multi-row UPSERT for PostgreSQL and SQLite.
 func batchUpsertSnapshotChunksSQL(n int) string {
 	var b strings.Builder
 	b.WriteString("INSERT INTO snapshot_chunks(chunk_key,project_id,cipher_sha256,size_bytes,ref_count,created_at,unreferenced_at) VALUES")

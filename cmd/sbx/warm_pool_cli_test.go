@@ -6,6 +6,18 @@ import (
 	"testing"
 )
 
+func TestWarmPoolParentHelp(t *testing.T) {
+	for _, arg := range []string{"--help", "-h", "help"} {
+		t.Run(arg, func(t *testing.T) {
+			var output bytes.Buffer
+			err := run(t.Context(), []string{"node", "warm-pool", arg}, nil, &output, &output)
+			if err != nil || !strings.Contains(output.String(), "sbx node warm-pool status") {
+				t.Fatalf("output=%q err=%v", output.String(), err)
+			}
+		})
+	}
+}
+
 func TestWarmPoolStatusFlags(t *testing.T) {
 	for _, args := range [][]string{{"start"}, {"status", "extra"}, {"status", "--node", "../bad"}, {"status", "--bad"}} {
 		var output bytes.Buffer

@@ -38,6 +38,7 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/snapshot"
 	"github.com/SingularityX-Evolution/hybridbox/internal/storage"
+	"github.com/SingularityX-Evolution/hybridbox/internal/testutil/pgtest"
 )
 
 type workspaceMockRuntime struct {
@@ -455,7 +456,7 @@ type e2eHarness struct {
 	amdRecipe  protocol.Environment
 }
 
-func startE2EHarness(t *testing.T) *e2eHarness {
+func startE2EHarness(t *testing.T, databaseConfig string) *e2eHarness {
 	t.Helper()
 	ctx := context.Background()
 	tmp := t.TempDir()
@@ -475,6 +476,7 @@ func startE2EHarness(t *testing.T) *e2eHarness {
 		t.Fatal(err)
 	}
 	ctrlCfg := control.Config{
+		DatabaseConfigFile:    databaseConfig,
 		StateDir:              filepath.Join(tmp, "control-state"),
 		Issuer:                idp.URL,
 		ClientID:              "sbx",
@@ -488,7 +490,9 @@ func startE2EHarness(t *testing.T) *e2eHarness {
 		t.Fatal(err)
 	}
 
+	t.Cleanup(func() { _ = ctrl.Close() })
 	ts := httptest.NewUnstartedServer(ctrl.Handler())
+	t.Cleanup(ts.Close)
 	ts.TLS, err = ctrl.TLSConfig()
 	if err != nil {
 		t.Fatal(err)
@@ -611,12 +615,20 @@ func (h *e2eHarness) newAgent(t *testing.T, rt protocol.Runtime) *agent {
 }
 
 func TestEndToEndLargeSnapshot6000ChunksPaginationAndReplay(t *testing.T) {
+	largeSnapshotPaginationAndReplay(t, "")
+}
+
+func TestPostgresAgentSnapshotPaginationAndReplay(t *testing.T) {
+	largeSnapshotPaginationAndReplay(t, pgtest.New(t))
+}
+
+func largeSnapshotPaginationAndReplay(t *testing.T, databaseConfig string) {
 	// P1-1: Verify 6,100 unique chunks (>1.5 MiB if inlined into heartbeat JSON)
 	// complete cleanly via out-of-band chunk registration, survive simulated agent
 	// restart with multiple completed results replayed in one report, and restore
 	// cleanly via paginated presigned GET URLs!
 	ctx := context.Background()
-	h := startE2EHarness(t)
+	h := startE2EHarness(t, databaseConfig)
 	rt := newWorkspaceMockRuntime(filepath.Join(t.TempDir(), "workspaces"))
 	a := h.newAgent(t, rt)
 	step := func(ag *agent) {
@@ -837,7 +849,7 @@ func TestAgentRestoreFailsClosedWhenRuntimeDropsFile(t *testing.T) {
 	// post-write canonical tree verification MUST fail, journal RestoredFrom MUST stay
 	// unset, and control plane MUST NOT receive restore confirmation!
 	ctx := context.Background()
-	h := startE2EHarness(t)
+	h := startE2EHarness(t, "")
 	baseRT := newWorkspaceMockRuntime(filepath.Join(t.TempDir(), "workspaces"))
 	rt := &silentDropRuntime{workspaceMockRuntime: baseRT, dropPath: "important.txt"}
 	a := h.newAgent(t, rt)
@@ -926,7 +938,7 @@ func TestEndToEndRealFrameStreamGuestExportImport(t *testing.T) {
 	// (snapshot.WriteFrameStream/ReadFrameStream) and real guest two-phase swap import/export
 	// (guest.ExportWorkspaceDir/ImportWorkspaceDir) + post-write canonical verification!
 	ctx := context.Background()
-	h := startE2EHarness(t)
+	h := startE2EHarness(t, "")
 	baseRT := newWorkspaceMockRuntime(filepath.Join(t.TempDir(), "workspaces"))
 	rt := &guestFrameStreamRuntime{workspaceMockRuntime: baseRT}
 	a := h.newAgent(t, rt)

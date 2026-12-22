@@ -12,7 +12,7 @@
 
 ## 关键契约
 
-- **幂等与恢复：** 控制面以 actor、scope、idempotency key 和请求摘要绑定同一操作；重复 key 改 payload 返回冲突。Sandbox、Operation、幂等响应及审计在同一 SQLite 事务内保存。单控制进程文件锁与请求互斥锁防止并发读改写绕过 revision 检查。Agent 在 VM 变更前落盘 intent；超时记录 Unknown 并重新 Inspect 同一 ID，终态重放复用结果。Unknown 操作未核对前禁止叠加下一生命周期动作。
+- **幂等与恢复：** 控制面以 actor、scope、idempotency key 和请求摘要绑定同一操作；重复 key 改 payload 返回冲突。Sandbox、Operation、幂等响应及审计在同一数据库事务内保存。生产使用 PostgreSQL 咨询锁，本地开发与测试使用 SQLite 文件锁。单写者锁与请求互斥锁防止并发读改写绕过 revision 检查。Agent 在 VM 变更前落盘 intent；超时记录 Unknown 并重新 Inspect 同一 ID，终态重放复用结果。Unknown 操作未核对前禁止叠加下一生命周期动作。
 - **观察状态：** 节点离线不改变 VM observed 状态；generation/revision 过滤旧报告；意外 BootID 变化降低就绪并撤销旧授权。正常 stop 和 force-stop 分开；删除计算前正常停止，并保留工作盘 ID。
 - **OIDC 与角色：** 登录使用授权码、S256 PKCE、随机 state/nonce；客户端验证 nonce，控制面验证签名、issuer、audience、有效期和项目成员关系。开发 IdP 只接受回环来源与匹配 Host，并实际签发/校验令牌；`--dev` 不会绕过控制面认证。Alice/Bob 及 owner/operator/viewer 权限、一次性登记、过期登记和独立设备证书均有自动测试。
 - **撤权：** 控制面持久化 revoked member/node/grant/link 与 policy revision；Agent 心跳与正在执行的生命周期分开，撤权可取消活动命令。缓存策略超过 30 秒失效，当前连接通过 transport 的复核/撤销入口关闭。此记录确认的是控制/Agent 边界；真实流关闭证据应引用独立连接验收，不能由这些模拟运行时测试替代。

@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -857,10 +858,9 @@ func TestMeteringRelayDisabledTenant(t *testing.T) {
 	}
 }
 
-func TestMeteringRelayIssueQuery(t *testing.T) {
-	query, args := mysqlStatement(relayIssueSQL, []any{"grant-one"})
-	if query != "SELECT MIN(time) FROM audit WHERE action='connection.issue' AND target=?" || len(args) != 1 || args[0] != "grant-one" {
-		t.Fatalf("unexpected translation %q %v", query, args)
+func TestMeteringBalanceUsesQualifiedTarget(t *testing.T) {
+	if !strings.Contains(sqlUpsertMeteringBalance, "SET balance_units=metering_balances.balance_units+excluded.balance_units") {
+		t.Fatalf("PG upsert lacks qualified target column: %s", sqlUpsertMeteringBalance)
 	}
 }
 

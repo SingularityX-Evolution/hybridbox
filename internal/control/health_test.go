@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"io"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -13,8 +14,8 @@ import (
 	"time"
 )
 
-// This driver models mysql's destructive cancellation: cancelling a Ping closes
-// that physical connection and releases its named lock. No real database is used.
+// This driver models destructive cancellation: cancelling a Ping closes
+// that physical connection and releases its advisory lock. No real database is used.
 type healthProbe struct {
 	mu                sync.Mutex
 	holder            *healthConn
@@ -47,6 +48,27 @@ func (d healthDriver) Open(string) (driver.Conn, error) {
 	return healthConnector{d.state}.Connect(context.Background())
 }
 
+type healthProbeTx struct{}
+
+func (healthProbeTx) Commit() error   { return nil }
+func (healthProbeTx) Rollback() error { return nil }
+
+type healthProbeRows struct {
+	value driver.Value
+	done  bool
+}
+
+func (*healthProbeRows) Columns() []string { return []string{"value"} }
+func (*healthProbeRows) Close() error      { return nil }
+func (r *healthProbeRows) Next(v []driver.Value) error {
+	if r.done {
+		return io.EOF
+	}
+	r.done = true
+	v[0] = r.value
+	return nil
+}
+
 type healthConn struct {
 	state  *healthProbe
 	closed bool
@@ -59,7 +81,7 @@ func (c *healthConn) Begin() (driver.Tx, error) {
 	if !c.IsValid() {
 		return nil, driver.ErrBadConn
 	}
-	return mysqlProbeTx{}, nil
+	return healthProbeTx{}, nil
 }
 func (c *healthConn) IsValid() bool { c.state.mu.Lock(); defer c.state.mu.Unlock(); return !c.closed }
 func (c *healthConn) Close() error {
@@ -85,16 +107,16 @@ func (c *healthConn) QueryContext(_ context.Context, q string, _ []driver.NamedV
 	}
 	value := int64(1)
 	if strings.Contains(q, "kind='revoked-member'") {
-		return &mysqlProbeRows{done: true}, nil
+		return &healthProbeRows{done: true}, nil
 	}
-	if strings.Contains(q, "GET_LOCK") {
+	if strings.Contains(q, "pg_try_advisory_lock") {
 		if c.state.holder == nil {
 			c.state.holder = c
 		} else if c.state.holder != c {
 			value = 0
 		}
 	}
-	return &mysqlProbeRows{value: value}, nil
+	return &healthProbeRows{value: value}, nil
 }
 func (c *healthConn) Ping(ctx context.Context) error {
 	c.state.mu.Lock()
@@ -136,11 +158,13 @@ func newHealthStore(t *testing.T) (*storeDB, *healthProbe) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db := &storeDB{pool: pool, conn: conn, mysql: true}
+	db := &storeDB{pool: pool, conn: conn, postgres: true}
 	t.Cleanup(func() { _ = db.Close() })
-	if err = acquireMySQLWriter(context.Background(), pool, conn, "health-test"); err != nil {
-		t.Fatal(err)
+	var locked bool
+	if err = db.QueryRow("SELECT pg_try_advisory_lock($1)", controlWriterLock).Scan(&locked); err != nil || !locked {
+		t.Fatal("writer lock", err)
 	}
+	assertHealthWriterRetained(t, db, state)
 	return db, state
 }
 func assertHealthWriterRetained(t *testing.T, db *storeDB, p *healthProbe) {
@@ -160,7 +184,7 @@ func assertHealthWriterRetained(t *testing.T, db *storeDB, p *healthProbe) {
 	}
 	defer other.Close()
 	var got int
-	if err = other.QueryRowContext(context.Background(), "SELECT GET_LOCK(?,1)", "health-test").Scan(&got); err != nil || got != 0 {
+	if err = other.QueryRowContext(context.Background(), "SELECT pg_try_advisory_lock($1)", controlWriterLock).Scan(&got); err != nil || got != 0 {
 		t.Fatal("writer lock lost", got, err)
 	}
 }

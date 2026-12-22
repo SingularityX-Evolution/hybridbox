@@ -14,6 +14,38 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/devidp"
 )
 
+func TestControlRejectsDatabaseURLs(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for i, dsn := range []string{
+		"mysql://user:private-value@localhost/db",
+		"mysql2://user:private-value@localhost/db",
+		"MYSQL://user:private-value@localhost/db",
+		"user:private-value@tcp(127.0.0.1:3306)/db?tls=true",
+		"user:private-value@tcp(127.0.0.1:3306)/db",
+		"user:private-value@unix(/tmp/mysql.sock)/db",
+		"host=127.0.0.1 user=admin password=private-value dbname=db",
+	} {
+		for _, cmd := range []string{"serve", "backup", "db-check", "db-export", "db-migrate", "db-verify", "db-backup-verify", "db-restore-sqlite"} {
+			for _, flag := range []string{"", "--state", "--database-config", "--source-database-config", "--input", "--output"} {
+				args := []string{"control", cmd}
+				if flag != "" {
+					args = append(args, flag)
+				}
+				var stdout, stderr bytes.Buffer
+				err := run(t.Context(), append(args, dsn), nil, &stdout, &stderr)
+				if err == nil || err != control.CheckDatabasePath(dsn) ||
+					!strings.Contains(err.Error(), "sqlite") || !strings.Contains(err.Error(), "postgres/postgresql") ||
+					strings.Contains(err.Error()+stdout.String()+stderr.String(), "private-value") {
+					t.Fatalf("case %d %s %s: expected a redacted database rejection", i, cmd, flag)
+				}
+			}
+		}
+		if files, err := os.ReadDir("."); err != nil || len(files) != 0 {
+			t.Fatalf("case %d: rejected database argument left local state", i)
+		}
+	}
+}
+
 func TestDatabaseCommandsRequireExplicitInputs(t *testing.T) {
 	for _, command := range []string{"db-check", "db-migrate", "db-verify", "db-export", "db-backup-verify", "db-restore-sqlite"} {
 		var out bytes.Buffer
@@ -82,7 +114,7 @@ func TestDatabaseCLIExportVerifyAndRestorePreserveIdentity(t *testing.T) {
 	idp.Config.Handler = dev.Handler()
 	idp.Start()
 	defer idp.Close()
-	state := filepath.Join(t.TempDir(), "original")
+	state := filepath.Join(t.TempDir(), "workspace@2")
 	srv, err := control.New(control.Config{StateDir: state, Issuer: idp.URL, ClientID: "sbx", Project: "poc", Members: map[string]string{"alice": "owner"}})
 	if err != nil {
 		t.Fatal(err)

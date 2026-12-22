@@ -391,6 +391,22 @@ func TestEgressOperatorNodeRevokePublishesOnlyLiveProjectGrants(t *testing.T) {
 	if len(before.RevokedGrants) != 0 {
 		t.Fatal("unexpected initial revocations")
 	}
+	if db.postgres {
+		// Fail the last write after node, grant and policy updates. None may
+		// become visible until the whole revocation commits.
+		if _, err := db.Exec("ALTER TABLE audit ADD CONSTRAINT reject_revoke CHECK (action <> 'egress.revoke')"); err != nil {
+			t.Fatal(err)
+		}
+		code, _ := f.request(f.client, f.bob, "POST", "/v1/egress/revoke", "", map[string]string{"node_id": creator.ID})
+		unchanged := getDesired()
+		node, err := get[protocol.Node](db, "node", creator.ID)
+		if code != 500 || err != nil || node.Revoked || unchanged.PolicyRevision != before.PolicyRevision || len(unchanged.RevokedGrants) != 0 {
+			t.Fatalf("partial revocation after failed audit: status=%d err=%v", code, err)
+		}
+		if _, err := db.Exec("ALTER TABLE audit DROP CONSTRAINT reject_revoke"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	status, raw := f.request(f.client, f.bob, "POST", "/v1/egress/revoke", "", map[string]string{"node_id": creator.ID})
 	decode[map[string]bool](t, status, raw, 200)
 	after := getDesired()

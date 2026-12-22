@@ -6,12 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- PostgreSQL is the only production control database. SQLite remains available for local development and tests. Removed the MySQL driver and translation layer. Unsupported database configurations fail at startup.
+- CI runs schema upgrades, portable transfers and control-plane lifecycle tests on PostgreSQL 17 with the race detector.
+- Both CLIs accept trailing `--json` on all snapshot subcommands.
+
 ### Added
 
 #### M2 — CoW Disks, One-Way Warm Pool, Type A Encrypted Snapshots & Open-Source Packaging
 - **M2 Frozen Contracts & Schema v3**:
   - Added protocol definitions for Type A workspace snapshots (`filetree-cdc-v1`, canonical `/workspace` tree digest, short-lived presigned transfer tickets, snapshot quotas) and CoW / Warm Pool buckets (`internal/protocol/snapshot.go`, `internal/protocol/warmpool.go`, `internal/protocol/m2_runtime.go`).
-  - Added lossless Schema `v2 -> v3` migration across SQLite, PostgreSQL, and MySQL (`snapshots`, `snapshot_chunks`, `snapshot_chunk_refs`, `snapshot_quota_limits`) with portable backup/restore support.
+  - Added lossless Schema `v2 -> v3` migration across SQLite and PostgreSQL (`snapshots`, `snapshot_chunks`, `snapshot_chunk_refs`, `snapshot_quota_limits`) with portable backup/restore support.
   - Added control-plane M2 hooks (`internal/control/m2_hooks.go`), node/agent M2 hooks (`--warm-pool-config`, `--cow-mode`), and `hbx` / `sbx` CLI entrypoints (`snapshot`, `create --from-snapshot`, `node warm-pool`).
 - **Developer & AI Agent Toolchain Base Image Template**:
   - Added `images/dev-toolchain.json` and `images/build-dev-toolchain.sh` (with `--dry-run` / `--print-plan` support) on top of pinned Ubuntu 24.04 LTS with `git`, `curl`, `jq`, `ripgrep`, Python 3.12, pinned Node.js 22 and Go 1.27.2 tarballs, pre-installed verified `sbx-guest-helper`, `/run/sbx-secrets` RAM-only `tmpfs`, and an optional pluggable `images/cow/` guest hook.
@@ -40,7 +46,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Enforced Firecracker v1.17.0 Jailer + seccomp mode 2 + cgroup v2 (`cpu.max`, `memory.max`, `pids.max`, `io.max`) + per-VM netns/`nftables` IPv6 drop + non-sparse disk reservation and `MinFreeDiskGiB` host protection.
   - Enforced Lima 2.2.1 / Apple VZ Seatbelt offline profiles, owner emergency controls (`sbx node drain`, `sbx node panic-stop`), and `/run/sbx-secrets` RAM-only `tmpfs`.
 - **Cross-Platform Pure Client & Core Platform**:
-  - Delivered 4-platform `hbx` (`darwin/arm64`, `linux/amd64`, `linux/arm64`, `windows/amd64`) with static dependency purity gates, OIDC/PKCE login, mTLS node enrollment, single-sandbox sharing, renewable interactive terminals, host-controlled egress proxy, workload SPIFFE mTLS PKI, and portable SQLite/PostgreSQL/MySQL control storage.
+  - Delivered 4-platform `hbx` (`darwin/arm64`, `linux/amd64`, `linux/arm64`, `windows/amd64`) with static dependency purity gates, OIDC/PKCE login, mTLS node enrollment, single-sandbox sharing, renewable interactive terminals, host-controlled egress proxy, workload SPIFFE mTLS PKI, and portable SQLite/PostgreSQL control storage.
 
 ### Security
 - Documented transparent two-way host/guest physical trust boundaries (`S0` vs `S1/S2` workload classification) across `README.md`, `SECURITY.md`, and M2 snapshot documentation.

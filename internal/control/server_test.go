@@ -23,6 +23,7 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/authz"
 	"github.com/SingularityX-Evolution/hybridbox/internal/devidp"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/SingularityX-Evolution/hybridbox/internal/testutil/pgtest"
 	"tailscale.com/types/key"
 )
 
@@ -46,10 +47,14 @@ func newFixture(t *testing.T, bobRole string) *fixture {
 	idp.Config.Handler = dev.Handler()
 	idp.Start()
 	f := &fixture{t: t, idp: idp, cfg: Config{StateDir: t.TempDir(), Issuer: idp.URL, ClientID: "sbx", Project: "poc", Members: map[string]string{"alice": "owner", "bob": bobRole}}}
+	t.Cleanup(idp.Close)
+	if strings.HasPrefix(t.Name(), "TestPostgresLifecycle/") {
+		f.cfg.DatabaseConfigFile = pgtest.New(t)
+	}
 	f.start()
+	t.Cleanup(func() { f.http.Close(); _ = f.s.Close() })
 	f.alice = f.login("alice")
 	f.bob = f.login("bob")
-	t.Cleanup(func() { f.http.Close(); _ = f.s.Close(); idp.Close() })
 	return f
 }
 func (f *fixture) start() {
@@ -60,6 +65,10 @@ func (f *fixture) start() {
 	// Most fixtures replace SQL drivers or clocks directly. Keep their policy
 	// refresh deterministic; dedicated policy tests exercise the running loop.
 	s.stopIdentityPolicyRefresh()
+	if f.cfg.DatabaseConfigFile != "" && (!s.store.db.postgres || s.store.db.conn == nil) {
+		_ = s.Close()
+		f.t.Fatal("configured fixture did not acquire a PostgreSQL writer")
+	}
 	h := httptest.NewUnstartedServer(s.Handler())
 	h.TLS, e = s.TLSConfig()
 	if e != nil {

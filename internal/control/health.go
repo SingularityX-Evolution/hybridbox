@@ -15,7 +15,7 @@ const healthTimeout = 5 * time.Second
 const healthProbeTimeout = 2 * time.Second
 
 // Health never sends a network operation on the pinned writer. Cancelling a
-// MySQL/PG Ping can close its physical connection and release its writer lock.
+// PostgreSQL Ping can close its physical connection and release its writer lock.
 // The cloud pool has a second slot; because the writer stays checked out, this
 // probe necessarily uses a different physical connection. It cannot reconnect
 // or replace the writer, and a healthy probe cannot conceal a lost writer.
