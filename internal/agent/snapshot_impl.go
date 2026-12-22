@@ -12,11 +12,13 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
@@ -42,11 +44,196 @@ var (
 	// errSnapshotAttemptSuperseded signals that the control plane has already
 	// switched this export operation to a newer attempt (HTTP 409 snapshot_attempt_superseded).
 	errSnapshotAttemptSuperseded = errors.New("snapshot export attempt superseded")
+
+	// errSnapshotSettlementRetryable signals that attempt-attributed commit/fail
+	// hit a transient network or 5xx error and remains persisted for idempotent retry (P2-1).
+	errSnapshotSettlementRetryable = errors.New("snapshot settlement temporarily unavailable")
 )
+
+type snapshotSettledFailureError struct {
+	Reason string
+}
+
+func (e *snapshotSettledFailureError) Error() string {
+	if e.Reason != "" {
+		return e.Reason
+	}
+	return "SnapshotCreateFailed"
+}
+
+type transferHTTPStatusError struct {
+	StatusCode int
+	Code       string
+	Message    string
+}
+
+func (e *transferHTTPStatusError) Error() string {
+	if e.Code != "" {
+		return fmt.Sprintf("snapshot transfer rejected with status %d (%s)", e.StatusCode, e.Code)
+	}
+	return fmt.Sprintf("snapshot transfer rejected with status %d", e.StatusCode)
+}
+
+func isRetryableSettlementErr(ctx context.Context, err error) bool {
+	if err == nil || errors.Is(err, errSnapshotAttemptSuperseded) || ctx.Err() != nil {
+		return false
+	}
+	var httpErr *transferHTTPStatusError
+	if errors.As(err, &httpErr) {
+		return httpErr.StatusCode >= 500 || httpErr.StatusCode == http.StatusTooManyRequests || httpErr.StatusCode == http.StatusRequestTimeout
+	}
+	return true
+}
+
+func sanitizeSnapshotFailureReason(err error) string {
+	if err == nil {
+		return "SnapshotCreateFailed"
+	}
+	raw := strings.TrimSpace(err.Error())
+	if idx := strings.Index(raw, "?"); idx >= 0 && (strings.Contains(raw[:idx], "http://") || strings.Contains(raw[:idx], "https://")) {
+		raw = strings.TrimSpace(raw[:idx])
+	}
+	var b strings.Builder
+	for _, r := range raw {
+		if unicode.IsControl(r) {
+			b.WriteByte(' ')
+		} else {
+			b.WriteRune(r)
+		}
+		if b.Len() >= 160 {
+			break
+		}
+	}
+	out := strings.TrimSpace(b.String())
+	if out == "" {
+		return "SnapshotCreateFailed"
+	}
+	return out
+}
+
+const pendingSettlementFile = "snapshot-pending-settlements.json"
+
+type pendingSnapshotSettlement struct {
+	OperationID string                            `json:"operation_id"`
+	AttemptID   string                            `json:"attempt_id"`
+	Action      string                            `json:"action"` // "commit" or "fail"
+	Reason      string                            `json:"reason,omitempty"`
+	Snapshot    *protocol.SnapshotOperationResult `json:"snapshot,omitempty"`
+	SessionURL  string                            `json:"session_url,omitempty"`
+}
+
+var pendingSettlementMu sync.Mutex
+
+func loadPendingSettlementsMap(dir string) map[string]pendingSnapshotSettlement {
+	out := map[string]pendingSnapshotSettlement{}
+	if dir == "" {
+		return out
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, pendingSettlementFile))
+	if err != nil {
+		return out
+	}
+	_ = json.Unmarshal(raw, &out)
+	return out
+}
+
+func savePendingSettlementsMap(dir string, m map[string]pendingSnapshotSettlement) error {
+	if dir == "" {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	target := filepath.Join(dir, pendingSettlementFile)
+	if len(m) == 0 {
+		err := os.Remove(target)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".snapshot-settlement-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0600); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return os.Rename(tmpPath, target)
+}
+
+func putPendingSnapshotSettlement(dir string, rec pendingSnapshotSettlement) error {
+	pendingSettlementMu.Lock()
+	defer pendingSettlementMu.Unlock()
+	m := loadPendingSettlementsMap(dir)
+	m[rec.OperationID] = rec
+	return savePendingSettlementsMap(dir, m)
+}
+
+func getPendingSnapshotSettlement(dir, opID string) (pendingSnapshotSettlement, bool) {
+	pendingSettlementMu.Lock()
+	defer pendingSettlementMu.Unlock()
+	m := loadPendingSettlementsMap(dir)
+	rec, ok := m[opID]
+	return rec, ok
+}
+
+func deletePendingSnapshotSettlement(dir, opID, attemptID string) {
+	pendingSettlementMu.Lock()
+	defer pendingSettlementMu.Unlock()
+	m := loadPendingSettlementsMap(dir)
+	if cur, ok := m[opID]; ok && (attemptID == "" || cur.AttemptID == attemptID) {
+		delete(m, opID)
+		_ = savePendingSettlementsMap(dir, m)
+	}
+}
+
+func (a *agent) flushPendingSnapshotSettlements(ctx context.Context) {
+	if a.journalDir == "" || a.cfg.Client.URL == "" {
+		return
+	}
+	pendingSettlementMu.Lock()
+	snapMap := loadPendingSettlementsMap(a.journalDir)
+	pendingSettlementMu.Unlock()
+	if len(snapMap) == 0 {
+		return
+	}
+	tx, err := newTransferTransport(a.cfg.Client)
+	if err != nil {
+		return
+	}
+	defer tx.close()
+	for _, rec := range snapMap {
+		if rec.SessionURL == "" {
+			continue
+		}
+		_, _, _ = submitPendingSettlement(ctx, a.journalDir, tx, rec.SessionURL, rec, false)
+	}
+}
 
 // sanitizeAndBudgetPending migrates any legacy oversized inline snapshot results
 // persisted in the local journal before sync runs.
-func (a *agent) sanitizeAndBudgetPending(_ context.Context) error {
+func (a *agent) sanitizeAndBudgetPending(ctx context.Context) error {
 	a.mu.Lock()
 	journalChanged := false
 	for opID, saved := range a.journal.Operations {
@@ -73,6 +260,7 @@ func (a *agent) sanitizeAndBudgetPending(_ context.Context) error {
 		saveErr = a.journal.save(a.journalDir)
 	}
 	a.mu.Unlock()
+	a.flushPendingSnapshotSettlements(ctx)
 	return saveErr
 }
 
@@ -329,27 +517,61 @@ func packReportToBudget(
 	slices.Sort(obsIDs)
 	obsIDs = rotateFromStart(obsIDs, obsStart)
 
-	resSizes := make(map[string]int, len(resIDs))
+	resRawLen := make(map[string]int, len(resIDs))
 	for _, id := range resIDs {
 		b, merr := json.Marshal(allResults[id])
 		if merr != nil {
-			resSizes[id] = maxSnapshotOperationResultBytes
+			resRawLen[id] = budget + 1
 		} else {
-			resSizes[id] = len(b) + 1
+			resRawLen[id] = len(b)
 		}
 	}
-	obsSizes := make(map[string]int, len(obsIDs))
+	obsRawLen := make(map[string]int, len(obsIDs))
 	for _, id := range obsIDs {
 		b, merr := json.Marshal(allObs[id])
 		if merr != nil {
-			obsSizes[id] = budget + 1
+			obsRawLen[id] = budget + 1
 		} else {
-			obsSizes[id] = len(b) + 1
+			obsRawLen[id] = len(b)
 		}
 	}
 
-	const keyOverhead = 40 // ,"results":[],"observations":[]
-	usedBytes := len(baseRaw) + keyOverhead
+	// P2-2: Exact JSON incremental byte accounting for optional "results":[] (12B + comma)
+	// and "observations":[] (17B + comma) instead of a fixed 40B overestimate!
+	baseHasFields := len(baseRaw) > 2
+	const (
+		resFieldBase = 12 // "results":[]
+		obsFieldBase = 17 // "observations":[]
+	)
+	resDelta := func(rawLen int, currentResCount int, hasAnyField bool) int {
+		if currentResCount > 0 {
+			return 1 + rawLen // "," + item
+		}
+		comma := 0
+		if hasAnyField {
+			comma = 1
+		}
+		return comma + resFieldBase + rawLen
+	}
+	obsDelta := func(rawLen int, currentObsCount int, hasAnyField bool) int {
+		if currentObsCount > 0 {
+			return 1 + rawLen
+		}
+		comma := 0
+		if hasAnyField {
+			comma = 1
+		}
+		return comma + obsFieldBase + rawLen
+	}
+	singleResFits := func(id string) bool {
+		return len(baseRaw)+resDelta(resRawLen[id], 0, baseHasFields) <= budget
+	}
+	singleObsFits := func(id string) bool {
+		return len(baseRaw)+obsDelta(obsRawLen[id], 0, baseHasFields) <= budget
+	}
+
+	usedBytes := len(baseRaw)
+	hasAnyField := baseHasFields
 	avail := budget - usedBytes
 	if avail < 0 {
 		avail = 0
@@ -372,11 +594,12 @@ func packReportToBudget(
 			if sentRes[id] {
 				continue
 			}
-			sz := resSizes[id]
-			if usedBytes+sz <= limit || (allowSingle && len(keptRes) == 0 && usedBytes+sz <= budget) {
+			delta := resDelta(resRawLen[id], len(keptRes), hasAnyField)
+			if usedBytes+delta <= limit || (allowSingle && len(keptRes) == 0 && usedBytes+delta <= budget) {
 				keptRes = append(keptRes, allResults[id])
 				sentRes[id] = true
-				usedBytes += sz
+				usedBytes += delta
+				hasAnyField = true
 			}
 		}
 	}
@@ -389,11 +612,12 @@ func packReportToBudget(
 				continue
 			}
 			obs := allObs[id]
-			sz := obsSizes[id]
-			if usedBytes+sz <= limit || (allowSingle && len(keptObs) == 0 && usedBytes+sz <= budget) {
+			delta := obsDelta(obsRawLen[id], len(keptObs), hasAnyField)
+			if usedBytes+delta <= limit || (allowSingle && len(keptObs) == 0 && usedBytes+delta <= budget) {
 				keptObs = append(keptObs, obs)
 				sentObs[id] = true
-				usedBytes += sz
+				usedBytes += delta
+				hasAnyField = true
 				continue
 			}
 			if len(keptObs) == 0 && len(keptRes) == 0 && obs.Workload != nil && len(obs.Workload.Processes) > 0 {
@@ -401,10 +625,14 @@ func packReportToBudget(
 				wlCopy := *obs.Workload
 				wlCopy.Processes = nil
 				trimmed.Workload = &wlCopy
-				if tb, terr := json.Marshal(trimmed); terr == nil && usedBytes+len(tb)+1 <= budget {
-					keptObs = append(keptObs, trimmed)
-					sentObs[id] = true
-					usedBytes += len(tb) + 1
+				if tb, terr := json.Marshal(trimmed); terr == nil {
+					tDelta := obsDelta(len(tb), 0, hasAnyField)
+					if usedBytes+tDelta <= budget {
+						keptObs = append(keptObs, trimmed)
+						sentObs[id] = true
+						usedBytes += tDelta
+						hasAnyField = true
+					}
 				}
 			}
 		}
@@ -418,6 +646,44 @@ func packReportToBudget(
 		packResults(primaryLimit, true)
 		packObs(budget, false)
 		packResults(budget, false)
+	}
+
+	// P2-2: No-progress exact-marshal fallback: if nothing packed yet, probe the first
+	// rotated item using real json.Marshal so any item that truly fits <= budget is sent!
+	if len(keptRes) == 0 && len(keptObs) == 0 {
+		tryExactRes := func() bool {
+			for _, id := range resIDs {
+				cand := baseRep
+				cand.Results = []protocol.OperationResult{allResults[id]}
+				if cb, cerr := json.Marshal(cand); cerr == nil && len(cb) <= budget {
+					keptRes = cand.Results
+					sentRes[id] = true
+					return true
+				}
+			}
+			return false
+		}
+		tryExactObs := func() bool {
+			for _, id := range obsIDs {
+				cand := baseRep
+				cand.Observations = []protocol.Observation{allObs[id]}
+				if cb, cerr := json.Marshal(cand); cerr == nil && len(cb) <= budget {
+					keptObs = cand.Observations
+					sentObs[id] = true
+					return true
+				}
+			}
+			return false
+		}
+		if obsFirst {
+			if !tryExactObs() {
+				_ = tryExactRes()
+			}
+		} else {
+			if !tryExactRes() {
+				_ = tryExactObs()
+			}
+		}
 	}
 
 	out := baseRep
@@ -447,16 +713,16 @@ func packReportToBudget(
 		return orig, nil, nil, nil, "", "", fmt.Errorf("agent report (%d bytes) still exceeds byte budget (%d)", len(outRaw), budget)
 	}
 	// P2-2: Choose the FIRST skipped fittable item in rotated order as nextStart
-	// so medium/large items sitting between smaller items can NEVER starve!
+	// using the EXACT single-item wire size so borderline items NEVER starve!
 	var nextResStart, nextObsStart string
 	for _, id := range resIDs {
-		if !sentRes[id] && resSizes[id] <= avail {
+		if !sentRes[id] && singleResFits(id) {
 			nextResStart = id
 			break
 		}
 	}
 	for _, id := range obsIDs {
-		if !sentObs[id] && obsSizes[id] <= avail {
+		if !sentObs[id] && singleObsFits(id) {
 			nextObsStart = id
 			break
 		}
@@ -613,13 +879,16 @@ func (t *transferTransport) putBytes(ctx context.Context, rawURL string, payload
 		return nil, errors.New("transfer response too large")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if resp.StatusCode == http.StatusConflict {
-			var apiErr protocol.APIError
-			if json.Unmarshal(body, &apiErr) == nil && apiErr.Code == "snapshot_attempt_superseded" {
-				return nil, errSnapshotAttemptSuperseded
-			}
+		var apiErr protocol.APIError
+		_ = json.Unmarshal(body, &apiErr)
+		if resp.StatusCode == http.StatusConflict && apiErr.Code == "snapshot_attempt_superseded" {
+			return nil, errSnapshotAttemptSuperseded
 		}
-		return nil, fmt.Errorf("snapshot upload rejected with status %d", resp.StatusCode)
+		return nil, &transferHTTPStatusError{
+			StatusCode: resp.StatusCode,
+			Code:       apiErr.Code,
+			Message:    apiErr.Message,
+		}
 	}
 	return body, nil
 }
@@ -652,6 +921,65 @@ func (t *transferTransport) getBytes(ctx context.Context, rawURL string, maxByte
 	return data, nil
 }
 
+func submitPendingSettlement(
+	ctx context.Context,
+	journalDir string,
+	tx *transferTransport,
+	sessionURL string,
+	rec pendingSnapshotSettlement,
+	persistBefore bool,
+) (string, string, error) {
+	if persistBefore {
+		rec.SessionURL = sessionURL
+		_ = putPendingSnapshotSettlement(journalDir, rec)
+	}
+	payload := map[string]any{
+		"action":     rec.Action,
+		"attempt_id": rec.AttemptID,
+	}
+	if rec.Action == "fail" {
+		payload["reason"] = rec.Reason
+	} else if rec.Action == "commit" && rec.Snapshot != nil {
+		payload["snapshot"] = rec.Snapshot
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return "", "", err
+	}
+	raw, err := tx.putBytes(ctx, sessionURL, body, "application/json")
+	if err == nil {
+		var resp struct {
+			Settled bool   `json:"settled"`
+			State   string `json:"state"`
+			Reason  string `json:"reason"`
+		}
+		_ = json.Unmarshal(raw, &resp)
+		deletePendingSnapshotSettlement(journalDir, rec.OperationID, rec.AttemptID)
+		return resp.State, resp.Reason, nil
+	}
+	if errors.Is(err, errSnapshotAttemptSuperseded) {
+		deletePendingSnapshotSettlement(journalDir, rec.OperationID, rec.AttemptID)
+		return "", "", errSnapshotAttemptSuperseded
+	}
+	var httpErr *transferHTTPStatusError
+	if errors.As(err, &httpErr) {
+		if httpErr.StatusCode == http.StatusConflict && (httpErr.Code == "snapshot_conflict" || httpErr.Code == "snapshot_operation_timed_out") {
+			deletePendingSnapshotSettlement(journalDir, rec.OperationID, rec.AttemptID)
+			return "failed", httpErr.Code, nil
+		}
+		// Keep pending record when an old saved SessionURL expired (403) during
+		// startup flush so the next poll's fresh sessionURL can finish settling it.
+		if httpErr.StatusCode == http.StatusForbidden && !persistBefore {
+			return "", "", errSnapshotSettlementRetryable
+		}
+	}
+	if isRetryableSettlementErr(ctx, err) {
+		return "", "", errSnapshotSettlementRetryable
+	}
+	deletePendingSnapshotSettlement(journalDir, rec.OperationID, rec.AttemptID)
+	return "", "", err
+}
+
 func executeSnapshot(ctx context.Context, a *agent, rt protocol.Runtime, c protocol.Command) (protocol.SnapshotOperationResult, error) {
 	ws, ok := rt.(protocol.SnapshotWorkspaceRuntime)
 	if !ok {
@@ -677,9 +1005,25 @@ func executeSnapshot(ctx context.Context, a *agent, rt protocol.Runtime, c proto
 	}
 	defer tx.close()
 
+	// P2-1: Before opening a new attempt, finish any persisted attempt-attributed
+	// commit/fail settlement that previously hit a transient 5xx or network error!
+	if prev, ok := getPendingSnapshotSettlement(a.journalDir, c.Operation.ID); ok {
+		st, reason, serr := submitPendingSettlement(ctx, a.journalDir, tx, sessionURL, prev, true)
+		if serr != nil {
+			return protocol.SnapshotOperationResult{}, serr
+		}
+		if st == "succeeded" && prev.Snapshot != nil {
+			return *prev.Snapshot, nil
+		}
+		return protocol.SnapshotOperationResult{}, &snapshotSettledFailureError{Reason: reason}
+	}
+
 	openReq, _ := json.Marshal(map[string]string{"action": "open"})
 	openRaw, err := tx.putBytes(ctx, sessionURL, openReq, "application/json")
 	if err != nil {
+		if isRetryableSettlementErr(ctx, err) {
+			return protocol.SnapshotOperationResult{}, errSnapshotSettlementRetryable
+		}
 		return protocol.SnapshotOperationResult{}, err
 	}
 	var sessionInfo struct {
@@ -693,27 +1037,34 @@ func executeSnapshot(ctx context.Context, a *agent, rt protocol.Runtime, c proto
 	if err := json.Unmarshal(openRaw, &sessionInfo); err != nil {
 		return protocol.SnapshotOperationResult{}, errors.New("invalid snapshot session response")
 	}
-	if sessionInfo.ManifestURL == nil || sessionInfo.ManifestURL.URL == "" || sessionInfo.ManifestURL.Method != http.MethodPut {
-		return protocol.SnapshotOperationResult{}, errors.New("snapshot session missing attempt-exclusive manifest upload URL")
+	if sessionInfo.AttemptID == "" || sessionInfo.ManifestURL == nil || sessionInfo.ManifestURL.URL == "" || sessionInfo.ManifestURL.Method != http.MethodPut {
+		return protocol.SnapshotOperationResult{}, errors.New("snapshot session missing attempt_id or attempt-exclusive manifest upload URL")
 	}
 
-	// Helper that attributes genuine export failures to this specific attempt
-	// on the control plane before returning so stale failures from superseded
-	// attempts can never close a newer active retry (P1-2).
+	// P1-2 & P2-1: Settle genuine export failures via attempt-attributed action="fail"
+	// carrying explicit attempt_id, persisting the settlement so transient 5xx/network
+	// failures retry idempotently after recovery or Agent restart!
 	failAttempt := func(err error) (protocol.SnapshotOperationResult, error) {
 		if errors.Is(err, errSnapshotAttemptSuperseded) {
 			return protocol.SnapshotOperationResult{}, errSnapshotAttemptSuperseded
 		}
-		if ctx.Err() == nil && sessionInfo.AttemptID != "" {
-			failBody, _ := json.Marshal(map[string]any{
-				"action": "fail",
-				"reason": "SnapshotCreateFailed",
-			})
-			if _, ferr := tx.putBytes(ctx, sessionURL, failBody, "application/json"); errors.Is(ferr, errSnapshotAttemptSuperseded) {
-				return protocol.SnapshotOperationResult{}, errSnapshotAttemptSuperseded
-			}
+		if ctx.Err() != nil {
+			return protocol.SnapshotOperationResult{}, err
 		}
-		return protocol.SnapshotOperationResult{}, err
+		reason := sanitizeSnapshotFailureReason(err)
+		_, settledReason, serr := submitPendingSettlement(ctx, a.journalDir, tx, sessionURL, pendingSnapshotSettlement{
+			OperationID: c.Operation.ID,
+			AttemptID:   sessionInfo.AttemptID,
+			Action:      "fail",
+			Reason:      reason,
+		}, true)
+		if serr != nil {
+			return protocol.SnapshotOperationResult{}, serr
+		}
+		if settledReason == "" {
+			settledReason = reason
+		}
+		return protocol.SnapshotOperationResult{}, &snapshotSettledFailureError{Reason: settledReason}
 	}
 
 	var parentEnv *snapshot.ManifestEnvelope
@@ -752,8 +1103,9 @@ func executeSnapshot(ctx context.Context, a *agent, rt protocol.Runtime, c proto
 			items[i] = map[string]any{"chunk_key": p.key, "size_bytes": int64(len(p.blob))}
 		}
 		reqBody, err := json.Marshal(map[string]any{
-			"action":  "presign",
-			"presign": items,
+			"action":     "presign",
+			"attempt_id": sessionInfo.AttemptID,
+			"presign":    items,
 		})
 		if err != nil {
 			return err
@@ -859,6 +1211,7 @@ func executeSnapshot(ctx context.Context, a *agent, rt protocol.Runtime, c proto
 	if total == 0 {
 		regBody, err := json.Marshal(map[string]any{
 			"action":          "register_chunks",
+			"attempt_id":      sessionInfo.AttemptID,
 			"manifest_sha256": res.ManifestSHA256,
 			"page":            0,
 			"total_chunks":    0,
@@ -878,6 +1231,7 @@ func executeSnapshot(ctx context.Context, a *agent, rt protocol.Runtime, c proto
 		}
 		regBody, err := json.Marshal(map[string]any{
 			"action":          "register_chunks",
+			"attempt_id":      sessionInfo.AttemptID,
 			"manifest_sha256": res.ManifestSHA256,
 			"page":            page,
 			"total_chunks":    total,
@@ -891,7 +1245,7 @@ func executeSnapshot(ctx context.Context, a *agent, rt protocol.Runtime, c proto
 		}
 	}
 
-	return protocol.SnapshotOperationResult{
+	summary := protocol.SnapshotOperationResult{
 		SnapshotID:      res.SnapshotID,
 		ManifestSHA256:  res.ManifestSHA256,
 		PlainTreeSHA256: res.PlainTreeSHA256,
@@ -899,7 +1253,21 @@ func executeSnapshot(ctx context.Context, a *agent, rt protocol.Runtime, c proto
 		StoredBytes:     res.StoredBytes,
 		ChunkCount:      0,
 		Chunks:          nil,
-	}, nil
+	}
+	// P1-2 & P2-1: Atomically settle commit via attempt-attributed action="commit"!
+	st, reason, cerr := submitPendingSettlement(ctx, a.journalDir, tx, sessionURL, pendingSnapshotSettlement{
+		OperationID: c.Operation.ID,
+		AttemptID:   sessionInfo.AttemptID,
+		Action:      "commit",
+		Snapshot:    &summary,
+	}, true)
+	if cerr != nil {
+		return protocol.SnapshotOperationResult{}, cerr
+	}
+	if st == "failed" {
+		return protocol.SnapshotOperationResult{}, &snapshotSettledFailureError{Reason: reason}
+	}
+	return summary, nil
 }
 
 func appendQueryParams(rawURL string, params map[string]string) (string, error) {

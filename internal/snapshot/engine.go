@@ -301,6 +301,20 @@ func ParseVerifiedManifest(rawManifest []byte, expectedSHA256 string) (ManifestE
 	return env, nil
 }
 
+// ValidateManifestIdentity verifies every identity field that restore requires
+// to match the signed snapshot record. Shared by control-plane manifest
+// registration and restore-side verification so both enforce the exact same contract.
+func ValidateManifestIdentity(m protocol.SnapshotManifest, snap protocol.Snapshot) error {
+	if m.SnapshotID != snap.SnapshotID || m.OrgID != snap.OrgID ||
+		m.Project != snap.Project || m.Owner != snap.Owner ||
+		m.SourceSandboxID != snap.SourceSandboxID ||
+		m.ParentSnapshotID != snap.ParentSnapshotID ||
+		m.Arch != snap.Arch {
+		return errors.New("manifest metadata does not match signed snapshot record")
+	}
+	return nil
+}
+
 // RestoreParams configures verified snapshot restoration into a target workspace.
 type RestoreParams struct {
 	Snapshot         protocol.Snapshot
@@ -341,9 +355,7 @@ func Restore(ctx context.Context, params RestoreParams, runtimeImport func(ctx c
 		return err
 	}
 	m := env.Manifest
-	if m.SnapshotID != params.Snapshot.SnapshotID || m.OrgID != params.Snapshot.OrgID ||
-		m.Project != params.Snapshot.Project || m.Owner != params.Snapshot.Owner ||
-		m.SourceSandboxID != params.Snapshot.SourceSandboxID || m.Arch != params.Snapshot.Arch ||
+	if err := ValidateManifestIdentity(m, params.Snapshot); err != nil ||
 		m.LogicalBytes != params.Snapshot.LogicalBytes || m.StoredBytes != params.Snapshot.StoredBytes ||
 		m.ChunkCount != params.Snapshot.ChunkCount {
 		return errors.New("manifest metadata does not match signed snapshot record")

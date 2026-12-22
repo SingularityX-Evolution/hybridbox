@@ -226,6 +226,7 @@ func stageManifestViaNode(t *testing.T, f *fixture, nodeClient *http.Client, opI
 	}
 	st, raw, _ := sessionCallViaNode(t, f, nodeClient, opID, map[string]any{
 		"action":          "register_chunks",
+		"attempt_id":      openInfo.AttemptID,
 		"manifest_sha256": res.ManifestSHA256,
 		"page":            0,
 		"total_chunks":    len(regChunks),
@@ -237,10 +238,57 @@ func stageManifestViaNode(t *testing.T, f *fixture, nodeClient *http.Client, opI
 	return res
 }
 
-func presignChunkViaNode(t *testing.T, f *fixture, nodeClient *http.Client, opID, chunkKey string, sizeBytes int64) (int, []byte) {
+func commitAttemptViaNode(t *testing.T, f *fixture, nodeClient *http.Client, opID string, openInfo openAttemptResp, snapRes *protocol.SnapshotOperationResult) (int, []byte) {
 	t.Helper()
 	st, raw, _ := sessionCallViaNode(t, f, nodeClient, opID, map[string]any{
-		"action": "presign",
+		"action":     "commit",
+		"attempt_id": openInfo.AttemptID,
+		"snapshot":   snapRes,
+	})
+	return st, raw
+}
+
+func mustCommitAttemptViaNode(t *testing.T, f *fixture, nodeClient *http.Client, opID string, openInfo openAttemptResp, snapRes *protocol.SnapshotOperationResult) {
+	t.Helper()
+	st, raw := commitAttemptViaNode(t, f, nodeClient, opID, openInfo, snapRes)
+	if st != 200 {
+		t.Fatalf("mustCommitAttemptViaNode failed: %d %s", st, string(raw))
+	}
+}
+
+func failActiveAttemptViaNode(t *testing.T, f *fixture, nodeClient *http.Client, opID, reason string) {
+	t.Helper()
+	att, err := get[snapshotOpAttempt](f.s.store.db, kindSnapshotOpAttempt, opID)
+	if err != nil {
+		t.Fatalf("failActiveAttemptViaNode load attempt %s: %v", opID, err)
+	}
+	st, raw, _ := sessionCallViaNode(t, f, nodeClient, opID, map[string]any{
+		"action":     "fail",
+		"attempt_id": att.AttemptID,
+		"reason":     reason,
+	})
+	if st != 200 {
+		t.Fatalf("failActiveAttemptViaNode failed: %d %s", st, string(raw))
+	}
+}
+
+func presignChunkViaNode(t *testing.T, f *fixture, nodeClient *http.Client, opID, chunkKey string, sizeBytes int64) (int, []byte) {
+	t.Helper()
+	att, err := get[snapshotOpAttempt](f.s.store.db, kindSnapshotOpAttempt, opID)
+	attID := ""
+	if err == nil {
+		if att.AttemptCount == 0 {
+			stO, openInfo, _, _ := openAttemptViaNode(t, f, nodeClient, opID)
+			if stO == 200 {
+				attID = openInfo.AttemptID
+			}
+		} else {
+			attID = att.AttemptID
+		}
+	}
+	st, raw, _ := sessionCallViaNode(t, f, nodeClient, opID, map[string]any{
+		"action":     "presign",
+		"attempt_id": attID,
 		"presign": []map[string]any{
 			{"chunk_key": chunkKey, "size_bytes": sizeBytes},
 		},
@@ -828,16 +876,8 @@ func TestSnapshotPermissionsActiveRestore409AndGC(t *testing.T) {
 	}
 	s1Res := stageManifestViaNode(t, f, nodeClient, resp1.Operation.ID, open1, -1, s1Chunks)
 
-	// Node reports S1 succeeded.
-	status, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: resp1.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: createOp.SandboxID, State: "running", Ready: true, BootID: "boot-1"},
-			Snapshot:    s1Res,
-		}},
-	})
-	decode[map[string]bool](t, status, raw, 200)
+	// Node commits S1 via attempt-attributed commit.
+	mustCommitAttemptViaNode(t, f, nodeClient, resp1.Operation.ID, open1, s1Res)
 
 	// Create incremental S2 referencing S1 (shares C1, adds fresh C2 via presign).
 	status, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+createOp.SandboxID+"/snapshots", "alice-snap-2", protocol.SnapshotCreateRequest{
@@ -863,15 +903,7 @@ func TestSnapshotPermissionsActiveRestore409AndGC(t *testing.T) {
 		{ChunkKey: c2Key, CipherSHA256: c2Digest, PlainSHA256: strings.Repeat("9", 64), SizeBytes: 1 << 20},
 	}
 	s2Res := stageManifestViaNode(t, f, nodeClient, resp2.Operation.ID, open2, -1, s2Chunks)
-	status, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: resp2.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: createOp.SandboxID, State: "running", Ready: true, BootID: "boot-1"},
-			Snapshot:    s2Res,
-		}},
-	})
-	decode[map[string]bool](t, status, raw, 200)
+	mustCommitAttemptViaNode(t, f, nodeClient, resp2.Operation.ID, open2, s2Res)
 
 	// Start a restore from S1 -> DELETE S1 must return 409 Conflict!
 	cloneSpec := spec(n.ID, "clone-one")
@@ -993,15 +1025,7 @@ func TestSnapshotIncrementalParentPinAndGCClaimRace(t *testing.T) {
 			t.Fatalf("presign P1 chunk failed: %d %s", psSt, string(psBody))
 		}
 		p1Res := stageManifestViaNode(t, f, nodeClient, p1.Operation.ID, openP1, -1, p1Chunks)
-		status, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-			Results: []protocol.OperationResult{{
-				OperationID: p1.Operation.ID,
-				State:       "succeeded",
-				Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-r1"},
-				Snapshot:    p1Res,
-			}},
-		})
-		decode[map[string]bool](t, status, raw, 200)
+		mustCommitAttemptViaNode(t, f, nodeClient, p1.Operation.ID, openP1, p1Res)
 	}
 
 	// Start incremental child C1 referencing P1 and open its export attempt.
@@ -1061,16 +1085,8 @@ func TestSnapshotIncrementalParentPinAndGCClaimRace(t *testing.T) {
 	go func() { gcDone <- mgr.runGCOnce(context.Background()) }()
 	<-deleteEntered
 
-	// Case (b): While GC is paused holding persistent claim on k2Key, late child report arrives!
-	status, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: c1.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-r1"},
-			Snapshot:    c1Res,
-		}},
-	})
-	decode[map[string]bool](t, status, raw, 200)
+	// Case (b): While GC is paused holding persistent claim on k2Key, late child commit arrives!
+	mustCommitAttemptViaNode(t, f, nodeClient, c1.Operation.ID, openC1, c1Res)
 
 	// Child C1 MUST be failed (chunk_gc_claimed) and its operation MUST be failed!
 	status, raw = f.request(f.client, f.alice, "GET", "/v1/snapshots/"+c1.SnapshotID, "", nil)
@@ -1108,15 +1124,7 @@ func TestSnapshotIncrementalParentPinAndGCClaimRace(t *testing.T) {
 		{ChunkKey: k2Key, CipherSHA256: k2Digest, PlainSHA256: strings.Repeat("8", 64), SizeBytes: 15},
 	}
 	c2Res := stageManifestViaNode(t, f, nodeClient, c2.Operation.ID, openC2, -1, c2Chunks)
-	status, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: c2.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-r1"},
-			Snapshot:    c2Res,
-		}},
-	})
-	decode[map[string]bool](t, status, raw, 200)
+	mustCommitAttemptViaNode(t, f, nodeClient, c2.Operation.ID, openC2, c2Res)
 	status, raw = f.request(f.client, f.alice, "GET", "/v1/snapshots/"+c2.SnapshotID, "", nil)
 	c2After := decode[protocol.Snapshot](t, status, raw, 200)
 	if c2After.State != protocol.SnapshotStateFailed || c2After.Reason != "chunk_unavailable" {
@@ -1196,16 +1204,8 @@ func TestSnapshotFinalStorageQuotaExceededFailsOperationAtomically(t *testing.T)
 	}
 	f.s.mu.Unlock()
 
-	// Node reports 2 MiB (> 1 MiB quota).
-	status, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: resp.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-q1"},
-			Snapshot:    bigRes,
-		}},
-	})
-	decode[map[string]bool](t, status, raw, 200)
+	// Node commits 2 MiB (> 1 MiB quota).
+	mustCommitAttemptViaNode(t, f, nodeClient, resp.Operation.ID, openBig, bigRes)
 
 	status, raw = f.request(f.client, f.alice, "GET", "/v1/snapshots/"+resp.SnapshotID, "", nil)
 	snap := decode[protocol.Snapshot](t, status, raw, 200)
@@ -1271,15 +1271,7 @@ func TestSnapshotPartialUploadOrphanCandidatesCleanedByGC(t *testing.T) {
 	}
 	liveChunks := []protocol.SnapshotChunkRef{{ChunkKey: sharedKey, CipherSHA256: sharedDigest, PlainSHA256: strings.Repeat("2", 64), SizeBytes: 16}}
 	liveRes := stageManifestViaNode(t, f, nodeClient, liveResp.Operation.ID, openLive, -1, liveChunks)
-	status, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: liveResp.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-o1"},
-			Snapshot:    liveRes,
-		}},
-	})
-	decode[map[string]bool](t, status, raw, 200)
+	mustCommitAttemptViaNode(t, f, nodeClient, liveResp.Operation.ID, openLive, liveRes)
 
 	// Start failing snapshot S_fail, presign 2 new chunks + 1 shared chunk, write them + manifest to disk.
 	status, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+opBox.SandboxID+"/snapshots", "fail-snap-1", protocol.SnapshotCreateRequest{Name: "partial"})
@@ -1301,16 +1293,8 @@ func TestSnapshotPartialUploadOrphanCandidatesCleanedByGC(t *testing.T) {
 	writeObj(orphan2, []byte("orphan-chunk-2"))
 	writeObj(failManifestKey, []byte(`{"partial":true}`))
 
-	// Node reports failure (e.g. 3rd PUT failed).
-	status, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: failResp.Operation.ID,
-			State:       "failed",
-			Error:       "SnapshotCreateFailed",
-			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-o1"},
-		}},
-	})
-	decode[map[string]bool](t, status, raw, 200)
+	// Node settles attempt failure via attempt-attributed fail (e.g. 3rd PUT failed).
+	failActiveAttemptViaNode(t, f, nodeClient, failResp.Operation.ID, "SnapshotCreateFailed")
 
 	// P1-2: Before presigned URL expires + safety margin, GC does NOT delete candidates yet.
 	if err := mgr.runGCOnce(context.Background()); err != nil {
@@ -1384,24 +1368,17 @@ func TestSnapshotStorageQuotaByteBoundariesAndConcurrentRelease(t *testing.T) {
 	// 1a. P0-1: 0-byte snapshot with ONLY open (no manifest uploaded or registered) MUST also fail closed!
 	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+box1.SandboxID+"/snapshots", "s0-open-only-key", protocol.SnapshotCreateRequest{Name: "empty-open-only"})
 	s0OpenOnly := decode[snapshotCreateResponse](t, st, raw, 202)
-	if stO, _, rawO, _ := openAttemptViaNode(t, f, nodeClient, s0OpenOnly.Operation.ID); stO != 200 {
-		t.Fatalf("open s0OpenOnly failed: %d %s", stO, string(rawO))
+	stOO, openOO, rawOO, _ := openAttemptViaNode(t, f, nodeClient, s0OpenOnly.Operation.ID)
+	if stOO != 200 {
+		t.Fatalf("open s0OpenOnly failed: %d %s", stOO, string(rawOO))
 	}
-	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: s0OpenOnly.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: box1.SandboxID, State: "running", Ready: true, BootID: "boot-" + box1.SandboxID},
-			Snapshot: &protocol.SnapshotOperationResult{
-				SnapshotID:      s0OpenOnly.SnapshotID,
-				ManifestSHA256:  strings.Repeat("a", 64),
-				PlainTreeSHA256: strings.Repeat("b", 64),
-				LogicalBytes:    0,
-				StoredBytes:     0,
-			},
-		}},
+	mustCommitAttemptViaNode(t, f, nodeClient, s0OpenOnly.Operation.ID, openOO, &protocol.SnapshotOperationResult{
+		SnapshotID:      s0OpenOnly.SnapshotID,
+		ManifestSHA256:  strings.Repeat("a", 64),
+		PlainTreeSHA256: strings.Repeat("b", 64),
+		LogicalBytes:    0,
+		StoredBytes:     0,
 	})
-	decode[map[string]bool](t, st, raw, 200)
 	st, raw = f.request(f.client, f.alice, "GET", "/v1/snapshots/"+s0OpenOnly.SnapshotID, "", nil)
 	if got := decode[protocol.Snapshot](t, st, raw, 200); got.State != protocol.SnapshotStateFailed || got.Reason != "manifest_unavailable" {
 		t.Fatalf("expected 0-chunk snapshot with open-only (no manifest upload/registration) to fail with manifest_unavailable, got %+v", got)
@@ -1415,15 +1392,7 @@ func TestSnapshotStorageQuotaByteBoundariesAndConcurrentRelease(t *testing.T) {
 		t.Fatalf("open s0 failed: %d %s", stO0, string(rawO0))
 	}
 	s0Res := stageManifestViaNode(t, f, nodeClient, s0.Operation.ID, openS0, 0, nil)
-	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: s0.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: box1.SandboxID, State: "running", Ready: true, BootID: "boot-" + box1.SandboxID},
-			Snapshot:    s0Res,
-		}},
-	})
-	decode[map[string]bool](t, st, raw, 200)
+	mustCommitAttemptViaNode(t, f, nodeClient, s0.Operation.ID, openS0, s0Res)
 	st, raw = f.request(f.client, f.alice, "GET", "/v1/snapshots/"+s0.SnapshotID, "", nil)
 	if got := decode[protocol.Snapshot](t, st, raw, 200); got.State != protocol.SnapshotStateReady {
 		t.Fatalf("expected 0-chunk snapshot with verified manifest to be ready, got %+v", got)
@@ -1442,15 +1411,7 @@ func TestSnapshotStorageQuotaByteBoundariesAndConcurrentRelease(t *testing.T) {
 	}
 	s1Chunks := []protocol.SnapshotChunkRef{{ChunkKey: prefix + d1, CipherSHA256: d1, PlainSHA256: strings.Repeat("e", 64), SizeBytes: 1}}
 	s1Res := stageManifestViaNode(t, f, nodeClient, s1.Operation.ID, openS1, -1, s1Chunks)
-	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: s1.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: box1.SandboxID, State: "running", Ready: true, BootID: "boot-" + box1.SandboxID},
-			Snapshot:    s1Res,
-		}},
-	})
-	decode[map[string]bool](t, st, raw, 200)
+	mustCommitAttemptViaNode(t, f, nodeClient, s1.Operation.ID, openS1, s1Res)
 
 	// 3. Second snapshot of (1 MiB - 1B) MUST STILL BE ADMITTED because total == exact 1 MiB (1,048,576B)!
 	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+box1.SandboxID+"/snapshots", "s2-idem-key", protocol.SnapshotCreateRequest{Name: "fill-exact-mib"})
@@ -1467,16 +1428,8 @@ func TestSnapshotStorageQuotaByteBoundariesAndConcurrentRelease(t *testing.T) {
 		t.Fatalf("expected 409 when active reservation fills exact 1 MiB quota, got %d", st)
 	}
 
-	// 5. Cancel/fail s2 -> reservation is released so s3 on box2 is immediately admitted!
-	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: s2.Operation.ID,
-			State:       "failed",
-			Error:       "cancelled",
-			Runtime:     protocol.RuntimeState{ID: box1.SandboxID, State: "running", Ready: true, BootID: "boot-" + box1.SandboxID},
-		}},
-	})
-	decode[map[string]bool](t, st, raw, 200)
+	// 5. Cancel/fail s2 via attempt-attributed fail -> reservation is released so s3 on box2 is immediately admitted!
+	failActiveAttemptViaNode(t, f, nodeClient, s2.Operation.ID, "cancelled")
 
 	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+box2.SandboxID+"/snapshots", "s3-allowed", protocol.SnapshotCreateRequest{Name: "after-release"})
 	s3 := decode[snapshotCreateResponse](t, st, raw, 202)
@@ -1532,15 +1485,7 @@ func TestSnapshotPeriodicStorageMeteringBeforeDelete(t *testing.T) {
 	}
 	meterChunks := []protocol.SnapshotChunkRef{{ChunkKey: prefix + d, CipherSHA256: d, PlainSHA256: strings.Repeat("d", 64), SizeBytes: 3 << 20}}
 	meterRes := stageManifestViaNode(t, f, nodeClient, resp.Operation.ID, openM, -1, meterChunks)
-	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: resp.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-m1"},
-			Snapshot:    meterRes,
-		}},
-	})
-	decode[map[string]bool](t, st, raw, 200)
+	mustCommitAttemptViaNode(t, f, nodeClient, resp.Operation.ID, openM, meterRes)
 
 	// Advance 100s while snapshot is still READY (NOT deleted!) and run periodic metering.
 	advanceNow(100 * time.Second)
@@ -1853,15 +1798,7 @@ func TestSnapshotCrossProjectIsolationAndSharePermissions(t *testing.T) {
 	}
 	bobChunks := []protocol.SnapshotChunkRef{{ChunkKey: ck, CipherSHA256: strings.Repeat("7", 64), PlainSHA256: strings.Repeat("8", 64), SizeBytes: 512}}
 	bobRes := stageManifestViaNode(t, f, nodeClient, resp.Operation.ID, openBob, 1024, bobChunks)
-	status, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: resp.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: b.ID, State: "running", Ready: true, BootID: b.BootID},
-			Snapshot:    bobRes,
-		}},
-	})
-	decode[map[string]bool](t, status, raw, 200)
+	mustCommitAttemptViaNode(t, f, nodeClient, resp.Operation.ID, openBob, bobRes)
 
 	// Create a second project under alice and verify snapshots in poc are invisible from otherProj.
 	otherProj := addTenantProject(t, f, "other", true)
@@ -1969,6 +1906,7 @@ func TestSnapshotParentlessOfflineReplayRejectedAfterGCClaimAndDelete(t *testing
 		}
 		regSt, regBody, _ := sessionCallViaNode(t, f, nodeClient, resp.Operation.ID, map[string]any{
 			"action":          "register_chunks",
+			"attempt_id":      openInfo.AttemptID,
 			"manifest_sha256": expRes.ManifestSHA256,
 			"page":            0,
 			"total_chunks":    len(expRes.Chunks),
@@ -1982,28 +1920,20 @@ func TestSnapshotParentlessOfflineReplayRejectedAfterGCClaimAndDelete(t *testing
 
 	// Case 1: Node offline for 15 minutes (past 10m URL TTL, STILL within 30m AbandonAtMS).
 	// GC runs during offline window -> MUST NOT sweep active attempt's candidates;
-	// node reconnects & replays -> ready AND FULL snapshot.Restore reads exact original content!
+	// node reconnects & commits -> ready AND FULL snapshot.Restore reads exact original content!
 	resp1, _, open1, exp1 := startPaginatedFull(t, "full-case-1", "survives-short-offline", "full-chunk-data-1")
 	advanceNow(15 * time.Minute)
 	if err := mgr.runGCOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: resp1.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-fr1"},
-			Snapshot: &protocol.SnapshotOperationResult{
-				SnapshotID:      resp1.SnapshotID,
-				ManifestSHA256:  exp1.ManifestSHA256,
-				PlainTreeSHA256: exp1.PlainTreeSHA256,
-				LogicalBytes:    exp1.LogicalBytes,
-				StoredBytes:     exp1.StoredBytes,
-				ChunkCount:      0,
-			},
-		}},
+	mustCommitAttemptViaNode(t, f, nodeClient, resp1.Operation.ID, open1, &protocol.SnapshotOperationResult{
+		SnapshotID:      resp1.SnapshotID,
+		ManifestSHA256:  exp1.ManifestSHA256,
+		PlainTreeSHA256: exp1.PlainTreeSHA256,
+		LogicalBytes:    exp1.LogicalBytes,
+		StoredBytes:     exp1.StoredBytes,
+		ChunkCount:      0,
 	})
-	decode[map[string]bool](t, st, raw, 200)
 	st, raw = f.request(f.client, f.alice, "GET", "/v1/snapshots/"+resp1.SnapshotID, "", nil)
 	snap1 := decode[protocol.Snapshot](t, st, raw, 200)
 	if snap1.State != protocol.SnapshotStateReady || snap1.ChunkCount != 1 {
@@ -2224,15 +2154,7 @@ func TestSnapshotStalledAndUnknownOperationsAbandonedAfterDeadline(t *testing.T)
 	}
 	p1Chunks := []protocol.SnapshotChunkRef{{ChunkKey: prefix + d1, CipherSHA256: d1, PlainSHA256: strings.Repeat("3", 64), SizeBytes: 100}}
 	p1Res := stageManifestViaNode(t, f, nodeClient, p1.Operation.ID, openP1, -1, p1Chunks)
-	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: p1.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-st1"},
-			Snapshot:    p1Res,
-		}},
-	})
-	decode[map[string]bool](t, st, raw, 200)
+	mustCommitAttemptViaNode(t, f, nodeClient, p1.Operation.ID, openP1, p1Res)
 
 	// Start incremental child C1 (pins P1, consumes slot 2/2 of count quota), then node reports "unknown" and vanishes!
 	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+opBox.SandboxID+"/snapshots", "stall-c1-key", protocol.SnapshotCreateRequest{
@@ -2361,15 +2283,7 @@ func TestSnapshotInFlightLocalPutAfterCancelZeroOrphans(t *testing.T) {
 	_ = os.WriteFile(sharedPath, sharedPayload, 0600)
 	liveSharedChunks := []protocol.SnapshotChunkRef{{ChunkKey: sharedKey, CipherSHA256: sharedDigest, PlainSHA256: strings.Repeat("c", 64), SizeBytes: int64(len(sharedPayload))}}
 	liveSharedRes := stageManifestViaNode(t, f, nodeClient, liveResp.Operation.ID, openLive, -1, liveSharedChunks)
-	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: liveResp.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-if1"},
-			Snapshot:    liveSharedRes,
-		}},
-	})
-	decode[map[string]bool](t, st, raw, 200)
+	mustCommitAttemptViaNode(t, f, nodeClient, liveResp.Operation.ID, openLive, liveSharedRes)
 
 	payload := []byte("in-flight-cancelled-upload-bytes")
 	sum := sha256.Sum256(payload)
@@ -2532,15 +2446,7 @@ func TestSnapshotRetrySameOperationReplacesReservationAndNonEmptyToEmpty(t *test
 	}
 	emptyRes := stageManifestViaNode(t, f, nodeClient, s1.Operation.ID, openA3, 0, nil)
 	emptyManifestSHA := emptyRes.ManifestSHA256
-	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: s1.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: box1.SandboxID, State: "running", Ready: true, BootID: "boot-" + box1.SandboxID},
-			Snapshot:    emptyRes,
-		}},
-	})
-	decode[map[string]bool](t, st, raw, 200)
+	mustCommitAttemptViaNode(t, f, nodeClient, s1.Operation.ID, openA3, emptyRes)
 	st, raw = f.request(f.client, f.alice, "GET", "/v1/snapshots/"+s1.SnapshotID, "", nil)
 	finalSnap := decode[protocol.Snapshot](t, st, raw, 200)
 	if finalSnap.State != protocol.SnapshotStateReady || finalSnap.ChunkCount != 0 || finalSnap.ManifestSHA256 != emptyManifestSHA {
@@ -2772,6 +2678,7 @@ func TestSnapshotAttemptManifestIsolationDelayedOldPut(t *testing.T) {
 	}
 	if regSt, regRaw, _ := sessionCallViaNode(t, f, nodeClient, resp.Operation.ID, map[string]any{
 		"action":          "register_chunks",
+		"attempt_id":      openB.AttemptID,
 		"manifest_sha256": expB.ManifestSHA256,
 		"page":            0,
 		"total_chunks":    len(expB.Chunks),
@@ -2779,21 +2686,13 @@ func TestSnapshotAttemptManifestIsolationDelayedOldPut(t *testing.T) {
 	}); regSt != 200 {
 		t.Fatalf("attempt B register_chunks failed: %d %s", regSt, string(regRaw))
 	}
-	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: resp.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-ai1"},
-			Snapshot: &protocol.SnapshotOperationResult{
-				SnapshotID:      resp.SnapshotID,
-				ManifestSHA256:  expB.ManifestSHA256,
-				PlainTreeSHA256: expB.PlainTreeSHA256,
-				LogicalBytes:    expB.LogicalBytes,
-				StoredBytes:     expB.StoredBytes,
-			},
-		}},
+	mustCommitAttemptViaNode(t, f, nodeClient, resp.Operation.ID, openB, &protocol.SnapshotOperationResult{
+		SnapshotID:      resp.SnapshotID,
+		ManifestSHA256:  expB.ManifestSHA256,
+		PlainTreeSHA256: expB.PlainTreeSHA256,
+		LogicalBytes:    expB.LogicalBytes,
+		StoredBytes:     expB.StoredBytes,
 	})
-	decode[map[string]bool](t, st, raw, 200)
 
 	// NOW release Attempt A's delayed Manifest PUT AFTER Attempt B is already READY!
 	close(releaseA)
@@ -2907,15 +2806,7 @@ func TestSnapshotAttemptManifestIsolationDelayedOldPut(t *testing.T) {
 		t.Fatalf("rev attempt 1 open failed: %d %s", stR1, string(rawR1))
 	}
 	revRes := stageManifestViaNode(t, f, nodeClient, revResp.Operation.ID, openR1, 0, nil)
-	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: revResp.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-ai1"},
-			Snapshot:    revRes,
-		}},
-	})
-	decode[map[string]bool](t, st, raw, 200)
+	mustCommitAttemptViaNode(t, f, nodeClient, revResp.Operation.ID, openR1, revRes)
 	// Attempting another open on the already-completed session must be rejected (403/409).
 	bodyOpen, _ := json.Marshal(map[string]string{"action": "open"})
 	reqLate, _ := http.NewRequest(http.MethodPut, sessR1, bytes.NewReader(bodyOpen))
@@ -3020,15 +2911,7 @@ func TestSnapshotRestoreTimeoutReleasesPendingRunQuotaOnly(t *testing.T) {
 		t.Fatalf("open s1 failed: %d %s", stOS1, string(rawOS1))
 	}
 	s1Res := stageManifestViaNode(t, f, nodeClient, s1.Operation.ID, openS1, 0, nil)
-	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: s1.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: srcOp.SandboxID, State: "running", Ready: true, BootID: "boot-qs1"},
-			Snapshot:    s1Res,
-		}},
-	})
-	decode[map[string]bool](t, st, raw, 200)
+	mustCommitAttemptViaNode(t, f, nodeClient, s1.Operation.ID, openS1, s1Res)
 
 	// Part 1: Create restore sandbox R1 (consumes slot 2/2); node NEVER polls commands!
 	r1Spec := spec(n.ID, "restore-undispatched")
@@ -3144,7 +3027,7 @@ func TestSnapshotPollingWithoutProgressExpiresAndRealProgressRenews(t *testing.T
 	// (a) Export: continuous 5s polling + "unknown" reports with zero data progress -> expires at 30s!
 	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+box.SandboxID+"/snapshots", "poll-stall-exp", protocol.SnapshotCreateRequest{Name: "poll-stall"})
 	stallExp := decode[snapshotCreateResponse](t, st, raw, 202)
-	stOpen, _, rawOpen, stallSessURL := openAttemptViaNode(t, f, nodeClient, stallExp.Operation.ID)
+	stOpen, stallOpen, rawOpen, stallSessURL := openAttemptViaNode(t, f, nodeClient, stallExp.Operation.ID)
 	if stOpen != 200 {
 		t.Fatalf("open stallExp failed: %d %s", stOpen, string(rawOpen))
 	}
@@ -3173,7 +3056,7 @@ func TestSnapshotPollingWithoutProgressExpiresAndRealProgressRenews(t *testing.T
 	// Advance past 30s (t = 32s) WITHOUT running GC yet!
 	advanceNow(7 * time.Second)
 	// Late presign on existing session MUST be rejected (409 snapshot_operation_timed_out) BEFORE GC!
-	psBody, _ := json.Marshal(map[string]any{"action": "presign", "presign": []map[string]any{{"chunk_key": prefix + strings.Repeat("1", 64), "size_bytes": 100}}})
+	psBody, _ := json.Marshal(map[string]any{"action": "presign", "attempt_id": stallOpen.AttemptID, "presign": []map[string]any{{"chunk_key": prefix + strings.Repeat("1", 64), "size_bytes": 100}}})
 	reqPS, _ := http.NewRequest(http.MethodPut, stallSessURL, bytes.NewReader(psBody))
 	respPS, err := nodeClient.Do(reqPS)
 	if err != nil {
@@ -3226,15 +3109,7 @@ func TestSnapshotPollingWithoutProgressExpiresAndRealProgressRenews(t *testing.T
 		{ChunkKey: prefix + d2, CipherSHA256: d2, PlainSHA256: strings.Repeat("2", 64), SizeBytes: 64},
 	}
 	renewRes := stageManifestViaNode(t, f, nodeClient, renewExp.Operation.ID, openRenew, -1, renewChunks)
-	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: renewExp.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-p1"},
-			Snapshot:    renewRes,
-		}},
-	})
-	decode[map[string]bool](t, st, raw, 200)
+	mustCommitAttemptViaNode(t, f, nodeClient, renewExp.Operation.ID, openRenew, renewRes)
 	st, raw = f.request(f.client, f.alice, "GET", "/v1/snapshots/"+renewExp.SnapshotID, "", nil)
 	readySnap := decode[protocol.Snapshot](t, st, raw, 200)
 	if readySnap.State != protocol.SnapshotStateReady {
@@ -3417,6 +3292,7 @@ func TestSnapshotZeroChunkStaleAttemptCannotCommitUnuploadedNewAttempt(t *testin
 	}
 	if regSt, regRaw, _ := sessionCallViaNode(t, f, nodeClient, resp.Operation.ID, map[string]any{
 		"action":          "register_chunks",
+		"attempt_id":      openA.AttemptID,
 		"manifest_sha256": expA.ManifestSHA256,
 		"page":            0,
 		"total_chunks":    0,
@@ -3457,6 +3333,7 @@ func TestSnapshotZeroChunkStaleAttemptCannotCommitUnuploadedNewAttempt(t *testin
 	// Step 4: Verify B cannot register before uploading Manifest B!
 	regBeforeBody, _ := json.Marshal(map[string]any{
 		"action":          "register_chunks",
+		"attempt_id":      openB.AttemptID,
 		"manifest_sha256": expA.ManifestSHA256,
 		"page":            0,
 		"total_chunks":    0,
@@ -3505,6 +3382,7 @@ func TestSnapshotZeroChunkStaleAttemptCannotCommitUnuploadedNewAttempt(t *testin
 	// Wrong digest registration must be rejected with 409 manifest_digest_mismatch.
 	wrongBody, _ := json.Marshal(map[string]any{
 		"action":          "register_chunks",
+		"attempt_id":      openB.AttemptID,
 		"manifest_sha256": expA.ManifestSHA256,
 		"page":            0,
 		"total_chunks":    0,
@@ -3523,6 +3401,7 @@ func TestSnapshotZeroChunkStaleAttemptCannotCommitUnuploadedNewAttempt(t *testin
 	// Register B's real Manifest B on B's STILL-ALIVE session (proving A's stale heartbeat did NOT revoke B's session!).
 	regBBody, _ := json.Marshal(map[string]any{
 		"action":          "register_chunks",
+		"attempt_id":      openB.AttemptID,
 		"manifest_sha256": expB.ManifestSHA256,
 		"page":            0,
 		"total_chunks":    0,
@@ -3537,21 +3416,13 @@ func TestSnapshotZeroChunkStaleAttemptCannotCommitUnuploadedNewAttempt(t *testin
 	if respRegB.StatusCode != http.StatusOK {
 		t.Fatalf("Attempt B register_chunks failed (was B's session revoked?): status=%d", respRegB.StatusCode)
 	}
-	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: resp.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-zr1"},
-			Snapshot: &protocol.SnapshotOperationResult{
-				SnapshotID:      resp.SnapshotID,
-				ManifestSHA256:  expB.ManifestSHA256,
-				PlainTreeSHA256: expB.PlainTreeSHA256,
-				LogicalBytes:    0,
-				StoredBytes:     0,
-			},
-		}},
+	mustCommitAttemptViaNode(t, f, nodeClient, resp.Operation.ID, openB, &protocol.SnapshotOperationResult{
+		SnapshotID:      resp.SnapshotID,
+		ManifestSHA256:  expB.ManifestSHA256,
+		PlainTreeSHA256: expB.PlainTreeSHA256,
+		LogicalBytes:    0,
+		StoredBytes:     0,
 	})
-	decode[map[string]bool](t, st, raw, 200)
 
 	// Step 6: Restart control plane and restore B!
 	f.http.Close()
@@ -3720,15 +3591,7 @@ func TestSnapshotRestoreTimeoutPollVsGCMatrix(t *testing.T) {
 				t.Fatalf("open s1 failed: %d %s", stO, string(rawO))
 			}
 			s1Res := stageManifestViaNode(t, f, nodeClient, s1.Operation.ID, open1, 0, nil)
-			st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-				Results: []protocol.OperationResult{{
-					OperationID: s1.Operation.ID,
-					State:       "succeeded",
-					Runtime:     protocol.RuntimeState{ID: srcOp.SandboxID, State: "running", Ready: true, BootID: "boot-ms1"},
-					Snapshot:    s1Res,
-				}},
-			})
-			decode[map[string]bool](t, st, raw, 200)
+			mustCommitAttemptViaNode(t, f, nodeClient, s1.Operation.ID, open1, s1Res)
 
 			// Default-sizing restore takes slot 2/2.
 			rSpec := spec(n.ID, "m-restore")
@@ -3881,15 +3744,7 @@ func TestSnapshotLateRestoreSuccessHeartbeatRejectedBeforeGC(t *testing.T) {
 		t.Fatalf("open s1 failed: %d %s", stO, string(rawO))
 	}
 	s1Res := stageManifestViaNode(t, f, nodeClient, s1.Operation.ID, open1, 0, nil)
-	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: s1.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: srcOp.SandboxID, State: "running", Ready: true, BootID: "boot-lr1"},
-			Snapshot:    s1Res,
-		}},
-	})
-	decode[map[string]bool](t, st, raw, 200)
+	mustCommitAttemptViaNode(t, f, nodeClient, s1.Operation.ID, open1, s1Res)
 
 	// (a) Before deadline: normal restore succeeds & writes restore-confirmed.
 	rOkSpec := spec(n.ID, "r-ok")
@@ -4057,11 +3912,11 @@ func TestSnapshotLockWaitCrossingDeadlineAndHardDeadlineAnd6thOpen(t *testing.T)
 	bodies := [][]byte{
 		func() []byte { b, _ := json.Marshal(map[string]any{"action": "open"}); return b }(),
 		func() []byte {
-			b, _ := json.Marshal(map[string]any{"action": "presign", "presign": []map[string]any{{"chunk_key": prefix + strings.Repeat("1", 64), "size_bytes": 64}}})
+			b, _ := json.Marshal(map[string]any{"action": "presign", "attempt_id": openL.AttemptID, "presign": []map[string]any{{"chunk_key": prefix + strings.Repeat("1", 64), "size_bytes": 64}}})
 			return b
 		}(),
 		func() []byte {
-			b, _ := json.Marshal(map[string]any{"action": "register_chunks", "manifest_sha256": manSHA, "page": 0, "total_chunks": 0, "chunks": []protocol.SnapshotChunkRef{}})
+			b, _ := json.Marshal(map[string]any{"action": "register_chunks", "attempt_id": openL.AttemptID, "manifest_sha256": manSHA, "page": 0, "total_chunks": 0, "chunks": []protocol.SnapshotChunkRef{}})
 			return b
 		}(),
 	}
@@ -4115,15 +3970,7 @@ func TestSnapshotLockWaitCrossingDeadlineAndHardDeadlineAnd6thOpen(t *testing.T)
 	}
 	srcChunks := []protocol.SnapshotChunkRef{{ChunkKey: prefix + dSrc, CipherSHA256: dSrc, PlainSHA256: strings.Repeat("6", 64), SizeBytes: 64}}
 	srcRes := stageManifestViaNode(t, f, nodeClient, sSrc.Operation.ID, openSrc, -1, srcChunks)
-	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: sSrc.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-lb1"},
-			Snapshot:    srcRes,
-		}},
-	})
-	decode[map[string]bool](t, st, raw, 200)
+	mustCommitAttemptViaNode(t, f, nodeClient, sSrc.Operation.ID, openSrc, srcRes)
 	rLockSpec := spec(n.ID, "r-lock-wait")
 	rLockSpec.FromSnapshotID = sSrc.SnapshotID
 	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes", "r-lock-wait-1", rLockSpec)
@@ -4281,15 +4128,7 @@ func TestSnapshotGCMissingManifestKeyVsDBError(t *testing.T) {
 		t.Fatalf("open sReady failed: %d %s", stO, string(rawO))
 	}
 	readyRes := stageManifestViaNode(t, f, nodeClient, sReady.Operation.ID, openR, 0, nil)
-	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: sReady.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-gmk"},
-			Snapshot:    readyRes,
-		}},
-	})
-	decode[map[string]bool](t, st, raw, 200)
+	mustCommitAttemptViaNode(t, f, nodeClient, sReady.Operation.ID, openR, readyRes)
 	st, raw = f.request(f.client, f.alice, "DELETE", "/v1/snapshots/"+sReady.SnapshotID, "", nil)
 	decode[protocol.Snapshot](t, st, raw, 200)
 	// Remove kindSnapshotManifestKey row to simulate missing mapping on a committed snapshot.
@@ -4316,15 +4155,7 @@ func TestSnapshotGCMissingManifestKeyVsDBError(t *testing.T) {
 		t.Fatalf("open sLiveMiss: %d %s", stOL, string(rawOL))
 	}
 	lmRes := stageManifestViaNode(t, f, nodeClient, sLiveMiss.Operation.ID, openLM, 0, nil)
-	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: sLiveMiss.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-gmk"},
-			Snapshot:    lmRes,
-		}},
-	})
-	decode[map[string]bool](t, st, raw, 200)
+	mustCommitAttemptViaNode(t, f, nodeClient, sLiveMiss.Operation.ID, openLM, lmRes)
 
 	// Create normal committed snapshot sNormalDel and a source snapshot sPinSrc for expired restore.
 	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+box.SandboxID+"/snapshots", "gc-normal-del-1", protocol.SnapshotCreateRequest{Name: "normal-del"})
@@ -4334,15 +4165,7 @@ func TestSnapshotGCMissingManifestKeyVsDBError(t *testing.T) {
 		t.Fatalf("open sNormalDel: %d %s", stON, string(rawON))
 	}
 	ndRes := stageManifestViaNode(t, f, nodeClient, sNormalDel.Operation.ID, openND, 0, nil)
-	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: sNormalDel.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-gmk"},
-			Snapshot:    ndRes,
-		}},
-	})
-	decode[map[string]bool](t, st, raw, 200)
+	mustCommitAttemptViaNode(t, f, nodeClient, sNormalDel.Operation.ID, openND, ndRes)
 	normalManifestPath := filepath.Join(f.cfg.SnapshotStoreLocalDir, filepath.FromSlash(openND.ManifestKey))
 	st, raw = f.request(f.client, f.alice, "DELETE", "/v1/snapshots/"+sNormalDel.SnapshotID, "", nil)
 	decode[protocol.Snapshot](t, st, raw, 200)
@@ -4360,6 +4183,7 @@ func TestSnapshotGCMissingManifestKeyVsDBError(t *testing.T) {
 	_ = os.MkdirAll(filepath.Dir(orphanPath), 0700)
 	_ = os.WriteFile(orphanPath, []byte("unrelated-orphan-candidate"), 0600)
 	lmStaleKey, _ := mgr.manifestAttemptObjectKey("poc", sLiveMiss.SnapshotID, protocol.NewID("att"))
+	lmStaleKey2, _ := mgr.manifestAttemptObjectKey("poc", sLiveMiss.SnapshotID, protocol.NewID("att"))
 
 	f.s.mu.Lock()
 	if err := f.s.tx(func(tx *storeTx) error {
@@ -4367,22 +4191,24 @@ func TestSnapshotGCMissingManifestKeyVsDBError(t *testing.T) {
 		if _, err := tx.Exec(sqlDeleteObjectByKey, kindSnapshotManifestKey, sLiveMiss.SnapshotID); err != nil {
 			return err
 		}
-		lmCandID := candidateKey("op-stale-lm", "att-stale-lm", lmStaleKey)
-		if err := put(tx, kindSnapshotCandidate, lmCandID, candidateObject{
-			ID:            lmCandID,
-			OperationID:   "op-stale-lm",
-			AttemptID:     "att-stale-lm",
-			SnapshotID:    sLiveMiss.SnapshotID,
-			Project:       "poc",
-			Owner:         "alice",
-			ObjectKey:     lmStaleKey,
-			IsChunk:       false,
-			URLExpiresMS:  nowMS - 120_000,
-			DeleteAfterMS: nowMS - 60_000,
-			Superseded:    true,
-			CreatedAtMS:   nowMS - 180_000,
-		}); err != nil {
-			return err
+		for i, lk := range []string{lmStaleKey, lmStaleKey2} {
+			lmCandID := candidateKey(fmt.Sprintf("op-stale-lm-%d", i), fmt.Sprintf("att-stale-lm-%d", i), lk)
+			if err := put(tx, kindSnapshotCandidate, lmCandID, candidateObject{
+				ID:            lmCandID,
+				OperationID:   fmt.Sprintf("op-stale-lm-%d", i),
+				AttemptID:     fmt.Sprintf("att-stale-lm-%d", i),
+				SnapshotID:    sLiveMiss.SnapshotID,
+				Project:       "poc",
+				Owner:         "alice",
+				ObjectKey:     lk,
+				IsChunk:       false,
+				URLExpiresMS:  nowMS - 120_000,
+				DeleteAfterMS: nowMS - 60_000,
+				Superseded:    true,
+				CreatedAtMS:   nowMS - 180_000,
+			}); err != nil {
+				return err
+			}
 		}
 		oCandID := candidateKey("op-orphan-unrelated", "att-orphan", orphanKey)
 		if err := put(tx, kindSnapshotCandidate, oCandID, candidateObject{
@@ -4432,6 +4258,13 @@ func TestSnapshotGCMissingManifestKeyVsDBError(t *testing.T) {
 	if err1 == nil || !errors.Is(err1, errSnapshotManifestKeyNotFound) {
 		t.Fatalf("tick 1 expected non-fatal errSnapshotManifestKeyNotFound, got %v", err1)
 	}
+	// P2-3: Multiple candidates on the SAME snapshot sLiveMiss MUST record ONLY 1 failure count!
+	mgr.gcStateMu.Lock()
+	lmFailCnt := mgr.gcBackoff["manifest-key:"+sLiveMiss.SnapshotID].failures
+	mgr.gcStateMu.Unlock()
+	if lmFailCnt != 1 {
+		t.Fatalf("P2-3: expected deduplicated failure count=1 for 2 candidates on sLiveMiss, got %d", lmFailCnt)
+	}
 	var reasonB string
 	if err := f.s.store.db.QueryRow("SELECT reason FROM snapshots WHERE snapshot_id=$1", sReady.SnapshotID).Scan(&reasonB); err != nil {
 		t.Fatal(err)
@@ -4476,6 +4309,41 @@ func TestSnapshotGCMissingManifestKeyVsDBError(t *testing.T) {
 		t.Fatalf("tick after backoff expiry should re-report errSnapshotManifestKeyNotFound, got %v", err4)
 	}
 
+	// P2-3: Repair manifest-key mappings for sReady and sLiveMiss, advance past backoff,
+	// verify sReady is physically deleted & gc_complete AND dedicated manifest-key backoff entries are removed!
+	sReadyManifestPath := filepath.Join(f.cfg.SnapshotStoreLocalDir, filepath.FromSlash(openR.ManifestKey))
+	f.s.mu.Lock()
+	if err := f.s.tx(func(tx *storeTx) error {
+		if err := put(tx, kindSnapshotManifestKey, sReady.SnapshotID, openR.ManifestKey); err != nil {
+			return err
+		}
+		return put(tx, kindSnapshotManifestKey, sLiveMiss.SnapshotID, openLM.ManifestKey)
+	}); err != nil {
+		f.s.mu.Unlock()
+		t.Fatal(err)
+	}
+	f.s.mu.Unlock()
+	nowMu.Lock()
+	now = now.Add(5 * time.Minute)
+	nowMu.Unlock()
+	if err := mgr.runGCOnce(context.Background()); err != nil {
+		t.Fatalf("GC after repairing manifest-key mappings should succeed cleanly, got %v", err)
+	}
+	if _, err := os.Stat(sReadyManifestPath); !os.IsNotExist(err) {
+		t.Fatalf("repaired sReady manifest object was not physically deleted: %v", err)
+	}
+	var repairedReason string
+	if err := f.s.store.db.QueryRow("SELECT reason FROM snapshots WHERE snapshot_id=$1", sReady.SnapshotID).Scan(&repairedReason); err != nil || repairedReason != "gc_complete" {
+		t.Fatalf("repaired sReady reason=%q err=%v want gc_complete", repairedReason, err)
+	}
+	mgr.gcStateMu.Lock()
+	_, hasReadyBK := mgr.gcBackoff["manifest-key:"+sReady.SnapshotID]
+	_, hasLiveBK := mgr.gcBackoff["manifest-key:"+sLiveMiss.SnapshotID]
+	mgr.gcStateMu.Unlock()
+	if hasReadyBK || hasLiveBK {
+		t.Fatalf("P2-3: manifest-key backoff entries leaked after repair: ready=%v live=%v", hasReadyBK, hasLiveBK)
+	}
+
 	// (c) Real non-ErrNoRows DB error (corrupt JSON in kindSnapshotManifestKey) MUST still abort & roll back Phase 1!
 	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+box.SandboxID+"/snapshots", "gc-corrupt-db-1", protocol.SnapshotCreateRequest{Name: "corrupt-db"})
 	sCorrupt := decode[snapshotCreateResponse](t, st, raw, 202)
@@ -4484,15 +4352,7 @@ func TestSnapshotGCMissingManifestKeyVsDBError(t *testing.T) {
 		t.Fatalf("open sCorrupt: %d %s", stOC, string(rawOC))
 	}
 	cRes := stageManifestViaNode(t, f, nodeClient, sCorrupt.Operation.ID, openC, 0, nil)
-	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: sCorrupt.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-gmk"},
-			Snapshot:    cRes,
-		}},
-	})
-	decode[map[string]bool](t, st, raw, 200)
+	mustCommitAttemptViaNode(t, f, nodeClient, sCorrupt.Operation.ID, openC, cRes)
 	st, raw = f.request(f.client, f.alice, "DELETE", "/v1/snapshots/"+sCorrupt.SnapshotID, "", nil)
 	decode[protocol.Snapshot](t, st, raw, 200)
 
@@ -4555,17 +4415,9 @@ func TestSnapshotManifestParsingAndInlineChunkConsistencyRejections(t *testing.T
 		t.Fatalf("presign Y: %d %s", psSt, string(psRaw))
 	}
 	refRes := stageManifestViaNode(t, f, nodeClient, sRef.Operation.ID, openRef, 64, []protocol.SnapshotChunkRef{chunkY})
-	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: sRef.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-p11"},
-			Snapshot:    refRes,
-		}},
-	})
-	decode[map[string]bool](t, st, raw, 200)
+	mustCommitAttemptViaNode(t, f, nodeClient, sRef.Operation.ID, openRef, refRes)
 
-	// Case 1: Empty 0-chunk tree + inline chunk Y attached in heartbeat -> MUST fail (never ready)!
+	// Case 1: Empty 0-chunk tree + inline chunk Y attached in commit -> MUST fail (never ready)!
 	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+box.SandboxID+"/snapshots", "p11-case1", protocol.SnapshotCreateRequest{Name: "empty-inline"})
 	s1 := decode[snapshotCreateResponse](t, st, raw, 202)
 	_, open1, _, _ := openAttemptViaNode(t, f, nodeClient, s1.Operation.ID)
@@ -4574,15 +4426,7 @@ func TestSnapshotManifestParsingAndInlineChunkConsistencyRejections(t *testing.T
 	bad1.StoredBytes = chunkY.SizeBytes
 	bad1.ChunkCount = 1
 	bad1.Chunks = []protocol.SnapshotChunkRef{chunkY}
-	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: s1.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-p11"},
-			Snapshot:    &bad1,
-		}},
-	})
-	decode[map[string]bool](t, st, raw, 200)
+	mustCommitAttemptViaNode(t, f, nodeClient, s1.Operation.ID, open1, &bad1)
 	st, raw = f.request(f.client, f.alice, "GET", "/v1/snapshots/"+s1.SnapshotID, "", nil)
 	if got := decode[protocol.Snapshot](t, st, raw, 200); got.State != protocol.SnapshotStateFailed {
 		t.Fatalf("case 1 (empty + inline chunk) became %s want failed", got.State)
@@ -4600,15 +4444,7 @@ func TestSnapshotManifestParsingAndInlineChunkConsistencyRejections(t *testing.T
 	subRes := stageManifestViaNode(t, f, nodeClient, s2.Operation.ID, open2, 64, []protocol.SnapshotChunkRef{chunkX})
 	bad2 := *subRes
 	bad2.Chunks = []protocol.SnapshotChunkRef{chunkY} // equal length 1, equal StoredBytes 64, active ref Y!
-	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: s2.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-p11"},
-			Snapshot:    &bad2,
-		}},
-	})
-	decode[map[string]bool](t, st, raw, 200)
+	mustCommitAttemptViaNode(t, f, nodeClient, s2.Operation.ID, open2, &bad2)
 	st, raw = f.request(f.client, f.alice, "GET", "/v1/snapshots/"+s2.SnapshotID, "", nil)
 	if got := decode[protocol.Snapshot](t, st, raw, 200); got.State != protocol.SnapshotStateFailed || got.Reason != "manifest_chunk_list_mismatch" {
 		t.Fatalf("case 2 (X->Y substitution) got state=%s reason=%q want failed/manifest_chunk_list_mismatch", got.State, got.Reason)
@@ -4635,6 +4471,7 @@ func TestSnapshotManifestParsingAndInlineChunkConsistencyRejections(t *testing.T
 	// Register ONLY page 0 with [c1] (omitting page 1 [c2])!
 	if stReg, rawReg, _ := sessionCallViaNode(t, f, nodeClient, s3.Operation.ID, map[string]any{
 		"action":          "register_chunks",
+		"attempt_id":      open3.AttemptID,
 		"manifest_sha256": res3.ManifestSHA256,
 		"page":            0,
 		"total_chunks":    2,
@@ -4642,15 +4479,7 @@ func TestSnapshotManifestParsingAndInlineChunkConsistencyRejections(t *testing.T
 	}); stReg != 200 {
 		t.Fatalf("register page 0 failed: %d %s", stReg, string(rawReg))
 	}
-	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: s3.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-p11"},
-			Snapshot:    res3, // inline supplies BOTH [c1, c2] while page 1 is missing!
-		}},
-	})
-	decode[map[string]bool](t, st, raw, 200)
+	mustCommitAttemptViaNode(t, f, nodeClient, s3.Operation.ID, open3, res3)
 	st, raw = f.request(f.client, f.alice, "GET", "/v1/snapshots/"+s3.SnapshotID, "", nil)
 	if got := decode[protocol.Snapshot](t, st, raw, 200); got.State != protocol.SnapshotStateFailed || got.Reason != "incomplete_staged_chunks" {
 		t.Fatalf("case 3 (missing page + inline) got state=%s reason=%q want failed/incomplete_staged_chunks", got.State, got.Reason)
@@ -4668,6 +4497,7 @@ func TestSnapshotManifestParsingAndInlineChunkConsistencyRejections(t *testing.T
 	bogusSHA := hex.EncodeToString(bogusSum[:])
 	stReg4, rawReg4, _ := sessionCallViaNode(t, f, nodeClient, s4.Operation.ID, map[string]any{
 		"action":          "register_chunks",
+		"attempt_id":      open4.AttemptID,
 		"manifest_sha256": bogusSHA,
 		"page":            0,
 		"total_chunks":    0,
@@ -4676,21 +4506,13 @@ func TestSnapshotManifestParsingAndInlineChunkConsistencyRejections(t *testing.T
 	if stReg4 != http.StatusConflict || !strings.Contains(string(rawReg4), "manifest_invalid") {
 		t.Fatalf("case 4 expected 409 manifest_invalid, got %d %s", stReg4, string(rawReg4))
 	}
-	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: s4.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-p11"},
-			Snapshot: &protocol.SnapshotOperationResult{
-				SnapshotID:      s4.SnapshotID,
-				ManifestSHA256:  bogusSHA,
-				PlainTreeSHA256: strings.Repeat("f", 64),
-				LogicalBytes:    0,
-				StoredBytes:     0,
-			},
-		}},
+	mustCommitAttemptViaNode(t, f, nodeClient, s4.Operation.ID, open4, &protocol.SnapshotOperationResult{
+		SnapshotID:      s4.SnapshotID,
+		ManifestSHA256:  bogusSHA,
+		PlainTreeSHA256: strings.Repeat("f", 64),
+		LogicalBytes:    0,
+		StoredBytes:     0,
 	})
-	decode[map[string]bool](t, st, raw, 200)
 	st, raw = f.request(f.client, f.alice, "GET", "/v1/snapshots/"+s4.SnapshotID, "", nil)
 	if got := decode[protocol.Snapshot](t, st, raw, 200); got.State != protocol.SnapshotStateFailed || got.Reason != "manifest_unavailable" {
 		t.Fatalf("case 4 (invalid JSON manifest) got state=%s reason=%q want failed/manifest_unavailable", got.State, got.Reason)
@@ -4723,15 +4545,7 @@ func TestSnapshotStaleAttemptFailureDoesNotKillActiveRetry(t *testing.T) {
 	sParent := decode[snapshotCreateResponse](t, st, raw, 202)
 	_, openP, _, _ := openAttemptViaNode(t, f, nodeClient, sParent.Operation.ID)
 	pRes := stageManifestViaNode(t, f, nodeClient, sParent.Operation.ID, openP, 0, nil)
-	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: sParent.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-p12"},
-			Snapshot:    pRes,
-		}},
-	})
-	decode[map[string]bool](t, st, raw, 200)
+	mustCommitAttemptViaNode(t, f, nodeClient, sParent.Operation.ID, openP, pRes)
 
 	// (a) Create incremental child snapshot sChild pinning sParent.
 	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+box.SandboxID+"/snapshots", "p12-child-1", protocol.SnapshotCreateRequest{
@@ -4770,6 +4584,7 @@ func TestSnapshotStaleAttemptFailureDoesNotKillActiveRetry(t *testing.T) {
 	go func() {
 		body, _ := json.Marshal(map[string]any{
 			"action":          "register_chunks",
+			"attempt_id":      openA.AttemptID,
 			"manifest_sha256": resA.ManifestSHA256,
 			"page":            0,
 			"total_chunks":    0,
@@ -4800,8 +4615,9 @@ func TestSnapshotStaleAttemptFailureDoesNotKillActiveRetry(t *testing.T) {
 	dB := strings.Repeat("5", 64)
 	chunkB := protocol.SnapshotChunkRef{ChunkKey: prefix + dB, CipherSHA256: dB, PlainSHA256: strings.Repeat("6", 64), SizeBytes: 128}
 	psBody, _ := json.Marshal(map[string]any{
-		"action":  "presign",
-		"presign": []map[string]any{{"chunk_key": chunkB.ChunkKey, "size_bytes": 128}},
+		"action":     "presign",
+		"attempt_id": openB.AttemptID,
+		"presign":    []map[string]any{{"chunk_key": chunkB.ChunkKey, "size_bytes": 128}},
 	})
 	reqPSB, _ := http.NewRequest(http.MethodPut, sessURLB, bytes.NewReader(psBody))
 	reqPSB.Header.Set("Content-Type", "application/json")
@@ -4818,6 +4634,7 @@ func TestSnapshotStaleAttemptFailureDoesNotKillActiveRetry(t *testing.T) {
 	_ = os.WriteFile(pathB, manBBytes, 0600)
 	regBBody, _ := json.Marshal(map[string]any{
 		"action":          "register_chunks",
+		"attempt_id":      openB.AttemptID,
 		"manifest_sha256": resB.ManifestSHA256,
 		"page":            0,
 		"total_chunks":    1,
@@ -4839,8 +4656,8 @@ func TestSnapshotStaleAttemptFailureDoesNotKillActiveRetry(t *testing.T) {
 	}
 	mgr.store = origStore
 
-	// Stale Attempt A calling {"action":"fail"} MUST also be rejected with 409 snapshot_attempt_superseded!
-	failABody, _ := json.Marshal(map[string]any{"action": "fail", "reason": "StaleA"})
+	// Stale Attempt A calling {"action":"fail","attempt_id":openA.AttemptID} MUST also be rejected with 409 snapshot_attempt_superseded!
+	failABody, _ := json.Marshal(map[string]any{"action": "fail", "attempt_id": openA.AttemptID, "reason": "StaleA"})
 	reqFailA, _ := http.NewRequest(http.MethodPut, sessURLA, bytes.NewReader(failABody))
 	reqFailA.Header.Set("Content-Type", "application/json")
 	respFailA, err := nodeClient.Do(reqFailA)
@@ -4896,35 +4713,27 @@ func TestSnapshotStaleAttemptFailureDoesNotKillActiveRetry(t *testing.T) {
 		t.Fatalf("parent export pin lost after stale A failed heartbeat: DELETE returned %d want 409", stDel)
 	}
 
-	// Attempt B now succeeds -> sChild becomes READY and export pin releases!
-	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: sChild.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-p12"},
-			Snapshot:    resB,
-		}},
-	})
-	decode[map[string]bool](t, st, raw, 200)
+	// Attempt B now commits via attempt-attributed commit -> sChild becomes READY and export pin releases!
+	mustCommitAttemptViaNode(t, f, nodeClient, sChild.Operation.ID, openB, resB)
 	st, raw = f.request(f.client, f.alice, "GET", "/v1/snapshots/"+sChild.SnapshotID, "", nil)
 	if got := decode[protocol.Snapshot](t, st, raw, 200); got.State != protocol.SnapshotStateReady || got.ChunkCount != 1 {
 		t.Fatalf("expected B to commit ready with 1 chunk, got %+v", got)
 	}
 
-	// (b) Active Attempt B self-reporting failure via {"action":"fail"} + heartbeat cleans up ONCE!
+	// (b) Active Attempt B self-settling failure via {"action":"fail","attempt_id":openFailB.AttemptID} cleans up ONCE!
 	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+box.SandboxID+"/snapshots", "p12-self-fail-1", protocol.SnapshotCreateRequest{
 		Name:             "self-fail",
 		ParentSnapshotID: sParent.SnapshotID,
 	})
 	sFailB := decode[snapshotCreateResponse](t, st, raw, 202)
-	_, _, _, _ = openAttemptViaNode(t, f, nodeClient, sFailB.Operation.ID)          // A
-	_, _, _, sessFailB := openAttemptViaNode(t, f, nodeClient, sFailB.Operation.ID) // B
-	failBBody, _ := json.Marshal(map[string]any{"action": "fail", "reason": "DiskFull"})
+	_, _, _, _ = openAttemptViaNode(t, f, nodeClient, sFailB.Operation.ID)                  // A
+	_, openFailB, _, sessFailB := openAttemptViaNode(t, f, nodeClient, sFailB.Operation.ID) // B
+	failBBody, _ := json.Marshal(map[string]any{"action": "fail", "attempt_id": openFailB.AttemptID, "reason": "DiskFull"})
 	reqFailB, _ := http.NewRequest(http.MethodPut, sessFailB, bytes.NewReader(failBBody))
 	reqFailB.Header.Set("Content-Type", "application/json")
 	respFailB, err := nodeClient.Do(reqFailB)
 	if err != nil || respFailB.StatusCode != 200 {
-		t.Fatalf("active B fail registration failed: err=%v resp=%v", err, respFailB)
+		t.Fatalf("active B fail settlement failed: err=%v resp=%v", err, respFailB)
 	}
 	_ = respFailB.Body.Close()
 
@@ -4990,6 +4799,7 @@ func TestSnapshotRegisterChunksCorruptMetaAndReadFailure(t *testing.T) {
 
 	stCorrupt, _, _ := sessionCallViaNode(t, f, nodeClient, s1.Operation.ID, map[string]any{
 		"action":          "register_chunks",
+		"attempt_id":      open1.AttemptID,
 		"manifest_sha256": res1.ManifestSHA256,
 		"page":            0,
 		"total_chunks":    0,
@@ -5033,6 +4843,7 @@ func TestSnapshotRegisterChunksCorruptMetaAndReadFailure(t *testing.T) {
 	}
 	stReadErr, rawReadErr, _ := sessionCallViaNode(t, f, nodeClient, s2.Operation.ID, map[string]any{
 		"action":          "register_chunks",
+		"attempt_id":      open2.AttemptID,
 		"manifest_sha256": res2.ManifestSHA256,
 		"page":            0,
 		"total_chunks":    0,
@@ -5146,16 +4957,20 @@ func TestSnapshotFinalQuotaUsesSingleTransactionTimestamp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	snapT, foundT, err := getSnapshotByID(f.s.store.db, sTarget.SnapshotID)
+	if err != nil || !foundT {
+		t.Fatalf("load snapT: found=%v err=%v", foundT, err)
+	}
+	attT, err := get[snapshotOpAttempt](f.s.store.db, kindSnapshotOpAttempt, sTarget.Operation.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	f.s.mu.Lock()
 	var gotState, gotReason string
-	var gotIgnored bool
 	txErr := f.s.tx(func(tx *storeTx) error {
+		nowSample := f.s.now().UTC()
 		var rerr error
-		gotState, gotReason, gotIgnored, rerr = mgr.ResolveSnapshotResult(tx, b1, qopT.Operation, protocol.OperationResult{
-			OperationID: sTarget.Operation.ID,
-			State:       "succeeded",
-			Snapshot:    resT,
-		})
+		gotState, gotReason, rerr = mgr.commitSnapshotAttemptTx(tx, b1, &qopT, snapT, attT, openT.AttemptID, *resT, nowSample)
 		return rerr
 	})
 	f.s.mu.Unlock()
@@ -5165,8 +4980,8 @@ func TestSnapshotFinalQuotaUsesSingleTransactionTimestamp(t *testing.T) {
 	if txErr != nil {
 		t.Fatal(txErr)
 	}
-	if gotState != "failed" || gotReason != "snapshot_quota_exceeded" || gotIgnored {
-		t.Fatalf("expected single-sample quota rejection failed/snapshot_quota_exceeded, got state=%q reason=%q ignored=%v", gotState, gotReason, gotIgnored)
+	if gotState != "failed" || gotReason != "snapshot_quota_exceeded" {
+		t.Fatalf("expected single-sample quota rejection failed/snapshot_quota_exceeded, got state=%q reason=%q", gotState, gotReason)
 	}
 
 	// (b) Anomalous missing snapshotOpAttempt on restore report fails closed (no restore-confirmed)!
@@ -5183,15 +4998,7 @@ func TestSnapshotFinalQuotaUsesSingleTransactionTimestamp(t *testing.T) {
 	sEmpty := decode[snapshotCreateResponse](t, st, raw, 202)
 	_, openE, _, _ := openAttemptViaNode(t, f, nodeClient, sEmpty.Operation.ID)
 	resE := stageManifestViaNode(t, f, nodeClient, sEmpty.Operation.ID, openE, 0, nil)
-	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
-		Results: []protocol.OperationResult{{
-			OperationID: sEmpty.Operation.ID,
-			State:       "succeeded",
-			Runtime:     protocol.RuntimeState{ID: box3.SandboxID, State: "running", Ready: true, BootID: "boot-" + box3.SandboxID},
-			Snapshot:    resE,
-		}},
-	})
-	decode[map[string]bool](t, st, raw, 200)
+	mustCommitAttemptViaNode(t, f, nodeClient, sEmpty.Operation.ID, openE, resE)
 
 	rMissSpec := spec(n.ID, "r-missing-att")
 	rMissSpec.FromSnapshotID = sEmpty.SnapshotID
@@ -5223,5 +5030,444 @@ func TestSnapshotFinalQuotaUsesSingleTransactionTimestamp(t *testing.T) {
 	st, raw = f.request(f.client, f.alice, "GET", "/v1/operations/"+rMissOp.ID, "", nil)
 	if opAfter := decode[protocol.Operation](t, st, raw, 200); opAfter.State != "failed" {
 		t.Fatalf("expected missing restore attempt op failed, got %+v", opAfter)
+	}
+}
+
+func TestSnapshotManifestIdentityFieldsAndSwappedPagesRejected(t *testing.T) {
+	// P1-1:
+	// (a) Four single-field identity mismatch empty-tree negative cases (OrgID, Owner,
+	//     SourceSandboxID, Arch) MUST be rejected by register_chunks (409 manifest_invalid)
+	//     via shared snapshot.ValidateManifestIdentity, MUST NOT write ManifestVerified,
+	//     and subsequent commit/heartbeat MUST NOT publish ready!
+	// (b) Swapped chunk page order WITHOUT inline res.Chunks (page 0=[c2], page 1=[c1]
+	//     while manifest declares [c1, c2]) MUST fail with manifest_chunk_list_mismatch!
+	f, mgr := newSnapshotFixture(t, "operator", 20, 20)
+	n, nodeClient := f.readyNode()
+	box := f.create(n, "id-check-box", f.alice, "id-check-box-1")
+	st, raw := f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
+		Results: []protocol.OperationResult{{
+			OperationID: box.ID,
+			State:       "succeeded",
+			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-idc"},
+		}},
+	})
+	decode[map[string]bool](t, st, raw, 200)
+	prefix, _ := mgr.chunkKeyPrefix("poc")
+
+	mismatchFields := []struct {
+		name   string
+		mutate func(*protocol.SnapshotManifest)
+	}{
+		{"wrong_org_id", func(m *protocol.SnapshotManifest) { m.OrgID = "org-other" }},
+		{"wrong_owner", func(m *protocol.SnapshotManifest) { m.Owner = "mallory" }},
+		{"wrong_source_sandbox", func(m *protocol.SnapshotManifest) { m.SourceSandboxID = "sbx-other" }},
+		{"wrong_arch", func(m *protocol.SnapshotManifest) {
+			if m.Arch == "arm64" {
+				m.Arch = "amd64"
+			} else {
+				m.Arch = "arm64"
+			}
+		}},
+	}
+
+	for _, tc := range mismatchFields {
+		t.Run(tc.name, func(t *testing.T) {
+			st, raw := f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+box.SandboxID+"/snapshots", "idem-"+tc.name, protocol.SnapshotCreateRequest{Name: tc.name})
+			sResp := decode[snapshotCreateResponse](t, st, raw, 202)
+			stO, openInfo, rawO, _ := openAttemptViaNode(t, f, nodeClient, sResp.Operation.ID)
+			if stO != 200 {
+				t.Fatalf("open %s: %d %s", tc.name, stO, string(rawO))
+			}
+			// Start from a genuinely valid empty manifest, mutate ONLY one identity field,
+			// re-sign its canonical tree & SHA-256 so ParseVerifiedManifest passes!
+			validBytes, _ := buildValidManifestBytes(t, f, sResp.Operation.ID, 0, nil)
+			var env snapshot.ManifestEnvelope
+			if err := json.Unmarshal(validBytes, &env); err != nil {
+				t.Fatal(err)
+			}
+			tc.mutate(&env.Manifest)
+			treeSHA, err := env.Manifest.CanonicalTreeSHA256()
+			if err != nil {
+				t.Fatal(err)
+			}
+			env.Manifest.PlainTreeSHA256 = treeSHA
+			mutBytes, err := json.Marshal(env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mutSum := sha256.Sum256(mutBytes)
+			mutSHA := hex.EncodeToString(mutSum[:])
+
+			fullPath := filepath.Join(f.cfg.SnapshotStoreLocalDir, filepath.FromSlash(openInfo.ManifestKey))
+			_ = os.MkdirAll(filepath.Dir(fullPath), 0700)
+			_ = os.WriteFile(fullPath, mutBytes, 0600)
+
+			// 1. register_chunks MUST reject with 409 manifest_invalid!
+			stReg, rawReg, _ := sessionCallViaNode(t, f, nodeClient, sResp.Operation.ID, map[string]any{
+				"action":          "register_chunks",
+				"attempt_id":      openInfo.AttemptID,
+				"manifest_sha256": mutSHA,
+				"page":            0,
+				"total_chunks":    0,
+				"chunks":          []protocol.SnapshotChunkRef{},
+			})
+			if stReg != http.StatusConflict || !strings.Contains(string(rawReg), "manifest_invalid") {
+				t.Fatalf("%s: expected 409 manifest_invalid, got %d %s", tc.name, stReg, string(rawReg))
+			}
+			// 2. stagedChunkMeta MUST NOT exist (ManifestVerified never written)!
+			if _, err := get[stagedChunkMeta](f.s.store.db, kindSnapshotStagedMeta, sResp.Operation.ID); !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("%s: stagedChunkMeta wrongly persisted after identity mismatch: err=%v", tc.name, err)
+			}
+			// 3. Subsequent commit MUST fail (never ready)!
+			mustCommitAttemptViaNode(t, f, nodeClient, sResp.Operation.ID, openInfo, &protocol.SnapshotOperationResult{
+				SnapshotID:      sResp.SnapshotID,
+				ManifestSHA256:  mutSHA,
+				PlainTreeSHA256: treeSHA,
+				LogicalBytes:    0,
+				StoredBytes:     0,
+			})
+			st, raw = f.request(f.client, f.alice, "GET", "/v1/snapshots/"+sResp.SnapshotID, "", nil)
+			if got := decode[protocol.Snapshot](t, st, raw, 200); got.State != protocol.SnapshotStateFailed || got.Reason != "manifest_unavailable" {
+				t.Fatalf("%s: got state=%s reason=%q want failed/manifest_unavailable", tc.name, got.State, got.Reason)
+			}
+		})
+	}
+
+	// (b) Swapped chunk page order WITHOUT inline res.Chunks -> manifest_chunk_list_mismatch!
+	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+box.SandboxID+"/snapshots", "idem-swapped-pages", protocol.SnapshotCreateRequest{Name: "swapped-pages"})
+	sSwap := decode[snapshotCreateResponse](t, st, raw, 202)
+	_, openSwap, _, _ := openAttemptViaNode(t, f, nodeClient, sSwap.Operation.ID)
+	d1 := strings.Repeat("1", 64)
+	d2 := strings.Repeat("2", 64)
+	c1 := protocol.SnapshotChunkRef{ChunkKey: prefix + d1, CipherSHA256: d1, PlainSHA256: strings.Repeat("3", 64), SizeBytes: 64}
+	c2 := protocol.SnapshotChunkRef{ChunkKey: prefix + d2, CipherSHA256: d2, PlainSHA256: strings.Repeat("4", 64), SizeBytes: 64}
+	if psSt, _ := presignChunkViaNode(t, f, nodeClient, sSwap.Operation.ID, c1.ChunkKey, 64); psSt != 200 {
+		t.Fatalf("presign c1 failed: %d", psSt)
+	}
+	if psSt, _ := presignChunkViaNode(t, f, nodeClient, sSwap.Operation.ID, c2.ChunkKey, 64); psSt != 200 {
+		t.Fatalf("presign c2 failed: %d", psSt)
+	}
+	manBytes, resSwap := buildValidManifestBytes(t, f, sSwap.Operation.ID, 128, []protocol.SnapshotChunkRef{c1, c2})
+	fullSwap := filepath.Join(f.cfg.SnapshotStoreLocalDir, filepath.FromSlash(openSwap.ManifestKey))
+	_ = os.MkdirAll(filepath.Dir(fullSwap), 0700)
+	_ = os.WriteFile(fullSwap, manBytes, 0600)
+	// Register pages in SWAPPED order: page 0=[c2], page 1=[c1]!
+	if stR0, rawR0, _ := sessionCallViaNode(t, f, nodeClient, sSwap.Operation.ID, map[string]any{
+		"action":          "register_chunks",
+		"attempt_id":      openSwap.AttemptID,
+		"manifest_sha256": resSwap.ManifestSHA256,
+		"page":            0,
+		"total_chunks":    2,
+		"chunks":          []protocol.SnapshotChunkRef{c2},
+	}); stR0 != 200 {
+		t.Fatalf("register swapped page 0: %d %s", stR0, string(rawR0))
+	}
+	if stR1, rawR1, _ := sessionCallViaNode(t, f, nodeClient, sSwap.Operation.ID, map[string]any{
+		"action":          "register_chunks",
+		"attempt_id":      openSwap.AttemptID,
+		"manifest_sha256": resSwap.ManifestSHA256,
+		"page":            1,
+		"total_chunks":    2,
+		"chunks":          []protocol.SnapshotChunkRef{c1},
+	}); stR1 != 200 {
+		t.Fatalf("register swapped page 1: %d %s", stR1, string(rawR1))
+	}
+	// Commit with NO inline chunks (ChunkCount=0, Chunks=nil) -> MUST fail manifest_chunk_list_mismatch!
+	mustCommitAttemptViaNode(t, f, nodeClient, sSwap.Operation.ID, openSwap, &protocol.SnapshotOperationResult{
+		SnapshotID:      sSwap.SnapshotID,
+		ManifestSHA256:  resSwap.ManifestSHA256,
+		PlainTreeSHA256: resSwap.PlainTreeSHA256,
+		LogicalBytes:    resSwap.LogicalBytes,
+		StoredBytes:     resSwap.StoredBytes,
+		ChunkCount:      0,
+		Chunks:          nil,
+	})
+	st, raw = f.request(f.client, f.alice, "GET", "/v1/snapshots/"+sSwap.SnapshotID, "", nil)
+	if got := decode[protocol.Snapshot](t, st, raw, 200); got.State != protocol.SnapshotStateFailed || got.Reason != "manifest_chunk_list_mismatch" {
+		t.Fatalf("swapped pages without inline got state=%s reason=%q want failed/manifest_chunk_list_mismatch", got.State, got.Reason)
+	}
+}
+
+func TestSnapshotR6AttemptOwnershipAndIdempotentSettlement(t *testing.T) {
+	// P1-2: Cover ALL 4 critical control-plane interleavings:
+	// 1. Same valid ticket calls open A then open B -> A calls fail(attempt_id=A) -> 409 superseded,
+	//    B's session/pages/reservation/exportPin/op.UpdatedAt/audit untouched -> B commits ready;
+	// 2. Different tickets: B already settled fail(DiskFull) -> stale A fail(attempt_id=A) & stale A
+	//    heartbeat leave DiskFull & single audit untouched;
+	// 3. Identical Manifest bytes: B registers page 0 (missing page 1), stale A succeeded heartbeat
+	//    with identical ManifestSHA256 arrives -> silently ignored (zero op.UpdatedAt/audit change,
+	//    B neither killed nor published early) -> B registers page 1 & commits ready;
+	// 4. Response-lost idempotent retry on BOTH fail(attempt_id) and commit(attempt_id) -> 200 OK,
+	//    zero duplicate audit, zero op.UpdatedAt mutation!
+	f, mgr := newSnapshotFixture(t, "operator", 20, 20)
+	n, nodeClient := f.readyNode()
+	box := f.create(n, "r6-own-box", f.alice, "r6-own-box-1")
+	st, raw := f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
+		Results: []protocol.OperationResult{{
+			OperationID: box.ID,
+			State:       "succeeded",
+			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-r6"},
+		}},
+	})
+	decode[map[string]bool](t, st, raw, 200)
+	prefix, _ := mgr.chunkKeyPrefix("poc")
+
+	// Seed parent snapshot for exportPin checks.
+	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+box.SandboxID+"/snapshots", "r6-parent-1", protocol.SnapshotCreateRequest{Name: "r6-parent"})
+	sParent := decode[snapshotCreateResponse](t, st, raw, 202)
+	_, openP, _, _ := openAttemptViaNode(t, f, nodeClient, sParent.Operation.ID)
+	pRes := stageManifestViaNode(t, f, nodeClient, sParent.Operation.ID, openP, 0, nil)
+	mustCommitAttemptViaNode(t, f, nodeClient, sParent.Operation.ID, openP, pRes)
+
+	doSessionPut := func(sessURL string, body map[string]any) (int, []byte) {
+		t.Helper()
+		b, _ := json.Marshal(body)
+		req, _ := http.NewRequest(http.MethodPut, sessURL, bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := nodeClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		return resp.StatusCode, buf.Bytes()
+	}
+
+	// Case 1: SAME valid ticket opens A then opens B (NO token rebinding!).
+	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+box.SandboxID+"/snapshots", "r6-case1-same-ticket", protocol.SnapshotCreateRequest{
+		Name:             "same-ticket",
+		ParentSnapshotID: sParent.SnapshotID,
+	})
+	s1 := decode[snapshotCreateResponse](t, st, raw, 202)
+	stOA, openA, rawOA, sharedSessURL := openAttemptViaNode(t, f, nodeClient, s1.Operation.ID)
+	if stOA != 200 {
+		t.Fatalf("case 1 open A: %d %s", stOA, string(rawOA))
+	}
+	// Call open B on the EXACT SAME sharedSessURL!
+	stOB, rawOB := doSessionPut(sharedSessURL, map[string]any{"action": "open"})
+	if stOB != 200 {
+		t.Fatalf("case 1 open B on same ticket: %d %s", stOB, string(rawOB))
+	}
+	var openB openAttemptResp
+	if err := json.Unmarshal(rawOB, &openB); err != nil || openB.AttemptID == openA.AttemptID {
+		t.Fatalf("case 1 open B decode/distinct failed: err=%v openA=%s openB=%s", err, openA.AttemptID, openB.AttemptID)
+	}
+	// Presign + stage Manifest B on sharedSessURL with attempt_id=B.
+	dB := strings.Repeat("5", 64)
+	cB := protocol.SnapshotChunkRef{ChunkKey: prefix + dB, CipherSHA256: dB, PlainSHA256: strings.Repeat("6", 64), SizeBytes: 64}
+	if psSt, psRaw := doSessionPut(sharedSessURL, map[string]any{
+		"action":     "presign",
+		"attempt_id": openB.AttemptID,
+		"presign":    []map[string]any{{"chunk_key": cB.ChunkKey, "size_bytes": 64}},
+	}); psSt != 200 {
+		t.Fatalf("case 1 presign B: %d %s", psSt, string(psRaw))
+	}
+	manBBytes, resB := buildValidManifestBytes(t, f, s1.Operation.ID, 64, []protocol.SnapshotChunkRef{cB})
+	pathB := filepath.Join(f.cfg.SnapshotStoreLocalDir, filepath.FromSlash(openB.ManifestKey))
+	_ = os.MkdirAll(filepath.Dir(pathB), 0700)
+	_ = os.WriteFile(pathB, manBBytes, 0600)
+	if rSt, rRaw := doSessionPut(sharedSessURL, map[string]any{
+		"action":          "register_chunks",
+		"attempt_id":      openB.AttemptID,
+		"manifest_sha256": resB.ManifestSHA256,
+		"page":            0,
+		"total_chunks":    1,
+		"chunks":          []protocol.SnapshotChunkRef{cB},
+	}); rSt != 200 {
+		t.Fatalf("case 1 register B: %d %s", rSt, string(rRaw))
+	}
+
+	st, raw = f.request(f.client, f.alice, "GET", "/v1/operations/"+s1.Operation.ID, "", nil)
+	op1Before := decode[protocol.Operation](t, st, raw, 200)
+	var audit1Before int
+	_ = f.s.store.db.QueryRow("SELECT COUNT(*) FROM audit WHERE target=$1", s1.Operation.ID).Scan(&audit1Before)
+
+	// NOW A calls fail(attempt_id=A) on the SAME sharedSessURL -> MUST be 409 snapshot_attempt_superseded!
+	if fSt, fRaw := doSessionPut(sharedSessURL, map[string]any{
+		"action":     "fail",
+		"attempt_id": openA.AttemptID,
+		"reason":     "StaleSameTicketFail",
+	}); fSt != http.StatusConflict || !strings.Contains(string(fRaw), "snapshot_attempt_superseded") {
+		t.Fatalf("case 1 A fail on same ticket got %d %s want 409 snapshot_attempt_superseded", fSt, string(fRaw))
+	}
+	// Verify ZERO mutation to op.UpdatedAt, audit, B's staged meta, reservation, and parent exportPin!
+	st, raw = f.request(f.client, f.alice, "GET", "/v1/operations/"+s1.Operation.ID, "", nil)
+	op1Mid := decode[protocol.Operation](t, st, raw, 200)
+	if op1Mid.State != "pending" || !op1Mid.UpdatedAt.Equal(op1Before.UpdatedAt) {
+		t.Fatalf("case 1 stale A fail mutated op: before=%+v mid=%+v", op1Before, op1Mid)
+	}
+	var audit1Mid int
+	_ = f.s.store.db.QueryRow("SELECT COUNT(*) FROM audit WHERE target=$1", s1.Operation.ID).Scan(&audit1Mid)
+	if audit1Mid != audit1Before {
+		t.Fatalf("case 1 stale A fail wrote audit: before=%d mid=%d", audit1Before, audit1Mid)
+	}
+	if stDel, _ := f.request(f.client, f.alice, "DELETE", "/v1/snapshots/"+sParent.SnapshotID, "", nil); stDel != http.StatusConflict {
+		t.Fatalf("case 1 parent export pin lost: DELETE=%d want 409", stDel)
+	}
+	// B commits TWICE (testing Case 4 idempotent commit retry too!) -> 200 OK both times, 1 audit!
+	if cSt, cRaw := doSessionPut(sharedSessURL, map[string]any{"action": "commit", "attempt_id": openB.AttemptID, "snapshot": resB}); cSt != 200 {
+		t.Fatalf("case 1 commit B #1: %d %s", cSt, string(cRaw))
+	}
+	st, raw = f.request(f.client, f.alice, "GET", "/v1/operations/"+s1.Operation.ID, "", nil)
+	op1Committed := decode[protocol.Operation](t, st, raw, 200)
+	if cSt2, cRaw2 := doSessionPut(sharedSessURL, map[string]any{"action": "commit", "attempt_id": openB.AttemptID, "snapshot": resB}); cSt2 != 200 {
+		t.Fatalf("case 4 idempotent commit B #2 failed: %d %s", cSt2, string(cRaw2))
+	}
+	st, raw = f.request(f.client, f.alice, "GET", "/v1/operations/"+s1.Operation.ID, "", nil)
+	op1Retry := decode[protocol.Operation](t, st, raw, 200)
+	if op1Retry.State != "succeeded" || !op1Retry.UpdatedAt.Equal(op1Committed.UpdatedAt) {
+		t.Fatalf("case 4 commit retry mutated op: before=%+v after=%+v", op1Committed, op1Retry)
+	}
+	var succAudits int
+	_ = f.s.store.db.QueryRow("SELECT COUNT(*) FROM audit WHERE action='operation.succeeded' AND target=$1", s1.Operation.ID).Scan(&succAudits)
+	if succAudits != 1 {
+		t.Fatalf("case 4 expected exactly 1 operation.succeeded audit, got %d", succAudits)
+	}
+
+	// Case 2: Different tickets; B settles fail(DiskFull), then stale A fail(attempt_id=A) & stale A heartbeat arrive!
+	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+box.SandboxID+"/snapshots", "r6-case2-diskfull", protocol.SnapshotCreateRequest{Name: "diskfull"})
+	s2 := decode[snapshotCreateResponse](t, st, raw, 202)
+	_, open2A, _, sess2A := openAttemptViaNode(t, f, nodeClient, s2.Operation.ID)
+	_, open2B, _, sess2B := openAttemptViaNode(t, f, nodeClient, s2.Operation.ID)
+	if fSt, fRaw := doSessionPut(sess2B, map[string]any{"action": "fail", "attempt_id": open2B.AttemptID, "reason": "DiskFull"}); fSt != 200 {
+		t.Fatalf("case 2 B fail: %d %s", fSt, string(fRaw))
+	}
+	st, raw = f.request(f.client, f.alice, "GET", "/v1/operations/"+s2.Operation.ID, "", nil)
+	op2Settled := decode[protocol.Operation](t, st, raw, 200)
+	// Idempotent retry of B's own fail (Case 4 response-lost retry) -> 200 OK, zero duplicate audit!
+	if fSt2, fRaw2 := doSessionPut(sess2B, map[string]any{"action": "fail", "attempt_id": open2B.AttemptID, "reason": "DiskFull"}); fSt2 != 200 {
+		t.Fatalf("case 4 idempotent fail B retry: %d %s", fSt2, string(fRaw2))
+	}
+	// Stale A fail(attempt_id=A) -> 409 snapshot_attempt_superseded!
+	if fStA, fRawA := doSessionPut(sess2A, map[string]any{"action": "fail", "attempt_id": open2A.AttemptID, "reason": "StaleAError"}); fStA != http.StatusConflict || !strings.Contains(string(fRawA), "snapshot_attempt_superseded") {
+		t.Fatalf("case 2 stale A fail got %d %s want 409 snapshot_attempt_superseded", fStA, string(fRawA))
+	}
+	// Stale A unattributed failed heartbeat -> ignored!
+	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
+		Results: []protocol.OperationResult{{
+			OperationID: s2.Operation.ID,
+			State:       "failed",
+			Error:       "StaleAHeartbeat",
+			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-r6"},
+		}},
+	})
+	decode[map[string]bool](t, st, raw, 200)
+	st, raw = f.request(f.client, f.alice, "GET", "/v1/operations/"+s2.Operation.ID, "", nil)
+	op2After := decode[protocol.Operation](t, st, raw, 200)
+	if op2After.State != "failed" || op2After.Error != "DiskFull" || !op2After.UpdatedAt.Equal(op2Settled.UpdatedAt) {
+		t.Fatalf("case 2 DiskFull polluted by stale A: settled=%+v after=%+v", op2Settled, op2After)
+	}
+	var fail2Audits int
+	_ = f.s.store.db.QueryRow("SELECT COUNT(*) FROM audit WHERE action='operation.failed' AND target=$1", s2.Operation.ID).Scan(&fail2Audits)
+	if fail2Audits != 1 {
+		t.Fatalf("case 2 expected exactly 1 operation.failed audit, got %d", fail2Audits)
+	}
+
+	// Case 3: Identical Manifest bytes across A & B; B registers ONLY page 0 (missing page 1),
+	// stale A succeeded heartbeat (with IDENTICAL ManifestSHA256!) arrives -> MUST be silently ignored!
+	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+box.SandboxID+"/snapshots", "r6-case3-same-bytes", protocol.SnapshotCreateRequest{
+		Name:             "same-manifest-bytes",
+		ParentSnapshotID: sParent.SnapshotID,
+	})
+	s3 := decode[snapshotCreateResponse](t, st, raw, 202)
+	_, open3A, _, sess3A := openAttemptViaNode(t, f, nodeClient, s3.Operation.ID)
+	_, open3B, _, sess3B := openAttemptViaNode(t, f, nodeClient, s3.Operation.ID)
+	d31 := strings.Repeat("1", 64)
+	d32 := strings.Repeat("2", 64)
+	c31 := protocol.SnapshotChunkRef{ChunkKey: prefix + d31, CipherSHA256: d31, PlainSHA256: strings.Repeat("3", 64), SizeBytes: 64}
+	c32 := protocol.SnapshotChunkRef{ChunkKey: prefix + d32, CipherSHA256: d32, PlainSHA256: strings.Repeat("4", 64), SizeBytes: 64}
+	if psSt, psRaw := doSessionPut(sess3B, map[string]any{
+		"action":     "presign",
+		"attempt_id": open3B.AttemptID,
+		"presign":    []map[string]any{{"chunk_key": c31.ChunkKey, "size_bytes": 64}, {"chunk_key": c32.ChunkKey, "size_bytes": 64}},
+	}); psSt != 200 {
+		t.Fatalf("case 3 presign B: %d %s", psSt, string(psRaw))
+	}
+	// Write IDENTICAL manifest bytes to BOTH A and B manifest keys!
+	identicalBytes, res3 := buildValidManifestBytes(t, f, s3.Operation.ID, 128, []protocol.SnapshotChunkRef{c31, c32})
+	for _, mk := range []string{open3A.ManifestKey, open3B.ManifestKey} {
+		p := filepath.Join(f.cfg.SnapshotStoreLocalDir, filepath.FromSlash(mk))
+		_ = os.MkdirAll(filepath.Dir(p), 0700)
+		_ = os.WriteFile(p, identicalBytes, 0600)
+	}
+	// B registers ONLY page 0 ([c31]); page 1 ([c32]) is NOT registered yet!
+	if rSt, rRaw := doSessionPut(sess3B, map[string]any{
+		"action":          "register_chunks",
+		"attempt_id":      open3B.AttemptID,
+		"manifest_sha256": res3.ManifestSHA256,
+		"page":            0,
+		"total_chunks":    2,
+		"chunks":          []protocol.SnapshotChunkRef{c31},
+	}); rSt != 200 {
+		t.Fatalf("case 3 register B page 0: %d %s", rSt, string(rRaw))
+	}
+	st, raw = f.request(f.client, f.alice, "GET", "/v1/operations/"+s3.Operation.ID, "", nil)
+	op3Before := decode[protocol.Operation](t, st, raw, 200)
+	var audit3Before int
+	_ = f.s.store.db.QueryRow("SELECT COUNT(*) FROM audit WHERE target=$1", s3.Operation.ID).Scan(&audit3Before)
+
+	// Stale A calls commit(attempt_id=A) -> 409 snapshot_attempt_superseded!
+	if cStA, cRawA := doSessionPut(sess3A, map[string]any{"action": "commit", "attempt_id": open3A.AttemptID, "snapshot": res3}); cStA != http.StatusConflict || !strings.Contains(string(cRawA), "snapshot_attempt_superseded") {
+		t.Fatalf("case 3 stale A commit got %d %s want 409 snapshot_attempt_superseded", cStA, string(cRawA))
+	}
+	// Stale A sends unattributed succeeded heartbeat with IDENTICAL ManifestSHA256!
+	st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
+		Results: []protocol.OperationResult{{
+			OperationID: s3.Operation.ID,
+			State:       "succeeded",
+			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-r6"},
+			Snapshot: &protocol.SnapshotOperationResult{
+				SnapshotID:      s3.SnapshotID,
+				ManifestSHA256:  res3.ManifestSHA256,
+				PlainTreeSHA256: res3.PlainTreeSHA256,
+				LogicalBytes:    res3.LogicalBytes,
+				StoredBytes:     res3.StoredBytes,
+			},
+		}},
+	})
+	decode[map[string]bool](t, st, raw, 200)
+	// Verify ZERO mutation to op.UpdatedAt, ZERO audit, s3 STILL creating (neither killed nor published early)!
+	st, raw = f.request(f.client, f.alice, "GET", "/v1/operations/"+s3.Operation.ID, "", nil)
+	op3Mid := decode[protocol.Operation](t, st, raw, 200)
+	if op3Mid.State != "pending" || !op3Mid.UpdatedAt.Equal(op3Before.UpdatedAt) {
+		t.Fatalf("case 3 identical-manifest stale heartbeat mutated op: before=%+v mid=%+v", op3Before, op3Mid)
+	}
+	var audit3Mid int
+	_ = f.s.store.db.QueryRow("SELECT COUNT(*) FROM audit WHERE target=$1", s3.Operation.ID).Scan(&audit3Mid)
+	if audit3Mid != audit3Before {
+		t.Fatalf("case 3 identical-manifest stale heartbeat wrote audit: before=%d mid=%d", audit3Before, audit3Mid)
+	}
+	st, raw = f.request(f.client, f.alice, "GET", "/v1/snapshots/"+s3.SnapshotID, "", nil)
+	if gotMid := decode[protocol.Snapshot](t, st, raw, 200); gotMid.State != protocol.SnapshotStateCreating {
+		t.Fatalf("case 3 expected s3 still creating, got %+v", gotMid)
+	}
+	// Now B registers page 1 and commits -> READY!
+	if rSt1, rRaw1 := doSessionPut(sess3B, map[string]any{
+		"action":          "register_chunks",
+		"attempt_id":      open3B.AttemptID,
+		"manifest_sha256": res3.ManifestSHA256,
+		"page":            1,
+		"total_chunks":    2,
+		"chunks":          []protocol.SnapshotChunkRef{c32},
+	}); rSt1 != 200 {
+		t.Fatalf("case 3 register B page 1: %d %s", rSt1, string(rRaw1))
+	}
+	if cStB, cRawB := doSessionPut(sess3B, map[string]any{
+		"action":     "commit",
+		"attempt_id": open3B.AttemptID,
+		"snapshot": &protocol.SnapshotOperationResult{
+			SnapshotID:      s3.SnapshotID,
+			ManifestSHA256:  res3.ManifestSHA256,
+			PlainTreeSHA256: res3.PlainTreeSHA256,
+			LogicalBytes:    res3.LogicalBytes,
+			StoredBytes:     res3.StoredBytes,
+		},
+	}); cStB != 200 {
+		t.Fatalf("case 3 commit B: %d %s", cStB, string(cRawB))
+	}
+	st, raw = f.request(f.client, f.alice, "GET", "/v1/snapshots/"+s3.SnapshotID, "", nil)
+	if got := decode[protocol.Snapshot](t, st, raw, 200); got.State != protocol.SnapshotStateReady || got.ChunkCount != 2 {
+		t.Fatalf("case 3 expected s3 ready with 2 chunks, got %+v", got)
 	}
 }

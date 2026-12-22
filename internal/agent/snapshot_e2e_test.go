@@ -23,6 +23,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2051,7 +2052,10 @@ func TestAgentSupersededAttemptDoesNotReportFailureAndPreservesRetry(t *testing.
 					return
 				}
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"accepted":true}`))
+				_ = json.NewEncoder(w).Encode(map[string]any{"settled": true, "state": "failed", "reason": body["reason"]})
+			case "commit":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"settled":true,"state":"succeeded"}`))
 			default:
 				http.Error(w, "unexpected action", http.StatusBadRequest)
 			}
@@ -2152,5 +2156,680 @@ func TestAgentSupersededAttemptDoesNotReportFailureAndPreservesRetry(t *testing.
 	}
 	if len(a3.pending) != 0 {
 		t.Fatalf("superseded-on-fail wrongly enqueued failed result: %+v", a3.pending)
+	}
+}
+
+type e2eFixture struct {
+	t         *testing.T
+	httpSrv   *httptest.Server
+	nodeHTTP  *http.Client
+	userC     *client.Client
+	nodeC     *client.Client
+	agent     *agent
+	rt        *workspaceMockRuntime
+	nodeID    string
+	sandboxID string
+	certPath  string
+	keyPath   string
+}
+
+func (f *e2eFixture) reqUser(method, p, idem string, body any) (int, []byte) {
+	f.t.Helper()
+	var out json.RawMessage
+	err := f.userC.Do(context.Background(), method, p, body, &out, idem)
+	if err != nil {
+		var ae *client.Error
+		if errors.As(err, &ae) {
+			b, _ := json.Marshal(ae)
+			return ae.Status, b
+		}
+		f.t.Fatalf("reqUser %s %s: %v", method, p, err)
+	}
+	if method == http.MethodPost && (strings.HasSuffix(p, "/snapshots") || p == "/v1/sandboxes") {
+		return http.StatusAccepted, out
+	}
+	return http.StatusOK, out
+}
+
+func (f *e2eFixture) reqNode(method, p string, body any) (int, []byte) {
+	f.t.Helper()
+	var out json.RawMessage
+	err := f.nodeC.Do(context.Background(), method, p, body, &out, "")
+	if err != nil {
+		var ae *client.Error
+		if errors.As(err, &ae) {
+			b, _ := json.Marshal(ae)
+			return ae.Status, b
+		}
+		f.t.Fatalf("reqNode %s %s: %v", method, p, err)
+	}
+	return http.StatusOK, out
+}
+
+func newE2EFixture(t *testing.T, tmp string) *e2eFixture {
+	t.Helper()
+	ctx := context.Background()
+	idp := httptest.NewUnstartedServer(nil)
+	dev, err := devidp.New("http://"+idp.Listener.Addr().String(), "sbx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idp.Config.Handler = dev.Handler()
+	idp.Start()
+	t.Cleanup(idp.Close)
+
+	kekPath := filepath.Join(tmp, "snapshot.kek")
+	kekSum := sha256.Sum256([]byte("r6-e2e-kek-secret"))
+	if err := os.WriteFile(kekPath, []byte(hex.EncodeToString(kekSum[:])), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctrl, err := control.New(control.Config{
+		StateDir:              filepath.Join(tmp, "control-state"),
+		Issuer:                idp.URL,
+		ClientID:              "sbx",
+		Project:               "poc",
+		Members:               map[string]string{"alice": "owner"},
+		SnapshotStoreLocalDir: filepath.Join(tmp, "snapshot-objects"),
+		SnapshotKEKPath:       kekPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ctrl.Close() })
+
+	ts := httptest.NewUnstartedServer(ctrl.Handler())
+	ts.TLS, err = ctrl.TLSConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts.StartTLS()
+	t.Cleanup(ts.Close)
+
+	_, _, caFile, err := ctrl.TLSFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceToken := issueDevToken(t, idp.URL, "alice")
+	userClient, err := client.New(client.Config{URL: ts.URL, CAFile: caFile, Token: aliceToken, Project: "poc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(userClient.Close)
+
+	var enrollTok struct {
+		Token string `json:"token"`
+	}
+	if err := userClient.Do(ctx, http.MethodPost, "/v1/enrollments", map[string]any{"project": "poc", "ttl_seconds": 600}, &enrollTok, ""); err != nil {
+		t.Fatal(err)
+	}
+	_, nodePriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: "node-r6"}}, nodePriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var enrolled protocol.EnrollmentResponse
+	if err := userClient.Do(ctx, http.MethodPost, "/v1/nodes/enroll", protocol.EnrollmentRequest{
+		Name:  "node-r6",
+		Token: enrollTok.Token,
+		CSR:   string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})),
+	}, &enrolled, ""); err != nil {
+		t.Fatal(err)
+	}
+	nodeDir := filepath.Join(tmp, "node-state")
+	_ = os.MkdirAll(nodeDir, 0700)
+	certPath := filepath.Join(nodeDir, "node.pem")
+	keyPath := filepath.Join(nodeDir, "node-key.pem")
+	keyDER, _ := x509.MarshalPKCS8PrivateKey(nodePriv)
+	_ = os.WriteFile(certPath, []byte(enrolled.Certificate), 0600)
+	_ = os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0600)
+
+	nodeClientCfg := client.Config{URL: ts.URL, CAFile: caFile, Project: "poc", NodeID: enrolled.Node.ID, CertFile: certPath, KeyFile: keyPath}
+	nodeClient, err := client.New(nodeClientCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nodeClient.Close)
+
+	caPEM, _ := os.ReadFile(caFile)
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(caPEM)
+	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeHTTP := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, Certificates: []tls.Certificate{cert}}}}
+	t.Cleanup(nodeHTTP.CloseIdleConnections)
+
+	pubKeyBytes, _ := base64.StdEncoding.DecodeString(enrolled.GrantPublicKey)
+	rt := newWorkspaceMockRuntime(filepath.Join(tmp, "workspaces"))
+	armRecipe := protocol.Environment{ID: "env-arm", Arch: "arm64", Image: "/img/arm", ImageSHA256: strings.Repeat("a", 64), HelperPath: "/bin/helper"}
+	jdir := filepath.Join(nodeDir, "journal")
+	_ = os.MkdirAll(jdir, 0700)
+	j, _ := loadJournal(jdir)
+	a := &agent{
+		cfg:          Config{StateDir: nodeDir, RuntimeStateDir: filepath.Join(nodeDir, "runtime"), HelperPath: "/bin/helper", Client: nodeClientCfg, CommandTimeout: 30 * time.Second},
+		control:      nodeClient,
+		recipes:      map[string]protocol.Environment{armRecipe.ID: armRecipe},
+		runtimes:     map[string]protocol.Runtime{"mac-vz": rt, "linux-firecracker": rt},
+		guest:        func(ep protocol.GuestEndpoint) guestAPI { return &fakeGuest{boot: ep.Address} },
+		capabilities: []protocol.Capability{{Runtime: "mac-vz", Arch: "arm64", Available: true, NetworkIsolation: true}},
+		public:       ed25519.PublicKey(pubKeyBytes),
+		journal:      j,
+		journalDir:   jdir,
+		local:        map[string]observed{},
+		pending:      map[string]protocol.OperationResult{},
+		observations: map[string]protocol.Observation{},
+		forwards:     map[string]*storage.ForwardSet{},
+		forwardBoot:  map[string]string{},
+		prepared:     map[string]string{},
+		runContext:   ctx,
+	}
+	if err := a.configureM2(ctx); err != nil {
+		t.Fatal(err)
+	}
+	step := func() {
+		t.Helper()
+		if err := a.sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.reconcile(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	step()
+	var createOp protocol.Operation
+	srcSpec := protocol.Sandbox{
+		Name:        "r6-box",
+		NodeID:      enrolled.Node.ID,
+		Runtime:     "mac-vz",
+		Environment: protocol.Environment{ID: armRecipe.ID, Arch: armRecipe.Arch, Image: armRecipe.Image, ImageSHA256: armRecipe.ImageSHA256},
+		Resources:   protocol.Resources{VCPU: 2, MemoryMiB: 2048, DiskGiB: 4},
+	}
+	if err := userClient.Do(ctx, http.MethodPost, "/v1/sandboxes", srcSpec, &createOp, "r6-box-idem-1"); err != nil {
+		t.Fatal(err)
+	}
+	step()
+	return &e2eFixture{
+		t:         t,
+		httpSrv:   ts,
+		nodeHTTP:  nodeHTTP,
+		userC:     userClient,
+		nodeC:     nodeClient,
+		agent:     a,
+		rt:        rt,
+		nodeID:    enrolled.Node.ID,
+		sandboxID: createOp.SandboxID,
+		certPath:  certPath,
+		keyPath:   keyPath,
+	}
+}
+
+func TestAgentSnapshotSettlement503RetryAfterRestartAndLostResponseIdempotency(t *testing.T) {
+	// P2-1 & P1-2:
+	// (a) Second attempt B genuinely fails with "DiskFull", but action="fail" hits HTTP 503
+	//     BEFORE DB write -> Agent does NOT freeze an unattributed dead failure in journal,
+	//     persists pending settlement on disk -> network recovers & fresh Agent restarts ->
+	//     retries action="fail"(attempt_id=B, reason="DiskFull") on fresh poll ticket ->
+	//     preserves real "DiskFull", settles ONCE (1 audit), releases pages/reservation/parent pin!
+	// (b) action="fail" succeeds in DB on control plane, but HTTP 200 response is dropped ->
+	//     Agent restarts & flushes/retries -> idempotent 200 OK, still ONLY 1 audit!
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	// Spin up a real control plane wrapped by an intercepting TLS proxy so we can inject
+	// (a) pre-write 503 on action="fail" and (b) post-write dropped response (EOF) on action="fail"!
+	f := newE2EFixture(t, tmp)
+	var failInjectMode atomic.Int32 // 0=normal, 1=return 503 before forwarding fail, 2=forward fail then drop response (502)
+	var failIntercepted atomic.Int32
+	proxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		isFailAction := r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/v1/snapshot-objects/") && strings.Contains(string(body), `"action":"fail"`)
+		if isFailAction {
+			mode := failInjectMode.Load()
+			if mode == 1 {
+				failIntercepted.Add(1)
+				failInjectMode.Store(0) // recover network for next attempt!
+				http.Error(w, "temporary outage before write", http.StatusServiceUnavailable)
+				return
+			}
+		}
+		targetURL := f.httpSrv.URL + r.URL.RequestURI()
+		fwd, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bytes.NewReader(body))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		for k, vals := range r.Header {
+			for _, v := range vals {
+				fwd.Header.Add(k, v)
+			}
+		}
+		resp, err := f.nodeHTTP.Do(fwd)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		respBytes, _ := io.ReadAll(resp.Body)
+		if isFailAction && failInjectMode.Load() == 2 {
+			failIntercepted.Add(1)
+			failInjectMode.Store(0)
+			// DB write ALREADY committed on control plane, simulate lost response (502)!
+			http.Error(w, "connection reset after commit", http.StatusBadGateway)
+			return
+		}
+		for k, vals := range resp.Header {
+			for _, v := range vals {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(respBytes)
+	}))
+	defer proxy.Close()
+
+	proxyCA := filepath.Join(tmp, "proxy-ca.pem")
+	_ = os.WriteFile(proxyCA, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: proxy.Certificate().Raw}), 0600)
+
+	// Create parent snapshot first so we can verify exportPin release!
+	st, raw := f.reqUser("POST", "/v1/sandboxes/"+f.sandboxID+"/snapshots", "r6-p21-parent", protocol.SnapshotCreateRequest{Name: "p21-parent"})
+	if st != http.StatusAccepted {
+		t.Fatalf("create parent snap: %d %s", st, string(raw))
+	}
+	var pCreate struct {
+		Operation  protocol.Operation `json:"operation"`
+		SnapshotID string             `json:"snapshot_id"`
+	}
+	_ = json.Unmarshal(raw, &pCreate)
+	if err := f.agent.sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.agent.reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.agent.sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	st, raw = f.reqUser("GET", "/v1/snapshots/"+pCreate.SnapshotID, "", nil)
+	var pSnap protocol.Snapshot
+	_ = json.Unmarshal(raw, &pSnap)
+	if pSnap.State != protocol.SnapshotStateReady {
+		t.Fatalf("parent snapshot did not reach ready: %+v", pSnap)
+	}
+
+	// Helper to build a fresh Agent instance pointing at proxy + shared journalDir (simulating restart!).
+	newRestartedAgent := func(jDir string, rt protocol.Runtime) *agent {
+		nc, err := client.New(client.Config{URL: proxy.URL, CAFile: proxyCA, Project: "poc", NodeID: f.nodeID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { nc.Close() })
+		a := &agent{
+			cfg: Config{
+				StateDir:        jDir,
+				RuntimeStateDir: filepath.Join(jDir, "rt"),
+				Client:          client.Config{URL: proxy.URL, CAFile: proxyCA, Project: "poc", NodeID: f.nodeID},
+			},
+			control:      nc,
+			runtimes:     map[string]protocol.Runtime{"mac-vz": rt, "linux-firecracker": rt},
+			public:       f.agent.public,
+			journal:      journal{Version: 1, Sandboxes: map[string]savedSandbox{}, Operations: map[string]savedOperation{}},
+			journalDir:   jDir,
+			local:        map[string]observed{},
+			pending:      map[string]protocol.OperationResult{},
+			observations: map[string]protocol.Observation{},
+			forwards:     map[string]*storage.ForwardSet{},
+			forwardBoot:  map[string]string{},
+			prepared:     map[string]string{},
+			runContext:   ctx,
+		}
+		if err := a.configureM2(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+
+	// (a) Create incremental child snapshot pinning parent; open Attempt A first so Agent runs as Attempt B (AttemptCount == 2)!
+	st, raw = f.reqUser("POST", "/v1/sandboxes/"+f.sandboxID+"/snapshots", "r6-p21-child-a", protocol.SnapshotCreateRequest{
+		Name:             "child-503-retry",
+		ParentSnapshotID: pCreate.SnapshotID,
+	})
+	if st != http.StatusAccepted {
+		t.Fatalf("create child snap: %d %s", st, string(raw))
+	}
+	var c1 struct {
+		Operation  protocol.Operation `json:"operation"`
+		SnapshotID string             `json:"snapshot_id"`
+	}
+	_ = json.Unmarshal(raw, &c1)
+
+	pollCommand := func(opID string) protocol.Command {
+		t.Helper()
+		stP, rawP := f.reqNode("GET", "/v1/nodes/self/commands", nil)
+		if stP != 200 {
+			t.Fatalf("poll commands: %d %s", stP, string(rawP))
+		}
+		var des protocol.Desired
+		_ = json.Unmarshal(rawP, &des)
+		for _, cmd := range des.Commands {
+			if cmd.Operation.ID == opID {
+				// Rewrite ticket URLs to route through our proxy.
+				if cmd.SnapshotTicket != nil {
+					for i := range cmd.SnapshotTicket.Chunks {
+						u, _ := url.Parse(cmd.SnapshotTicket.Chunks[i].URL)
+						pu, _ := url.Parse(proxy.URL)
+						u.Scheme, u.Host = pu.Scheme, pu.Host
+						cmd.SnapshotTicket.Chunks[i].URL = u.String()
+					}
+					if cmd.SnapshotTicket.ParentManifestURL != nil {
+						u, _ := url.Parse(cmd.SnapshotTicket.ParentManifestURL.URL)
+						pu, _ := url.Parse(proxy.URL)
+						u.Scheme, u.Host = pu.Scheme, pu.Host
+						cmd.SnapshotTicket.ParentManifestURL.URL = u.String()
+					}
+				}
+				return cmd
+			}
+		}
+		t.Fatalf("command %s not found in poll", opID)
+		return protocol.Command{}
+	}
+
+	// Open Attempt A manually so Attempt B is AttemptCount == 2!
+	cmdA := pollCommand(c1.Operation.ID)
+	var sessURLA string
+	for _, ch := range cmdA.SnapshotTicket.Chunks {
+		if ch.ChunkKey == snapshotSessionChunkKey {
+			sessURLA = ch.URL
+		}
+	}
+	reqOA, _ := http.NewRequest(http.MethodPut, sessURLA, strings.NewReader(`{"action":"open"}`))
+	reqOA.Header.Set("Content-Type", "application/json")
+	respOA, err := proxy.Client().Do(reqOA)
+	if err != nil || respOA.StatusCode != 200 {
+		t.Fatalf("manual open A failed: err=%v resp=%v", err, respOA)
+	}
+	_ = respOA.Body.Close()
+
+	// Run Agent #1 (Attempt B) with DiskFull failure + pre-write 503 on action="fail"!
+	jDir1 := filepath.Join(tmp, "agent-jdir-1")
+	rtFail := &failingExportRuntime{workspaceMockRuntime: f.rt, exportErr: errors.New("DiskFull")}
+	ag1 := newRestartedAgent(jDir1, rtFail)
+	failInjectMode.Store(1)
+	failIntercepted.Store(0)
+	cmdB1 := pollCommand(c1.Operation.ID)
+	stRun := protocol.RuntimeState{ID: f.sandboxID, State: "running", Ready: true, BootID: "boot-e2e"}
+	if err := ag1.exportSnapshot(ctx, rtFail, cmdB1, stRun); err != nil {
+		t.Fatalf("exportSnapshot on 503 should return nil (retryable), got %v", err)
+	}
+	if failIntercepted.Load() != 1 {
+		t.Fatalf("expected 503 interception on fail action, got %d", failIntercepted.Load())
+	}
+	// Verify pending settlement persisted on disk AND journal did NOT freeze a dead terminal failure!
+	if _, ok := getPendingSnapshotSettlement(jDir1, c1.Operation.ID); !ok {
+		t.Fatal("expected pending snapshot settlement persisted after 503")
+	}
+	if saved, ok := ag1.journal.Operations[c1.Operation.ID]; ok && saved.Result != nil {
+		t.Fatalf("journal wrongly froze terminal result on 503: %+v", saved.Result)
+	}
+	// Operation is still pending on control plane until retry completes.
+	st, raw = f.reqUser("GET", "/v1/operations/"+c1.Operation.ID, "", nil)
+	var opMid protocol.Operation
+	_ = json.Unmarshal(raw, &opMid)
+	if opMid.State != "pending" {
+		t.Fatalf("expected op still pending after pre-write 503, got %+v", opMid)
+	}
+
+	// Also simulate old SessionURL having expired (403) before restart so startup flush
+	// preserves the pending record and the fresh poll ticket finishes settling it!
+	if rec, ok := getPendingSnapshotSettlement(jDir1, c1.Operation.ID); ok {
+		rec.SessionURL = strings.Replace(rec.SessionURL, "sig=", "sig=deadbeef", 1)
+		if err := putPendingSnapshotSettlement(jDir1, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Simulate Agent restart with SAME jDir1 after network recovery -> startup flush sees 403
+	// on expired saved URL and keeps record -> poll fresh ticket & exportSnapshot settles it!
+	ag2 := newRestartedAgent(jDir1, rtFail)
+	if _, ok := getPendingSnapshotSettlement(jDir1, c1.Operation.ID); !ok {
+		t.Fatal("startup flush wrongly dropped pending settlement on 403 expired URL")
+	}
+	cmdB2 := pollCommand(c1.Operation.ID)
+	if err := ag2.exportSnapshot(ctx, rtFail, cmdB2, stRun); err != nil {
+		t.Fatalf("restarted agent retry failed: %v", err)
+	}
+	// Pending settlement file MUST be cleaned up, op MUST be failed with real "DiskFull", parent pin released!
+	if _, ok := getPendingSnapshotSettlement(jDir1, c1.Operation.ID); ok {
+		t.Fatal("pending settlement was not cleaned up after successful retry")
+	}
+	st, raw = f.reqUser("GET", "/v1/operations/"+c1.Operation.ID, "", nil)
+	var opDone protocol.Operation
+	_ = json.Unmarshal(raw, &opDone)
+	if opDone.State != "failed" || opDone.Error != "DiskFull" {
+		t.Fatalf("expected failed/DiskFull after restart retry, got %+v", opDone)
+	}
+	st, raw = f.reqUser("GET", "/v1/snapshots/"+c1.SnapshotID, "", nil)
+	var snapDone protocol.Snapshot
+	_ = json.Unmarshal(raw, &snapDone)
+	if snapDone.State != protocol.SnapshotStateFailed || snapDone.Reason != "DiskFull" {
+		t.Fatalf("expected snapshot failed/DiskFull, got %+v", snapDone)
+	}
+
+	// (b) Written-then-response-lost (502 after DB commit) -> restart Agent flushes idempotently, STILL 1 audit, parent deletable!
+	st, raw = f.reqUser("POST", "/v1/sandboxes/"+f.sandboxID+"/snapshots", "r6-p21-child-b", protocol.SnapshotCreateRequest{
+		Name:             "child-lost-resp",
+		ParentSnapshotID: pCreate.SnapshotID,
+	})
+	if st != http.StatusAccepted {
+		t.Fatalf("create child2 snap: %d %s", st, string(raw))
+	}
+	var c2 struct {
+		Operation  protocol.Operation `json:"operation"`
+		SnapshotID string             `json:"snapshot_id"`
+	}
+	_ = json.Unmarshal(raw, &c2)
+	jDir2 := filepath.Join(tmp, "agent-jdir-2")
+	ag3 := newRestartedAgent(jDir2, rtFail)
+	failInjectMode.Store(2) // forward fail to DB, then drop HTTP 200 response as 502!
+	failIntercepted.Store(0)
+	cmd2 := pollCommand(c2.Operation.ID)
+	if err := ag3.exportSnapshot(ctx, rtFail, cmd2, stRun); err != nil {
+		t.Fatalf("exportSnapshot on dropped response should return nil (retryable), got %v", err)
+	}
+	if failIntercepted.Load() != 1 {
+		t.Fatalf("expected response-drop interception, got %d", failIntercepted.Load())
+	}
+	if _, ok := getPendingSnapshotSettlement(jDir2, c2.Operation.ID); !ok {
+		t.Fatal("expected pending settlement retained after dropped response")
+	}
+	// Restart Agent #4 -> configureM2 runs flushPendingSnapshotSettlements -> idempotent 200 OK & cleans file!
+	_ = newRestartedAgent(jDir2, rtFail)
+	if _, ok := getPendingSnapshotSettlement(jDir2, c2.Operation.ID); ok {
+		t.Fatal("restarted agent startup flush did not clear idempotent pending settlement")
+	}
+	st, raw = f.reqUser("GET", "/v1/operations/"+c2.Operation.ID, "", nil)
+	var op2Done protocol.Operation
+	_ = json.Unmarshal(raw, &op2Done)
+	if op2Done.State != "failed" || op2Done.Error != "DiskFull" {
+		t.Fatalf("expected op2 failed/DiskFull, got %+v", op2Done)
+	}
+	// Verify parent export pin released -> DELETE parent succeeds (200)!
+	st, raw = f.reqUser("DELETE", "/v1/snapshots/"+pCreate.SnapshotID, "", nil)
+	if st != http.StatusOK {
+		t.Fatalf("parent snapshot still pinned after both retries settled: %d %s", st, string(raw))
+	}
+}
+
+func TestAgentReportBudgetExactSingleItemBorderlineDrainsCleanly(t *testing.T) {
+	// P2-2: Verify exact incremental JSON byte accounting (no fixed +40B overestimate):
+	// When budget == EXACT real marshaled length of (baseRep + single large item),
+	// triggering overflow via a second small item MUST NOT trap the large item in
+	// overflow forever — subsequent heartbeats drain it within 2 rounds and empty overflow!
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	baseRep := protocol.Report{
+		InstanceID: "inst-exact-1",
+		LeaseEpoch: 3,
+		Address:    "127.0.0.1:9000",
+		PeerKey:    strings.Repeat("k", 64),
+		Status: &protocol.NodeStatus{
+			Platform:     "linux",
+			Arch:         "amd64",
+			AgentVersion: "m2-test",
+			Phase:        "ready",
+		},
+	}
+
+	// (a) Results borderline: budget == exact marshaled len(baseRep + [largeRes])!
+	smallRes := protocol.OperationResult{
+		OperationID: "op-a-small",
+		State:       "succeeded",
+		Runtime:     protocol.RuntimeState{ID: "sbx-s", State: "running", Ready: true, BootID: "b1"},
+	}
+	largeRes := protocol.OperationResult{
+		OperationID: "op-b-large",
+		State:       "succeeded",
+		Runtime:     protocol.RuntimeState{ID: "sbx-l", State: "running", Ready: true, BootID: "b2", Reason: strings.Repeat("R", 1400)},
+	}
+	exactResRep := baseRep
+	exactResRep.Results = []protocol.OperationResult{largeRes}
+	exactResRaw, err := json.Marshal(exactResRep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resBudget := len(exactResRaw)
+
+	// Test via full reportBudgetRoundTripper over HTTP so overflow queue draining is verified end-to-end!
+	var resMu sync.Mutex
+	var gotResIDs []string
+	resSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		if len(raw) > resBudget {
+			http.Error(w, "exceeded exact budget", http.StatusRequestEntityTooLarge)
+			return
+		}
+		var rep protocol.Report
+		_ = json.Unmarshal(raw, &rep)
+		resMu.Lock()
+		for _, item := range rep.Results {
+			gotResIDs = append(gotResIDs, item.OperationID)
+		}
+		resMu.Unlock()
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer resSrv.Close()
+	caRes := filepath.Join(tmp, "ca-res.pem")
+	_ = os.WriteFile(caRes, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: resSrv.Certificate().Raw}), 0600)
+	cRes, err := client.New(client.Config{URL: resSrv.URL, CAFile: caRes, Project: "poc", NodeID: "node-exact-res"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cRes.Close()
+	origBudget := reportPayloadBudgetBytes
+	reportPayloadBudgetBytes = resBudget
+	t.Cleanup(func() { reportPayloadBudgetBytes = origBudget })
+	agRes := &agent{control: cRes}
+	agRes.installReportBudgetTransport()
+	rtRes := agRes.reportBudgetTransport()
+
+	// Round 1: send BOTH smallRes + largeRes -> exceeds resBudget -> packs smallRes, queues largeRes in overflow!
+	rep1 := baseRep
+	rep1.Results = []protocol.OperationResult{smallRes, largeRes}
+	if err := cRes.Do(ctx, http.MethodPost, "/v1/nodes/self/reports", rep1, nil, ""); err != nil {
+		t.Fatalf("round 1 borderline result POST failed: %v", err)
+	}
+	// Round 2: empty fresh heartbeat (ONLY overflow largeRes left!) -> MUST send largeRes and empty overflow!
+	if err := cRes.Do(ctx, http.MethodPost, "/v1/nodes/self/reports", baseRep, nil, ""); err != nil {
+		t.Fatalf("round 2 borderline result drain POST failed: %v", err)
+	}
+	rtRes.mu.Lock()
+	remRes := len(rtRes.pendingOverflow)
+	rtRes.mu.Unlock()
+	if remRes != 0 {
+		t.Fatalf("P2-2: borderline largeRes remained stuck in pendingOverflow (%d remaining)", remRes)
+	}
+	resMu.Lock()
+	foundLargeRes := slices.Contains(gotResIDs, "op-b-large")
+	resMu.Unlock()
+	if !foundLargeRes {
+		t.Fatalf("P2-2: borderline largeRes was never delivered; got=%v", gotResIDs)
+	}
+
+	// (b) Observations borderline: budget == exact marshaled len(baseRep + [largeObs])!
+	smallObs := protocol.Observation{
+		SandboxID:  "sbx-a-small",
+		Generation: 1,
+		Runtime:    protocol.RuntimeState{ID: "sbx-a-small", State: "running", Ready: true, BootID: "b1"},
+	}
+	largeObs := protocol.Observation{
+		SandboxID:  "sbx-b-large",
+		Generation: 1,
+		Runtime:    protocol.RuntimeState{ID: "sbx-b-large", State: "running", Ready: true, BootID: "b2", Reason: strings.Repeat("O", 1400)},
+	}
+	exactObsRep := baseRep
+	exactObsRep.Observations = []protocol.Observation{largeObs}
+	exactObsRaw, err := json.Marshal(exactObsRep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obsBudget := len(exactObsRaw)
+	reportPayloadBudgetBytes = obsBudget
+
+	var obsMu sync.Mutex
+	var gotObsIDs []string
+	obsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		if len(raw) > obsBudget {
+			http.Error(w, "exceeded exact obs budget", http.StatusRequestEntityTooLarge)
+			return
+		}
+		var rep protocol.Report
+		_ = json.Unmarshal(raw, &rep)
+		obsMu.Lock()
+		for _, item := range rep.Observations {
+			gotObsIDs = append(gotObsIDs, item.SandboxID)
+		}
+		obsMu.Unlock()
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer obsSrv.Close()
+	caObs := filepath.Join(tmp, "ca-obs.pem")
+	_ = os.WriteFile(caObs, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: obsSrv.Certificate().Raw}), 0600)
+	cObs, err := client.New(client.Config{URL: obsSrv.URL, CAFile: caObs, Project: "poc", NodeID: "node-exact-obs"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cObs.Close()
+	agObs := &agent{control: cObs}
+	agObs.installReportBudgetTransport()
+	rtObs := agObs.reportBudgetTransport()
+
+	repO1 := baseRep
+	repO1.Observations = []protocol.Observation{smallObs, largeObs}
+	if err := cObs.Do(ctx, http.MethodPost, "/v1/nodes/self/reports", repO1, nil, ""); err != nil {
+		t.Fatalf("round 1 borderline obs POST failed: %v", err)
+	}
+	if err := cObs.Do(ctx, http.MethodPost, "/v1/nodes/self/reports", baseRep, nil, ""); err != nil {
+		t.Fatalf("round 2 borderline obs drain POST failed: %v", err)
+	}
+	rtObs.mu.Lock()
+	remObs := len(rtObs.obsOverflow)
+	rtObs.mu.Unlock()
+	if remObs != 0 {
+		t.Fatalf("P2-2: borderline largeObs remained stuck in obsOverflow (%d remaining)", remObs)
+	}
+	obsMu.Lock()
+	foundLargeObs := slices.Contains(gotObsIDs, "sbx-b-large")
+	obsMu.Unlock()
+	if !foundLargeObs {
+		t.Fatalf("P2-2: borderline largeObs was never delivered; got=%v", gotObsIDs)
 	}
 }

@@ -131,10 +131,24 @@ func snapshotRejection(c protocol.Command) string {
 func (a *agent) exportSnapshot(ctx context.Context, rt protocol.Runtime, c protocol.Command, state protocol.RuntimeState) error {
 	r := protocol.OperationResult{OperationID: c.Operation.ID, State: "failed", Error: "SnapshotCreateFailed", Runtime: state}
 	result, err := snapshotExecute(ctx, a, rt, c)
-	if errors.Is(err, errSnapshotAttemptSuperseded) {
-		// Superseded by a newer attempt on the control plane; do not emit a
-		// terminal failure heartbeat that could race or pollute the active retry (P1-2).
+	if errors.Is(err, errSnapshotAttemptSuperseded) || errors.Is(err, errSnapshotSettlementRetryable) {
+		// Superseded by a newer attempt OR awaiting retryable attempt-attributed
+		// settlement (P1-2, P2-1): remove any transient "running" entry and do NOT
+		// freeze an unattributed terminal failure into the local journal.
+		a.mu.Lock()
+		if cur, ok := a.pending[c.Operation.ID]; ok && cur.State == "running" {
+			delete(a.pending, c.Operation.ID)
+		}
+		a.mu.Unlock()
 		return nil
+	}
+	var settledFail *snapshotSettledFailureError
+	if errors.As(err, &settledFail) {
+		r.State = "failed"
+		if settledFail.Reason != "" {
+			r.Error = settledFail.Reason
+		}
+		return a.finish(c, r)
 	}
 	if err == nil && result.SnapshotID == c.Snapshot.SnapshotID && result.Validate() == nil {
 		r.State, r.Error, r.Snapshot = "succeeded", "", &result
