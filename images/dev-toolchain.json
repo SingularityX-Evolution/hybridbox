@@ -1,0 +1,141 @@
+{
+  "recipe_version": 1,
+  "id": "hybridbox-dev-toolchain-ubuntu2404",
+  "name": "Hybridbox Developer & AI Agent Toolchain Base Image",
+  "description": "Read-only golden Linux rootfs recipe for coding agents and developers on Firecracker/KVM and Mac VZ. Pins base image verification to images/manifest.json, enforces non-root user sbx, isolates /run/sbx-secrets on RAM-only tmpfs with mode 0711 matching internal/guest/workload_linux.go, pre-installs verified sbx-guest-helper, and supports an optional pluggable images/cow/ hook.",
+  "distribution": "Ubuntu 24.04 LTS",
+  "base_manifest": "manifest.json",
+  "supported_arches": [
+    "amd64",
+    "arm64"
+  ],
+  "rootfs_size_gib": 8,
+  "user": {
+    "name": "sbx",
+    "uid": 1000,
+    "gid": 1000,
+    "shell": "/bin/bash",
+    "home": "/home/sbx",
+    "ssh_dir_mode": "0700"
+  },
+  "mounts": {
+    "rootfs": {
+      "device": "/dev/vda",
+      "path": "/",
+      "fstype": "ext4",
+      "options": "defaults"
+    },
+    "workspace": {
+      "device": "/dev/vdb",
+      "path": "/workspace",
+      "fstype": "ext4",
+      "options": "defaults,nodev,nosuid",
+      "owner": "sbx:sbx"
+    },
+    "secrets_tmpfs": {
+      "path": "/run/sbx-secrets",
+      "fstype": "tmpfs",
+      "mode": "0711",
+      "options": "mode=0711,uid=0,gid=0,size=16m,noexec,nosuid,nodev"
+    },
+    "mounts_tmpfs": {
+      "path": "/run/sbx-mounts",
+      "fstype": "tmpfs",
+      "mode": "0755",
+      "options": "mode=0755,uid=0,gid=0,size=8m,noexec,nosuid,nodev"
+    }
+  },
+  "apt_packages": [
+    "openssh-server",
+    "fuse3",
+    "ca-certificates",
+    "sudo",
+    "git",
+    "curl",
+    "jq",
+    "ripgrep",
+    "python3",
+    "python3-venv",
+    "python3-pip",
+    "build-essential",
+    "pkg-config",
+    "unzip",
+    "tar",
+    "xz-utils"
+  ],
+  "toolchains": {
+    "python": {
+      "version": "3.12",
+      "source": "ubuntu-24.04-apt",
+      "packages": [
+        "python3",
+        "python3-venv",
+        "python3-pip"
+      ],
+      "verify_cmd": "python3 --version"
+    },
+    "node": {
+      "version": "22.x",
+      "major": 22,
+      "source": "pinned-tarball",
+      "install_dir": "/usr/local/lib/nodejs",
+      "bin_symlinks": [
+        "node",
+        "npm",
+        "npx"
+      ],
+      "archive_format": "tar.xz",
+      "tarball_flag": "--node-tarball",
+      "sha256_flag": "--node-sha256",
+      "verify_cmd": "/usr/local/bin/node --version"
+    },
+    "go": {
+      "version": "1.27.2",
+      "source": "pinned-tarball",
+      "install_dir": "/usr/local/go",
+      "bin_symlinks": [
+        "go",
+        "gofmt"
+      ],
+      "archive_format": "tar.gz",
+      "tarball_flag": "--go-tarball",
+      "sha256_flag": "--go-sha256",
+      "verify_cmd": "/usr/local/go/bin/go version"
+    }
+  },
+  "guest_helper": {
+    "install_path": "/usr/local/bin/sbx-guest-helper",
+    "digest_path": "/etc/hybridbox/guest-helper.sha256",
+    "mode": "0755",
+    "verify_native_elf": true
+  },
+  "juicefs": {
+    "manifest_component": "juicefs",
+    "install_path": "/usr/local/bin/juicefs",
+    "mode": "0755"
+  },
+  "cow_hook": {
+    "optional": true,
+    "require_executable": true,
+    "default_candidates": [
+      "cow/install-guest-units.sh",
+      "cow/install.sh",
+      "cow/hook.sh"
+    ],
+    "env_vars": [
+      "SBX_ROOTFS_STAGE",
+      "SBX_ARCH",
+      "SBX_RECIPE_FILE",
+      "SBX_OUTPUT_DIR"
+    ],
+    "contract": "Hook is active only when a regular executable file exists under images/cow/ or is explicitly passed via --cow-hook (non-executable explicit paths fail closed). The hook owns overlayfs and seed-drive early boot unit installation inside SBX_ROOTFS_STAGE and must not leave active mounts behind."
+  },
+  "security_invariants": [
+    "No floating latest-image download; input cloud image SHA-256 must match images/manifest.json.",
+    "External Go and Node.js archives require explicit SHA-256 verification before extraction without relying on Python assert.",
+    "Non-root interactive user sbx (UID/GID 1000); root SSH login and password authentication disabled.",
+    "/run/sbx-secrets is root-owned mode 0711 on RAM-only tmpfs (aligned with internal/guest/workload_linux.go) and /run/sbx-mounts is mode 0755 on RAM-only tmpfs; both are excluded from workspace snapshots.",
+    "SSH host keys and /etc/machine-id are cleared before finalizing the read-only golden image.",
+    "Staging directories are never removed while any submount (/dev, /proc, root, source) remains mounted."
+  ]
+}
