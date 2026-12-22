@@ -14,6 +14,24 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/devidp"
 )
 
+func TestControlRejectsDatabaseURLs(t *testing.T) {
+	for _, driver := range []string{"mysql", "mysql2"} {
+		for _, flag := range []string{"", "--state", "--database-config", "--source-database-config"} {
+			args := []string{"control", "serve"}
+			if flag != "" {
+				args = append(args, flag)
+			}
+			args = append(args, driver+"://user:private-value@localhost/db")
+			var output bytes.Buffer
+			err := run(t.Context(), args, nil, &output, &output)
+			if err == nil || !strings.Contains(err.Error(), "sqlite") || !strings.Contains(err.Error(), "postgres/postgresql") ||
+				strings.Contains(err.Error()+output.String(), "private-value") {
+				t.Fatalf("%s %s: unexpected database diagnostic", driver, flag)
+			}
+		}
+	}
+}
+
 func TestDatabaseCommandsRequireExplicitInputs(t *testing.T) {
 	for _, command := range []string{"db-check", "db-migrate", "db-verify", "db-export", "db-backup-verify", "db-restore-sqlite"} {
 		var out bytes.Buffer

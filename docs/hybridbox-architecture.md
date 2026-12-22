@@ -6,7 +6,7 @@ Hybridbox 由统一控制面、授权传输层（可选边缘 STUN 发现 + 认�
 flowchart TB
   User["hbx / sbx / Web"] -->|OIDC| Identity["身份提供方"]
   User -->|HTTPS| Control["控制面 (Schema v3)"]
-  Control --> DB[("SQLite / PostgreSQL / MySQL")]
+  Control --> DB[("PostgreSQL / SQLite")]
   Control -.->|15m 预签名票据| CAS[("S3 兼容快照对象存储")]
   Node["计算节点 Agent"] -->|设备 mTLS| Control
   Daemon["创建者出口 hbx daemon"] -->|200ms 心跳| Control
@@ -21,6 +21,8 @@ flowchart TB
   VM --> Secrets[("RAM tmpfs /run/sbx-secrets")]
   VM --> Data[("可选数据挂载")]
 ```
+
+生产控制面只支持 PostgreSQL，启动时验证数据库级单写者咨询锁。本地快速启动和测试默认使用 SQLite，依靠状态目录文件锁排除并发写入。两者使用同一套事务迁移和逻辑备份格式。详见[数据库配置](../README.md#control-database)。
 
 ## 一次创建请求
 

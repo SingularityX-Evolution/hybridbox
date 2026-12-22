@@ -31,7 +31,7 @@ func ValidateMetaURL(raw string) error {
 		return errors.New("invalid metadata endpoint")
 	}
 	switch u.Scheme {
-	case "redis", "rediss", "sqlite3", "postgres", "mysql":
+	case "redis", "rediss", "sqlite3", "postgres", "postgresql":
 	default:
 		return errors.New("unsupported metadata engine")
 	}

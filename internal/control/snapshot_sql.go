@@ -12,7 +12,7 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
-// Fixed SQL statements shared across SQLite, PostgreSQL, and MySQL (via mysqlStatement).
+// Fixed SQL statements shared by SQLite and PostgreSQL.
 const (
 	sqlInsertSnapshot = `INSERT INTO snapshots(snapshot_id,org_id,project_id,owner_subject,source_sandbox_id,parent_snapshot_id,name,format,state,reason,arch,manifest_sha256,wrapped_dek,signature,logical_bytes,stored_bytes,chunk_count,created_at,updated_at,deleted_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`
 
@@ -36,7 +36,7 @@ const (
 
 	sqlMarkSnapshotGCComplete = `UPDATE snapshots SET reason='gc_complete',updated_at=$1 WHERE snapshot_id=$2 AND state='deleting'`
 
-	// Explicit table qualification avoids PostgreSQL SQLSTATE 42702 while translating cleanly for MySQL.
+	// Explicit table qualification avoids PostgreSQL SQLSTATE 42702.
 	sqlUpsertSnapshotChunk = `INSERT INTO snapshot_chunks(chunk_key,project_id,cipher_sha256,size_bytes,ref_count,created_at,unreferenced_at) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(chunk_key) DO UPDATE SET ref_count=snapshot_chunks.ref_count+excluded.ref_count,unreferenced_at=0`
 
 	sqlInsertOrphanSnapshotChunk = `INSERT INTO snapshot_chunks(chunk_key,project_id,cipher_sha256,size_bytes,ref_count,created_at,unreferenced_at) VALUES($1,$2,$3,$4,0,$5,$6) ON CONFLICT(chunk_key) DO NOTHING`
@@ -88,9 +88,8 @@ const (
 	sqlListObjectsPageAfter = `SELECT id,data FROM objects WHERE kind=$1 AND id>$2 ORDER BY id ASC LIMIT $3`
 )
 
-// likePrefixPattern builds a collation-independent SQL LIKE pattern using '!'
-// as the escape character (safe identically across SQLite, PostgreSQL, and MySQL
-// regardless of collation or NO_BACKSLASH_ESCAPES mode, P2-4).
+// likePrefixPattern builds a SQL LIKE pattern using '!' to escape literal
+// wildcards in object keys on both SQLite and PostgreSQL.
 func likePrefixPattern(prefixWithSlash string) string {
 	if !strings.HasSuffix(prefixWithSlash, "/") {
 		prefixWithSlash += "/"

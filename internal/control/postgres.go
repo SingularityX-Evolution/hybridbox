@@ -36,8 +36,21 @@ type DatabaseConfig struct {
 	AllowInsecureLoopbackTest bool `json:"allow_insecure_loopback_test,omitempty"`
 }
 
+var errDatabaseDriver = errors.New("unsupported database configuration: only sqlite (omit --database-config) and postgres/postgresql (private JSON file) are supported")
+
+func checkDatabasePath(path string) error {
+	// A DSN may contain credentials. Never pass it to filesystem diagnostics.
+	if strings.Contains(path, "://") {
+		return errDatabaseDriver
+	}
+	return nil
+}
+
 func readDatabaseConfig(path string) (DatabaseConfig, error) {
 	var cfg DatabaseConfig
+	if err := checkDatabasePath(path); err != nil {
+		return cfg, err
+	}
 	fi, err := os.Lstat(path)
 	if err != nil {
 		return cfg, fmt.Errorf("read private database configuration: %w", err)
@@ -53,13 +66,19 @@ func readDatabaseConfig(path string) (DatabaseConfig, error) {
 	dec := json.NewDecoder(io.LimitReader(f, 64<<10))
 	dec.DisallowUnknownFields()
 	if err = dec.Decode(&cfg); err != nil {
-		return cfg, errors.New("invalid database configuration JSON")
+		return cfg, fmt.Errorf("invalid database configuration JSON: %w", errDatabaseDriver)
 	}
 	if err = dec.Decode(new(any)); err != io.EOF {
 		return cfg, errors.New("database configuration contains trailing data")
 	}
-	if (cfg.Driver != "postgres" && cfg.Driver != "mysql") || cfg.Host == "" || cfg.Port == 0 || cfg.Database == "" || cfg.User == "" || cfg.Password == "" {
-		return cfg, errors.New("database driver postgres or mysql, host, port, database, user and password are required")
+	if cfg.Driver == "postgresql" {
+		cfg.Driver = "postgres"
+	}
+	if cfg.Driver != "postgres" {
+		return cfg, errDatabaseDriver
+	}
+	if cfg.Host == "" || cfg.Port == 0 || cfg.Database == "" || cfg.User == "" || cfg.Password == "" {
+		return cfg, errors.New("database host, port, database, user and password are required")
 	}
 	if strings.ContainsAny(cfg.Host, "/\x00\r\n ") || strings.ContainsAny(cfg.Database+cfg.User, "\x00\r\n") {
 		return cfg, errors.New("invalid database connection fields")
@@ -81,6 +100,9 @@ func readDatabaseConfig(path string) (DatabaseConfig, error) {
 }
 
 func pgPool(cfg DatabaseConfig) (*sql.DB, error) {
+	if cfg.Driver != "postgres" && cfg.Driver != "postgresql" {
+		return nil, errDatabaseDriver
+	}
 	// Parse a fixed string, then set every sensitive/endpoint field explicitly.
 	// Environment connection defaults cannot override the configured endpoint or TLS.
 	c, err := pgx.ParseConfig("host=127.0.0.1 port=5432 user=sbx database=sbx sslmode=disable")
@@ -122,9 +144,6 @@ func pgPool(cfg DatabaseConfig) (*sql.DB, error) {
 const controlWriterLock int64 = 0x4849424354524c31
 
 func safeDatabaseError(operation string, err error) error {
-	if code, ok := mysqlErrorCode(err); ok {
-		return fmt.Errorf("%s failed (MySQL error %d)", operation, code)
-	}
 	var pe *pgconn.PgError
 	if errors.As(err, &pe) {
 		return fmt.Errorf("%s failed (PostgreSQL SQLSTATE %s)", operation, pe.Code)
@@ -143,9 +162,6 @@ func openPostgresChecked(ctx context.Context, configFile string, validate func(*
 	cfg, err := readDatabaseConfig(configFile)
 	if err != nil {
 		return nil, err
-	}
-	if cfg.Driver != "postgres" {
-		return nil, errors.New("PostgreSQL configuration is required")
 	}
 	pool, err := pgPool(cfg)
 	if err != nil {
@@ -258,7 +274,7 @@ type DatabaseCheck struct {
 // but commits no fixture records and refuses a concurrently running controller.
 func CheckDatabase(ctx context.Context, configFile string) (DatabaseCheck, error) {
 	var result DatabaseCheck
-	st, err := openCloudStore(ctx, configFile)
+	st, err := openPostgres(ctx, configFile)
 	if err != nil {
 		return result, err
 	}

@@ -17,7 +17,7 @@ Describe the desired behavior, CLI/API surface, or runtime design.
 
 - Does this affect `hbx` 4-platform pure-client dependency boundaries?
 - Does this change host/guest isolation, network egress, or snapshot trust boundaries?
-- Does this require control-plane database schema changes across SQLite, PostgreSQL, and MySQL?
+- Does this require control-plane database schema changes across SQLite and PostgreSQL?
 
 ## Alternatives Considered
 

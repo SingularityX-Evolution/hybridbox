@@ -12,7 +12,7 @@ M2 在不引入同构硬件绑定和内存快照熵池风险的前提下，将�
 ```mermaid
 flowchart TB
     Client["hbx / sbx (macOS · Linux · Windows)<br/>hbx snapshot create/list/get/delete<br/>hbx create --from-snapshot ID"] -->|HTTPS + OIDC| Control["Control Plane (Schema v3)<br/>Snapshot Registry · Chunk Refcount GC<br/>Snapshot Quota · WarmPool Status"]
-    Control --> DB[("SQLite / PostgreSQL / MySQL")]
+    Control --> DB[("PostgreSQL / SQLite")]
     Control -.->|15m Presigned Ticket| Store[("S3-Compatible Object Store<br/>Project-Scoped AEAD CAS Chunks")]
 
     subgraph Node["Compute Node (sbx agent)"]
@@ -102,7 +102,7 @@ sbx node warm-pool status --node "$NODE_ID"
 
 ### Schema `v2 -> v3` 数据模型
 
-Schema v3（`internal/control/schema_v3.go`）在 SQLite / PostgreSQL / MySQL 三方言上无损新增 4 张表，并支持可移植导出/导入：
+Schema v3（`internal/control/schema_v3.go`）在 SQLite / PostgreSQL 两种数据库上无损新增 4 张表，并支持可移植导出/导入：
 
 | 表名 | 用途 |
 | --- | --- |
@@ -134,7 +134,7 @@ Schema v3（`internal/control/schema_v3.go`）在 SQLite / PostgreSQL / MySQL �
 # 1. 创建并查询快照，将返回的 ID 赋给 SNAPSHOT_ID
 hbx snapshot create "$SANDBOX_ID" --name before-refactor --wait
 hbx snapshot list
-hbx snapshot get "$SNAPSHOT_ID"
+hbx snapshot get "$SNAPSHOT_ID" --json
 
 # 2. 从快照恢复到新沙箱
 hbx create my-dev-fork --node "$NODE_ID" --runtime linux-firecracker \

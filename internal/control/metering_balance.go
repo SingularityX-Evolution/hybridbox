@@ -28,7 +28,7 @@ const (
 	maxAdjustmentAccumulatedAbs int64 = math.MaxInt64 / 4
 )
 
-// Fixed SQL statements shared across SQLite, PostgreSQL, and MySQL (via mysqlStatement).
+// Fixed SQL statements shared by SQLite and PostgreSQL.
 const (
 	sqlSelectWindowByKey = `SELECT window_id,sandbox_id,boot_id,org_id,project_id,subject,node_id,close_reason,generation,vcpu,memory_mib,opened_at,last_tick_at,closed_at FROM metering_windows WHERE sandbox_id=$1 AND generation=$2 AND boot_id=$3`
 
@@ -125,7 +125,7 @@ func encodedScopeKey(prefix, first, second string) string {
 }
 
 // userBalanceScopeID encodes (project_id, subject) into a constant 67-byte unambiguous key
-// so balances remain strictly project-isolated and never exceed MySQL VARBINARY(1024).
+// so balances remain strictly project-isolated.
 func userBalanceScopeID(projectID, subject string) string {
 	return encodedScopeKey("pu", projectID, subject)
 }

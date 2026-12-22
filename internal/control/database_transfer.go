@@ -317,6 +317,9 @@ func exportStore(st *store, state, destination string) (DatabaseManifest, error)
 // local/remote writer lock. Empty configFile selects SQLite. Nodes and VMs are
 // never contacted. A BACKUP_COMPLETE marker is written only after all data/keys.
 func ExportDatabase(stateDir, configFile, destination string) (DatabaseManifest, error) {
+	if err := checkDatabasePath(stateDir); err != nil {
+		return DatabaseManifest{}, err
+	}
 	if configFile == "" {
 		if _, err := os.Stat(filepath.Join(stateDir, "control.sqlite")); err != nil {
 			return DatabaseManifest{}, err
@@ -453,7 +456,7 @@ func MigrateConfiguredDatabase(stateDir, sourceConfigFile, targetConfigFile, des
 	if err != nil || digestBytes(sourceRaw) != m.SHA256 {
 		return m, errors.New("source changed after backup; refusing migration")
 	}
-	target, err := openCloudStore(context.Background(), targetConfigFile)
+	target, err := openPostgres(context.Background(), targetConfigFile)
 	if err != nil {
 		return m, err
 	}
@@ -541,7 +544,7 @@ func VerifyConfiguredDatabase(stateDir, sourceConfigFile, targetConfigFile strin
 	if err = source.verifyIdentityFiles(stateDir, false); err != nil {
 		return DatabaseManifest{}, err
 	}
-	target, err := openCloudStore(context.Background(), targetConfigFile)
+	target, err := openPostgres(context.Background(), targetConfigFile)
 	if err != nil {
 		return DatabaseManifest{}, err
 	}
@@ -550,6 +553,11 @@ func VerifyConfiguredDatabase(stateDir, sourceConfigFile, targetConfigFile strin
 }
 
 func validateTransferSource(stateDir, sourceFile, targetFile string) error {
+	for _, path := range []string{stateDir, sourceFile, targetFile} {
+		if err := checkDatabasePath(path); err != nil {
+			return err
+		}
+	}
 	if targetFile == "" {
 		return errors.New("target database configuration is required")
 	}
@@ -683,6 +691,9 @@ func VerifyBackup(bundle string) (DatabaseManifest, error) {
 // latest exported authoritative state into a NEW directory and preserves all
 // identifiers and keys. It never overwrites an older state directory.
 func RestoreDatabaseToSQLite(bundle, stateDir string) (DatabaseManifest, error) {
+	if err := checkDatabasePath(stateDir); err != nil {
+		return DatabaseManifest{}, err
+	}
 	m, err := VerifyBackup(bundle)
 	if err != nil {
 		return m, err

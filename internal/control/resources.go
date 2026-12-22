@@ -180,7 +180,7 @@ func (s *Server) storageProfiles(w http.ResponseWriter, r *http.Request, a actor
 		return fail(400, "invalid_request", "metadata URL must not include credentials, query or fragment")
 	}
 	switch u.Scheme {
-	case "redis", "rediss", "mysql", "postgres", "postgresql", "sqlite3", "host-readonly":
+	case "redis", "rediss", "postgres", "postgresql", "sqlite3", "host-readonly":
 	default:
 		return fail(400, "invalid_request", "unsupported JuiceFS metadata scheme")
 	}

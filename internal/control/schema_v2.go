@@ -29,19 +29,10 @@ func (t schemaTable) columns() string {
 	return t.textCols + "," + t.intCols
 }
 
-func (t schemaTable) ddl(mysql bool) []string {
+func (t schemaTable) ddl() []string {
 	var cols []string
-	indexes := "," + t.primary + "," + t.unique + "," + t.index + "," + t.secondIndex + ","
 	for _, col := range strings.Split(t.textCols, ",") {
-		typ := "TEXT"
-		if mysql && strings.Contains(indexes, ","+col+",") {
-			typ = "VARBINARY(255)"
-			switch col {
-			case "subject", "owner_subject", "scope_id", "idem_key", "boot_id", "chunk_key":
-				typ = "VARBINARY(1024)"
-			}
-		}
-		cols = append(cols, col+" "+typ+" NOT NULL")
+		cols = append(cols, col+" TEXT NOT NULL")
 	}
 	for _, col := range strings.FieldsFunc(t.intCols, func(r rune) bool { return r == ',' }) {
 		cols = append(cols, col+" BIGINT NOT NULL")
@@ -49,10 +40,6 @@ func (t schemaTable) ddl(mysql bool) []string {
 	cols = append(cols, "PRIMARY KEY("+t.primary+")")
 	if t.unique != "" {
 		cols = append(cols, "UNIQUE("+t.unique+")")
-	}
-	suffix := ""
-	if mysql {
-		suffix = " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
 	}
 	var statements []string
 	for i, index := range []string{t.index, t.secondIndex} {
@@ -63,13 +50,9 @@ func (t schemaTable) ddl(mysql bool) []string {
 		if i > 0 {
 			name += "_2"
 		}
-		if mysql {
-			cols = append(cols, "INDEX "+name+"("+index+")")
-		} else {
-			statements = append(statements, "CREATE INDEX IF NOT EXISTS "+name+" ON "+t.name+"("+index+")")
-		}
+		statements = append(statements, "CREATE INDEX IF NOT EXISTS "+name+" ON "+t.name+"("+index+")")
 	}
-	create := "CREATE TABLE IF NOT EXISTS " + t.name + "(" + strings.Join(cols, ",") + ")" + suffix
+	create := "CREATE TABLE IF NOT EXISTS " + t.name + "(" + strings.Join(cols, ",") + ")"
 	return append([]string{create}, statements...)
 }
 

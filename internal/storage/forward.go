@@ -49,7 +49,7 @@ func parseEndpoint(raw string) (endpoint, error) {
 	if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" || !guest.ValidEndpointHostname(u.Hostname()) {
 		return endpoint{}, errors.New("approved storage endpoint must have an explicit DNS hostname and no credentials")
 	}
-	defaultPort := map[string]int{"http": 80, "https": 443, "redis": 6379, "rediss": 6379, "postgres": 5432, "mysql": 3306}
+	defaultPort := map[string]int{"http": 80, "https": 443, "redis": 6379, "rediss": 6379, "postgres": 5432, "postgresql": 5432}
 	port, ok := defaultPort[u.Scheme]
 	if !ok {
 		return endpoint{}, errors.New("unsupported approved storage endpoint scheme")

@@ -51,6 +51,9 @@ func NewSupervisor(ctx context.Context, cfg Config) (*Supervisor, error) {
 	var before map[string]string
 	var err error
 	if cfg.DatabaseConfigFile != "" {
+		if err := checkDatabasePath(cfg.DatabaseConfigFile); err != nil {
+			return nil, err
+		}
 		// Cloud identities must already exist or be generated during the first
 		// startup. Pin the private database configuration before that startup reads it.
 		raw, readErr := os.ReadFile(cfg.DatabaseConfigFile)

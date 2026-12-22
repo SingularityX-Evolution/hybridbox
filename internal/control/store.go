@@ -40,84 +40,43 @@ type storeDB struct {
 	pool     *sql.DB
 	conn     *sql.Conn
 	postgres bool
-	mysql    bool
 }
 
-func (d *storeDB) cloud() bool { return d.postgres || d.mysql }
+func (d *storeDB) cloud() bool { return d.postgres }
 func (d *storeDB) driverName() string {
-	if d.mysql {
-		return "mysql"
-	}
 	if d.postgres {
 		return "postgres"
 	}
 	return "sqlite"
 }
-func (d *storeDB) statement(q string, args []any) (string, []any) {
-	if d.mysql {
-		return mysqlStatement(q, args)
-	}
-	return q, args
-}
 
 func (d *storeDB) QueryRow(q string, args ...any) *sql.Row {
-	q, args = d.statement(q, args)
 	if d.conn != nil {
 		return d.conn.QueryRowContext(context.Background(), q, args...)
 	}
 	return d.pool.QueryRow(q, args...)
 }
 func (d *storeDB) Query(q string, args ...any) (*sql.Rows, error) {
-	q, args = d.statement(q, args)
 	if d.conn != nil {
 		return d.conn.QueryContext(context.Background(), q, args...)
 	}
 	return d.pool.Query(q, args...)
 }
 func (d *storeDB) Exec(q string, args ...any) (sql.Result, error) {
-	q, args = d.statement(q, args)
 	if d.conn != nil {
 		return d.conn.ExecContext(context.Background(), q, args...)
 	}
 	return d.pool.Exec(q, args...)
 }
 func (d *storeDB) Begin() (*storeTx, error) {
-	var tx *sql.Tx
-	var err error
 	if d.conn != nil {
-		tx, err = d.conn.BeginTx(context.Background(), nil)
-	} else {
-		tx, err = d.pool.Begin()
+		return d.conn.BeginTx(context.Background(), nil)
 	}
-	if err != nil {
-		return nil, err
-	}
-	return &storeTx{tx: tx, db: d}, nil
+	return d.pool.Begin()
 }
 
-// Every transaction uses the same dialect boundary as direct store calls.
-// Exposing only wrapped Query/Exec methods prevents MySQL statements from
-// accidentally bypassing placeholder and reserved-identifier handling.
-type storeTx struct {
-	tx *sql.Tx
-	db *storeDB
-}
+type storeTx = sql.Tx
 
-func (t *storeTx) Commit() error   { return t.tx.Commit() }
-func (t *storeTx) Rollback() error { return t.tx.Rollback() }
-
-func (t *storeTx) QueryRow(q string, args ...any) *sql.Row {
-	q, args = t.db.statement(q, args)
-	return t.tx.QueryRow(q, args...)
-}
-func (t *storeTx) Query(q string, args ...any) (*sql.Rows, error) {
-	q, args = t.db.statement(q, args)
-	return t.tx.Query(q, args...)
-}
-func (t *storeTx) Exec(q string, args ...any) (sql.Result, error) {
-	q, args = t.db.statement(q, args)
-	return t.tx.Exec(q, args...)
-}
 func (d *storeDB) Close() error {
 	var err error
 	if d.conn != nil {
@@ -144,11 +103,14 @@ func openConfiguredStoreChecked(ctx context.Context, dir, configFile string, val
 	if configFile == "" {
 		return openStore(dir)
 	}
+	if err := checkDatabasePath(configFile); err != nil {
+		return nil, err
+	}
 	lock, err := lockState(dir)
 	if err != nil {
 		return nil, err
 	}
-	st, err := openCloudStoreChecked(ctx, configFile, validate)
+	st, err := openPostgresChecked(ctx, configFile, validate)
 	if err != nil {
 		_ = lock.Close()
 		return nil, err
@@ -163,6 +125,9 @@ func lockState(dir string) (*os.File, error) {
 // Only the offline restore path may open a directory marked incomplete. All
 // normal starts, exports and migrations fail closed while this marker exists.
 func lockStateForRestore(dir string, restoring bool) (*os.File, error) {
+	if err := checkDatabasePath(dir); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}

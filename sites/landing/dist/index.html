@@ -136,7 +136,7 @@
         </div>
         <div class="platform-junction"><span aria-hidden="true">↓</span> 控制台桥接复用 sbx 客户端；CLI 也可直接使用下方两条路径</div>
         <div class="platform-paths">
-          <section class="platform-path" aria-label="控制路径"><span class="platform-step">CONTROL / 管理实例</span><h3>Go 控制面 <span>· 单控制进程</span></h3><p>身份与节点目录 · 期望状态 · 异步操作</p><div class="platform-route">节点主动连接 <span>↕ HTTPS / mTLS</span></div><small>登记、心跳、任务拉取与结果上报</small><div class="platform-db-target"><strong>控制面数据库</strong><span>SQLite · PostgreSQL · MySQL</span></div></section>
+          <section class="platform-path" aria-label="控制路径"><span class="platform-step">CONTROL / 管理实例</span><h3>Go 控制面 <span>· 单控制进程</span></h3><p>身份与节点目录 · 期望状态 · 异步操作</p><div class="platform-route">节点主动连接 <span>↕ HTTPS / mTLS</span></div><small>登记、心跳、任务拉取与结果上报</small><div class="platform-db-target"><strong>控制面数据库</strong><span>PostgreSQL（生产） · SQLite（本地）</span></div></section>
           <section class="platform-path platform-path--connection" aria-label="交互路径"><span class="platform-step">CONNECT / 进入环境</span><h3>tailcat <span>· 授权服务连接</span></h3><p>客户端 → 加密直连 / relay → 节点 Agent</p><div class="platform-route">绑定用户、服务与实例 <span>↓ 私有 SSH</span></div><small>PTY 终端、文件浏览与挂载检查</small></section>
         </div>
         <p class="platform-flow-note">浏览器不直接加入 tailcat；由服务端桥接建立连接。控制面不转发终端内容。</p>

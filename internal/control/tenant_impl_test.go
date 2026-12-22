@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -174,25 +173,6 @@ func TestTenantRegistrationModes(t *testing.T) {
 			tenantCall(t, f, newUser, "", "POST", "/v1/register", nil, 403)
 			tenantCount(t, f, "SELECT COUNT(*) FROM organizations WHERE personal=1", 1)
 		})
-	}
-}
-
-func TestTenantMySQLStatements(t *testing.T) {
-	for _, tc := range []struct {
-		sql string
-		n   int
-	}{
-		{insertOrgSQL, 6}, {insertProjectSQL, 6}, {membershipSQL, 3}, {storeMemberSQL, 6},
-		{orgListSQL, 3}, {projectListSQL, 3}, {registrationBlockSQL, 2}, {personalLookupSQL, 1},
-		{quotaLimitsSQL, 3}, {setQuotaSQL, 6}, {reserveSQL, 8}, {releaseSQL, 2},
-		{sumReservationsSQL + "r.project_id=$1 AND r.owner_subject=$2", 2},
-		{quotaUsageSQL + "r.org_id=$1", 1},
-	} {
-		got, args := mysqlStatement(tc.sql, make([]any, tc.n))
-		if strings.ContainsAny(got, "$") || strings.Contains(got, "ON CONFLICT") || strings.Contains(got, "excluded.") ||
-			strings.Count(got, "?") != len(args) || len(args) < tc.n || strings.Contains(tc.sql, "ON CONFLICT") != strings.Contains(got, "ON DUPLICATE KEY UPDATE") {
-			t.Fatalf("unsupported MySQL translation %q -> %q", tc.sql, got)
-		}
 	}
 }
 

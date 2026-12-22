@@ -26,6 +26,11 @@ func TestWarmPoolRouteIsolationAndPersistence(t *testing.T) {
 	send(400)
 	pool.Buckets = []protocol.WarmPoolBucketStatus{bucket, bucket}
 	send(400)
+	f.http.Close()
+	if err := f.s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.start()
 	for _, token := range []string{f.alice, f.bob} {
 		code, data := f.request(f.client, token, "GET", path, "", nil)
 		var v protocol.WarmPoolStatus

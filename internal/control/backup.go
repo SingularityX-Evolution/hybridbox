@@ -45,6 +45,9 @@ func (s *Server) Backup(destination string) error {
 
 // BackupState performs an offline backup and refuses a live control state lock.
 func BackupState(state, destination string) error {
+	if err := checkDatabasePath(state); err != nil {
+		return err
+	}
 	if _, err := os.Stat(filepath.Join(state, "control.sqlite")); err != nil {
 		return err
 	}
