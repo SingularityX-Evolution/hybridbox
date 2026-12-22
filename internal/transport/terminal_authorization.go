@@ -41,11 +41,6 @@ func (s *Server) serveAuthorizedTerminal(parent context.Context, conn net.Conn, 
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		// Policy validation may take time: recheck the current lease immediately
-		// before installing the new deadline, never reviving an expired stream.
-		if err := validateTerminalRenewal(current, next, time.Now()); err != nil {
-			return err
-		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if ctx.Err() != nil || s.closed || s.revoked[next.ID] || s.revoked[next.LinkID] {
@@ -53,6 +48,11 @@ func (s *Server) serveAuthorizedTerminal(parent context.Context, conn net.Conn, 
 		}
 		if _, active := s.active[conn]; !active {
 			return ErrTerminalAuthorizationDenied
+		}
+		// Policy checks and waiting for the server lock can outlast the lease.
+		// Check under both locks immediately before extending the deadline.
+		if err := validateTerminalRenewal(current, next, time.Now()); err != nil {
+			return err
 		}
 		if err := conn.SetDeadline(next.ExpiresAt); err != nil {
 			return err

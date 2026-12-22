@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/testutil"
 	"golang.org/x/sys/windows"
 )
 
@@ -43,9 +44,7 @@ func makeJunction(t *testing.T, link, target string) {
 	if err := exec.Command("cmd", "/c", "mklink", "/J", link, target).Run(); err == nil {
 		return
 	}
-	if err := os.Symlink(target, link); err != nil {
-		t.Skipf("cannot create a junction or directory symlink: %v", err)
-	}
+	testutil.Symlink(t, target, link)
 }
 
 // setDACL replaces path's DACL with the given SDDL DACL.

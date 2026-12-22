@@ -479,19 +479,24 @@ func TestEdgeSTUNMalformedOversizedAndZeroAmplification(t *testing.T) {
 	if err != nil || gotTx != txID || !mapped.IsValid() {
 		t.Fatalf("invalid response: %v %v %v", gotTx, mapped, err)
 	}
+	if _, err := srv.conn.WriteTo(make([]byte, maxSTUNResponseBytes+1), srv.LocalAddr()); err == nil {
+		t.Fatal("oversized STUN egress allowed")
+	}
+	if _, err := srv.conn.WriteTo(validReq, srv.LocalAddr()); err == nil {
+		t.Fatal("non-response STUN egress allowed")
+	}
+
+	// UDP delivery can precede WriteTo returning and recording the response.
+	// Join the server loop before checking the final counters.
+	if err := srv.Close(); err != nil {
+		t.Fatal(err)
+	}
 	stats := srv.Stats()
 	if stats.DroppedMalformed < uint64(len(malformed)) {
 		t.Fatalf("expected >= %d malformed drops, got %+v", len(malformed), stats)
 	}
 	if stats.ResponsesSent != 1 {
 		t.Fatalf("expected exactly 1 response sent, got %+v", stats)
-	}
-
-	if _, err := srv.conn.WriteTo(make([]byte, maxSTUNResponseBytes+1), srv.LocalAddr()); err == nil {
-		t.Fatal("oversized STUN egress allowed")
-	}
-	if _, err := srv.conn.WriteTo(validReq, srv.LocalAddr()); err == nil {
-		t.Fatal("non-response STUN egress allowed")
 	}
 }
 

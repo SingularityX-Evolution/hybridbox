@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/testutil"
 )
 
 func TestPrivateFileRejectsEmptyMissingAndDirectory(t *testing.T) {
@@ -49,9 +51,7 @@ func TestPrivateFileRejectsSymlinkTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 	link := filepath.Join(dir, "link.json")
-	if err := os.Symlink(target, link); err != nil {
-		t.Skipf("symlinks unavailable: %v", err)
-	}
+	testutil.Symlink(t, target, link)
 	if _, err := LstatPrivateFile(link); err == nil {
 		t.Fatal("symlink accepted as private file")
 	}

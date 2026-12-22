@@ -154,8 +154,10 @@ func TestRealTailcatTerminalRenewalPreservesShellAndRevocation(t *testing.T) {
 			g.ID = "grant-renew-" + mode
 			g.Action, g.ServiceID = "exec", ""
 			g.SourcePeerKey = client.PeerKey()
-			g.IssuedAt = time.Now().UTC()
-			g.ExpiresAt = g.IssuedAt.Add(1500 * time.Millisecond)
+			// The real handshake may finish in the same clock tick as setup.
+			now := time.Now().UTC()
+			g.IssuedAt = now.Add(-time.Second)
+			g.ExpiresAt = now.Add(1500 * time.Millisecond)
 			signed, err := authz.Sign(private, g)
 			if err != nil {
 				t.Fatal(err)

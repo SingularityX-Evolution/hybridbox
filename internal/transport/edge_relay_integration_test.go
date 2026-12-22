@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,6 +30,7 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/authz"
 	controlclient "github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/SingularityX-Evolution/hybridbox/internal/testutil"
 	"github.com/coder/websocket"
 	"tailscale.com/derp"
 	"tailscale.com/derp/derphttp"
@@ -215,22 +217,24 @@ func TestEdgeRelayKeyPersistenceAndPrivateFileBoundary(t *testing.T) {
 	if err != nil || !first.Equal(second) {
 		t.Fatal("relay identity changed", err)
 	}
-	st, err := os.Stat(path)
-	if err != nil || st.Mode().Perm() != 0600 {
+	st, err := controlclient.LstatPrivateFile(path)
+	if err != nil || (runtime.GOOS != "windows" && st.Mode().Perm() != 0600) {
 		t.Fatal("relay key permissions", err)
 	}
-	link := filepath.Join(t.TempDir(), "key-link")
-	if err := os.Symlink(path, link); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := edgeRelayKey(link); err == nil {
-		t.Fatal("symlink key accepted")
-	}
-	if err := os.Chmod(path, 0644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := edgeRelayKey(path); err == nil {
-		t.Fatal("publicly readable key accepted")
+	t.Run("symlink", func(t *testing.T) {
+		link := filepath.Join(t.TempDir(), "key-link")
+		testutil.Symlink(t, path, link)
+		if _, err := edgeRelayKey(link); err == nil {
+			t.Fatal("symlink key accepted")
+		}
+	})
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(path, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := edgeRelayKey(path); err == nil {
+			t.Fatal("publicly readable key accepted")
+		}
 	}
 }
 
