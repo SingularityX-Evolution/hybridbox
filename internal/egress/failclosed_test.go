@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
@@ -99,6 +100,34 @@ func TestFailClosedHTTPStream(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIdleCreatorTunnelSurvivesHeartbeats(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		guest, compute := net.Pipe()
+		defer guest.Close()
+		a, b := net.Pipe()
+		creator, upstream := net.Pipe()
+		defer upstream.Close()
+		go bridgeStream(t.Context(), a, compute)
+		go bridgeStream(t.Context(), b, creator)
+		go func() { _, _ = io.Copy(upstream, upstream) }()
+
+		_ = guest.SetDeadline(time.Now().Add(5 * pulseTimeout))
+		echo := func(want string) {
+			t.Helper()
+			if _, err := io.WriteString(guest, want); err != nil {
+				t.Fatal(err)
+			}
+			buf := make([]byte, len(want))
+			if _, err := io.ReadFull(guest, buf); err != nil || string(buf) != want {
+				t.Fatalf("echo %q: got %q, %v", want, buf, err)
+			}
+		}
+		echo("hello")
+		time.Sleep(3 * pulseTimeout)
+		echo("alive")
+	})
 }
 
 func TestFailClosedOneWayPartition(t *testing.T) {

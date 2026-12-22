@@ -112,6 +112,23 @@ func TestEgressDaemonProcess(t *testing.T) {
 	}
 }
 
+type egressCheckObserver struct {
+	http.ResponseWriter
+	grantID string
+	checked chan<- string
+}
+
+func (w egressCheckObserver) WriteHeader(status int) {
+	w.ResponseWriter.WriteHeader(status)
+	if status == http.StatusOK {
+		// Never block control or queue an admission check for a later probe.
+		select {
+		case w.checked <- w.grantID:
+		default:
+		}
+	}
+}
+
 // OIDC creator, mTLS compute, signed grant, loopback DERP/WireGuard and
 // private guest socket. The HTTP fixture substitutes for a local Clash port.
 func TestEgressEncryptedRevocationAndDaemonKill(t *testing.T) {
@@ -166,6 +183,7 @@ func TestEgressEncryptedRevocationAndDaemonKill(t *testing.T) {
 		}
 	}
 	// Inspect the actual daemon-to-control HTTP requests over pinned TLS.
+	checked := make(chan string)
 	creatorAPI := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, err := io.ReadAll(r.Body)
 		if err != nil || r.Header.Get("Proxy-Authorization") != "" || bytes.Contains(raw, []byte("user:pass")) || bytes.Contains(raw, []byte("dXNlcjpwYXNz")) || bytes.Contains(raw, []byte(proxy.URL)) {
@@ -174,6 +192,12 @@ func TestEgressEncryptedRevocationAndDaemonKill(t *testing.T) {
 			return
 		}
 		r.Body = io.NopCloser(bytes.NewReader(raw))
+		if r.URL.Path == "/v1/egress/grants/check" {
+			var check egress.CheckRequest
+			if json.Unmarshal(raw, &check) == nil && check.GrantID != "" {
+				w = egressCheckObserver{ResponseWriter: w, grantID: check.GrantID, checked: checked}
+			}
+		}
 		f.s.Handler().ServeHTTP(w, r)
 	}))
 	creatorAPI.TLS, err = f.s.TLSConfig()
@@ -316,12 +340,23 @@ func TestEgressEncryptedRevocationAndDaemonKill(t *testing.T) {
 		if _, err = io.ReadFull(br, buf); err != nil || string(buf) != "hello" {
 			t.Fatalf("encrypted round trip failed: %v", err)
 		}
-		time.Sleep(320 * time.Millisecond)
+		// Wait for a real daemon recheck of this idle stream. The longer
+		// idle interval is covered under virtual time in the egress tests.
+		select {
+		case id := <-checked:
+			if id != g.ID {
+				t.Fatalf("%s: daemon rechecked a different grant", action)
+			}
+		case <-upstreamClosed:
+			t.Fatalf("%s: upstream closed before daemon recheck", action)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: no successful daemon recheck", action)
+		}
 		if _, err = guest.Write([]byte("alive")); err != nil {
-			t.Fatal(err)
+			t.Fatalf("%s: write after daemon recheck: %v", action, err)
 		}
 		if _, err = io.ReadFull(br, buf); err != nil || string(buf) != "alive" {
-			t.Fatal("idle CONNECT did not survive heartbeats")
+			t.Fatalf("%s: idle CONNECT failed after daemon recheck: %v", action, err)
 		}
 		start := time.Now()
 		if action == "revoke" {
