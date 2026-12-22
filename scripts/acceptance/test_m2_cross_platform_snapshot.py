@@ -93,6 +93,50 @@ def _build_full_hardware_fixture(tmp_dir: pathlib.Path) -> tuple[dict, pathlib.P
 
 
 class M2CrossPlatformSnapshotAcceptanceTest(unittest.TestCase):
+    def test_snapshot_trailing_json(self):
+        ev = acc.build_simulated_evidence()
+        for migration in ev["migrations"]:
+            for rec in migration["snapshot_cli_lifecycle"]["executions"]:
+                argv = rec["argv"]
+                if "--json" in argv:
+                    argv.remove("--json")
+                argv.append("--json")
+        report = acc.run_acceptance_checks(mode="simulated", evidence=ev, repo_root=REPO_ROOT)
+        self.assertTrue(report["overall_passed"], report)
+
+    def test_non_string_ids_fail_with_structured_reports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            original, manifest, transcript = _build_full_hardware_fixture(pathlib.Path(tmp))
+            original_data = transcript.read_bytes()
+            events = [json.loads(line) for line in original_data.splitlines()]
+            for bad in (123, ["id"], {"id": "invalid"}):
+                for field in ("migration_id", "source_host_id", "target_host_id", "snapshot_id",
+                              "tamper_snapshot_id", "operation_id", "transcript_id"):
+                    with self.subTest(field=field, value=bad):
+                        ev = copy.deepcopy(original)
+                        mig = ev["migrations"][0]
+                        if field == "transcript_id":
+                            extra = {"seq": len(events) + 1, "operation_id": bad}
+                            data = json.dumps(events + [extra]).encode()
+                            transcript.write_bytes(data)
+                            ev["collector"]["transcript_sha256"] = hashlib.sha256(data).hexdigest()
+                        elif field == "tamper_snapshot_id":
+                            ev["tamper_rejection"]["cases"]["ciphertext_bit_flip"]["snapshot_id"] = bad
+                        elif field == "snapshot_id":
+                            mig["snapshot_cli_lifecycle"][field] = bad
+                        elif field == "operation_id":
+                            mig["snapshot_cli_lifecycle"]["executions"][0][field] = bad
+                        else:
+                            mig[field] = bad
+                        report = acc.run_acceptance_checks(
+                            mode="hardware", evidence=ev, repo_root=REPO_ROOT,
+                            manifest_path=manifest, expected_commit=SAMPLE_COMMIT,
+                        )
+                        self.assertFalse(report["overall_passed"])
+                        self.assertTrue(any(c.get("errors") for c in report["checks"]))
+                        json.dumps(report)
+                transcript.write_bytes(original_data)
+
     def test_acceptance_uses_go_compatible_canonical_digest(self):
         def _sha(s: str) -> str:
             return hashlib.sha256(s.encode("utf-8")).hexdigest()
