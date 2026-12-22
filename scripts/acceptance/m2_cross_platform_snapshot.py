@@ -807,6 +807,8 @@ def validate_bidirectional_migrations(
                 errors.append(f"duplicate migration_id: {mig_id!r}")
             seen_mig_ids.add(mig_id)
         if snap_id:
+            if snap_id in snap_ids:
+                errors.append(f"duplicate snapshot_id across migrations: {snap_id!r}")
             snap_ids.add(snap_id)
         if direction is not None:
             if direction in directions_seen:
@@ -1072,6 +1074,39 @@ def _match_unique_event(
     seq = ev["seq"]
     matched_seqs.add(seq)
     return seq
+
+
+def _extract_argv_referenced_ids(
+    argv: Any,
+    known_snapshot_ids: set[str],
+    known_operation_ids: set[str],
+) -> tuple[set[str], set[str]]:
+    """Inspect CLI argv tokens for any reference to known run snapshot or operation IDs."""
+    found_snaps: set[str] = set()
+    found_ops: set[str] = set()
+    if not isinstance(argv, list):
+        return found_snaps, found_ops
+    str_tokens = [tok for tok in argv if isinstance(tok, str)]
+    for idx, tok in enumerate(str_tokens):
+        candidates = [tok]
+        if "=" in tok:
+            _, _, rhs = tok.partition("=")
+            if rhs:
+                candidates.append(rhs)
+        for cand in candidates:
+            if cand in known_snapshot_ids:
+                found_snaps.add(cand)
+            if cand in known_operation_ids:
+                found_ops.add(cand)
+        if tok in ("--from-snapshot", "--parent") and idx + 1 < len(str_tokens):
+            nxt = str_tokens[idx + 1]
+            if nxt in known_snapshot_ids:
+                found_snaps.add(nxt)
+        if tok == "operations" and idx + 1 < len(str_tokens):
+            nxt = str_tokens[idx + 1]
+            if nxt in known_operation_ids:
+                found_ops.add(nxt)
+    return found_snaps, found_ops
 
 
 def validate_collector_transcript_and_provenance(
@@ -1369,7 +1404,10 @@ def validate_collector_transcript_and_provenance(
             get_seq = exec_seqs.get("get")
             delete_seq = exec_seqs.get("delete")
             if snap_id:
-                snap_lifecycle_seqs[snap_id] = (create_seq, delete_seq)
+                if snap_id in snap_lifecycle_seqs:
+                    errors.append(f"transcript duplicate snapshot_id across migrations: {snap_id!r}")
+                else:
+                    snap_lifecycle_seqs[snap_id] = (create_seq, delete_seq)
 
             if create_seq is not None:
                 for lbl, sq in (("snapshot_list", list_seq), ("snapshot_get", get_seq), ("restore_create", restore_seq)):
@@ -1544,6 +1582,67 @@ def validate_collector_transcript_and_provenance(
                     errors.append(
                         f"tamper.{case_name} causal violation: tamper completion ({t_done_seq}) must precede snapshot_delete ({s_delete}) for {t_snap_id}"
                     )
+
+        # Reverse sweep: reject any unmatched transcript event referencing this run's
+        # snapshot, operation, migration, or attempt identifiers (neutral unrelated
+        # collector logs that reference none of these identifiers are permitted).
+        run_snapshot_ids: set[str] = set()
+        run_operation_ids: set[str] = set()
+        run_migration_ids: set[str] = set()
+        run_attempt_ids: set[str] = set()
+        for mig in migrations:
+            if not isinstance(mig, dict):
+                continue
+            if isinstance(mig.get("migration_id"), str) and mig["migration_id"]:
+                run_migration_ids.add(mig["migration_id"])
+            lc = mig.get("snapshot_cli_lifecycle") or {}
+            if isinstance(lc.get("snapshot_id"), str) and lc["snapshot_id"]:
+                run_snapshot_ids.add(lc["snapshot_id"])
+            for rec in lc.get("executions") or []:
+                if isinstance(rec, dict) and isinstance(rec.get("operation_id"), str) and rec["operation_id"]:
+                    run_operation_ids.add(rec["operation_id"])
+            for rkey in ("restore_receipt", "restore_wait_receipt"):
+                rec = mig.get(rkey)
+                if isinstance(rec, dict) and isinstance(rec.get("operation_id"), str) and rec["operation_id"]:
+                    run_operation_ids.add(rec["operation_id"])
+        for outcome in tamper_cases.values():
+            if not isinstance(outcome, dict):
+                continue
+            if isinstance(outcome.get("attempt_id"), str) and outcome["attempt_id"]:
+                run_attempt_ids.add(outcome["attempt_id"])
+            if isinstance(outcome.get("snapshot_id"), str) and outcome["snapshot_id"]:
+                run_snapshot_ids.add(outcome["snapshot_id"])
+            if isinstance(outcome.get("operation_id"), str) and outcome["operation_id"]:
+                run_operation_ids.add(outcome["operation_id"])
+            wrec = outcome.get("wait_receipt")
+            if isinstance(wrec, dict) and isinstance(wrec.get("operation_id"), str) and wrec["operation_id"]:
+                run_operation_ids.add(wrec["operation_id"])
+
+        for ev in events:
+            seq = ev.get("seq")
+            if seq in matched_seqs:
+                continue
+            refs: list[str] = []
+            if ev.get("snapshot_id") in run_snapshot_ids:
+                refs.append(f"snapshot_id={ev['snapshot_id']!r}")
+            if ev.get("operation_id") in run_operation_ids:
+                refs.append(f"operation_id={ev['operation_id']!r}")
+            if ev.get("migration_id") in run_migration_ids:
+                refs.append(f"migration_id={ev['migration_id']!r}")
+            if ev.get("attempt_id") in run_attempt_ids:
+                refs.append(f"attempt_id={ev['attempt_id']!r}")
+            argv_snaps, argv_ops = _extract_argv_referenced_ids(
+                ev.get("argv"), run_snapshot_ids, run_operation_ids
+            )
+            for s in sorted(argv_snaps):
+                refs.append(f"argv.snapshot_id={s!r}")
+            for o in sorted(argv_ops):
+                refs.append(f"argv.operation_id={o!r}")
+            if refs:
+                errors.append(
+                    f"unmatched transcript event seq={seq} (event_type={ev.get('event_type')!r}, "
+                    f"kind={ev.get('kind')!r}) references run identifier(s): {', '.join(refs)}"
+                )
 
     return {
         "id": "collector_provenance",

@@ -553,6 +553,10 @@ class M2BenchmarkTest(unittest.TestCase):
             "mode=0711,uid=0,gid=0,size=16m,noexec,suid,nosuid,nodev",
             "mode=0711,uid=0,gid=0,size=16m,noexec,nosuid,nodev,dev",
             "mode=0711,uid=0,gid=0,size=16m,noexec,nosuid,dev,nodev",
+            "mode=0711,uid=0,gid=0,size=16m,noexec,nosuid,nodev,ro,rw",
+            "mode=0711,uid=0,gid=0,size=16m,noexec,nosuid,nodev,rw,ro",
+            "mode=0711,uid=0,gid=0,size=16m,noexec,nosuid,nodev,atime,noatime",
+            "mode=0711,uid=0,gid=0,size=16m,noexec,nosuid,nodev,noatime,atime",
         ]
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)

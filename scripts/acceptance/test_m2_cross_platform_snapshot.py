@@ -1090,6 +1090,114 @@ class M2CrossPlatformSnapshotAcceptanceTest(unittest.TestCase):
         mig_d = next(c for c in rep_disk["checks"] if c["id"] == "bidirectional_cross_platform_migrations")
         self.assertTrue(any("out of valid range [1" in e for e in mig_d["errors"]))
 
+    def test_r6_p1_1_unmatched_extra_retry_and_conflicting_wait_fail_while_neutral_log_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            ev, manifest_path, transcript_path = _build_full_hardware_fixture(root)
+            base_events = [json.loads(line) for line in transcript_path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(base_events), 25)
+
+            def _run_cli_with_extra(name: str, extra_ev: dict) -> tuple[int, dict]:
+                ev_copy = copy.deepcopy(ev)
+                all_evs = copy.deepcopy(base_events) + [extra_ev]
+                tp = root / f"{name}.jsonl"
+                raw = ("\n".join(json.dumps(x) for x in all_evs) + "\n").encode("utf-8")
+                tp.write_bytes(raw)
+                ev_copy["collector"]["transcript_path"] = str(tp)
+                ev_copy["collector"]["transcript_sha256"] = hashlib.sha256(raw).hexdigest()
+                ev_path = root / f"{name}_ev.json"
+                ev_path.write_text(json.dumps(ev_copy), encoding="utf-8")
+                out_dir = root / f"out_{name}"
+                rc = acc.main([
+                    "--mode", "hardware",
+                    "--evidence", str(ev_path),
+                    "--manifest", str(manifest_path),
+                    "--expected-commit", SAMPLE_COMMIT,
+                    "--output-dir", str(out_dir),
+                ])
+                report = json.loads((out_dir / "m2-acceptance-report.json").read_text(encoding="utf-8"))
+                return rc, report
+
+            # 1. Extra post-delete tamper retry referencing same snapshot_id with a new attempt_id MUST FAIL (exit 1).
+            extra_retry = {
+                "seq": 26,
+                "event_type": "tamper_attempt",
+                "case": "ciphertext_bit_flip",
+                "rejection_mode": "inline_wait",
+                "attempt_id": "att-extra-post-delete-retry",
+                "snapshot_id": "snap-sim-mac2linux",
+                "target_sandbox_id": "sb-extra-retry",
+                "argv": [
+                    "hbx", "create", "t-extra", "--node", "node-linux-01",
+                    "--runtime", "linux-firecracker", "--environment", "/etc/hybridbox/env.json",
+                    "--from-snapshot", "snap-sim-mac2linux", "--wait",
+                ],
+                "exit_code": 1,
+            }
+            rc_retry, rep_retry = _run_cli_with_extra("extra_retry", extra_retry)
+            self.assertEqual(rc_retry, 1)
+            self.assertFalse(rep_retry["overall_passed"])
+            self.assertEqual(rep_retry["hardware_acceptance_verdict"], "SCHEMA_ONLY_NOT_HARDWARE_VERIFIED")
+            prov_r = next(c for c in rep_retry["checks"] if c["id"] == "collector_provenance")
+            self.assertTrue(any("unmatched transcript event seq=26" in e and "snap-sim-mac2linux" in e for e in prov_r["errors"]), prov_r["errors"])
+
+            # 2. Extra conflicting wait referencing a run operation_id under a different migration_id/attempt_id MUST FAIL (exit 1).
+            run_op = ev["migrations"][0]["restore_receipt"]["operation_id"]
+            extra_wait = {
+                "seq": 26,
+                "event_type": "cli_execution",
+                "kind": "restore_wait",
+                "migration_id": "mig-unregistered-other",
+                "operation_id": run_op,
+                "operation_state": "failed",
+                "argv": ["hbx", "operations", run_op, "--wait"],
+                "exit_code": 1,
+            }
+            rc_wait, rep_wait = _run_cli_with_extra("extra_wait", extra_wait)
+            self.assertEqual(rc_wait, 1)
+            self.assertFalse(rep_wait["overall_passed"])
+            self.assertEqual(rep_wait["hardware_acceptance_verdict"], "SCHEMA_ONLY_NOT_HARDWARE_VERIFIED")
+            prov_w = next(c for c in rep_wait["checks"] if c["id"] == "collector_provenance")
+            self.assertTrue(any("unmatched transcript event seq=26" in e and run_op in e for e in prov_w["errors"]), prov_w["errors"])
+
+            # 3. Neutral unrelated collector heartbeat referencing zero run identifiers STILL PASSES with exact 25 matched events.
+            neutral_log = {
+                "seq": 26,
+                "event_type": "collector_heartbeat",
+                "message": "host telemetry healthy",
+            }
+            rc_ok, rep_ok = _run_cli_with_extra("neutral_log", neutral_log)
+            self.assertEqual(rc_ok, 0)
+            self.assertTrue(rep_ok["overall_passed"], rep_ok)
+            self.assertEqual(rep_ok["hardware_acceptance_verdict"], "HARDWARE_ACCEPTANCE_PASSED")
+            prov_ok = next(c for c in rep_ok["checks"] if c["id"] == "collector_provenance")
+            self.assertEqual(prov_ok["events_verified"], 25)
+
+    def test_r6_p2_1_duplicate_snapshot_id_across_migrations_rejected(self):
+        ev = acc.build_simulated_evidence()
+        shared_snap = ev["migrations"][0]["snapshot_cli_lifecycle"]["snapshot_id"]
+        mig1 = ev["migrations"][1]
+        mig1["snapshot_cli_lifecycle"]["snapshot_id"] = shared_snap
+        for rec in mig1["snapshot_cli_lifecycle"]["executions"]:
+            rec["snapshot_id"] = shared_snap
+            if rec["command"] == "get":
+                rec["argv"] = ["hbx", "--json", "snapshot", "get", shared_snap]
+            elif rec["command"] == "delete":
+                rec["argv"] = ["hbx", "snapshot", "delete", shared_snap, "--wait"]
+        mig1["snapshot_cli_lifecycle"]["get_after_delete_receipt"]["argv"] = ["hbx", "snapshot", "get", shared_snap]
+        mig1["snapshot_cli_lifecycle"]["cross_project_denied_receipt"]["argv"] = ["hbx", "snapshot", "get", shared_snap]
+        argv1 = mig1["restore_receipt"]["argv"]
+        argv1[argv1.index("--from-snapshot") + 1] = shared_snap
+        # Keep distinct operation_ids across both migrations to prove snapshot_id uniqueness itself rejects this.
+        self.assertNotEqual(
+            ev["migrations"][0]["restore_receipt"]["operation_id"],
+            mig1["restore_receipt"]["operation_id"],
+        )
+        rep = acc.run_acceptance_checks(mode="simulated", evidence=ev, repo_root=REPO_ROOT)
+        self.assertFalse(rep["overall_passed"])
+        mig_chk = next(c for c in rep["checks"] if c["id"] == "bidirectional_cross_platform_migrations")
+        self.assertTrue(any("duplicate snapshot_id across migrations" in e for e in mig_chk["errors"]), mig_chk["errors"])
+
 
 if __name__ == "__main__":
     unittest.main()
