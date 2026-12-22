@@ -100,7 +100,6 @@ class M2BenchmarkTest(unittest.TestCase):
         )
 
     def test_canonical_rejects_whitespace_sha256_and_int64_overflow(self):
-        # 64 chars containing ASCII whitespace: bytes.fromhex would accept, Go hex.DecodeString rejects.
         padded_ws = " " * 4 + "a" * 60
         self.assertEqual(len(padded_ws), 64)
         self.assertFalse(canon.is_valid_sha256(padded_ws))
@@ -110,12 +109,10 @@ class M2BenchmarkTest(unittest.TestCase):
             ])
 
         valid_sha = _sha("ok")
-        # size > int64 max rejected
         with self.assertRaisesRegex(ValueError, "int64 snapshot size"):
             canon.canonical_tree_sha256([
                 {"path": "big.bin", "type": "file", "mode": 0o644, "size": 1 << 63, "mod_time_ns": 0, "chunk_digests": [valid_sha]}
             ])
-        # mod_time_ns > int64 max or < int64 min rejected
         with self.assertRaisesRegex(ValueError, "int64 snapshot mod_time_ns"):
             canon.canonical_tree_sha256([
                 {"path": "future.txt", "type": "file", "mode": 0o644, "size": 1, "mod_time_ns": 1 << 63, "chunk_digests": [valid_sha]}
@@ -123,6 +120,21 @@ class M2BenchmarkTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "int64 snapshot mod_time_ns"):
             canon.canonical_tree_sha256([
                 {"path": "past.txt", "type": "file", "mode": 0o644, "size": 1, "mod_time_ns": -(1 << 63) - 1, "chunk_digests": [valid_sha]}
+            ])
+
+    def test_canonical_tree_rejects_escape_and_special_bits(self):
+        digest = hashlib.sha256(b"x").hexdigest()
+        with self.assertRaisesRegex(ValueError, "invalid workspace link target"):
+            canon.canonical_tree_sha256([
+                {"path": "link", "type": "symlink", "mode": 0o777, "size": 0, "mod_time_ns": 0, "link_target": "../../etc/passwd"}
+            ])
+        with self.assertRaisesRegex(ValueError, "invalid snapshot permissions"):
+            canon.canonical_tree_sha256([
+                {"path": "suid", "type": "file", "mode": 0o4755, "size": 1, "mod_time_ns": 0, "chunk_digests": [digest]}
+            ])
+        with self.assertRaisesRegex(ValueError, "invalid relative workspace path"):
+            canon.canonical_tree_sha256([
+                {"path": "/etc/shadow", "type": "file", "mode": 0o644, "size": 1, "mod_time_ns": 0, "chunk_digests": [digest]}
             ])
 
     def test_workspace_hygiene_allows_normal_data_and_run_notes_but_rejects_external_mounts(self):
@@ -137,7 +149,6 @@ class M2BenchmarkTest(unittest.TestCase):
         self.assertEqual(errs, [])
         self.assertTrue(canon.is_valid_sha256(digest))
 
-        # External /data mount leaked in included_mounts or entry source_mount MUST fail.
         _, errs_mnt = canon.check_workspace_hygiene(legit, included_mounts=["/workspace", "/data/shared"])
         self.assertTrue(any("external mount leaked" in e for e in errs_mnt))
 
@@ -147,7 +158,6 @@ class M2BenchmarkTest(unittest.TestCase):
         _, errs_src = canon.check_workspace_hygiene(leaked_entry)
         self.assertTrue(any("external mount" in e for e in errs_src))
 
-        # Exact run/sbx-secrets component prefix MUST still fail.
         secret_entry = [
             {"path": "run/sbx-secrets/tok", "type": "file", "mode": 0o600, "size": 6, "mod_time_ns": 0, "chunk_digests": [valid_sha]}
         ]
@@ -162,22 +172,32 @@ class M2BenchmarkTest(unittest.TestCase):
         self.assertTrue(report["bidirectional_restore_passed"])
         self.assertEqual(report["snapshot_dedup"]["mutation_numerator"], 1)
         self.assertEqual(report["snapshot_dedup"]["mutation_denominator"], 20)
+        md = bench.render_markdown(report)
+        self.assertIn("WARNING (Simulated Data)", md)
+        self.assertIn("is_hardware_measurement=false", md)
+
+    def test_hardware_mode_rejects_simulated_or_non_bool_flag(self):
+        fake = bench.build_simulated_report()
+        with self.assertRaisesRegex(ValueError, "hardware mode requires"):
+            bench.build_hardware_report(fake)
+
+        bad_flag = _valid_hardware_evidence()
+        bad_flag["is_hardware_measurement"] = "true"
+        with self.assertRaisesRegex(ValueError, "strict boolean"):
+            bench.build_hardware_report(bad_flag)
 
     def test_hardware_mode_rejects_invalid_platform_pair_and_chunk_byte_mismatch(self):
-        # Invalid (mac-vz, amd64) host metadata rejected.
         bad_host = _valid_hardware_evidence()
         bad_host["host_metadata"] = {"runtime": "mac-vz", "arch": "amd64"}
         with self.assertRaisesRegex(ValueError, "allowed \\(runtime, arch\\)"):
             bench.build_hardware_report(bad_host)
 
-        # Inconsistent new_chunk_count=0 with positive new_uploaded_bytes rejected.
         bad_chunks = _valid_hardware_evidence()
         bad_chunks["snapshot_dedup"]["new_chunk_count"] = 0
         bad_chunks["snapshot_dedup"]["incremental_uploaded_bytes"] = 1024
         with self.assertRaisesRegex(ValueError, "inconsistent new chunks"):
             bench.build_hardware_report(bad_chunks)
 
-        # Inconsistent mutation numerator/denominator vs ratio rejected.
         bad_mut = _valid_hardware_evidence()
         bad_mut["snapshot_dedup"]["mutation_numerator"] = 5
         bad_mut["snapshot_dedup"]["mutation_denominator"] = 20
@@ -191,6 +211,8 @@ class M2BenchmarkTest(unittest.TestCase):
         self.assertEqual(report["measurement_mode"], "hardware")
         self.assertTrue(report["bidirectional_restore_passed"])
         self.assertTrue(report["overall_passed"])
+        md = bench.render_markdown(report)
+        self.assertNotIn("WARNING (Simulated Data)", md)
 
     def test_hardware_mode_rejects_string_secrets_excluded_same_arch_empty_and_non_5pct(self):
         ev = _valid_hardware_evidence()
@@ -252,6 +274,13 @@ class M2BenchmarkTest(unittest.TestCase):
         self.assertEqual(res["incremental_snapshot"]["new_chunk_count"], 0)
         self.assertTrue(res["passed"])
 
+    def test_fastcdc_dedup_on_five_percent_mutation(self):
+        res = bench.run_simulated_snapshot_dedup(file_count=20, file_size_bytes=65536, mutation_fraction=0.05)
+        self.assertTrue(res["passed"])
+        self.assertLess(res["new_upload_ratio_pct"], 15.0)
+        self.assertGreater(res["incremental_snapshot"]["reused_chunk_count"], 0)
+        self.assertGreater(res["incremental_snapshot"]["new_chunk_count"], 0)
+
     def test_extract_runtime_smoke_sample(self):
         smoke = {
             "status": "passed",
@@ -269,6 +298,19 @@ class M2BenchmarkTest(unittest.TestCase):
         bad_smoke = dict(smoke, status="failed")
         with self.assertRaisesRegex(ValueError, "failed or incomplete"):
             bench.extract_runtime_smoke_sample(bad_smoke)
+
+    def test_cli_writes_both_json_and_markdown_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = pathlib.Path(tmp) / "out"
+            rc = bench.main(["--mode", "simulated", "--format", "both", "--output-dir", str(out_dir)])
+            self.assertEqual(rc, 0)
+            json_path = out_dir / "m2-benchmark-report.json"
+            md_path = out_dir / "m2-benchmark-report.md"
+            self.assertTrue(json_path.is_file())
+            self.assertTrue(md_path.is_file())
+            parsed = json.loads(json_path.read_text(encoding="utf-8"))
+            self.assertEqual(parsed["measurement_mode"], "simulated")
+            self.assertIn("# Hybridbox M2 Benchmark Report", md_path.read_text(encoding="utf-8"))
 
     def test_dev_toolchain_build_script_dry_run_and_print_plan_arches(self):
         script = REPO_ROOT / "images" / "build-dev-toolchain.sh"
@@ -291,13 +333,12 @@ class M2BenchmarkTest(unittest.TestCase):
             self.assertEqual(plan["mounts"]["secrets_tmpfs"]["mode"], "0711")
             self.assertIn("mode=0711", plan["mounts"]["secrets_tmpfs"]["options"])
 
-    def test_dev_toolchain_rejects_unsafe_install_dirs_and_unsupported_recipe_before_mount(self):
+    def test_dev_toolchain_rejects_unsafe_install_dirs_and_recipe_invariants_before_mount(self):
         script = REPO_ROOT / "images" / "build-dev-toolchain.sh"
         base_recipe = json.loads((REPO_ROOT / "images" / "dev-toolchain.json").read_text(encoding="utf-8"))
 
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            # Reject dangerous install_dir values before any mount or write.
             for bad_dir in ("/", "/dev", "/usr/local", "/usr/local/bin", "/etc/go", "/usr/local/../dev"):
                 bad = json.loads(json.dumps(base_recipe))
                 bad["toolchains"]["go"]["install_dir"] = bad_dir
@@ -305,28 +346,46 @@ class M2BenchmarkTest(unittest.TestCase):
                 rp.write_text(json.dumps(bad), encoding="utf-8")
                 proc = subprocess.run(
                     ["bash", str(script), "--dry-run", "--arch", "amd64", "--recipe", str(rp)],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    timeout=30,
+                    capture_output=True, text=True, encoding="utf-8", timeout=30,
                 )
                 self.assertNotEqual(proc.returncode, 0, f"expected failure for install_dir={bad_dir!r}")
                 self.assertIn("recipe validation failed", proc.stderr)
 
-            # Reject unsupported rootfs fstype (e.g. btrfs).
+            # Reject unsupported rootfs fstype.
             bad_fs = json.loads(json.dumps(base_recipe))
             bad_fs["mounts"]["rootfs"]["fstype"] = "btrfs"
             rp_fs = root / "bad_fs.json"
             rp_fs.write_text(json.dumps(bad_fs), encoding="utf-8")
             proc_fs = subprocess.run(
                 ["bash", str(script), "--dry-run", "--arch", "amd64", "--recipe", str(rp_fs)],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=30,
+                capture_output=True, text=True, encoding="utf-8", timeout=30,
             )
             self.assertNotEqual(proc_fs.returncode, 0)
-            self.assertIn("unsupported rootfs fstype", proc_fs.stderr)
+            self.assertIn("unsupported rootfs mount", proc_fs.stderr)
+
+            # Reject root user UID 0.
+            bad_uid = json.loads(json.dumps(base_recipe))
+            bad_uid["user"]["uid"] = 0
+            rp_uid = root / "bad_uid.json"
+            rp_uid.write_text(json.dumps(bad_uid), encoding="utf-8")
+            proc_uid = subprocess.run(
+                ["bash", str(script), "--dry-run", "--arch", "amd64", "--recipe", str(rp_uid)],
+                capture_output=True, text=True, encoding="utf-8", timeout=30,
+            )
+            self.assertNotEqual(proc_uid.returncode, 0)
+            self.assertIn("non-root integers", proc_uid.stderr)
+
+            # Reject secrets_tmpfs options drifting from mode=0711.
+            bad_sec = json.loads(json.dumps(base_recipe))
+            bad_sec["mounts"]["secrets_tmpfs"]["options"] = "mode=0700,uid=0,gid=0,size=16m,noexec,nosuid,nodev"
+            rp_sec = root / "bad_sec.json"
+            rp_sec.write_text(json.dumps(bad_sec), encoding="utf-8")
+            proc_sec = subprocess.run(
+                ["bash", str(script), "--dry-run", "--arch", "amd64", "--recipe", str(rp_sec)],
+                capture_output=True, text=True, encoding="utf-8", timeout=30,
+            )
+            self.assertNotEqual(proc_sec.returncode, 0)
+            self.assertIn("mode=0711", proc_sec.stderr)
 
             # Accept valid non-default custom install directories under /opt/.
             custom = json.loads(json.dumps(base_recipe))
@@ -336,11 +395,7 @@ class M2BenchmarkTest(unittest.TestCase):
             rp_ok.write_text(json.dumps(custom), encoding="utf-8")
             proc_ok = subprocess.run(
                 ["bash", str(script), "--dry-run", "--arch", "amd64", "--recipe", str(rp_ok)],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=30,
-                check=True,
+                capture_output=True, text=True, encoding="utf-8", timeout=30, check=True,
             )
             plan = json.loads(proc_ok.stdout)
             self.assertEqual(plan["toolchains"]["go"]["install_dir"], "/opt/hybridbox-go")
@@ -369,11 +424,7 @@ class M2BenchmarkTest(unittest.TestCase):
                     "--go-tarball", str(go_tb), "--go-sha256", hashlib.sha256(b"go-bytes").hexdigest(),
                     "--node-tarball", str(node_tb), "--node-sha256", hashlib.sha256(b"node-bytes").hexdigest(),
                 ],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=30,
-                env=env,
+                capture_output=True, text=True, encoding="utf-8", timeout=30, env=env,
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("input image SHA-256 mismatch", proc.stderr)
@@ -386,10 +437,7 @@ class M2BenchmarkTest(unittest.TestCase):
             hook.chmod(0o644)
             proc = subprocess.run(
                 ["bash", str(script), "--dry-run", "--arch", "amd64", "--cow-hook", str(hook)],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=30,
+                capture_output=True, text=True, encoding="utf-8", timeout=30,
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("executable regular file", proc.stderr)
@@ -397,14 +445,19 @@ class M2BenchmarkTest(unittest.TestCase):
             hook.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
             proc_ok = subprocess.run(
                 ["bash", str(script), "--dry-run", "--arch", "amd64", "--cow-hook", str(hook)],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=30,
-                check=True,
+                capture_output=True, text=True, encoding="utf-8", timeout=30, check=True,
             )
             plan = json.loads(proc_ok.stdout)
             self.assertEqual(plan["cow_hook"]["status"], "enabled")
+
+    def test_dev_toolchain_script_rejects_bad_sha256(self):
+        script = REPO_ROOT / "images" / "build-dev-toolchain.sh"
+        proc = subprocess.run(
+            ["bash", str(script), "--dry-run", "--go-sha256", "not-a-valid-sha"],
+            capture_output=True, text=True, encoding="utf-8", timeout=30,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("invalid --go-sha256", proc.stderr)
 
 
 if __name__ == "__main__":

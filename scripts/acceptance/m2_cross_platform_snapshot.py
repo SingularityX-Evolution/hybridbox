@@ -4,16 +4,20 @@
 Validates:
   1. Bidirectional migrations (mac-vz/arm64 -> linux-firecracker/amd64 AND
      linux-firecracker/amd64 -> mac-vz/arm64), each independently binding:
-     - CLI execution receipts (argv syntax, flags, exit_code, operation_id,
-       stdout/stderr digests) for snapshot create/list/get/delete & RBAC
-     - hbx create --from-snapshot receipt bound to node/runtime/env/snapshot_id
+     - Strict CLI argv parsing (matching cmd/hbx/main.go and operations.go)
+       for snapshot create/list/get/delete, get_after_delete (404), RBAC, and
+       create --from-snapshot
+     - Frozen snapshot state enum (creating, ready, deleting, failed)
      - Non-empty source & restored canonical trees matching Go CanonicalTreeSHA256
      - /run/sbx-secrets (TMPFS_MAGIC, mode 0711) probe bound to target sandbox_id & boot_id
-  2. Stage-bound Fail-Closed tamper rejection (ciphertext_bit_flip,
-     plain_chunk_digest_mismatch, manifest_signature_invalid, chunk_aad_index_swap)
-  3. 4-platform hbx transitive dependency purity recomputed directly from raw
-     `go list -mod=readonly -deps ./cmd/hbx` outputs (matching scripts/build.sh)
-     plus expected_commit and real on-disk binary SHA-256 verification.
+  2. Stage-bound Fail-Closed tamper rejection with independent attempt_id,
+     operation_id, strict create --from-snapshot argv, and before/after digests
+  3. Sanitized collector transcript file verification (recomputed SHA-256 and
+     event-by-event cross-checking against receipts) in hardware mode
+  4. 4-platform hbx transitive dependency purity recomputed directly from raw
+     `go list -mod=readonly -deps ./cmd/hbx` outputs bound to real Git HEAD
+     before/after collection, clean working tree, structured argv, and on-disk
+     artifact SHA-256 verification against bin/manifest.json.
 """
 
 from __future__ import annotations
@@ -71,8 +75,10 @@ EXPECTED_HBX_TARGETS = (
 )
 EXPECTED_HBX_ARTIFACTS = tuple(t[2] for t in EXPECTED_HBX_TARGETS)
 
-# Exact cryptographic stage and expected error codes for each tamper test case
-# so generic infrastructure errors cannot masquerade as expected rejection.
+# Frozen protocol.Snapshot states (internal/protocol/snapshot.go:20-24).
+FROZEN_SNAPSHOT_STATES = frozenset({"creating", "ready", "deleting", "failed"})
+
+# Exact cryptographic stage and expected error codes for each tamper test case.
 TAMPER_CASE_CONTRACTS: dict[str, dict[str, Any]] = {
     "ciphertext_bit_flip": {
         "stage": "chunk_aead",
@@ -97,53 +103,159 @@ TMPFS_MAGIC_HEX = "0x01021994"
 GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
 INTERNAL_ROOT_RE = re.compile(rf"^({re.escape(HBX_MODULE)}/internal/[^/]+)(?:/.*)?\Z")
 
+# Strict CLI flag grammars matching cmd/hbx/main.go and cmd/hbx/operations.go.
+GLOBAL_FLAGS: dict[str, str] = {
+    "--config": "str",
+    "--json": "bool",
+}
+CREATE_FLAGS: dict[str, str] = {
+    "--node": "str",
+    "--runtime": "str",
+    "--environment": "str",
+    "--from-snapshot": "str",
+    "--cpu": "str",
+    "--memory": "str",
+    "--disk": "str",
+    "--idempotency-key": "str",
+    "--trusted-lab": "bool",
+    "--wait": "bool",
+}
+SNAPSHOT_CREATE_FLAGS: dict[str, str] = {
+    "--name": "str",
+    "--parent": "str",
+    "--idempotency-key": "str",
+    "--wait": "bool",
+}
+SNAPSHOT_LIST_FLAGS: dict[str, str] = {
+    "--sandbox": "str",
+}
+SNAPSHOT_GET_FLAGS: dict[str, str] = {}
+SNAPSHOT_DELETE_FLAGS: dict[str, str] = {
+    "--wait": "bool",
+}
 
-def _valid_cli_argv(argv: Any) -> bool:
-    if not isinstance(argv, list) or len(argv) < 2 or not all(isinstance(a, str) and a for a in argv):
-        return False
+
+def parse_strict_cli_argv(
+    argv: Any,
+    *,
+    command_tokens: tuple[str, ...],
+    allowed_flags: dict[str, str],
+    required_flags: set[str],
+    expected_positionals: int,
+) -> tuple[list[str], dict[str, Any], list[str]]:
+    """Strictly parse hbx/sbx argv matching cmd/hbx/main.go & operations.go.
+
+    Enforces:
+      - binary basename in {hbx, hbx.exe, sbx}
+      - only valid global flags before command_tokens, no duplicates
+      - exact command_tokens sequence
+      - no unknown flags, no duplicate flags, no '--' delimiter
+      - exact positional count and presence of all required_flags
+    """
+    errors: list[str] = []
+    if not isinstance(argv, list) or len(argv) < 1 + len(command_tokens):
+        return [], {}, [f"invalid CLI argv length: {argv!r}"]
+    if not all(isinstance(tok, str) and tok != "" for tok in argv):
+        return [], {}, [f"CLI argv contains empty or non-string token: {argv!r}"]
+
     prog = pathlib.Path(argv[0]).name
-    return prog in ("hbx", "hbx.exe", "sbx")
+    if prog not in ("hbx", "hbx.exe", "sbx"):
+        return [], {}, [f"unexpected CLI binary {argv[0]!r}"]
 
-
-def _extract_flag_value(argv: list[str], flag_name: str) -> str | None:
-    """Parse --flag VALUE or --flag=VALUE from a CLI argv list."""
-    prefix = flag_name + "="
-    for idx, token in enumerate(argv):
-        if token == flag_name:
-            if idx + 1 < len(argv):
-                return argv[idx + 1]
-            return None
-        if token.startswith(prefix):
-            return token[len(prefix):]
-    return None
-
-
-def _positional_after_subcommand(argv: list[str], subcmd: str, value_flags: set[str]) -> list[str]:
-    """Return positional args appearing after subcmd, skipping known value-taking flags."""
-    if subcmd not in argv:
-        return []
-    pos: list[str] = []
-    i = argv.index(subcmd) + 1
-    while i < len(argv):
-        tok = argv[i]
+    idx = 1
+    global_seen: dict[str, Any] = {}
+    while idx < len(argv) and argv[idx].startswith("-"):
+        tok = argv[idx]
         if tok == "--":
-            break
-        if tok.startswith("-"):
-            if "=" not in tok and tok in value_flags:
-                i += 2
+            return [], {}, ["unexpected '--' before command"]
+        name, has_eq, val = tok.partition("=")
+        kind = GLOBAL_FLAGS.get(name)
+        if kind is None:
+            return [], {}, [f"unknown global flag {name!r} before command"]
+        if name in global_seen:
+            return [], {}, [f"duplicate global flag {name!r}"]
+        if kind == "bool":
+            if has_eq:
+                if val not in ("true", "false"):
+                    return [], {}, [f"invalid bool value for {name}: {val!r}"]
+                global_seen[name] = val == "true"
             else:
-                i += 1
-            continue
-        pos.append(tok)
-        i += 1
-    return pos
+                global_seen[name] = True
+            idx += 1
+        else:
+            if has_eq:
+                if not val:
+                    return [], {}, [f"empty value for global flag {name}"]
+                global_seen[name] = val
+                idx += 1
+            else:
+                if idx + 1 >= len(argv) or not argv[idx + 1]:
+                    return [], {}, [f"missing value for global flag {name}"]
+                global_seen[name] = argv[idx + 1]
+                idx += 2
+
+    if tuple(argv[idx : idx + len(command_tokens)]) != command_tokens:
+        return [], {}, [
+            f"expected command {list(command_tokens)!r} at index {idx}, got {argv[idx:idx+len(command_tokens)]!r}"
+        ]
+    idx += len(command_tokens)
+
+    flags: dict[str, Any] = dict(global_seen)
+    positionals: list[str] = []
+    while idx < len(argv):
+        tok = argv[idx]
+        if tok == "--":
+            errors.append("unexpected '--' delimiter in command argv")
+            break
+        if tok.startswith("-") and tok != "-":
+            name, has_eq, val = tok.partition("=")
+            kind = allowed_flags.get(name)
+            if kind is None:
+                errors.append(f"unknown flag {name!r} for {' '.join(command_tokens)}")
+                idx += 1
+                continue
+            if name in flags:
+                errors.append(f"duplicate flag {name!r} in {' '.join(command_tokens)}")
+            if kind == "bool":
+                if has_eq:
+                    if val not in ("true", "false"):
+                        errors.append(f"invalid bool value for {name}: {val!r}")
+                    else:
+                        flags[name] = val == "true"
+                else:
+                    flags[name] = True
+                idx += 1
+            else:
+                if has_eq:
+                    if not val:
+                        errors.append(f"empty value for flag {name}")
+                    else:
+                        flags[name] = val
+                    idx += 1
+                else:
+                    if idx + 1 >= len(argv) or not argv[idx + 1] or argv[idx + 1].startswith("-"):
+                        errors.append(f"missing value for flag {name}")
+                        idx += 1
+                    else:
+                        flags[name] = argv[idx + 1]
+                        idx += 2
+        else:
+            positionals.append(tok)
+            idx += 1
+
+    if len(positionals) != expected_positionals:
+        errors.append(
+            f"{' '.join(command_tokens)} requires exactly {expected_positionals} positional argument(s), got {len(positionals)}: {positionals!r}"
+        )
+    for req in sorted(required_flags):
+        if req not in flags or not flags[req]:
+            errors.append(f"{' '.join(command_tokens)} missing required flag {req}")
+
+    return positionals, flags, errors
 
 
 def recompute_hbx_dep_purity(deps_output: list[str]) -> tuple[list[str], list[str]]:
-    """Recompute scripts/build.sh:62-95 hbx dependency purity directly from go list -deps output.
-
-    Returns (missing_required_packages, forbidden_root_violations).
-    """
+    """Recompute scripts/build.sh:62-95 hbx dependency purity directly from go list -deps output."""
     if not isinstance(deps_output, list) or not all(isinstance(line, str) for line in deps_output):
         return list(HBX_REQUIRED_PACKAGES), ["invalid_deps_output"]
 
@@ -164,16 +276,62 @@ def recompute_hbx_dep_purity(deps_output: list[str]) -> tuple[list[str], list[st
     return missing_required, violations
 
 
+def _read_repo_source_state(
+    repo_root: pathlib.Path,
+    source_manifest_path: pathlib.Path | None = None,
+) -> tuple[str, bool]:
+    """Read actual Git HEAD + dirty status (or verified source manifest for exported trees)."""
+    if (repo_root / ".git").exists():
+        head = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+            check=True,
+        ).stdout.strip()
+        status = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+            check=True,
+        ).stdout.strip()
+        return head, bool(status)
+    if source_manifest_path is not None and source_manifest_path.is_file():
+        meta = json.loads(source_manifest_path.read_text(encoding="utf-8"))
+        commit = meta.get("commit", "")
+        dirty = meta.get("working_tree_dirty")
+        if not isinstance(commit, str) or not GIT_SHA_RE.match(commit) or not is_strict_bool(dirty):
+            raise ValueError(f"invalid source manifest: {source_manifest_path}")
+        return commit, dirty
+    raise ValueError("cannot determine actual source commit: no .git directory and no source_manifest_path provided")
+
+
 def collect_hbx_purity_receipt(
     repo_root: pathlib.Path,
     expected_commit: str,
     go_bin: str = "scripts/go",
+    source_manifest_path: pathlib.Path | None = None,
+    allow_dirty: bool = False,
 ) -> dict[str, Any]:
-    """Execute 4-target `go list -mod=readonly -deps ./cmd/hbx` and record raw outputs.
+    """Execute 4-target `go list -mod=readonly -deps ./cmd/hbx` bound to actual source HEAD.
 
-    Intended to be invoked on a build/acceptance host (never MBP) to produce a
-    verifiable hbx_purity_receipt without modifying frozen scripts/build.sh.
+    Intended to be invoked on a dedicated build host to produce a verifiable
+    hbx_purity_receipt without modifying frozen scripts/build.sh. Records real
+    Git HEAD before and after collection, dirty state, and structured argv.
     """
+    commit_before, dirty_before = _read_repo_source_state(repo_root, source_manifest_path)
+    if commit_before != expected_commit:
+        raise ValueError(
+            f"source HEAD before collection ({commit_before}) != expected_commit ({expected_commit})"
+        )
+    if dirty_before and not allow_dirty:
+        raise ValueError("refusing to collect purity receipt from a dirty working tree")
+
     go_exec = str((repo_root / go_bin).resolve()) if not os.path.isabs(go_bin) else go_bin
     targets: list[dict[str, Any]] = []
     for goos, goarch, artifact_rel in EXPECTED_HBX_TARGETS:
@@ -192,20 +350,35 @@ def collect_hbx_purity_receipt(
         targets.append({
             "target": f"{goos}/{goarch}",
             "env": {"GOOS": goos, "GOARCH": goarch, "CGO_ENABLED": "0"},
-            "command": " ".join(["go", "list", "-mod=readonly", "-deps", "./cmd/hbx"]),
+            "argv": argv,
             "exit_code": proc.returncode,
             "artifact_path": artifact_rel,
             "deps_output": lines,
         })
+
+    commit_after, dirty_after = _read_repo_source_state(repo_root, source_manifest_path)
+    if commit_after != commit_before:
+        raise ValueError(
+            f"source HEAD changed during collection: before={commit_before}, after={commit_after}"
+        )
+    if dirty_after and not allow_dirty:
+        raise ValueError("working tree became dirty during purity collection")
+
     return {
-        "commit": expected_commit,
+        "commit": commit_before,
+        "source_commit_before": commit_before,
+        "source_commit_after": commit_after,
+        "working_tree_dirty": bool(dirty_before or dirty_after),
         "collected_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "targets": targets,
     }
 
 
-def _validate_single_migration(migration: Any, index: int) -> tuple[dict[str, Any], tuple[str, str, str, str] | None, str]:
-    """Validate one full migration direction (lifecycle, restore, canonical trees, tmpfs-0711 probe)."""
+def _validate_single_migration(
+    migration: Any,
+    index: int,
+) -> tuple[dict[str, Any], tuple[str, str, str, str] | None, str]:
+    """Validate one full migration direction (strict CLI, frozen states, trees, tmpfs-0711 probe)."""
     errors: list[str] = []
     if not isinstance(migration, dict):
         return {"index": index, "status": "failed", "errors": ["migration entry must be an object"]}, None, ""
@@ -225,14 +398,20 @@ def _validate_single_migration(migration: Any, index: int) -> tuple[dict[str, An
     dst_sb = migration.get("target_sandbox_id", "")
     dst_node = migration.get("target_node_id", "")
     dst_boot = migration.get("target_boot_id", "")
+    src_host = migration.get("source_host_id", "")
+    dst_host = migration.get("target_host_id", "")
     for field_name, val in (
         ("source_sandbox_id", src_sb),
         ("target_sandbox_id", dst_sb),
         ("target_node_id", dst_node),
         ("target_boot_id", dst_boot),
+        ("source_host_id", src_host),
+        ("target_host_id", dst_host),
     ):
         if not isinstance(val, str) or not val.strip():
             errors.append(f"migration missing {field_name}")
+    if src_host and dst_host and src_host == dst_host:
+        errors.append("migration source_host_id and target_host_id must be distinct hosts")
 
     # 1. Lifecycle CLI receipts bound to source_sandbox_id and snapshot_id.
     lifecycle = migration.get("snapshot_cli_lifecycle")
@@ -251,28 +430,39 @@ def _validate_single_migration(migration: Any, index: int) -> tuple[dict[str, An
             errors.append("snapshot_cli_lifecycle missing executions receipts")
         else:
             seen_cmds: set[str] = set()
+            cmd_specs = {
+                "create": (SNAPSHOT_CREATE_FLAGS, 1),
+                "list": (SNAPSHOT_LIST_FLAGS, 0),
+                "get": (SNAPSHOT_GET_FLAGS, 1),
+                "delete": (SNAPSHOT_DELETE_FLAGS, 1),
+            }
             for rec in executions:
                 if not isinstance(rec, dict):
                     errors.append("execution receipt must be an object")
                     continue
                 cmd = rec.get("command")
-                argv = rec.get("argv")
-                if cmd not in ("create", "list", "get", "delete"):
+                if cmd not in cmd_specs:
                     errors.append(f"unexpected snapshot command: {cmd!r}")
                     continue
+                if cmd in seen_cmds:
+                    errors.append(f"duplicate snapshot {cmd} receipt")
+                    continue
                 seen_cmds.add(cmd)
-                if not _valid_cli_argv(argv) or "snapshot" not in argv or cmd not in argv:
-                    errors.append(f"invalid argv for snapshot {cmd}: {argv!r}")
-                else:
-                    pos = _positional_after_subcommand(
-                        argv, cmd, {"--name", "--parent", "--idempotency-key", "--sandbox", "--config"}
-                    )
-                    if cmd == "create":
-                        if not pos or (src_sb and pos[0] != src_sb):
-                            errors.append(f"snapshot create positional sandbox {pos!r} != {src_sb!r}")
-                    elif cmd in ("get", "delete"):
-                        if not pos or (bound_snap_id and pos[0] != bound_snap_id):
-                            errors.append(f"snapshot {cmd} positional ID {pos!r} != {bound_snap_id!r}")
+                allowed_flags, exp_pos = cmd_specs[cmd]
+                pos, _, parse_errs = parse_strict_cli_argv(
+                    rec.get("argv"),
+                    command_tokens=("snapshot", cmd),
+                    allowed_flags=allowed_flags,
+                    required_flags=set(),
+                    expected_positionals=exp_pos,
+                )
+                for perr in parse_errs:
+                    errors.append(f"snapshot {cmd}: {perr}")
+                if not parse_errs:
+                    if cmd == "create" and src_sb and pos[0] != src_sb:
+                        errors.append(f"snapshot create positional {pos[0]!r} != {src_sb!r}")
+                    elif cmd in ("get", "delete") and bound_snap_id and pos[0] != bound_snap_id:
+                        errors.append(f"snapshot {cmd} positional {pos[0]!r} != {bound_snap_id!r}")
                 if not is_strict_int(rec.get("exit_code")) or rec["exit_code"] != 0:
                     errors.append(f"snapshot {cmd} exit_code != 0")
                 if bound_snap_id and rec.get("snapshot_id") != bound_snap_id:
@@ -288,78 +478,115 @@ def _validate_single_migration(migration: Any, index: int) -> tuple[dict[str, An
             if missing_cmds:
                 errors.append(f"missing snapshot CLI receipts: {', '.join(missing_cmds)}")
 
+        # Strict frozen state enum from internal/protocol/snapshot.go:20-24.
         transitions = lifecycle.get("state_transitions")
-        if not isinstance(transitions, list) or transitions[:2] != ["creating", "ready"]:
-            errors.append(f"expected creating->ready state transition, got {transitions!r}")
-        elif "deleting" not in transitions and "deleted" not in transitions:
-            errors.append("missing deleting/deleted terminal transition")
+        if not isinstance(transitions, list) or not transitions:
+            errors.append("missing state_transitions")
+        else:
+            invalid_states = [st for st in transitions if st not in FROZEN_SNAPSHOT_STATES]
+            if invalid_states:
+                errors.append(
+                    f"state_transitions contains non-protocol snapshot state(s) {invalid_states!r}; "
+                    f"allowed={sorted(FROZEN_SNAPSHOT_STATES)}"
+                )
+            elif transitions != ["creating", "ready", "deleting"]:
+                errors.append(f"expected frozen state sequence ['creating', 'ready', 'deleting'], got {transitions!r}")
+
+        # Post-delete absence must be proven via get_after_delete_receipt (404 not_found).
+        post_del = lifecycle.get("get_after_delete_receipt")
+        if not isinstance(post_del, dict):
+            errors.append("missing get_after_delete_receipt confirming 404 after delete")
+        else:
+            pd_pos, _, pd_errs = parse_strict_cli_argv(
+                post_del.get("argv"),
+                command_tokens=("snapshot", "get"),
+                allowed_flags=SNAPSHOT_GET_FLAGS,
+                required_flags=set(),
+                expected_positionals=1,
+            )
+            for perr in pd_errs:
+                errors.append(f"get_after_delete_receipt: {perr}")
+            if not pd_errs and bound_snap_id and pd_pos[0] != bound_snap_id:
+                errors.append(f"get_after_delete_receipt positional {pd_pos[0]!r} != {bound_snap_id!r}")
+            if (
+                not is_strict_int(post_del.get("exit_code"))
+                or post_del["exit_code"] == 0
+                or post_del.get("http_status") != 404
+                or post_del.get("error_code") != "not_found"
+                or not is_valid_sha256(post_del.get("stderr_sha256"))
+            ):
+                errors.append("get_after_delete_receipt must record exit!=0, HTTP 404, error_code='not_found', and stderr_sha256")
 
         viewer = lifecycle.get("viewer_denied_receipt")
         if not isinstance(viewer, dict):
             errors.append("missing viewer_denied_receipt")
         else:
-            v_argv = viewer.get("argv")
-            v_pos = _positional_after_subcommand(v_argv, "create", {"--name", "--parent", "--idempotency-key", "--config"}) if isinstance(v_argv, list) else []
+            v_pos, _, v_errs = parse_strict_cli_argv(
+                viewer.get("argv"),
+                command_tokens=("snapshot", "create"),
+                allowed_flags=SNAPSHOT_CREATE_FLAGS,
+                required_flags=set(),
+                expected_positionals=1,
+            )
+            for perr in v_errs:
+                errors.append(f"viewer_denied_receipt: {perr}")
+            if not v_errs and src_sb and v_pos[0] != src_sb:
+                errors.append(f"viewer_denied_receipt positional {v_pos[0]!r} != {src_sb!r}")
             if (
-                not _valid_cli_argv(v_argv)
-                or "snapshot" not in v_argv
-                or "create" not in v_argv
-                or not v_pos
-                or (src_sb and v_pos[0] != src_sb)
-                or not is_strict_int(viewer.get("exit_code"))
+                not is_strict_int(viewer.get("exit_code"))
                 or viewer["exit_code"] == 0
                 or viewer.get("http_status") != 403
                 or viewer.get("error_code") != "forbidden"
                 or not is_valid_sha256(viewer.get("stderr_sha256"))
             ):
-                errors.append("viewer_denied_receipt invalid (must bind snapshot create <src_sb>, exit!=0, HTTP 403, forbidden, stderr_sha256)")
+                errors.append("viewer_denied_receipt must record exit!=0, HTTP 403, forbidden, stderr_sha256")
 
         cross_proj = lifecycle.get("cross_project_denied_receipt")
         if not isinstance(cross_proj, dict):
             errors.append("missing cross_project_denied_receipt")
         else:
             c_argv = cross_proj.get("argv")
-            c_cmd = "get" if isinstance(c_argv, list) and "get" in c_argv else ("delete" if isinstance(c_argv, list) and "delete" in c_argv else "")
-            c_pos = _positional_after_subcommand(c_argv, c_cmd, {"--config"}) if c_cmd else []
+            c_action = "delete" if isinstance(c_argv, list) and "delete" in c_argv else "get"
+            c_pos, _, c_errs = parse_strict_cli_argv(
+                c_argv,
+                command_tokens=("snapshot", c_action),
+                allowed_flags=SNAPSHOT_DELETE_FLAGS if c_action == "delete" else SNAPSHOT_GET_FLAGS,
+                required_flags=set(),
+                expected_positionals=1,
+            )
+            for perr in c_errs:
+                errors.append(f"cross_project_denied_receipt: {perr}")
+            if not c_errs and bound_snap_id and c_pos[0] != bound_snap_id:
+                errors.append(f"cross_project_denied_receipt positional {c_pos[0]!r} != {bound_snap_id!r}")
             if (
-                not _valid_cli_argv(c_argv)
-                or "snapshot" not in c_argv
-                or not c_cmd
-                or not c_pos
-                or (bound_snap_id and c_pos[0] != bound_snap_id)
-                or not is_strict_int(cross_proj.get("exit_code"))
+                not is_strict_int(cross_proj.get("exit_code"))
                 or cross_proj["exit_code"] == 0
                 or cross_proj.get("http_status") not in (403, 404)
                 or not is_valid_sha256(cross_proj.get("stderr_sha256"))
             ):
-                errors.append("cross_project_denied_receipt invalid (must bind snapshot get/delete <snapshot_id>, exit!=0, HTTP 403/404, stderr_sha256)")
+                errors.append("cross_project_denied_receipt must record exit!=0, HTTP 403/404, stderr_sha256")
 
-    # 2. Restore create --from-snapshot receipt (aligned with cmd/hbx/operations.go).
+    # 2. Restore create --from-snapshot receipt (strict shared create parser).
     restore = migration.get("restore_receipt")
     if not isinstance(restore, dict):
         errors.append("missing restore_receipt")
     else:
-        r_argv = restore.get("argv")
-        if not _valid_cli_argv(r_argv) or "create" not in r_argv:
-            errors.append(f"invalid restore_receipt argv: {r_argv!r}")
-        else:
-            arg_node = _extract_flag_value(r_argv, "--node")
-            arg_rt = _extract_flag_value(r_argv, "--runtime")
-            arg_env = _extract_flag_value(r_argv, "--environment")
-            arg_snap = _extract_flag_value(r_argv, "--from-snapshot")
-            r_pos = _positional_after_subcommand(
-                r_argv, "create", {"--node", "--runtime", "--environment", "--from-snapshot", "--cpu", "--memory", "--disk", "--idempotency-key", "--config"}
-            )
-            if not r_pos:
-                errors.append("restore_receipt missing positional sandbox name")
-            if not arg_node or (dst_node and arg_node != dst_node):
-                errors.append(f"restore_receipt --node {arg_node!r} != {dst_node!r}")
-            if not arg_rt or arg_rt != dst_rt:
-                errors.append(f"restore_receipt --runtime {arg_rt!r} != {dst_rt!r}")
-            if not arg_env:
-                errors.append("restore_receipt missing --environment")
-            if not arg_snap or (bound_snap_id and arg_snap != bound_snap_id):
-                errors.append(f"restore_receipt --from-snapshot {arg_snap!r} != {bound_snap_id!r}")
+        _, r_flags, r_errs = parse_strict_cli_argv(
+            restore.get("argv"),
+            command_tokens=("create",),
+            allowed_flags=CREATE_FLAGS,
+            required_flags={"--node", "--runtime", "--environment", "--from-snapshot"},
+            expected_positionals=1,
+        )
+        for perr in r_errs:
+            errors.append(f"restore_receipt: {perr}")
+        if not r_errs:
+            if dst_node and r_flags["--node"] != dst_node:
+                errors.append(f"restore_receipt --node {r_flags['--node']!r} != {dst_node!r}")
+            if r_flags["--runtime"] != dst_rt:
+                errors.append(f"restore_receipt --runtime {r_flags['--runtime']!r} != {dst_rt!r}")
+            if bound_snap_id and r_flags["--from-snapshot"] != bound_snap_id:
+                errors.append(f"restore_receipt --from-snapshot {r_flags['--from-snapshot']!r} != {bound_snap_id!r}")
         if not is_strict_int(restore.get("exit_code")) or restore["exit_code"] != 0:
             errors.append("restore_receipt exit_code != 0")
         if not isinstance(restore.get("operation_id"), str) or not restore["operation_id"].strip():
@@ -418,11 +645,17 @@ def _validate_single_migration(migration: Any, index: int) -> tuple[dict[str, An
         if not is_valid_sha256(probe.get("stdout_sha256")):
             errors.append("secrets_tmpfs_probe missing valid stdout_sha256")
 
-    direction = (src_rt, src_arch, dst_rt, dst_arch) if is_valid_runtime_arch(src_rt, src_arch) and is_valid_runtime_arch(dst_rt, dst_arch) else None
+    direction = (
+        (src_rt, src_arch, dst_rt, dst_arch)
+        if is_valid_runtime_arch(src_rt, src_arch) and is_valid_runtime_arch(dst_rt, dst_arch)
+        else None
+    )
     return (
         {
             "index": index,
             "direction": f"{src_rt}/{src_arch} -> {dst_rt}/{dst_arch}",
+            "source_host_id": src_host,
+            "target_host_id": dst_host,
             "snapshot_id": bound_snap_id,
             "target_sandbox_id": dst_sb,
             "target_boot_id": dst_boot,
@@ -478,7 +711,7 @@ def validate_bidirectional_migrations(migrations: Any) -> tuple[dict[str, Any], 
 
 
 def validate_tamper_rejection(record: Any, *, known_snapshot_ids: set[str] | None = None) -> dict[str, Any]:
-    """Validate stage-bound Fail-Closed rejection for all 4 cryptographic tamper cases."""
+    """Validate stage-bound Fail-Closed rejection using the strict create --from-snapshot CLI parser."""
     errors: list[str] = []
     if not isinstance(record, dict):
         errors.append("tamper_rejection must be a JSON object")
@@ -486,6 +719,7 @@ def validate_tamper_rejection(record: Any, *, known_snapshot_ids: set[str] | Non
     else:
         cases = record.get("cases")
 
+    seen_attempts: set[str] = set()
     if not isinstance(cases, dict):
         errors.append("tamper_rejection.cases must be a mapping")
     else:
@@ -494,16 +728,51 @@ def validate_tamper_rejection(record: Any, *, known_snapshot_ids: set[str] | Non
             if not isinstance(outcome, dict):
                 errors.append(f"missing tamper test case: {case_name}")
                 continue
+            attempt_id = outcome.get("attempt_id")
+            if not isinstance(attempt_id, str) or not attempt_id.strip():
+                errors.append(f"tamper case {case_name} missing attempt_id")
+            elif attempt_id in seen_attempts:
+                errors.append(f"tamper case {case_name} reuses duplicate attempt_id {attempt_id!r}")
+            else:
+                seen_attempts.add(attempt_id)
+
+            if not isinstance(outcome.get("operation_id"), str) or not outcome["operation_id"].strip():
+                errors.append(f"tamper case {case_name} missing operation_id")
+
             snap_id = outcome.get("snapshot_id")
             if not isinstance(snap_id, str) or not snap_id.strip():
                 errors.append(f"tamper case {case_name} missing snapshot_id")
             elif known_snapshot_ids and snap_id not in known_snapshot_ids:
                 errors.append(f"tamper case {case_name} snapshot_id {snap_id!r} not bound to verified migration")
-            if not isinstance(outcome.get("target_sandbox_id"), str) or not outcome["target_sandbox_id"].strip():
+
+            dst_sb = outcome.get("target_sandbox_id")
+            dst_node = outcome.get("target_node_id")
+            dst_rt = outcome.get("target_runtime")
+            if not isinstance(dst_sb, str) or not dst_sb.strip():
                 errors.append(f"tamper case {case_name} missing target_sandbox_id")
-            argv = outcome.get("argv")
-            if not _valid_cli_argv(argv) or "create" not in argv or _extract_flag_value(argv, "--from-snapshot") != snap_id:
-                errors.append(f"tamper case {case_name} argv must invoke create --from-snapshot <snapshot_id>")
+            if not isinstance(dst_node, str) or not dst_node.strip():
+                errors.append(f"tamper case {case_name} missing target_node_id")
+            if dst_rt not in ("linux-firecracker", "mac-vz"):
+                errors.append(f"tamper case {case_name} invalid target_runtime {dst_rt!r}")
+
+            # Same strict CLI parser as normal restore.
+            _, t_flags, t_errs = parse_strict_cli_argv(
+                outcome.get("argv"),
+                command_tokens=("create",),
+                allowed_flags=CREATE_FLAGS,
+                required_flags={"--node", "--runtime", "--environment", "--from-snapshot"},
+                expected_positionals=1,
+            )
+            for perr in t_errs:
+                errors.append(f"tamper case {case_name}: {perr}")
+            if not t_errs:
+                if dst_node and t_flags["--node"] != dst_node:
+                    errors.append(f"tamper case {case_name} --node {t_flags['--node']!r} != {dst_node!r}")
+                if dst_rt and t_flags["--runtime"] != dst_rt:
+                    errors.append(f"tamper case {case_name} --runtime {t_flags['--runtime']!r} != {dst_rt!r}")
+                if snap_id and t_flags["--from-snapshot"] != snap_id:
+                    errors.append(f"tamper case {case_name} --from-snapshot {t_flags['--from-snapshot']!r} != {snap_id!r}")
+
             if not is_strict_bool(outcome.get("rejected_fail_closed")) or outcome["rejected_fail_closed"] is not True:
                 errors.append(f"tamper case {case_name} was not rejected Fail-Closed")
             if not is_strict_bool(outcome.get("workspace_mutated")) or outcome["workspace_mutated"] is not False:
@@ -532,35 +801,203 @@ def validate_tamper_rejection(record: Any, *, known_snapshot_ids: set[str] | Non
     }
 
 
-def validate_collector_provenance(record: Any, *, mode: str) -> dict[str, Any]:
-    """Verify real hardware collector provenance; clearly separate schema pass from hardware pass."""
+def _load_transcript_events(transcript_path: pathlib.Path) -> tuple[str, list[dict[str, Any]]]:
+    """Read sanitized collector transcript (JSON array or JSONL) and compute its SHA-256."""
+    raw_bytes = transcript_path.read_bytes()
+    actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+    text = raw_bytes.decode("utf-8").strip()
+    if not text:
+        raise ValueError("transcript file is empty")
+    if text.startswith("["):
+        parsed = json.loads(text)
+        if not isinstance(parsed, list) or not all(isinstance(x, dict) for x in parsed):
+            raise ValueError("JSON transcript must be a list of event objects")
+        return actual_sha, parsed
+    events: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        item = json.loads(line)
+        if not isinstance(item, dict):
+            raise ValueError("each JSONL transcript line must be a JSON object")
+        events.append(item)
+    return actual_sha, events
+
+
+def validate_collector_transcript_and_provenance(
+    evidence: dict[str, Any],
+    *,
+    mode: str,
+    evidence_base_dir: pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Verify real hardware collector transcript file, recompute SHA-256, and cross-check every event."""
     if mode == "simulated":
         return {
             "id": "collector_provenance",
-            "title": "Hardware collector provenance & anti-simulation guard",
+            "title": "Hardware collector transcript verification & anti-simulation guard",
             "status": "passed",
             "verdict": "NOT_APPLICABLE_SIMULATED",
             "errors": [],
         }
 
     errors: list[str] = []
-    if not isinstance(record, dict):
-        errors.append("hardware mode requires collector provenance object")
-    else:
-        for field in ("collector_version", "collected_at", "source_host_id", "target_host_id"):
-            val = record.get(field)
-            if not isinstance(val, str) or not val.strip():
-                errors.append(f"collector missing {field}")
-        if not is_strict_bool(record.get("simulated_fixture")) or record["simulated_fixture"] is not False:
-            errors.append("collector.simulated_fixture must be strict boolean false for hardware acceptance")
-        if not is_valid_sha256(record.get("transcript_sha256")):
-            errors.append("collector missing valid transcript_sha256")
+    collector = evidence.get("collector")
+    if not isinstance(collector, dict):
+        return {
+            "id": "collector_provenance",
+            "title": "Hardware collector transcript verification & anti-simulation guard",
+            "status": "failed",
+            "verdict": "SCHEMA_ONLY_NOT_HARDWARE_VERIFIED",
+            "errors": ["hardware mode requires collector object with readable transcript_path"],
+        }
+
+    for field in ("collector_version", "collected_at", "source_host_id", "target_host_id", "transcript_path"):
+        val = collector.get(field)
+        if not isinstance(val, str) or not val.strip():
+            errors.append(f"collector missing {field}")
+    if collector.get("source_host_id") and collector.get("source_host_id") == collector.get("target_host_id"):
+        errors.append("collector source_host_id and target_host_id must be distinct")
+    if not is_strict_bool(collector.get("simulated_fixture")) or collector["simulated_fixture"] is not False:
+        errors.append("collector.simulated_fixture must be strict boolean false for hardware acceptance")
+    expected_sha = collector.get("transcript_sha256")
+    if not is_valid_sha256(expected_sha):
+        errors.append("collector missing valid transcript_sha256")
+
+    t_path_raw = collector.get("transcript_path")
+    events: list[dict[str, Any]] = []
+    if isinstance(t_path_raw, str) and t_path_raw.strip():
+        t_path = pathlib.Path(t_path_raw)
+        if not t_path.is_absolute() and evidence_base_dir is not None:
+            t_path = evidence_base_dir / t_path
+        if not t_path.is_file():
+            errors.append(f"collector transcript file not found: {t_path}")
+        else:
+            try:
+                actual_sha, events = _load_transcript_events(t_path)
+            except Exception as exc:
+                errors.append(f"cannot parse collector transcript {t_path}: {exc}")
+            else:
+                if is_valid_sha256(expected_sha) and actual_sha != expected_sha:
+                    errors.append(
+                        f"collector transcript SHA-256 mismatch: disk={actual_sha} != claimed={expected_sha}"
+                    )
+
+    # Cross-check host pairs, CLI receipts, tmpfs probes, tree digests, and tamper attempts against transcript events.
+    if not errors and events:
+        collector_hosts = {collector["source_host_id"], collector["target_host_id"]}
+        migrations = evidence.get("migrations") or []
+        for idx, mig in enumerate(migrations):
+            if not isinstance(mig, dict):
+                continue
+            mig_hosts = {mig.get("source_host_id"), mig.get("target_host_id")}
+            if mig_hosts != collector_hosts:
+                errors.append(f"migration[{idx}] hosts {sorted(str(h) for h in mig_hosts)} != collector hosts {sorted(collector_hosts)}")
+
+            lc = mig.get("snapshot_cli_lifecycle") or {}
+            snap_id = lc.get("snapshot_id", "")
+            for rec in lc.get("executions") or []:
+                if not isinstance(rec, dict):
+                    continue
+                cmd = rec.get("command")
+                matched = any(
+                    ev.get("event_type") == "cli_execution"
+                    and ev.get("kind") == f"snapshot_{cmd}"
+                    and ev.get("snapshot_id") == snap_id
+                    and ev.get("argv") == rec.get("argv")
+                    and ev.get("exit_code") == rec.get("exit_code")
+                    and ev.get("stdout_sha256") == rec.get("stdout_sha256")
+                    and (cmd not in ("create", "delete") or (ev.get("operation_id") == rec.get("operation_id") and ev.get("operation_state") == rec.get("operation_state")))
+                    for ev in events
+                )
+                if not matched:
+                    errors.append(f"transcript missing matching cli_execution for migration[{idx}] snapshot_{cmd}")
+
+            for kind_key, receipt_key in (
+                ("snapshot_get_after_delete", "get_after_delete_receipt"),
+                ("snapshot_viewer_denied", "viewer_denied_receipt"),
+                ("snapshot_cross_project_denied", "cross_project_denied_receipt"),
+            ):
+                rec = lc.get(receipt_key) or {}
+                matched = any(
+                    ev.get("event_type") == "cli_execution"
+                    and ev.get("kind") == kind_key
+                    and ev.get("argv") == rec.get("argv")
+                    and ev.get("exit_code") == rec.get("exit_code")
+                    and ev.get("http_status") == rec.get("http_status")
+                    and ev.get("stderr_sha256") == rec.get("stderr_sha256")
+                    for ev in events
+                )
+                if not matched:
+                    errors.append(f"transcript missing matching {kind_key} for migration[{idx}]")
+
+            restore = mig.get("restore_receipt") or {}
+            if not any(
+                ev.get("event_type") == "cli_execution"
+                and ev.get("kind") == "restore_create"
+                and ev.get("snapshot_id") == snap_id
+                and ev.get("argv") == restore.get("argv")
+                and ev.get("exit_code") == restore.get("exit_code")
+                and ev.get("operation_id") == restore.get("operation_id")
+                and ev.get("operation_state") == restore.get("operation_state")
+                and ev.get("target_sandbox_id") == mig.get("target_sandbox_id")
+                and ev.get("target_boot_id") == mig.get("target_boot_id")
+                and ev.get("stdout_sha256") == restore.get("stdout_sha256")
+                for ev in events
+            ):
+                errors.append(f"transcript missing matching restore_create event for migration[{idx}]")
+
+            probe = mig.get("secrets_tmpfs_probe") or {}
+            if not any(
+                ev.get("event_type") == "tmpfs_probe"
+                and ev.get("sandbox_id") == mig.get("target_sandbox_id")
+                and ev.get("boot_id") == mig.get("target_boot_id")
+                and ev.get("path") == "/run/sbx-secrets"
+                and str(ev.get("fs_magic", "")).lower() == TMPFS_MAGIC_HEX
+                and ev.get("mode") == "0711"
+                and ev.get("owner_uid") == 0
+                and ev.get("stdout_sha256") == probe.get("stdout_sha256")
+                for ev in events
+            ):
+                errors.append(f"transcript missing matching tmpfs_probe event for migration[{idx}]")
+
+            if not any(
+                ev.get("event_type") == "tree_digest"
+                and ev.get("snapshot_id") == snap_id
+                and ev.get("target_sandbox_id") == mig.get("target_sandbox_id")
+                and ev.get("canonical_tree_sha256") == mig.get("reported_tree_sha256")
+                for ev in events
+            ):
+                errors.append(f"transcript missing matching tree_digest event for migration[{idx}]")
+
+        tamper_cases = (evidence.get("tamper_rejection") or {}).get("cases") or {}
+        for case_name, outcome in tamper_cases.items():
+            if not isinstance(outcome, dict):
+                continue
+            if not any(
+                ev.get("event_type") == "tamper_attempt"
+                and ev.get("case") == case_name
+                and ev.get("attempt_id") == outcome.get("attempt_id")
+                and ev.get("operation_id") == outcome.get("operation_id")
+                and ev.get("snapshot_id") == outcome.get("snapshot_id")
+                and ev.get("target_sandbox_id") == outcome.get("target_sandbox_id")
+                and ev.get("argv") == outcome.get("argv")
+                and ev.get("exit_code") == outcome.get("exit_code")
+                and ev.get("failed_stage") == outcome.get("failed_stage")
+                and ev.get("error_code") == outcome.get("error_code")
+                and ev.get("before_workspace_sha256") == outcome.get("before_workspace_sha256")
+                and ev.get("after_workspace_sha256") == outcome.get("after_workspace_sha256")
+                and ev.get("stderr_sha256") == outcome.get("stderr_sha256")
+                for ev in events
+            ):
+                errors.append(f"transcript missing matching tamper_attempt event for {case_name}")
 
     return {
         "id": "collector_provenance",
-        "title": "Hardware collector provenance & anti-simulation guard",
+        "title": "Hardware collector transcript verification & anti-simulation guard",
         "status": "passed" if not errors else "failed",
         "verdict": "HARDWARE_PROVENANCE_VERIFIED" if not errors else "SCHEMA_ONLY_NOT_HARDWARE_VERIFIED",
+        "events_verified": len(events),
         "errors": errors,
     }
 
@@ -574,7 +1011,7 @@ def validate_hbx_four_platform_purity(
     expected_commit: str | None = None,
     bin_dir: pathlib.Path | None = None,
 ) -> dict[str, Any]:
-    """Check cmd/hbx static imports plus (in hardware mode) recomputed 4-target transitive deps & disk hashes."""
+    """Check cmd/hbx static imports plus (in hardware mode) recomputed 4-target transitive deps, clean HEAD & disk hashes."""
     errors: list[str] = []
     hbx_dir = repo_root / "cmd" / "hbx"
     if not hbx_dir.is_dir():
@@ -612,9 +1049,13 @@ def validate_hbx_four_platform_purity(
                 errors.append(f"manifest missing valid 40-hex commit SHA: {commit!r}")
             elif expected_commit and commit != expected_commit:
                 errors.append(f"manifest commit {commit} != expected_commit {expected_commit}")
+            if mode == "hardware":
+                dirty_flag = manifest_data.get("working_tree_dirty")
+                if not is_strict_bool(dirty_flag) or dirty_flag is not False:
+                    errors.append(f"manifest working_tree_dirty must be false for hardware acceptance, got {dirty_flag!r}")
             files = manifest_data.get("files", {})
             artifact_root = bin_dir if bin_dir is not None else manifest_path.parent
-            for _, _, artifact in EXPECTED_HBX_ARTIFACTS_WITH_TARGETS():
+            for _, _, artifact in EXPECTED_HBX_TARGETS:
                 meta = files.get(artifact)
                 if not isinstance(meta, dict) or not is_valid_sha256(meta.get("sha256")) or not is_strict_int(meta.get("bytes")) or meta["bytes"] <= 0:
                     errors.append(f"missing or invalid 4-platform hbx manifest entry: {artifact}")
@@ -640,15 +1081,27 @@ def validate_hbx_four_platform_purity(
             errors.append("hardware mode requires hbx_purity_receipt with raw 4-target go list -deps outputs")
         else:
             receipt_commit = build_purity_receipt.get("commit", "")
-            if not isinstance(receipt_commit, str) or not GIT_SHA_RE.match(receipt_commit):
-                errors.append(f"hbx_purity_receipt missing valid 40-hex commit: {receipt_commit!r}")
-            else:
-                if expected_commit and receipt_commit != expected_commit:
-                    errors.append(f"hbx_purity_receipt commit {receipt_commit} != expected_commit {expected_commit}")
-                if manifest_data is not None and receipt_commit != manifest_data.get("commit"):
-                    errors.append(
-                        f"hbx_purity_receipt commit {receipt_commit} != manifest commit {manifest_data.get('commit')}"
-                    )
+            before_commit = build_purity_receipt.get("source_commit_before", "")
+            after_commit = build_purity_receipt.get("source_commit_after", "")
+            receipt_dirty = build_purity_receipt.get("working_tree_dirty")
+
+            for label, val in (
+                ("commit", receipt_commit),
+                ("source_commit_before", before_commit),
+                ("source_commit_after", after_commit),
+            ):
+                if not isinstance(val, str) or not GIT_SHA_RE.match(val):
+                    errors.append(f"hbx_purity_receipt missing valid 40-hex {label}: {val!r}")
+            if before_commit and after_commit and before_commit != after_commit:
+                errors.append(f"source HEAD changed during purity collection: before={before_commit} != after={after_commit}")
+            if before_commit and receipt_commit and before_commit != receipt_commit:
+                errors.append(f"hbx_purity_receipt commit {receipt_commit} != source_commit_before {before_commit}")
+            if expected_commit and before_commit and before_commit != expected_commit:
+                errors.append(f"hbx_purity_receipt source_commit_before {before_commit} != expected_commit {expected_commit}")
+            if manifest_data is not None and before_commit and before_commit != manifest_data.get("commit"):
+                errors.append(f"hbx_purity_receipt source_commit_before {before_commit} != manifest commit {manifest_data.get('commit')}")
+            if not is_strict_bool(receipt_dirty) or receipt_dirty is not False:
+                errors.append(f"hbx_purity_receipt working_tree_dirty must be false, got {receipt_dirty!r}")
 
             targets_raw = build_purity_receipt.get("targets")
             if not isinstance(targets_raw, list):
@@ -680,15 +1133,22 @@ def validate_hbx_four_platform_purity(
                         errors.append(
                             f"target {tkey} env mismatch: expected GOOS={exp_os} GOARCH={exp_arch} CGO_ENABLED=0, got {env_obj!r}"
                         )
-                    cmd = str(trec.get("command", ""))
-                    if "go list" not in cmd or "-deps" not in cmd or "./cmd/hbx" not in cmd:
-                        errors.append(f"target {tkey} receipt command must run go list -deps ./cmd/hbx")
+                    argv = trec.get("argv")
+                    if (
+                        not isinstance(argv, list)
+                        or len(argv) < 5
+                        or not all(isinstance(a, str) and a for a in argv)
+                        or pathlib.Path(argv[0]).name != "go"
+                        or argv[1:] != ["list", "-mod=readonly", "-deps", "./cmd/hbx"]
+                    ):
+                        errors.append(
+                            f"target {tkey} argv must be [<go>, 'list', '-mod=readonly', '-deps', './cmd/hbx'], got {argv!r}"
+                        )
                     if not is_strict_int(trec.get("exit_code")) or trec["exit_code"] != 0:
                         errors.append(f"target {tkey} dependency check exit_code != 0")
                     if trec.get("artifact_path") != exp_art:
                         errors.append(f"target {tkey} artifact_path {trec.get('artifact_path')!r} != {exp_art!r}")
 
-                    # Recompute purity directly from raw deps_output (never trust self-reported violations).
                     deps_output = trec.get("deps_output")
                     if not isinstance(deps_output, list) or not deps_output:
                         errors.append(f"target {tkey} missing raw deps_output list from go list -deps")
@@ -715,8 +1175,8 @@ def validate_hbx_four_platform_purity(
     }
 
 
-def EXPECTED_HBX_ARTIFACTS_WITH_TARGETS() -> tuple[tuple[str, str, str], ...]:
-    return EXPECTED_HBX_TARGETS
+def _digest(label: str) -> str:
+    return hashlib.sha256(label.encode("utf-8")).hexdigest()
 
 
 def _make_migration_fixture(
@@ -725,6 +1185,8 @@ def _make_migration_fixture(
     src_arch: str,
     dst_rt: str,
     dst_arch: str,
+    src_host: str,
+    dst_host: str,
     snap_id: str,
     src_sb: str,
     dst_sb: str,
@@ -733,13 +1195,13 @@ def _make_migration_fixture(
     entries: list[dict[str, Any]],
 ) -> dict[str, Any]:
     tree_sha = canonical_tree_sha256(entries)
-    out_sha = hashlib.sha256(f"stdout:{snap_id}".encode("utf-8")).hexdigest()
-    err_sha = hashlib.sha256(f"stderr:{snap_id}".encode("utf-8")).hexdigest()
     return {
         "source_runtime": src_rt,
         "source_arch": src_arch,
         "target_runtime": dst_rt,
         "target_arch": dst_arch,
+        "source_host_id": src_host,
+        "target_host_id": dst_host,
         "source_sandbox_id": src_sb,
         "target_sandbox_id": dst_sb,
         "target_node_id": dst_node,
@@ -748,14 +1210,15 @@ def _make_migration_fixture(
         "snapshot_cli_lifecycle": {
             "snapshot_id": snap_id,
             "executions": [
-                {"command": "create", "argv": ["hbx", "snapshot", "create", src_sb, "--name", "m2-check", "--wait"], "exit_code": 0, "snapshot_id": snap_id, "operation_id": f"op-create-{snap_id}", "operation_state": "succeeded", "stdout_sha256": out_sha},
-                {"command": "list", "argv": ["hbx", "snapshot", "list", "--json"], "exit_code": 0, "snapshot_id": snap_id, "stdout_sha256": out_sha},
-                {"command": "get", "argv": ["hbx", "snapshot", "get", snap_id, "--json"], "exit_code": 0, "snapshot_id": snap_id, "stdout_sha256": out_sha},
-                {"command": "delete", "argv": ["hbx", "snapshot", "delete", snap_id], "exit_code": 0, "snapshot_id": snap_id, "operation_id": f"op-delete-{snap_id}", "operation_state": "succeeded", "stdout_sha256": out_sha},
+                {"command": "create", "argv": ["hbx", "snapshot", "create", src_sb, "--name", "m2-check", "--wait"], "exit_code": 0, "snapshot_id": snap_id, "operation_id": f"op-create-{snap_id}", "operation_state": "succeeded", "stdout_sha256": _digest(f"out:create:{snap_id}")},
+                {"command": "list", "argv": ["hbx", "--json", "snapshot", "list"], "exit_code": 0, "snapshot_id": snap_id, "stdout_sha256": _digest(f"out:list:{snap_id}")},
+                {"command": "get", "argv": ["hbx", "--json", "snapshot", "get", snap_id], "exit_code": 0, "snapshot_id": snap_id, "stdout_sha256": _digest(f"out:get:{snap_id}")},
+                {"command": "delete", "argv": ["hbx", "snapshot", "delete", snap_id, "--wait"], "exit_code": 0, "snapshot_id": snap_id, "operation_id": f"op-delete-{snap_id}", "operation_state": "succeeded", "stdout_sha256": _digest(f"out:delete:{snap_id}")},
             ],
-            "state_transitions": ["creating", "ready", "deleting", "deleted"],
-            "viewer_denied_receipt": {"argv": ["hbx", "snapshot", "create", src_sb], "exit_code": 1, "http_status": 403, "error_code": "forbidden", "stderr_sha256": err_sha},
-            "cross_project_denied_receipt": {"argv": ["hbx", "snapshot", "get", snap_id], "exit_code": 1, "http_status": 404, "stderr_sha256": err_sha},
+            "state_transitions": ["creating", "ready", "deleting"],
+            "get_after_delete_receipt": {"argv": ["hbx", "snapshot", "get", snap_id], "exit_code": 1, "http_status": 404, "error_code": "not_found", "stderr_sha256": _digest(f"err:after-del:{snap_id}")},
+            "viewer_denied_receipt": {"argv": ["hbx", "snapshot", "create", src_sb], "exit_code": 1, "http_status": 403, "error_code": "forbidden", "stderr_sha256": _digest(f"err:viewer:{snap_id}")},
+            "cross_project_denied_receipt": {"argv": ["hbx", "snapshot", "get", snap_id], "exit_code": 1, "http_status": 404, "stderr_sha256": _digest(f"err:xproj:{snap_id}")},
         },
         "restore_receipt": {
             "argv": ["hbx", "create", f"clone-{dst_sb}", "--node", dst_node, "--runtime", dst_rt, "--environment", "/etc/hybridbox/env.json", "--from-snapshot", snap_id, "--wait"],
@@ -764,7 +1227,7 @@ def _make_migration_fixture(
             "operation_state": "succeeded",
             "target_sandbox_id": dst_sb,
             "target_boot_id": dst_boot,
-            "stdout_sha256": out_sha,
+            "stdout_sha256": _digest(f"out:restore:{snap_id}"),
         },
         "source_entries": entries,
         "restored_entries": list(entries),
@@ -776,9 +1239,91 @@ def _make_migration_fixture(
             "fs_magic": TMPFS_MAGIC_HEX,
             "mode": "0711",
             "owner_uid": 0,
-            "stdout_sha256": out_sha,
+            "stdout_sha256": _digest(f"out:probe:{dst_sb}:{dst_boot}"),
         },
     }
+
+
+def build_transcript_events_from_evidence(evidence: dict[str, Any]) -> list[dict[str, Any]]:
+    """Build matching sanitized JSONL transcript events for test/collector workflows."""
+    events: list[dict[str, Any]] = []
+    for mig in evidence.get("migrations", []):
+        lc = mig["snapshot_cli_lifecycle"]
+        snap_id = lc["snapshot_id"]
+        for rec in lc["executions"]:
+            ev = {
+                "event_type": "cli_execution",
+                "kind": f"snapshot_{rec['command']}",
+                "snapshot_id": snap_id,
+                "argv": rec["argv"],
+                "exit_code": rec["exit_code"],
+                "stdout_sha256": rec["stdout_sha256"],
+            }
+            if "operation_id" in rec:
+                ev["operation_id"] = rec["operation_id"]
+                ev["operation_state"] = rec["operation_state"]
+            events.append(ev)
+        for kind_key, rkey in (
+            ("snapshot_get_after_delete", "get_after_delete_receipt"),
+            ("snapshot_viewer_denied", "viewer_denied_receipt"),
+            ("snapshot_cross_project_denied", "cross_project_denied_receipt"),
+        ):
+            rec = lc[rkey]
+            events.append({
+                "event_type": "cli_execution",
+                "kind": kind_key,
+                "argv": rec["argv"],
+                "exit_code": rec["exit_code"],
+                "http_status": rec["http_status"],
+                "stderr_sha256": rec["stderr_sha256"],
+            })
+        restore = mig["restore_receipt"]
+        events.append({
+            "event_type": "cli_execution",
+            "kind": "restore_create",
+            "snapshot_id": snap_id,
+            "argv": restore["argv"],
+            "exit_code": restore["exit_code"],
+            "operation_id": restore["operation_id"],
+            "operation_state": restore["operation_state"],
+            "target_sandbox_id": mig["target_sandbox_id"],
+            "target_boot_id": mig["target_boot_id"],
+            "stdout_sha256": restore["stdout_sha256"],
+        })
+        probe = mig["secrets_tmpfs_probe"]
+        events.append({
+            "event_type": "tmpfs_probe",
+            "sandbox_id": probe["sandbox_id"],
+            "boot_id": probe["boot_id"],
+            "path": probe["path"],
+            "fs_magic": probe["fs_magic"],
+            "mode": probe["mode"],
+            "owner_uid": probe["owner_uid"],
+            "stdout_sha256": probe["stdout_sha256"],
+        })
+        events.append({
+            "event_type": "tree_digest",
+            "snapshot_id": snap_id,
+            "target_sandbox_id": mig["target_sandbox_id"],
+            "canonical_tree_sha256": mig["reported_tree_sha256"],
+        })
+    for case_name, outcome in evidence.get("tamper_rejection", {}).get("cases", {}).items():
+        events.append({
+            "event_type": "tamper_attempt",
+            "case": case_name,
+            "attempt_id": outcome["attempt_id"],
+            "operation_id": outcome["operation_id"],
+            "snapshot_id": outcome["snapshot_id"],
+            "target_sandbox_id": outcome["target_sandbox_id"],
+            "argv": outcome["argv"],
+            "exit_code": outcome["exit_code"],
+            "failed_stage": outcome["failed_stage"],
+            "error_code": outcome["error_code"],
+            "before_workspace_sha256": outcome["before_workspace_sha256"],
+            "after_workspace_sha256": outcome["after_workspace_sha256"],
+            "stderr_sha256": outcome["stderr_sha256"],
+        })
+    return events
 
 
 def build_simulated_evidence() -> dict[str, Any]:
@@ -793,69 +1338,86 @@ def build_simulated_evidence() -> dict[str, Any]:
         {"path": "docs/app.link", "type": "symlink", "mode": 0o777, "size": 0, "mod_time_ns": 1734825600000000000, "link_target": "../app.py"},
     ]
     tree_sha = canonical_tree_sha256(entries)
-    err_sha = hashlib.sha256(b"tamper-rejected").hexdigest()
 
     mig_mac_to_linux = _make_migration_fixture(
         src_rt="mac-vz", src_arch="arm64", dst_rt="linux-firecracker", dst_arch="amd64",
+        src_host="host-mac-arm64-01", dst_host="host-kvm-amd64-01",
         snap_id="snap-sim-mac2linux", src_sb="sb-sim-mac-1", dst_sb="sb-sim-linux-1",
         dst_node="node-linux-01", dst_boot="boot-linux-01", entries=entries,
     )
     mig_linux_to_mac = _make_migration_fixture(
         src_rt="linux-firecracker", src_arch="amd64", dst_rt="mac-vz", dst_arch="arm64",
+        src_host="host-kvm-amd64-01", dst_host="host-mac-arm64-01",
         snap_id="snap-sim-linux2mac", src_sb="sb-sim-linux-2", dst_sb="sb-sim-mac-2",
         dst_node="node-mac-01", dst_boot="boot-mac-01", entries=entries,
     )
 
     tamper_cases = {
         "ciphertext_bit_flip": {
+            "attempt_id": "att-tamper-1",
+            "operation_id": "op-tamper-1",
             "snapshot_id": "snap-sim-mac2linux",
             "target_sandbox_id": "sb-tamper-1",
-            "argv": ["hbx", "create", "t1", "--node", "node-linux-01", "--runtime", "linux-firecracker", "--environment", "env.json", "--from-snapshot", "snap-sim-mac2linux"],
+            "target_node_id": "node-linux-01",
+            "target_runtime": "linux-firecracker",
+            "argv": ["hbx", "create", "t1", "--node", "node-linux-01", "--runtime", "linux-firecracker", "--environment", "/etc/hybridbox/env.json", "--from-snapshot", "snap-sim-mac2linux"],
             "rejected_fail_closed": True,
             "workspace_mutated": False,
             "exit_code": 1,
             "failed_stage": "chunk_aead",
             "error_code": "chunk_aead_mismatch",
-            "stderr_sha256": err_sha,
+            "stderr_sha256": _digest("err:tamper:1"),
             "before_workspace_sha256": tree_sha,
             "after_workspace_sha256": tree_sha,
         },
         "plain_chunk_digest_mismatch": {
+            "attempt_id": "att-tamper-2",
+            "operation_id": "op-tamper-2",
             "snapshot_id": "snap-sim-mac2linux",
             "target_sandbox_id": "sb-tamper-2",
-            "argv": ["hbx", "create", "t2", "--node", "node-linux-01", "--runtime", "linux-firecracker", "--environment", "env.json", "--from-snapshot", "snap-sim-mac2linux"],
+            "target_node_id": "node-linux-01",
+            "target_runtime": "linux-firecracker",
+            "argv": ["hbx", "create", "t2", "--node", "node-linux-01", "--runtime", "linux-firecracker", "--environment", "/etc/hybridbox/env.json", "--from-snapshot", "snap-sim-mac2linux"],
             "rejected_fail_closed": True,
             "workspace_mutated": False,
             "exit_code": 1,
             "failed_stage": "chunk_digest",
             "error_code": "chunk_plain_sha256_mismatch",
-            "stderr_sha256": err_sha,
+            "stderr_sha256": _digest("err:tamper:2"),
             "before_workspace_sha256": tree_sha,
             "after_workspace_sha256": tree_sha,
         },
         "manifest_signature_invalid": {
+            "attempt_id": "att-tamper-3",
+            "operation_id": "op-tamper-3",
             "snapshot_id": "snap-sim-linux2mac",
             "target_sandbox_id": "sb-tamper-3",
-            "argv": ["hbx", "create", "t3", "--node", "node-mac-01", "--runtime", "mac-vz", "--environment", "env.json", "--from-snapshot", "snap-sim-linux2mac"],
+            "target_node_id": "node-mac-01",
+            "target_runtime": "mac-vz",
+            "argv": ["hbx", "create", "t3", "--node", "node-mac-01", "--runtime", "mac-vz", "--environment", "/etc/hybridbox/env.json", "--from-snapshot", "snap-sim-linux2mac"],
             "rejected_fail_closed": True,
             "workspace_mutated": False,
             "exit_code": 1,
             "failed_stage": "manifest_verify",
             "error_code": "manifest_signature_invalid",
-            "stderr_sha256": err_sha,
+            "stderr_sha256": _digest("err:tamper:3"),
             "before_workspace_sha256": tree_sha,
             "after_workspace_sha256": tree_sha,
         },
         "chunk_aad_index_swap": {
+            "attempt_id": "att-tamper-4",
+            "operation_id": "op-tamper-4",
             "snapshot_id": "snap-sim-linux2mac",
             "target_sandbox_id": "sb-tamper-4",
-            "argv": ["hbx", "create", "t4", "--node", "node-mac-01", "--runtime", "mac-vz", "--environment", "env.json", "--from-snapshot", "snap-sim-linux2mac"],
+            "target_node_id": "node-mac-01",
+            "target_runtime": "mac-vz",
+            "argv": ["hbx", "create", "t4", "--node", "node-mac-01", "--runtime", "mac-vz", "--environment", "/etc/hybridbox/env.json", "--from-snapshot", "snap-sim-linux2mac"],
             "rejected_fail_closed": True,
             "workspace_mutated": False,
             "exit_code": 1,
             "failed_stage": "chunk_aead",
             "error_code": "chunk_aad_mismatch",
-            "stderr_sha256": err_sha,
+            "stderr_sha256": _digest("err:tamper:4"),
             "before_workspace_sha256": tree_sha,
             "after_workspace_sha256": tree_sha,
         },
@@ -877,6 +1439,7 @@ def run_acceptance_checks(
     manifest_path: pathlib.Path | None = None,
     expected_commit: str | None = None,
     bin_dir: pathlib.Path | None = None,
+    evidence_base_dir: pathlib.Path | None = None,
 ) -> dict[str, Any]:
     if mode not in ("simulated", "hardware"):
         raise ValueError(f"unsupported mode: {mode!r}")
@@ -901,7 +1464,9 @@ def run_acceptance_checks(
         expected_commit=expected_commit,
         bin_dir=bin_dir,
     )
-    prov_res = validate_collector_provenance(evidence.get("collector"), mode=mode)
+    prov_res = validate_collector_transcript_and_provenance(
+        evidence, mode=mode, evidence_base_dir=evidence_base_dir
+    )
 
     checks = [mig_res, tamper_res, purity_res, prov_res]
     schema_checks_passed = all(c["status"] == "passed" for c in (mig_res, tamper_res, purity_res))
@@ -917,7 +1482,7 @@ def run_acceptance_checks(
         verdict = "HARDWARE_ACCEPTANCE_FAILED"
 
     return {
-        "schema_version": 3,
+        "schema_version": 4,
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "measurement_mode": mode,
         "is_hardware_measurement": mode == "hardware",
@@ -942,8 +1507,9 @@ def render_markdown(report: dict[str, Any]) -> str:
     if not report["is_hardware_measurement"]:
         lines.extend([
             "> **WARNING (Simulated Verification)**: Executed in `simulated` mode to verify "
-            "checklist logic and `cmd/hbx` static purity. Real KVM + Mac VZ cross-platform "
-            "acceptance requires `--mode hardware --evidence <file.json> --manifest bin/manifest.json --expected-commit <40-hex-sha>`.",
+            "checklist logic and `cmd/hbx` static direct-import hygiene (not 4-target transitive "
+            "dependency collection). Real KVM + Mac VZ cross-platform acceptance requires "
+            '`--mode hardware --evidence "$EVIDENCE" --manifest bin/manifest.json --expected-commit "$EXPECTED_COMMIT"`.',
             "",
         ])
     lines.extend([
@@ -971,6 +1537,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=pathlib.Path)
     args = parser.parse_args(argv)
 
+    evidence_base_dir: pathlib.Path | None = None
     if args.mode == "hardware":
         if not args.evidence:
             parser.error("--evidence is required when --mode hardware is set")
@@ -978,6 +1545,7 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--manifest is required when --mode hardware is set")
         if not args.expected_commit:
             parser.error("--expected-commit is required when --mode hardware is set")
+        evidence_base_dir = args.evidence.resolve().parent
         evidence = json.loads(args.evidence.read_text(encoding="utf-8"))
     else:
         evidence = build_simulated_evidence()
@@ -989,6 +1557,7 @@ def main(argv: list[str] | None = None) -> int:
         manifest_path=args.manifest,
         expected_commit=args.expected_commit,
         bin_dir=args.bin_dir,
+        evidence_base_dir=evidence_base_dir,
     )
     json_text = json.dumps(report, indent=2) + "\n"
     md_text = render_markdown(report)

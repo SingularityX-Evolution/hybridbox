@@ -138,17 +138,19 @@ bin/hbx --config .sbx/client.json metering ledger --metric vcpu_seconds --limit 
 > **Activation & contract boundary**: `hbx create --from-snapshot` is already wired in the frozen contract CLI (`cmd/hbx/operations.go`) and fails closed at control restore reservation with `400 snapshots_unavailable` when no snapshot manager is linked. The `hbx snapshot ...` subcommands below represent the planned M2-B CLI interface; on contract-only builds without M2-B linked, `hbx snapshot` returns the local placeholder error `command unavailable in this build`, and direct HTTP calls to `/v1/snapshots*` return `501 snapshots_unavailable`.
 
 ```sh
-# Planned M2-B snapshot CLI (active once M2-B module is linked & configured):
+# 1. Planned M2-B snapshot create & inspect (active once M2-B module is linked & configured):
 # bin/hbx --config .sbx/client.json snapshot create "$SANDBOX_ID" --name before-refactor --wait
 # bin/hbx --config .sbx/client.json snapshot list
 # bin/hbx --config .sbx/client.json snapshot get "$SNAPSHOT_ID"
-# bin/hbx --config .sbx/client.json snapshot delete "$SNAPSHOT_ID"
 
-# Frozen-contract create flag for restoring into a new sandbox (requires active M2-B server):
+# 2. Frozen-contract create flag for restoring into a new sandbox (requires active M2-B server):
 bin/hbx --config .sbx/client.json create dev-box-clone \
   --node "$NODE_ID" --runtime linux-firecracker \
   --environment /path/to/env.json \
   --from-snapshot "$SNAPSHOT_ID" --wait
+
+# 3. Cleanup after restore & verification (planned M2-B delete):
+# bin/hbx --config .sbx/client.json snapshot delete "$SNAPSHOT_ID"
 ```
 
 ## Security Model & Transparent Boundaries

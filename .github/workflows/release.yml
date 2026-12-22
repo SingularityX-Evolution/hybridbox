@@ -20,7 +20,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          if ! printf '%s' "$RELEASE_TAG" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'; then
+          if ! printf '%s' "$RELEASE_TAG" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'; then
             echo "refusing non-SemVer tag: $RELEASE_TAG" >&2
             exit 1
           fi
@@ -113,45 +113,57 @@ jobs:
         working-directory: release-assets
         run: sha256sum -c SHA256SUMS
 
-      - name: Publish or update GitHub Release (idempotent, distinguishing 404 from API errors)
+      - name: Publish or update GitHub Release (idempotent via HTTP status)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.ref_name }}
           REPO_SLUG: ${{ github.repository }}
+          API_URL: ${{ github.api_url }}
         run: |
-          set +e
-          api_err=$(gh api "repos/${REPO_SLUG}/releases/tags/${RELEASE_TAG}" --silent 2>&1)
-          api_rc=$?
-          set -e
-          if [ "$api_rc" -eq 0 ]; then
-            gh release upload "${RELEASE_TAG}" \
-              release-assets/* \
-              --clobber
-          elif printf '%s' "$api_err" | grep -Eq 'HTTP 404|Not Found'; then
-            gh release create "${RELEASE_TAG}" \
-              release-assets/* \
-              --verify-tag \
-              --title "Hybridbox ${RELEASE_TAG}" \
-              --generate-notes
-          else
-            echo "GitHub Releases lookup failed (refusing to create blindly): $api_err" >&2
-            exit 1
-          fi
+          http_code=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "${API_URL}/repos/${REPO_SLUG}/releases/tags/${RELEASE_TAG}")
+          case "$http_code" in
+            200)
+              gh release upload "${RELEASE_TAG}" \
+                release-assets/* \
+                --clobber
+              ;;
+            404)
+              gh release create "${RELEASE_TAG}" \
+                release-assets/* \
+                --verify-tag \
+                --title "Hybridbox ${RELEASE_TAG}" \
+                --generate-notes
+              ;;
+            *)
+              echo "GitHub Releases API lookup returned unexpected HTTP ${http_code}; refusing blind create" >&2
+              exit 1
+              ;;
+          esac
 
-      - name: Verify remote GitHub Release asset consistency
+      - name: Verify remote GitHub Release asset set and SHA-256 digests
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.ref_name }}
         shell: python
         run: |
+          import hashlib
           import json
           import os
           import pathlib
           import subprocess
+          import tempfile
 
           tag = os.environ["RELEASE_TAG"]
           stage = pathlib.Path("release-assets")
-          expected = {p.name: p.stat().st_size for p in sorted(stage.iterdir()) if p.is_file()}
+          expected = {
+              p.name: (p.stat().st_size, hashlib.file_digest(p.open("rb"), "sha256").hexdigest())
+              for p in sorted(stage.iterdir())
+              if p.is_file()
+          }
           if len(expected) != 17:
               raise SystemExit(f"expected 17 local staged assets, found {len(expected)}")
 
@@ -167,13 +179,33 @@ jobs:
               for a in json.loads(proc.stdout).get("assets", [])
           }
           missing = sorted(set(expected) - set(remote_assets))
+          extra = sorted(set(remote_assets) - set(expected))
           size_mismatches = [
-              f"{name}: local={expected[name]} remote={remote_assets[name]}"
+              f"{name}: local={expected[name][0]} remote={remote_assets[name]}"
               for name in sorted(set(expected) & set(remote_assets))
-              if remote_assets[name] != expected[name]
+              if remote_assets[name] != expected[name][0]
           ]
-          if missing or size_mismatches:
+          if missing or extra or size_mismatches:
               raise SystemExit(
-                  f"remote release asset verification failed: missing={missing}, size_mismatches={size_mismatches}"
+                  f"remote release asset set mismatch: missing={missing}, extra={extra}, size_mismatches={size_mismatches}"
               )
-          print(f"verified {len(expected)} remote release assets match local sizes for {tag}")
+
+          with tempfile.TemporaryDirectory() as tmp:
+              dl_dir = pathlib.Path(tmp)
+              subprocess.run(
+                  ["gh", "release", "download", tag, "--dir", str(dl_dir), "--clobber"],
+                  check=True,
+              )
+              digest_mismatches = []
+              for name, (_, local_sha) in sorted(expected.items()):
+                  dl_path = dl_dir / name
+                  if not dl_path.is_file():
+                      digest_mismatches.append(f"{name}: missing after download")
+                      continue
+                  remote_sha = hashlib.file_digest(dl_path.open("rb"), "sha256").hexdigest()
+                  if remote_sha != local_sha:
+                      digest_mismatches.append(f"{name}: local={local_sha} remote={remote_sha}")
+              if digest_mismatches:
+                  raise SystemExit(f"remote asset SHA-256 mismatch: {digest_mismatches}")
+              subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=dl_dir, check=True)
+          print(f"verified exact 17-asset set and SHA-256 digests on remote release {tag}")

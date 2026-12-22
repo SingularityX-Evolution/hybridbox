@@ -30,7 +30,6 @@ sbx tenant projects use --project "$PROJ_ID"
 # 项目成员管理（针对上述已选中的活跃项目）
 sbx tenant members list
 sbx tenant members set --member bob --role operator
-sbx tenant members revoke --member bob
 ```
 
 ## 2. 事务原子并发配额
@@ -55,11 +54,12 @@ sbx tenant quotas set --scope user --member bob \
   --max-sandboxes 4 --max-vcpu 8 --max-memory-mib 16384 --max-disk-gib 64
 ```
 
-### 项目清理与停用（独立步骤）
+### 成员撤销与项目清理（独立步骤）
 
-仅在不再需要该项目时停用；项目被禁用后将不再允许作为活跃项目执行成员、配额或生命周期操作：
+仅在不再需要成员访问或停用项目时执行清理；应先撤销成员权限，再停用项目（项目被禁用后不再允许作为活跃项目执行成员、配额或生命周期操作）：
 
 ```sh
+sbx tenant members revoke --member bob
 sbx tenant projects disable --project "$PROJ_ID"
 ```
 

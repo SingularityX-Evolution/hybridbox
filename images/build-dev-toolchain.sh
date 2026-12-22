@@ -205,12 +205,55 @@ try:
 except KeyError as exc:
     fail(f"missing required recipe section: {exc}")
 
-if mounts["rootfs"].get("fstype") != "ext4":
-    fail(f"unsupported rootfs fstype (only ext4 supported): {mounts['rootfs'].get('fstype')!r}")
-if mounts["workspace"].get("fstype") != "ext4":
-    fail(f"unsupported workspace fstype (only ext4 supported): {mounts['workspace'].get('fstype')!r}")
-if mounts["secrets_tmpfs"].get("fstype") != "tmpfs" or mounts["mounts_tmpfs"].get("fstype") != "tmpfs":
-    fail("secrets_tmpfs and mounts_tmpfs must use tmpfs")
+if mounts["rootfs"].get("path") != "/" or mounts["rootfs"].get("fstype") != "ext4":
+    fail(f"unsupported rootfs mount (requires path='/' and fstype='ext4'): {mounts['rootfs']!r}")
+if mounts["workspace"].get("path") != "/workspace" or mounts["workspace"].get("fstype") != "ext4":
+    fail(f"unsupported workspace mount (requires path='/workspace' and fstype='ext4'): {mounts['workspace']!r}")
+
+# Validate non-root user identity.
+uname = user.get("name")
+if not isinstance(uname, str) or not re.match(r"^[a-z_][a-z0-9_-]{0,31}\Z", uname) or uname == "root":
+    fail(f"user.name must be a valid non-root username: {uname!r}")
+uid = user.get("uid")
+gid = user.get("gid")
+if type(uid) is not int or type(gid) is not int or not (1 <= uid <= 65533) or not (1 <= gid <= 65533):
+    fail(f"user uid/gid must be non-root integers in [1, 65533]: uid={uid!r}, gid={gid!r}")
+if not isinstance(user.get("shell"), str) or not user["shell"].startswith("/"):
+    fail(f"user.shell must be an absolute path: {user.get('shell')!r}")
+if not isinstance(user.get("home"), str) or not user["home"].startswith("/home/"):
+    fail(f"user.home must reside under /home/: {user.get('home')!r}")
+if user.get("ssh_dir_mode") != "0700":
+    fail(f"user.ssh_dir_mode must be '0700': {user.get('ssh_dir_mode')!r}")
+if mounts["workspace"].get("owner") != f"{uname}:{uname}":
+    fail(f"workspace.owner must match '{uname}:{uname}', got {mounts['workspace'].get('owner')!r}")
+
+# Validate tmpfs mount paths, modes, and option consistency (aligned with internal/guest/workload_linux.go).
+def validate_tmpfs_mount(label, cfg, expected_path, expected_mode):
+    if cfg.get("path") != expected_path:
+        fail(f"{label}.path must be {expected_path!r}, got {cfg.get('path')!r}")
+    if cfg.get("fstype") != "tmpfs":
+        fail(f"{label}.fstype must be 'tmpfs', got {cfg.get('fstype')!r}")
+    if cfg.get("mode") != expected_mode:
+        fail(f"{label}.mode must be {expected_mode!r}, got {cfg.get('mode')!r}")
+    opts = {tok.strip() for tok in str(cfg.get("options", "")).split(",") if tok.strip()}
+    required_opts = {f"mode={expected_mode}", "uid=0", "gid=0", "noexec", "nosuid", "nodev"}
+    missing_opts = sorted(required_opts - opts)
+    if missing_opts:
+        fail(f"{label}.options missing required tmpfs option(s) {missing_opts!r}: {cfg.get('options')!r}")
+
+validate_tmpfs_mount("mounts.secrets_tmpfs", mounts["secrets_tmpfs"], "/run/sbx-secrets", "0711")
+validate_tmpfs_mount("mounts.mounts_tmpfs", mounts["mounts_tmpfs"], "/run/sbx-mounts", "0755")
+
+# Validate toolchain version specifications.
+go_ver = toolchains["go"].get("version")
+if not isinstance(go_ver, str) or not re.match(r"^[0-9]+\.[0-9]+(\.[0-9]+)?\Z", go_ver):
+    fail(f"invalid toolchains.go.version: {go_ver!r}")
+node_major = toolchains["node"].get("major")
+if type(node_major) is not int or node_major < 18:
+    fail(f"invalid toolchains.node.major: {node_major!r}")
+py_ver = toolchains["python"].get("version")
+if not isinstance(py_ver, str) or not re.match(r"^[0-9]+\.[0-9]+\Z", py_ver):
+    fail(f"invalid toolchains.python.version: {py_ver!r}")
 
 go_dir = validate_install_dir("toolchains.go.install_dir", toolchains["go"].get("install_dir"))
 node_dir = validate_install_dir("toolchains.node.install_dir", toolchains["node"].get("install_dir"))
@@ -263,6 +306,7 @@ emit("RECIPE_HELPER_MODE", gh["mode"])
 emit("RECIPE_JUICEFS_PATH", juicefs_install)
 emit("RECIPE_JUICEFS_MODE", jfs["mode"])
 emit("RECIPE_COW_CANDIDATES", " ".join(cow["default_candidates"]))
+emit("RECIPE_VALIDATED_JSON", json.dumps(r, separators=(",", ":")))
 PY
 )
 eval "$recipe_env"
@@ -351,12 +395,12 @@ if [ "$verify_inputs_only" -eq 1 ]; then
 fi
 
 if [ "$dry_run" -eq 1 ] || [ "$print_plan" -eq 1 ]; then
-  python3 - "$recipe" "$manifest" "$arch" "$input" "$helper" "$output" \
+  python3 - "$RECIPE_VALIDATED_JSON" "$manifest" "$arch" "$input" "$helper" "$output" \
     "$go_tarball" "$go_sha256" "$node_tarball" "$node_sha256" "$cow_hook" "$cow_hook_status" "$rootfs_size" <<'PY'
 import json, pathlib, sys
 
 (
-    recipe_path,
+    recipe_json,
     manifest_path,
     arch,
     input_img,
@@ -371,7 +415,7 @@ import json, pathlib, sys
     rootfs_size,
 ) = sys.argv[1:]
 
-recipe = json.loads(pathlib.Path(recipe_path).read_text(encoding="utf-8"))
+recipe = json.loads(recipe_json)
 manifest = json.loads(pathlib.Path(manifest_path).read_text(encoding="utf-8"))
 
 plan = {

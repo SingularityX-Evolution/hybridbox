@@ -1,6 +1,6 @@
 # Hybridbox 架构
 
-Hybridbox 由统一控制面、授权传输层（可选边缘 STUN 发现 + 认证 DERP 中继）、跨平台纯客户端 `hbx`、运维全功能 `sbx` 与计算节点 Agent 组成。控制面维护多租户组织/项目、权限、原子配额、纯 `int64` 计量账本、Schema v3 快照目录与异步操作日志；节点 Agent 维护隔离运行时（Apple Silicon Lima/VZ 与 Linux Firecracker/KVM）、来宾连接与工作盘，并通过可插拔 M2 钩子接入 CoW 磁盘、单向预热池与 Type A 加密快照模块（未接线时：Agent 未配置预热池默认静默返回 `nil`，占位 CLI 返回本地错误，控制面快照/预热池路由在 RBAC 校验后返回 `501`，带 `--from-snapshot` 创建返回 `400 snapshots_unavailable`）。
+Hybridbox 由统一控制面、授权传输层（可选边缘 STUN 发现 + 认证 DERP 中继）、跨平台纯客户端 `hbx`、运维全功能 `sbx` 与计算节点 Agent 组成。控制面维护多租户组织/项目、权限、原子配额、纯 `int64` 计量账本、Schema v3 快照目录与异步操作日志；节点 Agent 维护隔离运行时（Apple Silicon Lima/VZ 与 Linux Firecracker/KVM）、来宾连接与工作盘，并通过可插拔 M2 钩子接入 CoW 磁盘、单向预热池与 Type A 加密快照模块（未接线时：Agent 未配置预热池默认静默返回 `nil`，占位 CLI 返回本地错误；经统一身份认证与项目选择后，控制面快照路由返回 `501 snapshots_unavailable`，预热池路由额外要求 `owner`/`operator` 角色、权限不足先返回 `403` 否则返回 `501 warm_pool_unavailable`，带 `--from-snapshot` 创建在恢复预留阶段返回 `400 snapshots_unavailable`）。
 
 ```mermaid
 flowchart TB

@@ -136,15 +136,17 @@ Schema v3（`internal/control/schema_v3.go`）在 SQLite / PostgreSQL / MySQL �
 CLI 接口说明（`create --from-snapshot` 已在冻结契约落地；`snapshot` 子命令为 M2-B 规划接口，未链接 M2-B 模块时返回本地 `command unavailable in this build`；始终保持 `hbx` 四平台零 `internal/guest` / `internal/snapshot` / `internal/warmpool` 纯客户端边界）：
 
 ```sh
-# 1-2. 规划中的 M2-B 快照管理命令（待合并 M2-B 并配置服务端存储与 KEK 后生效）
+# 1. 规划中的 M2-B 快照创建与查询（待合并 M2-B 并配置服务端存储与 KEK 后生效）
 hbx snapshot create "$SANDBOX_ID" --name before-refactor --wait
 hbx snapshot list
 hbx snapshot get "$SNAPSHOT_ID"
-hbx snapshot delete "$SNAPSHOT_ID"
 
-# 3. 已落地于冻结契约的恢复创建参数（未接线快照管理器时控制面返回 400 snapshots_unavailable）
+# 2. 已落地于冻结契约的恢复创建参数（未接线快照管理器时控制面返回 400 snapshots_unavailable）
 hbx create my-dev-fork --node "$NODE_ID" --runtime linux-firecracker \
   --environment /path/to/env.json --from-snapshot "$SNAPSHOT_ID" --wait
+
+# 3. 恢复与核验完成后的清理步骤（规划中的 M2-B 删除命令）
+hbx snapshot delete "$SNAPSHOT_ID"
 ```
 
 ## 4. 安全边界透明声明
