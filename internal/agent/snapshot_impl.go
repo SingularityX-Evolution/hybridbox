@@ -38,6 +38,10 @@ var (
 	// the exact final marshaled Report wire bytes including Status, WarmPool,
 	// CoWMode, Address, PeerKey, Results, and Observations (P2-1, P2-3).
 	reportPayloadBudgetBytes = 768 << 10
+
+	// errSnapshotAttemptSuperseded signals that the control plane has already
+	// switched this export operation to a newer attempt (HTTP 409 snapshot_attempt_superseded).
+	errSnapshotAttemptSuperseded = errors.New("snapshot export attempt superseded")
 )
 
 // sanitizeAndBudgetPending migrates any legacy oversized inline snapshot results
@@ -120,8 +124,9 @@ type reportBudgetRoundTripper struct {
 	mu              sync.Mutex
 	pendingOverflow map[string]protocol.OperationResult
 	obsOverflow     map[string]protocol.Observation
-	lastResCursor   string
-	lastObsCursor   string
+	nextResStart    string
+	nextObsStart    string
+	obsTurn         bool
 }
 
 // CloseIdleConnections forwards idle connection teardown to the wrapped
@@ -155,8 +160,9 @@ func (rt *reportBudgetRoundTripper) RoundTrip(req *http.Request) (*http.Response
 	hasOverflow := len(rt.pendingOverflow) > 0 || len(rt.obsOverflow) > 0
 	var snapPending map[string]protocol.OperationResult
 	var snapObs map[string]protocol.Observation
-	resCursor := rt.lastResCursor
-	obsCursor := rt.lastObsCursor
+	resStart := rt.nextResStart
+	obsStart := rt.nextObsStart
+	obsFirst := rt.obsTurn
 	if hasOverflow {
 		snapPending = make(map[string]protocol.OperationResult, len(rt.pendingOverflow))
 		for k, v := range rt.pendingOverflow {
@@ -203,7 +209,7 @@ func (rt *reportBudgetRoundTripper) RoundTrip(req *http.Request) (*http.Response
 		allObs[v.SandboxID] = v
 	}
 
-	_, trimmedRaw, sentRes, sentObs, nextResCursor, nextObsCursor, merr := packReportToBudget(rep, allResults, allObs, budget, resCursor, obsCursor)
+	_, trimmedRaw, sentRes, sentObs, nextResStart, nextObsStart, merr := packReportToBudget(rep, allResults, allObs, budget, resStart, obsStart, obsFirst)
 	if merr != nil {
 		// P2-3: Never transmit an oversized report or falsely acknowledge queued items!
 		return nil, merr
@@ -222,7 +228,7 @@ func (rt *reportBudgetRoundTripper) RoundTrip(req *http.Request) (*http.Response
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		// Commit ONLY items actually sent in trimmedRaw; retain unsent items in
 		// overflow so agent.go's post-send map cleanup never drops trimmed items,
-		// and advance fair rotation cursors (P2-2).
+		// and advance fair start cursors to the first skipped fittable item (P2-2).
 		rt.mu.Lock()
 		nextRes := make(map[string]protocol.OperationResult)
 		for id, v := range allResults {
@@ -239,27 +245,28 @@ func (rt *reportBudgetRoundTripper) RoundTrip(req *http.Request) (*http.Response
 			}
 		}
 		rt.obsOverflow = nextObs
-		if nextResCursor != "" {
-			rt.lastResCursor = nextResCursor
-		}
-		if nextObsCursor != "" {
-			rt.lastObsCursor = nextObsCursor
+		rt.nextResStart = nextResStart
+		rt.nextObsStart = nextObsStart
+		if len(nextRes) > 0 || len(nextObs) > 0 {
+			rt.obsTurn = !obsFirst
+		} else {
+			rt.obsTurn = false
 		}
 		rt.mu.Unlock()
 	}
 	return resp, nil
 }
 
-// rotateAfterCursor returns sortedIDs rotated so IDs strictly greater than cursor
-// come first, followed by IDs <= cursor, preventing tail starvation when queues
-// regenerate every sync cycle (P2-2).
-func rotateAfterCursor(sortedIDs []string, cursor string) []string {
-	if cursor == "" || len(sortedIDs) <= 1 {
+// rotateFromStart returns sortedIDs rotated so IDs >= startID come first,
+// followed by IDs < startID. Starting the next round at the FIRST skipped
+// fittable item prevents small-large-small starvation (P2-2).
+func rotateFromStart(sortedIDs []string, startID string) []string {
+	if startID == "" || len(sortedIDs) <= 1 {
 		return sortedIDs
 	}
 	idx := len(sortedIDs)
 	for i, id := range sortedIDs {
-		if id > cursor {
+		if id >= startID {
 			idx = i
 			break
 		}
@@ -275,15 +282,16 @@ func rotateAfterCursor(sortedIDs []string, cursor string) []string {
 
 // packReportToBudget jointly packs Results and Observations into the exact final
 // marshaled Report JSON wire budget (including Status, WarmPool, CoWMode, Address,
-// PeerKey, and Capabilities) using fair cursor rotation (P2-2) and a hard base-body
-// guard that never returns an oversized payload (P2-3).
+// PeerKey, and Capabilities) using starvation-free first-skipped-item cursor
+// rotation (P2-2) and a hard base-body guard that never returns an oversized payload (P2-3).
 func packReportToBudget(
 	orig protocol.Report,
 	allResults map[string]protocol.OperationResult,
 	allObs map[string]protocol.Observation,
 	budget int,
-	resCursor string,
-	obsCursor string,
+	resStart string,
+	obsStart string,
+	obsFirst bool,
 ) (protocol.Report, []byte, map[string]bool, map[string]bool, string, string, error) {
 	baseRep := orig
 	baseRep.Results = nil
@@ -312,14 +320,14 @@ func packReportToBudget(
 		resIDs = append(resIDs, id)
 	}
 	slices.Sort(resIDs)
-	resIDs = rotateAfterCursor(resIDs, resCursor)
+	resIDs = rotateFromStart(resIDs, resStart)
 
 	obsIDs := make([]string, 0, len(allObs))
 	for id := range allObs {
 		obsIDs = append(obsIDs, id)
 	}
 	slices.Sort(obsIDs)
-	obsIDs = rotateAfterCursor(obsIDs, obsCursor)
+	obsIDs = rotateFromStart(obsIDs, obsStart)
 
 	resSizes := make(map[string]int, len(resIDs))
 	for _, id := range resIDs {
@@ -346,9 +354,9 @@ func packReportToBudget(
 	if avail < 0 {
 		avail = 0
 	}
-	resPassLimit := budget
+	primaryLimit := budget
 	if len(obsIDs) > 0 && len(resIDs) > 0 {
-		resPassLimit = usedBytes + (avail*2)/3
+		primaryLimit = usedBytes + (avail*2)/3
 	}
 
 	sentRes := make(map[string]bool)
@@ -356,59 +364,60 @@ func packReportToBudget(
 	keptRes := make([]protocol.OperationResult, 0, min(len(resIDs), 100))
 	keptObs := make([]protocol.Observation, 0, min(len(obsIDs), 1000))
 
-	// Pass 1: Results up to fair share (allow at least 1 result if it fits in total budget).
-	for _, id := range resIDs {
-		if len(keptRes) >= 100 {
-			break
-		}
-		sz := resSizes[id]
-		if usedBytes+sz <= resPassLimit || (len(keptRes) == 0 && usedBytes+sz <= budget) {
-			keptRes = append(keptRes, allResults[id])
-			sentRes[id] = true
-			usedBytes += sz
+	packResults := func(limit int, allowSingle bool) {
+		for _, id := range resIDs {
+			if len(keptRes) >= 100 {
+				break
+			}
+			if sentRes[id] {
+				continue
+			}
+			sz := resSizes[id]
+			if usedBytes+sz <= limit || (allowSingle && len(keptRes) == 0 && usedBytes+sz <= budget) {
+				keptRes = append(keptRes, allResults[id])
+				sentRes[id] = true
+				usedBytes += sz
+			}
 		}
 	}
-
-	// Pass 2: Observations into remaining budget using rotated fair cursor.
-	for _, id := range obsIDs {
-		if len(keptObs) >= 1000 {
-			break
-		}
-		obs := allObs[id]
-		sz := obsSizes[id]
-		if usedBytes+sz <= budget {
-			keptObs = append(keptObs, obs)
-			sentObs[id] = true
-			usedBytes += sz
-			continue
-		}
-		if len(keptObs) == 0 && len(keptRes) == 0 && obs.Workload != nil && len(obs.Workload.Processes) > 0 {
-			trimmed := obs
-			wlCopy := *obs.Workload
-			wlCopy.Processes = nil
-			trimmed.Workload = &wlCopy
-			if tb, terr := json.Marshal(trimmed); terr == nil && usedBytes+len(tb)+1 <= budget {
-				keptObs = append(keptObs, trimmed)
+	packObs := func(limit int, allowSingle bool) {
+		for _, id := range obsIDs {
+			if len(keptObs) >= 1000 {
+				break
+			}
+			if sentObs[id] {
+				continue
+			}
+			obs := allObs[id]
+			sz := obsSizes[id]
+			if usedBytes+sz <= limit || (allowSingle && len(keptObs) == 0 && usedBytes+sz <= budget) {
+				keptObs = append(keptObs, obs)
 				sentObs[id] = true
-				usedBytes += len(tb) + 1
+				usedBytes += sz
+				continue
+			}
+			if len(keptObs) == 0 && len(keptRes) == 0 && obs.Workload != nil && len(obs.Workload.Processes) > 0 {
+				trimmed := obs
+				wlCopy := *obs.Workload
+				wlCopy.Processes = nil
+				trimmed.Workload = &wlCopy
+				if tb, terr := json.Marshal(trimmed); terr == nil && usedBytes+len(tb)+1 <= budget {
+					keptObs = append(keptObs, trimmed)
+					sentObs[id] = true
+					usedBytes += len(tb) + 1
+				}
 			}
 		}
 	}
 
-	// Pass 3: Pack any leftover Results into unused observation headroom.
-	for _, id := range resIDs {
-		if len(keptRes) >= 100 {
-			break
-		}
-		if sentRes[id] {
-			continue
-		}
-		sz := resSizes[id]
-		if usedBytes+sz <= budget {
-			keptRes = append(keptRes, allResults[id])
-			sentRes[id] = true
-			usedBytes += sz
-		}
+	if obsFirst && len(obsIDs) > 0 {
+		packObs(primaryLimit, true)
+		packResults(budget, false)
+		packObs(budget, false)
+	} else {
+		packResults(primaryLimit, true)
+		packObs(budget, false)
+		packResults(budget, false)
 	}
 
 	out := baseRep
@@ -437,14 +446,22 @@ func packReportToBudget(
 	if len(outRaw) > budget {
 		return orig, nil, nil, nil, "", "", fmt.Errorf("agent report (%d bytes) still exceeds byte budget (%d)", len(outRaw), budget)
 	}
-	var nextResCursor, nextObsCursor string
-	if len(out.Results) > 0 {
-		nextResCursor = out.Results[len(out.Results)-1].OperationID
+	// P2-2: Choose the FIRST skipped fittable item in rotated order as nextStart
+	// so medium/large items sitting between smaller items can NEVER starve!
+	var nextResStart, nextObsStart string
+	for _, id := range resIDs {
+		if !sentRes[id] && resSizes[id] <= avail {
+			nextResStart = id
+			break
+		}
 	}
-	if len(out.Observations) > 0 {
-		nextObsCursor = out.Observations[len(out.Observations)-1].SandboxID
+	for _, id := range obsIDs {
+		if !sentObs[id] && obsSizes[id] <= avail {
+			nextObsStart = id
+			break
+		}
 	}
-	return out, outRaw, sentRes, sentObs, nextResCursor, nextObsCursor, nil
+	return out, outRaw, sentRes, sentObs, nextResStart, nextObsStart, nil
 }
 
 func (a *agent) pendingTotalCount() int {
@@ -596,6 +613,12 @@ func (t *transferTransport) putBytes(ctx context.Context, rawURL string, payload
 		return nil, errors.New("transfer response too large")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if resp.StatusCode == http.StatusConflict {
+			var apiErr protocol.APIError
+			if json.Unmarshal(body, &apiErr) == nil && apiErr.Code == "snapshot_attempt_superseded" {
+				return nil, errSnapshotAttemptSuperseded
+			}
+		}
 		return nil, fmt.Errorf("snapshot upload rejected with status %d", resp.StatusCode)
 	}
 	return body, nil
@@ -674,18 +697,37 @@ func executeSnapshot(ctx context.Context, a *agent, rt protocol.Runtime, c proto
 		return protocol.SnapshotOperationResult{}, errors.New("snapshot session missing attempt-exclusive manifest upload URL")
 	}
 
+	// Helper that attributes genuine export failures to this specific attempt
+	// on the control plane before returning so stale failures from superseded
+	// attempts can never close a newer active retry (P1-2).
+	failAttempt := func(err error) (protocol.SnapshotOperationResult, error) {
+		if errors.Is(err, errSnapshotAttemptSuperseded) {
+			return protocol.SnapshotOperationResult{}, errSnapshotAttemptSuperseded
+		}
+		if ctx.Err() == nil && sessionInfo.AttemptID != "" {
+			failBody, _ := json.Marshal(map[string]any{
+				"action": "fail",
+				"reason": "SnapshotCreateFailed",
+			})
+			if _, ferr := tx.putBytes(ctx, sessionURL, failBody, "application/json"); errors.Is(ferr, errSnapshotAttemptSuperseded) {
+				return protocol.SnapshotOperationResult{}, errSnapshotAttemptSuperseded
+			}
+		}
+		return protocol.SnapshotOperationResult{}, err
+	}
+
 	var parentEnv *snapshot.ManifestEnvelope
 	if c.SnapshotTicket.ParentManifestURL != nil {
 		rawParent, err := tx.getBytes(ctx, c.SnapshotTicket.ParentManifestURL.URL, snapshot.MaxManifestBytes)
 		if err != nil {
-			return protocol.SnapshotOperationResult{}, err
+			return failAttempt(err)
 		}
 		env, err := snapshot.ParseVerifiedManifest(rawParent, c.SnapshotTicket.ParentManifestSHA256)
 		if err != nil {
-			return protocol.SnapshotOperationResult{}, err
+			return failAttempt(err)
 		}
 		if env.Manifest.Project != c.Snapshot.Project || env.Manifest.SnapshotID != c.Snapshot.ParentSnapshotID {
-			return protocol.SnapshotOperationResult{}, errors.New("parent snapshot manifest scope mismatch")
+			return failAttempt(errors.New("parent snapshot manifest scope mismatch"))
 		}
 		parentEnv = &env
 	}
@@ -807,7 +849,7 @@ func executeSnapshot(ctx context.Context, a *agent, rt protocol.Runtime, c proto
 		return ws.ExportWorkspaceTree(ctx, c.Sandbox, emit)
 	})
 	if err != nil {
-		return protocol.SnapshotOperationResult{}, err
+		return failAttempt(err)
 	}
 
 	// Register the full chunk inventory out-of-band in bounded pages (always
@@ -823,10 +865,10 @@ func executeSnapshot(ctx context.Context, a *agent, rt protocol.Runtime, c proto
 			"chunks":          []protocol.SnapshotChunkRef{},
 		})
 		if err != nil {
-			return protocol.SnapshotOperationResult{}, err
+			return failAttempt(err)
 		}
 		if _, err := tx.putBytes(ctx, sessionURL, regBody, "application/json"); err != nil {
-			return protocol.SnapshotOperationResult{}, err
+			return failAttempt(err)
 		}
 	}
 	for page, start := 0, 0; start < total; page, start = page+1, start+chunkRegisterPageSize {
@@ -842,10 +884,10 @@ func executeSnapshot(ctx context.Context, a *agent, rt protocol.Runtime, c proto
 			"chunks":          res.Chunks[start:end],
 		})
 		if err != nil {
-			return protocol.SnapshotOperationResult{}, err
+			return failAttempt(err)
 		}
 		if _, err := tx.putBytes(ctx, sessionURL, regBody, "application/json"); err != nil {
-			return protocol.SnapshotOperationResult{}, err
+			return failAttempt(err)
 		}
 	}
 

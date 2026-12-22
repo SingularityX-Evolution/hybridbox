@@ -122,6 +122,8 @@ type snapshotOpAttempt struct {
 	HardDeadlineMS    int64  `json:"hard_deadline_ms"`
 	LastRestoreOffset int    `json:"last_restore_offset"`
 	ReservedBytes     int64  `json:"reserved_bytes"`
+	FailedAttemptID   string `json:"failed_attempt_id,omitempty"`
+	FailedReason      string `json:"failed_reason,omitempty"`
 	Closed            bool   `json:"closed,omitempty"`
 }
 
@@ -145,8 +147,28 @@ type stagedChunkMeta struct {
 	ManifestKey      string `json:"manifest_key"`
 	ManifestSHA256   string `json:"manifest_sha256"`
 	ManifestVerified bool   `json:"manifest_verified"`
+	PlainTreeSHA256  string `json:"plain_tree_sha256,omitempty"`
+	LogicalBytes     int64  `json:"logical_bytes"`
+	StoredBytes      int64  `json:"stored_bytes"`
+	ChunkListSHA256  string `json:"chunk_list_sha256,omitempty"`
 	TotalChunks      int    `json:"total_chunks"`
 	PageCount        int    `json:"page_count"`
+}
+
+func chunkDescriptorListDigest(chunks []snapshot.ChunkDescriptor) string {
+	h := sha256.New()
+	for _, c := range chunks {
+		_, _ = fmt.Fprintf(h, "%s\x00%s\x00%s\x00%d\n", c.ChunkKey, c.CipherSHA256, c.PlainSHA256, c.SizeBytes)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func chunkRefListDigest(chunks []protocol.SnapshotChunkRef) string {
+	h := sha256.New()
+	for _, c := range chunks {
+		_, _ = fmt.Fprintf(h, "%s\x00%s\x00%s\x00%d\n", c.ChunkKey, c.CipherSHA256, c.PlainSHA256, c.SizeBytes)
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 type stagedChunkPage struct {
@@ -200,6 +222,7 @@ type snapshotManagerImpl struct {
 	maxExportAttempts  int
 	deleteSafetyMargin time.Duration
 	gcTickCh           <-chan time.Time
+	onBeforeLock       func(action string)
 
 	originMu       sync.RWMutex
 	observedOrigin string
@@ -608,6 +631,7 @@ func (m *snapshotManagerImpl) serveTransferSession(w http.ResponseWriter, r *htt
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var req struct {
 		Action         string                      `json:"action"`
+		Reason         string                      `json:"reason,omitempty"`
 		ManifestSHA256 string                      `json:"manifest_sha256,omitempty"`
 		Page           int                         `json:"page,omitempty"`
 		TotalChunks    int                         `json:"total_chunks,omitempty"`
@@ -638,6 +662,9 @@ func (m *snapshotManagerImpl) serveTransferSession(w http.ResponseWriter, r *htt
 
 		// Start a fresh export attempt atomically (P0-1, P1-2, P2-1, P2-3):
 		// Sample s.now() ONLY AFTER acquiring Server.mu so lock wait cannot cross a deadline.
+		if m.onBeforeLock != nil {
+			m.onBeforeLock("open")
+		}
 		if err := m.s.mu.LockContext(r.Context()); err != nil {
 			http.Error(w, "request cancelled", http.StatusRequestTimeout)
 			return
@@ -677,6 +704,8 @@ func (m *snapshotManagerImpl) serveTransferSession(w http.ResponseWriter, r *htt
 			attempt.AttemptID = newAttemptID
 			attempt.AttemptCount++
 			attempt.ReservedBytes = 0
+			attempt.FailedAttemptID = ""
+			attempt.FailedReason = ""
 			// Only extend progress on the initial open; empty retries cannot renew AbandonAtMS (P1-2).
 			if attempt.AttemptCount == 1 {
 				m.extendProgress(&attempt, now)
@@ -759,6 +788,9 @@ func (m *snapshotManagerImpl) serveTransferSession(w http.ResponseWriter, r *htt
 
 		// Persist attempt-scoped candidate keys BEFORE issuing presigned PUT URLs,
 		// sampling s.now() AFTER acquiring Server.mu so expiry and quota share one timestamp (P2-1).
+		if m.onBeforeLock != nil {
+			m.onBeforeLock("presign")
+		}
 		if err := m.s.mu.LockContext(r.Context()); err != nil {
 			http.Error(w, "request cancelled", http.StatusRequestTimeout)
 			return
@@ -871,7 +903,7 @@ func (m *snapshotManagerImpl) serveTransferSession(w http.ResponseWriter, r *htt
 		write(w, http.StatusOK, map[string]any{"chunks": urls})
 
 	case "register_chunks":
-		if !validDigest(req.ManifestSHA256) || req.Page < 0 || req.TotalChunks < 0 || req.TotalChunks > maxStagedChunksPerSnap || len(req.Chunks) > maxChunkRegisterBatch {
+		if !validDigest(req.ManifestSHA256) || req.Page < 0 || req.TotalChunks < 0 || req.TotalChunks > maxStagedChunksPerSnap || len(req.Chunks) > maxChunkRegisterBatch || (req.TotalChunks == 0 && len(req.Chunks) > 0) {
 			writeError(w, fail(400, "invalid_request", "invalid chunk registration page"))
 			return
 		}
@@ -899,25 +931,47 @@ func (m *snapshotManagerImpl) serveTransferSession(w http.ResponseWriter, r *htt
 			http.Error(w, "manifest key unavailable", http.StatusInternalServerError)
 			return
 		}
-		// P0-1: Verify the attempt-exclusive manifest object exists and matches
-		// req.ManifestSHA256 OUTSIDE Server.mu (zero remote/disk I/O under write lock!).
+		// P1-1 & P2-1: Unconditionally read, digest-verify, and structurally parse
+		// the attempt-exclusive manifest OUTSIDE Server.mu (zero remote/disk I/O under write lock!).
+		var parsedEnv snapshot.ManifestEnvelope
+		var parsedChunkListSHA string
+		var manifestParsed bool
 		if req.Page == 0 {
-			if reader, ok := m.store.(snapshot.ObjectReader); ok {
-				rawManifest, rerr := reader.ReadObject(r.Context(), manifestKey, snapshot.MaxManifestBytes)
-				if errors.Is(rerr, os.ErrNotExist) {
-					writeError(w, fail(409, "manifest_not_uploaded", "attempt manifest object not found in store"))
-					return
-				}
-				if rerr != nil {
-					writeError(w, fail(502, "manifest_verify_failed", "unable to verify uploaded manifest object"))
-					return
-				}
-				sum := sha256.Sum256(rawManifest)
-				if hex.EncodeToString(sum[:]) != req.ManifestSHA256 {
-					writeError(w, fail(409, "manifest_digest_mismatch", "uploaded manifest digest does not match registration"))
+			rawManifest, rerr := m.store.ReadObject(r.Context(), manifestKey, snapshot.MaxManifestBytes)
+			if errors.Is(rerr, os.ErrNotExist) {
+				writeError(w, fail(409, "manifest_not_uploaded", "attempt manifest object not found in store"))
+				return
+			}
+			if rerr != nil {
+				writeError(w, fail(502, "manifest_verify_failed", "unable to verify uploaded manifest object"))
+				return
+			}
+			sum := sha256.Sum256(rawManifest)
+			if hex.EncodeToString(sum[:]) != req.ManifestSHA256 {
+				writeError(w, fail(409, "manifest_digest_mismatch", "uploaded manifest digest does not match registration"))
+				return
+			}
+			env, perr := snapshot.ParseVerifiedManifest(rawManifest, req.ManifestSHA256)
+			if perr != nil {
+				writeError(w, fail(409, "manifest_invalid", "uploaded manifest failed structural validation"))
+				return
+			}
+			if env.Manifest.SnapshotID != sess.SnapshotID || env.Manifest.Project != sess.Project || env.Manifest.ChunkCount != req.TotalChunks || len(env.Chunks) != req.TotalChunks {
+				writeError(w, fail(409, "manifest_invalid", "uploaded manifest identity or chunk count mismatch"))
+				return
+			}
+			for _, desc := range env.Chunks {
+				if snapshot.ValidateObjectKey(desc.ChunkKey) != nil || !strings.HasPrefix(desc.ChunkKey, prefix) || path.Base(desc.ChunkKey) != desc.CipherSHA256 {
+					writeError(w, fail(409, "manifest_invalid", "uploaded manifest contains chunk key outside project scope"))
 					return
 				}
 			}
+			parsedEnv = env
+			parsedChunkListSHA = chunkDescriptorListDigest(env.Chunks)
+			manifestParsed = true
+		}
+		if m.onBeforeLock != nil {
+			m.onBeforeLock("register_chunks")
 		}
 		if err := m.s.mu.LockContext(r.Context()); err != nil {
 			http.Error(w, "request cancelled", http.StatusRequestTimeout)
@@ -956,8 +1010,12 @@ func (m *snapshotManagerImpl) serveTransferSession(w http.ResponseWriter, r *htt
 			}
 
 			meta, err := get[stagedChunkMeta](tx, kindSnapshotStagedMeta, sess.OperationID)
+			// P2-1: Propagate any non-ErrNoRows read/unmarshal error BEFORE inspecting meta fields.
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
 			if errors.Is(err, sql.ErrNoRows) || meta.ManifestSHA256 != req.ManifestSHA256 || meta.AttemptID != activeAttempt || meta.ManifestKey != manifestKey {
-				if req.Page != 0 {
+				if req.Page != 0 || !manifestParsed {
 					return fail(409, "manifest_not_verified", "page 0 must be registered first to verify attempt manifest")
 				}
 				if err == nil {
@@ -972,18 +1030,25 @@ func (m *snapshotManagerImpl) serveTransferSession(w http.ResponseWriter, r *htt
 					ManifestKey:      manifestKey,
 					ManifestSHA256:   req.ManifestSHA256,
 					ManifestVerified: true,
-					TotalChunks:      req.TotalChunks,
+					PlainTreeSHA256:  parsedEnv.Manifest.PlainTreeSHA256,
+					LogicalBytes:     parsedEnv.Manifest.LogicalBytes,
+					StoredBytes:      parsedEnv.Manifest.StoredBytes,
+					ChunkListSHA256:  parsedChunkListSHA,
+					TotalChunks:      parsedEnv.Manifest.ChunkCount,
 					PageCount:        0,
 				}
-			} else if err != nil {
-				return err
 			}
-			if !meta.ManifestVerified {
-				if req.Page != 0 {
+			if !meta.ManifestVerified || meta.ChunkListSHA256 == "" {
+				if req.Page != 0 || !manifestParsed {
 					return fail(409, "manifest_not_verified", "attempt manifest not verified")
 				}
 				meta.ManifestVerified = true
 				meta.ManifestKey = manifestKey
+				meta.PlainTreeSHA256 = parsedEnv.Manifest.PlainTreeSHA256
+				meta.LogicalBytes = parsedEnv.Manifest.LogicalBytes
+				meta.StoredBytes = parsedEnv.Manifest.StoredBytes
+				meta.ChunkListSHA256 = parsedChunkListSHA
+				meta.TotalChunks = parsedEnv.Manifest.ChunkCount
 			}
 			if meta.TotalChunks != req.TotalChunks {
 				return fail(400, "invalid_request", "inconsistent total_chunks across registration pages")
@@ -1022,6 +1087,60 @@ func (m *snapshotManagerImpl) serveTransferSession(w http.ResponseWriter, r *htt
 		}
 		write(w, http.StatusOK, map[string]any{"accepted": true, "page": req.Page})
 
+	case "fail":
+		// P1-2: Attempt-attributed failure registration so superseded older attempts
+		// cannot terminate a newer active retry attempt.
+		if sess.AttemptID == "" {
+			writeError(w, fail(409, "snapshot_attempt_missing", "export session has no active attempt"))
+			return
+		}
+		if m.onBeforeLock != nil {
+			m.onBeforeLock("fail")
+		}
+		if err := m.s.mu.LockContext(r.Context()); err != nil {
+			http.Error(w, "request cancelled", http.StatusRequestTimeout)
+			return
+		}
+		txErr := m.s.tx(func(tx *storeTx) error {
+			now := m.s.now().UTC()
+			if !sess.ExpiresAt.After(now) {
+				return fail(403, "forbidden", "transfer session expired")
+			}
+			nowMS := now.UnixMilli()
+			snap, found, err := getSnapshotByID(tx, sess.SnapshotID)
+			if err != nil {
+				return err
+			}
+			if !found || !snap.DeletedAt.IsZero() || snap.State != protocol.SnapshotStateCreating {
+				return fail(409, "snapshot_conflict", "snapshot is no longer creating")
+			}
+			attempt, aerr := get[snapshotOpAttempt](tx, kindSnapshotOpAttempt, sess.OperationID)
+			if errors.Is(aerr, sql.ErrNoRows) {
+				return fail(409, "snapshot_conflict", "snapshot attempt record missing")
+			}
+			if aerr != nil {
+				return aerr
+			}
+			if attempt.isExpired(nowMS) {
+				return fail(409, "snapshot_operation_timed_out", "snapshot operation timed out")
+			}
+			if attempt.AttemptCount == 0 {
+				return fail(409, "snapshot_attempt_not_open", "export attempt has not been opened")
+			}
+			if attempt.AttemptID != sess.AttemptID {
+				return fail(409, "snapshot_attempt_superseded", "export attempt was superseded by a newer retry")
+			}
+			attempt.FailedAttemptID = sess.AttemptID
+			attempt.FailedReason = strings.TrimSpace(req.Reason)
+			return put(tx, kindSnapshotOpAttempt, sess.OperationID, attempt)
+		})
+		m.s.mu.Unlock()
+		if txErr != nil {
+			writeError(w, txErr)
+			return
+		}
+		write(w, http.StatusOK, map[string]any{"accepted": true})
+
 	default:
 		writeError(w, fail(400, "invalid_request", "unsupported session action"))
 	}
@@ -1046,6 +1165,9 @@ func (m *snapshotManagerImpl) serveRestoreKey(w http.ResponseWriter, r *http.Req
 		limit, err := strconv.Atoi(q.Get("limit"))
 		if err != nil || limit <= 0 || limit > maxRestoreURLPageSize {
 			limit = maxRestoreURLPageSize
+		}
+		if m.onBeforeLock != nil {
+			m.onBeforeLock("restore_chunks")
 		}
 		if err := m.s.mu.LockContext(r.Context()); err != nil {
 			http.Error(w, "request cancelled", http.StatusRequestTimeout)
@@ -1344,14 +1466,16 @@ func (m *snapshotManagerImpl) createSnapshot(w http.ResponseWriter, r *http.Requ
 		if orgID == "" {
 			orgID = a.orgID
 		}
+		now := m.s.now().UTC()
+		nowMS := now.UnixMilli()
 		if err := m.checkSnapshotCountQuota(tx, orgID, a.project, a.subject, 1); err != nil {
 			return err
 		}
 		// Reject pre-admission only if storage quota is already at or above exact byte limit.
-		if err := m.checkSnapshotStorageQuota(tx, orgID, a.project, a.subject, 0, ""); err != nil {
+		// P2-3: Share a single nowMS sample across quota check and record timestamps.
+		if err := m.checkSnapshotStorageQuotaAt(tx, orgID, a.project, a.subject, 0, "", nowMS); err != nil {
 			return err
 		}
-		now := m.s.now().UTC()
 		snapID := protocol.NewID("snap")
 		dek, err := snapshot.GenerateDEK()
 		if err != nil {
@@ -1401,7 +1525,6 @@ func (m *snapshotManagerImpl) createSnapshot(w http.ResponseWriter, r *http.Requ
 		if err := snap.Validate(); err != nil {
 			return fail(400, "invalid_request", err.Error())
 		}
-		nowMS := now.UnixMilli()
 		if _, err := tx.Exec(sqlInsertSnapshot,
 			snap.SnapshotID, snap.OrgID, snap.Project, snap.Owner, snap.SourceSandboxID,
 			snap.ParentSnapshotID, snap.Name, snap.Format, snap.State, snap.Reason,
@@ -1962,73 +2085,86 @@ func (m *snapshotManagerImpl) Transfer(tx *storeTx, a actor, b protocol.Sandbox,
 }
 
 func (m *snapshotManagerImpl) OnSnapshotResult(tx *storeTx, b protocol.Sandbox, op protocol.Operation, res protocol.OperationResult) error {
-	_, _, err := m.ResolveSnapshotResult(tx, b, op, res)
+	_, _, _, err := m.ResolveSnapshotResult(tx, b, op, res)
 	return err
 }
 
-func (m *snapshotManagerImpl) ResolveSnapshotResult(tx *storeTx, b protocol.Sandbox, op protocol.Operation, res protocol.OperationResult) (string, string, error) {
+func (m *snapshotManagerImpl) ResolveSnapshotResult(tx *storeTx, b protocol.Sandbox, op protocol.Operation, res protocol.OperationResult) (string, string, bool, error) {
 	snapID, err := get[string](tx, kindSnapshotOp, op.ID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", "", fail(404, "not_found", "snapshot operation not found")
+		return "", "", false, fail(404, "not_found", "snapshot operation not found")
 	}
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	snap, found, err := getSnapshotByID(tx, snapID)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	if !found || snap.Project != m.s.projectOf(b.Project) || snap.SourceSandboxID != b.ID {
-		return "", "", fail(403, "forbidden", "snapshot result mismatch")
+		return "", "", false, fail(403, "forbidden", "snapshot result mismatch")
 	}
 	if res.State == "running" || res.State == "unknown" {
-		return res.State, res.Error, nil
+		return res.State, res.Error, false, nil
 	}
 	now := m.s.now().UTC()
 	nowMS := now.UnixMilli()
 
-	failSnapshot := func(reason string) (string, string, error) {
+	failSnapshot := func(reason string) (string, string, bool, error) {
 		m.revokeOperationSessions(op.ID)
 		if reason == "" {
 			reason = "snapshot creation failed"
 		}
 		if _, err := tx.Exec(sqlMarkSnapshotFailed, reason, nowMS, snap.SnapshotID); err != nil {
-			return "", "", err
+			return "", "", false, err
 		}
 		if err := m.releaseExportPin(tx, op.ID); err != nil {
-			return "", "", err
+			return "", "", false, err
 		}
 		if err := m.closeAttemptAndDeferCandidates(tx, op.ID); err != nil {
-			return "", "", err
+			return "", "", false, err
 		}
 		if err := m.cleanupStagedForOperation(tx, op.ID); err != nil {
-			return "", "", err
+			return "", "", false, err
 		}
-		return "failed", reason, nil
+		return "failed", reason, false, nil
 	}
 
-	if res.State != "succeeded" {
-		return failSnapshot(res.Error)
-	}
-	if res.Snapshot == nil || res.Snapshot.SnapshotID != snap.SnapshotID {
-		return "", "", fail(400, "invalid_request", "snapshot result identity mismatch")
-	}
-	if err := res.Snapshot.Validate(); err != nil {
-		return "", "", fail(400, "invalid_request", err.Error())
-	}
 	if snap.State != protocol.SnapshotStateCreating || !snap.DeletedAt.IsZero() {
 		if snap.State == protocol.SnapshotStateReady {
-			return "succeeded", "", nil
+			return "succeeded", "", false, nil
 		}
-		return "failed", snap.Reason, nil
+		return "failed", snap.Reason, false, nil
 	}
 
 	attempt, aerr := get[snapshotOpAttempt](tx, kindSnapshotOpAttempt, op.ID)
+	if res.State != "succeeded" {
+		if aerr != nil && !errors.Is(aerr, sql.ErrNoRows) {
+			return "", "", false, aerr
+		}
+		// P1-2: A stale failed heartbeat from a superseded earlier attempt must NOT
+		// terminate a newer active retry attempt that has not self-reported failure.
+		if aerr == nil && !attempt.isExpired(nowMS) && attempt.AttemptCount > 1 && attempt.FailedAttemptID != attempt.AttemptID {
+			return "", "", true, nil
+		}
+		reason := res.Error
+		if reason == "" && aerr == nil {
+			reason = attempt.FailedReason
+		}
+		return failSnapshot(reason)
+	}
+	if res.Snapshot == nil || res.Snapshot.SnapshotID != snap.SnapshotID {
+		return "", "", false, fail(400, "invalid_request", "snapshot result identity mismatch")
+	}
+	if err := res.Snapshot.Validate(); err != nil {
+		return "", "", false, fail(400, "invalid_request", err.Error())
+	}
+
 	if errors.Is(aerr, sql.ErrNoRows) {
 		return failSnapshot("snapshot_attempt_missing")
 	}
 	if aerr != nil {
-		return "", "", aerr
+		return "", "", false, aerr
 	}
 	if attempt.isExpired(nowMS) {
 		if attempt.Closed {
@@ -2043,28 +2179,34 @@ func (m *snapshotManagerImpl) ResolveSnapshotResult(tx *storeTx, b protocol.Sand
 
 	winningManifestKey, err := m.manifestAttemptObjectKey(snap.Project, snap.SnapshotID, activeAttemptID)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 
-	// P0-1: Unconditionally require verified manifest registration bound to the
-	// current active attempt (NO 0-byte or inline bypass!). If a newer retry attempt
-	// (AttemptCount > 1) is active and a stale result from an earlier attempt arrives
-	// before/mismatched with the new attempt's registration, ignore the stale result
-	// WITHOUT terminating the active retry attempt!
+	// P0-1 & P1-1 & P1-2: Unconditionally require verified, structurally parsed manifest
+	// registration bound to the current active attempt (NO 0-byte or inline bypass!).
+	// If a newer retry attempt (AttemptCount > 1) is active and a stale result from an
+	// earlier attempt arrives, ignore it completely without mutating op/audit or B's state!
 	meta, merr := get[stagedChunkMeta](tx, kindSnapshotStagedMeta, op.ID)
 	if merr != nil && !errors.Is(merr, sql.ErrNoRows) {
-		return "", "", merr
+		return "", "", false, merr
 	}
 	metaMatchesActive := merr == nil &&
 		meta.ManifestVerified &&
+		meta.ChunkListSHA256 != "" &&
 		meta.AttemptID == activeAttemptID &&
 		meta.ManifestKey == winningManifestKey &&
 		meta.ManifestSHA256 == res.Snapshot.ManifestSHA256
 	if !metaMatchesActive {
 		if attempt.AttemptCount > 1 {
-			return op.State, op.Error, nil
+			return "", "", true, nil
 		}
 		return failSnapshot("manifest_unavailable")
+	}
+	if res.Snapshot.PlainTreeSHA256 != meta.PlainTreeSHA256 ||
+		res.Snapshot.LogicalBytes != meta.LogicalBytes ||
+		res.Snapshot.StoredBytes != meta.StoredBytes ||
+		((len(res.Snapshot.Chunks) > 0 || res.Snapshot.ChunkCount > 0) && res.Snapshot.ChunkCount != meta.TotalChunks) {
+		return failSnapshot("manifest_metadata_mismatch")
 	}
 
 	chunks, err := m.resolveResultChunks(tx, op.ID, meta, *res.Snapshot)
@@ -2073,30 +2215,30 @@ func (m *snapshotManagerImpl) ResolveSnapshotResult(tx *storeTx, b protocol.Sand
 		if errors.As(err, &apiErr) && apiErr.status >= 400 && apiErr.status < 500 {
 			return failSnapshot(apiErr.code)
 		}
-		return "", "", err
+		return "", "", false, err
 	}
 
 	prefix, err := m.chunkKeyPrefix(snap.Project)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	seenKeys := make(map[string]bool, len(chunks))
 	var sumStored int64
 	for _, c := range chunks {
 		if seenKeys[c.ChunkKey] {
-			return "", "", fail(400, "invalid_request", "duplicate chunk key in snapshot result")
+			return "", "", false, fail(400, "invalid_request", "duplicate chunk key in snapshot result")
 		}
 		seenKeys[c.ChunkKey] = true
 		if snapshot.ValidateObjectKey(c.ChunkKey) != nil || !strings.HasPrefix(c.ChunkKey, prefix) || path.Base(c.ChunkKey) != c.CipherSHA256 {
-			return "", "", fail(403, "forbidden", "chunk key outside project scope")
+			return "", "", false, fail(403, "forbidden", "chunk key outside project scope")
 		}
 		sumStored, err = checkedAddInt64(sumStored, c.SizeBytes)
 		if err != nil {
-			return "", "", fail(400, "invalid_request", "stored byte overflow")
+			return "", "", false, fail(400, "invalid_request", "stored byte overflow")
 		}
 	}
 	if sumStored != res.Snapshot.StoredBytes {
-		return "", "", fail(400, "invalid_request", "stored bytes total does not match chunk sizes")
+		return "", "", false, fail(400, "invalid_request", "stored bytes total does not match chunk sizes")
 	}
 
 	// P2-3: Batch-check GC claims ONLY for this snapshot's manifest and chunks.
@@ -2107,7 +2249,7 @@ func (m *snapshotManagerImpl) ResolveSnapshotResult(tx *storeTx, b protocol.Sand
 	}
 	activeClaims, err := selectExistingObjectIDsBatch(tx, kindSnapshotGCClaim, claimCheckKeys)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	if activeClaims[winningManifestKey] {
 		return failSnapshot("manifest_gc_claimed")
@@ -2117,7 +2259,7 @@ func (m *snapshotManagerImpl) ResolveSnapshotResult(tx *storeTx, b protocol.Sand
 	winPrefix := op.ID + "/" + activeAttemptID + "/"
 	winCandRows, err := listObjectsByPrefix[candidateObject](tx, kindSnapshotCandidate, winPrefix)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	freshKeys := make(map[string]candidateObject, len(winCandRows))
 	hasLiveManifestCand := false
@@ -2150,7 +2292,7 @@ func (m *snapshotManagerImpl) ResolveSnapshotResult(tx *storeTx, b protocol.Sand
 	if len(reusedKeys) > 0 {
 		reusedStates, err := selectSnapshotChunkStatesBatch(tx, reusedKeys)
 		if err != nil {
-			return "", "", err
+			return "", "", false, err
 		}
 		for _, rk := range reusedKeys {
 			st, ok := reusedStates[rk]
@@ -2160,14 +2302,14 @@ func (m *snapshotManagerImpl) ResolveSnapshotResult(tx *storeTx, b protocol.Sand
 		}
 	}
 
-	// P1-3 & P2-1: Check final exact byte storage quota (excluding this operation's
-	// own attempt reservation so we don't double-count this snapshot's chunks).
-	if err := m.checkSnapshotStorageQuota(tx, snap.OrgID, snap.Project, snap.Owner, res.Snapshot.StoredBytes, op.ID); err != nil {
+	// P1-3 & P2-3: Check final exact byte storage quota using the SAME transaction
+	// timestamp nowMS sampled above (excluding this operation's own reservation).
+	if err := m.checkSnapshotStorageQuotaAt(tx, snap.OrgID, snap.Project, snap.Owner, res.Snapshot.StoredBytes, op.ID, nowMS); err != nil {
 		var apiErr *apiError
 		if errors.As(err, &apiErr) && apiErr.code == "quota_exceeded" {
 			return failSnapshot("snapshot_quota_exceeded")
 		}
-		return "", "", err
+		return "", "", false, err
 	}
 
 	// P2-4: Verify no prior refs exist for this creating snapshot, then batch-insert
@@ -2175,7 +2317,7 @@ func (m *snapshotManagerImpl) ResolveSnapshotResult(tx *storeTx, b protocol.Sand
 	// BEFORE releasing the export pin!
 	var existingRefCount int
 	if err := tx.QueryRow(sqlCountSnapshotChunkRefs, snap.SnapshotID).Scan(&existingRefCount); err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	if existingRefCount == 0 {
 		for start := 0; start < len(chunks); start += commitBatchSize {
@@ -2191,25 +2333,25 @@ func (m *snapshotManagerImpl) ResolveSnapshotResult(tx *storeTx, b protocol.Sand
 				chunkArgs = append(chunkArgs, c.ChunkKey, snap.Project, c.CipherSHA256, c.SizeBytes, int64(1), nowMS, int64(0))
 			}
 			if _, err := tx.Exec(batchInsertSnapshotChunkRefsSQL(len(batch)), refArgs...); err != nil {
-				return "", "", err
+				return "", "", false, err
 			}
 			if _, err := tx.Exec(batchUpsertSnapshotChunksSQL(len(batch)), chunkArgs...); err != nil {
-				return "", "", err
+				return "", "", false, err
 			}
 		}
 	} else {
 		for _, c := range chunks {
 			refRes, err := tx.Exec(sqlInsertSnapshotChunkRef, snap.SnapshotID, c.ChunkKey)
 			if err != nil {
-				return "", "", err
+				return "", "", false, err
 			}
 			affected, err := refRes.RowsAffected()
 			if err != nil {
-				return "", "", err
+				return "", "", false, err
 			}
 			if affected == 1 {
 				if _, err := tx.Exec(sqlUpsertSnapshotChunk, c.ChunkKey, snap.Project, c.CipherSHA256, c.SizeBytes, int64(1), nowMS, int64(0)); err != nil {
-					return "", "", err
+					return "", "", false, err
 				}
 			}
 		}
@@ -2219,7 +2361,7 @@ func (m *snapshotManagerImpl) ResolveSnapshotResult(tx *storeTx, b protocol.Sand
 	// re-registering ONLY any unused candidates of the winning attempt for bounded GC.
 	// Superseded earlier attempts' candidates remain untouched for bounded GC cleanup!
 	if _, err := tx.Exec(sqlDeleteObjectsByPrefix, kindSnapshotCandidate, likePrefixPattern(winPrefix)); err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	for _, row := range winCandRows {
 		cand := row.Value
@@ -2230,13 +2372,13 @@ func (m *snapshotManagerImpl) ResolveSnapshotResult(tx *storeTx, b protocol.Sand
 		cand.Superseded = true
 		cand.DeleteAfterMS = m.safeDeleteAfterMS(cand.URLExpiresMS)
 		if err := put(tx, kindSnapshotCandidate, cand.ID, cand); err != nil {
-			return "", "", err
+			return "", "", false, err
 		}
 	}
 
 	// P0-1: Persist the winning attempt's exclusive manifest key atomically with READY.
 	if err := put(tx, kindSnapshotManifestKey, snap.SnapshotID, winningManifestKey); err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 
 	snap.State = protocol.SnapshotStateReady
@@ -2248,7 +2390,7 @@ func (m *snapshotManagerImpl) ResolveSnapshotResult(tx *storeTx, b protocol.Sand
 	snap.UpdatedAt = now
 	sig, err := snapshot.SignSnapshot(m.s.grantKey, snap)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	snap.Signature = sig
 
@@ -2258,46 +2400,42 @@ func (m *snapshotManagerImpl) ResolveSnapshotResult(tx *storeTx, b protocol.Sand
 		nowMS, snap.SnapshotID,
 	)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	affected, err := markRes.RowsAffected()
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	if affected != 1 {
-		return "", "", fail(409, "snapshot_conflict", "snapshot state changed before completion")
+		return "", "", false, fail(409, "snapshot_conflict", "snapshot state changed before completion")
 	}
 	if err := m.releaseExportPin(tx, op.ID); err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	if _, err := tx.Exec(sqlDeleteObjectByKey, kindSnapshotOpAttempt, op.ID); err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	if err := m.cleanupStagedForOperation(tx, op.ID); err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	if err := put(tx, kindSnapshotMeterCursor, snap.SnapshotID, snapshotMeterCursor{
 		SnapshotID:    snap.SnapshotID,
 		LastSettledMS: nowMS,
 	}); err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	if err := m.s.audit(tx, b.NodeID, "snapshot.ready", snap.SnapshotID); err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	m.revokeOperationSessions(op.ID)
-	return "succeeded", "", nil
+	return "succeeded", "", false, nil
 }
 
 func (m *snapshotManagerImpl) resolveResultChunks(tx *storeTx, opID string, meta stagedChunkMeta, res protocol.SnapshotOperationResult) ([]protocol.SnapshotChunkRef, error) {
-	if len(res.Chunks) > 0 {
-		if meta.TotalChunks > 0 && len(res.Chunks) != meta.TotalChunks {
-			return nil, fail(400, "incomplete_staged_chunks", "inline chunk count does not match registered manifest total")
-		}
-		return res.Chunks, nil
-	}
-	if meta.TotalChunks == 0 {
-		return nil, nil
+	// P1-1: Always derive database references from the complete set of staged pages
+	// registered for the verified manifest, and verify exact ordered list digest match.
+	if meta.PageCount < 1 || meta.ChunkListSHA256 == "" {
+		return nil, fail(400, "incomplete_staged_chunks", "missing registered chunk pages")
 	}
 	out := make([]protocol.SnapshotChunkRef, 0, meta.TotalChunks)
 	for p := 0; p < meta.PageCount; p++ {
@@ -2311,7 +2449,17 @@ func (m *snapshotManagerImpl) resolveResultChunks(tx *storeTx, opID string, meta
 		out = append(out, pageRec.Chunks...)
 	}
 	if len(out) != meta.TotalChunks {
-		return nil, fail(400, "incomplete_staged_chunks", "registered chunk count does not match declared total")
+		return nil, fail(400, "incomplete_staged_chunks", "registered chunk count does not match verified manifest total")
+	}
+	if chunkRefListDigest(out) != meta.ChunkListSHA256 {
+		return nil, fail(400, "manifest_chunk_list_mismatch", "registered chunk pages do not match verified manifest")
+	}
+	// If a caller provides inline chunks for compatibility, they must match the
+	// verified manifest chunk list identically (including 0-chunk manifests).
+	if len(res.Chunks) > 0 {
+		if len(res.Chunks) != len(out) || chunkRefListDigest(res.Chunks) != meta.ChunkListSHA256 {
+			return nil, fail(400, "manifest_chunk_list_mismatch", "inline chunks do not match verified manifest")
+		}
 	}
 	return out, nil
 }
@@ -2813,15 +2961,31 @@ func (m *snapshotManagerImpl) ExpireRestoreIfNeeded(tx *storeTx, b protocol.Sand
 	if op.Action != "create" || b.FromSnapshotID == "" {
 		return false, nil
 	}
+	now := m.s.now().UTC()
+	nowMS := now.UnixMilli()
 	att, err := get[snapshotOpAttempt](tx, kindSnapshotOpAttempt, op.ID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		// Fail closed on missing restore attempt record: never write restore-confirmed,
+		// preserve dispatched host quota for runtime reconciliation, and settle this op.
+		synthetic := snapshotOpAttempt{
+			OperationID:    op.ID,
+			SnapshotID:     b.FromSnapshotID,
+			SandboxID:      b.ID,
+			OrgID:          b.OrgID,
+			Project:        b.Project,
+			Owner:          b.Owner,
+			Action:         "create",
+			DispatchedAtMS: nowMS,
+			Closed:         true,
+		}
+		if err := m.abandonStalledAttempt(tx, synthetic, now); err != nil {
+			return false, err
+		}
+		return true, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	now := m.s.now().UTC()
-	nowMS := now.UnixMilli()
 	if !att.isExpired(nowMS) {
 		return false, nil
 	}
@@ -2934,6 +3098,8 @@ func (m *snapshotManagerImpl) runGCOnce(ctx context.Context) error {
 	}
 	var claimedWork []gcClaim
 	var deadManifests []deadManifest
+	var deferredBackoff []string
+	var nonFatalErrs []error
 	var nextChunkCursor, nextManifestCursor, nextClaimCursor, nextCandCursor, nextAttemptCursor string
 
 	phase1Err := m.s.tx(func(tx *storeTx) error {
@@ -3103,8 +3269,17 @@ func (m *snapshotManagerImpl) runGCOnce(ctx context.Context) error {
 					return err
 				}
 				if found && snap.DeletedAt.IsZero() && snap.State == protocol.SnapshotStateReady {
+					bk := "manifest-key:" + snap.SnapshotID
+					if m.inBackoff(bk, now) {
+						continue
+					}
 					winningKey, werr := m.resolveWinningManifestKey(tx, snap.Project, snap.SnapshotID)
 					if werr != nil {
+						if errors.Is(werr, errSnapshotManifestKeyNotFound) {
+							deferredBackoff = append(deferredBackoff, bk)
+							nonFatalErrs = append(nonFatalErrs, fmt.Errorf("ready snapshot %s missing manifest key mapping: %w", snap.SnapshotID, werr))
+							continue
+						}
 						return werr
 					}
 					if cand.ObjectKey == winningKey {
@@ -3160,6 +3335,10 @@ func (m *snapshotManagerImpl) runGCOnce(ctx context.Context) error {
 			nextManifestCursor = mBatch[len(mBatch)-1].snapshotID
 		}
 		for _, dm := range mBatch {
+			bk := "manifest-key:" + dm.snapshotID
+			if m.inBackoff(bk, now) {
+				continue
+			}
 			mk, kerr := m.resolveWinningManifestKey(tx, dm.projectID, dm.snapshotID)
 			if kerr != nil {
 				if errors.Is(kerr, errSnapshotManifestKeyNotFound) {
@@ -3175,7 +3354,11 @@ func (m *snapshotManagerImpl) runGCOnce(ctx context.Context) error {
 						}
 						continue
 					}
-					return fmt.Errorf("deleted snapshot %s has manifest digest but missing manifest key mapping: %w", dm.snapshotID, kerr)
+					// P1-3: Isolate per-record missing manifest-key mapping from the GC
+					// transaction so unrelated abandonments, claims, deletes, and cursors proceed.
+					deferredBackoff = append(deferredBackoff, bk)
+					nonFatalErrs = append(nonFatalErrs, fmt.Errorf("deleted snapshot %s has manifest digest but missing manifest key mapping: %w", dm.snapshotID, kerr))
+					continue
 				}
 				return kerr
 			}
@@ -3193,6 +3376,10 @@ func (m *snapshotManagerImpl) runGCOnce(ctx context.Context) error {
 		return phase1Err
 	}
 
+	for _, bk := range deferredBackoff {
+		m.recordGCFailure(bk, now)
+	}
+
 	m.gcStateMu.Lock()
 	m.gcChunkCursor = nextChunkCursor
 	m.gcManifestCursor = nextManifestCursor
@@ -3200,6 +3387,17 @@ func (m *snapshotManagerImpl) runGCOnce(ctx context.Context) error {
 	m.gcCandidateCursor = nextCandCursor
 	m.gcAttemptCursor = nextAttemptCursor
 	m.gcStateMu.Unlock()
+
+	joinGCErrs := func(extra ...error) error {
+		all := make([]error, 0, len(extra)+len(nonFatalErrs))
+		for _, e := range extra {
+			if e != nil {
+				all = append(all, e)
+			}
+		}
+		all = append(all, nonFatalErrs...)
+		return errors.Join(all...)
+	}
 
 	// Phase 2: Perform physical object deletions outside Server.mu.
 	var completedClaims []gcClaim
@@ -3236,7 +3434,7 @@ func (m *snapshotManagerImpl) runGCOnce(ctx context.Context) error {
 	}
 
 	if len(completedClaims) == 0 && len(completedManifests) == 0 {
-		return firstDelErr
+		return joinGCErrs(firstDelErr)
 	}
 
 	// Phase 3: Finalize DB row cleanup & release claims only after physical delete succeeded.
@@ -3272,7 +3470,7 @@ func (m *snapshotManagerImpl) runGCOnce(ctx context.Context) error {
 		return nil
 	})
 	if finalErr != nil {
-		return finalErr
+		return joinGCErrs(finalErr, firstDelErr)
 	}
-	return firstDelErr
+	return joinGCErrs(firstDelErr)
 }

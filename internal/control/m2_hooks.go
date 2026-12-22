@@ -251,8 +251,10 @@ func (s *Server) expireRestoreOnReport(tx *storeTx, b protocol.Sandbox, op proto
 
 // Optional extension allowing the snapshot manager to determine the final
 // control-plane operation outcome atomically within the same transaction.
+// When ignored is true (e.g., stale result from a superseded attempt),
+// recordSnapshot leaves the operation record and audit log untouched (P1-2).
 type snapshotOutcomeResolver interface {
-	ResolveSnapshotResult(*storeTx, protocol.Sandbox, protocol.Operation, protocol.OperationResult) (state, reason string, err error)
+	ResolveSnapshotResult(*storeTx, protocol.Sandbox, protocol.Operation, protocol.OperationResult) (state, reason string, ignored bool, err error)
 }
 
 // Taking a snapshot never changes the source machine's lifecycle or windows.
@@ -265,10 +267,14 @@ func (s *Server) recordSnapshot(tx *storeTx, b protocol.Sandbox, op protocol.Ope
 	}
 	finalState, finalError := res.State, res.Error
 	if resolver, ok := s.snapshots.(snapshotOutcomeResolver); ok {
+		var ignored bool
 		var err error
-		finalState, finalError, err = resolver.ResolveSnapshotResult(tx, b, op, res)
+		finalState, finalError, ignored, err = resolver.ResolveSnapshotResult(tx, b, op, res)
 		if err != nil {
 			return err
+		}
+		if ignored {
+			return nil
 		}
 	} else if err := s.snapshots.OnSnapshotResult(tx, b, op, res); err != nil {
 		return err

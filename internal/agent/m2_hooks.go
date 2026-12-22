@@ -131,6 +131,11 @@ func snapshotRejection(c protocol.Command) string {
 func (a *agent) exportSnapshot(ctx context.Context, rt protocol.Runtime, c protocol.Command, state protocol.RuntimeState) error {
 	r := protocol.OperationResult{OperationID: c.Operation.ID, State: "failed", Error: "SnapshotCreateFailed", Runtime: state}
 	result, err := snapshotExecute(ctx, a, rt, c)
+	if errors.Is(err, errSnapshotAttemptSuperseded) {
+		// Superseded by a newer attempt on the control plane; do not emit a
+		// terminal failure heartbeat that could race or pollute the active retry (P1-2).
+		return nil
+	}
 	if err == nil && result.SnapshotID == c.Snapshot.SnapshotID && result.Validate() == nil {
 		r.State, r.Error, r.Snapshot = "succeeded", "", &result
 		if raw, merr := json.Marshal(r); merr != nil || len(raw) > maxSnapshotOperationResultBytes {

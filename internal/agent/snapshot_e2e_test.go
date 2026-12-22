@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -1563,6 +1564,7 @@ func TestAgentReportBudgetFairCursorRotationUnderContinuousObsRefresh(t *testing
 	var mu sync.Mutex
 	var maxBytes int
 	latestGen := map[string]int64{}
+	deliveryCount := map[string]int{}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/nodes/self/reports":
@@ -1577,6 +1579,7 @@ func TestAgentReportBudgetFairCursorRotationUnderContinuousObsRefresh(t *testing
 				maxBytes = len(raw)
 			}
 			for _, obs := range rep.Observations {
+				deliveryCount[obs.SandboxID]++
 				if obs.Generation > latestGen[obs.SandboxID] {
 					latestGen[obs.SandboxID] = obs.Generation
 				}
@@ -1665,8 +1668,9 @@ func TestAgentReportBudgetFairCursorRotationUnderContinuousObsRefresh(t *testing
 	for i := 0; i < totalBoxes; i++ {
 		id := fmt.Sprintf("sbx-rot-%03d", i)
 		gen := latestGen[id]
-		if gen == 0 {
-			t.Fatalf("sandbox %s was STARVED across %d rounds of continuous refresh!", id, totalRounds)
+		cnt := deliveryCount[id]
+		if gen == 0 || cnt < 2 {
+			t.Fatalf("sandbox %s starved: latestGen=%d deliveryCount=%d across %d rounds", id, gen, cnt, totalRounds)
 		}
 		if gen < 2 {
 			t.Fatalf("sandbox %s only reached generation %d across %d rounds (expected multiple fair turns)", id, gen, totalRounds)
@@ -1720,7 +1724,7 @@ func TestAgentReportBudgetBasePayloadGuardAndLifecycleNoLeak(t *testing.T) {
 	}
 	stCopy.WarmPool = &protocol.WarmPoolStatus{Buckets: buckets}
 	withWarm.Status = &stCopy
-	outA, rawA, sentResA, _, _, _, err := packReportToBudget(withWarm, sampleRes, nil, exactBaseLen+512, "", "")
+	outA, rawA, sentResA, _, _, _, err := packReportToBudget(withWarm, sampleRes, nil, exactBaseLen+512, "", "", false)
 	if err != nil {
 		t.Fatalf("expected optional WarmPool trim to fit budget, got err=%v", err)
 	}
@@ -1729,7 +1733,7 @@ func TestAgentReportBudgetBasePayloadGuardAndLifecycleNoLeak(t *testing.T) {
 	}
 
 	// (b) Base == exact budget (0 room for sampleRes): succeeds with len <= budget AND sentRes["op-1"] == false!
-	_, rawB, sentResB, _, _, _, err := packReportToBudget(baseRep, sampleRes, nil, exactBaseLen, "", "")
+	_, rawB, sentResB, _, _, _, err := packReportToBudget(baseRep, sampleRes, nil, exactBaseLen, "", "", false)
 	if err != nil {
 		t.Fatalf("expected base == budget to succeed cleanly, got err=%v", err)
 	}
@@ -1741,7 +1745,7 @@ func TestAgentReportBudgetBasePayloadGuardAndLifecycleNoLeak(t *testing.T) {
 	}
 
 	// (c) Base == budget + 1 (cannot shrink further) -> MUST fail closed BEFORE sending over wire!
-	_, _, _, _, _, _, errOver := packReportToBudget(baseRep, sampleRes, nil, exactBaseLen-1, "", "")
+	_, _, _, _, _, _, errOver := packReportToBudget(baseRep, sampleRes, nil, exactBaseLen-1, "", "", false)
 	if errOver == nil {
 		t.Fatal("expected base == budget+1 to fail closed, got nil error")
 	}
@@ -1807,5 +1811,346 @@ func TestAgentReportBudgetBasePayloadGuardAndLifecycleNoLeak(t *testing.T) {
 			t.Fatal("distinct client shared reportBudgetRoundTripper")
 		}
 		ci.Close()
+	}
+}
+
+func TestAgentReportBudgetSmallLargeSmallNoStarvation(t *testing.T) {
+	// P2-2: Verify the [small, large, small] pattern under continuous refresh NEVER starves
+	// the middle large item across:
+	// (a) Observations queue alone;
+	// (b) Results queue alone;
+	// (c) Mixed continuous Observations + Results load.
+	makeObs := func(id string, gen int64, pad int) protocol.Observation {
+		return protocol.Observation{
+			SandboxID:  id,
+			Generation: gen,
+			Runtime:    protocol.RuntimeState{ID: id, State: "running", Ready: true, BootID: "boot-sls", Reason: strings.Repeat("o", pad)},
+		}
+	}
+	makeRes := func(id string, pad int) protocol.OperationResult {
+		return protocol.OperationResult{
+			OperationID: id,
+			State:       "succeeded",
+			Runtime:     protocol.RuntimeState{ID: "sbx-" + id, State: "running", Ready: true, BootID: "boot-sls", Reason: strings.Repeat("r", pad)},
+		}
+	}
+
+	baseRep := protocol.Report{InstanceID: "inst-sls", LeaseEpoch: 1}
+	baseRaw, _ := json.Marshal(baseRep)
+	// Choose sizes: small ~ 400B, large ~ 1100B, avail ~ 1400B ->
+	// small+small (~800B) fits, large (~1100B) fits alone, small+large (~1500B) does NOT fit!
+	const budget = 1500
+	if len(baseRaw)+40+1100 > budget {
+		t.Fatalf("unexpected base size %d for budget %d", len(baseRaw), budget)
+	}
+
+	// (a) Observations [small, large, small] refreshed every round for 12 rounds.
+	obsLastSeen := map[string]int{"obs-a": 0, "obs-b": 0, "obs-c": 0}
+	obsMaxGap := map[string]int{}
+	obsCount := map[string]int{}
+	obsStart := ""
+	obsTurn := false
+	for round := 1; round <= 12; round++ {
+		allObs := map[string]protocol.Observation{
+			"obs-a": makeObs("obs-a", int64(round), 250),
+			"obs-b": makeObs("obs-b", int64(round), 950),
+			"obs-c": makeObs("obs-c", int64(round), 250),
+		}
+		_, raw, _, sentObs, _, nextObs, err := packReportToBudget(baseRep, nil, allObs, budget, "", obsStart, obsTurn)
+		if err != nil {
+			t.Fatalf("obs round %d err: %v", round, err)
+		}
+		if len(raw) > budget {
+			t.Fatalf("obs round %d wire len %d > budget %d", round, len(raw), budget)
+		}
+		for id := range allObs {
+			if sentObs[id] {
+				gap := round - obsLastSeen[id]
+				if gap > obsMaxGap[id] {
+					obsMaxGap[id] = gap
+				}
+				obsLastSeen[id] = round
+				obsCount[id]++
+			}
+		}
+		obsStart = nextObs
+		obsTurn = !obsTurn
+	}
+	for _, id := range []string{"obs-a", "obs-b", "obs-c"} {
+		if obsCount[id] < 4 || obsMaxGap[id] > 2 {
+			t.Fatalf("obs %s starved in [small,large,small]: count=%d maxGap=%d", id, obsCount[id], obsMaxGap[id])
+		}
+	}
+
+	// (b) Results [small, large, small] refreshed every round for 12 rounds.
+	resLastSeen := map[string]int{"op-a": 0, "op-b": 0, "op-c": 0}
+	resMaxGap := map[string]int{}
+	resCount := map[string]int{}
+	resStart := ""
+	obsTurn = false
+	for round := 1; round <= 12; round++ {
+		allRes := map[string]protocol.OperationResult{
+			"op-a": makeRes("op-a", 250),
+			"op-b": makeRes("op-b", 950),
+			"op-c": makeRes("op-c", 250),
+		}
+		_, raw, sentRes, _, nextRes, _, err := packReportToBudget(baseRep, allRes, nil, budget, resStart, "", obsTurn)
+		if err != nil {
+			t.Fatalf("res round %d err: %v", round, err)
+		}
+		if len(raw) > budget {
+			t.Fatalf("res round %d wire len %d > budget %d", round, len(raw), budget)
+		}
+		for id := range allRes {
+			if sentRes[id] {
+				gap := round - resLastSeen[id]
+				if gap > resMaxGap[id] {
+					resMaxGap[id] = gap
+				}
+				resLastSeen[id] = round
+				resCount[id]++
+			}
+		}
+		resStart = nextRes
+		obsTurn = !obsTurn
+	}
+	for _, id := range []string{"op-a", "op-b", "op-c"} {
+		if resCount[id] < 4 || resMaxGap[id] > 2 {
+			t.Fatalf("result %s starved in [small,large,small]: count=%d maxGap=%d", id, resCount[id], resMaxGap[id])
+		}
+	}
+
+	// (c) Mixed continuous load: BOTH Results [small, large, small] AND Observations [small, large, small]!
+	mixResLast := map[string]int{"op-a": 0, "op-b": 0, "op-c": 0}
+	mixResGap := map[string]int{}
+	mixResCnt := map[string]int{}
+	mixObsLast := map[string]int{"obs-a": 0, "obs-b": 0, "obs-c": 0}
+	mixObsGap := map[string]int{}
+	mixObsCnt := map[string]int{}
+	resStart, obsStart = "", ""
+	obsTurn = false
+	for round := 1; round <= 18; round++ {
+		allRes := map[string]protocol.OperationResult{
+			"op-a": makeRes("op-a", 250),
+			"op-b": makeRes("op-b", 950),
+			"op-c": makeRes("op-c", 250),
+		}
+		allObs := map[string]protocol.Observation{
+			"obs-a": makeObs("obs-a", int64(round), 250),
+			"obs-b": makeObs("obs-b", int64(round), 950),
+			"obs-c": makeObs("obs-c", int64(round), 250),
+		}
+		_, raw, sentRes, sentObs, nextRes, nextObs, err := packReportToBudget(baseRep, allRes, allObs, budget, resStart, obsStart, obsTurn)
+		if err != nil {
+			t.Fatalf("mixed round %d err: %v", round, err)
+		}
+		if len(raw) > budget {
+			t.Fatalf("mixed round %d wire len %d > budget %d", round, len(raw), budget)
+		}
+		for id := range allRes {
+			if sentRes[id] {
+				if gap := round - mixResLast[id]; gap > mixResGap[id] {
+					mixResGap[id] = gap
+				}
+				mixResLast[id] = round
+				mixResCnt[id]++
+			}
+		}
+		for id := range allObs {
+			if sentObs[id] {
+				if gap := round - mixObsLast[id]; gap > mixObsGap[id] {
+					mixObsGap[id] = gap
+				}
+				mixObsLast[id] = round
+				mixObsCnt[id]++
+			}
+		}
+		resStart = nextRes
+		obsStart = nextObs
+		obsTurn = !obsTurn
+	}
+	for _, id := range []string{"op-a", "op-b", "op-c"} {
+		if mixResCnt[id] < 3 || mixResGap[id] > 6 {
+			t.Fatalf("mixed result %s starved: count=%d maxGap=%d", id, mixResCnt[id], mixResGap[id])
+		}
+	}
+	for _, id := range []string{"obs-a", "obs-b", "obs-c"} {
+		if mixObsCnt[id] < 3 || mixObsGap[id] > 6 {
+			t.Fatalf("mixed obs %s starved: count=%d maxGap=%d", id, mixObsCnt[id], mixObsGap[id])
+		}
+	}
+}
+
+type failingExportRuntime struct {
+	*workspaceMockRuntime
+	exportErr error
+}
+
+func (f *failingExportRuntime) ExportWorkspaceTree(ctx context.Context, b protocol.Sandbox, emit func(protocol.SnapshotEntry, io.Reader) error) error {
+	if f.exportErr != nil {
+		return f.exportErr
+	}
+	return f.workspaceMockRuntime.ExportWorkspaceTree(ctx, b, emit)
+}
+
+func TestAgentSupersededAttemptDoesNotReportFailureAndPreservesRetry(t *testing.T) {
+	// P1-2: Real Agent export error translation & reporting:
+	// (a) register_chunks returning 409 snapshot_attempt_superseded -> exportSnapshot returns nil
+	//     and enqueues ZERO failed results in a.pending!
+	// (b) Genuine non-superseded export failure -> executeSnapshot calls {"action":"fail"} on
+	//     sessionURL before returning, and exportSnapshot enqueues failed result in a.pending!
+	// (c) Export failure whose {"action":"fail"} returns 409 snapshot_attempt_superseded ->
+	//     exportSnapshot treats it as superseded (nil, ZERO failed results queued)!
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dek, err := snapshot.GenerateDEK()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mode atomic.Int32 // 1=register 409 superseded, 2=export err + fail 200, 3=export err + fail 409 superseded
+	var registerCalls atomic.Int32
+	var failCalls atomic.Int32
+	var srvURL string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/snapshot-objects/session":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			switch body["action"] {
+			case "open":
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"dek_bundle":         snapshot.DEKBundle{Primary: dek},
+					"project_scope_hmac": strings.Repeat("a", 64),
+					"chunk_prefix":       "snaps",
+					"attempt_id":         "att-a",
+					"manifest_key":       "snaps/manifests/" + strings.Repeat("a", 64) + "/snap-1/att-a.json",
+					"manifest_url": protocol.SnapshotPresignedURL{
+						Method:    http.MethodPut,
+						URL:       srvURL + "/v1/snapshot-objects/manifest",
+						ExpiresAt: time.Now().UTC().Add(10 * time.Minute),
+					},
+				})
+			case "register_chunks":
+				registerCalls.Add(1)
+				if mode.Load() == 1 {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusConflict)
+					_ = json.NewEncoder(w).Encode(protocol.APIError{Code: "snapshot_attempt_superseded", Message: "superseded"})
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"accepted":true}`))
+			case "fail":
+				failCalls.Add(1)
+				if mode.Load() == 3 {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusConflict)
+					_ = json.NewEncoder(w).Encode(protocol.APIError{Code: "snapshot_attempt_superseded", Message: "superseded"})
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"accepted":true}`))
+			default:
+				http.Error(w, "unexpected action", http.StatusBadRequest)
+			}
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/snapshot-objects/manifest":
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	caFile := filepath.Join(tmp, "ca.pem")
+	_ = os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0600)
+
+	newTestAgent := func(rt protocol.Runtime) *agent {
+		return &agent{
+			cfg: Config{
+				StateDir:        tmp,
+				RuntimeStateDir: filepath.Join(tmp, "rt"),
+				Client:          client.Config{URL: srv.URL, CAFile: caFile, Project: "poc", NodeID: "node-sup"},
+			},
+			runtimes:     map[string]protocol.Runtime{"mac-vz": rt, "linux-firecracker": rt},
+			journal:      journal{Version: 1, Sandboxes: map[string]savedSandbox{}, Operations: map[string]savedOperation{}},
+			journalDir:   tmp,
+			local:        map[string]observed{},
+			pending:      map[string]protocol.OperationResult{},
+			observations: map[string]protocol.Observation{},
+			forwards:     map[string]*storage.ForwardSet{},
+			forwardBoot:  map[string]string{},
+			prepared:     map[string]string{},
+			runContext:   ctx,
+		}
+	}
+	cmd := protocol.Command{
+		Operation: protocol.Operation{ID: "op-sup-1", Action: "snapshot-create", SandboxID: "sbx-sup-1"},
+		Sandbox:   protocol.Sandbox{ID: "sbx-sup-1", Project: "poc", Owner: "alice", Environment: protocol.Environment{Arch: "amd64"}},
+		Snapshot:  &protocol.Snapshot{SnapshotID: "snap-1", Project: "poc", Owner: "alice", SourceSandboxID: "sbx-sup-1", Arch: "amd64"},
+		SnapshotTicket: &protocol.SnapshotTransferTicket{
+			ManifestURL: &protocol.SnapshotPresignedURL{Method: http.MethodPut, URL: srvURL + "/v1/snapshot-objects/manifest", ExpiresAt: time.Now().UTC().Add(10 * time.Minute)},
+			Chunks: []protocol.SnapshotPresignedURL{{
+				ChunkKey:  snapshotSessionChunkKey,
+				Method:    http.MethodPut,
+				URL:       srvURL + "/v1/snapshot-objects/session",
+				ExpiresAt: time.Now().UTC().Add(10 * time.Minute),
+			}},
+			ExpiresAt: time.Now().UTC().Add(10 * time.Minute),
+		},
+	}
+
+	stRun := protocol.RuntimeState{ID: "sbx-sup-1", State: "running", Ready: true, BootID: "boot-sup"}
+	// (a) register_chunks returns 409 snapshot_attempt_superseded -> nil error, ZERO failed pending!
+	mode.Store(1)
+	failCalls.Store(0)
+	rtOK := newWorkspaceMockRuntime(filepath.Join(tmp, "ws-empty"))
+	_ = os.MkdirAll(filepath.Join(tmp, "ws-empty", "sbx-sup-1"), 0755)
+	a1 := newTestAgent(rtOK)
+	if err := a1.exportSnapshot(ctx, rtOK, cmd, stRun); err != nil {
+		t.Fatalf("superseded exportSnapshot returned error: %v", err)
+	}
+	if len(a1.pending) != 0 {
+		t.Fatalf("superseded exportSnapshot wrongly enqueued pending result: %+v", a1.pending)
+	}
+	if failCalls.Load() != 0 {
+		t.Fatalf("superseded register_chunks should not call fail action, got %d", failCalls.Load())
+	}
+	if registerCalls.Load() != 1 {
+		t.Fatalf("expected register_chunks to be called once, got %d", registerCalls.Load())
+	}
+
+	// (b) Genuine workspace export failure -> calls {"action":"fail"} AND enqueues failed result!
+	mode.Store(2)
+	failCalls.Store(0)
+	rtFail := &failingExportRuntime{workspaceMockRuntime: rtOK, exportErr: errors.New("disk read I/O error")}
+	a2 := newTestAgent(rtFail)
+	if err := a2.exportSnapshot(ctx, rtFail, cmd, stRun); err != nil {
+		t.Fatalf("non-superseded exportSnapshot should finish cleanly with queued failure, got err=%v", err)
+	}
+	if failCalls.Load() != 1 {
+		t.Fatalf("expected 1 fail action registration for genuine failure, got %d", failCalls.Load())
+	}
+	res2, ok := a2.pending[cmd.Operation.ID]
+	if !ok || res2.State != "failed" {
+		t.Fatalf("expected queued failed result for genuine failure, got ok=%v res=%+v", ok, res2)
+	}
+
+	// (c) Workspace export failure whose {"action":"fail"} returns 409 snapshot_attempt_superseded ->
+	//     suppressed cleanly (ZERO failed result queued)!
+	mode.Store(3)
+	failCalls.Store(0)
+	a3 := newTestAgent(rtFail)
+	if err := a3.exportSnapshot(ctx, rtFail, cmd, stRun); err != nil {
+		t.Fatalf("superseded-on-fail exportSnapshot returned err=%v", err)
+	}
+	if failCalls.Load() != 1 {
+		t.Fatalf("expected 1 fail action attempt, got %d", failCalls.Load())
+	}
+	if len(a3.pending) != 0 {
+		t.Fatalf("superseded-on-fail wrongly enqueued failed result: %+v", a3.pending)
 	}
 }

@@ -28,19 +28,14 @@ const (
 	MaxPresignTTL = 15 * time.Minute
 )
 
-// ObjectStore provides presigned transfer URLs and direct GC deletion for
-// snapshot manifests and encrypted chunks.
+// ObjectStore provides presigned transfer URLs, bounded manifest verification
+// reads, and direct GC deletion for snapshot manifests and encrypted chunks.
 type ObjectStore interface {
 	Prefix() string
 	PresignPut(baseURL, objectKey string, now time.Time, ttl time.Duration, maxBytes int64) (protocol.SnapshotPresignedURL, error)
 	PresignGet(baseURL, objectKey string, now time.Time, ttl time.Duration) (protocol.SnapshotPresignedURL, error)
-	DeleteObject(ctx context.Context, objectKey string) error
-}
-
-// ObjectReader is optionally implemented by ObjectStore backends to verify
-// uploaded manifest objects and digests outside control-plane write locks (P0-1).
-type ObjectReader interface {
 	ReadObject(ctx context.Context, objectKey string, maxBytes int64) ([]byte, error)
+	DeleteObject(ctx context.Context, objectKey string) error
 }
 
 // ValidateObjectKey ensures object keys are clean POSIX paths without traversal,
