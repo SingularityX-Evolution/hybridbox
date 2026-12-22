@@ -67,6 +67,14 @@ func (c *Client) DeleteSnapshot(ctx context.Context, snapshotID string) (protoco
 	return out, err
 }
 
+// Transport returns the client's current HTTP RoundTripper.
+func (c *Client) Transport() http.RoundTripper {
+	if c == nil || c.http == nil {
+		return nil
+	}
+	return c.http.Transport
+}
+
 // WrapTransport wraps the client's underlying HTTP RoundTripper for pre-send request shaping.
 func (c *Client) WrapTransport(wrap func(http.RoundTripper) http.RoundTripper) {
 	if c == nil || c.http == nil || wrap == nil {

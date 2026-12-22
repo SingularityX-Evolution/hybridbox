@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
@@ -14,6 +15,8 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -21,6 +24,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1314,5 +1318,494 @@ func TestAgentRestartReplayByteBudgetAndLegacyOversizedMigration(t *testing.T) {
 	}
 	if got := receivedResults["op-legacy-oversized"]; got.State != "failed" || got.Error != "SnapshotResultMigrationRequired" {
 		t.Fatalf("migrated legacy result reported unexpectedly: %+v", got)
+	}
+}
+
+type trackingCloseIdleRT struct {
+	base       http.RoundTripper
+	closeCount atomic.Int64
+}
+
+func (t *trackingCloseIdleRT) RoundTrip(req *http.Request) (*http.Response, error) {
+	return t.base.RoundTrip(req)
+}
+
+func (t *trackingCloseIdleRT) CloseIdleConnections() {
+	t.closeCount.Add(1)
+	if ci, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		ci.CloseIdleConnections()
+	}
+}
+
+func TestAgentReportBudgetTransportForwardsCloseIdleConnectionsAndCertRenewal(t *testing.T) {
+	// P1-3 & P2-4:
+	// (a) Tracking RoundTripper proves Client.Close() forwards CloseIdleConnections()
+	//     through reportBudgetRoundTripper WITHOUT clearing queued report overflow!
+	// (b) Real keep-alive mTLS server proves that after atomically replacing the device
+	//     cert on disk and calling nodeClient.Close() (as maintainIdentity does on cert
+	//     renewal), the next request establishes a new TLS handshake presenting the new
+	//     device certificate serial without breaking keep-alive!
+	tmp := t.TempDir()
+
+	// Create test CA + server cert + two device client certs (serial 101 and 202).
+	caPub, caPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test-device-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caPub, caPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	caFile := filepath.Join(tmp, "ca.pem")
+	if err := os.WriteFile(caFile, caPEM, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	srvPub, srvPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	srvDER, err := x509.CreateCertificate(rand.Reader, srvTmpl, caCert, srvPub, caPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvKeyDER, err := x509.MarshalPKCS8PrivateKey(srvPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvTLSCert, err := tls.X509KeyPair(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srvDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: srvKeyDER}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	devPub, devPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	devKeyDER, err := x509.MarshalPKCS8PrivateKey(devPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyFile := filepath.Join(tmp, "device.key")
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: devKeyDER}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	issueDevCert := func(serial int64) []byte {
+		t.Helper()
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial),
+			Subject:      pkix.Name{CommonName: "node-renew-1"},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(24 * time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, devPub, caPriv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	}
+	certFile := filepath.Join(tmp, "device.crt")
+	if err := os.WriteFile(certFile, issueDevCert(101), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var seenMu sync.Mutex
+	var seenSerials []int64
+	var seenRemotes []string
+	caPool := x509.NewCertPool()
+	caPool.AppendCertsFromPEM(caPEM)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+			http.Error(w, "missing client cert", http.StatusUnauthorized)
+			return
+		}
+		seenMu.Lock()
+		seenSerials = append(seenSerials, r.TLS.PeerCertificates[0].SerialNumber.Int64())
+		seenRemotes = append(seenRemotes, r.RemoteAddr)
+		seenMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	srv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{srvTLSCert},
+		ClientCAs:    caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		MinVersion:   tls.VersionTLS13,
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	nodeClient, err := client.New(client.Config{
+		URL:      srv.URL,
+		CAFile:   caFile,
+		CertFile: certFile,
+		KeyFile:  keyFile,
+		Project:  "poc",
+		NodeID:   "node-renew-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nodeClient.Close()
+
+	// Wrap underlying Transport with trackingCloseIdleRT BEFORE installing reportBudgetRoundTripper!
+	var tracker *trackingCloseIdleRT
+	nodeClient.WrapTransport(func(base http.RoundTripper) http.RoundTripper {
+		tracker = &trackingCloseIdleRT{base: base}
+		return tracker
+	})
+	a := &agent{control: nodeClient}
+	a.installReportBudgetTransport()
+	// Seed an overflow item to prove CloseIdleConnections never wipes overflow queues (P2-4).
+	rbt := a.reportBudgetTransport()
+	if rbt == nil {
+		t.Fatal("reportBudgetRoundTripper not installed")
+	}
+	rbt.mu.Lock()
+	rbt.pendingOverflow["op-keep-across-renew"] = protocol.OperationResult{OperationID: "op-keep-across-renew", State: "succeeded"}
+	rbt.mu.Unlock()
+
+	ctx := context.Background()
+	// Request 1 & 2 reuse keep-alive TLS connection with Cert #1 (serial=101).
+	if err := nodeClient.Do(ctx, http.MethodPost, "/v1/nodes/self/reports", protocol.Report{}, nil, ""); err != nil {
+		t.Fatalf("req 1 failed: %v", err)
+	}
+	if err := nodeClient.Do(ctx, http.MethodPost, "/v1/nodes/self/reports", protocol.Report{}, nil, ""); err != nil {
+		t.Fatalf("req 2 failed: %v", err)
+	}
+
+	// Atomically renew device cert on disk to serial 202 and call nodeClient.Close()!
+	tmpCert := certFile + ".new"
+	if err := os.WriteFile(tmpCert, issueDevCert(202), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmpCert, certFile); err != nil {
+		t.Fatal(err)
+	}
+	rbt.mu.Lock()
+	rbt.pendingOverflow["op-keep-2"] = protocol.OperationResult{OperationID: "op-keep-2", State: "succeeded"}
+	rbt.mu.Unlock()
+
+	nodeClient.Close()
+	if tracker.closeCount.Load() != 1 {
+		t.Fatalf("CloseIdleConnections not forwarded to underlying transport: count=%d want 1", tracker.closeCount.Load())
+	}
+	rbt.mu.Lock()
+	_, preserved := rbt.pendingOverflow["op-keep-2"]
+	rbt.mu.Unlock()
+	if !preserved {
+		t.Fatal("CloseIdleConnections wrongly cleared pendingOverflow queue!")
+	}
+
+	// Request 3 MUST open a fresh TLS connection presenting Cert #2 (serial=202)!
+	if err := nodeClient.Do(ctx, http.MethodPost, "/v1/nodes/self/reports", protocol.Report{}, nil, ""); err != nil {
+		t.Fatalf("req 3 after cert renewal failed: %v", err)
+	}
+	seenMu.Lock()
+	defer seenMu.Unlock()
+	if len(seenSerials) != 3 {
+		t.Fatalf("expected 3 requests, got %v", seenSerials)
+	}
+	if seenSerials[0] != 101 || seenSerials[1] != 101 {
+		t.Fatalf("expected first 2 requests to use cert 101, got %v", seenSerials)
+	}
+	if seenRemotes[0] != seenRemotes[1] {
+		t.Fatalf("expected req 1 & 2 to share keep-alive connection, got %v", seenRemotes)
+	}
+	if seenSerials[2] != 202 {
+		t.Fatalf("req 3 after CloseIdleConnections reused stale cert %d want 202 (remotes=%v)", seenSerials[2], seenRemotes)
+	}
+	if seenRemotes[2] == seenRemotes[1] {
+		t.Fatalf("req 3 reused old TCP connection %s instead of fresh handshake", seenRemotes[2])
+	}
+}
+
+func TestAgentReportBudgetFairCursorRotationUnderContinuousObsRefresh(t *testing.T) {
+	// P2-2: When ALL 60 observations regenerate on EVERY sync tick and their combined
+	// size continuously exceeds reportPayloadBudgetBytes, fair cursor rotation MUST
+	// deliver up-to-date observations for EVERY sandbox (including tail sbx-obs-059!)
+	// within bounded rounds while keeping every wire payload <= budget.
+	ctx := context.Background()
+	tmp := t.TempDir()
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var maxBytes int
+	latestGen := map[string]int64{}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/nodes/self/reports":
+			raw, _ := io.ReadAll(io.LimitReader(r.Body, (1<<20)+1))
+			var rep protocol.Report
+			if err := json.Unmarshal(raw, &rep); err != nil {
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			if len(raw) > maxBytes {
+				maxBytes = len(raw)
+			}
+			for _, obs := range rep.Observations {
+				if obs.Generation > latestGen[obs.SandboxID] {
+					latestGen[obs.SandboxID] = obs.Generation
+				}
+			}
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/nodes/self/commands"):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(protocol.Desired{GrantPublicKey: base64.StdEncoding.EncodeToString(pub)})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	caFile := filepath.Join(tmp, "ca.pem")
+	_ = os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0600)
+	nodeClient, err := client.New(client.Config{URL: srv.URL, CAFile: caFile, Project: "poc", NodeID: "node-fair"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nodeClient.Close()
+
+	origBudget := reportPayloadBudgetBytes
+	reportPayloadBudgetBytes = 20 << 10 // tight 20 KiB budget so only ~10 heavy obs fit per round!
+	t.Cleanup(func() { reportPayloadBudgetBytes = origBudget })
+
+	rt := newWorkspaceMockRuntime(filepath.Join(tmp, "ws"))
+	a := &agent{
+		cfg:          Config{StateDir: tmp, RuntimeStateDir: filepath.Join(tmp, "rt"), Client: client.Config{URL: srv.URL, Project: "poc", NodeID: "node-fair"}},
+		control:      nodeClient,
+		runtimes:     map[string]protocol.Runtime{"mac-vz": rt, "linux-firecracker": rt},
+		public:       pub,
+		journal:      journal{Version: 1, Sandboxes: map[string]savedSandbox{}, Operations: map[string]savedOperation{}},
+		journalDir:   tmp,
+		local:        map[string]observed{},
+		pending:      map[string]protocol.OperationResult{},
+		observations: map[string]protocol.Observation{},
+		forwards:     map[string]*storage.ForwardSet{},
+		forwardBoot:  map[string]string{},
+		prepared:     map[string]string{},
+		runContext:   ctx,
+	}
+	if err := a.configureM2(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	const totalBoxes = 60
+	const totalRounds = 18
+	for round := int64(1); round <= totalRounds; round++ {
+		a.mu.Lock()
+		for i := 0; i < totalBoxes; i++ {
+			id := fmt.Sprintf("sbx-rot-%03d", i)
+			procs := make([]protocol.ProcessObservation, 6)
+			for p := range procs {
+				procs[p] = protocol.ProcessObservation{
+					ID: fmt.Sprintf("p-%03d-%d", i, p),
+					Status: protocol.ProcessStatus{
+						ID:        fmt.Sprintf("p-%03d-%d", i, p),
+						SandboxID: id,
+						Name:      "svc",
+						State:     "running",
+						Reason:    strings.Repeat("x", 64),
+					},
+				}
+			}
+			a.observations[id] = protocol.Observation{
+				SandboxID:  id,
+				Generation: round,
+				Runtime:    protocol.RuntimeState{ID: id, State: "running", Ready: true, BootID: "boot-fair"},
+				Workload:   &protocol.WorkloadObservation{Processes: procs},
+			}
+		}
+		a.mu.Unlock()
+		if err := a.sync(ctx); err != nil {
+			t.Fatalf("round %d sync failed: %v", round, err)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if maxBytes > reportPayloadBudgetBytes {
+		t.Fatalf("report body %d exceeded budget %d", maxBytes, reportPayloadBudgetBytes)
+	}
+	for i := 0; i < totalBoxes; i++ {
+		id := fmt.Sprintf("sbx-rot-%03d", i)
+		gen := latestGen[id]
+		if gen == 0 {
+			t.Fatalf("sandbox %s was STARVED across %d rounds of continuous refresh!", id, totalRounds)
+		}
+		if gen < 2 {
+			t.Fatalf("sandbox %s only reached generation %d across %d rounds (expected multiple fair turns)", id, gen, totalRounds)
+		}
+	}
+}
+
+func TestAgentReportBudgetBasePayloadGuardAndLifecycleNoLeak(t *testing.T) {
+	// P2-3 & P2-4:
+	// (a) Base report with huge optional WarmPool exceeding budget trims optional WarmPool to fit!
+	// (b) Base report == exact budget with 1 pending result sends base <= budget AND retains
+	//     the unsent result in overflow (NEVER falsely acked!).
+	// (c) Base report == budget + 1 (no further optional detail to drop) FAILS CLOSED before
+	//     sending any HTTP request AND leaves a.pending & overflow completely intact!
+	// (d) Lifecycle isolation: repeated agent start/stop, configureM2 failure, and exit with
+	//     overflow keep all state per-client (zero process-global registry leaks!).
+	baseRep := protocol.Report{
+		InstanceID: "inst-guard-1",
+		LeaseEpoch: 7,
+		Address:    "127.0.0.1:9000",
+		PeerKey:    strings.Repeat("p", 64),
+		Status: &protocol.NodeStatus{
+			Platform:     "linux",
+			Arch:         "amd64",
+			AgentVersion: "m2-test",
+			Phase:        "ready",
+			Reason:       strings.Repeat("r", 1500),
+		},
+	}
+	baseRaw, err := json.Marshal(baseRep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exactBaseLen := len(baseRaw)
+	if exactBaseLen <= 1024 {
+		t.Fatalf("expected base payload > 1024 bytes, got %d", exactBaseLen)
+	}
+	sampleRes := map[string]protocol.OperationResult{
+		"op-1": {OperationID: "op-1", State: "succeeded", Runtime: protocol.RuntimeState{ID: "sbx-1", State: "running", Ready: true}},
+	}
+
+	// (a) Huge optional WarmPool pushing base over budget -> WarmPool dropped so report fits <= budget!
+	withWarm := baseRep
+	stCopy := *baseRep.Status
+	buckets := make([]protocol.WarmPoolBucketStatus, 40)
+	for i := range buckets {
+		buckets[i] = protocol.WarmPoolBucketStatus{
+			WarmPoolBucket: protocol.WarmPoolBucket{Environment: fmt.Sprintf("env-%02d", i), VCPU: 2, MemoryMiB: 2048, DiskGiB: 4, Target: 2},
+			Ready:          2,
+		}
+	}
+	stCopy.WarmPool = &protocol.WarmPoolStatus{Buckets: buckets}
+	withWarm.Status = &stCopy
+	outA, rawA, sentResA, _, _, _, err := packReportToBudget(withWarm, sampleRes, nil, exactBaseLen+512, "", "")
+	if err != nil {
+		t.Fatalf("expected optional WarmPool trim to fit budget, got err=%v", err)
+	}
+	if len(rawA) > exactBaseLen+512 || outA.Status.WarmPool != nil || !sentResA["op-1"] {
+		t.Fatalf("unexpected trimmed warmpool result: len=%d warm=%v sent=%v", len(rawA), outA.Status.WarmPool, sentResA)
+	}
+
+	// (b) Base == exact budget (0 room for sampleRes): succeeds with len <= budget AND sentRes["op-1"] == false!
+	_, rawB, sentResB, _, _, _, err := packReportToBudget(baseRep, sampleRes, nil, exactBaseLen, "", "")
+	if err != nil {
+		t.Fatalf("expected base == budget to succeed cleanly, got err=%v", err)
+	}
+	if len(rawB) > exactBaseLen {
+		t.Fatalf("wire body %d exceeded exact budget %d", len(rawB), exactBaseLen)
+	}
+	if sentResB["op-1"] {
+		t.Fatal("unsent op-1 was falsely marked sent when base == budget!")
+	}
+
+	// (c) Base == budget + 1 (cannot shrink further) -> MUST fail closed BEFORE sending over wire!
+	_, _, _, _, _, _, errOver := packReportToBudget(baseRep, sampleRes, nil, exactBaseLen-1, "", "")
+	if errOver == nil {
+		t.Fatal("expected base == budget+1 to fail closed, got nil error")
+	}
+
+	// Verify RoundTripper also fails closed without hitting server & without deleting a.pending!
+	var hits atomic.Int64
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+	tmp := t.TempDir()
+	caFile := filepath.Join(tmp, "ca.pem")
+	_ = os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0600)
+
+	origBudget := reportPayloadBudgetBytes
+	reportPayloadBudgetBytes = exactBaseLen - 1
+	t.Cleanup(func() { reportPayloadBudgetBytes = origBudget })
+
+	c1, err := client.New(client.Config{URL: srv.URL, CAFile: caFile, Project: "poc", NodeID: "node-guard"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	ag := &agent{control: c1, pending: map[string]protocol.OperationResult{"op-1": sampleRes["op-1"]}}
+	ag.installReportBudgetTransport()
+	// Idempotent install must keep the exact same RoundTripper instance.
+	rt1 := ag.reportBudgetTransport()
+	ag.installReportBudgetTransport()
+	if ag.reportBudgetTransport() != rt1 {
+		t.Fatal("second installReportBudgetTransport replaced existing wrapper")
+	}
+	repOver := baseRep
+	repOver.Results = []protocol.OperationResult{sampleRes["op-1"]}
+	if err := c1.Do(context.Background(), http.MethodPost, "/v1/nodes/self/reports", repOver, nil, ""); err == nil {
+		t.Fatal("expected oversized base Report POST to fail closed")
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("oversized base Report was transmitted to server (%d hits)!", hits.Load())
+	}
+	if len(ag.pending) != 1 {
+		t.Fatalf("failed oversized base Report wrongly dropped a.pending")
+	}
+
+	// (d) Repeated agent lifecycle (including configureM2 error & exit with overflow) keeps state isolated per client.
+	for i := 0; i < 5; i++ {
+		ci, err := client.New(client.Config{URL: srv.URL, CAFile: caFile, Project: "poc", NodeID: fmt.Sprintf("node-life-%d", i)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ai := &agent{
+			cfg:      Config{CoWMode: "invalid-mode"},
+			control:  ci,
+			runtimes: map[string]protocol.Runtime{},
+			journal:  journal{Version: 1, Sandboxes: map[string]savedSandbox{}, Operations: map[string]savedOperation{}},
+			pending:  map[string]protocol.OperationResult{"op-x": sampleRes["op-1"]},
+		}
+		if err := ai.configureM2(context.Background()); err == nil {
+			t.Fatal("expected configureM2 failure on invalid CoWMode")
+		}
+		if ai.reportBudgetTransport() == rt1 {
+			t.Fatal("distinct client shared reportBudgetRoundTripper")
+		}
+		ci.Close()
 	}
 }

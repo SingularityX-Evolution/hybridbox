@@ -192,6 +192,18 @@ func (s *Server) attachTransfer(tx *storeTx, a actor, c *protocol.Command) (bool
 		if _, e := tx.Exec("ROLLBACK TO SAVEPOINT snapshot_transfer"); e != nil {
 			return false, e
 		}
+		// P1-1: Timeout expiry routes through the single unified timeout settlement
+		// handler shared with GC so pending-quota release and provisioning-sandbox
+		// cleanup obey the exact same DispatchedAtMS rules.
+		if denied.code == "snapshot_operation_timed_out" {
+			if exp, ok := s.snapshots.(snapshotExpirationHandler); ok {
+				if e := exp.ExpireOperation(tx, op.ID); e != nil {
+					return false, e
+				}
+				_, releaseErr := tx.Exec("RELEASE SAVEPOINT snapshot_transfer")
+				return false, releaseErr
+			}
+		}
 		if e := s.cancelTransfer(tx, op); e != nil {
 			return false, e
 		}
@@ -220,6 +232,21 @@ func restoreConfirmed(q querier, b protocol.Sandbox) (bool, error) {
 		return false, nil
 	}
 	return id == b.FromSnapshotID, err
+}
+
+// Optional extension allowing the snapshot manager to run unified timeout
+// settlement from Transfer (P1-1) and late restore reports (P1-2) within the
+// caller's transaction.
+type snapshotExpirationHandler interface {
+	ExpireOperation(*storeTx, string) error
+	ExpireRestoreIfNeeded(*storeTx, protocol.Sandbox, protocol.Operation) (bool, error)
+}
+
+func (s *Server) expireRestoreOnReport(tx *storeTx, b protocol.Sandbox, op protocol.Operation) (bool, error) {
+	if h, ok := s.snapshots.(snapshotExpirationHandler); ok {
+		return h.ExpireRestoreIfNeeded(tx, b, op)
+	}
+	return false, nil
 }
 
 // Optional extension allowing the snapshot manager to determine the final

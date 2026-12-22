@@ -431,6 +431,13 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 					return err
 				}
 			}
+			if restore {
+				if expired, err := s.expireRestoreOnReport(tx, b, op); err != nil {
+					return err
+				} else if expired {
+					continue
+				}
+			}
 			op.State = res.State
 			op.Error = res.Error
 			op.UpdatedAt = s.now()

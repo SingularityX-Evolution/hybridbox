@@ -36,17 +36,12 @@ var (
 	// reportPayloadBudgetBytes bounds each heartbeat POST /v1/nodes/self/reports
 	// payload strictly below the 1 MiB server MaxBytesReader limit, verified on
 	// the exact final marshaled Report wire bytes including Status, WarmPool,
-	// CoWMode, Address, PeerKey, Results, and Observations (P2-1).
+	// CoWMode, Address, PeerKey, Results, and Observations (P2-1, P2-3).
 	reportPayloadBudgetBytes = 768 << 10
-
-	pendingOverflowMu sync.Mutex
-	pendingOverflow   = map[*agent]map[string]protocol.OperationResult{}
-	obsOverflow       = map[*agent]map[string]protocol.Observation{}
-	wrappedAgents     = map[*agent]bool{}
 )
 
 // sanitizeAndBudgetPending migrates any legacy oversized inline snapshot results
-// persisted in the local journal before sync runs (P2-1).
+// persisted in the local journal before sync runs.
 func (a *agent) sanitizeAndBudgetPending(_ context.Context) error {
 	a.mu.Lock()
 	journalChanged := false
@@ -93,26 +88,52 @@ func migrateOversizedSnapshotResult(r protocol.OperationResult) (protocol.Operat
 	}, true
 }
 
+// installReportBudgetTransport installs a per-client reportBudgetRoundTripper
+// idempotently on a.control without any process-global agent registry (P2-4).
 func (a *agent) installReportBudgetTransport() {
 	if a == nil || a.control == nil {
 		return
 	}
-	pendingOverflowMu.Lock()
-	if wrappedAgents[a] {
-		pendingOverflowMu.Unlock()
+	if _, ok := a.control.Transport().(*reportBudgetRoundTripper); ok {
 		return
 	}
-	wrappedAgents[a] = true
-	pendingOverflowMu.Unlock()
-
 	a.control.WrapTransport(func(base http.RoundTripper) http.RoundTripper {
-		return &reportBudgetRoundTripper{agent: a, base: base}
+		return &reportBudgetRoundTripper{
+			base:            base,
+			pendingOverflow: make(map[string]protocol.OperationResult),
+			obsOverflow:     make(map[string]protocol.Observation),
+		}
 	})
 }
 
+func (a *agent) reportBudgetTransport() *reportBudgetRoundTripper {
+	if a == nil || a.control == nil {
+		return nil
+	}
+	rt, _ := a.control.Transport().(*reportBudgetRoundTripper)
+	return rt
+}
+
 type reportBudgetRoundTripper struct {
-	agent *agent
-	base  http.RoundTripper
+	base http.RoundTripper
+
+	mu              sync.Mutex
+	pendingOverflow map[string]protocol.OperationResult
+	obsOverflow     map[string]protocol.Observation
+	lastResCursor   string
+	lastObsCursor   string
+}
+
+// CloseIdleConnections forwards idle connection teardown to the wrapped
+// transport so device certificate renewal establishes a fresh TLS handshake
+// while preserving any queued report overflow items (P1-3, P2-4).
+func (rt *reportBudgetRoundTripper) CloseIdleConnections() {
+	type closeIdler interface {
+		CloseIdleConnections()
+	}
+	if ci, ok := rt.base.(closeIdler); ok {
+		ci.CloseIdleConnections()
+	}
 }
 
 func (rt *reportBudgetRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -130,21 +151,23 @@ func (rt *reportBudgetRoundTripper) RoundTrip(req *http.Request) (*http.Response
 		budget = 768 << 10
 	}
 
-	pendingOverflowMu.Lock()
-	hasOverflow := len(pendingOverflow[rt.agent]) > 0 || len(obsOverflow[rt.agent]) > 0
+	rt.mu.Lock()
+	hasOverflow := len(rt.pendingOverflow) > 0 || len(rt.obsOverflow) > 0
 	var snapPending map[string]protocol.OperationResult
 	var snapObs map[string]protocol.Observation
+	resCursor := rt.lastResCursor
+	obsCursor := rt.lastObsCursor
 	if hasOverflow {
-		snapPending = make(map[string]protocol.OperationResult, len(pendingOverflow[rt.agent]))
-		for k, v := range pendingOverflow[rt.agent] {
+		snapPending = make(map[string]protocol.OperationResult, len(rt.pendingOverflow))
+		for k, v := range rt.pendingOverflow {
 			snapPending[k] = v
 		}
-		snapObs = make(map[string]protocol.Observation, len(obsOverflow[rt.agent]))
-		for k, v := range obsOverflow[rt.agent] {
+		snapObs = make(map[string]protocol.Observation, len(rt.obsOverflow))
+		for k, v := range rt.obsOverflow {
 			snapObs[k] = v
 		}
 	}
-	pendingOverflowMu.Unlock()
+	rt.mu.Unlock()
 
 	// Fast path: final wire payload already fits and there is no queued overflow.
 	if len(raw) <= budget && !hasOverflow {
@@ -159,10 +182,7 @@ func (rt *reportBudgetRoundTripper) RoundTrip(req *http.Request) (*http.Response
 
 	var rep protocol.Report
 	if uerr := json.Unmarshal(raw, &rep); uerr != nil {
-		reqCopy := req.Clone(req.Context())
-		reqCopy.Body = io.NopCloser(bytes.NewReader(raw))
-		reqCopy.ContentLength = int64(len(raw))
-		return rt.base.RoundTrip(reqCopy)
+		return nil, fmt.Errorf("decode agent report for budgeting: %w", uerr)
 	}
 
 	// Merge overflow with freshly built report items (newer items from rep win).
@@ -183,11 +203,11 @@ func (rt *reportBudgetRoundTripper) RoundTrip(req *http.Request) (*http.Response
 		allObs[v.SandboxID] = v
 	}
 
-	trimmedRep, trimmedRaw, sentRes, sentObs, merr := packReportToBudget(rep, allResults, allObs, budget)
+	_, trimmedRaw, sentRes, sentObs, nextResCursor, nextObsCursor, merr := packReportToBudget(rep, allResults, allObs, budget, resCursor, obsCursor)
 	if merr != nil {
-		trimmedRaw = raw
+		// P2-3: Never transmit an oversized report or falsely acknowledge queued items!
+		return nil, merr
 	}
-	_ = trimmedRep
 
 	reqCopy := req.Clone(req.Context())
 	reqCopy.Body = io.NopCloser(bytes.NewReader(trimmedRaw))
@@ -201,19 +221,16 @@ func (rt *reportBudgetRoundTripper) RoundTrip(req *http.Request) (*http.Response
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		// Commit ONLY items actually sent in trimmedRaw; retain unsent items in
-		// overflow so agent.go's post-send map cleanup never drops trimmed items.
-		pendingOverflowMu.Lock()
+		// overflow so agent.go's post-send map cleanup never drops trimmed items,
+		// and advance fair rotation cursors (P2-2).
+		rt.mu.Lock()
 		nextRes := make(map[string]protocol.OperationResult)
 		for id, v := range allResults {
 			if !sentRes[id] {
 				nextRes[id] = v
 			}
 		}
-		if len(nextRes) == 0 {
-			delete(pendingOverflow, rt.agent)
-		} else {
-			pendingOverflow[rt.agent] = nextRes
-		}
+		rt.pendingOverflow = nextRes
 
 		nextObs := make(map[string]protocol.Observation)
 		for id, v := range allObs {
@@ -221,31 +238,73 @@ func (rt *reportBudgetRoundTripper) RoundTrip(req *http.Request) (*http.Response
 				nextObs[id] = v
 			}
 		}
-		if len(nextObs) == 0 {
-			delete(obsOverflow, rt.agent)
-		} else {
-			obsOverflow[rt.agent] = nextObs
+		rt.obsOverflow = nextObs
+		if nextResCursor != "" {
+			rt.lastResCursor = nextResCursor
 		}
-		pendingOverflowMu.Unlock()
+		if nextObsCursor != "" {
+			rt.lastObsCursor = nextObsCursor
+		}
+		rt.mu.Unlock()
 	}
 	return resp, nil
 }
 
+// rotateAfterCursor returns sortedIDs rotated so IDs strictly greater than cursor
+// come first, followed by IDs <= cursor, preventing tail starvation when queues
+// regenerate every sync cycle (P2-2).
+func rotateAfterCursor(sortedIDs []string, cursor string) []string {
+	if cursor == "" || len(sortedIDs) <= 1 {
+		return sortedIDs
+	}
+	idx := len(sortedIDs)
+	for i, id := range sortedIDs {
+		if id > cursor {
+			idx = i
+			break
+		}
+	}
+	if idx == 0 || idx == len(sortedIDs) {
+		return sortedIDs
+	}
+	out := make([]string, 0, len(sortedIDs))
+	out = append(out, sortedIDs[idx:]...)
+	out = append(out, sortedIDs[:idx]...)
+	return out
+}
+
 // packReportToBudget jointly packs Results and Observations into the exact final
 // marshaled Report JSON wire budget (including Status, WarmPool, CoWMode, Address,
-// PeerKey, and Capabilities), verifying final len(raw) <= budget (P2-1).
+// PeerKey, and Capabilities) using fair cursor rotation (P2-2) and a hard base-body
+// guard that never returns an oversized payload (P2-3).
 func packReportToBudget(
 	orig protocol.Report,
 	allResults map[string]protocol.OperationResult,
 	allObs map[string]protocol.Observation,
 	budget int,
-) (protocol.Report, []byte, map[string]bool, map[string]bool, error) {
+	resCursor string,
+	obsCursor string,
+) (protocol.Report, []byte, map[string]bool, map[string]bool, string, string, error) {
 	baseRep := orig
 	baseRep.Results = nil
 	baseRep.Observations = nil
 	baseRaw, err := json.Marshal(baseRep)
 	if err != nil {
-		return orig, nil, nil, nil, err
+		return orig, nil, nil, nil, "", "", err
+	}
+	// P2-3: If the base report itself exceeds budget, first drop optional WarmPool
+	// detail; if still over budget, fail closed rather than sending an oversized body.
+	if len(baseRaw) > budget && baseRep.Status != nil && baseRep.Status.WarmPool != nil {
+		stCopy := *baseRep.Status
+		stCopy.WarmPool = nil
+		baseRep.Status = &stCopy
+		baseRaw, err = json.Marshal(baseRep)
+		if err != nil {
+			return orig, nil, nil, nil, "", "", err
+		}
+	}
+	if len(baseRaw) > budget {
+		return orig, nil, nil, nil, "", "", fmt.Errorf("agent report base payload (%d bytes) exceeds byte budget (%d)", len(baseRaw), budget)
 	}
 
 	resIDs := make([]string, 0, len(allResults))
@@ -253,14 +312,15 @@ func packReportToBudget(
 		resIDs = append(resIDs, id)
 	}
 	slices.Sort(resIDs)
+	resIDs = rotateAfterCursor(resIDs, resCursor)
 
 	obsIDs := make([]string, 0, len(allObs))
 	for id := range allObs {
 		obsIDs = append(obsIDs, id)
 	}
 	slices.Sort(obsIDs)
+	obsIDs = rotateAfterCursor(obsIDs, obsCursor)
 
-	// Measure per-item encoded sizes once.
 	resSizes := make(map[string]int, len(resIDs))
 	for _, id := range resIDs {
 		b, merr := json.Marshal(allResults[id])
@@ -286,7 +346,6 @@ func packReportToBudget(
 	if avail < 0 {
 		avail = 0
 	}
-	// Fair share when both queues are non-empty so neither Results nor Observations starve.
 	resPassLimit := budget
 	if len(obsIDs) > 0 && len(resIDs) > 0 {
 		resPassLimit = usedBytes + (avail*2)/3
@@ -297,7 +356,7 @@ func packReportToBudget(
 	keptRes := make([]protocol.OperationResult, 0, min(len(resIDs), 100))
 	keptObs := make([]protocol.Observation, 0, min(len(obsIDs), 1000))
 
-	// Pass 1: Results up to fair share (always allow at least 1 result if it fits in total budget).
+	// Pass 1: Results up to fair share (allow at least 1 result if it fits in total budget).
 	for _, id := range resIDs {
 		if len(keptRes) >= 100 {
 			break
@@ -310,7 +369,7 @@ func packReportToBudget(
 		}
 	}
 
-	// Pass 2: Observations into remaining budget.
+	// Pass 2: Observations into remaining budget using rotated fair cursor.
 	for _, id := range obsIDs {
 		if len(keptObs) >= 1000 {
 			break
@@ -323,8 +382,6 @@ func packReportToBudget(
 			usedBytes += sz
 			continue
 		}
-		// If a single observation alone exceeds remaining empty budget due to a huge
-		// workload process list, trim only its workload process list so it never wedges sync.
 		if len(keptObs) == 0 && len(keptRes) == 0 && obs.Workload != nil && len(obs.Workload.Processes) > 0 {
 			trimmed := obs
 			wlCopy := *obs.Workload
@@ -359,7 +416,7 @@ func packReportToBudget(
 	out.Observations = keptObs
 	outRaw, err := json.Marshal(out)
 	if err != nil {
-		return orig, nil, nil, nil, err
+		return orig, nil, nil, nil, "", "", err
 	}
 	// Exact final wire-size guard: pop from tail until strictly <= budget.
 	for len(outRaw) > budget && (len(out.Observations) > 0 || len(out.Results) > 0) {
@@ -374,26 +431,44 @@ func packReportToBudget(
 		}
 		outRaw, err = json.Marshal(out)
 		if err != nil {
-			return orig, nil, nil, nil, err
+			return orig, nil, nil, nil, "", "", err
 		}
 	}
-	return out, outRaw, sentRes, sentObs, nil
+	if len(outRaw) > budget {
+		return orig, nil, nil, nil, "", "", fmt.Errorf("agent report (%d bytes) still exceeds byte budget (%d)", len(outRaw), budget)
+	}
+	var nextResCursor, nextObsCursor string
+	if len(out.Results) > 0 {
+		nextResCursor = out.Results[len(out.Results)-1].OperationID
+	}
+	if len(out.Observations) > 0 {
+		nextObsCursor = out.Observations[len(out.Observations)-1].SandboxID
+	}
+	return out, outRaw, sentRes, sentObs, nextResCursor, nextObsCursor, nil
 }
 
 func (a *agent) pendingTotalCount() int {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	pendingOverflowMu.Lock()
-	defer pendingOverflowMu.Unlock()
-	return len(a.pending) + len(pendingOverflow[a])
+	n := len(a.pending)
+	a.mu.Unlock()
+	if rt := a.reportBudgetTransport(); rt != nil {
+		rt.mu.Lock()
+		n += len(rt.pendingOverflow)
+		rt.mu.Unlock()
+	}
+	return n
 }
 
 func (a *agent) observationsTotalCount() int {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	pendingOverflowMu.Lock()
-	defer pendingOverflowMu.Unlock()
-	return len(a.observations) + len(obsOverflow[a])
+	n := len(a.observations)
+	a.mu.Unlock()
+	if rt := a.reportBudgetTransport(); rt != nil {
+		rt.mu.Lock()
+		n += len(rt.obsOverflow)
+		rt.mu.Unlock()
+	}
+	return n
 }
 
 func init() {

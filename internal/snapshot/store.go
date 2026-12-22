@@ -37,6 +37,12 @@ type ObjectStore interface {
 	DeleteObject(ctx context.Context, objectKey string) error
 }
 
+// ObjectReader is optionally implemented by ObjectStore backends to verify
+// uploaded manifest objects and digests outside control-plane write locks (P0-1).
+type ObjectReader interface {
+	ReadObject(ctx context.Context, objectKey string, maxBytes int64) ([]byte, error)
+}
+
 // ValidateObjectKey ensures object keys are clean POSIX paths without traversal,
 // whitespace, control characters, or empty segments.
 func ValidateObjectKey(key string) error {
@@ -274,6 +280,32 @@ func (s *LocalStore) Close() error {
 }
 
 func (s *LocalStore) Prefix() string { return s.prefix }
+
+// ReadObject reads up to maxBytes of objectKey from the confined local root.
+func (s *LocalStore) ReadObject(ctx context.Context, objectKey string, maxBytes int64) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := ValidateObjectKey(objectKey); err != nil {
+		return nil, err
+	}
+	if maxBytes <= 0 || maxBytes > MaxChunkCipherBytes {
+		maxBytes = MaxChunkCipherBytes
+	}
+	f, err := s.root.Open(objectKey)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, errors.New("snapshot object exceeds read limit")
+	}
+	return data, nil
+}
 
 func (s *LocalStore) signObject(method, objectKey string, exp, maxBytes int64) string {
 	mac := hmac.New(sha256.New, s.signingKey)
@@ -756,6 +788,45 @@ func (s *S3Store) DeleteObject(ctx context.Context, objectKey string) error {
 		return nil
 	}
 	return fmt.Errorf("S3 object delete failed with status %d", resp.StatusCode)
+}
+
+// ReadObject fetches up to maxBytes of objectKey from S3 using a short-lived presigned GET.
+func (s *S3Store) ReadObject(ctx context.Context, objectKey string, maxBytes int64) ([]byte, error) {
+	if err := ValidateObjectKey(objectKey); err != nil {
+		return nil, err
+	}
+	if maxBytes <= 0 || maxBytes > MaxChunkCipherBytes {
+		maxBytes = MaxChunkCipherBytes
+	}
+	signed, err := s.PresignGet("", objectKey, time.Now().UTC(), 2*time.Minute)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, signed.URL, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, os.ErrNotExist
+	}
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("S3 object read failed with status %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, errors.New("snapshot object exceeds read limit")
+	}
+	return data, nil
 }
 
 func hmacSHA256(key, data []byte) []byte {
