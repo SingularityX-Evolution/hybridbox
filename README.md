@@ -55,8 +55,8 @@ flowchart LR
 | **Opt-in Edge STUN Discovery + Authenticated DERP Metering (M1)** | Rate-limited, anti-amplification RFC 5389 edge STUN assists P2P endpoint discovery, while grant-authorized WireGuard/tailcat sessions and `/verify`-authenticated DERP connections enforce access control and `PeerKey`-scoped relay byte accounting | [m1-multi-tenant-metering.md](docs/m1-multi-tenant-metering.md) |
 | **Multi-Tenant Organizations, Projects & Atomic Quotas (M1)** | Organizations, projects, `closed`/`oidc-domain`/`open` registration modes, RBAC (`owner`/`operator`/`viewer`), and single-writer transaction-atomic quota reservations across user/project/org | [m1-multi-tenant-metering.md](docs/m1-multi-tenant-metering.md) |
 | **Pure `int64` Authoritative Metering Ledger (M1)** | Append-only `metering_ledger` and `metering_balances` tracking exact integer resource units (`vcpu_seconds`, `memory_mib_seconds`, `relay_bytes`, `storage_mib_seconds`, `gpu_seconds`) with zero floating-point drift and strictly unit-only accounting | [m1-multi-tenant-metering.md](docs/m1-multi-tenant-metering.md) |
-| **CoW Disk & One-Way Warm Pool (M2 contract + planned runtime modules)** | Frozen protocol/control/CLI hooks for Linux read-only shared rootfs + bounded overlay delta + seed drive (optional XFS Reflink), macOS APFS `clonefile(2)`, and zero-tenant offline single-use Warm Pool. Unwired baseline behavior: agent with no `--warm-pool-config` is a silent no-op (`nil`), unwired CLI hooks return local `command unavailable in this build`, and control warm-pool HTTP checks RBAC (`403`) then returns `501 warm_pool_unavailable` | [m2-cow-warmpool-snapshots.md](docs/m2-cow-warmpool-snapshots.md) |
-| **Type A Cross-Platform Encrypted Snapshots (M2 contract + planned engine modules)** | Frozen Schema v3, Canonical File-Tree (`filetree-cdc-v1`), `create --from-snapshot`, and control/CLI hooks. Unwired baseline behavior: snapshot HTTP routes return `501 snapshots_unavailable`, `create --from-snapshot` returns `400 snapshots_unavailable` at restore reservation, and `hbx snapshot` placeholder returns local `command unavailable in this build` until M2-B is integrated and configured | [m2-cow-warmpool-snapshots.md](docs/m2-cow-warmpool-snapshots.md) |
+| **CoW Disk & One-Way Warm Pool (M2)** | Linux shared read-only rootfs, bounded overlay and seed drive (optional XFS reflink), macOS APFS `clonefile(2)`, and offline single-use VMs. Enable prewarming with `sbx agent --warm-pool-config FILE`. Owners and operators can inspect a node with `sbx node warm-pool status --node ID` | [m2-cow-warmpool-snapshots.md](docs/m2-cow-warmpool-snapshots.md) |
+| **Type A Cross-Platform Encrypted Snapshots (M2)** | Schema v3, canonical file trees (`filetree-cdc-v1`), encrypted local or S3-compatible storage, and `snapshot` and `create --from-snapshot` commands in both clients | [m2-cow-warmpool-snapshots.md](docs/m2-cow-warmpool-snapshots.md) |
 
 ## Build
 
@@ -133,24 +133,24 @@ bin/hbx --config .sbx/client.json metering summary --scope project
 bin/hbx --config .sbx/client.json metering ledger --metric vcpu_seconds --limit 50
 ```
 
-### 4. Cross-Platform Encrypted Workspace Snapshots (`hbx create --from-snapshot` + Planned M2-B `hbx snapshot` CLI)
+### 4. Cross-Platform Encrypted Workspace Snapshots
 
-> **Activation & contract boundary**: `hbx create --from-snapshot` is already wired in the frozen contract CLI (`cmd/hbx/operations.go`) and fails closed at control restore reservation with `400 snapshots_unavailable` when no snapshot manager is linked. The `hbx snapshot ...` subcommands below represent the planned M2-B CLI interface; on contract-only builds without M2-B linked, `hbx snapshot` returns the local placeholder error `command unavailable in this build`, and direct HTTP calls to `/v1/snapshots*` return `501 snapshots_unavailable`.
+Configure `sbx control serve` with a local directory (`--snapshot-store-local-dir`) or S3-compatible storage and a private `--snapshot-kek-path`. With both storage and key settings absent, authenticated snapshot routes return `501 snapshots_unavailable` and restore reservation returns `400 snapshots_unavailable`. Incomplete storage or key configuration prevents startup.
 
 ```sh
-# 1. Planned M2-B snapshot create & inspect (active once M2-B module is linked & configured):
-# bin/hbx --config .sbx/client.json snapshot create "$SANDBOX_ID" --name before-refactor --wait
-# bin/hbx --config .sbx/client.json snapshot list
-# bin/hbx --config .sbx/client.json snapshot get "$SNAPSHOT_ID"
+# 1. Create and inspect a snapshot. Set SNAPSHOT_ID to the returned ID.
+bin/hbx --config .sbx/client.json snapshot create "$SANDBOX_ID" --name before-refactor --wait
+bin/hbx --config .sbx/client.json snapshot list --json
+bin/hbx --config .sbx/client.json snapshot get "$SNAPSHOT_ID"
 
-# 2. Frozen-contract create flag for restoring into a new sandbox (requires active M2-B server):
+# 2. Restore into a new sandbox.
 bin/hbx --config .sbx/client.json create dev-box-clone \
   --node "$NODE_ID" --runtime linux-firecracker \
   --environment /path/to/env.json \
   --from-snapshot "$SNAPSHOT_ID" --wait
 
-# 3. Cleanup after restore & verification (planned M2-B delete):
-# bin/hbx --config .sbx/client.json snapshot delete "$SNAPSHOT_ID"
+# 3. Delete the snapshot after verifying the restored workspace.
+bin/hbx --config .sbx/client.json snapshot delete "$SNAPSHOT_ID"
 ```
 
 ## Security Model & Transparent Boundaries

@@ -1,7 +1,8 @@
 #!/bin/sh
 # Apply to a mounted, clean image before hashing and publishing it.
 set -eu
-base=${1:?mounted guest root required}
+base=${1-${SBX_ROOTFS_STAGE:-}}
+: "${base:?mounted guest root required}"
 test "$base" != /
 mountpoint -q "$base"
 test -f "$base/etc/systemd/system/sbx-workspace.service"

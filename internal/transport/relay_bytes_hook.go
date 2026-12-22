@@ -607,7 +607,7 @@ func (h *relayBytesHook) deliveryLoop() {
 			item.nextAttempt = time.Now().Add(h.backoffDuration(item.attempts))
 			if len(h.pending) < h.cfg.queueSize {
 				// Re-queue the EXACT SAME immutable report (same ReportID & window)
-				// for retry; never refund to mutable connection accumulators.
+				// for retry. Never add its bytes back to connection counters.
 				h.pending = append(h.pending, item)
 				h.pendingMu.Unlock()
 				h.retried.Add(1)

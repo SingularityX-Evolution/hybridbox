@@ -38,7 +38,7 @@ func runSnapshotCommand(a *app, ctx context.Context, args []string) error {
 
 func (a *app) snapshotUsage() error {
 	_, err := fmt.Fprintln(a.out, `hbx snapshot create SANDBOX [--name NAME] [--parent SNAPSHOT_ID] [--idempotency-key KEY] [--wait]
-hbx snapshot list [--sandbox SANDBOX]
+hbx snapshot list [--sandbox SANDBOX] [--json]
 hbx snapshot get SNAPSHOT_ID
 hbx snapshot delete SNAPSHOT_ID`)
 	return err
@@ -161,6 +161,7 @@ func resolveSnapshotSandboxFilter(ctx context.Context, c *client.Client, raw str
 
 func (a *app) snapshotList(ctx context.Context, args []string) error {
 	fs := a.flags("snapshot list")
+	fs.BoolVar(&a.json, "json", a.json, "machine-readable JSON output")
 	sandbox := fs.String("sandbox", "", "filter by sandbox name or ID")
 	if err := parse(fs, args); err != nil {
 		return err

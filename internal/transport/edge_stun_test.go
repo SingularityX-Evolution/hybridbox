@@ -693,7 +693,7 @@ func TestRelayBytesHookHandshakeBindingAndFailedHandshakeZeroAttribution(t *test
 	mu.Lock()
 	defer mu.Unlock()
 	if len(reports) != 1 {
-		t.Fatalf("expected exactly 1 report (failed handshake must not bill), got %d: %+v", len(reports), reports)
+		t.Fatalf("expected exactly 1 report (failed handshake must not count), got %d: %+v", len(reports), reports)
 	}
 	if reports[0].PeerKey != peerKey.String() || reports[0].BytesUp != int64(len(clientInfoFrame)+len("admitted-payload")) || reports[0].BytesDown != int64(len(serverKeyFrame)+len(serverInfoFrame)) {
 		t.Fatalf("unexpected report: %+v", reports[0])

@@ -2,14 +2,10 @@
 
 M2 在不引入同构硬件绑定和内存快照熵池风险的前提下，将沙箱创建从全量拷贝数 GiB 系统盘的冷启动路径优化为秒级体验，同时交付**跨平台（Linux Firecracker <-> macOS Mac VZ）**、**跨架构（`amd64` <-> `arm64`）**、**端到端加密**的 Type A 工作盘快照与一键克隆能力。
 
-> **契约冻结与激活边界说明（对照冻结基线代码）**：
+> **M2 功能与配置边界**
 > 1. **分期边界**：M2 专注 CoW 磁盘、单向一次性预热池与 **Type A 加密工作盘快照**（跨平台通用）。绑定同构 CPU 的 Firecracker 含内存运行态快照（`vmstate` + `mem_file` / UFFD，Type B）属于后续专项里程碑范围，不在 M2 引入。
-> 2. **未接线模块的四类实际行为**：
->    - **本地占位 CLI（`cmd/hbx/m2_hooks.go` / `cmd/sbx/m2_hooks.go`）**：在未链接 M2-A/M2-B 模块时，`hbx/sbx snapshot` 与 `sbx node warm-pool` 返回本地错误 `command unavailable in this build`；
->    - **控制面 HTTP 路由（`internal/control/m2_hooks.go`）**：`/v1/nodes/{id}/warm-pool` 会先校验角色（非 `owner`/`operator` 返回 `403 forbidden`），未接线实现时返回 `501 warm_pool_unavailable`；`/v1/snapshots*` 与 `/v1/sandboxes/{id}/snapshots` 返回 `501 snapshots_unavailable`；
->    - **快照恢复创建（`internal/control/lifecycle.go` -> `ReserveRestore`）**：`create --from-snapshot` 已在冻结契约 CLI 落地；未接线快照管理器时，控制面在恢复预留阶段返回 **`400 snapshots_unavailable`**（`snapshot restore unavailable`）；
->    - **节点 Agent 默认行为（`internal/agent/m2_hooks.go`）**：未配置 `--warm-pool-config` 时静默无操作返回 `nil`；仅当显式请求当前运行时不支持的 M2 能力时返回错误。
-> 3. **规划 CLI 边界**：`hbx/sbx create --from-snapshot "$SNAPSHOT_ID"` 已在当前冻结契约生效；下文展示的 `hbx/sbx snapshot ...` 与 `sbx node warm-pool ...` 为 M2-A/M2-B 规划命令接口，待合并对应实现模块并配置服务端 `--snapshot-store-*` / `--snapshot-kek-path` 及节点 `--warm-pool-config` / `--cow-mode` 后生效。
+> 2. **预热池**由 `sbx agent --warm-pool-config FILE` 启用，未配置时节点不预热。控制面已注册水位查询，只有 `owner` 和 `operator` 可访问。其他项目角色收到 `403 forbidden`。可见节点尚未上报池状态时返回 `200` 和空的 `buckets`，不存在或不可见的节点返回 `404`。
+> 3. **快照**已接入 `hbx`、`sbx`、控制面和节点。控制面未配置任何 `--snapshot-store-*` 和 `--snapshot-kek-path` 时，鉴权及项目选择通过后，`/v1/snapshots*` 与 `/v1/sandboxes/{id}/snapshots` 返回 `501 snapshots_unavailable`，`create --from-snapshot` 在恢复预留阶段返回 `400 snapshots_unavailable`。只配置存储或只配置密钥时控制面拒绝启动。
 
 ## 总体架构
 
@@ -79,10 +75,9 @@ stateDiagram-v2
 ]
 ```
 
-运维侧在集成 M2-A 预热池模块后，计划通过以下接口观测池水位（仅 `owner` / `operator` 可见；未链接 M2-A 模块时 CLI 返回本地 `command unavailable in this build`，控制面对应路由在角色不足时先返回 `403`，未接线实现时返回 `501 warm_pool_unavailable`）：
+项目所有者或操作员可通过以下命令查询节点最近上报的水位。项目内只有一个可见节点时可省略 `--node`。
 
 ```sh
-# 规划中的 M2-A 运维命令（待合并 M2-A 联调生效）
 sbx node warm-pool status --node "$NODE_ID"
 ```
 
@@ -133,19 +128,19 @@ Schema v3（`internal/control/schema_v3.go`）在 SQLite / PostgreSQL / MySQL �
 - `--snapshot-kek-path`（私有 KEK 封装密钥文件）
 - `--default-max-snapshots`、`--default-max-snapshot-mib`
 
-CLI 接口说明（`create --from-snapshot` 已在冻结契约落地；`snapshot` 子命令为 M2-B 规划接口，未链接 M2-B 模块时返回本地 `command unavailable in this build`；始终保持 `hbx` 四平台零 `internal/guest` / `internal/snapshot` / `internal/warmpool` 纯客户端边界）：
+`hbx` 和 `sbx` 均支持以下命令。`hbx` 四个平台的构建均排除 `internal/guest`、`internal/snapshot` 和 `internal/warmpool`。
 
 ```sh
-# 1. 规划中的 M2-B 快照创建与查询（待合并 M2-B 并配置服务端存储与 KEK 后生效）
+# 1. 创建并查询快照，将返回的 ID 赋给 SNAPSHOT_ID
 hbx snapshot create "$SANDBOX_ID" --name before-refactor --wait
 hbx snapshot list
 hbx snapshot get "$SNAPSHOT_ID"
 
-# 2. 已落地于冻结契约的恢复创建参数（未接线快照管理器时控制面返回 400 snapshots_unavailable）
+# 2. 从快照恢复到新沙箱
 hbx create my-dev-fork --node "$NODE_ID" --runtime linux-firecracker \
   --environment /path/to/env.json --from-snapshot "$SNAPSHOT_ID" --wait
 
-# 3. 恢复与核验完成后的清理步骤（规划中的 M2-B 删除命令）
+# 3. 核验恢复结果后删除快照
 hbx snapshot delete "$SNAPSHOT_ID"
 ```
 
