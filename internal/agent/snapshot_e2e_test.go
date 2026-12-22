@@ -2819,8 +2819,12 @@ func TestAgentSnapshotSettlement503RetryAfterRestartAndLostResponseIdempotency(t
 	}
 	assertNoTicketInBytes(t, "disk pending file after lost fail response", failDisk)
 	// Restart BOTH control plane (wiping sessions) and Agent!
+	// configureM2 performs ZERO remote GETs; the first normal sync clears the settled record without re-dispatch!
 	restartCtrl()
-	_ = newRestartedAgent(jDirFail, rtFail)
+	agFail2 := newRestartedAgent(jDirFail, rtFail)
+	if err := agFail2.sync(ctx); err != nil {
+		t.Fatalf("first sync after restart (fail): %v", err)
+	}
 	if _, ok, err := getPendingSnapshotSettlement(jDirFail, cFail.Operation.ID); err != nil || ok {
 		t.Fatalf("expected settled fail cleared across control+agent restart without re-dispatch: ok=%v err=%v", ok, err)
 	}
@@ -2863,7 +2867,10 @@ func TestAgentSnapshotSettlement503RetryAfterRestartAndLostResponseIdempotency(t
 	}
 	assertNoTicketInBytes(t, "disk pending file after lost commit response", commitDisk)
 	restartCtrl()
-	_ = newRestartedAgent(jDirCommit, f.rt)
+	agCommit2 := newRestartedAgent(jDirCommit, f.rt)
+	if err := agCommit2.sync(ctx); err != nil {
+		t.Fatalf("first sync after restart (commit): %v", err)
+	}
 	if _, ok, err := getPendingSnapshotSettlement(jDirCommit, cCommit.Operation.ID); err != nil || ok {
 		t.Fatalf("expected settled commit cleared across control+agent restart without re-dispatch: ok=%v err=%v", ok, err)
 	}
@@ -3509,6 +3516,7 @@ func TestAgentR8StartupDecoupledFromRemote503AndHistorical404(t *testing.T) {
 		fakeClockMu.Unlock()
 	}
 
+	var statusGetCalls atomic.Int32
 	var status503Remaining atomic.Int32
 	var commit502Once atomic.Int32
 	var commitPre503Once atomic.Int32
@@ -3517,6 +3525,7 @@ func TestAgentR8StartupDecoupledFromRemote503AndHistorical404(t *testing.T) {
 	proxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/snapshot-objects/settlements/") {
+			statusGetCalls.Add(1)
 			if status503Remaining.Load() > 0 && status503Remaining.Add(-1) >= 0 {
 				http.Error(w, "status endpoint temporarily unavailable", http.StatusServiceUnavailable)
 				return
@@ -3636,15 +3645,18 @@ func TestAgentR8StartupDecoupledFromRemote503AndHistorical404(t *testing.T) {
 	}
 
 	// Restart Agent while first status GET returns 503:
+	// configureM2 MUST perform STRICTLY ZERO remote status GETs!
+	statusGetCalls.Store(0)
 	status503Remaining.Store(1)
 	agA2 := buildAgent(jDirA)
 	if err := agA2.configureM2(ctx); err != nil {
 		t.Fatalf("configureM2 must NOT fail on remote 503 status GET, got: %v", err)
 	}
-	if diag := agA2.settlementDiagnostics(); diag.LastRemoteErr == nil || diag.LastLocalErr != nil {
-		t.Fatalf("expected remote diagnostic without local error after startup 503, got %+v", diag)
+	if statusGetCalls.Load() != 0 {
+		t.Fatalf("configureM2 must make ZERO remote status GETs, got %d", statusGetCalls.Load())
 	}
-	// Without a second restart, Agent enters normal sync, heartbeats cleanly, and executes another sandbox!
+	// First normal sync hits 503 on status GET, records remote diagnostic without local error,
+	// heartbeats cleanly, and executes another sandbox command without restarting!
 	var box2Op protocol.Operation
 	st, raw = f.reqUser("POST", "/v1/sandboxes", "r8-p11-other-box", protocol.Sandbox{
 		Name:        "r8-other-box",
@@ -3658,7 +3670,13 @@ func TestAgentR8StartupDecoupledFromRemote503AndHistorical404(t *testing.T) {
 	}
 	_ = json.Unmarshal(raw, &box2Op)
 	if err := agA2.sync(ctx); err != nil {
-		t.Fatalf("sync after startup 503 failed: %v", err)
+		t.Fatalf("first sync with 503 status GET failed: %v", err)
+	}
+	if statusGetCalls.Load() != 1 {
+		t.Fatalf("expected 1 status GET on first sync, got %d", statusGetCalls.Load())
+	}
+	if diag := agA2.settlementDiagnostics(); diag.LastRemoteErr == nil || diag.LastLocalErr != nil {
+		t.Fatalf("expected remote diagnostic without local error after 503 sync, got %+v", diag)
 	}
 	if err := agA2.reconcile(ctx); err != nil {
 		t.Fatalf("reconcile other sandbox failed: %v", err)
@@ -3722,10 +3740,14 @@ func TestAgentR8StartupDecoupledFromRemote503AndHistorical404(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Restart Agent with BOTH records on disk -> configureM2 MUST succeed (nil)!
+	// Restart Agent with BOTH records on disk -> configureM2 MUST make ZERO GETs and succeed (nil)!
+	statusGetCalls.Store(0)
 	agB2 := buildAgent(jDirB)
 	if err := agB2.configureM2(ctx); err != nil {
 		t.Fatalf("configureM2 must NOT fail on historical 404, got: %v", err)
+	}
+	if statusGetCalls.Load() != 0 {
+		t.Fatalf("configureM2 (case b) must make ZERO status GETs, got %d", statusGetCalls.Load())
 	}
 	if err := agB2.sync(ctx); err != nil {
 		t.Fatalf("sync with historical 404 failed: %v", err)
@@ -3754,17 +3776,77 @@ func TestAgentR8StartupDecoupledFromRemote503AndHistorical404(t *testing.T) {
 	if diag := agB2.settlementDiagnostics(); diag.RemoteErrCount == 0 || diag.LastLocalErr != nil {
 		t.Fatalf("expected observable remote diagnostic for 404 without local error, got %+v", diag)
 	}
+
+	// (c) R9 P1-1: Valid terminal GET followed by unlink/rename/syncDir failure MUST NOT abort startup
+	// (configureM2 makes 0 GETs!) and on first normal sync surfaces local diagnostic while heartbeats
+	// and other commands continue, then clears cleanly once I/O recovers!
+	st, raw = f.reqUser("POST", "/v1/sandboxes/"+f.sandboxID+"/snapshots", "r9-p11-c", protocol.SnapshotCreateRequest{Name: "r9-p11-c"})
+	if st != http.StatusAccepted {
+		t.Fatalf("create snap c: %d %s", st, string(raw))
+	}
+	var cC struct {
+		Operation  protocol.Operation `json:"operation"`
+		SnapshotID string             `json:"snapshot_id"`
+	}
+	_ = json.Unmarshal(raw, &cC)
+	jDirC := filepath.Join(tmp, "jdir-c")
+	agC1 := buildAgent(jDirC)
+	if err := agC1.configureM2(ctx); err != nil {
+		t.Fatal(err)
+	}
+	commit502Once.Store(1)
+	if err := agC1.sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := agC1.reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Inject unlink EIO BEFORE restarting Agent -> configureM2 STILL succeeds (0 GETs!),
+	// first normal sync sees valid terminal GET + unlink EIO -> heartbeat succeeds & local error visible!
+	origRm := pendingSettlementRemove
+	pendingSettlementRemove = func(string) error { return errors.New("startup-cleanup unlink EIO") }
+	statusGetCalls.Store(0)
+	agC2 := buildAgent(jDirC)
+	if err := agC2.configureM2(ctx); err != nil {
+		pendingSettlementRemove = origRm
+		t.Fatalf("configureM2 must succeed even when future unlink would fail: %v", err)
+	}
+	if statusGetCalls.Load() != 0 {
+		pendingSettlementRemove = origRm
+		t.Fatalf("configureM2 (case c) must make ZERO status GETs, got %d", statusGetCalls.Load())
+	}
+	if err := agC2.sync(ctx); err != nil {
+		pendingSettlementRemove = origRm
+		t.Fatalf("first normal sync must still heartbeat when post-GET unlink fails: %v", err)
+	}
+	pendingSettlementRemove = origRm
+	if diag := agC2.settlementDiagnostics(); diag.LastLocalErr == nil || !strings.Contains(diag.LastLocalErr.Error(), "startup-cleanup unlink EIO") {
+		t.Fatalf("expected observable local unlink error on first sync, got %+v", diag)
+	}
+	// Once I/O recovers, next normal sync clears the settled record with audit == 1!
+	if err := agC2.sync(ctx); err != nil {
+		t.Fatalf("recovery sync failed: %v", err)
+	}
+	if _, ok, err := getPendingSnapshotSettlement(jDirC, cC.Operation.ID); err != nil || ok {
+		t.Fatalf("expected cC cleared after unlink recovery: ok=%v err=%v", ok, err)
+	}
+	if aud := f.auditCountT(t, cC.Operation.ID, "operation.succeeded"); aud != 1 {
+		t.Fatalf("expected 1 audit for cC, got %d", aud)
+	}
 }
 
 func TestAgentR8ManagedNodeLeaseProtectedByBoundedRotatingReconcile(t *testing.T) {
-	// P1-2: Enable real managed-node Limits + execution lease enforcement (short 4s TTL).
+	// P1-2 & R9 P2-1: Enable real managed-node Limits + execution lease enforcement (8s TTL).
 	// Seed 4 pending settlement records across 4 distinct sandboxes while GET /settlements/
-	// hangs for 5s (> lease TTL!). Assert:
-	// 1. sync completes well within lease TTL (bounded total budget + max 2 per round),
+	// hangs for 9s (> 8s lease TTL!) with 350ms per-req / 600ms total budget. Assert:
+	// 1. sync completes within bounded budget (<2s, well below 8s lease TTL),
 	//    NEVER triggering 409 lease_required;
-	// 2. Heartbeat renews lease and an unrelated command executes normally;
-	// 3. All 4 slow records remain intact on disk;
-	// 4. Once GET recovers, cursor rotation cleans up ALL 4 records in bounded rounds!
+	// 2. Heartbeat renews lease and other sandbox inventory arrives cleanly;
+	// 3. Tight lease (<6s) skips BEFORE acquiring pendingSettlementMu (zero lock wait, 0 GETs);
+	// 4. Mid lease (6..8s) clamps total budget proportionally (<= leaseLeft/4);
+	// 5. Contended pendingSettlementMu yields immediately so heartbeat is never blocked;
+	// 6. Fair cursor rotation queries op-1,op-2 then op-3,op-4 across consecutive rounds even
+	//    when all 4 ops stay active and due, then cleans up ALL 4 once settled!
 	ctx := context.Background()
 	tmp := t.TempDir()
 
@@ -3803,7 +3885,10 @@ func TestAgentR8ManagedNodeLeaseProtectedByBoundedRotatingReconcile(t *testing.T
 	var leaseExpires time.Time
 	var slowMode atomic.Bool
 	slowMode.Store(true)
+	var activeMode atomic.Bool
 	var getCalls atomic.Int32
+	var queriedMu sync.Mutex
+	var queriedOps []string
 	var reportCalls atomic.Int32
 	var cmdReturned atomic.Bool
 
@@ -3857,6 +3942,11 @@ func TestAgentR8ManagedNodeLeaseProtectedByBoundedRotatingReconcile(t *testing.T
 			_ = json.NewEncoder(w).Encode(des)
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/snapshot-objects/settlements/"):
 			getCalls.Add(1)
+			opID := strings.TrimPrefix(r.URL.Path, "/v1/snapshot-objects/settlements/")
+			attID := r.URL.Query().Get("attempt_id")
+			queriedMu.Lock()
+			queriedOps = append(queriedOps, opID)
+			queriedMu.Unlock()
 			if slowMode.Load() {
 				select {
 				case <-time.After(9 * time.Second):
@@ -3864,9 +3954,16 @@ func TestAgentR8ManagedNodeLeaseProtectedByBoundedRotatingReconcile(t *testing.T
 					return
 				}
 			}
-			opID := strings.TrimPrefix(r.URL.Path, "/v1/snapshot-objects/settlements/")
-			attID := r.URL.Query().Get("attempt_id")
 			w.Header().Set("Content-Type", "application/json")
+			if activeMode.Load() {
+				_ = json.NewEncoder(w).Encode(nodeSettlementStatusResponse{
+					OperationID: opID,
+					AttemptID:   attID,
+					Active:      true,
+					State:       "pending",
+				})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(nodeSettlementStatusResponse{
 				OperationID: opID,
 				AttemptID:   attID,
@@ -3954,8 +4051,83 @@ func TestAgentR8ManagedNodeLeaseProtectedByBoundedRotatingReconcile(t *testing.T
 		}
 	}
 
-	// Recover GET endpoint and run 2 normal sync rounds (cursor rotates 2 + 2 = 4) -> ALL 4 cleared!
+	// R9 P2-1 extra assertions:
+	// (A) Tight lease (<6s) skips immediately BEFORE acquiring pendingSettlementMu (0 GETs, no lock wait)!
+	pendingSettlementMu.Lock()
+	ag.mu.Lock()
+	ag.lease.ExpiresAt = time.Now().Add(4 * time.Second)
+	ag.mu.Unlock()
+	getCalls.Store(0)
+	lTight, rTight := ag.reconcilePendingSettlements(ctx)
+	pendingSettlementMu.Unlock()
+	if lTight != nil || rTight != nil || getCalls.Load() != 0 {
+		t.Fatalf("tight lease (<6s) must skip immediately before lock/GETs: l=%v r=%v gets=%d", lTight, rTight, getCalls.Load())
+	}
+
+	// (B) Contended pendingSettlementMu under healthy lease yields immediately so heartbeat never blocks!
+	ag.mu.Lock()
+	ag.lease.ExpiresAt = time.Now().Add(20 * time.Second)
+	ag.mu.Unlock()
+	pendingSettlementMu.Lock()
+	getCalls.Store(0)
+	tLockStart := time.Now()
+	if err := ag.sync(ctx); err != nil {
+		pendingSettlementMu.Unlock()
+		t.Fatalf("sync must not block or fail when pendingSettlementMu is contended: %v", err)
+	}
+	pendingSettlementMu.Unlock()
+	if time.Since(tLockStart) >= 1*time.Second || getCalls.Load() != 0 {
+		t.Fatalf("contended lock should yield immediately without GETs: dur=%v gets=%d", time.Since(tLockStart), getCalls.Load())
+	}
+
+	// (C) Proportional budget clamp for 6..8s lease headroom (7s -> <= 1.75s even when totalBudget=5s):
+	settlementReconcileTotalBudget = 5 * time.Second
+	settlementReconcilePerReqTimeout = 5 * time.Second
+	fakeMu.Lock()
+	fakeNow = fakeNow.Add(10 * time.Second)
+	fakeMu.Unlock()
+	ag.mu.Lock()
+	ag.lease.ExpiresAt = time.Now().Add(6800 * time.Millisecond) // 6.8s / 4 = 1.7s cap!
+	ag.mu.Unlock()
+	tClampStart := time.Now()
+	_, _ = ag.reconcilePendingSettlements(ctx)
+	tClampDur := time.Since(tClampStart)
+	if tClampDur > 2500*time.Millisecond {
+		t.Fatalf("expected 6..8s lease headroom to clamp total budget well below 5s, took %v", tClampDur)
+	}
+	settlementReconcileTotalBudget = 600 * time.Millisecond
+	settlementReconcilePerReqTimeout = 350 * time.Millisecond
+
+	// (D) Fair cursor rotation: keep all 4 ops ACTIVE and due each round; verify cursor visits ALL 4
+	// across two consecutive rounds without starving op-managed-3 / op-managed-4!
 	slowMode.Store(false)
+	activeMode.Store(true)
+	ag.mu.Lock()
+	ag.lease.ExpiresAt = time.Now().Add(25 * time.Second)
+	ag.mu.Unlock()
+	queriedMu.Lock()
+	queriedOps = nil
+	queriedMu.Unlock()
+	for r := 0; r < 2; r++ {
+		fakeMu.Lock()
+		fakeNow = fakeNow.Add(10 * time.Second)
+		fakeMu.Unlock()
+		if _, rErr := ag.reconcilePendingSettlements(ctx); rErr != nil {
+			t.Fatalf("active rotation round %d err: %v", r, rErr)
+		}
+	}
+	queriedMu.Lock()
+	seenSet := map[string]bool{}
+	for _, id := range queriedOps {
+		seenSet[id] = true
+	}
+	queriedMu.Unlock()
+	if len(seenSet) != 4 {
+		t.Fatalf("fair cursor rotation failed to visit all 4 active ops across 2 rounds: queried=%v", queriedOps)
+	}
+
+	// (E) Switch GET to settled:true and run bounded sync rounds -> ALL 4 cleared!
+	activeMode.Store(false)
 	fakeMu.Lock()
 	fakeNow = fakeNow.Add(10 * time.Second)
 	fakeMu.Unlock()
@@ -3975,12 +4147,16 @@ func TestAgentR8ManagedNodeLeaseProtectedByBoundedRotatingReconcile(t *testing.T
 }
 
 func TestAgentR8NormalSyncSurfacesLocalPersistenceErrorsWithoutBreakingHeartbeat(t *testing.T) {
-	// P2-1: Inject read/corrupt, delete, rename, and syncDir failures during NORMAL a.sync(ctx).
-	// Assert caller observes every local error via settlementDiagnostics, error callback, AND
-	// NodeStatus.Reason sent on heartbeat, while heartbeats still succeed and unconfirmed records
-	// are never overwritten!
+	// P2-1 & R9 P2-2: Inject real path-bearing os.PathError/os.LinkError read, delete, rename,
+	// and syncDir failures during NORMAL a.sync(ctx). Assert:
+	// 1. Local diagnostics, error callback, and stderr observe the full local error;
+	// 2. Heartbeat NodeStatus.Reason carries ONLY the fixed public error category/stage
+	//    (SnapshotSettlementPersistenceError/{read,delete,rename,sync}) while preserving any
+	//    existing node reason;
+	// 3. The full transmitted Report JSON NEVER leaks the unique local filesystem path marker!
 	ctx := context.Background()
 	tmp := t.TempDir()
+	const secretPathMarker = "secret-local-state-marker-999"
 
 	pub, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -3988,6 +4164,8 @@ func TestAgentR8NormalSyncSurfacesLocalPersistenceErrorsWithoutBreakingHeartbeat
 	}
 	var lastReportedReason atomic.Value
 	lastReportedReason.Store("")
+	var lastReportJSON atomic.Value
+	lastReportJSON.Store("")
 	var reportsOK atomic.Int32
 	var settleOpID atomic.Value
 	settleOpID.Store("")
@@ -4002,8 +4180,10 @@ func TestAgentR8NormalSyncSurfacesLocalPersistenceErrorsWithoutBreakingHeartbeat
 				InstanceID: req.InstanceID, Epoch: 1, ExpiresAt: time.Now().Add(30 * time.Second),
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/nodes/self/reports":
+			rawBody, _ := io.ReadAll(r.Body)
+			lastReportJSON.Store(string(rawBody))
 			var rep protocol.Report
-			_ = json.NewDecoder(r.Body).Decode(&rep)
+			_ = json.Unmarshal(rawBody, &rep)
 			if rep.Status != nil {
 				lastReportedReason.Store(rep.Status.Reason)
 			}
@@ -4073,78 +4253,93 @@ func TestAgentR8NormalSyncSurfacesLocalPersistenceErrorsWithoutBreakingHeartbeat
 		return ag, &cbLocalHits
 	}
 
-	// (1) Runtime read/corrupt file during normal sync:
-	d1 := filepath.Join(tmp, "sync-corrupt")
-	_ = os.MkdirAll(d1, 0700)
-	_ = os.WriteFile(filepath.Join(d1, pendingSettlementFile), []byte("{corrupt"), 0600)
-	ag1, hits1 := newSyncAgent(d1)
-	if err := ag1.sync(ctx); err != nil {
-		t.Fatalf("normal sync must still send heartbeat on local corrupt file: %v", err)
-	}
-	if hits1.Load() != 1 || ag1.settlementDiagnostics().LastLocalErr == nil {
-		t.Fatalf("read/corrupt error not surfaced during sync: hits=%d diag=%+v", hits1.Load(), ag1.settlementDiagnostics())
-	}
-	if gotR, _ := lastReportedReason.Load().(string); !strings.Contains(gotR, "SnapshotSettlementPersistenceError") {
-		t.Fatalf("expected heartbeat NodeStatus.Reason to surface persistence error, got %q", gotR)
-	}
-	if raw, _ := os.ReadFile(filepath.Join(d1, pendingSettlementFile)); string(raw) != "{corrupt" {
-		t.Fatalf("corrupt file was overwritten during sync: %q", string(raw))
+	assertPublicReasonNoPathLeak := func(t *testing.T, wantToken string) {
+		t.Helper()
+		gotR, _ := lastReportedReason.Load().(string)
+		gotJSON, _ := lastReportJSON.Load().(string)
+		if strings.Contains(gotR, secretPathMarker) || strings.Contains(gotJSON, secretPathMarker) {
+			t.Fatalf("report leaked local filesystem path marker %q! reason=%q report=%s", secretPathMarker, gotR, gotJSON)
+		}
+		if !strings.Contains(gotR, wantToken) {
+			t.Fatalf("expected NodeStatus.Reason to contain public token %q, got %q", wantToken, gotR)
+		}
+		if !strings.Contains(gotR, "node capacity inspection is unavailable") {
+			t.Fatalf("expected pre-existing node reason preserved alongside %q, got %q", wantToken, gotR)
+		}
 	}
 
-	// (2) Delete (os.Remove) failure during normal sync:
+	// (1) Runtime read error with real path containing secretPathMarker:
+	d1 := filepath.Join(tmp, secretPathMarker, "sync-read-err")
+	_ = os.MkdirAll(filepath.Join(d1, pendingSettlementFile), 0700) // directory -> real os.PathError on ReadFile!
+	ag1, hits1 := newSyncAgent(d1)
+	if err := ag1.sync(ctx); err != nil {
+		t.Fatalf("normal sync must still send heartbeat on local read error: %v", err)
+	}
+	if hits1.Load() != 1 || ag1.settlementDiagnostics().LastLocalErr == nil || !strings.Contains(ag1.settlementDiagnostics().LastLocalErr.Error(), secretPathMarker) {
+		t.Fatalf("read error not surfaced locally: hits=%d diag=%+v", hits1.Load(), ag1.settlementDiagnostics())
+	}
+	assertPublicReasonNoPathLeak(t, "SnapshotSettlementPersistenceError/read")
+
+	// (2) Delete (os.Remove) real os.PathError during normal sync:
 	d2 := filepath.Join(tmp, "sync-remove-fail")
 	_ = putPendingSnapshotSettlement(d2, pendingSnapshotSettlement{OperationID: "op-rm-1", AttemptID: "att-1", Action: "fail", Reason: "Err"})
 	ag2, hits2 := newSyncAgent(d2)
 	origRemove := pendingSettlementRemove
-	pendingSettlementRemove = func(string) error { return errors.New("injected remove EIO") }
+	pendingSettlementRemove = func(string) error {
+		return &os.PathError{Op: "remove", Path: "/" + secretPathMarker + "/pending.json", Err: errors.New("EIO")}
+	}
 	err = ag2.sync(ctx)
 	pendingSettlementRemove = origRemove
 	if err != nil {
 		t.Fatalf("normal sync failed on remove error: %v", err)
 	}
-	if hits2.Load() != 1 || ag2.settlementDiagnostics().LastLocalErr == nil || !strings.Contains(ag2.settlementDiagnostics().LastLocalErr.Error(), "injected remove EIO") {
-		t.Fatalf("remove failure not surfaced: hits=%d diag=%+v", hits2.Load(), ag2.settlementDiagnostics())
+	if hits2.Load() != 1 || ag2.settlementDiagnostics().LastLocalErr == nil || !strings.Contains(ag2.settlementDiagnostics().LastLocalErr.Error(), secretPathMarker) {
+		t.Fatalf("remove failure not surfaced locally: hits=%d diag=%+v", hits2.Load(), ag2.settlementDiagnostics())
 	}
+	assertPublicReasonNoPathLeak(t, "SnapshotSettlementPersistenceError/delete")
 
-	// (3) Rename failure when deleting 1 of 2 records during normal sync (other op preserved!):
+	// (3) Rename real os.LinkError when deleting 1 of 2 records during normal sync (other op preserved!):
 	d3 := filepath.Join(tmp, "sync-rename-fail")
 	_ = putPendingSnapshotSettlement(d3, pendingSnapshotSettlement{OperationID: "op-rn-1", AttemptID: "att-1", Action: "fail", Reason: "Done"})
 	_ = putPendingSnapshotSettlement(d3, pendingSnapshotSettlement{OperationID: "op-rn-2", AttemptID: "att-2", Action: "fail", Reason: "KeepActive"})
 	settleOpID.Store("op-rn-1")
 	ag3, hits3 := newSyncAgent(d3)
 	origRename := pendingSettlementRename
-	pendingSettlementRename = func(string, string) error { return errors.New("injected rename EIO") }
+	pendingSettlementRename = func(string, string) error {
+		return &os.LinkError{Op: "rename", Old: "/" + secretPathMarker + "/a.tmp", New: "/" + secretPathMarker + "/pending.json", Err: errors.New("EIO")}
+	}
 	err = ag3.sync(ctx)
 	pendingSettlementRename = origRename
 	settleOpID.Store("")
 	if err != nil {
 		t.Fatalf("normal sync failed on rename error: %v", err)
 	}
-	if hits3.Load() != 1 || ag3.settlementDiagnostics().LastLocalErr == nil || !strings.Contains(ag3.settlementDiagnostics().LastLocalErr.Error(), "injected rename EIO") {
-		t.Fatalf("rename failure not surfaced: hits=%d diag=%+v", hits3.Load(), ag3.settlementDiagnostics())
+	if hits3.Load() != 1 || ag3.settlementDiagnostics().LastLocalErr == nil || !strings.Contains(ag3.settlementDiagnostics().LastLocalErr.Error(), secretPathMarker) {
+		t.Fatalf("rename failure not surfaced locally: hits=%d diag=%+v", hits3.Load(), ag3.settlementDiagnostics())
 	}
+	assertPublicReasonNoPathLeak(t, "SnapshotSettlementPersistenceError/rename")
 	if kept, ok, kerr := getPendingSnapshotSettlement(d3, "op-rn-2"); kerr != nil || !ok || kept.Reason != "KeepActive" {
 		t.Fatalf("other op damaged by rename failure: kept=%+v ok=%v err=%v", kept, ok, kerr)
 	}
 
-	// (4) syncDir failure AFTER os.Remove succeeded -> MUST STILL be surfaced on that sync round!
+	// (4) syncDir real os.PathError AFTER os.Remove succeeded -> MUST STILL be surfaced on that sync round!
 	d4 := filepath.Join(tmp, "sync-syncdir-fail")
 	_ = putPendingSnapshotSettlement(d4, pendingSnapshotSettlement{OperationID: "op-sd-1", AttemptID: "att-1", Action: "fail", Reason: "Err"})
 	ag4, hits4 := newSyncAgent(d4)
 	lastReportedReason.Store("")
 	origSyncDir := pendingSettlementSyncDir
-	pendingSettlementSyncDir = func(string) error { return errors.New("injected syncDir EIO") }
+	pendingSettlementSyncDir = func(string) error {
+		return &os.PathError{Op: "fsync", Path: "/" + secretPathMarker + "/journal", Err: errors.New("EIO")}
+	}
 	err = ag4.sync(ctx)
 	pendingSettlementSyncDir = origSyncDir
 	if err != nil {
 		t.Fatalf("normal sync failed on syncDir error: %v", err)
 	}
-	if hits4.Load() != 1 || ag4.settlementDiagnostics().LastLocalErr == nil || !strings.Contains(ag4.settlementDiagnostics().LastLocalErr.Error(), "injected syncDir EIO") {
+	if hits4.Load() != 1 || ag4.settlementDiagnostics().LastLocalErr == nil || !strings.Contains(ag4.settlementDiagnostics().LastLocalErr.Error(), secretPathMarker) {
 		t.Fatalf("syncDir failure after unlink was missed! hits=%d diag=%+v", hits4.Load(), ag4.settlementDiagnostics())
 	}
-	if gotR, _ := lastReportedReason.Load().(string); !strings.Contains(gotR, "injected syncDir EIO") {
-		t.Fatalf("expected heartbeat NodeStatus.Reason to carry syncDir error, got %q", gotR)
-	}
+	assertPublicReasonNoPathLeak(t, "SnapshotSettlementPersistenceError/sync")
 	if reportsOK.Load() != 4 {
 		t.Fatalf("expected all 4 normal heartbeats to succeed, got %d", reportsOK.Load())
 	}
@@ -4367,7 +4562,10 @@ func TestAgentR8LegacyTempFileCleanupOnStartup(t *testing.T) {
 				t.Fatalf("leftover temp file not removed: %s", e.Name())
 			}
 			if e.Type().IsRegular() {
-				b, _ := os.ReadFile(filepath.Join(dir, e.Name()))
+				b, rerr := os.ReadFile(filepath.Join(dir, e.Name()))
+				if rerr != nil {
+					t.Fatalf("read %s: %v", e.Name(), rerr)
+				}
 				assertNoTicketInBytes(t, filepath.Join(dir, e.Name()), b)
 			}
 		}
@@ -4435,6 +4633,64 @@ func TestAgentR8LegacyTempFileCleanupOnStartup(t *testing.T) {
 	}
 	if got, err := os.ReadFile(outsideTarget); err != nil || string(got) != "precious" {
 		t.Fatalf("case c symlink target was affected: err=%v got=%q", err, string(got))
+	}
+
+	// (d) R9 P2-3: Mixed directory with earlier-sorted regular temp file A + later-sorted symlink B ->
+	// A is removed, B fails, syncDir STILL runs and errors.Join surfaces BOTH symlink error and syncDir error!
+	dirD := filepath.Join(tmp, "mixed-reg-then-symlink")
+	_ = os.MkdirAll(dirD, 0700)
+	_ = os.WriteFile(filepath.Join(dirD, ".snapshot-settlement-a.tmp"), []byte("legacy-a"), 0600)
+	if err := os.Symlink(outsideTarget, filepath.Join(dirD, ".snapshot-settlement-b.tmp")); err != nil {
+		t.Fatal(err)
+	}
+	syncDirCalls.Store(0)
+	pendingSettlementSyncDir = func(dir string) error {
+		syncDirCalls.Add(1)
+		return errors.New("injected mixed syncDir EIO")
+	}
+	agD := &agent{journalDir: dirD, journal: journal{Version: 1, Sandboxes: map[string]savedSandbox{}, Operations: map[string]savedOperation{}}, pending: map[string]protocol.OperationResult{}}
+	mixedErr := agD.sanitizeAndBudgetPending(ctx)
+	pendingSettlementSyncDir = origSyncDir
+	if syncDirCalls.Load() != 1 {
+		t.Fatalf("case d expected syncDir called once after deleting A before failing on B, got %d", syncDirCalls.Load())
+	}
+	if mixedErr == nil || !strings.Contains(mixedErr.Error(), "non-regular") || !strings.Contains(mixedErr.Error(), "injected mixed syncDir EIO") {
+		t.Fatalf("case d expected BOTH non-regular error and syncDir error joined, got: %v", mixedErr)
+	}
+	if _, err := os.Stat(filepath.Join(dirD, ".snapshot-settlement-a.tmp")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("case d expected regular file A deleted, stat err=%v", err)
+	}
+	if got, err := os.ReadFile(outsideTarget); err != nil || string(got) != "precious" {
+		t.Fatalf("case d symlink target was affected: err=%v got=%q", err, string(got))
+	}
+
+	// (e) R9 P2-3: Two regular temp files A and B where removing B fails -> syncDir STILL runs after A!
+	dirE := filepath.Join(tmp, "second-remove-fails")
+	_ = os.MkdirAll(dirE, 0700)
+	_ = os.WriteFile(filepath.Join(dirE, ".snapshot-settlement-a.tmp"), []byte("a"), 0600)
+	_ = os.WriteFile(filepath.Join(dirE, ".snapshot-settlement-b.tmp"), []byte("b"), 0600)
+	origRm := pendingSettlementRemove
+	var rmCount atomic.Int32
+	pendingSettlementRemove = func(p string) error {
+		if rmCount.Add(1) == 2 {
+			return errors.New("injected second remove EIO")
+		}
+		return origRm(p)
+	}
+	syncDirCalls.Store(0)
+	pendingSettlementSyncDir = func(dir string) error {
+		syncDirCalls.Add(1)
+		return errors.New("injected second syncDir EIO")
+	}
+	agE := &agent{journalDir: dirE, journal: journal{Version: 1, Sandboxes: map[string]savedSandbox{}, Operations: map[string]savedOperation{}}, pending: map[string]protocol.OperationResult{}}
+	rmErr := agE.sanitizeAndBudgetPending(ctx)
+	pendingSettlementRemove = origRm
+	pendingSettlementSyncDir = origSyncDir
+	if syncDirCalls.Load() != 1 {
+		t.Fatalf("case e expected syncDir called once after deleting A, got %d", syncDirCalls.Load())
+	}
+	if rmErr == nil || !strings.Contains(rmErr.Error(), "injected second remove EIO") || !strings.Contains(rmErr.Error(), "injected second syncDir EIO") {
+		t.Fatalf("case e expected BOTH remove error and syncDir error joined, got: %v", rmErr)
 	}
 }
 
@@ -4507,6 +4763,18 @@ func TestAgentR8CommitRecordValidationRejectsMissingOrCorruptSummary(t *testing.
 			fileJSON:  `{"op-bad":{"operation_id":"op-bad","snapshot_id":"snap-valid-1","attempt_id":"att-1","action":"commit","snapshot":{"snapshot_id":"snap-valid-1","manifest_sha256":"not-a-sha","plain_tree_sha256":"not-a-sha"}}}`,
 			cmdSnapID: "snap-valid-1",
 		},
+		{
+			name: "empty_object_key",
+			fileJSON: fmt.Sprintf(`{"":{"operation_id":"op-bad","snapshot_id":"%s","attempt_id":"att-1","action":"commit","snapshot":{"snapshot_id":"%s","manifest_sha256":"%s","plain_tree_sha256":"%s","logical_bytes":128,"stored_bytes":64}}}`,
+				validSummary.SnapshotID, validSummary.SnapshotID, validSummary.ManifestSHA256, validSummary.PlainTreeSHA256),
+			cmdSnapID: "snap-valid-1",
+		},
+		{
+			name: "mismatched_non_empty_key",
+			fileJSON: fmt.Sprintf(`{"op-wrong-key":{"operation_id":"op-bad","snapshot_id":"%s","attempt_id":"att-1","action":"commit","snapshot":{"snapshot_id":"%s","manifest_sha256":"%s","plain_tree_sha256":"%s","logical_bytes":128,"stored_bytes":64}}}`,
+				validSummary.SnapshotID, validSummary.SnapshotID, validSummary.ManifestSHA256, validSummary.PlainTreeSHA256),
+			cmdSnapID: "snap-valid-1",
+		},
 	}
 
 	for _, tc := range negCases {
@@ -4515,6 +4783,16 @@ func TestAgentR8CommitRecordValidationRejectsMissingOrCorruptSummary(t *testing.
 			_ = os.MkdirAll(d, 0700)
 			pFile := filepath.Join(d, pendingSettlementFile)
 			_ = os.WriteFile(pFile, []byte(tc.fileJSON), 0600)
+
+			// Verify load and startup prepare also reject bad/empty-key records cleanly:
+			if tc.name != "command_snapshot_id_mismatch" {
+				if _, _, lerr := getPendingSnapshotSettlement(d, "op-bad"); lerr == nil {
+					t.Fatalf("%s: expected getPendingSnapshotSettlement error", tc.name)
+				}
+				if perr := preparePendingSettlementStorage(d); perr == nil {
+					t.Fatalf("%s: expected preparePendingSettlementStorage error", tc.name)
+				}
+			}
 
 			ag := &agent{
 				cfg:        Config{StateDir: d, Client: client.Config{URL: srv.URL, CAFile: caFile, Project: "poc", NodeID: "node-p24"}},

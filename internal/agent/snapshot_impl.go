@@ -65,8 +65,9 @@ func (e *snapshotSettledFailureError) Error() string {
 // load/write/rename/delete/sync errors so callers never swallow I/O or
 // corruption errors and never falsely claim cross-restart retryability (P2-1).
 type snapshotSettlementPersistenceError struct {
-	Op  string
-	Err error
+	Op    string
+	Stage string
+	Err   error
 }
 
 func (e *snapshotSettlementPersistenceError) Error() string {
@@ -75,6 +76,42 @@ func (e *snapshotSettlementPersistenceError) Error() string {
 
 func (e *snapshotSettlementPersistenceError) Unwrap() error {
 	return e.Err
+}
+
+type settlementStageError struct {
+	Stage string
+	Err   error
+}
+
+func (e *settlementStageError) Error() string { return e.Err.Error() }
+func (e *settlementStageError) Unwrap() error { return e.Err }
+
+// publicSettlementPersistenceReason maps a local persistence error to a fixed
+// public category/stage token for NodeStatus.Reason, stripping all local
+// filesystem paths and os.PathError details (P2-2).
+func publicSettlementPersistenceReason(err error) string {
+	var stageErr *settlementStageError
+	if errors.As(err, &stageErr) && stageErr.Stage != "" {
+		return "SnapshotSettlementPersistenceError/" + stageErr.Stage
+	}
+	var persistErr *snapshotSettlementPersistenceError
+	if errors.As(err, &persistErr) {
+		switch persistErr.Stage {
+		case "read", "write", "delete", "rename", "sync", "validate":
+			return "SnapshotSettlementPersistenceError/" + persistErr.Stage
+		}
+		switch persistErr.Op {
+		case "load":
+			return "SnapshotSettlementPersistenceError/read"
+		case "delete":
+			return "SnapshotSettlementPersistenceError/delete"
+		case "persist":
+			return "SnapshotSettlementPersistenceError/write"
+		case "validate":
+			return "SnapshotSettlementPersistenceError/validate"
+		}
+	}
+	return "SnapshotSettlementPersistenceError/storage"
 }
 
 type transferHTTPStatusError struct {
@@ -196,7 +233,7 @@ func validatePendingSettlementRecord(key string, rec pendingSnapshotSettlement, 
 	if rec.OperationID == "" {
 		return errors.New("missing operation_id in pending snapshot settlement")
 	}
-	if key != "" && rec.OperationID != key {
+	if key == "" || rec.OperationID != key {
 		return fmt.Errorf("pending snapshot settlement key %q does not match operation_id %q", key, rec.OperationID)
 	}
 	if rec.AttemptID == "" {
@@ -256,6 +293,7 @@ func cleanupLegacyPendingSettlementTempFiles(dir string) error {
 		return fmt.Errorf("scan journal dir for legacy settlement temp files: %w", err)
 	}
 	removed := false
+	var cleanErr error
 	for _, entry := range entries {
 		name := entry.Name()
 		if !strings.HasPrefix(name, pendingSettlementTmpPrefix) || !strings.HasSuffix(name, pendingSettlementTmpSuffix) {
@@ -267,25 +305,28 @@ func cleanupLegacyPendingSettlementTempFiles(dir string) error {
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
-			return fmt.Errorf("lstat legacy settlement temp file %q: %w", name, err)
+			cleanErr = fmt.Errorf("lstat legacy settlement temp file %q: %w", name, err)
+			break
 		}
 		if !st.Mode().IsRegular() {
-			return fmt.Errorf("refusing non-regular legacy settlement temp path %q", name)
+			cleanErr = fmt.Errorf("refusing non-regular legacy settlement temp path %q", name)
+			break
 		}
 		if err := pendingSettlementRemove(fullPath); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
-			return fmt.Errorf("remove legacy settlement temp file %q: %w", name, err)
+			cleanErr = fmt.Errorf("remove legacy settlement temp file %q: %w", name, err)
+			break
 		}
 		removed = true
 	}
 	if removed {
-		if err := pendingSettlementSyncDir(dir); err != nil {
-			return fmt.Errorf("sync journal dir after legacy temp cleanup: %w", err)
+		if syncErr := pendingSettlementSyncDir(dir); syncErr != nil {
+			return errors.Join(cleanErr, fmt.Errorf("sync journal dir after legacy temp cleanup: %w", syncErr))
 		}
 	}
-	return nil
+	return cleanErr
 }
 
 // preparePendingSettlementStorage performs strictly local startup maintenance
@@ -386,17 +427,20 @@ func savePendingSettlementsMap(dir string, m map[string]pendingSnapshotSettlemen
 			return nil
 		}
 		if err != nil {
-			return err
+			return &settlementStageError{Stage: "delete", Err: err}
 		}
-		return pendingSettlementSyncDir(dir)
+		if err := pendingSettlementSyncDir(dir); err != nil {
+			return &settlementStageError{Stage: "sync", Err: err}
+		}
+		return nil
 	}
 	raw, err := json.Marshal(m)
 	if err != nil {
-		return err
+		return &settlementStageError{Stage: "write", Err: err}
 	}
 	tmp, err := os.CreateTemp(dir, pendingSettlementTmpPrefix+"*"+pendingSettlementTmpSuffix)
 	if err != nil {
-		return err
+		return &settlementStageError{Stage: "write", Err: err}
 	}
 	tmpPath := tmp.Name()
 	if onPendingSettlementWrite != nil {
@@ -405,26 +449,29 @@ func savePendingSettlementsMap(dir string, m map[string]pendingSnapshotSettlemen
 	if _, err := tmp.Write(raw); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
-		return err
+		return &settlementStageError{Stage: "write", Err: err}
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
-		return err
+		return &settlementStageError{Stage: "sync", Err: err}
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpPath)
-		return err
+		return &settlementStageError{Stage: "write", Err: err}
 	}
 	if err := os.Chmod(tmpPath, 0600); err != nil {
 		_ = os.Remove(tmpPath)
-		return err
+		return &settlementStageError{Stage: "write", Err: err}
 	}
 	if err := pendingSettlementRename(tmpPath, target); err != nil {
 		_ = os.Remove(tmpPath)
-		return err
+		return &settlementStageError{Stage: "rename", Err: err}
 	}
-	return pendingSettlementSyncDir(dir)
+	if err := pendingSettlementSyncDir(dir); err != nil {
+		return &settlementStageError{Stage: "sync", Err: err}
+	}
+	return nil
 }
 
 func putPendingSnapshotSettlement(dir string, rec pendingSnapshotSettlement) error {
@@ -467,6 +514,25 @@ func deletePendingSnapshotSettlement(dir, opID, attemptID string) error {
 		return savePendingSettlementsMap(dir, m)
 	}
 	return nil
+}
+
+// deletePendingSnapshotSettlementTryLock performs non-blocking settlement
+// cleanup for heartbeat reconciliation so a contended file lock yields
+// immediately to heartbeat delivery instead of delaying lease renewal (P2-1).
+func deletePendingSnapshotSettlementTryLock(dir, opID, attemptID string) (skipped bool, err error) {
+	if !pendingSettlementMu.TryLock() {
+		return true, nil
+	}
+	defer pendingSettlementMu.Unlock()
+	m, _, err := loadPendingSettlementsMapStrict(dir)
+	if err != nil {
+		return false, err
+	}
+	if cur, ok := m[opID]; ok && (attemptID == "" || cur.AttemptID == attemptID) {
+		delete(m, opID)
+		return false, savePendingSettlementsMap(dir, m)
+	}
+	return false, nil
 }
 
 type nodeSettlementStatusResponse struct {
@@ -587,10 +653,11 @@ func (a *agent) reconcilePendingSettlementsOnSync(ctx context.Context, status *p
 	}
 	localErr, remoteErr := a.reconcilePendingSettlements(ctx)
 	if localErr != nil {
-		sanitized := sanitizeSnapshotFailureReason(localErr)
-		fmt.Fprintf(os.Stderr, "pending snapshot settlement local error: %s\n", sanitized)
+		fmt.Fprintf(os.Stderr, "pending snapshot settlement local error: %s\n", sanitizeSnapshotFailureReason(localErr))
 		if status != nil {
-			diag := "SnapshotSettlementPersistenceError: " + sanitized
+			// P2-2: Publish ONLY a fixed public error category/stage in NodeStatus.Reason;
+			// never expose local filesystem paths or os.PathError strings to project members.
+			diag := publicSettlementPersistenceReason(localErr)
 			if status.Reason == "" {
 				status.Reason = diag
 			} else if !strings.Contains(status.Reason, "SnapshotSettlementPersistenceError") {
@@ -635,6 +702,30 @@ func (a *agent) reconcilePendingSettlements(ctx context.Context) (localErr error
 	if a == nil || a.journalDir == "" {
 		return nil, nil
 	}
+	// P2-1: Anchor the entire round budget AND check managed-node lease headroom
+	// BEFORE acquiring any file lock or touching disk, so tight leases skip
+	// immediately and never block heartbeat renewal.
+	roundStart := time.Now()
+	roundBudget := settlementReconcileTotalBudget
+	if roundBudget <= 0 {
+		roundBudget = 2 * time.Second
+	}
+	if a.cfg.Limits != nil {
+		a.mu.RLock()
+		lease := a.lease
+		a.mu.RUnlock()
+		if lease.Epoch > 0 && !lease.ExpiresAt.IsZero() {
+			leaseLeft := time.Until(lease.ExpiresAt)
+			if leaseLeft < 6*time.Second {
+				return nil, nil
+			}
+			if capBudget := leaseLeft / 4; capBudget < roundBudget {
+				roundBudget = capBudget
+			}
+		}
+	}
+	budgetDeadline := roundStart.Add(roundBudget)
+
 	st := a.reconcileState()
 	recordResult := func(lErr, rErr error) {
 		if st == nil {
@@ -656,14 +747,18 @@ func (a *agent) reconcilePendingSettlements(ctx context.Context) (localErr error
 		}
 	}
 
-	pendingSettlementMu.Lock()
+	// Non-blocking lock check: if another goroutine currently holds the settlement
+	// file lock, skip this reconciliation pass so heartbeat delivery is never stalled.
+	if !pendingSettlementMu.TryLock() {
+		return nil, nil
+	}
 	snapMap, needsMigration, err := loadPendingSettlementsMapStrict(a.journalDir)
 	if err == nil && needsMigration {
 		err = savePendingSettlementsMap(a.journalDir, snapMap)
 	}
 	pendingSettlementMu.Unlock()
 	if err != nil {
-		lErr := &snapshotSettlementPersistenceError{Op: "load", Err: err}
+		lErr := &snapshotSettlementPersistenceError{Op: "load", Stage: "read", Err: err}
 		recordResult(lErr, nil)
 		return lErr, nil
 	}
@@ -685,27 +780,6 @@ func (a *agent) reconcilePendingSettlements(ctx context.Context) (localErr error
 	}
 
 	now := settlementReconcileNow()
-	roundBudget := settlementReconcileTotalBudget
-	if roundBudget <= 0 {
-		roundBudget = 2 * time.Second
-	}
-	// Protect managed-node 30s execution lease: never spend reconciliation time
-	// when lease headroom is tight, and clamp total budget to <= leaseLeft/4 (P1-2).
-	if a.cfg.Limits != nil {
-		a.mu.RLock()
-		lease := a.lease
-		a.mu.RUnlock()
-		if lease.Epoch > 0 && !lease.ExpiresAt.IsZero() {
-			leaseLeft := time.Until(lease.ExpiresAt)
-			if leaseLeft < 6*time.Second {
-				recordResult(nil, nil)
-				return nil, nil
-			}
-			if capBudget := leaseLeft / 4; capBudget < roundBudget {
-				roundBudget = capBudget
-			}
-		}
-	}
 
 	opIDs := make([]string, 0, len(snapMap))
 	for opID := range snapMap {
@@ -753,12 +827,11 @@ func (a *agent) reconcilePendingSettlements(ctx context.Context) (localErr error
 			picked = append(picked, opIDs[i])
 		}
 	}
-	if len(picked) == 0 {
+	if len(picked) == 0 || time.Until(budgetDeadline) <= 0 {
 		recordResult(nil, nil)
 		return nil, nil
 	}
 
-	budgetDeadline := time.Now().Add(roundBudget)
 	budgetCtx, cancelBudget := context.WithDeadline(ctx, budgetDeadline)
 	defer cancelBudget()
 
@@ -818,7 +891,14 @@ func (a *agent) reconcilePendingSettlements(ctx context.Context) (localErr error
 		}
 
 		if decision == "delete" {
-			if derr := deletePendingSnapshotSettlement(a.journalDir, rec.OperationID, rec.AttemptID); derr != nil {
+			if time.Until(budgetDeadline) <= 0 {
+				break
+			}
+			skipped, derr := deletePendingSnapshotSettlementTryLock(a.journalDir, rec.OperationID, rec.AttemptID)
+			if skipped {
+				continue
+			}
+			if derr != nil {
 				localErrs = append(localErrs, &snapshotSettlementPersistenceError{Op: "delete", Err: derr})
 				continue
 			}
@@ -862,10 +942,11 @@ func (a *agent) flushPendingSnapshotSettlements(ctx context.Context) error {
 }
 
 // sanitizeAndBudgetPending migrates legacy oversized inline snapshot results,
-// cleans up legacy settlement temp files, migrates legacy ticketed settlement
-// files, and performs a bounded best-effort startup reconcile. Remote 503 /
-// timeout / 404 errors MUST NOT fail startup (P1-1); only local storage errors
-// propagate!
+// cleans up legacy settlement temp files, and migrates legacy ticketed
+// settlement files using STRICTLY local I/O (ZERO remote network requests).
+// All remote settlement status reconciliation runs inside normal sync cycles
+// so remote errors or single-item post-GET cleanup failures can never prevent
+// Agent startup from reaching its first heartbeat (P1-1).
 func (a *agent) sanitizeAndBudgetPending(ctx context.Context) error {
 	a.mu.Lock()
 	journalChanged := false
@@ -897,10 +978,7 @@ func (a *agent) sanitizeAndBudgetPending(ctx context.Context) error {
 	if localPrepErr := preparePendingSettlementStorage(a.journalDir); localPrepErr != nil {
 		return errors.Join(saveErr, &snapshotSettlementPersistenceError{Op: "prepare", Err: localPrepErr})
 	}
-	// Best-effort bounded reconcile at startup: propagate ONLY local I/O errors,
-	// never aborting Agent startup on transient remote 503/timeout/404 (P1-1).
-	recLocalErr, _ := a.reconcilePendingSettlements(ctx)
-	return errors.Join(saveErr, recLocalErr)
+	return saveErr
 }
 
 func migrateOversizedSnapshotResult(r protocol.OperationResult) (protocol.OperationResult, bool) {
