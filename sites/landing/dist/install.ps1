@@ -41,6 +41,15 @@ param(
         throw 'Too many release redirects.'
     }
 
+    function Get-UpdatedPath([string]$Current, [string]$Directory) {
+        foreach ($entry in ($Current -split ';')) {
+            $expanded = [Environment]::ExpandEnvironmentVariables($entry.Trim().Trim('"'))
+            if ($expanded.Replace('/', '\').TrimEnd('\') -ieq $Directory.TrimEnd('\')) { return $Current }
+        }
+        if ($Current -and !$Current.EndsWith(';')) { $Current += ';' }
+        return "$Current$Directory"
+    }
+
     function Add-UserPath([string]$Directory) {
         $current = [Environment]::GetEnvironmentVariable('Path', 'User')
         # Keep expandable entries such as %USERPROFILE% intact.
@@ -53,27 +62,32 @@ param(
                 if ($expandable) { $current = $raw }
             } finally { $key.Dispose() }
         }
-        foreach ($entry in ($current -split ';')) {
-            $expanded = [Environment]::ExpandEnvironmentVariables($entry.Trim().Trim('"'))
-            if ($expanded.Replace('/', '\').TrimEnd('\') -ieq $Directory.TrimEnd('\')) { return }
-        }
-        if ($current -and !$current.EndsWith(';')) { $current += ';' }
+        $updated = Get-UpdatedPath $current $Directory
+        if ($updated -ceq $current) { return }
         if ($expandable) {
-            [Microsoft.Win32.Registry]::SetValue('HKEY_CURRENT_USER\Environment', 'Path', "$current$Directory", 'ExpandString')
+            [Microsoft.Win32.Registry]::SetValue('HKEY_CURRENT_USER\Environment', 'Path', $updated, 'ExpandString')
+            # Trigger .NET's WM_SETTINGCHANGE broadcast after the raw registry write.
+            try { [Environment]::SetEnvironmentVariable('HBX_PATH_REFRESH', '1', 'User') }
+            finally { [Environment]::SetEnvironmentVariable('HBX_PATH_REFRESH', $null, 'User') }
         } else {
-            [Environment]::SetEnvironmentVariable('Path', "$current$Directory", 'User')
+            [Environment]::SetEnvironmentVariable('Path', $updated, 'User')
         }
     }
 
     try { $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() }
-    catch { $arch = $env:PROCESSOR_ARCHITECTURE }
+    catch {
+        $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+    }
     if ($env:OS -ne 'Windows_NT' -or $arch -notin 'AMD64','X64','x86_64') {
         throw "Unsupported architecture $arch. Use Windows x64 or build from source with Go 1.27.2."
     }
     $previousTls = [Net.ServicePointManager]::SecurityProtocol
     $tempDir = $null
     try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        # Zero delegates protocol selection to the OS. Keep that policy intact.
+        if ([int]$previousTls -ne 0) {
+            [Net.ServicePointManager]::SecurityProtocol = $previousTls -bor [Net.SecurityProtocolType]::Tls12
+        }
         $tag = $Version
         if (!$tag) {
             try { $latest = Get-ReleaseFile "$base/latest" }
@@ -113,7 +127,8 @@ param(
         Write-Output 'Windows includes the pure-Go client and creator egress (hbx daemon, hbx create, hbx snapshot). Run node and control commands on Linux or macOS.'
         if (!$NoModifyPath -and $env:HBX_NO_MODIFY_PATH -ne '1') {
             Add-UserPath $dir
-            Write-Output 'Open a new terminal and run hbx help.'
+            $env:Path = Get-UpdatedPath $env:Path $dir
+            Write-Output 'Run hbx help now in this session or in a new terminal.'
         } else {
             Write-Output "PATH unchanged. Run $targetExe help."
         }

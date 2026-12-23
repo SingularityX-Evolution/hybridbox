@@ -47,13 +47,13 @@ On Apple silicon macOS or Linux (x86-64 or arm64), install the full CLI in `~/.l
 curl -fsSL https://hybridbox.singularity-x.ai/install.sh | sh
 ```
 
-On Windows x64, run this in PowerShell and open a new terminal. The pure-Go client includes creator egress. Node and control commands require Linux or macOS.
+On Windows x64, run this in PowerShell. The default location is `%LOCALAPPDATA%\Hybridbox\bin\hbx.exe`. You can run `hbx help` in the same session. The pure-Go client includes creator egress. Node and control commands require Linux or macOS.
 
 ```powershell
 irm https://hybridbox.singularity-x.ai/install.ps1 | iex
 ```
 
-Both scripts resolve the latest tag from [GitHub Releases](https://github.com/SingularityX-Evolution/hybridbox/releases), check the binary against that tag’s `SHA256SUMS` before installation, then run `hbx version`. Set `HBX_VERSION` to a published tag to pin a release. For the source examples below, replace `bin/hbx` with `hbx` if using the installed CLI.
+Both scripts resolve the latest tag from [GitHub Releases](https://github.com/SingularityX-Evolution/hybridbox/releases), check the binary against that tag’s `SHA256SUMS` before installation, then run `hbx version`. Set `HBX_VERSION` to pin a published tag or `HBX_INSTALL_DIR` to choose the installation directory. For the source examples below, replace `bin/hbx` with `hbx` if using the installed CLI.
 
 ## Build
 

@@ -12,7 +12,7 @@ cleanup() {
 }
 
 fetch() {
-    curl -q -g --proto "$protocols" --proto-redir '=https' \
+    curl -q -g --tlsv1.2 --proto "$protocols" --proto-redir '=https' \
         --connect-timeout 15 --max-time 300 "$@"
 }
 

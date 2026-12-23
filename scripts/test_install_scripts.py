@@ -86,6 +86,7 @@ class Installer(unittest.TestCase):
 
     def test_syntax_and_help(self):
         self.invoke("/bin/sh", "-n", SH)
+        self.assertIn("--tlsv1.2", SH.read_text())
         self.assertIn("--version", self.shell("--help"))
         self.assertFalse(self.server.calls)
 
@@ -134,6 +135,8 @@ class Installer(unittest.TestCase):
         self.assertIn("Install sha256sum or shasum", self.shell(ok=False))
         self.assertFalse(self.server.calls)
         if shutil.which("shasum"):
+            if shutil.which("perl"):
+                (self.home / "perl").symlink_to(shutil.which("perl"))
             (self.home / "shasum").symlink_to(shutil.which("shasum"))
             self.assertIn("mock version", self.shell())
 
@@ -177,7 +180,8 @@ class Installer(unittest.TestCase):
     def test_windows_contract(self):
         source = PS.read_text(encoding="ascii")
         for token in ("$ErrorActionPreference = 'Stop'", "[Net.SecurityProtocolType]::Tls12",
-                      "RuntimeInformation]::OSArchitecture", "$env:PROCESSOR_ARCHITECTURE",
+                      "RuntimeInformation]::OSArchitecture", "$env:PROCESSOR_ARCHITEW6432", "$env:PROCESSOR_ARCHITECTURE",
+                      "[int]$previousTls -ne 0", "$previousTls -bor [Net.SecurityProtocolType]::Tls12",
                       "HBX_RELEASE_BASE_URL", "HBX_VERSION", "HBX_INSTALL_DIR", "HBX_NO_MODIFY_PATH",
                       "127\\.0\\.0\\.1|localhost", "https://", "AllowAutoRedirect = $false",
                       '"$base/latest"', '"$base/download/$tag"', WINDOWS, "SHA256SUMS",
@@ -191,11 +195,39 @@ class Installer(unittest.TestCase):
         self.assertRegex(source, r"SetEnvironmentVariable\('Path', .*?, 'User'\)")
         self.assertNotRegex(source.lower(), r"runas|requires -runasadministrator|'machine'|setx ")
 
+    def test_windows_path_contract(self):
+        source = PS.read_text(encoding="ascii")
+        expandable = source.split("if ($expandable) {")[-1].split("} else {", 1)[0]
+        write = expandable.index("[Microsoft.Win32.Registry]::SetValue")
+        notify = expandable.index("try { [Environment]::SetEnvironmentVariable('HBX_PATH_REFRESH', '1', 'User')")
+        cleanup = expandable.index("finally { [Environment]::SetEnvironmentVariable('HBX_PATH_REFRESH', $null, 'User')")
+        self.assertLess(write, notify)
+        self.assertLess(notify, cleanup)
+        guard = "if (!$NoModifyPath -and $env:HBX_NO_MODIFY_PATH -ne '1') {"
+        enabled = source.split(guard, 1)[1].split("} else {", 1)[0]
+        for update in ("Add-UserPath $dir", "$env:Path = Get-UpdatedPath $env:Path $dir"):
+            self.assertIn(update, enabled)
+            self.assertEqual(source.count(update), 1)
+        self.assertIn("Get-UpdatedPath $current $Directory", source)
+        self.assertIn("if ($Current -and !$Current.EndsWith(';'))", source)
+        self.assertNotIn("add-type", source.lower())
+
     @unittest.skipUnless(PWSH, "pwsh unavailable")
     def test_powershell(self):
         self.env["INSTALLER"] = str(PS)
         command = [PWSH, "-NoProfile", "-NonInteractive", "-Command"]
         self.invoke(*command, "[void][scriptblock]::Create([IO.File]::ReadAllText($env:INSTALLER))")
+        # Exercise path joining without writing the host user's registry.
+        source = PS.read_text()
+        helper = source[source.index("function Get-UpdatedPath"):source.index("function Add-UserPath")]
+        paths = self.invoke(*command, helper + r"""
+            Get-UpdatedPath '' 'C:\bin'
+            Get-UpdatedPath 'D:\Other;' 'C:\bin'
+            Get-UpdatedPath 'D:\Other' 'C:\bin'
+            Get-UpdatedPath 'D:\Other;"c:/BIN/"' 'C:\bin'
+        """)
+        self.assertEqual(paths.splitlines(), [r"C:\bin", r"D:\Other;C:\bin", r"D:\Other;C:\bin",
+                                              r'D:\Other;"c:/BIN/"'])
         if os.name != "nt" or platform.machine().lower() not in ("amd64", "x86_64"):
             self.assertIn("Unsupported architecture", self.invoke(*command, "& $env:INSTALLER", ok=False))
             # Exercise the wire protocol on non-x64 hosts using a fixture copy.
@@ -225,5 +257,11 @@ class Installer(unittest.TestCase):
                      r"-Algorithm $Algorithm -LiteralPath $LiteralPath }; ")
         self.server.sums = SUMS.replace(DIGEST, hashlib.sha256(self.server.client).hexdigest())
         for invocation in ("Get-Content -Raw $env:INSTALLER | iex", "& $env:INSTALLER -Version v0.1.0 -NoModifyPath"):
-            self.assertIn("Installed hbx", self.invoke(*command, setup + invocation))
+            if "-NoModifyPath" in invocation:
+                self.env.pop("HBX_NO_MODIFY_PATH")
+            script = (setup + "$before = $env:Path; " + invocation +
+                      "; if ($env:Path -cne $before) { throw 'Changed session PATH' }")
+            output = self.invoke(*command, script)
+            self.assertIn("Installed hbx", output)
+            self.assertIn("PATH unchanged", output)
             self.assertEqual((self.directory / "hbx.exe").read_bytes(), self.server.client)

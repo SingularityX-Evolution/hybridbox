@@ -11,13 +11,13 @@ Apple 芯片 Mac 和 Linux（x86-64 或 arm64）可直接安装完整版。默�
 curl -fsSL https://hybridbox.singularity-x.ai/install.sh | sh
 ```
 
-Windows x64 请在 PowerShell 中运行以下命令，安装后重新打开终端。
+Windows x64 请在 PowerShell 中运行以下命令。默认安装到 `%LOCALAPPDATA%\Hybridbox\bin\hbx.exe`，安装后可在当前窗口直接运行 `hbx help`。
 
 ```powershell
 irm https://hybridbox.singularity-x.ai/install.ps1 | iex
 ```
 
-脚本从 [GitHub Releases](https://github.com/SingularityX-Evolution/hybridbox/releases) 获取最新版本号，安装前用同一版本的 `SHA256SUMS` 校验下载文件，安装后运行 `hbx version`。如需指定版本，请先将环境变量 `HBX_VERSION` 设为已发布的标签。
+脚本从 [GitHub Releases](https://github.com/SingularityX-Evolution/hybridbox/releases) 获取最新版本号，安装前用同一版本的 `SHA256SUMS` 校验下载文件，安装后运行 `hbx version`。安装前可设置环境变量 `HBX_VERSION` 指定已发布的标签，或设置 `HBX_INSTALL_DIR` 自定义安装目录。
 
 下文示例从仓库根目录运行。使用上述安装方式时，请将 `bin/hbx` 换成 `hbx`。全局 `--config` 与 `--json` 放在子命令之前；子命令参数可放在实例名称之后。运行 `bin/hbx --help` 查看当前构建提供的命令。
 
