@@ -26,7 +26,7 @@ import (
 
 const maxReleaseBytes int64 = 8 << 30
 
-var artifactFiles = map[string]string{"sbx": "sbx", "lima": "lima.tar.gz", "guest-helper": "sbx-guest-helper-linux-arm64", "juicefs": "juicefs-1.3.1-linux-arm64.tar.gz", "image": "image.img"}
+var artifactFiles = map[string]string{"hbx": "hbx", "lima": "lima.tar.gz", "guest-helper": "sbx-guest-helper-linux-arm64", "juicefs": "juicefs-1.3.1-linux-arm64.tar.gz", "image": "image.img"}
 
 func HTTPSOrigin(raw string) (string, error) {
 	u, e := url.Parse(raw)
@@ -241,7 +241,7 @@ func download(ctx context.Context, c *http.Client, a Artifact, dest string, minF
 		return fmt.Errorf("%s failed size or SHA256 verification", a.Name)
 	}
 	mode := os.FileMode(0600)
-	if a.Name == "sbx" || a.Name == "guest-helper" {
+	if a.Name == "hbx" || a.Name == "guest-helper" {
 		mode = 0700
 	}
 	if e = os.Chmod(f.Name(), mode); e != nil {

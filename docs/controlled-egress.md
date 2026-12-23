@@ -28,7 +28,7 @@ Agent 配置 `/etc/profile.d/sbx-egress.sh`、`/etc/environment` 中的六个代
 
 ## 节点策略
 
-使用 `sbx agent --egress-policy /absolute/private/egress-policy.json` 启用。文件须为 0600 普通文件，例如：
+使用 `hbx agent --egress-policy /absolute/private/egress-policy.json` 启用。文件须为 0600 普通文件，例如：
 
 ```json
 {

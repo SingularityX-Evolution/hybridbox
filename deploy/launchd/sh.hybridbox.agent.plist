@@ -3,7 +3,7 @@
 <plist version="1.0"><dict>
   <key>Label</key><string>sh.hybridbox.agent</string>
   <key>ProgramArguments</key><array>
-    <string>/ABS/PATH/releases/current/sbx</string>
+    <string>/ABS/PATH/releases/current/hbx</string>
     <string>agent</string>
     <string>--config</string><string>/ABS/PATH/node/node.json</string>
     <string>--helper</string><string>/ABS/PATH/releases/current/sbx-guest-helper-linux-arm64</string>

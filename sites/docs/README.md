@@ -26,7 +26,7 @@ npm start
 - `reference.mdx` 说明功能边界及验证方法。
 - [Web 控制台](../../docs/web-console.md) 介绍本地开发流程。
 
-更新 API 文档前检查 `internal/control` handler、`internal/protocol` 类型与权限测试。更新 CLI 例子前检查 `cmd/sbx`。不生成假 SDK、假 OpenAPI、假快照路由或未验证成功结果。
+更新 API 文档前检查 `internal/control` handler、`internal/protocol` 类型与权限测试。更新 CLI 例子前检查 `cmd/hbx`。不生成假 SDK、假 OpenAPI、假快照路由或未验证成功结果。
 
 ## 设计和验证
 

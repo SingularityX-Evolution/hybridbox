@@ -17,8 +17,8 @@ Validates:
      recomputed SHA-256, non-empty event list, unique non-conflicting event
      slots, causal sequence ordering (create < restore < tree/probe < delete < 404),
      swapped host IDs, and exact matched-event accounting
-  4. 4-platform hbx transitive dependency purity recomputed directly from raw
-     `go list -mod=readonly -deps ./cmd/hbx` outputs collected strictly on a
+  4. Client dependency graphs from `go list -deps` (hbx_client_only on Linux
+     and macOS, default on Windows). Check release hashes separately on a
      real clean Git checkout (`source_kind == "git"`), bound to HEAD before and
      after collection, structured argv, and on-disk binary SHA-256 verification.
 """
@@ -55,6 +55,7 @@ HBX_MODULE = "github.com/SingularityX-Evolution/hybridbox"
 HBX_REQUIRED_PACKAGES = (
     f"{HBX_MODULE}/cmd/hbx",
     f"{HBX_MODULE}/internal/client",
+    f"{HBX_MODULE}/internal/egress",
     f"{HBX_MODULE}/internal/transport",
     f"{HBX_MODULE}/internal/protocol",
 )
@@ -70,6 +71,7 @@ HBX_FORBIDDEN_INTERNAL = (
     "snapshot",
     "warmpool",
 )
+HBX_FORBIDDEN_EXTERNAL = ("modernc.org/sqlite", "github.com/jackc/pgx", "github.com/firecracker-microvm/firecracker-go-sdk")
 EXPECTED_HBX_TARGETS = (
     ("darwin", "arm64", "darwin-arm64/hbx"),
     ("linux", "arm64", "linux-arm64/hbx"),
@@ -177,7 +179,7 @@ def parse_strict_cli_argv(
     expected_positionals: int,
     positional_kinds: tuple[str, ...] | None = None,
 ) -> tuple[list[str], dict[str, Any], list[str]]:
-    """Strictly parse hbx/sbx argv matching cmd/hbx/main.go, operations.go & protocol.Sandbox.Validate."""
+    """Strictly parse hbx argv matching cmd/hbx/main.go, operations.go & protocol.Sandbox.Validate."""
     errors: list[str] = []
     if not isinstance(argv, list) or len(argv) < 1 + len(command_tokens):
         return [], {}, [f"invalid CLI argv length: {argv!r}"]
@@ -185,7 +187,7 @@ def parse_strict_cli_argv(
         return [], {}, [f"CLI argv contains empty or non-string token: {argv!r}"]
 
     prog = pathlib.Path(argv[0]).name
-    if prog not in ("hbx", "hbx.exe", "sbx"):
+    if prog not in ("hbx", "hbx.exe"):
         return [], {}, [f"unexpected CLI binary {argv[0]!r}"]
 
     idx = 1
@@ -307,8 +309,13 @@ def parse_strict_cli_argv(
     return positionals, flags, errors
 
 
+def client_list_args(goos: str) -> list[str]:
+    tags = [] if goos == "windows" else ["-tags", "hbx_client_only"]
+    return ["list", "-mod=readonly", *tags, "-deps", "./cmd/hbx"]
+
+
 def recompute_hbx_dep_purity(deps_output: list[str]) -> tuple[list[str], list[str]]:
-    """Recompute scripts/build.sh:62-95 hbx dependency purity directly from go list -deps output."""
+    """Recompute client dependency purity directly from go list -deps output."""
     if not isinstance(deps_output, list) or not all(isinstance(line, str) for line in deps_output):
         return list(HBX_REQUIRED_PACKAGES), ["invalid_deps_output"]
 
@@ -326,6 +333,9 @@ def recompute_hbx_dep_purity(deps_output: list[str]) -> tuple[list[str], list[st
         for pkg in HBX_FORBIDDEN_INTERNAL
         if f"{HBX_MODULE}/internal/{pkg}" in roots
     ]
+    for module in HBX_FORBIDDEN_EXTERNAL:
+        if any(dep == module or dep.startswith(module + "/") for dep in dep_set):
+            violations.append(module)
     return missing_required, violations
 
 
@@ -366,7 +376,7 @@ def collect_hbx_purity_receipt(
     expected_commit: str,
     go_bin: str = "scripts/go",
 ) -> dict[str, Any]:
-    """Execute 4-target `go list -mod=readonly -deps ./cmd/hbx` bound to a clean Git checkout.
+    """Execute four client-only dependency checks bound to a clean Git checkout.
 
     Intended to be invoked on a dedicated build host in a real clean Git
     checkout to produce a verifiable hbx_purity_receipt without modifying
@@ -385,7 +395,7 @@ def collect_hbx_purity_receipt(
     targets: list[dict[str, Any]] = []
     for goos, goarch, artifact_rel in EXPECTED_HBX_TARGETS:
         env = dict(os.environ, GOOS=goos, GOARCH=goarch, CGO_ENABLED="0", GOFLAGS="-mod=readonly")
-        argv = [go_exec, "list", "-mod=readonly", "-deps", "./cmd/hbx"]
+        argv = [go_exec, *client_list_args(goos)]
         proc = subprocess.run(
             argv,
             cwd=repo_root,
@@ -1683,6 +1693,11 @@ def validate_hbx_four_platform_purity(
             if go_file.name.endswith("_test.go"):
                 continue
             text = go_file.read_text(encoding="utf-8")
+            if text.startswith("//go:build !windows && !hbx_client_only\n"):
+                continue
+            for module in HBX_FORBIDDEN_EXTERNAL:
+                if f'"{module}"' in text or f'"{module}/' in text:
+                    errors.append(f"{go_file.name} imports forbidden {module}")
             for match in import_pattern.finditer(text):
                 pkg = match.group(1)
                 if pkg in HBX_FORBIDDEN_INTERNAL:
@@ -1804,10 +1819,10 @@ def validate_hbx_four_platform_purity(
                         or len(argv) < 5
                         or not all(isinstance(a, str) and a for a in argv)
                         or pathlib.Path(argv[0]).name != "go"
-                        or argv[1:] != ["list", "-mod=readonly", "-deps", "./cmd/hbx"]
+                        or argv[1:] != client_list_args(exp_os)
                     ):
                         errors.append(
-                            f"target {tkey} argv must be [<go>, 'list', '-mod=readonly', '-deps', './cmd/hbx'], got {argv!r}"
+                            f"target {tkey} argv must run go {client_list_args(exp_os)!r}, got {argv!r}"
                         )
                     if not is_strict_int(trec.get("exit_code")) or trec["exit_code"] != 0:
                         errors.append(f"target {tkey} dependency check exit_code != 0")
@@ -1830,7 +1845,7 @@ def validate_hbx_four_platform_purity(
 
     return {
         "id": "hbx_four_platform_purity",
-        "title": "4-platform hbx pure-client recomputed transitive dependency & artifact boundary",
+        "title": "Four client dependency graphs and release artifact checksums",
         "status": "passed" if not errors else "failed",
         "manifest_checked": manifest_checked,
         "binaries_hashed": binaries_hashed,

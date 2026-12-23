@@ -82,32 +82,19 @@ func TestVersionFlag(t *testing.T) {
 	}
 }
 
-func TestHelpListsClientCommandsOnly(t *testing.T) {
-	var out bytes.Buffer
-	if err := run(context.Background(), []string{"help"}, strings.NewReader(""), &out, &out); err != nil {
-		t.Fatal(err)
+func TestHelpListsClientCommands(t *testing.T) {
+	var out, stderr bytes.Buffer
+	if err := run(context.Background(), []string{"--help"}, strings.NewReader(""), &out, &stderr); err != nil || stderr.Len() != 0 {
+		t.Fatalf("help: %v, stderr %q", err, stderr.String())
 	}
-	for _, want := range []string{"version", "daemon", "usage", "metering", "login", "nodes | list", "catalog", "operations", "create NAME", "--cpu N", "--memory MIB", "--disk GIB", "start|stop|force-stop|delete", "resize NAME", "members", "share list", "share set", "share revoke", "revoke --kind", "remote templates|list|get|create|start|stop|suspend|resume|delete|operations|exec", "exec NAME -- ARGV", "connect NAME SERVICE", "terminal NAME"} {
+	for _, want := range []string{"Developer / Sandbox", "Creator Egress", "version", "daemon", "usage", "metering", "login", "nodes | list", "catalog", "operations", "create NAME", "--cpu N", "--memory MIB", "--disk GIB", "start|stop|force-stop|delete", "resize NAME", "members", "share list", "share set", "share revoke", "revoke --kind", "remote templates|list|get|create|start|stop|suspend|resume|delete|operations|exec", "exec NAME -- ARGV", "connect NAME SERVICE", "terminal NAME"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("help is missing %q", want)
 		}
 	}
-	for _, server := range []string{"control serve", "dev-idp serve", "node join", "node enrollment"} {
-		if strings.Contains(out.String(), server) {
-			t.Errorf("help advertises server command %q", server)
-		}
-	}
 }
 
-func TestServerAndNodeCommandsAreRejectedExplicitly(t *testing.T) {
-	for _, command := range []string{"control", "dev-idp", "node", "agent", "doctor"} {
-		var out bytes.Buffer
-		err := run(context.Background(), []string{command, "serve"}, strings.NewReader(""), &out, &out)
-		ex, ok := err.(*exitError)
-		if !ok || ex.code != 2 || !strings.Contains(ex.message, "use sbx") {
-			t.Errorf("%s: expected structured exit 2, got %v", command, err)
-		}
-	}
+func TestUnknownCommand(t *testing.T) {
 	var out bytes.Buffer
 	if err := run(context.Background(), []string{"bogus"}, strings.NewReader(""), &out, &out); err == nil || !strings.Contains(err.Error(), "hbx help") {
 		t.Fatalf("unknown command not reported: %v", err)
@@ -253,8 +240,11 @@ func TestConnectAndExecRejectUnsafeInputBeforeNetwork(t *testing.T) {
 
 // forbiddenClientDeps are server, node-host and POSIX-only packages that the
 // lightweight client must never link on any platform. scripts/build.sh
-// enforces the same list before building each hbx artifact.
+// checks the same boundary before packaging each target.
 var forbiddenClientDeps = []string{
+	"modernc.org/sqlite",
+	"github.com/jackc/pgx",
+	"github.com/firecracker-microvm/firecracker-go-sdk",
 	"github.com/SingularityX-Evolution/hybridbox/internal/snapshot",
 	"github.com/SingularityX-Evolution/hybridbox/internal/warmpool",
 	"github.com/SingularityX-Evolution/hybridbox/internal/guest",
@@ -280,7 +270,12 @@ func TestDependencyPurity(t *testing.T) {
 		t.Run(target.goos+"_"+target.goarch, func(t *testing.T) {
 			// No -e: any package or module resolution error fails the gate
 			// instead of producing a silently truncated dependency list.
-			cmd := exec.Command(goTool, "list", "-mod=readonly", "-deps", "-f", "{{.ImportPath}}", ".")
+			args := []string{"list", "-mod=readonly"}
+			if target.goos != "windows" {
+				args = append(args, "-tags", "hbx_client_only")
+			}
+			cmd := exec.Command(goTool, append(args, "-deps", "./cmd/hbx")...)
+			cmd.Dir = filepath.Join("..", "..")
 			cmd.Env = append(os.Environ(), "GOOS="+target.goos, "GOARCH="+target.goarch, "CGO_ENABLED=0")
 			var stderr bytes.Buffer
 			cmd.Stderr = &stderr
@@ -294,7 +289,7 @@ func TestDependencyPurity(t *testing.T) {
 					deps[line] = true
 				}
 			}
-			for _, required := range []string{"github.com/SingularityX-Evolution/hybridbox/cmd/hbx", "github.com/SingularityX-Evolution/hybridbox/internal/client", "github.com/SingularityX-Evolution/hybridbox/internal/transport", "github.com/SingularityX-Evolution/hybridbox/internal/protocol", "runtime"} {
+			for _, required := range []string{"github.com/SingularityX-Evolution/hybridbox/cmd/hbx", "github.com/SingularityX-Evolution/hybridbox/internal/egress", "github.com/SingularityX-Evolution/hybridbox/internal/client", "github.com/SingularityX-Evolution/hybridbox/internal/transport", "github.com/SingularityX-Evolution/hybridbox/internal/protocol", "runtime"} {
 				if !deps[required] {
 					t.Fatalf("dependency listing incomplete: missing %s", required)
 				}

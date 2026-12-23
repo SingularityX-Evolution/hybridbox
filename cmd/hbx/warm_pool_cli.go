@@ -1,3 +1,5 @@
+//go:build !windows && !hbx_client_only
+
 package main
 
 import (
@@ -9,10 +11,8 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
-func init() { warmPoolNodeCommand = warmStatus }
-
 func warmStatus(a *app, ctx context.Context, args []string) error {
-	const usage = "usage: sbx node warm-pool status [--node ID] [--json]"
+	const usage = "usage: hbx node warm-pool status [--node ID] [--json]"
 	if len(args) == 1 && (args[0] == "help" || args[0] == "-h" || args[0] == "--help") {
 		_, err := fmt.Fprintln(a.out, usage)
 		return err

@@ -6,7 +6,7 @@
 
 使用 `launchd/*.plist`，把所有 `/ABS/...`、OIDC issuer、项目、成员 subject 和证书 DNS 名换成真实配置。路径必须为绝对路径，launchd 不展开 `~`。先准备仅当前用户可读的状态目录、日志目录、已登记的 `node.json` 和环境白名单。运行目录使用足够短的路径，例如用户专用的 `/private/tmp/sbx-<uid>/vz`，避免 Unix socket 路径超长；若放在临时目录，需要另外制定重启后的持久化安排。
 
-将 `bin/darwin-arm64/sbx` 和 `bin/linux-arm64/sbx-guest-helper` 放入同一个版本目录，后者命名为模板使用的 `sbx-guest-helper-linux-arm64`。`--juicefs` 指向固定版本的官方 Linux ARM64 **tar.gz 归档**，Agent 验证归档摘要和 ELF 架构后交付 guest 安装；此参数不能传解压的二进制。Lima 固定 2.2.1，模板 PATH 只用于找到已存在的 limactl，不安装或升级 Homebrew。
+将 `bin/darwin-arm64/hbx` 和 `bin/linux-arm64/sbx-guest-helper` 放入同一个版本目录，后者命名为模板使用的 `sbx-guest-helper-linux-arm64`。`--juicefs` 指向固定版本的官方 Linux ARM64 **tar.gz 归档**，Agent 验证归档摘要和 ELF 架构后交付 guest 安装；此参数不能传解压的二进制。Lima 固定 2.2.1，模板 PATH 只用于找到已存在的 limactl，不安装或升级 Homebrew。
 
 检查修改后的文件：
 
@@ -19,7 +19,7 @@ plutil -lint /absolute/path/sh.hybridbox.agent.plist
 
 ## Linux systemd
 
-准备独立的 `sbx-control`、`sbx-agent` 和 VMM 服务用户。版本目录建议为 `/opt/hybridbox/releases/<release>`，`current` 指向已验签/校验的版本。模板假定目标平台的四个二进制使用原名称放在版本目录。JuiceFS、Firecracker 和 jailer 的固定版本及镜像配方见 [images/README.md](../images/README.md)。
+准备独立的 `sbx-control`、`sbx-agent` 和 VMM 服务用户。版本目录建议为 `/opt/hybridbox/releases/<release>`，`current` 指向已验签/校验的版本。控制面和节点服务都使用版本目录中的完整版 `hbx`。请保留既有服务账号和状态目录。JuiceFS、Firecracker 和 jailer 的固定版本及镜像配方见 [images/README.md](../images/README.md)。
 
 控制面：
 
@@ -36,7 +36,7 @@ plutil -lint /absolute/path/sh.hybridbox.agent.plist
 - 初始创建独立的 `/var/lib/hybridbox/firecracker` 和 `/var/lib/hybridbox/images`。仅允许 helper 管理自己的实例、磁盘、namespace、TAP 和 nftables 表。
 - `sbx-host-helper.sudoers.example` 仅允许无参数调用固定 helper；通过 JSON stdin 请求固定生命周期动作。管理员安装前运行 `visudo -cf` 验证，勿授权通用 shell、ip、nft、jailer 或任意 helper 参数。
 
-Agent 模板使用 `KillMode=process`，使服务重启不会杀死仍在运行的 microVM。这个设置刻意让 VM 生命周期独立于 Agent 服务；因此退出/禁用 Agent 之后仍可能有 VM 使用资源。退役前通过 `sbx stop ... --wait` 停止所有已登记实例，再关闭 Agent 并核对实际 VMM。普通 systemd 服务不宜照搬这个设置。[systemd KillMode 文档](https://www.freedesktop.org/software/systemd/man/latest/systemd.kill.html)
+Agent 模板使用 `KillMode=process`，使服务重启不会杀死仍在运行的 microVM。这个设置刻意让 VM 生命周期独立于 Agent 服务；因此退出/禁用 Agent 之后仍可能有 VM 使用资源。退役前通过 `hbx stop ... --wait` 停止所有已登记实例，再关闭 Agent 并核对实际 VMM。普通 systemd 服务不宜照搬这个设置。[systemd KillMode 文档](https://www.freedesktop.org/software/systemd/man/latest/systemd.kill.html)
 
 Agent 不能设置 `NoNewPrivileges=true`、`PrivateUsers=true` 或随意加入 mount namespace 隔离，否则会阻止限定 sudo helper 或破坏持久 netns。guest 外的网络策略由 root helper 在每个 VM 的独立 network namespace 中实现，不依赖 Agent 服务沙箱。安装模板之后应在目标 Linux 上执行 `systemd-analyze verify`，再按当地服务管理流程加载；本仓库不会自动执行这些步骤。
 

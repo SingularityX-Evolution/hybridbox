@@ -3,7 +3,7 @@
 <plist version="1.0"><dict>
   <key>Label</key><string>sh.hybridbox.control</string>
   <key>ProgramArguments</key><array>
-    <string>/ABS/PATH/releases/current/sbx</string>
+    <string>/ABS/PATH/releases/current/hbx</string>
     <string>control</string><string>serve</string>
     <string>--state</string><string>/ABS/PATH/control</string>
     <string>--listen</string><string>127.0.0.1:8443</string>

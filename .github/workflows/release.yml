@@ -43,7 +43,7 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Build 15 release binaries and check 4-platform hbx purity
+      - name: Build 12 release binaries and check four-platform hbx client purity
         env:
           SBX_BUILD_MIN_FREE_GB: '4'
         run: ./scripts/build.sh
@@ -62,16 +62,13 @@ jobs:
 
           expected_binaries = [
               "darwin-arm64/hbx",
-              "darwin-arm64/sbx",
               "darwin-arm64/sbx-relay",
               "darwin-arm64/sbx-runtime-smoke",
               "linux-amd64/hbx",
-              "linux-amd64/sbx",
               "linux-amd64/sbx-guest-helper",
               "linux-amd64/sbx-host-helper",
               "linux-amd64/sbx-relay",
               "linux-arm64/hbx",
-              "linux-arm64/sbx",
               "linux-arm64/sbx-guest-helper",
               "linux-arm64/sbx-host-helper",
               "linux-arm64/sbx-relay",
@@ -79,7 +76,7 @@ jobs:
           ]
           missing = [name for name in expected_binaries if name not in files]
           extra = [name for name in files if name not in expected_binaries]
-          if missing or extra or len(files) != 15:
+          if missing or extra or len(files) != len(expected_binaries):
               raise SystemExit(
                   f"release artifact mismatch: count={len(files)}, missing={missing}, extra={extra}"
               )
@@ -167,8 +164,8 @@ jobs:
               for p in sorted(stage.iterdir())
               if p.is_file()
           }
-          if len(expected) != 17:
-              raise SystemExit(f"expected 17 local staged assets, found {len(expected)}")
+          if len(expected) != 14:
+              raise SystemExit(f"expected 14 local staged assets, found {len(expected)}")
 
           proc = subprocess.run(
               ["gh", "release", "view", tag, "--json", "assets"],
@@ -211,4 +208,4 @@ jobs:
               if digest_mismatches:
                   raise SystemExit(f"remote asset SHA-256 mismatch: {digest_mismatches}")
               subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=dl_dir, check=True)
-          print(f"verified exact 17-asset set and SHA-256 digests on remote release {tag}")
+          print(f"verified exact 14-asset set and SHA-256 digests on remote release {tag}")

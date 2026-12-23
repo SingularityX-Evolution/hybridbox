@@ -1,13 +1,5 @@
-// Command hbx is the Hybridbox lightweight client CLI.
-//
-// hbx is a pure client: it talks to an existing control plane over pinned TLS
-// and to sandboxes over the authorized tailcat transport. It links no
-// control-plane, node-agent, onboarding, runtime, host-storage, web-SSO,
-// remote-provider or development-IdP packages on any platform, so it
-// cross-compiles for Windows (CGO_ENABLED=0) alongside darwin and linux.
-//
-// TestDependencyPurity and scripts/build.sh also exclude internal/guest on every target.
-// Server and node commands remain in cmd/sbx.
+// Command hbx manages Hybridbox sandboxes. Windows and hbx_client_only
+// builds exclude the control plane, compute nodes and host administration.
 package main
 
 import (
@@ -33,8 +25,7 @@ import (
 // version is stamped by scripts/build.sh via -ldflags "-X main.version=...".
 var version = "dev"
 
-// defaultConfig keeps the configuration format and location shared with sbx,
-// so an existing `sbx login` remains usable from hbx and vice versa.
+// Keep existing logins and private state usable across upgrades.
 const defaultConfig = ".sbx/client.json"
 
 type exitError struct {
@@ -77,9 +68,10 @@ func run(ctx context.Context, args []string, in io.Reader, out, errout io.Writer
 	}
 	fs := flag.NewFlagSet("hbx", flag.ContinueOnError)
 	fs.SetOutput(errout)
+	fs.Usage = func() {} // Print grouped help once on stdout below.
 	fs.StringVar(&a.config, "config", a.config, "private client configuration (env HBX_CONFIG)")
 	fs.BoolVar(&a.json, "json", false, "machine-readable JSON output")
-	showVersion := fs.Bool("version", false, "print client version and exit")
+	showVersion := fs.Bool("version", false, "print version and exit")
 	if e := fs.Parse(args); e != nil {
 		if errors.Is(e, flag.ErrHelp) {
 			return a.usage()
@@ -102,9 +94,14 @@ func run(ctx context.Context, args []string, in io.Reader, out, errout io.Writer
 	case "version":
 		return a.version(args[1:])
 	case "daemon":
-		return daemonCommand(&a, ctx, args[1:])
-	case "usage", "metering":
-		return meteringCommand(&a, ctx, args[1:])
+		return runDaemon(&a, ctx, args[1:])
+	case "metering":
+		if len(args) > 1 && args[1] == "adjust" {
+			return a.hostCommand(ctx, "metering adjust", args[2:])
+		}
+		fallthrough
+	case "usage":
+		return runMeteringCommand(&a, ctx, args[1:])
 	case "login":
 		return a.login(ctx, args[1:])
 	case "remote":
@@ -114,7 +111,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errout io.Writer
 	case "nodes", "list", "operations", "catalog":
 		return a.list(ctx, args[0], args[1:])
 	case "snapshot":
-		return snapshotCommand(&a, ctx, args[1:])
+		return runSnapshotCommand(&a, ctx, args[1:])
 	case "create":
 		return a.create(ctx, args[1:])
 	case "start", "stop", "force-stop", "delete", "resize":
@@ -127,10 +124,8 @@ func run(ctx context.Context, args []string, in io.Reader, out, errout io.Writer
 		return a.terminal(ctx, args[1:])
 	case "revoke":
 		return a.revoke(ctx, args[1:])
-	case "control", "dev-idp", "node", "agent", "doctor":
-		// Server and node-host commands are intentionally absent from the
-		// lightweight client; say so explicitly instead of "unknown command".
-		return &exitError{code: 2, message: fmt.Sprintf("hbx is the lightweight client; %q is a server/node command, use sbx on a supported host", args[0])}
+	case "control", "dev-idp", "node", "agent", "doctor", "tenant":
+		return a.hostCommand(ctx, args[0], args[1:])
 	default:
 		return fmt.Errorf("unknown command %q; run hbx help", args[0])
 	}
@@ -138,15 +133,15 @@ func run(ctx context.Context, args []string, in io.Reader, out, errout io.Writer
 
 func (a *app) usage() error {
 	_, e := fmt.Fprintln(a.out, `hbx [--config .sbx/client.json] [--json] COMMAND | hbx --version
-Hybridbox lightweight client (darwin, linux and windows).
-  daemon                    Creator egress (optional)
-  usage | metering          Read resource usage (optional)
-  version                   Print client version, platform and build revision
+Global flags precede COMMAND. Command flags may follow positional names.
+
+Developer / Sandbox
+  version                   Print version, platform and build revision
   login                     Authorization code + PKCE login (--url --ca --issuer)
   nodes | list              List project nodes or authorized sandboxes
   catalog                   Read the authorized node, VM, operation and storage directory
   operations [ID] [--wait]  Inspect asynchronous results
-  snapshot                  Manage workspace snapshots (optional)
+  snapshot create|list|get|delete              Manage workspace snapshots
   create NAME               Create on --node with --runtime and --environment JSON [--from-snapshot ID]
                             [--cpu N] [--memory MIB] [--disk GIB] [--wait]
   start|stop|force-stop|delete NAME [--wait]
@@ -164,8 +159,10 @@ Hybridbox lightweight client (darwin, linux and windows).
   service add NAME SERVICE --port PORT | service list
   link create SOURCE TARGET SERVICE --port PORT | link list | link revoke ID
   storage add --file PROFILE.json | storage list
-Server and node commands (control, dev-idp, node, agent, doctor) live in sbx.
-Global flags precede COMMAND. Command flags may follow positional names.`)
+  usage | metering summary|ledger               Read resource usage
+
+Creator Egress
+  daemon --node ID --derp-map URL [--upstream-file PATH]`+hostHelp)
 	return e
 }
 

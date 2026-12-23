@@ -129,7 +129,7 @@ def run(args):
         execute(b, 'python3', '-c', launch)
         service = lab.cli('service', 'add', b, 'fixture-http', '--port', '8080')
         port = free_port()
-        lab.start('forward', [ROOT / 'bin/sbx', '--config', lab.path / 'alice.json', 'connect', b,
+        lab.start('forward', [ROOT / 'bin/hbx', '--config', lab.path / 'alice.json', 'connect', b,
                               'fixture-http', '--listen', f'127.0.0.1:{port}'])
         def http_read():
             with urllib.request.urlopen(f'http://127.0.0.1:{port}/', timeout=5) as response:
@@ -141,7 +141,7 @@ def run(args):
         eventually(lambda: execute(a, 'python3', '-c', read_link).strip() == 'hello-from-hybrid-b')
         event('double-vm-service-link', {'link': link['id']})
         stream = "import socket,pathlib; s=socket.create_connection(('127.0.0.1',18080),5); s.settimeout(20); s.sendall(b'GET /stream HTTP/1.0\\r\\n\\r\\n'); first=s.recv(1024); assert first; pathlib.Path('/workspace/stream-established').write_text('yes'); n=1\nwhile s.recv(1024): n+=1\nprint('existing-stream-closed')"
-        child = subprocess.Popen([str(ROOT / 'bin/sbx'), '--config', str(lab.path / 'alice.json'),
+        child = subprocess.Popen([str(ROOT / 'bin/hbx'), '--config', str(lab.path / 'alice.json'),
                                   'exec', a, '--', 'python3', '-c', stream], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             eventually(lambda: execute(a, 'cat', '/workspace/stream-established') == 'yes', timeout=12)
@@ -160,7 +160,7 @@ def run(args):
             listener.listen(8)
             listener.settimeout(2)
             host_port = listener.getsockname()[1]
-            with socket.create_connection(listener.getsockname(), timeout=2) as baseline:
+            with socket.create_connection(listener.getsockname(), timeout=2):
                 connection, _ = listener.accept()
                 connection.close()
             denied = "import socket\ntry:\n s=socket.create_connection(('192.168.5.2'," + str(host_port) + "),3); s.sendall(b'forbidden'); s.close(); raise RuntimeError('bypass available')\nexcept (TimeoutError,ConnectionError,OSError): pass\nprint('egress-denied')"
@@ -172,7 +172,7 @@ def run(args):
             else:
                 connection.close()
                 raise RuntimeError('Guest bypass reached the positively verified host listener')
-        event('guest-outside-proxy-egress-denied', 'Owned host loopback listener accepts host baseline; guest cannot reach it via Lima host gateway; no packet accepted')
+        event('guest-outside-proxy-egress-denied', 'The host loopback probe succeeded. The guest could not reach the listener through the Lima host gateway.')
         lab.stop('forward')
         for ident in (b, a):
             lab.cli('delete', ident, '--wait')

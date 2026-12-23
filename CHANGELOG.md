@@ -10,7 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - PostgreSQL is the only production control database. SQLite remains available for local development and tests. Removed the MySQL driver and translation layer. Unsupported database configurations fail at startup.
 - CI runs schema upgrades, portable transfers and control-plane lifecycle tests on PostgreSQL 17 with the race detector.
-- Both CLIs accept trailing `--json` on all snapshot subcommands.
+- The unified `hbx` CLI includes node and control-plane commands on Linux and macOS. Windows and `-tags hbx_client_only` builds keep only client and creator egress commands.
+- All builds accept trailing `--json` on all snapshot subcommands.
 
 ### Added
 
@@ -18,17 +19,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **M2 Frozen Contracts & Schema v3**:
   - Added protocol definitions for Type A workspace snapshots (`filetree-cdc-v1`, canonical `/workspace` tree digest, short-lived presigned transfer tickets, snapshot quotas) and CoW / Warm Pool buckets (`internal/protocol/snapshot.go`, `internal/protocol/warmpool.go`, `internal/protocol/m2_runtime.go`).
   - Added lossless Schema `v2 -> v3` migration across SQLite and PostgreSQL (`snapshots`, `snapshot_chunks`, `snapshot_chunk_refs`, `snapshot_quota_limits`) with portable backup/restore support.
-  - Added control-plane M2 hooks (`internal/control/m2_hooks.go`), node/agent M2 hooks (`--warm-pool-config`, `--cow-mode`), and `hbx` / `sbx` CLI entrypoints (`snapshot`, `create --from-snapshot`, `node warm-pool`).
+  - Added control-plane M2 hooks (`internal/control/m2_hooks.go`), node/agent M2 hooks (`--warm-pool-config`, `--cow-mode`), and `hbx` commands (`snapshot`, `create --from-snapshot`, `node warm-pool`).
 - **Developer & AI Agent Toolchain Base Image Template**:
   - Added `images/dev-toolchain.json` and `images/build-dev-toolchain.sh` (with `--dry-run` / `--print-plan` support) on top of pinned Ubuntu 24.04 LTS with `git`, `curl`, `jq`, `ripgrep`, Python 3.12, pinned Node.js 22 and Go 1.27.2 tarballs, pre-installed verified `sbx-guest-helper`, `/run/sbx-secrets` RAM-only `tmpfs`, and an optional pluggable `images/cow/` guest hook.
 - **M2 Benchmarks & Cross-Platform Acceptance Harnesses**:
   - Added `scripts/benchmarks/m2_benchmark.py` and unit tests separating `simulated` vs `hardware` evidence for Cold Full-Copy vs CoW vs Warm Pool claim latency, FastCDC 5%-mutation incremental snapshot deduplication, and cross-architecture restore integrity.
-  - Added `scripts/acceptance/m2_cross_platform_snapshot.py` and unit tests validating `hbx snapshot` lifecycle, cross-platform restore, Fail-Closed tamper rejection, `/run/sbx-secrets` zero-leakage, and 4-platform `hbx` dependency purity.
+  - Added `scripts/acceptance/m2_cross_platform_snapshot.py` and unit tests validating `hbx snapshot` lifecycle, cross-platform restore, Fail-Closed tamper rejection, `/run/sbx-secrets` zero-leakage, and 4-platform `hbx` client dependency purity.
   - Added non-breaking `m2_timing_summary` phase duration reporting to `cmd/sbx-runtime-smoke`.
 - **Open-Source Documentation, Governance & Release Automation**:
   - Added [docs/m1-creator-egress.md](docs/m1-creator-egress.md), [docs/m1-multi-tenant-metering.md](docs/m1-multi-tenant-metering.md), and [docs/m2-cow-warmpool-snapshots.md](docs/m2-cow-warmpool-snapshots.md).
   - Upgraded root [README.md](README.md), [docs/hybridbox-architecture.md](docs/hybridbox-architecture.md), [docs/hybridbox-verification.md](docs/hybridbox-verification.md), [images/README.md](images/README.md), and [internal/runtime/firecracker/README.md](internal/runtime/firecracker/README.md).
-  - Added `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `CHANGELOG.md`, GitHub issue/PR templates, and tag-triggered `.github/workflows/release.yml` publishing all 15 release binaries, `bin/manifest.json`, and `SHA256SUMS`.
+  - Added `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `CHANGELOG.md`, GitHub issue/PR templates, and tag-triggered `.github/workflows/release.yml` publishing all 12 release binaries, `bin/manifest.json`, and `SHA256SUMS`.
 
 #### M1 — Creator-Side Egress, STUN P2P + DERP Metering, Multi-Tenant Orgs & Pure `int64` Ledger
 - **Creator-Side Egress Separation**:
@@ -37,16 +38,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Opt-in Edge STUN Discovery & Authenticated DERP Metering**:
   - Added rate-limited, anti-amplification RFC 5389 edge STUN Binding listener (`internal/transport/edge_stun.go`) paired with grant-authorized connections and `/verify`-authenticated `PeerKey` DERP byte-accounting (`internal/transport/relay_bytes_hook.go`) with bounded shutdown drain and replay-safe relay reporting.
 - **Multi-Tenant Organizations, Projects & Atomic Quotas**:
-  - Added Schema v2 tables (`organizations`, `projects`, `memberships`, `quota_limits`, `quota_reservations`), `closed` / `oidc-domain` / `open` registration modes, `sbx tenant` CLI, and single-writer transaction-atomic concurrency quota enforcement.
+  - Added Schema v2 tables (`organizations`, `projects`, `memberships`, `quota_limits`, `quota_reservations`), `closed` / `oidc-domain` / `open` registration modes, `hbx tenant` CLI, and single-writer transaction-atomic concurrency quota enforcement.
 - **Pure `int64` Authoritative Metering Ledger**:
-  - Added `metering_windows`, append-only `metering_ledger`, and `metering_balances` tracking exact integer `vcpu_seconds`, `memory_mib_seconds`, `relay_bytes`, `storage_mib_seconds`, and `gpu_seconds` via `hbx metering` and `sbx metering`.
+  - Added `metering_windows`, append-only `metering_ledger`, and `metering_balances` tracking exact integer `vcpu_seconds`, `memory_mib_seconds`, `relay_bytes`, `storage_mib_seconds`, and `gpu_seconds` via `hbx metering`.
 
 #### M0-A — Host Security Hardening, Pure Client `hbx` & Core Orchestration
 - **Firecracker/KVM & Mac VZ Runtime Isolation**:
   - Enforced Firecracker v1.17.0 Jailer + seccomp mode 2 + cgroup v2 (`cpu.max`, `memory.max`, `pids.max`, `io.max`) + per-VM netns/`nftables` IPv6 drop + non-sparse disk reservation and `MinFreeDiskGiB` host protection.
-  - Enforced Lima 2.2.1 / Apple VZ Seatbelt offline profiles, owner emergency controls (`sbx node drain`, `sbx node panic-stop`), and `/run/sbx-secrets` RAM-only `tmpfs`.
+  - Enforced Lima 2.2.1 / Apple VZ Seatbelt offline profiles, owner emergency controls (`hbx node drain`, `hbx node panic-stop`), and `/run/sbx-secrets` RAM-only `tmpfs`.
 - **Cross-Platform Pure Client & Core Platform**:
-  - Delivered 4-platform `hbx` (`darwin/arm64`, `linux/amd64`, `linux/arm64`, `windows/amd64`) with static dependency purity gates, OIDC/PKCE login, mTLS node enrollment, single-sandbox sharing, renewable interactive terminals, host-controlled egress proxy, workload SPIFFE mTLS PKI, and portable SQLite/PostgreSQL control storage.
+  - Delivered 4-platform `hbx` (`darwin/arm64`, `linux/amd64`, `linux/arm64`, `windows/amd64`) with client-only dependency checks, OIDC/PKCE login, mTLS node enrollment, single-sandbox sharing, renewable interactive terminals, host-controlled egress proxy, workload SPIFFE mTLS PKI, and portable SQLite/PostgreSQL control storage.
 
 ### Security
 - Documented transparent two-way host/guest physical trust boundaries (`S0` vs `S1/S2` workload classification) across `README.md`, `SECURITY.md`, and M2 snapshot documentation.

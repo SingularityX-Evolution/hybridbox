@@ -1,3 +1,5 @@
+//go:build !windows && !hbx_client_only
+
 package main
 
 import (
@@ -60,10 +62,10 @@ func (a *app) nodeEmergency(ctx context.Context, command string, args []string) 
 	id := fs.Arg(0)
 	if command == "panic-stop" {
 		if (all && fs.NArg() != 0) || (!all && (fs.NArg() != 1 || !protocol.ValidID(id))) {
-			return errors.New("usage: sbx node panic-stop (<sandbox-id> | --all) [--destroy-workdisk]")
+			return errors.New("usage: hbx node panic-stop (<sandbox-id> | --all) [--destroy-workdisk]")
 		}
 	} else if fs.NArg() != 0 {
-		return errors.New("usage: sbx node drain")
+		return errors.New("usage: hbx node drain")
 	}
 	receipt := emergencyReceipt{Command: command, Live: []emergencyResult{}, Success: []emergencyResult{}, Failed: []emergencyResult{}, Skipped: []emergencyResult{}}
 	node, err := openEmergencyNode(*state, *root, *lima)

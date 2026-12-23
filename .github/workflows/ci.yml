@@ -24,6 +24,8 @@ jobs:
             exit 1
           fi
       - run: go vet ./...
+      - name: Test client-only commands and four-platform dependency purity
+        run: CGO_ENABLED=0 go test -mod=readonly -tags hbx_client_only -count=1 ./cmd/hbx
       - run: go test -mod=readonly -race -count=1 ./...
 
   postgres-checks:

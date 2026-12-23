@@ -16,7 +16,7 @@ Security fixes are maintained for the active development branch and the latest t
 
 Instead, report vulnerabilities privately using **GitHub Private Vulnerability Reporting (Security Advisories)** on this repository. Include:
 
-- Affected component (`cmd/hbx`, `cmd/sbx`, `internal/control`, `internal/agent`, `internal/egress`, `internal/transport`, `internal/runtime/firecracker`, `internal/runtime/macvz`, or image recipes)
+- Affected component (`cmd/hbx`, `internal/control`, `internal/agent`, `internal/egress`, `internal/transport`, `internal/runtime/firecracker`, `internal/runtime/macvz`, or image recipes)
 - Reproduction steps, proof-of-concept, or affected commit/version
 - Assessed impact and any known mitigations
 

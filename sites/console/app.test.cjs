@@ -57,7 +57,7 @@ test('node installer commands contain only the chosen HTTPS origin and public pa
   const ui = load();
   const command = ui.nodePairCommand('https://sandbox.example:9443', 'pair-test');
   assert.equal(command, "curl -fsSL 'https://sandbox.example:9443/downloads/install.sh' | sh -s -- --connect --server 'https://sandbox.example:9443' --pair 'pair-test'");
-  assert.equal(ui.nodePairCommand('https://sandbox.example:9443', 'pair-test', true), "sbx node connect --server 'https://sandbox.example:9443' --pair 'pair-test'");
+  assert.equal(ui.nodePairCommand('https://sandbox.example:9443', 'pair-test', true), "hbx node connect --server 'https://sandbox.example:9443' --pair 'pair-test'");
   for (const origin of ['http://sandbox.example', 'https://user:secret@sandbox.example', 'https://sandbox.example/path', 'https://sandbox.example/?token=x']) assert.equal(ui.nodePairCommand(origin, 'pair-test'), '');
   assert.equal(ui.nodePairCommand('https://sandbox.example', 'pair-test;echo secret'), '');
 });

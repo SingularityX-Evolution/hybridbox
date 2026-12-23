@@ -4,10 +4,12 @@
 
 ## 两种入口
 
-- 使用[命令行](../cmd/sbx/README.md)生成一次性登记许可，经标准输入传给 `sbx node join`。设备私钥仅保存在目标节点。
-- 已配置 Web 配对和签名发布包时，可在 Apple 芯片 Mac 使用 `sbx node connect --server https://sandbox.example.com --pair PAIR_ID`。将示例地址与配对 ID 替换为控制台提供的值。首次下载使用受信任的 HTTPS，核对批准的版本和摘要。
+- 使用[命令行](../cmd/hbx/README.md)生成一次性登记许可，经标准输入传给 `hbx node join`。设备私钥仅保存在目标节点。
+- 已配置 Web 配对和签名发布包时，可在 Apple 芯片 Mac 使用 `hbx node connect --server https://sandbox.example.com --pair PAIR_ID`。将示例地址与配对 ID 替换为控制台提供的值。首次下载使用受信任的 HTTPS，核对批准的版本和摘要。
 
 ## 配对与服务
+
+在 Linux 或 macOS 上使用完整版 `hbx` 执行节点命令。打包 macOS 节点时，使用新的版本号重新生成签名清单和安装脚本。清单中的 CLI 组件名为 `hbx`，下载路径为 `/downloads/hbx-darwin-arm64`。服务配置中的程序路径须指向同一版本目录下的 `hbx`。升级时保留原有 `.sbx-node` 状态和设备密钥，不要混用旧版清单和新版安装程序。
 
 [配对协议](../internal/protocol/onboarding.go)将会话、尝试和挑战值绑定到签名。用户在可信会话中确认目标设备，节点完成登记后保存设备证书与信任根。[发布包处理](../internal/onboarding/release.go)负责组件验证和安装。配对链接、一次性令牌和私钥应仅在授权设备间传递。
 
@@ -15,7 +17,7 @@
 
 ## 上线前检查
 
-1. 使用 `sbx --json nodes` 核对设备 ID、架构、租约与容量。
+1. 使用 `hbx --json nodes` 核对设备 ID、架构、租约与容量。
 2. 用批准镜像创建隔离实例，确认运行时与 guest 都就绪。
 3. 分别验证终端、必需挂载和授权服务。按[网络策略](controlled-egress.md)核对保护地址。
 4. 在独立测试节点验证撤权。处理离线节点前先核实原状态目录与运行时，避免重复登记。

@@ -1,3 +1,5 @@
+//go:build !windows && !hbx_client_only
+
 package main
 
 import (
@@ -37,7 +39,7 @@ func (a *app) node(ctx context.Context, args []string) error {
 	if len(args) > 0 {
 		switch args[0] {
 		case "warm-pool":
-			return warmPoolNodeCommand(a, ctx, args[1:])
+			return warmStatus(a, ctx, args[1:])
 		case "panic-stop", "drain":
 			return a.nodeEmergency(ctx, args[0], args[1:])
 		case "connect":
@@ -51,7 +53,7 @@ func (a *app) node(ctx context.Context, args []string) error {
 		}
 	}
 	if len(args) == 0 {
-		return errors.New("node requires connect, status, doctor, service, panic-stop, drain, enrollment create or join")
+		return errors.New("node requires connect, status, doctor, service, warm-pool status, panic-stop, drain, enrollment create or join")
 	}
 	if args[0] == "enrollment" && len(args) > 1 && args[1] == "create" {
 		fs := a.flags("node enrollment create")
@@ -79,7 +81,7 @@ func (a *app) node(ctx context.Context, args []string) error {
 		return a.print(out)
 	}
 	if args[0] != "join" {
-		return errors.New("node requires connect, status, doctor, service, panic-stop, drain, enrollment create or join")
+		return errors.New("node requires connect, status, doctor, service, warm-pool status, panic-stop, drain, enrollment create or join")
 	}
 	fs := a.flags("node join")
 	stdin := fs.Bool("token-stdin", false, "read the one-use enrollment token from stdin")

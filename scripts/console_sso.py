@@ -32,7 +32,7 @@ class UserLab(Lab):
         self.client_config = config
 
     def cli(self, *args, stdin=None, json_output=True, timeout=600):
-        command = [str(ROOT / 'bin/sbx'), '--config', str(self.client_config)]
+        command = [str(ROOT / 'bin/hbx'), '--config', str(self.client_config)]
         if json_output:
             command += ['--json']
         result = subprocess.run(command + list(args), input=stdin, text=True,

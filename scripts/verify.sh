@@ -61,6 +61,8 @@ if ! command -v node >/dev/null 2>&1; then
 fi
 node --test sites/console/app.test.cjs sites/login/app.test.cjs
 "$go_bin" vet -mod=readonly ./...
+GOOS=windows GOARCH=amd64 "$go_bin" vet -mod=readonly ./cmd/hbx
+"$go_bin" test -mod=readonly -tags hbx_client_only -count=1 ./cmd/hbx
 "$go_bin" test -mod=readonly -count=1 ./...
 CGO_ENABLED=1 "$go_bin" test -mod=readonly -race -count=1 ./...
 CGO_ENABLED=1 "$go_bin" test -mod=readonly -race -tags integration -count=1 ./internal/guest ./internal/transport ./internal/websso
@@ -78,7 +80,7 @@ else
   tmp_build="$(mktemp -d)"
   trap 'rm -rf "$tmp_build"' EXIT
   for arch in amd64 arm64; do
-    for cmd in sbx sbx-relay sbx-host-helper sbx-guest-helper sbx-web; do
+    for cmd in hbx sbx-relay sbx-host-helper sbx-guest-helper sbx-web; do
       if [ -d "./cmd/$cmd" ]; then
         echo "cross-compile linux/$arch ./cmd/$cmd"
         GOOS=linux GOARCH="$arch" CGO_ENABLED=0 "$go_bin" build -mod=readonly -trimpath -o "$tmp_build/$cmd" "./cmd/$cmd"
@@ -86,23 +88,13 @@ else
       fi
     done
   done
-  for cmd in sbx sbx-relay sbx-runtime-smoke; do
+  for cmd in hbx sbx-relay sbx-runtime-smoke; do
     if [ -d "./cmd/$cmd" ]; then
       echo "cross-compile darwin/arm64 ./cmd/$cmd"
       GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 "$go_bin" build -mod=readonly -trimpath -o "$tmp_build/$cmd" "./cmd/$cmd"
       rm -f "$tmp_build/$cmd"
     fi
   done
-  if [ -d "./cmd/hbx" ]; then
-    echo "cross-compile darwin/arm64 ./cmd/hbx"
-    GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 "$go_bin" build -mod=readonly -trimpath -o "$tmp_build/hbx" ./cmd/hbx
-    rm -f "$tmp_build/hbx"
-    for arch in amd64 arm64; do
-      echo "cross-compile linux/$arch ./cmd/hbx"
-      GOOS=linux GOARCH="$arch" CGO_ENABLED=0 "$go_bin" build -mod=readonly -trimpath -o "$tmp_build/hbx" ./cmd/hbx
-      rm -f "$tmp_build/hbx"
-    done
-  fi
   rm -rf "$tmp_build"
   trap - EXIT
 fi

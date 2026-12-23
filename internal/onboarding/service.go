@@ -67,7 +67,7 @@ func validateInstallation(inst Installation) error {
 	if !protocol.ValidID(inst.NodeID) || !protocol.ValidID(inst.Version) || inst.ServiceLabel != "sh.hybridbox."+inst.NodeID || !filepath.IsAbs(inst.Program) || !filepath.IsAbs(inst.ReleaseDir) || !filepath.IsAbs(inst.ServicePath) || len(inst.Arguments) < 4 || inst.Arguments[0] != inst.Program || inst.Arguments[1] != "agent" {
 		return errors.New("invalid node service installation")
 	}
-	if inst.Program != filepath.Join(inst.ReleaseDir, "sbx") {
+	if inst.Program != filepath.Join(inst.ReleaseDir, "hbx") {
 		return errors.New("node service program is outside its release")
 	}
 	h, e := os.UserHomeDir()

@@ -9,7 +9,7 @@
 ## Verification
 
 - [ ] `./scripts/verify.sh` passed (or equivalent Go `vet`/`test -race`, Python `unittest`, Web tests, and cross-compile checks)
-- [ ] `hbx` 4-platform pure-client dependency purity verified (`darwin/arm64`, `linux/amd64`, `linux/arm64`, `windows/amd64`)
+- [ ] Client-only dependencies verified with `go test -tags hbx_client_only ./cmd/hbx` (`darwin/arm64`, `linux/amd64`, `linux/arm64`, `windows/amd64`)
 - [ ] Documentation updated (`README.md`, `docs/`, `CHANGELOG.md`) where applicable
 - [ ] No private credentials, internal hostnames, or unverified hardware claims introduced
 

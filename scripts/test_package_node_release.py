@@ -77,6 +77,8 @@ class NodeReleaseTests(unittest.TestCase):
         path.write_bytes(script)
         self.assertEqual(subprocess.run(['sh', '-n', str(path)], capture_output=True).returncode, 0)
         self.assertIn(b'--max-filesize "$sbx_size"', script)
+        self.assertIn(b'/downloads/hbx-darwin-arm64', script)
+        self.assertIn(b'"$sbx_state/bin/hbx" node connect', script)
         self.assertIn(('a' * 64).encode(), script)
 
 

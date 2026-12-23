@@ -1,32 +1,20 @@
 # Hybridbox 架构
 
-Hybridbox 由统一控制面、授权传输层（可选边缘 STUN 发现 + 认证 DERP 中继）、跨平台纯客户端 `hbx`、运维全功能 `sbx` 与计算节点 Agent 组成。控制面维护多租户组织/项目、权限、原子配额、纯 `int64` 计量账本、Schema v3 快照目录与异步操作日志。节点 Agent 管理隔离运行时（Apple Silicon Lima/VZ 与 Linux Firecracker/KVM）、来宾连接与工作盘，已接入 CoW 磁盘、单向预热池与 Type A 加密快照。节点未设置 `--warm-pool-config` 时不预热，水位查询仍要求 `owner` 或 `operator` 角色。控制面未配置快照存储和密钥时，已鉴权的快照路由返回 `501 snapshots_unavailable`，恢复预留返回 `400 snapshots_unavailable`。
+Hybridbox 由统一控制面、授权传输层（可选边缘 STUN 发现 + 认证 DERP 中继）、统一命令行 `hbx` 与计算节点 Agent 组成。Linux 和 macOS 的默认构建包含全部命令。Windows 和指定 `-tags hbx_client_only` 的构建只提供客户端与创建者出口功能。控制面维护多租户组织/项目、权限、原子配额、纯 `int64` 计量账本、Schema v3 快照目录与异步操作日志。节点 Agent 管理隔离运行时（Apple Silicon Lima/VZ 与 Linux Firecracker/KVM）、来宾连接与工作盘，已接入 CoW 磁盘、单向预热池与 Type A 加密快照。节点未设置 `--warm-pool-config` 时不预热，水位查询仍要求 `owner` 或 `operator` 角色。控制面未配置快照存储和密钥时，已鉴权的快照路由返回 `501 snapshots_unavailable`，恢复预留返回 `400 snapshots_unavailable`。
 
-```mermaid
-flowchart TB
-  User["hbx / sbx / Web"] -->|OIDC| Identity["身份提供方"]
-  User -->|HTTPS| Control["控制面 (Schema v3)"]
-  Control --> DB[("PostgreSQL / SQLite")]
-  Control -.->|15m 预签名票据| CAS[("S3 兼容快照对象存储")]
-  Node["计算节点 Agent"] -->|设备 mTLS| Control
-  Daemon["创建者出口 hbx daemon"] -->|200ms 心跳| Control
-  User <-->|短期授权 · STUN P2P / DERP| Relay["sbx-relay (计量)"]
-  Relay <--> Node
-  Node <-->|创建者出口隧道| Daemon
-  Node --> Mac["Lima / VZ (APFS clonefile)"]
-  Node --> Linux["Host helper / Firecracker (RO RootFS + Delta)"]
-  Mac --> VM["Linux guest"]
-  Linux --> VM
-  VM --> Work[("工作盘 /workspace")]
-  VM --> Secrets[("RAM tmpfs /run/sbx-secrets")]
-  VM --> Data[("可选数据挂载")]
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/hybridbox-architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/hybridbox-architecture-light.svg">
+    <img alt="Hybridbox System Architecture" src="assets/hybridbox-architecture-light.svg" width="100%">
+  </picture>
+</p>
 
 生产控制面只支持 PostgreSQL，启动时验证数据库级单写者咨询锁。本地快速启动和测试默认使用 SQLite，依靠状态目录文件锁排除并发写入。两者使用同一套事务迁移和逻辑备份格式。详见[数据库配置](../README.md#control-database)。
 
 ## 一次创建请求
 
-1. [CLI](../cmd/sbx/README.md) 或纯客户端 `hbx` 提交目标项目、节点、镜像、资源规格、可选网络出口模式、可选 `--from-snapshot` 与幂等键。控制面在单写者事务内核对身份、项目成员角色、镜像白名单、出口策略与原子配额。
+1. [`hbx`](../cmd/hbx/README.md) 提交目标项目、节点、镜像、资源规格、可选网络出口模式、可选 `--from-snapshot` 与幂等键。控制面在单写者事务内核对身份、项目成员角色、镜像白名单、出口策略与原子配额。
 2. [生命周期处理](../internal/control/lifecycle.go) 记录请求摘要、实例与异步操作；同一幂等键携带不同参数会被拒绝。
 3. [节点](../internal/agent) 保存意图，优先尝试从单向预热池认领符合规格的空白 VM，未命中则按节点磁盘策略冷启动。带 `--from-snapshot` 的请求还需凭短期票据校验、解密并恢复 `/workspace`。就绪要求运行时、来宾身份、工作盘与必需挂载均正常。
 4. 控制面根据操作 ID、修订号与 generation 合并观测结果，仅在实例确认 `running + ready` 后开启纯 `int64` 资源计量窗。客户端轮询操作终态，避免在回包丢失后重复创建。

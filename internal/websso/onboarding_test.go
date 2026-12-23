@@ -32,7 +32,7 @@ func prepareOnboarding(t *testing.T, s *Server) onboarding.Bootstrap {
 	}
 	artifact := []byte("test artifact")
 	sum := sha256.Sum256(artifact)
-	release := onboarding.Release{Version: "test-v1", OS: "darwin", Arch: "arm64", Artifacts: []onboarding.Artifact{{Name: "sbx", URL: s.cfg.PublicOrigin + "/downloads/sbx-darwin-arm64", SHA256: hex.EncodeToString(sum[:]), Size: int64(len(artifact)), Format: "file"}}}
+	release := onboarding.Release{Version: "test-v1", OS: "darwin", Arch: "arm64", Artifacts: []onboarding.Artifact{{Name: "hbx", URL: s.cfg.PublicOrigin + "/downloads/hbx-darwin-arm64", SHA256: hex.EncodeToString(sum[:]), Size: int64(len(artifact)), Format: "file"}}}
 	payload, _ := json.Marshal(release)
 	ca, err := os.ReadFile(s.cfg.ControlCAFile)
 	if err != nil {
@@ -42,7 +42,7 @@ func prepareOnboarding(t *testing.T, s *Server) onboarding.Bootstrap {
 	raw, _ := json.Marshal(boot)
 	s.cfg.OnboardingBootstrapFile = filepath.Join(dir, "bootstrap.json")
 	s.cfg.OnboardingReleaseDir = dir
-	for name, data := range map[string][]byte{"bootstrap.json": raw, "install.sh": []byte("#!/bin/sh\nexit 0\n"), "sbx-darwin-arm64": artifact, "private-key.pem": []byte("must not be public")} {
+	for name, data := range map[string][]byte{"bootstrap.json": raw, "install.sh": []byte("#!/bin/sh\nexit 0\n"), "hbx-darwin-arm64": artifact, "private-key.pem": []byte("must not be public")} {
 		if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -73,7 +73,7 @@ func onboardingRequest(s *Server, method, path, body string, cookie *http.Cookie
 func TestOnboardingPublicDownloadsAreClosedAndVerified(t *testing.T) {
 	f := setup(t)
 	boot := prepareOnboarding(t, f.s)
-	for _, path := range []string{onboarding.BootstrapPath, "/downloads/release.json", "/downloads/install.sh", "/downloads/sbx-darwin-arm64"} {
+	for _, path := range []string{onboarding.BootstrapPath, "/downloads/release.json", "/downloads/install.sh", "/downloads/hbx-darwin-arm64"} {
 		w := onboardingRequest(f.s, "GET", path, "", nil, "")
 		if w.Code != 200 || w.Body.Len() == 0 {
 			t.Fatalf("%s: %d %s", path, w.Code, w.Body.String())
@@ -85,14 +85,14 @@ func TestOnboardingPublicDownloadsAreClosedAndVerified(t *testing.T) {
 			t.Fatalf("unsafe path %s: %d %s", path, w.Code, w.Body.String())
 		}
 	}
-	path := filepath.Join(f.s.cfg.OnboardingReleaseDir, "sbx-darwin-arm64")
+	path := filepath.Join(f.s.cfg.OnboardingReleaseDir, "hbx-darwin-arm64")
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(filepath.Join(f.s.cfg.OnboardingReleaseDir, "private-key.pem"), path); err != nil {
 		t.Fatal(err)
 	}
-	if w := onboardingRequest(f.s, "GET", "/downloads/sbx-darwin-arm64", "", nil, ""); w.Code != 503 {
+	if w := onboardingRequest(f.s, "GET", "/downloads/hbx-darwin-arm64", "", nil, ""); w.Code != 503 {
 		t.Fatal(w.Code)
 	}
 	boot.Release.Signature = base64.StdEncoding.EncodeToString(make([]byte, 64))

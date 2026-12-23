@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build a signed Mac node release without copying VM data or introducing deps.
 
-The supplied sbx must already contain node connect. All component paths are
+The supplied hbx must already contain node connect. All component paths are
 explicit. Publishing uses verified regular-file hardlinks; signing material
 stays in a separate 0700 directory and is never copied to the download tree.
 """
@@ -176,14 +176,14 @@ def package(args):
         if set(previous_manifest) != {'payload', 'signature', 'public_key'}:
             raise ValueError('Refusing to replace a directory without an owned release manifest')
     sources = {
-        'sbx': regular(args.cli),
+        'hbx': regular(args.cli),
         'lima': regular(args.lima),
         'guest-helper': regular(args.helper),
         'juicefs': regular(args.juicefs),
         'image': regular(args.image),
     }
     # Validate the new command exists before publishing a binary from an older build.
-    check = subprocess.run([str(sources['sbx']), 'node', 'connect', '--help'], capture_output=True, text=True)
+    check = subprocess.run([str(sources['hbx']), 'node', 'connect', '--help'], capture_output=True, text=True)
     if check.returncode or '-pair' not in check.stdout + check.stderr or '-server' not in check.stdout + check.stderr:
         raise ValueError('Supplied CLI does not implement node connect; build the new CLI first')
     sizes = {name: source.stat().st_size for name, source in sources.items()}
@@ -205,12 +205,12 @@ def package(args):
     grant_key = regular(args.grant_public_key).read_text().strip()
     if len(base64.b64decode(grant_key, validate=True)) != 32:
         raise ValueError('Grant public key is not Ed25519')
-    names = {'sbx': 'sbx-darwin-arm64', 'lima': LIMA_NAME, 'guest-helper': 'sbx-guest-helper-linux-arm64', 'juicefs': 'juicefs-1.3.1-linux-arm64.tar.gz', 'image': 'ubuntu-24.04-arm64.img'}
+    names = {'hbx': 'hbx-darwin-arm64', 'lima': LIMA_NAME, 'guest-helper': 'sbx-guest-helper-linux-arm64', 'juicefs': 'juicefs-1.3.1-linux-arm64.tar.gz', 'image': 'ubuntu-24.04-arm64.img'}
     checksums = {name: digest(source) for name, source in sources.items()}
     image_manifest = json.loads((ROOT / 'images/manifest.json').read_text())
     if checksums['image'] != image_manifest['images']['arm64']['sha256'] or checksums['juicefs'] != image_manifest['juicefs']['arm64']['sha256']:
         raise ValueError('Guest image or JuiceFS archive does not match the project-pinned source')
-    with sources['sbx'].open('rb') as file:
+    with sources['hbx'].open('rb') as file:
         header = file.read(8)
     if header[:4] != bytes.fromhex('cffaedfe') or int.from_bytes(header[4:8], 'little') != 0x0100000c:
         raise ValueError('CLI must be a Darwin ARM64 executable')
@@ -219,7 +219,7 @@ def package(args):
     if header[:6] != b'\x7fELF\x02\x01' or int.from_bytes(header[18:20], 'little') != 183:
         raise ValueError('Guest helper must be a Linux ARM64 ELF executable')
     artifacts = []
-    for name in ('sbx', 'lima', 'guest-helper', 'juicefs', 'image'):
+    for name in ('hbx', 'lima', 'guest-helper', 'juicefs', 'image'):
         artifact = {'name': name, 'url': public_origin + '/downloads/' + names[name], 'sha256': checksums[name], 'size': sizes[name], 'format': 'tar.gz' if name == 'lima' else 'file'}
         if name == 'lima':
             artifact['unpacked_size'] = unpacked
@@ -246,7 +246,7 @@ def package(args):
             if target.is_symlink() or digest(target) != checksums[name]:
                 raise ValueError('Linked component changed while packaging')
         write_private(staging / 'release.json', canonical(envelope) + b'\n')
-        write_private(staging / 'install.sh', render_installer(ROOT / 'scripts/install-node.sh', args.version, checksums['sbx'], sizes['sbx'], public_origin))
+        write_private(staging / 'install.sh', render_installer(ROOT / 'scripts/install-node.sh', args.version, checksums['hbx'], sizes['hbx'], public_origin))
         subprocess.run(['sh', '-n', str(staging / 'install.sh')], check=True, capture_output=True)
         if output.exists():
             previous = output.with_name(output.name + '.previous-' + str(time.time_ns()))
@@ -275,7 +275,7 @@ def main():
     parser.add_argument('--ca', type=Path, required=True)
     parser.add_argument('--grant-public-key', type=Path, required=True)
     parser.add_argument('--relay-json', type=Path, required=True)
-    parser.add_argument('--cli', type=Path, default=ROOT / 'bin/darwin-arm64/sbx')
+    parser.add_argument('--cli', type=Path, default=ROOT / 'bin/darwin-arm64/hbx')
     parser.add_argument('--helper', type=Path, default=ROOT / 'bin/linux-arm64/sbx-guest-helper')
     parser.add_argument('--lima', type=Path, default=ROOT / '.cache/node-downloads' / LIMA_NAME)
     parser.add_argument('--lima-checksums', type=Path, default=ROOT / '.cache/node-downloads/SHA256SUMS')

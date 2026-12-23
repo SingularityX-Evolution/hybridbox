@@ -99,14 +99,14 @@ class Lab:
         save(self.manifest, self.data)
 
     def cli(self, *args, subject='alice', stdin=None, json_output=True, timeout=600):
-        command = [str(ROOT / 'bin/sbx'), '--config', str(self.path / (subject + '.json'))]
+        command = [str(ROOT / 'bin/hbx'), '--config', str(self.path / (subject + '.json'))]
         if json_output:
             command += ['--json']
         command += list(args)
         p = subprocess.run(command, input=stdin, text=True, capture_output=True, timeout=timeout)
         if p.returncode:
             # Never echo enrollment stdin or stored credentials.
-            raise RuntimeError(f'sbx {args[0]} failed ({p.returncode}): {p.stderr[-3000:]}')
+            raise RuntimeError(f'hbx {args[0]} failed ({p.returncode}): {p.stderr[-3000:]}')
         return json.loads(p.stdout) if json_output else p.stdout
 
     def alive(self, name):
@@ -176,17 +176,17 @@ class Lab:
         self.persist()
 
     def up(self, environment=None, juicefs=None):
-        if not (ROOT / 'bin/sbx').exists():
+        if not (ROOT / 'bin/hbx').exists():
             raise RuntimeError('Run scripts/build.sh first')
         disk_guard(self.path)
         self.initialize(environment, juicefs)
         register_root(self.path)
-        sbx = ROOT / 'bin/sbx'
+        hbx = ROOT / 'bin/hbx'
         issuer = f"http://127.0.0.1:{self.data['issuer_port']}"
         origin = f"https://127.0.0.1:{self.data['control_port']}"
-        self.start('idp', [sbx, 'dev-idp', 'serve', '--listen', issuer.removeprefix('http://')])
+        self.start('idp', [hbx, 'dev-idp', 'serve', '--listen', issuer.removeprefix('http://')])
         self.wait_url(issuer + '/.well-known/openid-configuration')
-        self.start('control', [sbx, 'control', 'serve', '--state', self.path / 'control',
+        self.start('control', [hbx, 'control', 'serve', '--state', self.path / 'control',
                               '--listen', origin.removeprefix('https://'), '--issuer', issuer,
                               '--members', 'alice=owner,bob=operator', '--project', 'poc'])
         ca = self.path / 'control/ca.pem'
@@ -212,7 +212,7 @@ class Lab:
             if not (state / 'node.json').exists():
                 token = self.cli('node', 'enrollment', 'create', '--project', 'poc')['token']
                 self.cli('node', 'join', '--name', name, '--state', str(state), '--token-stdin', stdin=token)
-            argv = [sbx, 'agent', '--config', state / 'node.json', '--runtime-state', self.path / (name + '-vz'),
+            argv = [hbx, 'agent', '--config', state / 'node.json', '--runtime-state', self.path / (name + '-vz'),
                     '--helper', (ROOT / 'bin/sbx-guest-helper-linux-arm64').resolve(), '--environments', self.path / 'environments.json',
                     '--relay-json', region, '--poll', '1s']
             if self.data.get('juicefs'):

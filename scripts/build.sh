@@ -18,8 +18,9 @@ test "$(scripts/go env GOVERSION)" = go1.27.2 || {
 }
 scripts/go mod verify
 mkdir -p bin
-# Client version stamped into hbx; falls back to "dev" outside a git checkout.
+# Version stamped into hbx; falls back to "dev" outside a git checkout.
 hbx_version=$(git describe --tags --always --dirty 2>/dev/null || echo dev)
+built_files=""
 build_one() {
   target_os=$1 target_arch=$2 command=$3
   shift 3
@@ -35,14 +36,14 @@ build_one() {
   GOOS="$target_os" GOARCH="$target_arch" CGO_ENABLED=0 scripts/go build \
     -mod=readonly -trimpath "$@" -o "$destination/.$output.new" "./cmd/$command"
   mv "$destination/.$output.new" "$destination/$output"
+  built_files="$built_files $target_os-$target_arch/$output"
 }
 build_hbx() {
   check_hbx_deps "$1" "$2"
   build_one "$1" "$2" hbx -ldflags "-X main.version=$hbx_version"
 }
-# Dependency gate for the lightweight client (mirrors cmd/hbx
-# TestDependencyPurity): hbx must never link server, node-host, runtime
-# or guest packages on any supported platform.
+# Check the client-only graph on Unix and the default graph on Windows.
+# Unix releases also include host commands, so build them without the tag.
 hbx_module=github.com/SingularityX-Evolution/hybridbox
 hbx_forbidden='control agent runtime onboarding hoststorage devidp websso guest snapshot warmpool'
 # hbx_has_line LIST LINE: exact whole-line match (grep -Fqx). Returns 0 when
@@ -61,41 +62,39 @@ hbx_has_line() {
 }
 check_hbx_deps() {
   target_os=$1 target_arch=$2
-  forbidden=$hbx_forbidden
+  if [ "$target_os" = windows ]; then
+    set --
+  else
+    set -- -tags hbx_client_only
+  fi
   if ! deps=$(GOOS="$target_os" GOARCH="$target_arch" CGO_ENABLED=0 scripts/go list \
-    -mod=readonly -deps ./cmd/hbx); then
+    -mod=readonly "$@" -deps ./cmd/hbx); then
     echo "hbx dependency gate: go list failed for $target_os/$target_arch" >&2
     exit 1
   fi
-  for required in cmd/hbx internal/client internal/transport internal/protocol; do
+  for required in cmd/hbx internal/client internal/transport internal/protocol internal/egress; do
     if ! hbx_has_line "$deps" "$hbx_module/$required"; then
       echo "hbx dependency gate: incomplete listing for $target_os/$target_arch (missing $hbx_module/$required)" >&2
       exit 1
     fi
   done
-  # Reduce each project package to its top-level internal package, so a
-  # subpackage such as internal/runtime/vz matches internal/runtime exactly.
-  # sed is the last command of the pipeline, so its status is checked here
-  # (exact whole-line matching needs no sort).
-  if ! roots=$(printf '%s\n' "$deps" | sed -n "s#^\\($hbx_module/internal/[^/][^/]*\\).*\$#\\1#p"); then
-    echo "hbx dependency gate: sed failed for $target_os/$target_arch" >&2
-    exit 1
-  fi
-  violations=
-  for package in $forbidden; do
-    if hbx_has_line "$roots" "$hbx_module/internal/$package"; then
-      violations="$violations $hbx_module/internal/$package"
-    fi
+  forbidden="modernc.org/sqlite github.com/jackc/pgx github.com/firecracker-microvm/firecracker-go-sdk"
+  for package in $hbx_forbidden; do
+    forbidden="$forbidden $hbx_module/internal/$package"
   done
-  if [ -n "$violations" ]; then
-    echo "hbx dependency gate: forbidden packages for $target_os/$target_arch:$violations" >&2
-    exit 1
-  fi
+  for dep in $deps; do
+    for package in $forbidden; do
+      case "$dep" in
+        "$package"|"$package"/*)
+          echo "hbx client dependency gate: forbidden package for $target_os/$target_arch: $dep" >&2
+          exit 1 ;;
+      esac
+    done
+  done
   echo "hbx dependency gate ok $target_os/$target_arch"
 }
 for target in darwin-arm64 linux-arm64 linux-amd64; do
   target_os=${target%-*} target_arch=${target#*-}
-  build_one "$target_os" "$target_arch" sbx
   build_one "$target_os" "$target_arch" sbx-relay
   build_hbx "$target_os" "$target_arch"
   if [ "$target_os" = linux ]; then
@@ -108,7 +107,7 @@ done
 # The lightweight client is the only Windows artifact: server, relay and node
 # helpers stay POSIX-only.
 build_hbx windows amd64
-python3 - "$root" "$hbx_version" <<'PY'
+python3 - "$root" "$hbx_version" "$built_files" <<'PY'
 import hashlib, json, os, pathlib, platform, subprocess, sys
 from datetime import datetime, timezone
 root = pathlib.Path(sys.argv[1])
@@ -121,7 +120,7 @@ aliases = {
     "sbx-host-helper-linux-amd64": "linux-amd64/sbx-host-helper",
 }
 if native_os and native_arch and (root / "bin" / f"{native_os}-{native_arch}").exists():
-    for name in ("sbx", "sbx-relay", "hbx"):
+    for name in ("sbx-relay", "hbx"):
         aliases[name] = f"{native_os}-{native_arch}/{name}"
     if native_os == "darwin":
         aliases["sbx-runtime-smoke"] = f"{native_os}-{native_arch}/sbx-runtime-smoke"
@@ -130,13 +129,12 @@ for name, target in aliases.items():
     link.symlink_to(target)
     link.replace(root / "bin" / name)
 files = {}
-for target in ("darwin-arm64", "linux-arm64", "linux-amd64", "windows-amd64"):
-    for p in sorted((root / "bin" / target).iterdir()):
-        if p.name.startswith(".") or not p.is_file():
-            continue
-        with p.open("rb") as f:
-            digest = hashlib.file_digest(f, "sha256").hexdigest()
-        files[str(p.relative_to(root / "bin"))] = {"sha256": digest, "bytes": p.stat().st_size}
+# Only include outputs from this run, even when reusing a build directory.
+for rel in sorted(sys.argv[3].split()):
+    p = root / "bin" / rel
+    with p.open("rb") as f:
+        digest = hashlib.file_digest(f, "sha256").hexdigest()
+    files[rel] = {"sha256": digest, "bytes": p.stat().st_size}
 manifest = {
     "created_at": datetime.now(timezone.utc).isoformat(),
     "go": "go1.27.2",

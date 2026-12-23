@@ -13,23 +13,25 @@ M1 将 Hybridbox 从单项目原型演进为完整的多租户与资源治理平
   - `oidc-domain`：配合 `--registration-domains`，允许匹配 OIDC 域名白名单的已认证用户自助注册个人组织/项目；
   - `open`：允许任意通过 OIDC 校验的用户调用 `POST /v1/register` 自助开通个人工作空间。
 
-### 常用 `sbx tenant` 命令
+### 常用 `hbx tenant` 命令
+
+租户管理和计量校正需要 Linux 或 macOS 上的完整版 `hbx`。所有构建均可查询用量与账本。
 
 `tenant orgs create` 需由根项目活跃 `owner`（平台管理员）执行；`tenant orgs create` 与 `tenant projects create` 会生成随机不透明 `id`（而非直接使用 `slug`），后续命令须使用响应返回的真实 `id`：
 
 ```sh
 # 启用多租户目录后自助注册（oidc-domain / open 模式）
-sbx tenant register
+hbx tenant register
 
 # 组织与项目管理（读取响应中的真实 id；创建组织需根项目 owner 权限）
-sbx tenant orgs list
-ORG_ID=$(sbx --json tenant orgs create --slug acme --name "Acme Lab" | jq -r .id)
-PROJ_ID=$(sbx --json tenant projects create --org "$ORG_ID" --slug dev --name "Dev Sandboxes" | jq -r .id)
-sbx tenant projects use --project "$PROJ_ID"
+hbx tenant orgs list
+ORG_ID=$(hbx --json tenant orgs create --slug acme --name "Acme Lab" | jq -r .id)
+PROJ_ID=$(hbx --json tenant projects create --org "$ORG_ID" --slug dev --name "Dev Sandboxes" | jq -r .id)
+hbx tenant projects use --project "$PROJ_ID"
 
 # 项目成员管理（针对上述已选中的活跃项目）
-sbx tenant members list
-sbx tenant members set --member bob --role operator
+hbx tenant members list
+hbx tenant members set --member bob --role operator
 ```
 
 ## 2. 事务原子并发配额
@@ -49,8 +51,8 @@ sbx tenant members set --member bob --role operator
 
 ```sh
 # 查看与更新配额
-sbx tenant quotas get --scope project
-sbx tenant quotas set --scope user --member bob \
+hbx tenant quotas get --scope project
+hbx tenant quotas set --scope user --member bob \
   --max-sandboxes 4 --max-vcpu 8 --max-memory-mib 16384 --max-disk-gib 64
 ```
 
@@ -59,8 +61,8 @@ sbx tenant quotas set --scope user --member bob \
 仅在不再需要成员访问或停用项目时执行清理；应先撤销成员权限，再停用项目（项目被禁用后不再允许作为活跃项目执行成员、配额或生命周期操作）：
 
 ```sh
-sbx tenant members revoke --member bob
-sbx tenant projects disable --project "$PROJ_ID"
+hbx tenant members revoke --member bob
+hbx tenant projects disable --project "$PROJ_ID"
 ```
 
 ## 3. Opt-in 边缘 STUN 发现与认证 DERP 流量归属
@@ -100,14 +102,14 @@ Hybridbox 的资源计量严格采用**纯 `int64` 精确整数单位**，拒绝
 ### 查询与管理员校正命令
 
 ```sh
-# 用户与项目成员查询汇总与明细（hbx / sbx 通用）
+# 用户与项目成员查询汇总与明细
 hbx metering summary --scope project
 hbx metering summary --scope sandbox --scope-id sb-example \
   --from 2026-12-01T00:00:00Z --to 2026-12-22T00:00:00Z
 hbx metering ledger --metric relay_bytes --limit 100
 
-# 平台管理员写入幂等校正分录（仅 sbx）
-sbx metering adjust --metric vcpu_seconds --delta -3600 \
+# 平台管理员写入幂等校正分录（完整版）
+hbx metering adjust --metric vcpu_seconds --delta -3600 \
   --idempotency-key adj-20261222-01 --sandbox sb-example --reason "node outage correction"
 ```
 

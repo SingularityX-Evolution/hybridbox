@@ -1,3 +1,5 @@
+//go:build !windows && !hbx_client_only
+
 package main
 
 import (
@@ -11,7 +13,7 @@ func TestWarmPoolParentHelp(t *testing.T) {
 		t.Run(arg, func(t *testing.T) {
 			var output bytes.Buffer
 			err := run(t.Context(), []string{"node", "warm-pool", arg}, nil, &output, &output)
-			if err != nil || !strings.Contains(output.String(), "sbx node warm-pool status") {
+			if err != nil || !strings.Contains(output.String(), "hbx node warm-pool status") {
 				t.Fatalf("output=%q err=%v", output.String(), err)
 			}
 		})

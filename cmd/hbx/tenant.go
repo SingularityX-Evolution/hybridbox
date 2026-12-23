@@ -1,3 +1,5 @@
+//go:build !windows && !hbx_client_only
+
 package main
 
 import (
@@ -14,15 +16,14 @@ import (
 
 func init() {
 	control.EnableTenantDirectory()
-	tenantCommand = runTenant
 }
 
-const tenantUsage = `sbx tenant register
-sbx tenant orgs|projects list|get|disable [--project ID] [--org ID]
-sbx tenant orgs|projects create --slug SLUG [--name NAME] [--org ID]
-sbx tenant projects use --project ID
-sbx tenant members list|set|revoke [--project ID] [--member SUBJECT] [--role owner|operator|viewer]
-sbx tenant quotas get|set [--project ID] [--target-project ID] [--scope user|project|org] [--member SUBJECT]
+const tenantUsage = `hbx tenant register
+hbx tenant orgs|projects list|get|disable [--project ID] [--org ID]
+hbx tenant orgs|projects create --slug SLUG [--name NAME] [--org ID]
+hbx tenant projects use --project ID
+hbx tenant members list|set|add|revoke [--project ID] [--member SUBJECT] [--role owner|operator|viewer]
+hbx tenant quotas get|set [--project ID] [--target-project ID] [--scope user|project|org] [--member SUBJECT]
     [--max-sandboxes N] [--max-vcpu N] [--max-memory-mib N] [--max-disk-gib N]
 Quota set replaces the scope's limits. Omitted or zero limits inherit defaults.`
 

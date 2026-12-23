@@ -4,18 +4,18 @@ M2 在不引入同构硬件绑定和内存快照熵池风险的前提下，将�
 
 > **M2 功能与配置边界**
 > 1. **分期边界**：M2 专注 CoW 磁盘、单向一次性预热池与 **Type A 加密工作盘快照**（跨平台通用）。绑定同构 CPU 的 Firecracker 含内存运行态快照（`vmstate` + `mem_file` / UFFD，Type B）属于后续专项里程碑范围，不在 M2 引入。
-> 2. **预热池**由 `sbx agent --warm-pool-config FILE` 启用，未配置时节点不预热。控制面已注册水位查询，只有 `owner` 和 `operator` 可访问。其他项目角色收到 `403 forbidden`。可见节点尚未上报池状态时返回 `200` 和空的 `buckets`，不存在或不可见的节点返回 `404`。
-> 3. **快照**已接入 `hbx`、`sbx`、控制面和节点。控制面未配置任何 `--snapshot-store-*` 和 `--snapshot-kek-path` 时，鉴权及项目选择通过后，`/v1/snapshots*` 与 `/v1/sandboxes/{id}/snapshots` 返回 `501 snapshots_unavailable`，`create --from-snapshot` 在恢复预留阶段返回 `400 snapshots_unavailable`。只配置存储或只配置密钥时控制面拒绝启动。
+> 2. **预热池**由 `hbx agent --warm-pool-config FILE` 启用，未配置时节点不预热。控制面已注册水位查询，只有 `owner` 和 `operator` 可访问。其他项目角色收到 `403 forbidden`。可见节点尚未上报池状态时返回 `200` 和空的 `buckets`，不存在或不可见的节点返回 `404`。
+> 3. **快照**已接入 `hbx`、控制面和节点。控制面未配置任何 `--snapshot-store-*` 和 `--snapshot-kek-path` 时，鉴权及项目选择通过后，`/v1/snapshots*` 与 `/v1/sandboxes/{id}/snapshots` 返回 `501 snapshots_unavailable`，`create --from-snapshot` 在恢复预留阶段返回 `400 snapshots_unavailable`。只配置存储或只配置密钥时控制面拒绝启动。
 
 ## 总体架构
 
 ```mermaid
 flowchart TB
-    Client["hbx / sbx (macOS · Linux · Windows)<br/>hbx snapshot create/list/get/delete<br/>hbx create --from-snapshot ID"] -->|HTTPS + OIDC| Control["Control Plane (Schema v3)<br/>Snapshot Registry · Chunk Refcount GC<br/>Snapshot Quota · WarmPool Status"]
+    Client["hbx (macOS · Linux · Windows)<br/>hbx snapshot create/list/get/delete<br/>hbx create --from-snapshot ID"] -->|HTTPS + OIDC| Control["Control Plane (Schema v3)<br/>Snapshot Registry · Chunk Refcount GC<br/>Snapshot Quota · WarmPool Status"]
     Control --> DB[("PostgreSQL / SQLite")]
     Control -.->|15m Presigned Ticket| Store[("S3-Compatible Object Store<br/>Project-Scoped AEAD CAS Chunks")]
 
-    subgraph Node["Compute Node (sbx agent)"]
+    subgraph Node["Compute Node (hbx agent)"]
         CoW["CoW Disk Layer<br/>Linux: RO RootFS + Bounded Delta + Seed<br/>(Optional XFS FICLONE)<br/>macOS: APFS clonefile(2)"]
         Pool["One-Way Single-Use Warm Pool<br/>Zero-Tenant Offline Blank VMs<br/>Strict No-Recycle on Release"]
         Snap["Type A Snapshot Engine<br/>/workspace File-Tree -> FastCDC<br/>zstd + AES-256-GCM + Ed25519"]
@@ -27,7 +27,7 @@ flowchart TB
 
 ## 1. 跨平台 CoW 磁盘与免 `debugfs` 启动
 
-节点代理通过 `sbx agent --cow-mode <auto|overlay-ro|reflink|copy>`（`protocol.CoWMode`）显式控制磁盘策略，同时严格保留 M0-A 宿主安全与非稀疏防写爆红线：
+节点代理通过 `hbx agent --cow-mode <auto|overlay-ro|reflink|copy>`（`protocol.CoWMode`）显式控制磁盘策略，同时严格保留 M0-A 宿主安全与非稀疏防写爆红线：
 
 ### Linux Firecracker（默认通用 `overlay-ro` + 可选 XFS `reflink`）
 
@@ -61,7 +61,7 @@ stateDiagram-v2
 3. **严格单向、永不回收（No-Recycle Iron Rule）**：任何已交付给租户的 VM，或在认领过程中失败/超时的 VM，在停止或删除时**一律彻底销毁，严禁洗白回池**，从根本上杜绝跨租户残留污染。
 4. **空闲池零租户计量与配额**：闲置预热 VM 归属节点运营预算，不占用任何租户 `quota_reservations`，也不开启 `metering_windows`；仅在认领并确认就绪后才开始租户计量。
 
-节点配置示例（`sbx agent --warm-pool-config /etc/hybridbox/warm-pool.json`）：
+节点配置示例（`hbx agent --warm-pool-config /etc/hybridbox/warm-pool.json`）：
 
 ```json
 [
@@ -78,7 +78,7 @@ stateDiagram-v2
 项目所有者或操作员可通过以下命令查询节点最近上报的水位。项目内只有一个可见节点时可省略 `--node`。
 
 ```sh
-sbx node warm-pool status --node "$NODE_ID"
+hbx node warm-pool status --node "$NODE_ID"
 ```
 
 ## 3. Type A 跨平台加密工作盘快照（`filetree-cdc-v1`）
@@ -121,14 +121,14 @@ Schema v3（`internal/control/schema_v3.go`）在 SQLite / PostgreSQL 两种数�
 - `POST /v1/sandboxes`：通过可选字段 `from_snapshot_id` 从已就绪快照创建并恢复工作区；
 - `GET /v1/nodes/{id}/warm-pool`：观测节点预热池水位（`owner`/`operator`）。
 
-控制面启动参数（`sbx control serve`）：
+控制面启动参数（`hbx control serve`）：
 
 - `--snapshot-store-url`、`--snapshot-store-bucket`、`--snapshot-store-prefix`、`--snapshot-store-region`（S3 兼容对象存储）
 - `--snapshot-store-local-dir`（零外部依赖本地私有对象存储目录）
 - `--snapshot-kek-path`（私有 KEK 封装密钥文件）
 - `--default-max-snapshots`、`--default-max-snapshot-mib`
 
-`hbx` 和 `sbx` 均支持以下命令。`hbx` 四个平台的构建均排除 `internal/guest`、`internal/snapshot` 和 `internal/warmpool`。
+所有 `hbx` 构建均支持以下命令。Windows 和 `-tags hbx_client_only` 构建均排除 `internal/guest`、`internal/snapshot` 和 `internal/warmpool`。
 
 ```sh
 # 1. 创建并查询快照，将返回的 ID 赋给 SNAPSHOT_ID

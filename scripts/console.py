@@ -659,7 +659,7 @@ class Console:
         if not self.exec_slots.acquire(blocking=False):
             raise APIError(429, 'exec_busy', '已有两个命令在执行，请稍后再试')
         try:
-            command = [str(ROOT / 'bin/sbx'), '--config', str(self.client_config(lab)),
+            command = [str(ROOT / 'bin/hbx'), '--config', str(self.client_config(lab)),
                        '--json', 'exec', ident, '--timeout', '60s', '--', *argv]
             try:
                 p = subprocess.run(command, capture_output=True, text=True, timeout=75)
@@ -704,7 +704,7 @@ class Console:
         lab = self.lab()
         sandbox = self.owned(lab, ident, 'use')
         self.validate_terminal(sandbox)
-        command = [str(ROOT / 'bin/sbx'), '--config', str(self.client_config(lab)),
+        command = [str(ROOT / 'bin/hbx'), '--config', str(self.client_config(lab)),
                    'terminal', ident, '--cols', str(cols), '--rows', str(rows)]
         return self.terminals.create(sandbox, command)
 

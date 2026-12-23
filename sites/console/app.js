@@ -347,7 +347,7 @@ function nodePairCommand(origin, id, installed = false) {
   if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash || url.pathname !== '/' || !/^[a-z][a-z0-9-]{0,62}$/.test(id || '')) return '';
   const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
   const args = `--server ${quote(url.origin)} --pair ${quote(id)}`;
-  return installed ? `sbx node connect ${args}` : `curl -fsSL ${quote(url.origin + '/downloads/install.sh')} | sh -s -- --connect ${args}`;
+  return installed ? `hbx node connect ${args}` : `curl -fsSL ${quote(url.origin + '/downloads/install.sh')} | sh -s -- --connect ${args}`;
 }
 function renderNodePending() {
   const visible = isOwner() && Boolean(savedNodePair()); $('node-pending').hidden = !visible;
