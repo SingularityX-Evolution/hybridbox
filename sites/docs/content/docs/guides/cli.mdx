@@ -3,13 +3,29 @@ title: CLI 指南
 description: 使用 hbx 命令登记节点、创建实例、执行命令和连接服务。
 ---
 
-以下命令从仓库根目录运行。全局 `--config` 与 `--json` 放在子命令之前；子命令参数可放在实例名称之后。运行 `bin/hbx --help` 查看当前构建提供的命令。
+## 安装 hbx
+
+Apple 芯片 Mac 和 Linux（x86-64 或 arm64）可直接安装完整版。默认目录为 `~/.local/bin`，如有 PATH 提示，请按提示执行。
+
+```sh
+curl -fsSL https://hybridbox.singularity-x.ai/install.sh | sh
+```
+
+Windows x64 请在 PowerShell 中运行以下命令。默认安装到 `%LOCALAPPDATA%\Hybridbox\bin\hbx.exe`，安装后可在当前窗口直接运行 `hbx help`。
+
+```powershell
+irm https://hybridbox.singularity-x.ai/install.ps1 | iex
+```
+
+脚本从 [GitHub Releases](https://github.com/SingularityX-Evolution/hybridbox/releases) 获取最新版本号，安装前用同一版本的 `SHA256SUMS` 校验下载文件，安装后运行 `hbx version`。安装前可设置环境变量 `HBX_VERSION` 指定已发布的标签，或设置 `HBX_INSTALL_DIR` 自定义安装目录。
+
+下文示例从仓库根目录运行。使用上述安装方式时，请将 `bin/hbx` 换成 `hbx`。全局 `--config` 与 `--json` 放在子命令之前；子命令参数可放在实例名称之后。运行 `bin/hbx --help` 查看当前构建提供的命令。
 
 Linux 和 macOS 默认提供完整版。Windows 的 `hbx.exe` 和使用 `-tags hbx_client_only` 构建的客户端支持沙箱操作、快照、用量查询和创建者出口。运行 `control`、`dev-idp`、`node`、`agent`、`doctor`、`tenant` 或 `metering adjust` 需要完整版。
 
 ## 前提
 
-你需要已构建的 `bin/hbx`、可访问的 HTTPS 控制面、固定 CA、OIDC issuer，以及有相应角色的项目账号。创建 VM 前还需要已登记并运行 Agent 的节点、可用运行时、批准的环境清单和镜像。环境清单中的节点文件路径及摘要必须真实有效。
+你需要已安装或自行构建的 CLI、可访问的 HTTPS 控制面、固定 CA、OIDC issuer，以及有相应角色的项目账号。创建 VM 前还需要已登记并运行 Agent 的节点、可用运行时、批准的环境清单和镜像。环境清单中的节点文件路径及摘要必须真实有效。
 
 文中的 `CLIENT.json`、`NODE`、`ENVIRONMENT.json`、`OP_ID`、`LINK_ID` 是待替换值。不要将示例输出中的标识符直接当成资源。已有本机演示使用 [快速体验](/docs/quickstart) 更方便。
 

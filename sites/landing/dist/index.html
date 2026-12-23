@@ -753,11 +753,24 @@
 
     <section id="start" class="chapter wrap" aria-labelledby="start-title">
       <div id="quickstart" data-role="use" role="region" aria-label="Unified hbx quickstart" data-zh-label="用 hbx 快速上手">
-        <div class="start-intro">
-          <h2 id="start-title" data-zh="一套 hbx 就够了。">Run it all with hbx.</h2>
-          <p class="lede" id="prerequisite" aria-live="polite">Sign in to your cluster. Pick a running sandbox you can use. Replace demo with its name to check the guest’s CPU architecture.</p>
-          <a class="source" href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/README.md#build" data-zh="获取 hbx">Get hbx</a>
+        <h2 id="start-title" data-zh="一套 hbx 就够了。">Run it all with hbx.</h2>
+        <div class="installer" data-platform="unix">
+          <div class="panel-heading">
+            <strong data-zh="一键安装">One-click install</strong>
+            <div class="tabs" role="group" data-switch="platform" aria-label="Install platform" data-zh-label="安装平台">
+              <button data-value="unix" aria-pressed="true">macOS / Linux</button>
+              <button data-value="windows" aria-pressed="false">Windows (PowerShell)</button>
+            </div>
+          </div>
+          <div class="install-line">
+            <code data-for="unix">curl -fsSL https://hybridbox.singularity-x.ai/install.sh | sh</code>
+            <code data-for="windows" hidden>irm https://hybridbox.singularity-x.ai/install.ps1 | iex</code>
+            <button class="copy" data-copy="install" aria-label="Copy install command" data-zh-label="复制安装命令"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg></button>
+          </div>
+          <p><span data-zh="从">Downloads from</span> <a class="source" href="https://github.com/SingularityX-Evolution/hybridbox/releases">GitHub Releases</a> <span data-zh="下载并自动核对 SHA256SUMS。macOS 和 Linux 安装完整版，Windows 安装纯 Go 客户端 hbx.exe。">and checks SHA256SUMS automatically. macOS/Linux get full hbx. Windows gets pure-Go client hbx.exe.</span></p>
+          <div id="install-status" role="status" aria-live="polite" aria-atomic="true"></div>
         </div>
+        <p class="lede" id="prerequisite" aria-live="polite">Sign in to your cluster. Pick an available running sandbox. Replace demo with its name to check the guest’s CPU architecture.</p>
         <div class="terminal">
           <div class="panel-heading">
             <div class="tabs" role="group" data-switch="role" aria-label="What do you want to do with hbx?" data-zh-label="选择 hbx 用法">

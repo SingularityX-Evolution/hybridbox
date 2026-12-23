@@ -56,6 +56,10 @@ async function verify(page, origin, session) {
   let keyboard = false;
   const activate = async selector => {
     if (page.snapshot) await page.snapshot({ scope: 'full_page' });
+    // Role changes can move the next control partly outside a short viewport.
+    if (selector.startsWith('[data-copy=')) {
+      await page.evaluate(s => document.querySelector(s).scrollIntoView({ block: 'center', behavior: 'instant' }), selector);
+    }
     if (keyboard) await page.press(selector, 'Enter');
     else await page.click(selector);
   };
@@ -276,6 +280,27 @@ async function verify(page, origin, session) {
     return milliseconds;
   }
 
+  async function installer(lang) {
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: async value => { window.copied = value; } }
+      });
+    });
+    for (const [platform, command] of [
+      ['windows', 'irm https://hybridbox.singularity-x.ai/install.ps1 | iex'],
+      ['unix', 'curl -fsSL https://hybridbox.singularity-x.ai/install.sh | sh']
+    ]) {
+      await choice('platform', platform);
+      assert.equal(await text('#install-status'), '');
+      assert.equal(await text('.install-line code:not([hidden])'), command);
+      await activate('[data-copy="install"]');
+      assert.equal(await page.evaluate(() => window.copied), command);
+      assert.match(await text('#install-status'), lang === 'en' ? /Install command copied/ : /已复制安装命令/);
+      await layout('install ' + platform);
+    }
+  }
+
   async function clipboard(lang) {
     const en = lang === 'en';
     // Never read or modify a developer's system clipboard.
@@ -303,6 +328,8 @@ async function verify(page, origin, session) {
         return key === 'copy';
       };
     });
+    await activate('[data-copy="install"]');
+    assert.equal(await page.evaluate(() => window.copied), await text('.install-line [data-for="unix"]'));
     await activate('[data-copy="commands"]');
     const share = await page.evaluate(() => window.copied);
     assert.equal(share, await text('#commands [data-for="share"]'));
@@ -321,6 +348,9 @@ async function verify(page, origin, session) {
     assert.doesNotMatch(host, /\nhbx |drain|panic-stop|delete/);
     await layout('host');
     await page.evaluate(() => { document.execCommand = () => false; });
+    await activate('[data-copy="install"]');
+    assert.equal(await page.evaluate(() => document.activeElement.value), await text('.install-line [data-for="unix"]'));
+    await activate('#dismiss');
     await activate('[data-copy="prompt"]');
     assert.match(await text('#copy-status'), en ? /Clipboard unavailable/ : /手动复制/);
     assert.ok(await page.evaluate(() => {
@@ -429,11 +459,13 @@ async function verify(page, origin, session) {
         await layout(lang + ' initial ' + width);
         await inspectEvents();
         const milliseconds = await examples(lang, reduced);
+        await installer(lang);
         await clipboard(lang);
         await disclosure(lang);
         await activate('#theme');
         await preferences(lang, dark ? 'light' : 'dark');
         await layout(lang + ' alternate ' + width);
+        await installer(lang);
         await drawer(width, height);
         await inspectEvents();
         results.push({ width, height, lang, reduced, milliseconds });

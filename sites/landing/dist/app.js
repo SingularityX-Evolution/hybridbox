@@ -232,6 +232,11 @@
       // Whichever runs first after the deadline closes the simulated gate.
       // This also handles a suspended timer or a skipped animation frame.
       const lock = () => {
+        const remaining = limit - (performance.now() - start);
+        if (remaining > 0) {
+          cutoff = setTimeout(lock, Math.ceil(remaining));
+          return;
+        }
         cancelAnimationFrame(frame);
         clearTimeout(cutoff);
         scope.dataset.link = 'locked';
@@ -358,7 +363,8 @@
     bindChoice('tier', showTier);
 
     const start = $('#quickstart');
-    const status = $('#copy-status');
+    const commandStatus = $('#copy-status');
+    const installStatus = $('#install-status');
     const manual = $('#manual-copy');
     const field = $('#copy-field');
     let copyVersion = 0;
@@ -368,17 +374,18 @@
       const role = start.dataset.role;
       for (const block of all('#commands pre')) block.hidden = block.dataset.for !== role;
       $('#prerequisite').textContent = {
-        use: t('Sign in to your cluster. Pick a running sandbox you can use. Replace demo with its name to check the guest’s CPU architecture.',
+        use: t('Sign in to your cluster. Pick an available running sandbox. Replace demo with its name to check the guest’s CPU architecture.',
           '先登录集群，找到一台你能用、正在运行的沙箱。把 demo 换成它的名字，就能查看虚拟机的 CPU 架构。'),
         share: t('On an Apple silicon Mac, set CONSOLE and PAIR_ID from Add Node. Approval installs a background service. For Linux, follow the manual enrollment steps below.',
           '在 Apple 芯片的 Mac 上，用控制台「添加节点」给出的地址和配对 ID 设置 CONSOLE 和 PAIR_ID。批准后会安装后台服务。Linux 请按下方步骤手动接入。'),
         host: t('Use a private directory and a full hbx build. Set your HTTPS OIDC issuer and project. Prepare the membership map, PostgreSQL config and snapshot key. This starts a loopback listener.',
           '在私有目录里用完整版 hbx，设置 HTTPS OIDC 签发方和项目名。准备好成员表、PostgreSQL 配置和快照密钥。示例只监听本机。')
       }[role];
+      for (const block of all('.install-line code')) block.hidden = block.dataset.for !== $('.installer').dataset.platform;
       copyVersion++;
       manual.hidden = true;
       field.value = '';
-      status.textContent = '';
+      commandStatus.textContent = installStatus.textContent = '';
     }
 
     function prompt() {
@@ -422,10 +429,13 @@
       const version = ++copyVersion;
       copyTrigger = event.currentTarget;
       const isPrompt = copyTrigger.dataset.copy === 'prompt';
-      const value = isPrompt ? prompt() : $('#commands pre:not([hidden])').textContent.trim();
+      const install = copyTrigger.dataset.copy === 'install';
+      const status = install ? installStatus : commandStatus;
+      const selector = install ? '.install-line code:not([hidden])' : '#commands pre:not([hidden])';
+      const value = isPrompt ? prompt() : $(selector).textContent.trim();
       let ok = false;
       manual.hidden = true;
-      status.textContent = '';
+      commandStatus.textContent = installStatus.textContent = '';
       try {
         await navigator.clipboard.writeText(value);
         ok = true;
@@ -434,7 +444,8 @@
       }
       if (version !== copyVersion) return;
       if (ok) {
-        status.textContent = isPrompt ? t('Agent prompt copied.', '已复制提示词。') : t('hbx commands copied.', '已复制 hbx 命令。');
+        status.textContent = install ? t('Install command copied.', '已复制安装命令。')
+          : isPrompt ? t('Agent prompt copied.', '已复制提示词。') : t('hbx commands copied.', '已复制 hbx 命令。');
       } else {
         status.textContent = t('Clipboard unavailable. Copy the selected text below.', '无法访问剪贴板。请手动复制下方选中的文字。');
         manual.hidden = false;
@@ -446,10 +457,11 @@
     all('[data-copy]').forEach(button => button.addEventListener('click', copy));
     $('#dismiss').addEventListener('click', () => {
       manual.hidden = true;
-      status.textContent = '';
+      commandStatus.textContent = installStatus.textContent = '';
       copyTrigger?.focus();
     });
     bindChoice('role', showCommands);
+    bindChoice('platform', showCommands);
     for (const link of all('[data-start]')) {
       link.addEventListener('click', () => {
         const tab = $('[data-switch="role"] [data-value="' + link.dataset.start + '"]');
