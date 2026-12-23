@@ -15,4 +15,4 @@
 
 ## License
 
-- [ ] I have read [LICENSE](../LICENSE) (MITNC-1.0) and [CONTRIBUTING.md](../CONTRIBUTING.md) and agree to license this contribution under the project's terms.
+- [ ] I have read the [MIT License](../LICENSE) and [CONTRIBUTING.md](../CONTRIBUTING.md) and agree to license this contribution under the project's terms.

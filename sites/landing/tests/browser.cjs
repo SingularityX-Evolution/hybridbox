@@ -114,6 +114,8 @@ async function verify(page, origin, session) {
     assert.match(await text('h1'), lang === 'en' ? /Share one computer\. Use a whole cluster\./ : /贡献一台电脑，\s*拥有一整个集群。/);
     assert.match(await text('.intro-wide'), lang === 'en' ? /hbx[\s\S]*same CLI.*AI agents.*microVM/ : /hbx.*Mac[\s\S]*AI Agent.*hbx/);
     assert.match(await text('title'), lang === 'en' ? /cluster/ : /集群/);
+    assert.equal(await text('a[href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/LICENSE"]'),
+      lang === 'en' ? 'MIT License' : 'MIT 许可证');
     assert.match(await text('.milestones p'), lang === 'en' ? /M3 and M4 are planned/ : /M3、M4 仍在规划中/);
     assert.match(await attr('#theme', 'aria-label'), lang === 'en' ? /theme/ : /模式/);
     if (lang === 'zh') {
