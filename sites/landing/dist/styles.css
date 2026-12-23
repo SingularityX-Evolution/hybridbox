@@ -903,7 +903,21 @@ details p:last-child { margin-bottom: 0; }
 
 /* Quickstart and source references */
 #quickstart { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); column-gap: 7%; align-items: center; }
-.start-intro .source { margin-top: .8rem; }
+#start-title, .installer { margin-bottom: 2.25rem; }
+.installer .panel-heading { flex-wrap: wrap; gap: .25rem 1rem; }
+.installer .tabs { gap: 1.2rem; }
+.install-line { display: flex; align-items: center; justify-content: space-between; gap: .7rem; padding-block: .75rem; }
+.install-line code { overflow-wrap: anywhere; font: clamp(.875rem, 1.1vw, 1rem)/1.65 var(--mono); }
+.install-line .copy { color: var(--signal-text); }
+.installer p, #install-status { font-size: .92rem; line-height: 1.6; color: var(--muted); }
+.installer p { text-wrap: balance; }
+.installer .source { padding: 0; }
+#install-status { color: var(--signal-text); min-height: 1.6em; }
+@media (max-width: 44rem) {
+  #start-title, .installer { margin-bottom: 1rem; }
+  .installer .tabs { gap: .85rem; }
+  .installer .tabs button { font-size: .82rem; }
+}
 .terminal { min-width: 0; }
 .terminal .panel-heading { border-top: 1px solid var(--line); padding-top: 0; flex-wrap: nowrap; }
 .terminal .tabs { min-width: 0; gap: clamp(1rem, 1.65vw, 2.1rem); }

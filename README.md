@@ -39,6 +39,22 @@ Use **PostgreSQL for production**. The control plane requires one writer and ver
 
 The [verification guide](docs/hybridbox-verification.md) covers the PostgreSQL 17 test cluster and CI checks.
 
+## Install (`hbx`)
+
+On Apple silicon macOS or Linux (x86-64 or arm64), install the full CLI in `~/.local/bin` and follow the printed PATH hint if needed.
+
+```sh
+curl -fsSL https://hybridbox.singularity-x.ai/install.sh | sh
+```
+
+On Windows x64, run this in PowerShell and open a new terminal. The pure-Go client includes creator egress. Node and control commands require Linux or macOS.
+
+```powershell
+irm https://hybridbox.singularity-x.ai/install.ps1 | iex
+```
+
+Both scripts resolve the latest tag from [GitHub Releases](https://github.com/SingularityX-Evolution/hybridbox/releases), check the binary against that tag’s `SHA256SUMS` before installation, then run `hbx version`. Set `HBX_VERSION` to a published tag to pin a release. For the source examples below, replace `bin/hbx` with `hbx` if using the installed CLI.
+
 ## Build
 
 Build the full CLI from the repository root on Linux or macOS with Go 1.27.2.
