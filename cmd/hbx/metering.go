@@ -14,10 +14,6 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
-func init() {
-	meteringCommand = runMeteringCommand
-}
-
 func runMeteringCommand(a *app, ctx context.Context, args []string) error {
 	if len(args) == 0 {
 		return a.meteringSummary(ctx, nil)
@@ -26,7 +22,7 @@ func runMeteringCommand(a *app, ctx context.Context, args []string) error {
 	case "help", "-h", "--help":
 		_, err := fmt.Fprintln(a.out, `hbx usage [--scope project|user|sandbox|org] [--scope-id ID] [--from RFC3339] [--to RFC3339]
 hbx metering summary [--scope project|user|sandbox|org] [--scope-id ID] [--from RFC3339] [--to RFC3339]
-hbx metering ledger [--subject SUB] [--sandbox ID] [--metric KIND] [--from RFC3339] [--to RFC3339] [--limit N] [--offset N]`)
+hbx metering ledger [--subject SUB] [--sandbox ID] [--metric KIND] [--from RFC3339] [--to RFC3339] [--limit N] [--offset N]`+adjustHelp)
 		return err
 	case "summary":
 		return a.meteringSummary(ctx, args[1:])
@@ -36,7 +32,7 @@ hbx metering ledger [--subject SUB] [--sandbox ID] [--metric KIND] [--from RFC33
 		if strings.HasPrefix(args[0], "-") {
 			return a.meteringSummary(ctx, args)
 		}
-		return fmt.Errorf("unknown metering subcommand %q; expected summary or ledger", args[0])
+		return fmt.Errorf("unknown metering subcommand %q; see hbx metering help", args[0])
 	}
 }
 

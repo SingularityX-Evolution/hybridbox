@@ -38,5 +38,5 @@ Replenishment reserves a physical core and 512 MiB of host memory, and
 leaves an additional GiB above the disk floor. Admission on the host
 includes blank machines. The scheduler counts only assigned CPU, memory
 and VM slots because foreground work may evict idle blanks. Use
-`sbx node warm-pool status --node NODE_ID --json` as a project owner or
+`hbx node warm-pool status --node NODE_ID --json` as a project owner or
 operator to inspect current targets and ready and warming counts.

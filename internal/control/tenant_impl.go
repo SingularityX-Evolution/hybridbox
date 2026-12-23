@@ -16,7 +16,7 @@ var directoryEnabled atomic.Bool
 
 // EnableTenantDirectory opts all subsequent New and NewSupervisor calls in
 // this process into the directory. Call it before constructing a server (as
-// sbx does). It does not change an already running server.
+// hbx does). It does not change an already running server.
 //
 // By default, control.New keeps the legacy single-project identity fast path
 // only for closed registration, no domains, zero defaults and no organizations.

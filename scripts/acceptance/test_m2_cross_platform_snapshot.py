@@ -27,7 +27,6 @@ SAMPLE_COMMIT = "5b70e4be3fa948ff3975da33b34a57de32187b5f"
 
 def _clean_deps_output() -> list[str]:
     return list(acc.HBX_REQUIRED_PACKAGES) + [
-        f"{acc.HBX_MODULE}/internal/egress",
         "fmt",
         "net/http",
     ]
@@ -81,7 +80,8 @@ def _build_full_hardware_fixture(tmp_dir: pathlib.Path) -> tuple[dict, pathlib.P
             {
                 "target": f"{goos}/{goarch}",
                 "env": {"GOOS": goos, "GOARCH": goarch, "CGO_ENABLED": "0"},
-                "argv": ["/usr/local/go/bin/go", "list", "-mod=readonly", "-deps", "./cmd/hbx"],
+                "argv": ["/usr/local/go/bin/go", "list", "-mod=readonly",
+                         *([] if goos == "windows" else ["-tags", "hbx_client_only"]), "-deps", "./cmd/hbx"],
                 "exit_code": 0,
                 "artifact_path": artifact,
                 "deps_output": _clean_deps_output(),
@@ -380,6 +380,17 @@ class M2CrossPlatformSnapshotAcceptanceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             ev, manifest_path, _ = _build_full_hardware_fixture(root)
+
+            for index in (0, 3):
+                with self.subTest(wrong_build=index):
+                    changed = copy.deepcopy(ev["hbx_purity_receipt"])
+                    changed["targets"][index]["argv"] = changed["targets"][3-index]["argv"]
+                    result = acc.validate_hbx_four_platform_purity(REPO_ROOT, build_purity_receipt=changed)
+                    self.assertTrue(any("argv" in e for e in result["errors"]))
+
+            for driver in ("modernc.org/sqlite", "github.com/jackc/pgx/v5/stdlib"):
+                _, violations = acc.recompute_hbx_dep_purity([*_clean_deps_output(), driver])
+                self.assertTrue(violations, driver)
 
             ev_env = copy.deepcopy(ev)
             ev_env["hbx_purity_receipt"]["targets"][3]["env"]["GOOS"] = "linux"

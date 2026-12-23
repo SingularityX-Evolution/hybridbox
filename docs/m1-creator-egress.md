@@ -8,10 +8,10 @@ Hybridbox 默认隔离沙箱直连公网。当开发任务或 AI Agent 需要访
 
 ```mermaid
 flowchart LR
-    Guest["Linux Guest<br/>127.0.0.1:3128"] -->|SSH 反向转发| Agent["Compute Node (sbx agent)<br/>仅持有短期 egress grant"]
+    Guest["Linux Guest<br/>127.0.0.1:3128"] -->|SSH 反向转发| Agent["Compute Node (hbx agent)<br/>仅持有短期 egress grant"]
     Agent <-->|授权 tailcat / DERP 隧道| Daemon["Creator Workstation (hbx daemon)<br/>role=egress-only, compute_quota=0"]
     Daemon -->|私有上游文件| Upstream["Direct 或本机上游代理<br/>Clash / HTTP / HTTPS / SOCKS5"]
-    Daemon -.->|200ms 心跳 / 650ms 租约超时| Control["Control Plane (sbx control)"]
+    Daemon -.->|200ms 心跳 / 650ms 租约超时| Control["Control Plane (hbx control)"]
     Control -.->|Grant 签发与撤销| Agent
 ```
 

@@ -1,40 +1,42 @@
 ---
 title: CLI 指南
-description: 使用现有 sbx 命令登记节点、创建实例、执行命令和连接服务。
+description: 使用 hbx 命令登记节点、创建实例、执行命令和连接服务。
 ---
 
-以下命令从仓库根目录运行。全局 `--config` 与 `--json` 放在子命令之前；子命令参数可放在实例名称之后。`bin/sbx help` 已在当前本机执行验证，下列资源操作模板已按代码核对，但没有为编写文档再次创建或修改 VM。
+以下命令从仓库根目录运行。全局 `--config` 与 `--json` 放在子命令之前；子命令参数可放在实例名称之后。运行 `bin/hbx --help` 查看当前构建提供的命令。
+
+Linux 和 macOS 默认提供完整版。Windows 的 `hbx.exe` 和使用 `-tags hbx_client_only` 构建的客户端支持沙箱操作、快照、用量查询和创建者出口。运行 `control`、`dev-idp`、`node`、`agent`、`doctor`、`tenant` 或 `metering adjust` 需要完整版。
 
 ## 前提
 
-你需要已构建的 `bin/sbx`、可访问的 HTTPS 控制面、固定 CA、OIDC issuer，以及有相应角色的项目账号。创建 VM 前还需要已登记并运行 Agent 的节点、可用运行时、批准的环境清单和镜像。环境清单中的节点文件路径及摘要必须真实有效。
+你需要已构建的 `bin/hbx`、可访问的 HTTPS 控制面、固定 CA、OIDC issuer，以及有相应角色的项目账号。创建 VM 前还需要已登记并运行 Agent 的节点、可用运行时、批准的环境清单和镜像。环境清单中的节点文件路径及摘要必须真实有效。
 
 文中的 `CLIENT.json`、`NODE`、`ENVIRONMENT.json`、`OP_ID`、`LINK_ID` 是待替换值。不要将示例输出中的标识符直接当成资源。已有本机演示使用 [快速体验](/docs/quickstart) 更方便。
 
 ## 登录与目录
 
 ```sh
-bin/sbx help
-bin/sbx --config CLIENT.json login \
+bin/hbx help
+bin/hbx --config CLIENT.json login \
   --url https://control.example.test \
   --ca /private/path/control-ca.pem \
   --issuer https://idp.example.test
-bin/sbx --config CLIENT.json --json nodes
-bin/sbx --config CLIENT.json --json list
-bin/sbx --config CLIENT.json operations
-bin/sbx doctor
+bin/hbx --config CLIENT.json --json nodes
+bin/hbx --config CLIENT.json --json list
+bin/hbx --config CLIENT.json operations
 ```
 
 普通登录会给出浏览器授权 URL。token 保存在私有配置中；不要复制进文档或命令行。开发 fixture 必须显式指定 loopback issuer 和 `--dev --subject alice`，不能作为企业登录方式。
 
-## 登记节点
+## 登记节点（完整版）
 
 owner 签发一次性 token，新设备从 stdin 读取它。以下模板会创建登记凭证与本地设备身份，仅在准备纳管新节点时运行：
 
 ```sh
-bin/sbx --config CLIENT.json --json node enrollment create \
+bin/hbx doctor
+bin/hbx --config CLIENT.json --json node enrollment create \
   --project poc --ttl 10m --owner SUBJECT
-bin/sbx node join --name NODE --state /private/new-node-state \
+bin/hbx node join --name NODE --state /private/new-node-state \
   --url https://control.example.test --ca /private/path/control-ca.pem \
   --token-stdin
 ```
@@ -44,7 +46,7 @@ bin/sbx node join --name NODE --state /private/new-node-state \
 启动 Agent 还需要独立的环境白名单 JSON 数组、对应架构的 guest helper 与短 runtime-state 路径：
 
 ```sh
-bin/sbx agent \
+bin/hbx agent \
   --config /private/new-node-state/node.json \
   --helper /approved/bin/sbx-guest-helper-linux-arm64 \
   --environments /approved/environments.json \
@@ -59,14 +61,14 @@ bin/sbx agent \
 create 的 environment 参数是单个 Environment JSON 对象，与 Agent 白名单数组不同。创建前确认本轮资源清单和磁盘预算；本机演示最多两台 2 vCPU / 2 GiB VM。
 
 ```sh
-bin/sbx --config CLIENT.json create research \
+bin/hbx --config CLIENT.json create research \
   --node NODE --runtime mac-vz --environment ENVIRONMENT.json \
   --cpu 2 --memory 2048 --disk 1 \
   --idempotency-key research-create-001 --wait
-bin/sbx --config CLIENT.json stop research \
+bin/hbx --config CLIENT.json stop research \
   --idempotency-key research-stop-001 --wait
-bin/sbx --config CLIENT.json start research --wait
-bin/sbx --config CLIENT.json operations OP_ID --wait
+bin/hbx --config CLIENT.json start research --wait
+bin/hbx --config CLIENT.json operations OP_ID --wait
 ```
 
 CLI 默认工作盘为 4 GiB；示例显式限制为 1 GiB。`--wait` 等待操作结果，Unknown 会报错，不能当作安全重跑许可。丢回包时保留原幂等键，先核对 Operation。
@@ -76,8 +78,8 @@ CLI 默认工作盘为 4 GiB；示例显式限制为 1 GiB。`--wait` 等待操�
 ## 执行与终端
 
 ```sh
-bin/sbx --config CLIENT.json exec research -- uname -srm
-bin/sbx --config CLIENT.json exec research --cwd /workspace --timeout 30s \
+bin/hbx --config CLIENT.json exec research -- uname -srm
+bin/hbx --config CLIENT.json exec research --cwd /workspace --timeout 30s \
   -- sh -lc 'pwd; ls'
 ```
 
@@ -88,7 +90,7 @@ bin/sbx --config CLIENT.json exec research --cwd /workspace --timeout 30s \
 真正的持续 shell 使用 `terminal`，但这个命令是 NDJSON 桥接协议，**不是直接可敲命令的原始终端**：
 
 ```sh
-bin/sbx --config CLIENT.json terminal research --cols 100 --rows 30
+bin/hbx --config CLIENT.json terminal research --cols 100 --rows 30
 ```
 
 其 stdin 接受 input/resize/close JSON，stdout 产生 ready/output/exit。交互体验可直接使用 Web 控制台；协议见 [连接参考](/docs/api/connections)。终端在原连接上续签最长 5 分钟的短期授权，连续 5 分钟没有输入或输出才按闲置关闭；断连不会自动重放。
@@ -98,17 +100,17 @@ bin/sbx --config CLIENT.json terminal research --cols 100 --rows 30
 先让应用在目标 guest 的 8080 端口监听，再注册服务并连接：
 
 ```sh
-bin/sbx --config CLIENT.json service add research web --port 8080
-bin/sbx --config CLIENT.json service list
-bin/sbx --config CLIENT.json connect research web --listen 127.0.0.1:18080
+bin/hbx --config CLIENT.json service add research web --port 8080
+bin/hbx --config CLIENT.json service list
+bin/hbx --config CLIENT.json connect research web --listen 127.0.0.1:18080
 ```
 
 这个连接只在本机 loopback 监听，不是公网端口发布。实例之间的 Link 使用来源 guest 的 loopback 端口：
 
 ```sh
-bin/sbx --config CLIENT.json link create source research web --port 18080
-bin/sbx --config CLIENT.json link list
-bin/sbx --config CLIENT.json link revoke LINK_ID
+bin/hbx --config CLIENT.json link create source research web --port 18080
+bin/hbx --config CLIENT.json link list
+bin/hbx --config CLIENT.json link revoke LINK_ID
 ```
 
 source、research 必须是不同实例，且调用者对两端都有写权限。注册服务或 Link 不会替你启动应用。
@@ -118,9 +120,9 @@ source、research 必须是不同实例，且调用者对两端都有写权限�
 owner 先注册 profile，节点管理员提供对应凭证引用及批准的端点。模板中的 PROFILE.json 不得含密码：
 
 ```sh
-bin/sbx --config CLIENT.json storage add --file PROFILE.json
-bin/sbx --config CLIENT.json storage list
-bin/sbx --config CLIENT.json create research-data \
+bin/hbx --config CLIENT.json storage add --file PROFILE.json
+bin/hbx --config CLIENT.json storage list
+bin/hbx --config CLIENT.json create research-data \
   --node NODE --runtime mac-vz --environment ENVIRONMENT.json \
   --cpu 2 --memory 2048 --disk 1 \
   --mount sample=/data/sample --wait
@@ -131,7 +133,7 @@ bin/sbx --config CLIENT.json create research-data \
 ## 撤销访问
 
 ```sh
-bin/sbx --config CLIENT.json revoke --kind grant --id GRANT_ID
+bin/hbx --config CLIENT.json revoke --kind grant --id GRANT_ID
 ```
 
 kind 支持 node、member、grant、link，具体权限见 [认证与权限](/docs/api/auth)。撤权不会自动停止所有计算；不要把身份状态与 VM 状态混为一谈。

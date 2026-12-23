@@ -12,7 +12,7 @@
 
 1. 运行 `./scripts/verify.sh` 和 `./scripts/build.sh`。保存构建清单、镜像和内核摘要。
 2. 暂停新请求，等待操作达到终态。备份控制库、密钥、节点日志、运行时记录与干净停机后的磁盘。记录共享和撤权状态。
-3. 先在隔离环境核对控制面、Agent 和 Linux Host Helper。运行 `sbx --json nodes`，检查 `resource_sizing`、`resource_limits` 和 `status.capacity`。旧节点可能只支持默认规格。
+3. 先在隔离环境核对控制面、Agent 和 Linux Host Helper。运行 `hbx --json nodes`，检查 `resource_sizing`、`resource_limits` 和 `status.capacity`。旧节点可能只支持默认规格。
 4. 回退前核对未决操作和已应用规格。必要时先调回旧运行时支持的规格，再切换二进制。恢复时使用同一恢复点的数据库、节点记录和磁盘，并重新核对后续撤权。
 
 ## 隔离验收
@@ -31,17 +31,17 @@ NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1 \
 在两个不同架构的独立 KVM 测试节点上，按[镜像和 Linux 主机说明](../../images/README.md)用批准的内核、根盘和候选 Helper。每个节点使用测试专用控制面、库、允许列表、Helper 根目录、节点身份及测试用户。确认 `/dev/kvm`、Firecracker/jailer 1.17.0，并验证候选 Host Helper 的 `probe`、节点在线连接及能力字段。先用一台普通节点，再用已配对的项目共享节点，各自使用本次的空状态和测试实例。
 
 ```sh
-sbx create sizing-test --runtime linux-firecracker --node TEST-NODE \
+hbx create sizing-test --runtime linux-firecracker --node TEST-NODE \
   --environment /absolute/test-environment.json --cpu 1 --memory 1536 --disk 1 --wait
-sbx exec sizing-test -- sh -ceu 'printf root > "$HOME/sizing-root"; printf work > /workspace/sizing-work; sync'
-sbx exec sizing-test -- sh -ceu 'nproc --all; grep MemTotal /proc/meminfo; cat /etc/hybridbox/sandbox-id /proc/sys/kernel/random/boot_id; findmnt -T "$HOME/sizing-root"; findmnt -T /workspace/sizing-work; sha256sum "$HOME/sizing-root" /workspace/sizing-work'
-sbx stop sizing-test --wait
-sbx resize sizing-test --cpu 2 --memory 2048 --idempotency-key release-sizing-up --wait
-sbx start sizing-test --wait
+hbx exec sizing-test -- sh -ceu 'printf root > "$HOME/sizing-root"; printf work > /workspace/sizing-work; sync'
+hbx exec sizing-test -- sh -ceu 'nproc --all; grep MemTotal /proc/meminfo; cat /etc/hybridbox/sandbox-id /proc/sys/kernel/random/boot_id; findmnt -T "$HOME/sizing-root"; findmnt -T /workspace/sizing-work; sha256sum "$HOME/sizing-root" /workspace/sizing-work'
+hbx stop sizing-test --wait
+hbx resize sizing-test --cpu 2 --memory 2048 --idempotency-key release-sizing-up --wait
+hbx start sizing-test --wait
 # Repeat the guest check and compare file hashes, devices and sandbox ID.
-sbx stop sizing-test --wait
-sbx resize sizing-test --cpu 1 --memory 1280 --idempotency-key release-sizing-down --wait
-sbx start sizing-test --wait
+hbx stop sizing-test --wait
+hbx resize sizing-test --cpu 1 --memory 1280 --idempotency-key release-sizing-down --wait
+hbx start sizing-test --wait
 # Repeat the guest check. Verify the boot ID changes and vCPU/RAM follow both requests.
 ```
 

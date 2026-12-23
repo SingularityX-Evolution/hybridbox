@@ -1,3 +1,5 @@
+//go:build !windows && !hbx_client_only
+
 package main
 
 import (

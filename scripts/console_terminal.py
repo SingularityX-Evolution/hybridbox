@@ -1,4 +1,4 @@
-"""Bounded, authenticated console sessions backed by the sbx terminal protocol."""
+"""Bounded, authenticated console sessions backed by the hbx terminal protocol."""
 import base64
 from collections import deque
 import json

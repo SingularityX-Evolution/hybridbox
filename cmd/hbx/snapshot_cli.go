@@ -12,10 +12,6 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
-func init() {
-	snapshotCommand = runSnapshotCommand
-}
-
 func runSnapshotCommand(a *app, ctx context.Context, args []string) error {
 	if len(args) == 0 {
 		return a.snapshotUsage()

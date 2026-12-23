@@ -22,8 +22,8 @@ description: 从挂载配置到实际健康状态，明确单机演示与共享�
 ```
 
 ```sh
-bin/sbx --config CLIENT.json storage add --file PROFILE.json
-bin/sbx --config CLIENT.json storage list
+bin/hbx --config CLIENT.json storage add --file PROFILE.json
+bin/hbx --config CLIENT.json storage list
 ```
 
 秘密内容由节点的凭证解析机制提供。不要把密码放进 URL、镜像、命令行或普通日志。具体节点凭证文件及 guest 挂载流程见仓库 `internal/storage/README.md`。

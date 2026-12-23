@@ -1,48 +1,18 @@
+//go:build !windows && !hbx_client_only
+
 package main
 
 import (
-	"bytes"
-	"context"
 	"encoding/json"
-	"encoding/pem"
 	"net/http"
-	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
-func meteringSBXConfig(t *testing.T, handler http.HandlerFunc) string {
-	t.Helper()
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		handler(w, r)
-	}))
-	t.Cleanup(srv.Close)
-	dir := t.TempDir()
-	ca := filepath.Join(dir, "ca.pem")
-	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0600); err != nil {
-		t.Fatal(err)
-	}
-	cfgPath := filepath.Join(dir, "client.json")
-	if err := client.Save(cfgPath, client.Config{URL: srv.URL, CAFile: ca, Token: "sbx-test-token"}); err != nil {
-		t.Fatal(err)
-	}
-	return cfgPath
-}
-
-func callSBXMetering(cfg string, args []string) (string, string, error) {
-	var out, errout bytes.Buffer
-	err := run(context.Background(), append([]string{"--config", cfg}, args...), strings.NewReader(""), &out, &errout)
-	return out.String(), errout.String(), err
-}
-
-func TestMeteringSBXSummaryLedgerAndAdjust(t *testing.T) {
+func TestMeteringSummaryLedgerAndAdjust(t *testing.T) {
 	now := time.Date(2026, 12, 21, 19, 30, 0, 0, time.UTC)
 	var lastMethod, lastPath, lastQuery, lastIdem string
 	var lastAdjBody struct {
@@ -52,7 +22,7 @@ func TestMeteringSBXSummaryLedgerAndAdjust(t *testing.T) {
 		SandboxID  string `json:"sandbox_id"`
 	}
 
-	cfg := meteringSBXConfig(t, func(w http.ResponseWriter, r *http.Request) {
+	cfg := remoteCLIConfig(t, func(w http.ResponseWriter, r *http.Request) {
 		lastMethod = r.Method
 		lastPath = r.URL.Path
 		lastQuery = r.URL.RawQuery
@@ -107,7 +77,7 @@ func TestMeteringSBXSummaryLedgerAndAdjust(t *testing.T) {
 	})
 
 	// Table summary output.
-	out, _, err := callSBXMetering(cfg, []string{"metering", "summary", "--scope", "project", "--scope-id", "poc"})
+	out, _, err := callRemoteCLI(cfg, []string{"metering", "summary", "--scope", "project", "--scope-id", "poc"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +91,7 @@ func TestMeteringSBXSummaryLedgerAndAdjust(t *testing.T) {
 	}
 
 	// JSON ledger output.
-	out, _, err = callSBXMetering(cfg, []string{"--json", "metering", "ledger", "--metric", "vcpu_seconds", "--limit", "10"})
+	out, _, err = callRemoteCLI(cfg, []string{"--json", "metering", "ledger", "--metric", "vcpu_seconds", "--limit", "10"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +101,7 @@ func TestMeteringSBXSummaryLedgerAndAdjust(t *testing.T) {
 	}
 
 	// Negative adjustment submission.
-	out, _, err = callSBXMetering(cfg, []string{"--json", "metering", "adjust", "--metric", "vcpu_seconds", "--delta", "-7200", "--subject", "bob", "--sandbox", "sbx-1", "--idempotency-key", "key-00000001", "--reason", "manual reversal"})
+	out, _, err = callRemoteCLI(cfg, []string{"--json", "metering", "adjust", "--metric", "vcpu_seconds", "--delta", "-7200", "--subject", "bob", "--sandbox", "sbx-1", "--idempotency-key", "key-00000001", "--reason", "manual reversal"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +122,7 @@ func TestMeteringSBXSummaryLedgerAndAdjust(t *testing.T) {
 		{"metering", "adjust", "--metric", "vcpu_seconds", "--delta", "0"},
 		{"metering", "bogus"},
 	} {
-		if _, _, err := callSBXMetering(cfg, bad); err == nil {
+		if _, _, err := callRemoteCLI(cfg, bad, ""); err == nil {
 			t.Fatalf("accepted invalid args %v", bad)
 		}
 	}

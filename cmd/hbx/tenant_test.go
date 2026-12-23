@@ -1,3 +1,5 @@
+//go:build !windows && !hbx_client_only
+
 package main
 
 import (
@@ -74,13 +76,13 @@ func TestTenantCLIProjectSelection(t *testing.T) {
 
 func TestTenantCLIRejectsInvalidArgs(t *testing.T) {
 	for _, args := range []string{"members set --member bob --role root", "quotas set --max-vcpu -1", "quotas set", "quotas set --target-project dev", "quotas get --target-project ../dev", "quotas get --scope bad", "projects use --project ../dev", "orgs disable", "register --project dev"} {
-		if _, _, err := callRemoteCLI("/missing", append([]string{"tenant"}, strings.Fields(args)...), ""); err == nil || !strings.Contains(err.Error(), "sbx tenant") {
+		if _, _, err := callRemoteCLI("/missing", append([]string{"tenant"}, strings.Fields(args)...), ""); err == nil || !strings.Contains(err.Error(), "hbx tenant") {
 			t.Fatalf("%s: %v", args, err)
 		}
 	}
 }
 
-// Exercise sbx's normal init, zero-value closed configuration, TLS, OIDC
+// Exercise hbx's normal init, zero-value closed configuration, TLS, OIDC
 // login, project selection and membership enforcement together.
 func TestTenantClosedServerCLI(t *testing.T) {
 	idp := httptest.NewUnstartedServer(nil)

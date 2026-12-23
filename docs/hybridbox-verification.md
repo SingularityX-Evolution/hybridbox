@@ -4,10 +4,10 @@
 
 在仓库根目录运行 `./scripts/verify.sh`。它检查格式和配置，执行模块校验、Go 单元与竞态测试、回环集成、Python 和浏览器逻辑单测及四平台交叉编译。
 
-- `./scripts/build.sh` 在四个目标（`darwin/arm64`、`linux/amd64`、`linux/arm64`、`windows/amd64`）上检查 `hbx` 的纯客户端依赖边界（禁止链接 `control`/`agent`/`runtime`/`guest`/`snapshot`/`warmpool` 等后端包），输出 15 个平台二进制和带 SHA-256 摘要的 `bin/manifest.json`。
+- `./scripts/build.sh` 在四个目标（`darwin/arm64`、`linux/amd64`、`linux/arm64`、`windows/amd64`）上检查 `hbx` 的纯客户端依赖边界（禁止链接 `control`/`agent`/`runtime`/`guest`/`snapshot`/`warmpool` 等后端包），在 Linux 和 macOS 上以 `-tags hbx_client_only` 检查依赖，Windows 则检查默认构建。脚本输出 12 个平台二进制和带 SHA-256 摘要的 `bin/manifest.json`。
 - `images/build-dev-toolchain.sh --dry-run --print-plan --arch amd64` 在任意宿主上输出开发者工具链基镜像的确定性 JSON 构建计划，无需 root 或 KVM。
 - `python3 scripts/benchmarks/m2_benchmark.py --mode simulated --format both` 验证 M2 基准报告生成器与 FastCDC 增量去重/规范化文件树校验逻辑（明确标记为 `simulated`，绝不伪充实机测量数据）。
-- `python3 scripts/acceptance/m2_cross_platform_snapshot.py --mode simulated --format both` 验证 Type A 跨平台快照验收清单逻辑、篡改拒收规则、`/run/sbx-secrets` 零泄漏检查及 `cmd/hbx` 当前目录直接静态导入扫描（注意：模拟模式不执行四目标 `go list -deps` 传递依赖采集，完整四目标传递依赖重算须在实机/构建主机通过 `--mode hardware` 核验）。
+- `python3 scripts/acceptance/m2_cross_platform_snapshot.py --mode simulated --format both` 验证 Type A 跨平台快照验收清单逻辑、篡改拒收规则、`/run/sbx-secrets` 零泄漏检查及 `cmd/hbx` 客户端文件的直接静态导入扫描（注意：模拟模式不执行四目标 `go list -deps` 传递依赖采集，完整四目标传递依赖重算须在实机/构建主机通过 `--mode hardware` 核验）。
 - `./scripts/acceptance/mac-vz/verify-provider.sh` 通过本地 HTTP 服务模拟丢包、幂等恢复和乱序轮询。
 - 在 `sites/docs` 运行 `npm run check:content` 校验文档链接和侧栏条目。
 - [登录与控制台入口](../sites/landing/README.md)和[产品站](../sites/hybridbox/README.md)提供独立的浏览器检查。
@@ -29,7 +29,7 @@ go test -mod=readonly -race -count=1 -v -run '^TestPostgres' ./internal/control 
 | Apple Silicon Mac | 来宾启动、交互终端、撤权、工作盘持久化与 APFS CoW / Warm Pool 耗时 | [Mac VZ 验收指南](../scripts/acceptance/mac-vz/README.md) · `cmd/sbx-runtime-smoke` |
 | Linux KVM | 独立网络命名空间、受限 `sbx-host-helper`、RO RootFS + Overlay Delta、来宾重启与删除计算 | [镜像与 Linux 宿主指南](../images/README.md) · `images/verify-linux.py` |
 | M2 端到端基准（实机） | 冷全拷贝 vs CoW vs Warm Pool 认领耗时（目标 CoW 降幅 `>= 50%`、Warm Pool p95 `< 1.5s`）、5% 修改增量快照新上传体积 `< 15%`、双向跨架构恢复 | `python3 scripts/benchmarks/m2_benchmark.py --mode hardware --input-json "$EVIDENCE" --format both`（单次 `sbx-runtime-smoke` 耗时可由 `extract_runtime_smoke_sample` 提取合并） |
-| M2 跨平台加密快照验收（实机） | `mac-vz (arm64)` <-> `linux-firecracker (amd64)` 双向互迁、脱敏采集记录核对、`hbx snapshot` 真实 CLI 回执、阶段绑定篡改 Fail-Closed、`/run/sbx-secrets`（`0711` `tmpfs`）零泄漏与四平台原始传递依赖重算及二进制摘要校验 | `python3 scripts/acceptance/m2_cross_platform_snapshot.py --mode hardware --evidence "$EVIDENCE" --manifest bin/manifest.json --expected-commit "$EXPECTED_COMMIT"` |
+| M2 跨平台加密快照验收（实机） | `mac-vz (arm64)` <-> `linux-firecracker (amd64)` 双向互迁、脱敏采集记录核对、`hbx snapshot` 真实 CLI 回执、阶段绑定篡改 Fail-Closed、`/run/sbx-secrets`（`0711` `tmpfs`）零泄漏与四平台客户端传递依赖重算及发行版二进制摘要校验 | `python3 scripts/acceptance/m2_cross_platform_snapshot.py --mode hardware --evidence "$EVIDENCE" --manifest bin/manifest.json --expected-commit "$EXPECTED_COMMIT"` |
 | 资源调整 | 对照运行时和来宾实际规格，核对文件与实例标识 | [资源调整发布说明](releases/sandbox-resource-sizing.md) |
 | 存储与控制台 | 检查真实 FUSE 类型、读写权限和重启后数据 | [Web 控制台演练](web-console-walkthrough.md) |
 | 多节点与创建者出口 | 记录宿主、STUN P2P / DERP 中继计量、`hbx daemon` `<1s` 断流与连接撤销结果 | [创建者出口](m1-creator-egress.md) · [多租户与计量](m1-multi-tenant-metering.md) |

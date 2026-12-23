@@ -77,9 +77,9 @@ Run as root on the Linux host or as the Lima owner on macOS. No node
 identity or control-plane connection is required.
 
 ```sh
-sbx node drain
-sbx node panic-stop sb-example
-sbx node panic-stop --all
+hbx node drain
+hbx node panic-stop sb-example
+hbx node panic-stop --all
 ```
 
 On macOS, pass the same `--state` used for node connect, or the agent's

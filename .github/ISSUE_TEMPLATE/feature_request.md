@@ -15,7 +15,7 @@ Describe the desired behavior, CLI/API surface, or runtime design.
 
 ## Security & Scope Considerations
 
-- Does this affect `hbx` 4-platform pure-client dependency boundaries?
+- Does this affect the Windows or `hbx_client_only` dependency boundary?
 - Does this change host/guest isolation, network egress, or snapshot trust boundaries?
 - Does this require control-plane database schema changes across SQLite and PostgreSQL?
 

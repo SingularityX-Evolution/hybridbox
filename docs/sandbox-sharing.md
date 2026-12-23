@@ -15,14 +15,14 @@
 再分享、删除计算、注册服务及创建持久 Link 保留原有所有者/项目管理员权限。项目 viewer 只能接收查看权限。项目管理员已经具有全部访问权，不需要额外授权；撤销其旧共享记录不会移除继承的管理员权限。
 
 ```sh
-sbx members
-sbx share set research --member bob --permission use
-sbx share list research
-sbx share set research --member bob --permission view
-sbx share revoke research --member bob
+hbx members
+hbx share set research --member bob --permission use
+hbx share list research
+hbx share set research --member bob --permission view
+hbx share revoke research --member bob
 ```
 
-`--member` 使用成员目录中的精确 subject；同名实例通过 ID 区分。分享别人的同名实例不会阻止成员创建自己的实例。完整 HTTP 契约见 [认证与权限](../sites/docs/content/docs/api/auth.mdx)。独立的 `sbx remote` 提供方资源仍使用原有私有权限模型。
+`--member` 使用成员目录中的精确 subject；同名实例通过 ID 区分。分享别人的同名实例不会阻止成员创建自己的实例。完整 HTTP 契约见 [认证与权限](../sites/docs/content/docs/api/auth.mdx)。独立的 `hbx remote` 提供方资源仍使用原有私有权限模型。
 
 ## 撤销与实现边界
 
@@ -42,4 +42,4 @@ sbx share revoke research --member bob
 
 ## 回归检查
 
-运行 `go test -race ./internal/control ./internal/agent ./cmd/sbx ./cmd/hbx` 和 `node --test sites/console/app.test.cjs`。在隔离实例上使用两个不同账号，逐级验证查看、执行和启停权限。撤回共享后，检查已有连接关闭、未领取的指令取消以及实例所有者仍可访问。
+运行 `go test -race ./internal/control ./internal/agent ./cmd/hbx` 和 `node --test sites/console/app.test.cjs`。在隔离实例上使用两个不同账号，逐级验证查看、执行和启停权限。撤回共享后，检查已有连接关闭、未领取的指令取消以及实例所有者仍可访问。

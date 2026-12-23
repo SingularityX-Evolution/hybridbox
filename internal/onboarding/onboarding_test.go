@@ -50,7 +50,7 @@ func signedFixture(t *testing.T, origin string) (SignedRelease, Release) {
 	sum := sha256.Sum256(b)
 	digest := hex.EncodeToString(sum[:])
 	r := Release{Version: "test-v1", OS: "darwin", Arch: "arm64", Environment: protocol.Environment{ID: "ubuntu-arm64", Arch: "arm64", Image: origin + "/image", ImageSHA256: digest}, RelayRegion: json.RawMessage(`{"RegionID":901,"Nodes":[{"Name":"test","HostName":"relay.example.test","RegionID":901}]}`)}
-	for _, name := range []string{"sbx", "lima", "guest-helper", "juicefs", "image"} {
+	for _, name := range []string{"hbx", "lima", "guest-helper", "juicefs", "image"} {
 		a := Artifact{Name: name, URL: origin + "/" + name, SHA256: digest, Size: 4, Format: "file"}
 		if name == "lima" {
 			a.Format = "tar.gz"
@@ -74,7 +74,7 @@ func TestReleaseRequiresSignedCompleteBoundedComponents(t *testing.T) {
 	for name, mutate := range map[string]func(*Release){
 		"duplicate":      func(r *Release) { r.Artifacts[1] = r.Artifacts[0] },
 		"http":           func(r *Release) { r.Artifacts[0].URL = "http://example.test/file" },
-		"traversal-name": func(r *Release) { r.Artifacts[0].Name = "../sbx" },
+		"traversal-name": func(r *Release) { r.Artifacts[0].Name = "../hbx" },
 		"unbounded":      func(r *Release) { r.Artifacts[1].UnpackedSize = 0 },
 		"image":          func(r *Release) { r.Environment.Image = "https://other.test/image" },
 		"partial":        func(r *Release) { r.Artifacts = r.Artifacts[:4] },
@@ -226,7 +226,7 @@ func TestServicePlistUsesLiteralArgvAndOwnedLabel(t *testing.T) {
 	h, _ := os.UserHomeDir()
 	state := filepath.Join(h, ".sbx-node & test")
 	dir := filepath.Join(state, "releases", "test-v1")
-	inst := Installation{Version: "test-v1", NodeID: "node-test", ReleaseDir: dir, Program: filepath.Join(dir, "sbx"), ServiceLabel: "sh.hybridbox.node-test", ServicePath: filepath.Join(h, "Library", "LaunchAgents", "sh.hybridbox.node-test.plist")}
+	inst := Installation{Version: "test-v1", NodeID: "node-test", ReleaseDir: dir, Program: filepath.Join(dir, "hbx"), ServiceLabel: "sh.hybridbox.node-test", ServicePath: filepath.Join(h, "Library", "LaunchAgents", "sh.hybridbox.node-test.plist")}
 	inst.Arguments = []string{inst.Program, "agent", "--config", filepath.Join(state, "node.json"), "--limits-file", filepath.Join(state, "limits.json")}
 	data, e := ServicePlist(inst, state)
 	if e != nil {
@@ -244,12 +244,12 @@ func TestDownloadDigestFailureNeverReplacesExistingFile(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("evil")) }))
 	defer srv.Close()
 	d := privateTempDir(t)
-	dest := filepath.Join(d, "sbx")
+	dest := filepath.Join(d, "hbx")
 	if e := os.WriteFile(dest, []byte("original"), 0600); e != nil {
 		t.Fatal(e)
 	}
 	hash := sha256.Sum256([]byte("good"))
-	a := Artifact{Name: "sbx", URL: srv.URL, SHA256: hex.EncodeToString(hash[:]), Size: 4, Format: "file"}
+	a := Artifact{Name: "hbx", URL: srv.URL, SHA256: hex.EncodeToString(hash[:]), Size: 4, Format: "file"}
 	if e := download(context.Background(), srv.Client(), a, dest, 0); e == nil {
 		t.Fatal("accepted bad digest")
 	}

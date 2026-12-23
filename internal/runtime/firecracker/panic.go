@@ -14,7 +14,7 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
 )
 
-// The owner runs sbx directly as root. Do not add destructive operations to
+// The owner runs hbx directly as root. Do not add destructive operations to
 // the agent's sudo-allowed JSON request surface. Recovery needs no image,
 // KVM, Jailer binary, control credentials or healthy resource controllers.
 func LocalHost() (*Helper, error) {

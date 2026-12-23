@@ -35,21 +35,21 @@ case "$sbx_free_kib:$sbx_size" in *[!0-9:]*|:*) echo 'Cannot verify available di
 sbx_needed_kib=$((20971520 + (sbx_size + 1023) / 1024))
 [ "$sbx_free_kib" -ge "$sbx_needed_kib" ] || { echo 'CLI bootstrap would leave less than 20 GiB free; free reconstructible caches first.' >&2; exit 1; }
 sbx_temporary=$(TMPDIR="$sbx_state" mktemp -d -t sbx-bootstrap)
-trap 'rm -f "$sbx_temporary/sbx"; rmdir "$sbx_temporary" 2>/dev/null || true' EXIT
+trap 'rm -f "$sbx_temporary/hbx"; rmdir "$sbx_temporary" 2>/dev/null || true' EXIT
 trap 'exit 130' INT
 trap 'exit 143' HUP TERM
 printf 'Downloading hybridbox CLI %s…\n' "$sbx_version"
-curl --fail --silent --show-error --proto '=https' --tlsv1.2 --max-time 600 --max-filesize "$sbx_size" "$sbx_origin/downloads/sbx-darwin-arm64" -o "$sbx_temporary/sbx"
-sbx_actual_size=$(wc -c < "$sbx_temporary/sbx" | tr -d ' ')
+curl --fail --silent --show-error --proto '=https' --tlsv1.2 --max-time 600 --max-filesize "$sbx_size" "$sbx_origin/downloads/hbx-darwin-arm64" -o "$sbx_temporary/hbx"
+sbx_actual_size=$(wc -c < "$sbx_temporary/hbx" | tr -d ' ')
 [ "$sbx_actual_size" = "$sbx_size" ] || { echo 'CLI size verification failed.' >&2; exit 1; }
-sbx_actual_sha=$(shasum -a 256 "$sbx_temporary/sbx" | awk '{print $1}')
+sbx_actual_sha=$(shasum -a 256 "$sbx_temporary/hbx" | awk '{print $1}')
 [ "$sbx_actual_sha" = "$sbx_sha256" ] || { echo 'CLI SHA256 verification failed.' >&2; exit 1; }
 [ ! -L "$sbx_state/bin" ] || { echo 'Refusing symlink CLI directory.' >&2; exit 1; }
 mkdir -p "$sbx_state/bin"
 [ "$(stat -f '%Lp' "$sbx_state/bin")" = 700 ] || { echo 'CLI directory must have mode 0700.' >&2; exit 1; }
-[ ! -e "$sbx_state/bin/sbx" ] || [ -f "$sbx_state/bin/sbx" ] || { echo 'Refusing non-file CLI path.' >&2; exit 1; }
-[ ! -L "$sbx_state/bin/sbx" ] || { echo 'Refusing existing CLI symlink.' >&2; exit 1; }
-chmod 700 "$sbx_temporary/sbx"
-mv -f "$sbx_temporary/sbx" "$sbx_state/bin/sbx"
-printf 'CLI: %s\nAfter connecting: %s node status\n' "$sbx_state/bin/sbx" "$sbx_state/bin/sbx"
-"$sbx_state/bin/sbx" node connect --server "$sbx_server" --pair "$sbx_pair" --state "$sbx_state"
+[ ! -e "$sbx_state/bin/hbx" ] || [ -f "$sbx_state/bin/hbx" ] || { echo 'Refusing non-file CLI path.' >&2; exit 1; }
+[ ! -L "$sbx_state/bin/hbx" ] || { echo 'Refusing existing CLI symlink.' >&2; exit 1; }
+chmod 700 "$sbx_temporary/hbx"
+mv -f "$sbx_temporary/hbx" "$sbx_state/bin/hbx"
+printf 'CLI: %s\nAfter connecting: %s node status\n' "$sbx_state/bin/hbx" "$sbx_state/bin/hbx"
+"$sbx_state/bin/hbx" node connect --server "$sbx_server" --pair "$sbx_pair" --state "$sbx_state"

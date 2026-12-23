@@ -614,7 +614,7 @@ class ServiceTest(ServiceFixture):
         self.assertTrue(result['truncated'])
 
     def test_exec_timeout_is_unknown_and_not_retried(self):
-        with patch.object(console.subprocess, 'run', side_effect=subprocess.TimeoutExpired('sbx', 75)) as run:
+        with patch.object(console.subprocess, 'run', side_effect=subprocess.TimeoutExpired('hbx', 75)) as run:
             result = self.app.execute('sbx-owned', {'command': 'echo side-effect'})
         self.assertEqual(result['state'], 'unknown')
         self.assertEqual(result['exit_code'], -1)
@@ -628,6 +628,7 @@ class ServiceTest(ServiceFixture):
         self.assertEqual(result['stdout'], 'out')
         self.assertEqual(result['stderr'], 'failed')
         args = run.call_args.args[0]
+        self.assertEqual(args[0], str(console.ROOT / 'bin/hbx'))
         self.assertEqual(args[-3:], ['sh', '-lc', 'printf out; exit 7'])
         self.assertNotIn('shell', run.call_args.kwargs)
         run.assert_called_once()

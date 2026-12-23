@@ -341,7 +341,7 @@ func Connect(ctx context.Context, o Options) (Result, error) {
 		case <-ctx.Done():
 			return result, ctx.Err()
 		case <-deadline.C:
-			result.Message = "后台服务已安装，但尚未收到有效 Agent 心跳；运行 sbx node doctor 检查。"
+			result.Message = "后台服务已安装，但尚未收到有效 Agent 心跳；运行 hbx node doctor 检查。"
 			return result, errors.New(result.Message)
 		case <-poll.C:
 		}
@@ -432,7 +432,7 @@ func install(ctx context.Context, o Options, a Attempt, r Release, nodeID string
 	if e := privateDir(filepath.Join(o.StateDir, "secrets")); e != nil {
 		return inst, e
 	}
-	program := filepath.Join(dir, "sbx")
+	program := filepath.Join(dir, "hbx")
 	args := agentArguments(o.StateDir, dir)
 	h, e := os.UserHomeDir()
 	if e != nil {
@@ -448,6 +448,6 @@ func install(ctx context.Context, o Options, a Attempt, r Release, nodeID string
 }
 
 func agentArguments(state, dir string) []string {
-	program := filepath.Join(dir, "sbx")
+	program := filepath.Join(dir, "hbx")
 	return []string{program, "agent", "--config", filepath.Join(state, "node.json"), "--helper", filepath.Join(dir, artifactFiles["guest-helper"]), "--juicefs", filepath.Join(dir, artifactFiles["juicefs"]), "--runtime-state", filepath.Join(state, "runtime"), "--secrets", filepath.Join(state, "secrets"), "--environments", filepath.Join(state, "environments.json"), "--source-environments", filepath.Join(state, "source-environments.json"), "--lima", filepath.Join(dir, "lima", "bin", "limactl"), "--relay-json", filepath.Join(state, "relay.json"), "--limits-file", filepath.Join(state, "limits.json"), "--egress-policy", filepath.Join(state, "egress-policy.json"), "--poll", "5s"}
 }

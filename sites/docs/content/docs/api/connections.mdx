@@ -47,7 +47,7 @@ exec 授权不允许 service_id。CLI 用结构化 argv、cwd、env、stdin 和�
 
 部署顺序为控制面、节点 Agent、CLI/Web 网关和页面。旧节点不支持续签时会明确要求升级，不能把旧服务视为已具备闲置会话能力。
 
-`sbx terminal` 使用 NDJSON，不是原始本机 TTY。输入格式：
+`hbx terminal` 使用 NDJSON，不是原始本机 TTY。输入格式：
 
 ```text
 {"type":"input","data":"cHdkCg=="}
@@ -74,8 +74,8 @@ exec 授权不允许 service_id。CLI 用结构化 argv、cwd、env、stdin 和�
 `connect` 授权必须指定属于目标实例的 service_id。CLI 只监听指定的本机 loopback 地址：
 
 ```sh
-bin/sbx --config CLIENT.json service add research web --port 8080
-bin/sbx --config CLIENT.json connect research web --listen 127.0.0.1:18080
+bin/hbx --config CLIENT.json service add research web --port 8080
+bin/hbx --config CLIENT.json connect research web --listen 127.0.0.1:18080
 ```
 
 模板中的实例和配置需替换；应用应已在 guest 内监听 8080。该转发没有创建公网入口。
@@ -96,9 +96,9 @@ bin/sbx --config CLIENT.json connect research web --listen 127.0.0.1:18080
 listen_port 是来源 guest 的 loopback 端口，范围 1024–65535。来源与目标不能为同一实例。相同来源端口已绑定其他目标时返回 `409 port_conflict`；相同有效绑定返回已有 Link。
 
 ```sh
-bin/sbx --config CLIENT.json link create source target web --port 18080
-bin/sbx --config CLIENT.json link list
-bin/sbx --config CLIENT.json link revoke LINK_ID
+bin/hbx --config CLIENT.json link create source target web --port 18080
+bin/hbx --config CLIENT.json link list
+bin/hbx --config CLIENT.json link revoke LINK_ID
 ```
 
 以上为语法模板，不会由文档站执行。Link 建立后，来源 guest 通过自己的 loopback 端口访问已登记的目标服务。

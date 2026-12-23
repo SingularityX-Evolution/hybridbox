@@ -295,7 +295,7 @@ class RenewalGate:
 
 class Terminal:
     def __init__(self, config, ident):
-        self.process = subprocess.Popen([str(ROOT / "bin/sbx"), "--config", str(config), "terminal", ident],
+        self.process = subprocess.Popen([str(ROOT / "bin/hbx"), "--config", str(config), "terminal", ident],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                         start_new_session=True)
         self.frames = queue.Queue()

@@ -174,7 +174,7 @@ $('#demo-next').addEventListener('click', () => setStep(currentStep + 1));
 $('#demo-reset').addEventListener('click', () => { setNode('linux'); setStep(0); });
 $$('button[data-node]').forEach((button) => button.addEventListener('click', () => setNode(button.dataset.node)));
 $('#copy-command').addEventListener('click', async () => {
-  const ok = await copyText(`sbx create research --node ${nodes[selectedNode].command}`);
+  const ok = await copyText(`hbx create research --node ${nodes[selectedNode].command}`);
   toast(ok ? '示意命令已复制 · CLI 尚未发布' : '未能复制，请手动选择命令');
 });
 setNode('linux');

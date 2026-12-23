@@ -8,7 +8,7 @@
 
 请求只接受 `labels`、`instance` 和 `ttl_seconds`。证书绑定省略 TTL，缺省 `instance` 取沙箱 ID。绑定 JSON 在转义、填入实例名后、base64url 编码前最多 4096 字节。
 
-| `sbx control serve` 参数 | 默认值 | 用途 |
+| `hbx control serve` 参数 | 默认值 | 用途 |
 | --- | --- | --- |
 | `--workload-trust-domain` | `hybridbox` | `spiffe://<domain>/<project>/sandbox/<id>` |
 | `--workload-ca-cn` | `Hybridbox workload CA` | 工作负载 CA 的 CN |

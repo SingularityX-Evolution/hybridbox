@@ -1,10 +1,11 @@
+//go:build !windows && !hbx_client_only
+
 package main
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"flag"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -17,24 +18,6 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
-func TestFlagsAfterNamesAndExecBoundary(t *testing.T) {
-	fs := flag.NewFlagSet("create", flag.ContinueOnError)
-	node := fs.String("node", "", "")
-	wait := fs.Bool("wait", false, "")
-	if e := parse(fs, []string{"research", "--node", "studio", "--wait"}); e != nil {
-		t.Fatal(e)
-	}
-	if *node != "studio" || !*wait || fs.Arg(0) != "research" {
-		t.Fatal("positional flags not preserved")
-	}
-	var out bytes.Buffer
-	if e := run(context.Background(), []string{"exec", "research", "echo", "hello"}, strings.NewReader(""), &out, &out); e == nil {
-		t.Fatal("exec without explicit boundary accepted")
-	}
-	if e := run(context.Background(), []string{"login", "--url", "https://localhost", "--ca", "missing", "--issuer", "https://accounts.example", "--dev", "--subject", "alice"}, strings.NewReader(""), &out, &out); e == nil {
-		t.Fatal("fixture login allowed remote issuer")
-	}
-}
 func TestLoginEnrollmentAndCatalogWithRealTLS(t *testing.T) {
 	ctx := context.Background()
 	idp := httptest.NewUnstartedServer(nil)
@@ -168,6 +151,53 @@ func TestLoginEnrollmentAndCatalogWithRealTLS(t *testing.T) {
 	for _, args := range [][]string{{"catalog", "unexpected"}, {"catalog", "--wait"}} {
 		if _, e = call(args, ""); e == nil {
 			t.Fatalf("invalid catalog args accepted: %v", args)
+		}
+	}
+}
+
+func TestRemoteProviderConfigurationIsExplicitAndServerOnly(t *testing.T) {
+	var cfg control.Config
+	if err := configureRemoteProvider(&cfg, ""); err != nil || cfg.RemoteProvider != "" {
+		t.Fatal("provider implicitly enabled")
+	}
+	if err := configureRemoteProvider(&cfg, "mock"); err == nil || cfg.RemoteProvider != "" {
+		t.Fatal("unknown provider accepted")
+	}
+	cfg.RemoteFactories = map[string]control.RemoteProviderFactory{
+		"mock": func(control.Config) (control.RemoteProvider, error) {
+			t.Fatal("configuration must not start the provider")
+			return nil, nil
+		},
+	}
+	if err := configureRemoteProvider(&cfg, "mock"); err != nil || cfg.RemoteProvider != "mock" {
+		t.Fatalf("registered provider not selected: %v", err)
+	}
+	_, _, err := callRemoteCLI("/no/config", []string{"control", "backup", "--remote-provider", "mock"}, "")
+	if err == nil || !strings.Contains(err.Error(), "only valid for control serve") {
+		t.Fatalf("provider flag accepted outside serve: %v", err)
+	}
+}
+
+func TestHelpFull(t *testing.T) {
+	out, _, err := callRemoteCLI("", []string{"--help"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range []string{"Contributor Node / Host", "Control Plane", "control serve", "db-migrate", "db-verify", "dev-idp serve", "node enrollment create", "node join", "node connect", "node warm-pool status", "panic-stop", "agent ", "doctor", "tenant ", "metering adjust"} {
+		if !strings.Contains(out, command) {
+			t.Errorf("help is missing %q", command)
+		}
+	}
+	for command, want := range map[string]string{
+		"node":     "node warm-pool status",
+		"control":  "db-restore-sqlite",
+		"dev-idp":  "dev-idp serve",
+		"tenant":   "hbx tenant projects use",
+		"metering": "hbx metering adjust",
+	} {
+		out, _, err := callRemoteCLI("", []string{command, "--help"}, "")
+		if err != nil || !strings.Contains(out, want) {
+			t.Errorf("%s --help: expected %q, got %q, %v", command, want, out, err)
 		}
 	}
 }

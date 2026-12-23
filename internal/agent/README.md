@@ -13,7 +13,7 @@ process lock prevents two agents from owning the same node state.
 Example:
 
 ```sh
-bin/sbx agent --config .sbx/node-a/node.json \
+bin/hbx agent --config .sbx/node-a/node.json \
   --helper bin/linux-arm64/sbx-guest-helper \
   --environments .sbx/approved-environments.json \
   --runtime-state /private/tmp/sbx-a \
@@ -89,7 +89,7 @@ Force-stop is explicit and retains the runtime's unclean-shutdown marker. Comput
 deletion first stops the VM normally and calls only `DeleteCompute`; the working
 disk ID remains in the durable node journal and runtime ownership record.
 
-Validation: `scripts/go test -race ./internal/agent ./cmd/sbx` covers reconciliation
+Validation: `scripts/go test -race ./internal/agent ./cmd/hbx` covers reconciliation
 with test doubles and real CLI/TLS/OIDC flows. It does not claim real VM, FUSE,
 Firecracker/KVM or cross-node networking acceptance; those use the owned-resource
 integration scripts and layered reports.

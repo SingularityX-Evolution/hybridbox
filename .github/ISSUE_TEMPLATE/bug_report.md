@@ -12,7 +12,7 @@ A clear and concise description of the bug.
 ## Environment
 
 - **Hybridbox version / commit**: (output of `hbx version` or `git rev-parse --short HEAD`)
-- **Component**: (`hbx` / `sbx control` / `sbx agent` / `sbx-relay` / `images` / `web console`)
+- **Component**: (`hbx` / `hbx control` / `hbx agent` / `sbx-relay` / `images` / `web console`)
 - **Host OS & Architecture**: (e.g., Linux `amd64` with KVM, macOS Apple Silicon `arm64`, Windows `amd64`)
 - **Database Backend** (if control plane): (`sqlite` / `postgres`)
 

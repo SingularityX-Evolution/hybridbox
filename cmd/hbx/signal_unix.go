@@ -8,5 +8,5 @@ import (
 )
 
 // shutdownSignals cancels in-flight work on Ctrl-C and on service-manager
-// termination (SIGTERM), matching sbx behaviour on Unix.
+// termination (SIGTERM).
 func shutdownSignals() []os.Signal { return []os.Signal{os.Interrupt, syscall.SIGTERM} }

@@ -15,8 +15,6 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
-func init() { daemonCommand = runDaemon }
-
 func readUpstream(path string) (*egress.Upstream, error) {
 	if path == "" {
 		return nil, nil
