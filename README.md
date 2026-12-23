@@ -1,6 +1,6 @@
 # Hybridbox
 
-[![License MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-236653)](LICENSE)
+[![License MIT](https://img.shields.io/badge/license-MIT-236653)](LICENSE)
 
 Hybridbox is a self-hosted, multi-tenant Linux sandbox orchestration platform for developers and AI coding agents. A single control plane manages identities, organizations, atomic quotas, authoritative `int64` usage metering, and asynchronous lifecycle operations, while node agents run isolated Linux microVMs on **Firecracker/KVM (Linux `amd64`/`arm64`)** and **Lima/VZ (Apple Silicon macOS)**. Users interact from macOS, Linux, and Windows through the **`hbx`** CLI or the Web console.
 
@@ -191,4 +191,4 @@ node --test sites/console/app.test.cjs sites/login/app.test.cjs
 
 ## License
 
-[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) includes exclusions and redistribution conditions. Read the full license before use or distribution. Vendored terminal components retain their own [xterm](sites/console/vendor/xterm/LICENSE.xterm) and [addon-fit](sites/console/vendor/xterm/LICENSE.addon-fit) notices.
+Hybridbox is distributed under the [MIT License](LICENSE). Vendored terminal components retain their own [xterm](sites/console/vendor/xterm/LICENSE.xterm) and [addon-fit](sites/console/vendor/xterm/LICENSE.addon-fit) notices.

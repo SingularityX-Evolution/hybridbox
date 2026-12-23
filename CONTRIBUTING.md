@@ -53,4 +53,4 @@ See [docs/hybridbox-verification.md](docs/hybridbox-verification.md) for M2 benc
 
 ## Licensing Notice
 
-Hybridbox is distributed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). Please read [LICENSE](LICENSE) in full before contributing. By submitting a contribution, you agree that your contribution may be licensed under the same license terms.
+Hybridbox is distributed under the [MIT License](LICENSE). Please read it in full before contributing. By submitting a contribution, you agree that your contribution may be licensed under the same terms.
