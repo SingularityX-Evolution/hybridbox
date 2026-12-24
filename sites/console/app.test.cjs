@@ -2237,12 +2237,14 @@ test('Cross-track contracts: X-HBX-Project header on project APIs, 409 workspace
 
   // Non-project endpoints omit X-HBX-Project; project endpoints include X-HBX-Project.
   assert.equal(ui.isProjectScopedAPI('/api/session'), false);
-  assert.equal(ui.isProjectScopedAPI('/api/session/project'), false);
-  assert.equal(ui.isProjectScopedAPI('/api/invites/accept'), false);
-  assert.equal(ui.isProjectScopedAPI('/api/workspaces'), false);
-  assert.equal(ui.isProjectScopedAPI('/auth/logout'), false);
-  assert.equal(ui.isProjectScopedAPI('/api/workspaces/members'), true);
-  assert.equal(ui.isProjectScopedAPI('/api/state'), true);
+  assert.equal(ui.isProjectScopedAPI('/api/session/project', 'POST'), false);
+  assert.equal(ui.isProjectScopedAPI('/api/invites/accept', 'POST'), false);
+  assert.equal(ui.isProjectScopedAPI('/api/workspaces', 'POST'), false);
+  assert.equal(ui.isProjectScopedAPI('/api/workspaces', 'GET'), true);
+  assert.equal(ui.isProjectScopedAPI('/auth/logout', 'POST'), false);
+  assert.equal(ui.isProjectScopedAPI('/api/workspaces/members', 'GET'), true);
+  assert.equal(ui.isProjectScopedAPI('/api/workspaces/members', 'DELETE'), true);
+  assert.equal(ui.isProjectScopedAPI('/api/state', 'GET'), true);
 
   await ui.api('/api/session');
   await ui.api('/api/workspaces', {name: 'X', slug: 'x'});
@@ -2267,4 +2269,306 @@ test('Cross-track contracts: X-HBX-Project header on project APIs, 409 workspace
   await new Promise(r => setTimeout(r, 10));
   assert.equal(ui.app.authorized, true);
   assert.equal(ui.app.user.project, 'proj-ai');
+});
+
+test('R3 P1-1: member role divergence shares allowReconcile budget without infinite session loops and switching into members view emits single GET each', async () => {
+  // (a) Direct refresh on members view with persistent owner session vs viewer member list -> strictly bounded /api/session (1 call) and owner controls locked.
+  const uiA = load();
+  uiA.app.authorized = true; uiA.app.connected = true;
+  uiA.applySession(workspaceSession());
+  uiA.app.view = 'members';
+  let sessionA = 0;
+  uiA.setAPI(async (path) => {
+    if (path === '/api/session') { sessionA++; return workspaceSession(); }
+    if (path === '/api/state') return {project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: []};
+    if (path === '/api/workspaces/members') return [{subject: 'u-aaron', project_id: 'proj-personal', role: 'viewer'}];
+    if (path === '/api/workspaces/invites') return [];
+    const err = new Error('not found'); err.status = 404; throw err;
+  });
+  await uiA.refresh();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(sessionA, 1);
+  assert.equal(uiA.app.identityPendingSync, true);
+  assert.equal(uiA.isOwner(), false);
+  assert.equal(uiA.node('invites-section').hidden, true);
+  assert.match(uiA.node('global-error').textContent, /持续不一致/);
+
+  // (b) Initial state returns foreign project (or 409), session returns A owner, members persists viewer -> strictly 1 /api/session call and locked.
+  const uiB = load();
+  uiB.app.authorized = true; uiB.app.connected = true;
+  uiB.applySession(workspaceSession());
+  uiB.app.view = 'members';
+  let sessionB = 0, stateCountB = 0;
+  uiB.setAPI(async (path) => {
+    if (path === '/api/session') { sessionB++; return workspaceSession(); }
+    if (path === '/api/state') {
+      stateCountB++;
+      return {project: stateCountB === 1 ? 'proj-ai' : 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: []};
+    }
+    if (path === '/api/workspaces/members') return [{subject: 'u-aaron', project_id: 'proj-personal', role: 'viewer'}];
+    if (path === '/api/workspaces/invites') return [];
+    const err = new Error('not found'); err.status = 404; throw err;
+  });
+  await uiB.refresh();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(sessionB, 1);
+  assert.equal(uiB.app.identityPendingSync, true);
+  assert.equal(uiB.isOwner(), false);
+
+  // (c) Switch POST returns 200 invalid JSON -> calibrates to B -> members keeps returning A (or 409) -> only 1 /api/session call, never loops.
+  let sessionC = 0, membersCallsC = 0;
+  const uiC = load({
+    fetch: async (path) => {
+      if (path === '/api/session/project') return {ok: true, status: 200, json: async () => { throw new SyntaxError('bad json'); }};
+      if (path === '/api/session') {
+        sessionC++;
+        return {ok: true, status: 200, json: async () => workspaceSession({csrf: 'csrf-b', user: {subject: 'u-aaron', role: 'owner', project: 'proj-ai', preferred_username: 'aaron'}})};
+      }
+      if (path === '/api/state') return {ok: true, status: 200, json: async () => ({project: 'proj-ai', nodes: [], sandboxes: [], operations: [], storage: []})};
+      if (path === '/api/workspaces/members') {
+        membersCallsC++;
+        return {ok: true, status: 200, json: async () => [{subject: 'u-aaron', project_id: 'proj-personal', role: 'owner'}]};
+      }
+      if (path === '/api/workspaces/invites') return {ok: true, status: 200, json: async () => []};
+      return {ok: false, status: 404, json: async () => ({error: 'not found'})};
+    },
+  });
+  uiC.app.authorized = true; uiC.app.connected = true;
+  uiC.applySession(workspaceSession());
+  uiC.app.view = 'members';
+  await uiC.switchWorkspace('proj-ai');
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(sessionC, 1);
+  assert.equal(membersCallsC, 1);
+  assert.match(uiC.membersState.error, /持续不一致/);
+
+  // (d) Normal switch into members view issues members & invites GET exactly once each (no duplicate load).
+  const uiD = load();
+  uiD.app.authorized = true; uiD.app.connected = true;
+  uiD.applySession(workspaceSession());
+  uiD.app.view = 'members';
+  let mGets = 0, iGets = 0;
+  uiD.setAPI(async (path) => {
+    if (path === '/api/session/project') return workspaceSession({csrf: 'csrf-d', user: {subject: 'u-aaron', role: 'owner', project: 'proj-ai', preferred_username: 'aaron'}});
+    if (path === '/api/state') return {project: 'proj-ai', nodes: [], sandboxes: [], operations: [], storage: []};
+    if (path === '/api/workspaces/members') { mGets++; return [{subject: 'u-aaron', project_id: 'proj-ai', role: 'owner'}]; }
+    if (path === '/api/workspaces/invites') { iGets++; return []; }
+    const err = new Error('not found'); err.status = 404; throw err;
+  });
+  await uiD.switchWorkspace('proj-ai');
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(mGets, 1);
+  assert.equal(iGets, 1);
+});
+
+test('R3 P1-2: earlier switch finally cannot unlock a newer in-flight switch workspaceTransitioning lock', async () => {
+  const ui = load();
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.applySession(workspaceSession());
+
+  let resolveBState, resolveSecondPost;
+  const switchPosts = [];
+  ui.setAPI((path, body) => {
+    if (path === '/api/session/project') {
+      switchPosts.push(body.project_id);
+      if (switchPosts.length === 1) {
+        return Promise.resolve(workspaceSession({csrf: 'csrf-b', user: {subject: 'u-aaron', role: 'operator', project: 'proj-ai', preferred_username: 'aaron'}}));
+      }
+      return new Promise(r => { resolveSecondPost = r; });
+    }
+    if (path === '/api/state') {
+      if (!resolveBState) return new Promise(r => { resolveBState = r; });
+      return Promise.resolve({project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: []});
+    }
+    const err = new Error('not found'); err.status = 404; return Promise.reject(err);
+  });
+
+  // 1. Switch A -> B: POST succeeds immediately, B's first state is held.
+  const firstSwitch = ui.switchWorkspace('proj-ai');
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(ui.app.user.project, 'proj-ai');
+  assert.equal(ui.app.workspaceTransitioning, false);
+
+  // 2. Initiate switch B -> A while B's first state is still pending; hold second POST.
+  const secondSwitch = ui.switchWorkspace('proj-personal');
+  assert.equal(ui.app.workspaceTransitioning, true);
+  assert.equal(ui.node('workspace-trigger').disabled, true);
+
+  // 3. Release B's state -> firstSwitch finishes and runs finally, MUST NOT unlock secondSwitch!
+  resolveBState({project: 'proj-ai', nodes: [], sandboxes: [], operations: [], storage: []});
+  assert.equal(await firstSwitch, false);
+  assert.equal(ui.app.workspaceTransitioning, true);
+  assert.equal(ui.node('workspace-trigger').disabled, true);
+
+  // Duplicate click while second POST is in flight must be blocked (no 3rd POST!).
+  assert.equal(await ui.switchWorkspace('proj-personal'), false);
+  assert.deepEqual(switchPosts, ['proj-ai', 'proj-personal']);
+
+  // 4. Release second POST -> completes cleanly and unlocks.
+  resolveSecondPost(workspaceSession({csrf: 'csrf-a2', user: {subject: 'u-aaron', role: 'owner', project: 'proj-personal', preferred_username: 'aaron'}}));
+  assert.equal(await secondSwitch, true);
+  assert.equal(ui.app.workspaceTransitioning, false);
+  assert.equal(ui.app.user.project, 'proj-personal');
+  assert.equal(ui.node('workspace-trigger').disabled, false);
+});
+
+test('R3 P1-3: late 409 after self-demotion preserves identityPendingSync across repeated session 500s until authoritative viewer session arrives', async () => {
+  let resolveOldState;
+  let sessionCount = 0;
+  let sessionMode = 'fail';
+  let stateRequests = 0;
+  const ui = load({
+    fetch: (path, config) => {
+      if (path === '/api/state') {
+        stateRequests++;
+        if (stateRequests === 1) {
+          return new Promise(r => { resolveOldState = r; });
+        }
+        return Promise.resolve({ok: true, status: 200, json: async () => ({project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: []})});
+      }
+      if (path === '/api/workspaces/members' && config.method === 'PUT') {
+        return Promise.resolve({ok: true, status: 200, json: async () => ({updated: true})});
+      }
+      if (path === '/api/session') {
+        sessionCount++;
+        if (sessionMode === 'fail') {
+          return Promise.resolve({ok: false, status: 500, json: async () => ({error: 'session unavailable'})});
+        }
+        return Promise.resolve({ok: true, status: 200, json: async () => workspaceSession({csrf: 'csrf-v', user: {subject: 'u-aaron', role: 'viewer', project: 'proj-personal', preferred_username: 'aaron'}})});
+      }
+      if (path === '/api/workspaces/members') {
+        return Promise.resolve({ok: true, status: 200, json: async () => [{subject: 'u-aaron', role: 'viewer'}, {subject: 'u-other', role: 'owner'}]});
+      }
+      return Promise.resolve({ok: false, status: 404, json: async () => ({error: 'not found'})});
+    },
+  });
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.applySession(workspaceSession());
+  ui.app.view = 'members';
+  ui.membersState.items = [
+    {subject: 'u-aaron', role: 'owner', preferred_username: 'aaron'},
+    {subject: 'u-other', role: 'owner', preferred_username: 'other'},
+  ];
+  ui.membersState.loaded = true;
+
+  // 1. Start old /api/state request and hold it.
+  const oldRefresh = ui.refresh();
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(stateRequests, 1);
+
+  // 2. Self-demote PUT succeeds -> 1st GET /api/session returns 500 -> identity lock active.
+  await ui.updateMemberRole('u-aaron', 'viewer');
+  assert.equal(sessionCount, 1);
+  assert.equal(ui.app.identityPendingSync, true);
+  assert.equal(ui.isOwner(), false);
+  assert.equal(ui.node('invites-section').hidden, true);
+  assert.equal(ui.node('invite-create-submit').disabled, true);
+
+  // 3. Release old /api/state with A1 gateway nested Conflict 409 -> 2nd GET /api/session also returns 500.
+  resolveOldState({ok: false, status: 409, json: async () => ({error: {code: 'Conflict', message: 'active workspace changed in another tab'}})});
+  await oldRefresh;
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(sessionCount, 2);
+  assert.equal(ui.app.identityPendingSync, true);
+  assert.equal(ui.isOwner(), false);
+  assert.equal(ui.node('invites-section').hidden, true);
+  assert.equal(ui.node('invite-create-submit').disabled, true);
+
+  // 4. Next refresh MUST retry /api/session (NOT call /api/state 200 to unlock old owner!).
+  const blockedRefresh = await ui.refresh();
+  assert.equal(blockedRefresh, false);
+  assert.equal(sessionCount, 3);
+  assert.equal(stateRequests, 1);
+  assert.equal(ui.app.identityPendingSync, true);
+  assert.equal(ui.isOwner(), false);
+  assert.equal(ui.node('invites-section').hidden, true);
+  assert.equal(ui.node('invite-create-submit').disabled, true);
+
+  // 5. Finally /api/session recovers with viewer role -> unlocks cleanly as viewer.
+  sessionMode = 'viewer';
+  const ok = await ui.refresh();
+  assert.equal(ok, true);
+  assert.equal(sessionCount, 4);
+  assert.equal(ui.app.identityPendingSync, false);
+  assert.equal(ui.app.user.role, 'viewer');
+  assert.equal(ui.isOwner(), false);
+  assert.equal(ui.node('invites-section').hidden, true);
+});
+
+test('R3 P2-1 & P2-2: rejected switch recovers interrupted members/invites loading and metering rejects boolean-only negative_balance payloads', async () => {
+  // R3 P2-1: A's members & invites GETs in flight -> switch B fails with 403 -> old responses resolve -> loading resets and lists reload cleanly.
+  const ui = load();
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.applySession(workspaceSession());
+  ui.app.data = {project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: []};
+  ui.app.view = 'members';
+
+  let resolveOldMembers, resolveOldInvites;
+  let membersCalls = 0, invitesCalls = 0;
+  ui.setAPI((path) => {
+    if (path === '/api/workspaces/members') {
+      membersCalls++;
+      if (membersCalls === 1) return new Promise(r => { resolveOldMembers = r; });
+      return Promise.resolve([{subject: 'u-aaron', project_id: 'proj-personal', role: 'owner', preferred_username: 'aaron'}]);
+    }
+    if (path === '/api/workspaces/invites') {
+      invitesCalls++;
+      if (invitesCalls === 1) return new Promise(r => { resolveOldInvites = r; });
+      return Promise.resolve([{invite_id: 'inv-1', project_id: 'proj-personal', role: 'operator', max_uses: 5, uses: 0, created_by: 'u-aaron', expires_at: '2026-12-30T00:00:00Z'}]);
+    }
+    if (path === '/api/session/project') {
+      const err = new Error('forbidden'); err.status = 403; return Promise.reject(err);
+    }
+    const err = new Error('not found'); err.status = 404; return Promise.reject(err);
+  });
+
+  const initialLoad = ui.loadMembersView();
+  assert.equal(ui.membersState.loading, true);
+  assert.equal(ui.invitesState.loading, true);
+
+  assert.equal(await ui.switchWorkspace('proj-ai'), false);
+  resolveOldMembers([{subject: 'stale-old', role: 'owner'}]);
+  resolveOldInvites([]);
+  await initialLoad;
+  await new Promise(r => setTimeout(r, 15));
+
+  assert.equal(membersCalls, 2);
+  assert.equal(invitesCalls, 2);
+  assert.equal(ui.membersState.loading, false);
+  assert.equal(ui.invitesState.loading, false);
+  assert.equal(ui.membersState.loaded, true);
+  assert.equal(ui.invitesState.loaded, true);
+  assert.equal(ui.node('members-refresh').disabled, false);
+  assert.match(treeText(ui.node('member-rows')), /@aaron/);
+
+  // R3 P2-2: metering payloads with only negative_balance (false or true) and no numeric fields are rejected; explicit numeric zeros are accepted.
+  for (const negFlag of [false, true]) {
+    const mUI = load();
+    mUI.app.authorized = true; mUI.app.connected = true;
+    mUI.applySession(workspaceSession());
+    mUI.app.data = {project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: []};
+    mUI.setAPI(async (path) => {
+      if (path === '/api/workspaces/quotas') return {project: {project_id: 'proj-personal', quota: {max_disk_gib: 100}, usage: {committed_disk_gib: 0}}};
+      if (path === '/api/workspaces/metering') return {scope: 'project', scope_id: 'proj-personal', negative_balance: negFlag};
+      const err = new Error('not found'); err.status = 404; throw err;
+    });
+    await mUI.refreshWorkspaceTelemetry();
+    assert.equal(mUI.app.meteringStatus, 'error');
+    assert.match(treeText(mUI.node('members-metering-body')), /计量数据暂不可用/);
+    assert.doesNotMatch(treeText(mUI.node('members-metering-body')), /暂无累计计量记录/);
+  }
+
+  const zeroUI = load();
+  zeroUI.app.authorized = true; zeroUI.app.connected = true;
+  zeroUI.applySession(workspaceSession());
+  zeroUI.app.data = {project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: []};
+  zeroUI.setAPI(async (path) => {
+    if (path === '/api/workspaces/quotas') return {project: {project_id: 'proj-personal', quota: {max_disk_gib: 100}, usage: {committed_disk_gib: 0}}};
+    if (path === '/api/workspaces/metering') return {scope: 'project', scope_id: 'proj-personal', vcpu_seconds: 0, memory_mib_seconds: 0, relay_bytes: 0, negative_balance: false};
+    const err = new Error('not found'); err.status = 404; throw err;
+  });
+  await zeroUI.refreshWorkspaceTelemetry();
+  assert.equal(zeroUI.app.meteringStatus, 'loaded');
+  assert.match(treeText(zeroUI.node('members-metering-body')), /0 vCPU·h/);
+  assert.match(treeText(zeroUI.node('members-metering-body')), /暂无累计计量记录/);
 });
