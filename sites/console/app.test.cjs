@@ -41,7 +41,7 @@ function load(overrides = {}) {
   const context = vm.createContext({document, window: {addEventListener() {}, matchMedia: () => ({matches: false})}, localStorage: {getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value)}, requestAnimationFrame: callback => callback(), TextEncoder, Uint8Array, AbortController, URL, URLSearchParams, setTimeout, clearTimeout, btoa: value => Buffer.from(value, 'binary').toString('base64'), atob: value => Buffer.from(value, 'base64').toString('binary'), ...overrides});
   const source = fs.readFileSync(__dirname + '/app.js', 'utf8').replace(/\nboot\(\);\s*$/, '\n');
   vm.runInContext(source + '\nglobalThis.testing={openCreate,openNodePair,retryNodePair,nodePair,nodePairCommand,activeNodePairCommand,parseSupportedTargets,selectNodePlatform,sessionPlatformLabel,nodeDisplayState,nodeOnline,nodeRuntimeReady,nodeAccessReady,usableNode,setNodePairSession,renderNodePair,renderNodePending,approveNodePair,cancelNodePair,closeNodePair,pollNodePair,app,sendInput,connectTerminal,disposeTerminal,stopTerminal,encodeBytes,decodeBytes,bytes,canWrite,isOwner,canManageLimits,quotaLabel,renderMetrics,renderAdminControls,openLimits,saveLimits,showSSO,safeAvatarURL,formatIdentityName,discoverLogin,clearPrivateState,renderSandboxes,filteredSandboxes,routeFromSearch,loginLocation,redirectToLogin,refresh,clampTerminalRatio,setTerminalRatio,setTerminalOpen,fitTerminal,resizeTerminalByKey,closeFilePreview,filteredFileEntries,parentDirectory,renderFiles,renderDetail,browse,changeTab,node:document.getElementById,setAPI:fn=>{api=fn;}};', context);
-  vm.runInContext('Object.assign(testing, {checkMounts:(...args)=>checkMounts(...args),openShares:(...args)=>openShares(...args),closeShares:(...args)=>closeShares(...args),saveShare:(...args)=>saveShare(...args),revokeShare:(...args)=>revokeShare(...args),canAccess:(...args)=>canAccess(...args),lifecycle:(...args)=>lifecycle(...args)});', context);
+  vm.runInContext('Object.assign(testing, {checkMounts:(...args)=>checkMounts(...args),openShares:(...args)=>openShares(...args),closeShares:(...args)=>closeShares(...args),saveShare:(...args)=>saveShare(...args),revokeShare:(...args)=>revokeShare(...args),canAccess:(...args)=>canAccess(...args),lifecycle:(...args)=>lifecycle(...args),applySession:(...args)=>applySession(...args),switchWorkspace:(...args)=>switchWorkspace(...args),setWorkspaceMenuOpen:(...args)=>setWorkspaceMenuOpen(...args),openTeamDialog:(...args)=>openTeamDialog(...args),submitTeamCreate:(...args)=>submitTeamCreate(...args),slugifyWorkspaceName:(...args)=>slugifyWorkspaceName(...args),validWorkspaceSlug:(...args)=>validWorkspaceSlug(...args),changeView:(...args)=>changeView(...args),loadMembersView:(...args)=>loadMembersView(...args),updateMemberRole:(...args)=>updateMemberRole(...args),removeMember:(...args)=>removeMember(...args),createInvite:(...args)=>createInvite(...args),revokeInvite:(...args)=>revokeInvite(...args),inviteFromSearch:(...args)=>inviteFromSearch(...args),openInviteAccept:(...args)=>openInviteAccept(...args),acceptInvite:(...args)=>acceptInvite(...args),dismissInviteAccept:(...args)=>dismissInviteAccept(...args),refreshWorkspaceTelemetry:(...args)=>refreshWorkspaceTelemetry(...args),api:(...args)=>api(...args),membersState,invitesState,pendingInvite});', context);
   return Object.assign(context.testing, {document});
 }
 function terminal() { return {id: 'test-session', closed: false, ready: true, pendingBytes: 0, sending: Promise.resolve(), abort: new AbortController(), term: {options: {}}, observer: {disconnect() {}}}; }
@@ -1088,4 +1088,334 @@ test('a project with only the instance owner and administrators offers no share 
   assert.equal(ui.node('share-member').disabled, true);
   assert.equal(ui.node('share-save').disabled, true);
   assert.match(treeText(ui.node('share-member')), /暂无/);
+});
+
+function workspaceSession(overrides = {}) {
+  return {
+    csrf: 'csrf-ws-1',
+    expires_at: new Date(Date.now() + 3600000).toISOString(),
+    user: {subject: 'u-aaron', role: 'owner', project: 'proj-personal', org_id: 'org-personal', name: 'Aaron', preferred_username: 'aaron', email: 'aaron@example.test'},
+    workspaces: [
+      {project_id: 'proj-personal', org_id: 'org-personal', slug: 'aaron', name: 'Aaron Personal', org_name: 'Aaron', personal: true, role: 'owner'},
+      {project_id: 'proj-ai', org_id: 'org-ai', slug: 'ai-infra', name: 'AI Infra', org_name: 'AI Infra', personal: false, role: 'operator'},
+    ],
+    can_create_team: true,
+    ...overrides,
+  };
+}
+
+test('workspace switcher groups personal and team spaces, degrades gracefully when workspaces are absent', () => {
+  const legacy = load();
+  legacy.app.authorized = true; legacy.app.connected = true;
+  legacy.applySession({csrf: 'csrf-legacy', user: {subject: 'u1', role: 'owner', project: 'default'}});
+  assert.equal(legacy.node('workspace-trigger').disabled, true);
+  assert.equal(legacy.node('workspace-chevron').hidden, true);
+  assert.equal(legacy.node('workspace-kind').hidden, true);
+
+  const ui = load();
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.applySession(workspaceSession());
+  assert.equal(ui.node('workspace-trigger').disabled, false);
+  assert.equal(ui.node('workspace-chevron').hidden, false);
+  assert.equal(ui.node('workspace-name').textContent, 'Aaron Personal');
+  assert.equal(ui.node('workspace-kind').textContent, '个人');
+  assert.equal(ui.node('workspace-menu-footer').hidden, false);
+  ui.setWorkspaceMenuOpen(true);
+  assert.equal(ui.node('workspace-menu').hidden, false);
+  assert.equal(ui.node('workspace-trigger').getAttribute('aria-expanded'), 'true');
+  const text = treeText(ui.node('workspace-list'));
+  assert.match(text, /个人工作空间/);
+  assert.match(text, /团队工作空间/);
+  assert.match(text, /AI Infra/);
+  const options = descendants(ui.node('workspace-list')).filter(n => n.className === 'workspace-option');
+  assert.equal(options.length, 2);
+  assert.equal(options[0].getAttribute('aria-checked'), 'true');
+  assert.equal(options[1].getAttribute('aria-checked'), 'false');
+});
+
+test('switching workspace clears old terminal/detail state, updates session, and preserves active view', async () => {
+  const ui = load();
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.applySession(workspaceSession());
+  ui.app.view = 'nodes';
+  const t = terminal(); let disposed = false; t.term.dispose = () => { disposed = true; };
+  ui.app.terminal = t; ui.app.selected = 'old-vm'; ui.app.files.set('old-vm', {path: '/workspace'});
+  ui.node('detail-dialog').showModal();
+  const calls = [];
+  ui.setAPI(async (path, body) => {
+    calls.push({path, body});
+    if (path === '/api/session/project') {
+      return workspaceSession({
+        csrf: 'csrf-ws-2',
+        user: {subject: 'u-aaron', role: 'operator', project: 'proj-ai', org_id: 'org-ai', preferred_username: 'aaron'},
+      });
+    }
+    if (path === '/api/state') return {project: 'proj-ai', nodes: [], sandboxes: [], operations: [], storage: []};
+    const err = new Error('not found'); err.status = 404; throw err;
+  });
+  await ui.switchWorkspace('proj-ai');
+  assert.equal(calls[0].path, '/api/session/project');
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0].body)), {project_id: 'proj-ai'});
+  assert.equal(disposed, true);
+  assert.equal(ui.app.selected, null);
+  assert.equal(ui.app.files.size, 0);
+  assert.equal(ui.node('detail-dialog').open, false);
+  assert.equal(ui.app.csrf, 'csrf-ws-2');
+  assert.equal(ui.app.user.project, 'proj-ai');
+  assert.equal(ui.node('workspace-name').textContent, 'AI Infra');
+  assert.equal(ui.node('workspace-kind').textContent, '团队');
+  assert.equal(ui.app.view, 'nodes');
+});
+
+test('team workspace creation auto-syncs slug, handles 409/429 errors, and switches into created team', async () => {
+  const ui = load();
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.applySession(workspaceSession());
+  assert.equal(ui.slugifyWorkspaceName('AI Infra Lab!'), 'ai-infra-lab');
+  assert.equal(ui.validWorkspaceSlug('ai-infra-1'), true);
+  assert.equal(ui.validWorkspaceSlug('-bad'), false);
+  assert.equal(ui.validWorkspaceSlug('Bad_Slug'), false);
+
+  ui.openTeamDialog();
+  assert.equal(ui.node('team-dialog').open, true);
+  ui.node('team-name').value = 'GPU Research';
+  ui.node('team-name').events.get('input')();
+  assert.equal(ui.node('team-slug').value, 'gpu-research');
+
+  ui.setAPI(async () => { const err = new Error('slug conflict'); err.status = 409; err.code = 'slug_conflict'; throw err; });
+  await ui.submitTeamCreate(submitEvent);
+  assert.equal(ui.node('team-dialog').open, true);
+  assert.match(ui.node('team-error').textContent, /已被占用/);
+
+  ui.setAPI(async () => { const err = new Error('limit reached'); err.status = 429; err.code = 'quota_exceeded'; throw err; });
+  await ui.submitTeamCreate(submitEvent);
+  assert.match(ui.node('team-error').textContent, /上限/);
+
+  const calls = [];
+  ui.setAPI(async (path, body) => {
+    calls.push({path, body});
+    if (path === '/api/workspaces') {
+      const ws = {project_id: 'proj-gpu', org_id: 'org-gpu', slug: 'gpu-research', name: 'GPU Research', personal: false, role: 'owner'};
+      return {
+        workspace: ws,
+        session: workspaceSession({
+          csrf: 'csrf-gpu',
+          user: {subject: 'u-aaron', role: 'owner', project: 'proj-gpu', org_id: 'org-gpu', preferred_username: 'aaron'},
+          workspaces: [...workspaceSession().workspaces, ws],
+        }),
+      };
+    }
+    if (path === '/api/state') return {project: 'proj-gpu', nodes: [], sandboxes: [], operations: [], storage: []};
+    const err = new Error('not found'); err.status = 404; throw err;
+  });
+  await ui.submitTeamCreate(submitEvent);
+  assert.equal(calls[0].path, '/api/workspaces');
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0].body)), {name: 'GPU Research', slug: 'gpu-research'});
+  assert.equal(ui.node('team-dialog').open, false);
+  assert.equal(ui.app.user.project, 'proj-gpu');
+  assert.equal(ui.node('workspace-name').textContent, 'GPU Research');
+});
+
+test('members view supports role updates, two-step removal, last-owner protection, and non-owner isolation', async () => {
+  const ui = load();
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.applySession(workspaceSession());
+  assert.equal(ui.node('nav-members').hidden, false);
+  const calls = [];
+  ui.setAPI(async (path, body, options) => {
+    calls.push({path, body, method: options?.method || (body === undefined ? 'GET' : 'POST')});
+    if (path === '/api/workspaces/members' && !options?.method) {
+      return [
+        {subject: 'u-aaron', role: 'owner', preferred_username: 'aaron', name: 'Aaron', email: 'aaron@example.test', added_at: '2026-12-20T10:00:00Z'},
+        {subject: 'u-bob/1', role: 'operator', preferred_username: 'bob_dev', name: '<img src=x>', email: 'bob@example.test', added_at: '2026-12-21T10:00:00Z'},
+      ];
+    }
+    if (path === '/api/workspaces/invites') return [];
+    if (path === '/api/workspaces/members' && options?.method === 'PUT') return {ok: true};
+    if (path.startsWith('/api/workspaces/members/') && options?.method === 'DELETE') return {removed: true};
+    const err = new Error('not found'); err.status = 404; throw err;
+  });
+  await ui.loadMembersView();
+  assert.equal(ui.node('invites-section').hidden, false);
+  const rowsText = treeText(ui.node('member-rows'));
+  assert.match(rowsText, /@aaron/);
+  assert.match(rowsText, /@bob_dev/);
+  assert.match(rowsText, /<img src=x>/);
+
+  // Last owner cannot demote or remove self.
+  const selects = descendants(ui.node('member-rows')).filter(n => n.tagName === 'SELECT');
+  assert.equal(selects[0].disabled, true);
+  assert.equal(selects[1].disabled, false);
+
+  await ui.updateMemberRole('u-aaron', 'operator');
+  assert.equal(calls.some(c => c.method === 'PUT'), false);
+
+  await ui.updateMemberRole('u-bob/1', 'viewer');
+  const putCall = calls.find(c => c.method === 'PUT');
+  assert.ok(putCall);
+  assert.deepEqual(JSON.parse(JSON.stringify(putCall.body)), {subject: 'u-bob/1', role: 'viewer'});
+  assert.equal(ui.membersState.items.find(m => m.subject === 'u-bob/1').role, 'viewer');
+
+  // Remove member encodes subject in path.
+  await ui.removeMember('u-bob/1');
+  const delCall = calls.find(c => c.method === 'DELETE');
+  assert.ok(delCall);
+  assert.equal(delCall.path, '/api/workspaces/members/u-bob%2F1');
+  assert.equal(ui.membersState.items.length, 1);
+
+  // Non-owner hides invites section.
+  ui.showSSO({subject: 'u-bob/1', role: 'operator', project: 'proj-ai'});
+  await ui.loadMembersView();
+  assert.equal(ui.node('invites-section').hidden, true);
+});
+
+test('invites creation shows one-time URL highlight box and revocation removes active invite', async () => {
+  const ui = load({location: {origin: 'https://app.hybridbox.test', href: 'https://app.hybridbox.test/console/?view=members', pathname: '/console/', search: '?view=members'}});
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.applySession(workspaceSession());
+  ui.node('invite-role').value = 'operator';
+  ui.node('invite-ttl').value = '86400';
+  ui.node('invite-max-uses').value = '5';
+  const calls = [];
+  ui.setAPI(async (path, body, options) => {
+    calls.push({path, body, method: options?.method || (body === undefined ? 'GET' : 'POST')});
+    if (path === '/api/workspaces/invites' && body) {
+      return {invite_id: 'inv-01', project_id: 'proj-personal', role: 'operator', max_uses: 5, uses: 0, token: 'tok-secret-once', invite_url: 'https://app.hybridbox.test/console/?invite=tok-secret-once', expires_at: '2026-12-25T10:00:00Z'};
+    }
+    if (path === '/api/workspaces/invites/inv-01' && options?.method === 'DELETE') return {revoked: true};
+    return [];
+  });
+  await ui.createInvite(submitEvent);
+  assert.equal(calls[0].path, '/api/workspaces/invites');
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0].body)), {role: 'operator', ttl_seconds: 86400, max_uses: 5});
+  assert.equal(ui.node('invite-created-box').hidden, false);
+  assert.equal(ui.node('invite-created-url').textContent, 'https://app.hybridbox.test/console/?invite=tok-secret-once');
+  assert.equal(ui.invitesState.items.length, 1);
+
+  await ui.revokeInvite('inv-01');
+  assert.equal(calls[1].method, 'DELETE');
+  assert.equal(calls[1].path, '/api/workspaces/invites/inv-01');
+  assert.equal(ui.invitesState.items.length, 0);
+  assert.equal(ui.node('invite-created-box').hidden, true);
+});
+
+test('api() attaches X-CSRF-Token on DELETE and PUT requests even without body', async () => {
+  const requests = [];
+  const ui = load({
+    fetch: async (path, config) => {
+      requests.push({path, method: config.method, headers: config.headers, body: config.body});
+      return {ok: true, status: 200, json: async () => ({revoked: true})};
+    },
+  });
+  ui.app.csrf = 'csrf-token-xyz';
+  await ui.api('/api/workspaces/invites/inv-1', undefined, {method: 'DELETE'});
+  await ui.api('/api/workspaces/members', {subject: 'u1', role: 'viewer'}, {method: 'PUT'});
+  assert.equal(requests[0].method, 'DELETE');
+  assert.equal(requests[0].headers['X-CSRF-Token'], 'csrf-token-xyz');
+  assert.equal(requests[1].method, 'PUT');
+  assert.equal(requests[1].headers['X-CSRF-Token'], 'csrf-token-xyz');
+  assert.equal(requests[1].headers['Content-Type'], 'application/json');
+});
+
+test('invite accept flow switches workspace, cleans URL param, and handles expired/exhausted errors cleanly', async () => {
+  const replaced = [];
+  const ui = load({
+    location: {href: 'https://app.hybridbox.test/console/?invite=tok-abc-123&view=sandboxes', origin: 'https://app.hybridbox.test', pathname: '/console/', search: '?invite=tok-abc-123&view=sandboxes'},
+    history: {replaceState: (_, __, next) => replaced.push(next)},
+  });
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.applySession(workspaceSession());
+  assert.equal(ui.inviteFromSearch('?invite=tok-abc-123&view=sandboxes'), 'tok-abc-123');
+  assert.equal(ui.inviteFromSearch('?invite=bad%20token'), '');
+
+  ui.openInviteAccept('tok-abc-123');
+  assert.equal(ui.node('invite-accept-dialog').open, true);
+  ui.setAPI(async () => { const err = new Error('gone'); err.status = 410; err.code = 'invite_expired'; throw err; });
+  await ui.acceptInvite();
+  assert.match(ui.node('invite-accept-error').textContent, /过期|撤销/);
+  assert.equal(ui.node('invite-accept-confirm').disabled, true);
+  assert.ok(replaced.some(url => !url.includes('invite=')));
+
+  replaced.length = 0;
+  ui.openInviteAccept('tok-good-456');
+  ui.setAPI(async (path, body) => {
+    if (path === '/api/invites/accept') {
+      assert.equal(body.token, 'tok-good-456');
+      return {
+        accepted: {project_id: 'proj-ai', org_id: 'org-ai', name: 'AI Infra', role: 'operator', already_member: false},
+        session: workspaceSession({
+          csrf: 'csrf-joined',
+          user: {subject: 'u-aaron', role: 'operator', project: 'proj-ai', org_id: 'org-ai', preferred_username: 'aaron'},
+        }),
+      };
+    }
+    if (path === '/api/state') return {project: 'proj-ai', nodes: [], sandboxes: [], operations: [], storage: []};
+    const err = new Error('not found'); err.status = 404; throw err;
+  });
+  await ui.acceptInvite();
+  assert.equal(ui.node('invite-accept-dialog').open, false);
+  assert.equal(ui.app.user.project, 'proj-ai');
+  assert.equal(ui.node('workspace-name').textContent, 'AI Infra');
+  assert.ok(replaced.some(url => !url.includes('invite=')));
+});
+
+test('real control-plane quotas and metering render across overview, dialog, and members, and fall back silently on 404', async () => {
+  const ui = load();
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.applySession(workspaceSession());
+  ui.app.data = {project: 'proj-personal', nodes: [{id: 'n1', online: true}], sandboxes: [], operations: [], storage: [], limits: {max_vms: 2, can_manage: true}};
+
+  ui.setAPI(async path => {
+    if (path === '/api/workspaces/quotas') {
+      return {
+        project: {
+          limits: {max_active_sandboxes: 10, max_active_vcpu: 32, max_active_memory_mib: 65536, max_disk_gib: 200, max_snapshots: 20, max_snapshot_mib: 20480},
+          usage: {active_sandboxes: 3, active_vcpu: 8, active_memory_mib: 16384, disk_gib: 45, snapshots: 4, snapshot_mib: 2048},
+        },
+        user: {
+          limits: {max_active_sandboxes: 20, max_active_vcpu: 64},
+          usage: {active_sandboxes: 5, active_vcpu: 12},
+        },
+      };
+    }
+    if (path === '/api/workspaces/metering') {
+      return {
+        window: '最近 30 天',
+        totals: {vcpu_hours: 42.5, memory_gib_hours: 128, relay_bytes: 5 * 1024 * 1024 * 1024},
+        balances: [{label: '月度计算额度', remaining: 457.5, unit: 'vCPU·h'}],
+      };
+    }
+    throw new Error('unexpected ' + path);
+  });
+
+  await ui.refreshWorkspaceTelemetry();
+  assert.equal(ui.node('metric-running').textContent, '3');
+  assert.equal(ui.node('metric-limit').textContent, '/ 配额 10 台');
+  assert.equal(ui.node('metric-cpu').textContent, '8 / 32 vCPU');
+  assert.equal(ui.node('metric-memory').textContent, '· 16 / 64 GiB');
+  assert.equal(ui.node('metric-disk-wrap').hidden, false);
+  assert.equal(ui.node('metric-disk').textContent, '45 / 200 GiB');
+  assert.equal(ui.node('metric-snapshot-wrap').hidden, false);
+  assert.equal(ui.node('metric-snapshots').textContent, '4 / 20');
+  assert.equal(ui.node('limits-control-plane').hidden, false);
+  assert.equal(ui.node('members-telemetry-section').hidden, false);
+  const meteringText = treeText(ui.node('members-metering-body'));
+  assert.match(meteringText, /42\.5 vCPU·h/);
+  assert.match(meteringText, /128 GiB·h/);
+  assert.match(meteringText, /5\.0 GiB/);
+  assert.doesNotMatch(meteringText, /\$|¥|USD|CNY|元/);
+
+  // Legacy backend 404 fallback: silent, zero errors, restores legacy limits display.
+  const fallback = load();
+  fallback.app.authorized = true; fallback.app.connected = true;
+  fallback.applySession(workspaceSession());
+  fallback.app.data = {project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: [], limits: {max_vms: 6, can_manage: true}};
+  fallback.setAPI(async () => { const err = new Error('not found'); err.status = 404; throw err; });
+  await fallback.refreshWorkspaceTelemetry();
+  assert.equal(fallback.app.quotasUnsupported, true);
+  assert.equal(fallback.app.meteringUnsupported, true);
+  assert.equal(fallback.node('global-error').textContent, '');
+  assert.equal(fallback.node('metric-limit').textContent, '/ 最多 6 台');
+  assert.equal(fallback.node('metric-disk-wrap').hidden, true);
+  assert.equal(fallback.node('limits-control-plane').hidden, true);
 });

@@ -1,7 +1,12 @@
 'use strict';
 
 const $ = (id) => document.getElementById(id);
-const app = {authEpoch: 0, authMode: 'local-demo', user: null, csrf: '', data: null, selected: null, tab: 'overview', view: 'sandboxes', loading: false, lastUpdated: null, authorized: false, connected: false, createSubmitting: false, busy: new Set(), mounts: new Map(), files: new Map(), fileBusy: new Map(), createRequest: null, sandboxSignature: null, terminal: null, terminalOpen: false, terminalRatio: 45, fileSelection: null, fileSignature: null, fileRequest: 0, limitsRequest: 0, limitsLoading: false, limitsSubmitting: false, limitsRevision: 0};
+const app = {authEpoch: 0, authMode: 'local-demo', user: null, csrf: '', workspaces: [], canCreateTeam: false, workspaceMenuOpen: false, workspaceSwitching: false, teamSubmitting: false, quotas: null, metering: null, telemetryEnabled: false, telemetryRequest: 0, quotasUnsupported: false, meteringUnsupported: false, data: null, selected: null, tab: 'overview', view: 'sandboxes', loading: false, lastUpdated: null, authorized: false, connected: false, createSubmitting: false, busy: new Set(), mounts: new Map(), files: new Map(), fileBusy: new Map(), createRequest: null, sandboxSignature: null, terminal: null, terminalOpen: false, terminalRatio: 45, fileSelection: null, fileSignature: null, fileRequest: 0, limitsRequest: 0, limitsLoading: false, limitsSubmitting: false, limitsRevision: 0};
+const roleLabels = {owner: '所有者', operator: '操作员', viewer: '只读成员'};
+const teamDialog = {slugEdited: false};
+const membersState = {loading: false, loaded: false, busy: new Set(), items: [], error: '', feedback: '', confirmRemove: null, request: 0};
+const invitesState = {loading: false, loaded: false, creating: false, busy: new Set(), items: [], latest: null, error: '', request: 0};
+const pendingInvite = {token: '', submitting: false, error: '', terminalError: false};
 const labels = {running: '运行中', stopped: '已停止', creating: '创建中', starting: '启动中', stopping: '停止中', deleted: '已删除', deleting: '删除中', unknown: '状态未知', pending: '等待处理', queued: '排队中', dispatched: '已下发', succeeded: '成功', failed: '失败', cancelled: '已取消', ready: '已就绪', notready: '未就绪', create: '创建', start: '启动', stop: '停止', resize: '停机改配', delete: '删除'};
 const finalOperations = new Set(['succeeded', 'failed', 'cancelled']);
 const resizing = {sandbox: null, fingerprint: null, request: null, submitting: false};
@@ -16,7 +21,9 @@ const iconPaths = {
   terminal: ['M4 6l6 6-6 6', 'M13 18h7'],
   play: ['M8 5l11 7-11 7V5Z'], stop: ['M6 6h12v12H6Z'],
   drive: ['M4 4h16l2 12v4H2v-4L4 4Z', 'M2 16h20', 'M6 18h.01', 'M10 18h.01'],
-  arrow: ['M5 12h14', 'M13 6l6 6-6 6']
+  arrow: ['M5 12h14', 'M13 6l6 6-6 6'],
+  check: ['M5 13l4 4L19 7'],
+  users: ['M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2', 'M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8Z']
 };
 function icon(name, className = '') {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -25,7 +32,7 @@ function icon(name, className = '') {
   return svg;
 }
 function setButtonContent(button, iconName, label) { button.replaceChildren(icon(iconName), el('span', '', label)); }
-function text(id, value) { if ($(id).textContent !== String(value)) $(id).textContent = value; }
+function text(id, value) { const next = value === undefined || value === null ? '' : String(value); if ($(id).textContent !== next) $(id).textContent = next; }
 function lower(value) { return String(value || '').toLowerCase(); }
 function short(value) { return value ? String(value).slice(0, 18) : '—'; }
 function time(value) { if (!value) return '—'; const date = new Date(value); return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString('zh-CN', {hour12: false}); }
@@ -37,7 +44,10 @@ function showError(message) { text('global-error', message); $('global-error').h
 async function api(path, body, options = {}) {
   const epoch = app.authEpoch;
   const config = {method: body === undefined ? 'GET' : 'POST', credentials: 'same-origin', cache: 'no-store', headers: {}, ...options};
-  if (body !== undefined) { config.headers['Content-Type'] = 'application/json'; if (app.csrf) config.headers['X-CSRF-Token'] = app.csrf; config.body = JSON.stringify(body); }
+  const method = String(config.method || 'GET').toUpperCase();
+  config.method = method;
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && app.csrf) config.headers['X-CSRF-Token'] = app.csrf;
+  if (body !== undefined) { config.headers['Content-Type'] = 'application/json'; config.body = JSON.stringify(body); }
   let response;
   try { response = await fetch(path, config); } catch { throw new Error('连接中断。已提交操作的结果可能未知，请核对后再操作。'); }
   let result;
@@ -46,7 +56,8 @@ async function api(path, body, options = {}) {
   if (!response.ok) {
     if (response.status === 401) { clearPrivateState(); showError(app.authMode === 'sso' ? '登录会话已失效，请重新登录。' : '本机会话已失效。请重新打开启动命令输出的授权链接。'); if (app.authMode === 'sso') redirectToLogin('expired'); disableActions(); }
     const message = result.error && typeof result.error === 'object' ? result.error.message : result.error;
-    const error = new Error(message || `请求失败（${response.status}）`); error.status = response.status; throw error;
+    const code = result.error && typeof result.error === 'object' ? result.error.code : result.code;
+    const error = new Error(message || `请求失败（${response.status}）`); error.status = response.status; if (typeof code === 'string' && code) error.code = code; throw error;
   }
   return result;
 }
@@ -181,7 +192,7 @@ function renderAdminControls() {
   renderNodePending();
   $('limits-open').hidden = !owner; $('limits-open').disabled = !manageable || !app.connected;
   $('limits-open').title = owner && !manageable ? '当前服务尚未提供配额管理，请联系部署管理员。' : '';
-  $('inventory-summary').hidden = !inventory || inventory.scope !== 'project';
+  $('inventory-summary').hidden = !inventory || inventory.scope !== 'project' || app.view === 'members';
   text('inventory-counts', inventory ? `运行 ${inventory.running ?? '—'} · 已停止 ${inventory.stopped ?? '—'} · 处理中 ${inventory.pending ?? '—'}` : '');
   text('inventory-status', inventory ? inventory.status !== 'known' ? '宿主清单待核对' : inventory.unresolved ? `${inventory.unresolved} 个请求待核对` : inventory.untracked_running ? `${inventory.untracked_running} 台宿主 VM 未关联当前项目` : '' : '');
   $('sandbox-search').placeholder = owner ? '搜索名称、ID、节点或所有者…' : '搜索名称、ID 或节点…';
@@ -189,7 +200,9 @@ function renderAdminControls() {
   if (app.view === 'sandboxes') text('page-subtitle', owner ? '当前项目全部实例，统一查看与管理。' : '打开环境，继续工作。');
   if (!manageable && $('limits-dialog').open) { app.limitsRequest++; $('limits-dialog').close(); clearQuotaForm(); }
   if (manageable && $('limits-dialog').open) renderQuotaInventory();
+  renderControlPlaneQuotas();
   renderQuotaControls();
+  renderMembersNav();
 }
 function renderQuotaControls() {
   const disabled = !canManageLimits() || !app.connected || app.limitsLoading || app.limitsSubmitting;
@@ -219,7 +232,8 @@ function renderQuotaInventory() {
 async function openLimits() {
   if (!canManageLimits() || !app.connected) return;
   clearQuotaForm(); const epoch = app.authEpoch; const request = ++app.limitsRequest; app.limitsLoading = true; renderQuotaControls();
-  $('limits-dialog').showModal(); renderQuotaInventory();
+  $('limits-dialog').showModal(); renderQuotaInventory(); renderControlPlaneQuotas();
+  if (app.authMode === 'sso' && app.telemetryEnabled && !app.quotas && !app.quotasUnsupported) void refreshWorkspaceTelemetry();
   try {
     const result = await api('/api/admin/limits');
     if (epoch !== app.authEpoch || request !== app.limitsRequest || !canManageLimits() || !$('limits-dialog').open) return;
@@ -251,13 +265,52 @@ function actionButton(sandbox, action) {
   button.disabled = !canAccess(sandbox, 'manage') || !app.connected || !node?.online || node.revoked || sandbox.access_revoked || pending(sandbox) || (action === 'start' ? observed !== 'stopped' : observed !== 'running');
   button.addEventListener('click', () => lifecycle(sandbox, action)); return button;
 }
-function disableActions() { app.sandboxSignature = null; ['create-submit', 'create-open', 'terminal-connect', 'terminal-empty-connect', 'overview-connect', 'mount-refresh', 'files-refresh', 'files-up', 'file-search', 'limits-open', 'limits-save', 'limits-mode', 'limits-max', 'node-add-open', 'node-approve', 'node-pair-create', 'share-open', 'share-save', 'share-member', 'share-permission'].forEach(id => { $(id).disabled = true; }); document.querySelectorAll('.row-actions button, #detail-lifecycle button, [data-root], #share-list button, #share-list select').forEach(button => { button.disabled = true; }); }
+function disableActions() { app.sandboxSignature = null; ['create-submit', 'create-open', 'terminal-connect', 'terminal-empty-connect', 'overview-connect', 'mount-refresh', 'files-refresh', 'files-up', 'file-search', 'limits-open', 'limits-save', 'limits-mode', 'limits-max', 'node-add-open', 'node-approve', 'node-pair-create', 'share-open', 'share-save', 'share-member', 'share-permission', 'invite-create-submit', 'team-submit', 'invite-accept-confirm'].forEach(id => { $(id).disabled = true; }); document.querySelectorAll('.row-actions button, #detail-lifecycle button, [data-root], #share-list button, #share-list select, #member-rows button, #member-rows select, #invite-rows button').forEach(button => { button.disabled = true; }); }
+function formatGiB(mib) {
+  if (!Number.isFinite(mib) || mib < 0) return '—';
+  const gib = mib / 1024;
+  return Number.isInteger(gib) ? String(gib) : gib.toFixed(1);
+}
+function formatNumber(value, digits = 1) {
+  if (!Number.isFinite(value) || value < 0) return '0';
+  if (Math.abs(value - Math.round(value)) < 1e-6) return String(Math.round(value));
+  return value.toFixed(digits).replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '');
+}
+function roleLabel(role) { return Object.hasOwn(roleLabels, role) ? roleLabels[role] : (role || '成员'); }
 function renderMetrics() {
-  const data = app.data; const boxes = data.sandboxes.filter(s => lower(s.observed) !== 'deleted'); const running = boxes.filter(s => lower(s.observed) === 'running');
-  text('metric-nodes', data.nodes.filter(n => n.online && !n.revoked).length); text('metric-running', running.length);
-  text('metric-cpu', `${running.reduce((n, s) => n + (s.resources?.vcpu || 0), 0)} vCPU`);
-  text('metric-memory', `/ ${(running.reduce((n, s) => n + (s.resources?.memory_mib || 0), 0) / 1024).toFixed(0)} GiB 已分配`);
-  text('metric-storage', data.storage.length); text('metric-limit', `/ ${quotaLabel(data.limits?.max_vms)}`); text('project-label', `${data.project || 'default'} · ${app.authMode === 'sso' ? '个人与团队算力池' : '本地工作空间'}`);  text('nav-count', boxes.length);
+  const data = app.data; if (!data) return;
+  const boxes = data.sandboxes.filter(s => lower(s.observed) !== 'deleted'); const running = boxes.filter(s => lower(s.observed) === 'running');
+  text('metric-nodes', data.nodes.filter(n => n.online && !n.revoked).length);
+  const projectQuota = app.quotas?.project;
+  if (projectQuota && (projectQuota.limits || projectQuota.usage)) {
+    const limits = projectQuota.limits || {}, usage = projectQuota.usage || {};
+    const activeBoxes = Number.isFinite(usage.active_sandboxes) ? usage.active_sandboxes : running.length;
+    const maxBoxes = Number.isFinite(limits.max_active_sandboxes) && limits.max_active_sandboxes > 0 ? limits.max_active_sandboxes : null;
+    const activeVcpu = Number.isFinite(usage.active_vcpu) ? usage.active_vcpu : running.reduce((n, s) => n + (s.resources?.vcpu || 0), 0);
+    const maxVcpu = Number.isFinite(limits.max_active_vcpu) && limits.max_active_vcpu > 0 ? limits.max_active_vcpu : null;
+    const activeMem = Number.isFinite(usage.active_memory_mib) ? usage.active_memory_mib : running.reduce((n, s) => n + (s.resources?.memory_mib || 0), 0);
+    const maxMem = Number.isFinite(limits.max_active_memory_mib) && limits.max_active_memory_mib > 0 ? limits.max_active_memory_mib : null;
+    text('metric-running', activeBoxes);
+    text('metric-limit', maxBoxes !== null ? `/ 配额 ${maxBoxes} 台` : `/ ${quotaLabel(data.limits?.max_vms)}`);
+    text('metric-cpu', maxVcpu !== null ? `${activeVcpu} / ${maxVcpu} vCPU` : `${activeVcpu} vCPU`);
+    text('metric-memory', maxMem !== null ? `· ${formatGiB(activeMem)} / ${formatGiB(maxMem)} GiB` : `/ ${formatGiB(activeMem)} GiB 已分配`);
+    const hasDisk = Number.isFinite(usage.disk_gib) || Number.isFinite(limits.max_disk_gib);
+    $('metric-disk-wrap').hidden = !hasDisk;
+    if (hasDisk) text('metric-disk', `${formatNumber(usage.disk_gib ?? 0)} / ${Number.isFinite(limits.max_disk_gib) && limits.max_disk_gib > 0 ? formatNumber(limits.max_disk_gib) : '不限'} GiB`);
+    const hasSnap = Number.isFinite(usage.snapshots) || Number.isFinite(limits.max_snapshots);
+    $('metric-snapshot-wrap').hidden = !hasSnap;
+    if (hasSnap) text('metric-snapshots', `${usage.snapshots ?? 0} / ${Number.isFinite(limits.max_snapshots) && limits.max_snapshots > 0 ? limits.max_snapshots : '不限'}`);
+  } else {
+    text('metric-running', running.length);
+    text('metric-cpu', `${running.reduce((n, s) => n + (s.resources?.vcpu || 0), 0)} vCPU`);
+    text('metric-memory', `/ ${(running.reduce((n, s) => n + (s.resources?.memory_mib || 0), 0) / 1024).toFixed(0)} GiB 已分配`);
+    text('metric-limit', `/ ${quotaLabel(data.limits?.max_vms)}`);
+    $('metric-disk-wrap').hidden = true;
+    $('metric-snapshot-wrap').hidden = true;
+  }
+  text('metric-storage', data.storage.length);
+  if (!currentWorkspace()) text('project-label', `${data.project || 'default'} · ${app.authMode === 'sso' ? '个人与团队算力池' : '本地工作空间'}`);
+  text('nav-count', boxes.length);
   $('create-open').disabled = !canWrite() || !app.connected || !data.nodes.some(usableNode); $('create-submit').disabled = app.createSubmitting || $('create-open').disabled; renderAdminControls();
 }
 function filteredSandboxes(sandboxes, query = '', status = 'all') {
@@ -278,7 +331,24 @@ async function copyText(value, label) {
 }
 function routeFromSearch(search) {
   const params = new URLSearchParams(search);
-  return {view: ['sandboxes', 'nodes', 'operations'].includes(params.get('view')) ? params.get('view') : 'sandboxes', sandbox: params.get('instance'), tab: ['overview', 'files', 'storage', 'operations'].includes(params.get('tab')) ? params.get('tab') : 'overview'};
+  return {view: ['sandboxes', 'nodes', 'operations', 'members'].includes(params.get('view')) ? params.get('view') : 'sandboxes', sandbox: params.get('instance'), tab: ['overview', 'files', 'storage', 'operations'].includes(params.get('tab')) ? params.get('tab') : 'overview'};
+}
+function inviteFromSearch(search) {
+  const params = new URLSearchParams(search || '');
+  const raw = params.get('invite');
+  if (typeof raw !== 'string') return '';
+  const value = raw.trim();
+  if (!value || value.length > 256 || /[\s\x00-\x1f\x7f]/.test(value)) return '';
+  return value;
+}
+function clearInviteFromURL() {
+  if (typeof location === 'undefined' || typeof history === 'undefined') return;
+  try {
+    const url = new URL(location.href);
+    if (!url.searchParams.has('invite')) return;
+    url.searchParams.delete('invite');
+    history.replaceState(null, '', url.pathname + url.search);
+  } catch { /* Ignore in non-URL environments. */ }
 }
 function syncRoute() {
   if (typeof location === 'undefined' || typeof history === 'undefined') return;
@@ -765,9 +835,9 @@ function select(id) {
 }
 async function refresh() {
   if (!app.authorized || app.loading) return; const epoch = app.authEpoch; const limitsRevision = app.limitsRevision; app.loading = true; $('refresh').disabled = true; setButtonContent($('refresh'), 'refresh', '同步中'); $('view-sandboxes').setAttribute('aria-busy', 'true');
-  try { const data = await api('/api/state'); if (epoch !== app.authEpoch || !app.authorized) return; if (limitsRevision !== app.limitsRevision && app.data) data.limits = app.data.limits; data.nodes ||= []; data.sandboxes ||= []; data.operations ||= []; data.storage ||= []; app.data = data; for (const cache of [app.files, app.mounts]) { for (const id of cache.keys()) if (!canAccess(data.sandboxes.find(box => box.id === id), 'use')) cache.delete(id); } app.connected = true; app.lastUpdated = new Date(); renderMetrics(); renderSandboxes(); renderNodes(); renderOperations(); if (app.selected && !current()) { const removed = app.selected; closeShares(); void stopTerminal('实例访问已撤销，终端已断开。'); disposeTerminal(); app.fileRequest++; app.files.delete(removed); app.mounts.delete(removed); $('file-list').replaceChildren(); $('file-breadcrumbs').replaceChildren(); closeFilePreview(); app.selected = null; $('detail-dialog').close(); } renderDetail(); if ($('share-dialog').open) renderShareControls(); $('connection').replaceChildren(el('span', 'live-dot'), document.createTextNode(`已连接 · ${new Date().toLocaleTimeString('zh-CN', {hour12: false})}`)); $('connection').classList.remove('stale'); text('refresh-note', '每 3 秒同步一次 · 状态来自节点上报'); showError(''); }
-  catch (error) { app.connected = false; showError(error.message); $('connection').classList.add('stale'); text('connection', app.authorized ? '连接中断 · 状态可能已过期' : '需要重新登录'); text('refresh-note', app.lastUpdated ? `最近成功同步 ${time(app.lastUpdated)} · 请刷新重试` : '尚未取得实例状态'); disableActions(); if (app.terminal && !app.terminal.closed) void stopTerminal('控制面连接中断，结果可能未知；不会自动重连。'); }
-  finally { app.loading = false; $('refresh').disabled = !app.authorized; setButtonContent($('refresh'), 'refresh', '刷新'); $('view-sandboxes').setAttribute('aria-busy', 'false'); }
+  try { const data = await api('/api/state'); if (epoch !== app.authEpoch || !app.authorized) return; if (limitsRevision !== app.limitsRevision && app.data) data.limits = app.data.limits; data.nodes ||= []; data.sandboxes ||= []; data.operations ||= []; data.storage ||= []; app.data = data; for (const cache of [app.files, app.mounts]) { for (const id of cache.keys()) if (!canAccess(data.sandboxes.find(box => box.id === id), 'use')) cache.delete(id); } app.connected = true; app.lastUpdated = new Date(); renderMetrics(); renderSandboxes(); renderNodes(); renderOperations(); if (app.selected && !current()) { const removed = app.selected; closeShares(); void stopTerminal('实例访问已撤销，终端已断开。'); disposeTerminal(); app.fileRequest++; app.files.delete(removed); app.mounts.delete(removed); $('file-list').replaceChildren(); $('file-breadcrumbs').replaceChildren(); closeFilePreview(); app.selected = null; $('detail-dialog').close(); } renderDetail(); if ($('share-dialog').open) renderShareControls(); $('connection').replaceChildren(el('span', 'live-dot'), document.createTextNode(`已连接 · ${new Date().toLocaleTimeString('zh-CN', {hour12: false})}`)); $('connection').classList.remove('stale'); text('refresh-note', '每 3 秒同步一次 · 状态来自节点上报'); showError(''); if (app.authMode === 'sso' && app.telemetryEnabled) void refreshWorkspaceTelemetry(); }
+  catch (error) { if (epoch !== app.authEpoch) return; app.connected = false; showError(error.message); $('connection').classList.add('stale'); text('connection', app.authorized ? '连接中断 · 状态可能已过期' : '需要重新登录'); text('refresh-note', app.lastUpdated ? `最近成功同步 ${time(app.lastUpdated)} · 请刷新重试` : '尚未取得实例状态'); disableActions(); if (app.terminal && !app.terminal.closed) void stopTerminal('控制面连接中断，结果可能未知；不会自动重连。'); }
+  finally { if (epoch === app.authEpoch) { app.loading = false; $('refresh').disabled = !app.authorized; setButtonContent($('refresh'), 'refresh', '刷新'); $('view-sandboxes').setAttribute('aria-busy', 'false'); } }
 }
 async function lifecycle(sandbox, action) {
   const target = app.data?.sandboxes.find(value => value.id === sandbox?.id);
@@ -777,7 +847,23 @@ async function lifecycle(sandbox, action) {
   catch (error) { showError(error.message); toast(error.message); }
   finally { app.busy.delete(sandbox.id); renderSandboxes(); renderDetail(); }
 }
-function changeView(view) { if (!['sandboxes', 'nodes', 'operations'].includes(view)) return; app.view = view; const names = {sandboxes: ['实例', '打开环境，继续工作。'], nodes: ['计算节点', '统一管理节点身份、运行时能力与连接状态。'], operations: ['操作记录', '跟踪提交到节点的每一次操作。']}; for (const name of Object.keys(names)) $('view-' + name).hidden = name !== view; document.querySelectorAll('[data-view]').forEach(button => { const active = button.dataset.view === view; button.classList.toggle('active', active); if (active) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current'); }); text('page-title', names[view][0]); text('breadcrumb', names[view][0]); text('page-subtitle', names[view][1]); $('create-open').hidden = view === 'operations'; renderAdminControls(); syncRoute(); }
+function changeView(view) {
+  if (!['sandboxes', 'nodes', 'operations', 'members'].includes(view)) return;
+  if (view === 'members' && app.authMode !== 'sso') view = 'sandboxes';
+  app.view = view;
+  const names = {
+    sandboxes: ['实例', '打开环境，继续工作。'],
+    nodes: ['计算节点', '统一管理节点身份、运行时能力与连接状态。'],
+    operations: ['操作记录', '跟踪提交到节点的每一次操作。'],
+    members: ['成员与邀请', '管理当前工作空间的成员角色、邀请链接与资源用量。']
+  };
+  for (const name of Object.keys(names)) $('view-' + name).hidden = name !== view;
+  document.querySelectorAll('[data-view]').forEach(button => { const active = button.dataset.view === view; button.classList.toggle('active', active); if (active) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current'); });
+  text('page-title', names[view][0]); text('breadcrumb', names[view][0]); text('page-subtitle', names[view][1]);
+  $('create-open').hidden = view === 'operations' || view === 'members';
+  renderAdminControls(); syncRoute();
+  if (view === 'members' && app.authorized && app.authMode === 'sso') void loadMembersView();
+}
 function changeTab(tab, {load = true} = {}) { app.tab = tab; document.querySelectorAll('[data-tab]').forEach(button => { const active = button.dataset.tab === tab; button.setAttribute('aria-selected', String(active)); button.tabIndex = active ? 0 : -1; $('panel-' + button.dataset.tab).hidden = !active; }); if (load && tab === 'files' && current() && isReady(current())) { const files = app.files.get(app.selected); if (files?.identity === identity(current())) renderFiles(files); else void browse('/workspace'); } if (tab === 'storage' && current() && app.mounts.get(app.selected)?.identity !== identity(current()) && isReady(current())) void checkMounts(); syncRoute(); }
 
 function clampTerminalRatio(value) { const ratio = Number(value); return Number.isFinite(ratio) ? Math.min(65, Math.max(30, ratio)) : 45; }
@@ -1076,23 +1162,809 @@ $('resize-form').addEventListener('submit', async event => {
     resizing.submitting = submit.disabled = cancel.disabled = false;
   }
 });
+// Multi-workspace switching, team creation, members/invites, invite accept, and control-plane quotas/metering.
+function slugifyWorkspaceName(name) {
+  return String(name || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+}
+function validWorkspaceSlug(slug) {
+  return typeof slug === 'string' && /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/.test(slug);
+}
+function currentWorkspace() {
+  if (!Array.isArray(app.workspaces) || !app.workspaces.length) return null;
+  const project = app.user?.project || app.data?.project || '';
+  return app.workspaces.find(ws => ws.project_id === project) || app.workspaces[0] || null;
+}
+function renderMembersNav() {
+  const show = app.authMode === 'sso';
+  $('nav-members').hidden = !show;
+  if (!show && app.view === 'members') changeView('sandboxes');
+}
+function setWorkspaceMenuOpen(open, {focus = false} = {}) {
+  const next = Boolean(open) && !$('workspace-trigger').disabled;
+  app.workspaceMenuOpen = next;
+  $('workspace-menu').hidden = !next;
+  $('workspace-trigger').setAttribute('aria-expanded', String(next));
+  if (!next && focus) $('workspace-trigger').focus();
+}
+function renderWorkspaceSwitcher() {
+  const ws = currentWorkspace();
+  const interactive = app.authorized && app.authMode === 'sso' && (app.workspaces.length > 0 || app.canCreateTeam);
+  $('workspace-trigger').disabled = !interactive || app.workspaceSwitching;
+  $('workspace-chevron').hidden = !interactive;
+  $('workspace-chevron').classList.toggle('is-hidden', !interactive);
+  if (!interactive) setWorkspaceMenuOpen(false);
+  if (ws) {
+    const label = ws.name || ws.slug || ws.project_id;
+    text('workspace-avatar', label.trim().slice(0, 1).toUpperCase() || 'W');
+    text('workspace-name', label);
+    text('topbar-workspace', label);
+    $('workspace-kind').hidden = false;
+    text('workspace-kind', ws.personal ? '个人' : '团队');
+    $('workspace-kind').classList.toggle('is-team', !ws.personal);
+    text('project-label', app.workspaceSwitching ? '正在切换工作空间…' : `${ws.slug || ws.project_id} · ${roleLabel(ws.role || app.user?.role)}`);
+  } else {
+    text('workspace-avatar', 'W');
+    text('workspace-name', '工作空间');
+    text('topbar-workspace', '工作空间');
+    $('workspace-kind').hidden = true;
+    $('workspace-kind').classList.remove('is-team');
+    if (app.data) text('project-label', `${app.data.project || 'default'} · ${app.authMode === 'sso' ? '个人与团队算力池' : '本地工作空间'}`);
+  }
+  const list = $('workspace-list'); list.replaceChildren();
+  const activeProject = ws?.project_id || app.user?.project || '';
+  const groups = [
+    ['个人工作空间', app.workspaces.filter(item => item.personal)],
+    ['团队工作空间', app.workspaces.filter(item => !item.personal)],
+  ];
+  for (const [heading, items] of groups) {
+    if (!items.length) continue;
+    list.append(el('div', 'workspace-group-label', heading));
+    for (const item of items) {
+      const selected = item.project_id === activeProject;
+      const option = el('button', 'workspace-option');
+      option.type = 'button';
+      option.setAttribute('role', 'menuitemradio');
+      option.setAttribute('aria-checked', String(selected));
+      option.disabled = app.workspaceSwitching;
+      const name = item.name || item.slug || item.project_id;
+      const avatar = el('span', 'avatar', name.trim().slice(0, 1).toUpperCase() || 'W');
+      const body = el('span', 'workspace-option-text');
+      body.append(
+        el('span', 'workspace-option-name', name),
+        el('span', 'workspace-option-sub', `${item.personal ? '个人' : '团队'} · ${roleLabel(item.role)}`)
+      );
+      option.append(avatar, body);
+      if (selected) option.append(icon('check', 'workspace-check'));
+      option.addEventListener('click', () => { void switchWorkspace(item.project_id); });
+      list.append(option);
+    }
+  }
+  $('workspace-menu-footer').hidden = !app.canCreateTeam;
+  $('team-create-open').disabled = !app.canCreateTeam || !app.authorized || app.workspaceSwitching;
+}
+function applySession(session) {
+  if (!session || typeof session !== 'object') return;
+  if (typeof session.csrf === 'string' && session.csrf) app.csrf = session.csrf;
+  if (Array.isArray(session.workspaces)) {
+    app.workspaces = session.workspaces.filter(ws => ws && typeof ws.project_id === 'string' && ws.project_id);
+  }
+  if (typeof session.can_create_team === 'boolean') app.canCreateTeam = session.can_create_team;
+  if (session.user) {
+    app.telemetryEnabled = true;
+    showSSO(session.user);
+  } else {
+    renderWorkspaceSwitcher();
+    renderMembersNav();
+  }
+}
+function clearMembersAndInvitesState() {
+  membersState.request++; membersState.loading = false; membersState.loaded = false; membersState.busy.clear(); membersState.items = []; membersState.error = ''; membersState.feedback = ''; membersState.confirmRemove = null;
+  invitesState.request++; invitesState.loading = false; invitesState.loaded = false; invitesState.creating = false; invitesState.busy.clear(); invitesState.items = []; invitesState.latest = null; invitesState.error = '';
+  $('member-rows').replaceChildren(); $('invite-rows').replaceChildren();
+  for (const id of ['members-count', 'members-error', 'members-feedback', 'invites-count', 'invites-error', 'invite-created-url', 'invite-created-meta', 'telemetry-period']) text(id, '');
+  $('members-error').hidden = $('members-feedback').hidden = $('invites-error').hidden = $('invite-created-box').hidden = true;
+  $('members-quotas-body').replaceChildren(); $('members-user-quotas').replaceChildren(); $('members-user-quotas').hidden = true;
+  $('members-metering-body').replaceChildren(); $('members-telemetry-section').hidden = true;
+}
+function resetWorkspaceScopedState() {
+  closeShares(); setWorkspaceMenuOpen(false);
+  app.authEpoch++; app.limitsRequest++; app.fileRequest++; app.telemetryRequest++; app.loading = false;
+  app.data = null; app.selected = null; app.fileSelection = null; app.fileSignature = null; app.files.clear(); app.fileBusy.clear(); app.mounts.clear(); app.busy.clear();
+  app.quotas = null; app.metering = null; app.quotasUnsupported = false; app.meteringUnsupported = false;
+  const terminal = app.terminal; app.terminal = null;
+  if (terminal) { terminal.closed = true; terminal.ready = false; terminal.abort.abort(); clearTimeout(terminal.pollTimer); clearTimeout(terminal.resizeTimer); closeTerminalSocket(terminal); terminal.observer?.disconnect(); terminal.term.dispose?.(); }
+  nodePair.request++; clearTimeout(nodePair.timer); nodePair.timer = null; nodePair.session = null; nodePair.busy = nodePair.polling = false; nodePair.claimsSignature = ''; nodePair.selected = null; nodePair.probeAttempt = null; nodePair.probeError = ''; nodePair.missingSession = false;
+  resizing.sandbox = null; resizing.request = null;
+  for (const id of ['detail-dialog', 'create-dialog', 'resize-dialog', 'limits-dialog', 'node-dialog']) if ($(id).open) $(id).close();
+  for (const id of ['detail-info', 'detail-technical', 'detail-resources', 'detail-operations', 'detail-lifecycle', 'file-list', 'file-breadcrumbs', 'mount-status', 'terminal-host', 'node-claims', 'node-install-progress']) $(id).replaceChildren();
+  closeFilePreview(); setTerminalOpen(false); $('file-search').value = ''; $('terminal-host').hidden = true; $('terminal-empty').hidden = false; text('terminal-status', '未连接');
+  app.sandboxSignature = app.nodeSignature = app.operationSignature = app.mountSignature = app.detailSignature = app.lifecycleSignature = app.detailOperationSignature = null;
+  clearQuotaForm(); clearMembersAndInvitesState(); renderControlPlaneQuotas();
+}
+async function switchWorkspace(projectId) {
+  if (!app.authorized || app.authMode !== 'sso' || app.workspaceSwitching || !projectId) return;
+  if (projectId === app.user?.project) { setWorkspaceMenuOpen(false); return; }
+  setWorkspaceMenuOpen(false);
+  const epoch = app.authEpoch;
+  app.workspaceSwitching = true; renderWorkspaceSwitcher();
+  try {
+    const next = await api('/api/session/project', {project_id: projectId});
+    if (epoch !== app.authEpoch || !app.authorized) return;
+    if (!next?.csrf || !next?.user) throw new Error('切换工作空间失败：会话响应无效。');
+    resetWorkspaceScopedState();
+    applySession(next);
+    app.authorized = true;
+    await refresh();
+    if (app.view === 'members') void loadMembersView();
+    const active = currentWorkspace();
+    toast(`已切换至工作空间「${active?.name || next.user.project}」。`);
+  } catch (error) {
+    if (epoch === app.authEpoch) { showError(error.message); toast(error.message); }
+  } finally {
+    app.workspaceSwitching = false; renderWorkspaceSwitcher();
+  }
+}
+function openTeamDialog() {
+  if (!app.authorized || app.authMode !== 'sso' || !app.canCreateTeam || app.workspaceSwitching) return;
+  setWorkspaceMenuOpen(false);
+  teamDialog.slugEdited = false;
+  $('team-name').value = ''; $('team-slug').value = '';
+  text('team-error', ''); $('team-error').hidden = true;
+  $('team-submit').disabled = false; text('team-submit', '创建并进入');
+  $('team-dialog').showModal(); $('team-name').focus();
+}
+function closeTeamDialog() {
+  if (app.teamSubmitting) return;
+  if ($('team-dialog').open) $('team-dialog').close();
+  text('team-error', ''); $('team-error').hidden = true;
+}
+function mapTeamCreateError(error, slug) {
+  if (error?.status === 409 || error?.code === 'slug_conflict') return `工作空间标识「${slug}」已被占用，请更换其他标识。`;
+  if (error?.status === 429 || error?.code === 'quota_exceeded') return '当前账号已达到可创建团队工作空间的上限。';
+  if (error?.status === 403) return '当前账号暂无权限创建团队工作空间。';
+  return error?.message || '创建团队工作空间失败，请稍后重试。';
+}
+async function submitTeamCreate(event) {
+  event?.preventDefault();
+  if (!app.authorized || app.authMode !== 'sso' || !app.canCreateTeam || app.teamSubmitting || app.workspaceSwitching) return;
+  const name = $('team-name').value.trim();
+  const slug = $('team-slug').value.trim().toLowerCase();
+  if (!name) { text('team-error', '请输入团队名称。'); $('team-error').hidden = false; return; }
+  if (!validWorkspaceSlug(slug)) { text('team-error', '标识仅允许小写字母、数字和连字符（a-z, 0-9, -），且不能以连字符开头或结尾。'); $('team-error').hidden = false; return; }
+  const epoch = app.authEpoch;
+  app.teamSubmitting = true; text('team-error', ''); $('team-error').hidden = true;
+  $('team-submit').disabled = $('team-cancel').disabled = $('team-close').disabled = true; text('team-submit', '创建中…');
+  try {
+    const result = await api('/api/workspaces', {name, slug});
+    if (epoch !== app.authEpoch || !app.authorized) return;
+    $('team-dialog').close();
+    if (result?.session?.csrf && result?.session?.user) {
+      resetWorkspaceScopedState();
+      applySession(result.session);
+      app.authorized = true;
+      await refresh();
+      if (app.view === 'members') void loadMembersView();
+    } else if (result?.workspace?.project_id) {
+      if (!app.workspaces.some(w => w.project_id === result.workspace.project_id)) app.workspaces.push(result.workspace);
+      await switchWorkspace(result.workspace.project_id);
+    }
+    toast(`已创建并切换至团队工作空间「${result?.workspace?.name || name}」。`);
+  } catch (error) {
+    if (epoch === app.authEpoch) {
+      text('team-error', mapTeamCreateError(error, slug));
+      $('team-error').hidden = false;
+    }
+  } finally {
+    app.teamSubmitting = false;
+    $('team-submit').disabled = !app.authorized || !app.canCreateTeam;
+    $('team-cancel').disabled = $('team-close').disabled = false;
+    text('team-submit', '创建并进入');
+  }
+}
+
+function formatMemberPrimary(member) {
+  if (!member) return '未知成员';
+  const handle = typeof member.preferred_username === 'string' ? member.preferred_username.trim() : '';
+  if (handle) return handle.startsWith('@') ? handle : `@${handle}`;
+  const name = typeof member.name === 'string' ? member.name.trim() : '';
+  if (name) return name;
+  const email = typeof member.email === 'string' ? member.email.trim() : '';
+  if (email) return email;
+  return member.subject || '未知成员';
+}
+function formatMemberSecondary(member, primary) {
+  if (!member) return '';
+  const parts = [];
+  const name = typeof member.name === 'string' ? member.name.trim() : '';
+  const email = typeof member.email === 'string' ? member.email.trim() : '';
+  const subject = typeof member.subject === 'string' ? member.subject.trim() : '';
+  if (name && name !== primary) parts.push(name);
+  if (email && email !== primary && !parts.includes(email)) parts.push(email);
+  if (subject && subject !== primary && !parts.includes(subject)) parts.push(subject);
+  return parts.join(' · ');
+}
+function formatCreatorDisplay(subject) {
+  if (!subject) return '—';
+  const found = membersState.items.find(item => item.subject === subject);
+  return found ? formatMemberPrimary(found) : short(subject);
+}
+function renderMembers() {
+  const owner = isOwner();
+  text('members-subtitle', owner ? '管理当前工作空间成员角色，或移除不再需要访问权限的成员。' : '查看当前工作空间成员与权限角色。仅所有者可调整成员角色。');
+  text('members-count', membersState.loaded ? `${membersState.items.length} 名成员` : '');
+  text('members-error', membersState.error); $('members-error').hidden = !membersState.error;
+  text('members-feedback', membersState.feedback); $('members-feedback').hidden = !membersState.feedback;
+  $('members-refresh').disabled = membersState.loading || !app.authorized || !app.connected;
+  const rows = $('member-rows'); rows.replaceChildren();
+  if (membersState.loading && !membersState.loaded) {
+    const tr = el('tr'); const td = el('td', 'empty', '正在读取成员列表…'); td.colSpan = 4; tr.append(td); rows.append(tr); return;
+  }
+  if (!membersState.items.length) {
+    const tr = el('tr'); const td = el('td', 'empty', membersState.error ? '暂未能读取成员列表。' : '当前工作空间暂无成员记录。'); td.colSpan = 4; tr.append(td); rows.append(tr); return;
+  }
+  const ownerCount = membersState.items.filter(item => item.role === 'owner').length;
+  for (const member of membersState.items) {
+    const tr = el('tr');
+    const isSelf = member.subject === app.user?.subject;
+    const isLastSelfOwner = isSelf && member.role === 'owner' && ownerCount <= 1;
+    const busy = membersState.busy.has(member.subject);
+    const primary = formatMemberPrimary(member);
+    const secondary = formatMemberSecondary(member, primary);
+    const idCell = el('td');
+    const idBox = el('div', 'member-identity');
+    const primaryRow = el('div', 'member-primary');
+    primaryRow.append(el('strong', '', primary));
+    if (isSelf) primaryRow.append(el('span', 'tag', '当前账号'));
+    idBox.append(primaryRow);
+    if (secondary) { const sub = el('span', 'member-subject mono', secondary); sub.title = member.subject || ''; idBox.append(sub); }
+    idCell.append(idBox);
+    const roleCell = el('td');
+    const pill = el('span', `role-pill${member.role === 'owner' ? ' is-owner' : member.role === 'operator' ? ' is-operator' : ''}`, `${roleLabel(member.role)} (${member.role})`);
+    roleCell.append(pill);
+    const addedCell = el('td', 'resource-text', time(member.added_at));
+    const actionCell = el('td');
+    if (owner) {
+      const controls = el('div', 'member-controls');
+      const select = el('select', 'member-role-select');
+      select.setAttribute('aria-label', `调整 ${primary} 的角色`);
+      for (const [value, label] of [['owner', '所有者 (owner)'], ['operator', '操作员 (operator)'], ['viewer', '只读成员 (viewer)']]) {
+        const option = el('option', '', label); option.value = value; select.append(option);
+      }
+      select.value = member.role;
+      select.disabled = busy || !app.connected || isLastSelfOwner;
+      if (isLastSelfOwner) select.title = '工作空间至少需要保留一名所有者';
+      select.addEventListener('change', () => { void updateMemberRole(member.subject, select.value); });
+      controls.append(select);
+      if (membersState.confirmRemove === member.subject) {
+        const group = el('span', 'member-confirm-group');
+        const confirmBtn = el('button', 'button danger-button compact', busy ? '移除中…' : '确认移除');
+        confirmBtn.type = 'button'; confirmBtn.disabled = busy || !app.connected || isLastSelfOwner;
+        confirmBtn.setAttribute('aria-label', `确认移除 ${primary}`);
+        confirmBtn.addEventListener('click', () => { void removeMember(member.subject); });
+        const cancelBtn = el('button', 'button secondary compact', '取消');
+        cancelBtn.type = 'button'; cancelBtn.disabled = busy;
+        cancelBtn.addEventListener('click', () => { membersState.confirmRemove = null; renderMembers(); });
+        group.append(confirmBtn, cancelBtn);
+        controls.append(group);
+      } else {
+        const removeBtn = el('button', 'text-button danger-text', '移除');
+        removeBtn.type = 'button';
+        removeBtn.setAttribute('aria-label', `移除成员 ${primary}`);
+        removeBtn.disabled = busy || !app.connected || isLastSelfOwner;
+        if (isLastSelfOwner) removeBtn.title = '不能移除工作空间的最后一名所有者';
+        removeBtn.addEventListener('click', () => { membersState.confirmRemove = member.subject; renderMembers(); });
+        controls.append(removeBtn);
+      }
+      actionCell.append(controls);
+    } else {
+      actionCell.append(el('span', 'muted', '—'));
+    }
+    tr.append(idCell, roleCell, addedCell, actionCell);
+    rows.append(tr);
+  }
+}
+function resolveInviteURL(result) {
+  const origin = typeof location !== 'undefined' && location.origin && location.origin !== 'null' ? location.origin : '';
+  const raw = typeof result?.invite_url === 'string' ? result.invite_url.trim() : '';
+  if (raw) {
+    if (/^https?:\/\//i.test(raw)) return raw;
+    if (raw.startsWith('/') && origin) return origin + raw;
+    return raw;
+  }
+  const token = typeof result?.token === 'string' ? result.token.trim() : '';
+  if (!token) return '';
+  return `${origin}/console/?invite=${encodeURIComponent(token)}`;
+}
+function renderInvites() {
+  const owner = isOwner();
+  $('invites-section').hidden = !owner;
+  if (!owner) return;
+  text('invites-count', invitesState.loaded ? `${invitesState.items.length} 条活跃邀请` : '');
+  text('invites-error', invitesState.error); $('invites-error').hidden = !invitesState.error;
+  $('invite-create-submit').disabled = invitesState.creating || !app.authorized || !app.connected;
+  setButtonContent($('invite-create-submit'), 'link', invitesState.creating ? '生成中…' : '生成邀请链接');
+  $('invite-role').disabled = $('invite-ttl').disabled = $('invite-max-uses').disabled = invitesState.creating || !app.connected;
+  const latest = invitesState.latest;
+  $('invite-created-box').hidden = !latest;
+  if (latest) {
+    text('invite-created-url', latest.url);
+    text('invite-created-meta', `角色：${roleLabel(latest.role)} · 最多使用 ${latest.max_uses ?? '—'} 次${latest.expires_at ? ` · 有效期至 ${time(latest.expires_at)}` : ''}`);
+  }
+  const rows = $('invite-rows'); rows.replaceChildren();
+  if (invitesState.loading && !invitesState.loaded) {
+    const tr = el('tr'); const td = el('td', 'empty', '正在读取活跃邀请…'); td.colSpan = 5; tr.append(td); rows.append(tr); return;
+  }
+  if (!invitesState.items.length) {
+    const tr = el('tr'); const td = el('td', 'empty', '暂无有效邀请链接。可在上方生成新的邀请链接。'); td.colSpan = 5; tr.append(td); rows.append(tr); return;
+  }
+  for (const inv of invitesState.items) {
+    const tr = el('tr');
+    const busy = invitesState.busy.has(inv.invite_id);
+    const roleCell = el('td');
+    roleCell.append(el('span', `role-pill${inv.role === 'owner' ? ' is-owner' : inv.role === 'operator' ? ' is-operator' : ''}`, `${roleLabel(inv.role)} (${inv.role})`), el('span', 'mono', short(inv.invite_id)));
+    const usesCell = el('td', 'resource-text', `${inv.uses ?? 0} / ${inv.max_uses ?? '—'}`);
+    const expCell = el('td', 'resource-text', time(inv.expires_at));
+    const creatorCell = el('td', 'muted', formatCreatorDisplay(inv.created_by));
+    const actionCell = el('td');
+    const revokeBtn = el('button', 'text-button danger-text', busy ? '撤销中…' : '撤销');
+    revokeBtn.type = 'button';
+    revokeBtn.setAttribute('aria-label', `撤销邀请 ${inv.invite_id}`);
+    revokeBtn.disabled = busy || !app.connected;
+    revokeBtn.addEventListener('click', () => { void revokeInvite(inv.invite_id); });
+    actionCell.append(revokeBtn);
+    tr.append(roleCell, usesCell, expCell, creatorCell, actionCell);
+    rows.append(tr);
+  }
+}
+async function loadMembersView() {
+  if (!app.authorized || app.authMode !== 'sso') return;
+  const epoch = app.authEpoch;
+  const memberReq = ++membersState.request;
+  const inviteReq = ++invitesState.request;
+  membersState.loading = true; membersState.error = '';
+  if (isOwner()) { invitesState.loading = true; invitesState.error = ''; }
+  renderMembers(); renderInvites();
+  if (app.telemetryEnabled) void refreshWorkspaceTelemetry();
+  const tasks = [
+    api('/api/workspaces/members').then(
+      data => {
+        if (epoch !== app.authEpoch || memberReq !== membersState.request) return;
+        const list = Array.isArray(data) ? data : (Array.isArray(data?.members) ? data.members : null);
+        if (!list) throw new Error('成员列表响应无效。');
+        membersState.items = list; membersState.loaded = true;
+      },
+      error => {
+        if (epoch !== app.authEpoch || memberReq !== membersState.request) return;
+        membersState.error = error.status === 404 ? '当前后端尚未启用工作空间成员管理接口。' : error.message;
+      }
+    ).finally(() => {
+      if (epoch === app.authEpoch && memberReq === membersState.request) { membersState.loading = false; renderMembers(); renderInvites(); }
+    }),
+  ];
+  if (isOwner()) {
+    tasks.push(
+      api('/api/workspaces/invites').then(
+        data => {
+          if (epoch !== app.authEpoch || inviteReq !== invitesState.request) return;
+          const list = Array.isArray(data) ? data : (Array.isArray(data?.invites) ? data.invites : null);
+          if (!list) throw new Error('邀请列表响应无效。');
+          invitesState.items = list; invitesState.loaded = true;
+        },
+        error => {
+          if (epoch !== app.authEpoch || inviteReq !== invitesState.request) return;
+          invitesState.error = error.status === 404 ? '当前后端尚未启用邀请链接接口。' : error.message;
+        }
+      ).finally(() => {
+        if (epoch === app.authEpoch && inviteReq === invitesState.request) { invitesState.loading = false; renderInvites(); }
+      })
+    );
+  }
+  await Promise.allSettled(tasks);
+}
+async function updateMemberRole(subject, role) {
+  if (!isOwner() || !app.connected || !subject || !['owner', 'operator', 'viewer'].includes(role) || membersState.busy.has(subject)) return;
+  const ownerCount = membersState.items.filter(item => item.role === 'owner').length;
+  const existing = membersState.items.find(item => item.subject === subject);
+  if (existing && subject === app.user?.subject && existing.role === 'owner' && role !== 'owner' && ownerCount <= 1) {
+    membersState.error = '不能降级工作空间的最后一名所有者。'; renderMembers(); return;
+  }
+  const epoch = app.authEpoch;
+  membersState.busy.add(subject); membersState.error = ''; membersState.feedback = ''; renderMembers();
+  try {
+    await api('/api/workspaces/members', {subject, role}, {method: 'PUT'});
+    if (epoch !== app.authEpoch) return;
+    membersState.items = membersState.items.map(item => item.subject === subject ? {...item, role} : item);
+    const display = formatMemberPrimary(existing || {subject});
+    membersState.feedback = `已将 ${display} 的角色调整为${roleLabel(role)}。`;
+    toast(membersState.feedback);
+  } catch (error) {
+    if (epoch === app.authEpoch) membersState.error = error.message;
+  } finally {
+    if (epoch === app.authEpoch) { membersState.busy.delete(subject); renderMembers(); }
+  }
+}
+async function removeMember(subject) {
+  if (!isOwner() || !app.connected || !subject || membersState.busy.has(subject)) return;
+  const ownerCount = membersState.items.filter(item => item.role === 'owner').length;
+  const existing = membersState.items.find(item => item.subject === subject);
+  if (existing && subject === app.user?.subject && existing.role === 'owner' && ownerCount <= 1) {
+    membersState.error = '不能移除工作空间的最后一名所有者。'; membersState.confirmRemove = null; renderMembers(); return;
+  }
+  const epoch = app.authEpoch;
+  membersState.busy.add(subject); membersState.error = ''; membersState.feedback = ''; renderMembers();
+  try {
+    await api(`/api/workspaces/members/${encodeURIComponent(subject)}`, undefined, {method: 'DELETE'});
+    if (epoch !== app.authEpoch) return;
+    membersState.items = membersState.items.filter(item => item.subject !== subject);
+    membersState.confirmRemove = null;
+    const display = formatMemberPrimary(existing || {subject});
+    membersState.feedback = `已将 ${display} 移出当前工作空间。`;
+    toast(membersState.feedback);
+  } catch (error) {
+    if (epoch === app.authEpoch) membersState.error = error.message;
+  } finally {
+    if (epoch === app.authEpoch) { membersState.busy.delete(subject); renderMembers(); }
+  }
+}
+async function createInvite(event) {
+  event?.preventDefault();
+  if (!isOwner() || !app.connected || invitesState.creating) return;
+  const role = $('invite-role').value;
+  const ttlSeconds = Number($('invite-ttl').value);
+  const maxUses = Number($('invite-max-uses').value);
+  if (!['owner', 'operator', 'viewer'].includes(role) || !Number.isInteger(ttlSeconds) || ttlSeconds <= 0 || !Number.isInteger(maxUses) || maxUses <= 0) {
+    invitesState.error = '请选择有效的角色、有效期与使用次数。'; renderInvites(); return;
+  }
+  const epoch = app.authEpoch;
+  invitesState.creating = true; invitesState.error = ''; renderInvites();
+  try {
+    const result = await api('/api/workspaces/invites', {role, ttl_seconds: ttlSeconds, max_uses: maxUses});
+    if (epoch !== app.authEpoch) return;
+    const url = resolveInviteURL(result);
+    if (!url) throw new Error('服务未返回有效的邀请链接。');
+    invitesState.latest = {invite_id: result.invite_id || '', url, role: result.role || role, max_uses: result.max_uses ?? maxUses, expires_at: result.expires_at || ''};
+    if (result.invite_id) {
+      const record = {invite_id: result.invite_id, project_id: result.project_id || app.user?.project || '', role: result.role || role, max_uses: result.max_uses ?? maxUses, uses: result.uses ?? 0, created_by: result.created_by || app.user?.subject || '', created_at: result.created_at || new Date().toISOString(), expires_at: result.expires_at || ''};
+      invitesState.items = [record, ...invitesState.items.filter(item => item.invite_id !== record.invite_id)];
+      invitesState.loaded = true;
+    }
+    toast('邀请链接已生成，请立即复制保存。');
+  } catch (error) {
+    if (epoch === app.authEpoch) invitesState.error = error.message;
+  } finally {
+    if (epoch === app.authEpoch) { invitesState.creating = false; renderInvites(); }
+  }
+}
+async function revokeInvite(inviteId) {
+  if (!isOwner() || !app.connected || !inviteId || invitesState.busy.has(inviteId)) return;
+  const epoch = app.authEpoch;
+  invitesState.busy.add(inviteId); invitesState.error = ''; renderInvites();
+  try {
+    await api(`/api/workspaces/invites/${encodeURIComponent(inviteId)}`, undefined, {method: 'DELETE'});
+    if (epoch !== app.authEpoch) return;
+    invitesState.items = invitesState.items.filter(item => item.invite_id !== inviteId);
+    if (invitesState.latest?.invite_id === inviteId) invitesState.latest = null;
+    toast('邀请链接已撤销。');
+  } catch (error) {
+    if (epoch === app.authEpoch) invitesState.error = error.message;
+  } finally {
+    if (epoch === app.authEpoch) { invitesState.busy.delete(inviteId); renderInvites(); }
+  }
+}
+
+function renderInviteAccept() {
+  text('invite-accept-account', formatIdentityName(app.user));
+  const token = pendingInvite.token;
+  text('invite-accept-token-preview', token ? (token.length > 16 ? `${token.slice(0, 8)}…${token.slice(-4)}` : token) : '—');
+  text('invite-accept-error', pendingInvite.error); $('invite-accept-error').hidden = !pendingInvite.error;
+  $('invite-accept-confirm').disabled = pendingInvite.submitting || pendingInvite.terminalError || !token || !app.authorized;
+  text('invite-accept-confirm', pendingInvite.submitting ? '正在加入…' : '接受并切换');
+  $('invite-accept-dismiss').disabled = pendingInvite.submitting;
+  $('invite-accept-close').disabled = pendingInvite.submitting;
+  text('invite-accept-dismiss', pendingInvite.terminalError ? '关闭' : '暂不加入');
+}
+function openInviteAccept(token) {
+  if (!token || !app.authorized || app.authMode !== 'sso') return;
+  pendingInvite.token = token; pendingInvite.submitting = false; pendingInvite.error = ''; pendingInvite.terminalError = false;
+  renderInviteAccept();
+  if (!$('invite-accept-dialog').open) $('invite-accept-dialog').showModal();
+  $('invite-accept-confirm').focus();
+}
+function dismissInviteAccept() {
+  if (pendingInvite.submitting) return;
+  pendingInvite.token = ''; pendingInvite.error = ''; pendingInvite.terminalError = false;
+  clearInviteFromURL();
+  if ($('invite-accept-dialog').open) $('invite-accept-dialog').close();
+}
+function mapInviteAcceptError(error) {
+  const code = lower(error?.code);
+  if (error?.status === 404 || error?.status === 410 || ['expired', 'invite_expired', 'revoked', 'invite_revoked', 'invalid', 'not_found'].includes(code)) {
+    return {message: '该邀请链接无效、已过期或已被撤销，请联系工作空间所有者重新生成。', terminal: true};
+  }
+  if (error?.status === 409 || ['exhausted', 'invite_exhausted', 'max_uses_reached'].includes(code)) {
+    return {message: '该邀请链接已达到最大使用次数，请联系工作空间所有者重新生成。', terminal: true};
+  }
+  if (error?.status === 400) return {message: error.message || '邀请链接格式无效，已清理链接参数。', terminal: true};
+  if (error?.status === 403) return {message: error.message || '当前账号暂无权接受此工作空间邀请。', terminal: false};
+  return {message: error?.message || '加入工作空间失败，请稍后重试。', terminal: false};
+}
+async function acceptInvite() {
+  if (!pendingInvite.token || pendingInvite.submitting || pendingInvite.terminalError || !app.authorized || app.authMode !== 'sso') return;
+  const epoch = app.authEpoch;
+  const token = pendingInvite.token;
+  pendingInvite.submitting = true; pendingInvite.error = ''; renderInviteAccept();
+  try {
+    const result = await api('/api/invites/accept', {token});
+    if (epoch !== app.authEpoch || !app.authorized) return;
+    pendingInvite.token = ''; pendingInvite.submitting = false;
+    clearInviteFromURL();
+    if ($('invite-accept-dialog').open) $('invite-accept-dialog').close();
+    if (result?.session?.csrf && result?.session?.user) {
+      resetWorkspaceScopedState();
+      applySession(result.session);
+      app.authorized = true;
+      await refresh();
+      if (app.view === 'members') void loadMembersView();
+    } else if (result?.accepted?.project_id) {
+      await switchWorkspace(result.accepted.project_id);
+    }
+    const wsName = result?.accepted?.name || currentWorkspace()?.name || result?.accepted?.project_id || '目标工作空间';
+    toast(result?.accepted?.already_member ? `你已是工作空间「${wsName}」成员，已为你切换。` : `已加入工作空间「${wsName}」并切换。`);
+  } catch (error) {
+    if (epoch === app.authEpoch) {
+      const mapped = mapInviteAcceptError(error);
+      pendingInvite.error = mapped.message;
+      pendingInvite.terminalError = mapped.terminal;
+      if (mapped.terminal) clearInviteFromURL();
+    }
+  } finally {
+    if (epoch === app.authEpoch) { pendingInvite.submitting = false; renderInviteAccept(); }
+  }
+}
+
+function validQuotasPayload(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+  const hasProject = Boolean(data.project && typeof data.project === 'object' && (data.project.limits || data.project.usage));
+  const hasUser = Boolean(data.user && typeof data.user === 'object' && (data.user.limits || data.user.usage));
+  return hasProject || hasUser;
+}
+function validMeteringPayload(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+  if (data.totals || data.balances || data.windows || data.summary || data.usage) return true;
+  return Object.keys(data).some(key => /(vcpu|cpu|mem|disk|storage|relay|egress|traffic|sandbox)/i.test(key));
+}
+function extractQuotaRows(section) {
+  if (!section || typeof section !== 'object') return [];
+  const limits = section.limits || {}, usage = section.usage || {};
+  const specs = [
+    {label: '活跃沙箱', used: usage.active_sandboxes, max: limits.max_active_sandboxes, format: v => `${formatNumber(v, 0)} 台`},
+    {label: '活跃 vCPU', used: usage.active_vcpu, max: limits.max_active_vcpu, format: v => `${formatNumber(v, 1)} vCPU`},
+    {label: '活跃内存', used: usage.active_memory_mib, max: limits.max_active_memory_mib, format: v => `${formatGiB(v)} GiB`},
+    {label: '磁盘容量', used: usage.disk_gib, max: limits.max_disk_gib, format: v => `${formatNumber(v, 1)} GiB`},
+    {label: '快照数量', used: usage.snapshots, max: limits.max_snapshots, format: v => `${formatNumber(v, 0)} 个`},
+    {label: '快照容量', used: usage.snapshot_mib, max: limits.max_snapshot_mib, format: v => v >= 1024 ? `${formatGiB(v)} GiB` : `${formatNumber(v, 0)} MiB`},
+  ];
+  return specs
+    .filter(item => Number.isFinite(item.used) || Number.isFinite(item.max))
+    .map(item => {
+      const used = Number.isFinite(item.used) && item.used >= 0 ? item.used : 0;
+      const hasMax = Number.isFinite(item.max) && item.max > 0;
+      return {label: item.label, used, max: hasMax ? item.max : null, text: `${item.format(used)} / ${hasMax ? item.format(item.max) : '不限'}`};
+    });
+}
+function renderQuotaMeterGrid(container, rows) {
+  container.replaceChildren();
+  if (!rows.length) { container.append(el('p', 'metering-empty', '暂无控制面配额项。')); return; }
+  for (const row of rows) {
+    const item = el('div', 'quota-meter-item');
+    const head = el('div', 'quota-meter-head');
+    head.append(el('span', '', row.label), el('strong', '', row.text));
+    item.append(head);
+    if (row.max !== null) {
+      const meter = el('meter', 'quota-meter');
+      meter.min = 0; meter.max = row.max; meter.low = row.max * 0.7; meter.high = row.max * 0.9; meter.optimum = 0;
+      meter.value = Math.min(row.max, row.used);
+      meter.setAttribute('aria-label', `${row.label} ${row.text}`);
+      item.append(meter);
+    }
+    container.append(item);
+  }
+}
+function firstFinite(sources, keys) {
+  for (const src of sources) {
+    if (!src || typeof src !== 'object') continue;
+    for (const key of keys) {
+      if (Number.isFinite(src[key]) && src[key] >= 0) return src[key];
+    }
+  }
+  return null;
+}
+function extractMeteringSummary(metering) {
+  if (!metering || typeof metering !== 'object') return null;
+  const windowList = Array.isArray(metering.windows) ? metering.windows : [];
+  const primaryWindow = windowList.length ? windowList[0] : (metering.windows && typeof metering.windows === 'object' ? Object.values(metering.windows)[0] : null);
+  const sources = [metering.totals, metering.summary, metering.usage, primaryWindow?.totals, primaryWindow, metering];
+  let cpuHours = firstFinite(sources, ['vcpu_hours', 'cpu_hours', 'compute_vcpu_hours']);
+  if (cpuHours === null) {
+    const cpuSec = firstFinite(sources, ['vcpu_seconds', 'cpu_seconds', 'compute_vcpu_seconds']);
+    cpuHours = cpuSec !== null ? cpuSec / 3600 : 0;
+  }
+  let memGibHours = firstFinite(sources, ['memory_gib_hours', 'mem_gib_hours', 'memory_gb_hours']);
+  if (memGibHours === null) {
+    const memMibSec = firstFinite(sources, ['memory_mib_seconds', 'mem_mib_seconds']);
+    memGibHours = memMibSec !== null ? memMibSec / (1024 * 3600) : 0;
+  }
+  let relayBytes = firstFinite(sources, ['relay_bytes', 'egress_bytes', 'network_bytes', 'traffic_bytes']);
+  if (relayBytes === null) {
+    const relayGib = firstFinite(sources, ['relay_gib', 'egress_gib']);
+    relayBytes = relayGib !== null ? relayGib * 1024 * 1024 * 1024 : 0;
+  }
+  const diskGibHours = firstFinite(sources, ['disk_gib_hours', 'storage_gib_hours', 'storage_gb_hours']);
+  const stats = [
+    {label: 'CPU 核时', value: `${formatNumber(cpuHours, 2)} vCPU·h`},
+    {label: '内存时', value: `${formatNumber(memGibHours, 2)} GiB·h`},
+    {label: '中继流量', value: bytes(relayBytes)},
+  ];
+  if (diskGibHours !== null) stats.push({label: '存储时', value: `${formatNumber(diskGibHours, 2)} GiB·h`});
+  const balances = [];
+  if (Array.isArray(metering.balances)) {
+    for (const entry of metering.balances) {
+      if (!entry || typeof entry !== 'object') continue;
+      const name = entry.label || entry.metric || entry.resource || entry.name || entry.key;
+      const amount = Number.isFinite(entry.remaining) ? entry.remaining : Number.isFinite(entry.balance) ? entry.balance : Number.isFinite(entry.used) ? entry.used : entry.amount;
+      if (name && Number.isFinite(amount)) balances.push({label: String(name), value: `${formatNumber(amount, 2)}${entry.unit ? ' ' + entry.unit : ''}`});
+    }
+  } else if (metering.balances && typeof metering.balances === 'object') {
+    for (const [key, value] of Object.entries(metering.balances)) {
+      if (Number.isFinite(value)) balances.push({label: key, value: formatNumber(value, 2)});
+      else if (value && typeof value === 'object' && Number.isFinite(value.balance ?? value.remaining ?? value.used)) {
+        const num = value.remaining ?? value.balance ?? value.used;
+        balances.push({label: value.label || key, value: `${formatNumber(num, 2)}${value.unit ? ' ' + value.unit : ''}`});
+      }
+    }
+  }
+  const period = typeof metering.window === 'string' ? metering.window : typeof metering.period === 'string' ? metering.period : typeof primaryWindow?.window === 'string' ? primaryWindow.window : typeof primaryWindow?.label === 'string' ? primaryWindow.label : '';
+  const hasActivity = cpuHours > 0 || memGibHours > 0 || relayBytes > 0 || (diskGibHours ?? 0) > 0 || balances.length > 0;
+  return {stats, balances, period, hasActivity};
+}
+function renderMeteringInto(container, summary) {
+  container.replaceChildren();
+  const grid = el('div', `metering-grid${summary.stats.length === 4 ? ' is-even' : ''}`);
+  for (const stat of summary.stats) {
+    const card = el('div', 'metering-stat');
+    card.append(el('span', '', stat.label), el('strong', '', stat.value));
+    grid.append(card);
+  }
+  container.append(grid);
+  if (summary.balances.length) {
+    const box = el('div', 'metering-balances');
+    for (const entry of summary.balances) {
+      const row = el('div', 'metering-balance-row');
+      row.append(el('span', '', entry.label), el('strong', '', entry.value));
+      box.append(row);
+    }
+    container.append(box);
+  }
+  if (!summary.hasActivity) {
+    container.append(el('p', 'metering-empty', '当前工作空间暂无累计计量记录；运行沙箱或产生中继流量后将按纯资源单位自动记账。'));
+  }
+}
+function renderUserQuotaSummary(container, userSection) {
+  const rows = extractQuotaRows(userSection);
+  container.hidden = !rows.length;
+  container.replaceChildren();
+  if (!rows.length) return;
+  container.append(el('strong', '', '账号跨工作空间总配额：'), document.createTextNode(rows.slice(0, 4).map(r => `${r.label} ${r.text}`).join(' · ')));
+}
+function renderControlPlaneQuotas() {
+  const hasCP = Boolean(app.quotas || app.metering);
+  $('limits-control-plane').hidden = !hasCP;
+  $('limits-bridge-heading').hidden = !hasCP;
+  if (!hasCP) return;
+  const rows = extractQuotaRows(app.quotas?.project);
+  renderQuotaMeterGrid($('limits-cp-grid'), rows);
+  renderUserQuotaSummary($('limits-cp-user'), app.quotas?.user);
+  const meteringBox = $('limits-cp-metering');
+  const summary = extractMeteringSummary(app.metering);
+  meteringBox.hidden = !summary;
+  if (summary) {
+    meteringBox.replaceChildren(el('h4', '', `当前工作空间计量摘要${summary.period ? ` · ${summary.period}` : ''}`));
+    const body = el('div', 'metering-summary-body');
+    renderMeteringInto(body, summary);
+    meteringBox.append(body);
+  }
+}
+function renderMembersTelemetry() {
+  const show = app.authMode === 'sso' && Boolean(app.quotas || app.metering);
+  $('members-telemetry-section').hidden = !show;
+  if (!show) return;
+  const rows = extractQuotaRows(app.quotas?.project);
+  renderQuotaMeterGrid($('members-quotas-body'), rows);
+  renderUserQuotaSummary($('members-user-quotas'), app.quotas?.user);
+  const summary = extractMeteringSummary(app.metering) || {stats: [{label: 'CPU 核时', value: '0 vCPU·h'}, {label: '内存时', value: '0 GiB·h'}, {label: '中继流量', value: '0 B'}], balances: [], period: '', hasActivity: false};
+  text('telemetry-period', summary.period ? `统计窗口：${summary.period}` : '');
+  renderMeteringInto($('members-metering-body'), summary);
+}
+async function refreshWorkspaceTelemetry() {
+  if (!app.authorized || app.authMode !== 'sso') return;
+  if (app.quotasUnsupported && app.meteringUnsupported) return;
+  const epoch = app.authEpoch;
+  const request = ++app.telemetryRequest;
+  const tasks = [];
+  if (!app.quotasUnsupported) {
+    tasks.push(
+      api('/api/workspaces/quotas').then(
+        data => {
+          if (epoch !== app.authEpoch || request !== app.telemetryRequest || !app.authorized) return;
+          if (validQuotasPayload(data)) app.quotas = data;
+        },
+        error => {
+          if (epoch !== app.authEpoch || request !== app.telemetryRequest) return;
+          if ([404, 405, 501].includes(error.status)) { app.quotasUnsupported = true; app.quotas = null; }
+        }
+      )
+    );
+  }
+  if (!app.meteringUnsupported) {
+    tasks.push(
+      api('/api/workspaces/metering').then(
+        data => {
+          if (epoch !== app.authEpoch || request !== app.telemetryRequest || !app.authorized) return;
+          if (validMeteringPayload(data)) app.metering = data;
+        },
+        error => {
+          if (epoch !== app.authEpoch || request !== app.telemetryRequest) return;
+          if ([404, 405, 501].includes(error.status)) { app.meteringUnsupported = true; app.metering = null; }
+        }
+      )
+    );
+  }
+  await Promise.allSettled(tasks);
+  if (epoch !== app.authEpoch || request !== app.telemetryRequest || !app.authorized) return;
+  if (app.data) renderMetrics();
+  renderControlPlaneQuotas();
+  renderMembersTelemetry();
+}
+
+$('workspace-trigger').addEventListener('click', () => setWorkspaceMenuOpen(!app.workspaceMenuOpen));
+$('team-create-open').addEventListener('click', openTeamDialog);
+$('team-close').addEventListener('click', closeTeamDialog);
+$('team-cancel').addEventListener('click', closeTeamDialog);
+$('team-dialog').addEventListener('cancel', event => { if (app.teamSubmitting) event.preventDefault(); });
+$('team-name').addEventListener('input', () => { if (!teamDialog.slugEdited) $('team-slug').value = slugifyWorkspaceName($('team-name').value); });
+$('team-slug').addEventListener('input', () => { teamDialog.slugEdited = Boolean($('team-slug').value.trim()); });
+$('team-form').addEventListener('submit', submitTeamCreate);
+$('members-refresh').addEventListener('click', () => { void loadMembersView(); });
+$('invite-create-form').addEventListener('submit', createInvite);
+$('invite-created-copy').addEventListener('click', () => copyText(invitesState.latest?.url, '邀请链接'));
+$('invite-created-dismiss').addEventListener('click', () => { invitesState.latest = null; renderInvites(); });
+$('invite-accept-confirm').addEventListener('click', () => { void acceptInvite(); });
+$('invite-accept-dismiss').addEventListener('click', dismissInviteAccept);
+$('invite-accept-close').addEventListener('click', dismissInviteAccept);
+$('invite-accept-dialog').addEventListener('cancel', event => { if (pendingInvite.submitting) event.preventDefault(); else dismissInviteAccept(); });
+document.addEventListener?.('click', event => { if (app.workspaceMenuOpen && !$('workspace-switcher').contains(event.target)) setWorkspaceMenuOpen(false); });
+document.addEventListener?.('keydown', event => { if (event.key === 'Escape' && app.workspaceMenuOpen) { event.preventDefault(); setWorkspaceMenuOpen(false, {focus: true}); } });
+
 window.addEventListener('pagehide', () => { void stopTerminal(); });
 function clearPrivateState() {
-  closeShares();
-  app.authEpoch++; app.limitsRequest++; app.authorized = false; app.connected = false; app.csrf = ''; app.user = null;
+  closeShares(); setWorkspaceMenuOpen(false);
+  app.authEpoch++; app.limitsRequest++; app.telemetryRequest++; app.loading = false; app.authorized = false; app.connected = false; app.csrf = ''; app.user = null;
+  app.workspaces = []; app.canCreateTeam = false; app.workspaceSwitching = false; app.teamSubmitting = false; app.quotas = null; app.metering = null; app.telemetryEnabled = false; app.quotasUnsupported = false; app.meteringUnsupported = false;
+  pendingInvite.token = ''; pendingInvite.submitting = false; pendingInvite.error = ''; pendingInvite.terminalError = false;
   app.data = null; app.selected = null; app.fileSelection = null; app.fileSignature = null; app.fileRequest++; app.files.clear(); app.fileBusy.clear(); app.mounts.clear(); app.busy.clear();
   const terminal = app.terminal; app.terminal = null;
   if (terminal) { terminal.closed = true; terminal.ready = false; terminal.abort.abort(); clearTimeout(terminal.pollTimer); clearTimeout(terminal.resizeTimer); closeTerminalSocket(terminal); terminal.observer?.disconnect(); terminal.term.dispose?.(); }
   nodePair.request++; clearTimeout(nodePair.timer); nodePair.timer = null; nodePair.session = null; nodePair.busy = nodePair.polling = false; nodePair.claimsSignature = ''; nodePair.selected = null; nodePair.probeAttempt = null; nodePair.probeError = ''; nodePair.missingSession = false; nodePair.platform = 'darwin/arm64'; nodePair.supportedTargets = ['darwin/arm64']; nodePair.bootstrapUnavailable = false; nodePair.sessionUnavailable = false;
   resizing.sandbox = null; resizing.request = null;
-  for (const id of ['detail-dialog', 'create-dialog', 'resize-dialog', 'limits-dialog', 'node-dialog']) if ($(id).open) $(id).close();
+  for (const id of ['detail-dialog', 'create-dialog', 'resize-dialog', 'limits-dialog', 'node-dialog', 'team-dialog', 'invite-accept-dialog']) if ($(id).open) $(id).close();
   for (const id of ['sandbox-rows', 'node-cards', 'operation-rows', 'detail-info', 'detail-technical', 'detail-resources', 'detail-operations', 'detail-lifecycle', 'file-list', 'file-breadcrumbs', 'mount-status', 'terminal-host', 'node-claims', 'node-install-progress']) $(id).replaceChildren();
-  for (const id of ['preview-text', 'preview-name', 'preview-meta', 'detail-title', 'detail-node-label', 'sandbox-reason', 'terminal-message', 'files-status', 'toast', 'detail-toast', 'create-error', 'node-install-command', 'node-pair-error', 'node-pair-feedback', 'node-result-title', 'node-result-description', 'node-result-detail']) text(id, '');
-  for (const id of ['metric-nodes', 'metric-running', 'metric-cpu', 'metric-memory', 'metric-storage', 'nav-count', 'metric-limit']) text(id, '—');
+  for (const id of ['preview-text', 'preview-name', 'preview-meta', 'detail-title', 'detail-node-label', 'sandbox-reason', 'terminal-message', 'files-status', 'toast', 'detail-toast', 'create-error', 'node-install-command', 'node-pair-error', 'node-pair-feedback', 'node-result-title', 'node-result-description', 'node-result-detail', 'team-error', 'invite-accept-error']) text(id, '');
+  for (const id of ['metric-nodes', 'metric-running', 'metric-cpu', 'metric-memory', 'metric-storage', 'nav-count', 'metric-limit', 'metric-disk', 'metric-snapshots']) text(id, '—');
+  $('metric-disk-wrap').hidden = $('metric-snapshot-wrap').hidden = true;
   text('result-count', '登录后查看实例'); $('sandbox-status').value = 'all'; $('filter-clear').hidden = true;
   closeFilePreview(); setTerminalOpen(false); $('file-search').value = ''; $('terminal-host').hidden = true; $('terminal-empty').hidden = false; text('terminal-status', '未连接'); $('vm-name').value = ''; $('sandbox-search').value = '';
   app.sandboxSignature = app.nodeSignature = app.operationSignature = app.mountSignature = null;
-  clearQuotaForm(); renderAdminControls(); disableActions(); if (app.authMode === 'sso') showSSO(null);
+  clearQuotaForm(); clearMembersAndInvitesState(); renderControlPlaneQuotas(); renderWorkspaceSwitcher(); renderAdminControls(); disableActions(); if (app.authMode === 'sso') showSSO(null);
 }
 function safeAvatarURL(raw) {
   if (typeof raw !== 'string' || !raw) return '';
@@ -1143,13 +2015,14 @@ function renderIdentityAvatar(user, displayName) {
 }
 function showSSO(user) {
   app.authMode = 'sso'; app.user = user || null;
+  if (!user) { app.workspaces = []; app.canCreateTeam = false; app.quotas = null; app.metering = null; app.telemetryEnabled = false; }
   text('environment-note', user ? 'OAuth 已认证 · 权限按工作空间隔离' : '尚未登录 · 登录后按工作空间隔离权限');
   const displayName = formatIdentityName(user);
   text('identity-name', displayName); $('identity-name').title = user?.email || user?.preferred_username || user?.subject || '';
   renderIdentityAvatar(user, displayName);
   text('identity-role', user ? `${user.project} · ${user.role}` : '需要 OAuth 登录');
   $('logout').hidden = !user;
-  $('login-panel').hidden = Boolean(user); renderAdminControls();
+  $('login-panel').hidden = Boolean(user); renderWorkspaceSwitcher(); renderAdminControls();
 }
 async function discoverLogin() {
   try {
@@ -1181,9 +2054,12 @@ async function boot() {
     const session = token ? await api('/api/session', {token}) : await api('/api/session');
     if (!session.csrf) throw new Error('没有取得控制台会话，请重新登录。');
     const initialRoute = routeFromSearch(location.search);
-    if (session.user) showSSO(session.user);
-    app.csrf = session.csrf; app.authorized = true; await refresh();
+    const inviteToken = inviteFromSearch(location.search);
+    app.authorized = true;
+    applySession(session);
+    await refresh();
     changeView(initialRoute.view); if (initialRoute.sandbox && app.data?.sandboxes.some(s => s.id === initialRoute.sandbox)) { select(initialRoute.sandbox); changeTab(initialRoute.tab); }
+    if (inviteToken && app.authMode === 'sso') openInviteAccept(inviteToken);
   }
   catch (error) { showError(error.message); text('connection', '尚未连接'); $('connection').classList.add('stale'); await discoverLogin(); }
   setInterval(refresh, 3000);
