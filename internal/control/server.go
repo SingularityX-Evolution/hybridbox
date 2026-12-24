@@ -37,6 +37,7 @@ type Config struct {
 	RegistrationDomains                  []string
 	ExtraClientIDs                       []string
 	DefaultQuota                         protocol.QuotaSpec
+	MaxOrgsPerUser                       int
 	RelayReportSecret                    string `json:"-"`
 	StateDir, Issuer, ClientID, Project  string
 	OIDCConnectAddress                   string

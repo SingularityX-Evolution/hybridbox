@@ -30,7 +30,7 @@ func EnableTenantDirectory() { directoryEnabled.Store(true) }
 func init() {
 	newTenantAuthorizer = func(s *Server) tenantAuthorizer {
 		if !directoryEnabled.Load() && s.cfg.RegistrationMode == protocol.RegistrationClosed &&
-			len(s.cfg.RegistrationDomains) == 0 && s.cfg.DefaultQuota == (protocol.QuotaSpec{}) {
+			s.cfg.MaxOrgsPerUser == 0 && len(s.cfg.RegistrationDomains) == 0 && s.cfg.DefaultQuota == (protocol.QuotaSpec{}) {
 			var present int
 			err := s.store.db.QueryRow("SELECT 1 FROM organizations LIMIT 1").Scan(&present)
 			if errors.Is(err, sql.ErrNoRows) {
@@ -275,7 +275,8 @@ func (d *tenantDirectory) AuthorizeActor(q querier, r *http.Request, a *actor, r
 }
 
 func (d *tenantDirectory) EnrichIdentity(q querier, a actor, out map[string]any) error {
-	members, err := d.memberships(q, a.subject, "")
+	workspaces := []protocol.Workspace{}
+	members, err := d.memberDetails(q, a.subject, "", &workspaces, false)
 	if err != nil {
 		return err
 	}
@@ -285,7 +286,18 @@ func (d *tenantDirectory) EnrichIdentity(q querier, a actor, out map[string]any)
 	}
 	quota := limits.effective(d.s.cfg.DefaultQuota)
 	out["org_id"], out["projects"], out["quota"] = a.orgID, members, &quota
-	return nil
+	admin := false
+	for _, member := range members {
+		if member.ProjectID == d.s.cfg.Project && member.Role == "owner" {
+			admin = true
+		}
+	}
+	allowed, err := d.canCreateTeam(q, a.subject, admin)
+	if err != nil {
+		return err
+	}
+	out["workspaces"], out["can_create_team"] = workspaces, allowed
+	return saveUserProfile(q, a)
 }
 
 func (d *tenantDirectory) HandleTenantRoute(w http.ResponseWriter, r *http.Request, a actor) (bool, error) {
@@ -301,6 +313,20 @@ func (d *tenantDirectory) route(w http.ResponseWriter, r *http.Request, a actor)
 	}
 	path := strings.Split(strings.TrimPrefix(r.URL.Path, "/v1/"), "/")
 	requested := strings.TrimSpace(r.Header.Get("X-HBX-Project"))
+	if d.startErr != nil {
+		return databaseUnavailable()
+	}
+	if !validTenantSubject(a.subject) {
+		return tenantDenied()
+	}
+	// Acceptance authorizes the verified subject using the invite itself.
+	// No current membership (or selected project) is required.
+	if r.URL.Path == "/v1/invites/accept" {
+		if r.Method != "POST" {
+			return tenantMethod()
+		}
+		return d.acceptInvite(w, r, a)
+	}
 	if path[0] == "register" {
 		if len(path) != 1 {
 			return tenantMissing()
@@ -326,11 +352,25 @@ func (d *tenantDirectory) route(w http.ResponseWriter, r *http.Request, a actor)
 		}
 		write(w, 200, out)
 		return nil
+	case "workspaces":
+		if len(path) != 1 {
+			return tenantMissing()
+		}
+		if r.Method != "POST" {
+			return tenantMethod()
+		}
+		return d.createWorkspace(w, r, a)
 	case "quotas":
 		if len(path) == 1 {
 			return d.quotas(w, r, a)
 		}
 	case "projects", "orgs":
+		if len(path) >= 3 && path[0] == "projects" && path[2] == "invites" {
+			if path[1] != a.project || requested != a.project {
+				return tenantDenied()
+			}
+			return d.invites(w, r, a, path[3:])
+		}
 		if len(path) >= 3 && path[0] == "projects" && path[2] == "members" {
 			if path[1] != a.project {
 				return tenantMissing()

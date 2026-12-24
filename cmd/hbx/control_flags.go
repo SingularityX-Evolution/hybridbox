@@ -18,6 +18,7 @@ func applyM1ControlFlags(fs *flag.FlagSet) func(*control.Config) error {
 		extraClientIDs = append(extraClientIDs, strings.Split(value, ",")...)
 		return nil
 	})
+	maxOrgs := fs.Int("max-orgs-per-user", 0, "maximum active teams per user (0 disables self-service creation)")
 	mode := fs.String("registration-mode", string(protocol.RegistrationClosed), "closed, oidc-domain or open")
 	domains := fs.String("registration-domains", "", "comma-separated OIDC domains")
 	var q protocol.QuotaSpec
@@ -27,6 +28,10 @@ func applyM1ControlFlags(fs *flag.FlagSet) func(*control.Config) error {
 	fs.IntVar(&q.MaxDiskGiB, "default-max-disk-gib", 0, "default disk limit in GiB")
 	secret := fs.String("relay-report-secret-file", "", "private relay reporting secret file")
 	return func(cfg *control.Config) error {
+		if *maxOrgs < 0 {
+			return errors.New("max-orgs-per-user must be non-negative")
+		}
+		cfg.MaxOrgsPerUser = *maxOrgs
 		cfg.ExtraClientIDs = extraClientIDs
 		cfg.RegistrationMode = protocol.RegistrationMode(*mode)
 		for _, d := range strings.Split(*domains, ",") {

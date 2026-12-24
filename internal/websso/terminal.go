@@ -53,18 +53,18 @@ func (s *Server) cancelTerminals(v *session) {
 	}
 }
 
-func (s *Server) registerTerminal(v *session, cancel context.CancelFunc) (func(), bool) {
+func (s *Server) registerTerminal(v *session, cancel context.CancelFunc) (Identity, func(), bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.sessions[v.id] != v || !s.now().Before(v.expires) || len(v.terminals) >= 2 {
-		return nil, false
+		return Identity{}, nil, false
 	}
 	if v.terminals == nil {
 		v.terminals = make(map[string]context.CancelFunc)
 	}
 	id := random()
 	v.terminals[id] = cancel
-	return func() {
+	return v.identity, func() {
 		s.mu.Lock()
 		delete(v.terminals, id)
 		s.mu.Unlock()
@@ -90,12 +90,15 @@ func (s *Server) terminalStream(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithDeadline(r.Context(), v.expires)
 	defer cancel()
-	unregister, ok := s.registerTerminal(v, cancel)
+	bound, unregister, ok := s.registerTerminal(v, cancel)
 	if !ok {
 		fail(w, 429, "terminal session limit or expired session")
 		return
 	}
 	defer unregister()
+	if !checkProjectHeader(w, r, bound.Project) {
+		return
+	}
 	c, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
@@ -119,9 +122,13 @@ func (s *Server) terminalStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	checkCtx, stopCheck := context.WithTimeout(ctx, s.terminalPolicy.checkTimeout)
-	identity, err := s.identity(checkCtx, v.token)
+	identity, err := s.identity(checkCtx, v.token, bound.Project)
 	stopCheck()
-	if err != nil || identity != v.identity || (identity.Role != "owner" && identity.Role != "operator") {
+	if identity.Subject != "" && identity.Subject != bound.Subject {
+		s.remove(v.id)
+		return
+	}
+	if err != nil || identity != bound || (identity.Role != "owner" && identity.Role != "operator") {
 		writeTerminalUnknown(c, s.terminalPolicy.writeTimeout)
 		return
 	}
@@ -133,7 +140,7 @@ func (s *Server) terminalStream(w http.ResponseWriter, r *http.Request) {
 	// the watchdog on the bounded identity projection, outside resource DB work.
 	var workers sync.WaitGroup
 	workers.Add(1)
-	go func() { defer workers.Done(); s.watchTerminalIdentity(ctx, v, cancel) }()
+	go func() { defer workers.Done(); s.watchTerminalIdentity(ctx, v, bound, cancel) }()
 	defer func() { cancel(); workers.Wait() }()
 	connectTimer := time.AfterFunc(15*time.Second, cancel)
 	stream, expires, err := s.dialTerminal(ctx, v.token, identity, id, request)
@@ -266,7 +273,7 @@ func (a *terminalActivity) watch(ctx context.Context, timeout time.Duration, can
 	}
 }
 
-func (s *Server) watchTerminalIdentity(ctx context.Context, v *session, cancel context.CancelFunc) {
+func (s *Server) watchTerminalIdentity(ctx context.Context, v *session, bound Identity, cancel context.CancelFunc) {
 	ticker := time.NewTicker(s.terminalPolicy.checkInterval)
 	defer ticker.Stop()
 	for {
@@ -275,9 +282,13 @@ func (s *Server) watchTerminalIdentity(ctx context.Context, v *session, cancel c
 			return
 		case <-ticker.C:
 			checkCtx, stop := context.WithTimeout(ctx, s.terminalPolicy.checkTimeout)
-			identity, err := s.identity(checkCtx, v.token)
+			identity, err := s.identity(checkCtx, v.token, bound.Project)
 			stop()
-			if err != nil || identity != v.identity || !s.now().Before(v.expires) {
+			if identity.Subject != "" && identity.Subject != bound.Subject {
+				s.remove(v.id)
+				return
+			}
+			if err != nil || identity != bound || !s.now().Before(v.expires) {
 				cancel()
 				return
 			}

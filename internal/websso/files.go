@@ -90,8 +90,7 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request, v *session, ident
 		fail(w, 400, "invalid file request")
 		return
 	}
-	if identity != v.identity || (identity.Role != "owner" && identity.Role != "operator") {
-		s.cancelFiles(v)
+	if identity.Role != "owner" && identity.Role != "operator" {
 		fail(w, 403, "企业身份权限已变化或没有文件访问权限，请重新登录")
 		return
 	}
@@ -111,6 +110,9 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request, v *session, ident
 	if accessErr != nil {
 		s.mu.Lock()
 		peer := v.files[id]
+		if v.identity != identity {
+			peer = nil
+		}
 		s.mu.Unlock()
 		if peer != nil {
 			s.discardFilePeer(v, id, peer)
@@ -132,6 +134,11 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request, v *session, ident
 	if s.sessions[v.id] != v || !s.now().Before(v.expires) {
 		s.mu.Unlock()
 		fail(w, 401, "SSO login required")
+		return
+	}
+	if v.identity != identity {
+		s.mu.Unlock()
+		fail(w, 403, "session binding changed")
 		return
 	}
 	if v.fileBusy {

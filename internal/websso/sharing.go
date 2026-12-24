@@ -13,7 +13,7 @@ import (
 
 // Sharing routes use the browser's verified user token. The control service
 // remains authoritative for both instance ownership and recipient membership.
-func (s *Server) sharing(w http.ResponseWriter, r *http.Request, v *session) bool {
+func (s *Server) sharing(w http.ResponseWriter, r *http.Request, v *session, project string) bool {
 	path := r.URL.Path
 	isMembers := path == "/api/members"
 	if !isMembers && !(strings.HasPrefix(path, "/api/sandboxes/") && strings.Contains(path, "/shares")) {
@@ -39,7 +39,7 @@ func (s *Server) sharing(w http.ResponseWriter, r *http.Request, v *session) boo
 			return true
 		}
 	}
-	s.proxyControlJSON(w, r, "/v1/"+strings.TrimPrefix(path, "/api/"), v.token, v.identity.Project)
+	s.proxyControlJSON(w, r, "/v1/"+strings.TrimPrefix(path, "/api/"), v.token, project)
 	return true
 }
 

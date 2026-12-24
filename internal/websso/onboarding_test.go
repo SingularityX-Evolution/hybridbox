@@ -1,3 +1,5 @@
+//go:build !windows
+
 package websso
 
 import (
@@ -52,22 +54,6 @@ func prepareOnboarding(t *testing.T, s *Server) onboarding.Bootstrap {
 		t.Fatal(err)
 	}
 	return boot
-}
-
-func onboardingRequest(s *Server, method, path, body string, cookie *http.Cookie, csrf string) *httptest.ResponseRecorder {
-	r := httptest.NewRequest(method, s.cfg.PublicOrigin+path, strings.NewReader(body))
-	if cookie != nil {
-		r.AddCookie(cookie)
-	}
-	if csrf != "" {
-		r.Header.Set("Origin", s.cfg.PublicOrigin)
-		r.Header.Set("X-CSRF-Token", csrf)
-	}
-	r.Header.Set("Authorization", "Bearer attacker")
-	r.Header.Set("X-Sbx-Bridge-Key", "untrusted")
-	w := httptest.NewRecorder()
-	s.Handler().ServeHTTP(w, r)
-	return w
 }
 
 func TestOnboardingPublicDownloadsAreClosedAndVerified(t *testing.T) {
@@ -324,7 +310,10 @@ func TestPersonalProjectPairingAndSharingUseLiveBinding(t *testing.T) {
 	for _, name := range []string{"alice", "bob"} {
 		c, csrf := f.login(name)
 		for _, path := range []string{"/api/members", "/api/enrollment-sessions/pair-id"} {
-			w := f.request("GET", path, c, map[string]string{"X-HBX-Project": "other"})
+			if w := f.request("GET", path, c, map[string]string{"X-HBX-Project": "other"}); w.Code != 409 {
+				t.Fatal("stale workspace header accepted", w.Code)
+			}
+			w := f.request("GET", path, c, map[string]string{"X-HBX-Project": "prj-" + name})
 			if w.Code != 200 || !strings.Contains(w.Body.String(), "prj-"+name) {
 				t.Fatal(w.Code, w.Body.String())
 			}

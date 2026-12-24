@@ -33,7 +33,25 @@ type Project struct {
 	Disabled  bool      `json:"disabled"`
 }
 
+// UserProfile holds display-only claims. Only Subject identifies a principal.
+type UserProfile struct {
+	PreferredUsername string `json:"preferred_username,omitempty"`
+	Name              string `json:"name,omitempty"`
+	Email             string `json:"email,omitempty"`
+}
+
+type Workspace struct {
+	ProjectID string `json:"project_id"`
+	OrgID     string `json:"org_id"`
+	Slug      string `json:"slug"`
+	Name      string `json:"name"`
+	OrgName   string `json:"org_name"`
+	Personal  bool   `json:"personal"`
+	Role      string `json:"role"`
+}
+
 type ProjectMember struct {
+	UserProfile
 	OrgID     string    `json:"org_id"`
 	ProjectID string    `json:"project_id"`
 	Subject   string    `json:"subject"`
@@ -69,10 +87,12 @@ type QuotaUsage struct {
 }
 
 type IdentityInfo struct {
-	Subject  string          `json:"subject"`
-	Role     string          `json:"role"`
-	Project  string          `json:"project"`
-	OrgID    string          `json:"org_id,omitempty"`
-	Projects []ProjectMember `json:"projects,omitempty"`
-	Quota    *QuotaSpec      `json:"quota,omitempty"`
+	Workspaces    []Workspace     `json:"workspaces,omitempty"`
+	CanCreateTeam bool            `json:"can_create_team"`
+	Subject       string          `json:"subject"`
+	Role          string          `json:"role"`
+	Project       string          `json:"project"`
+	OrgID         string          `json:"org_id,omitempty"`
+	Projects      []ProjectMember `json:"projects,omitempty"`
+	Quota         *QuotaSpec      `json:"quota,omitempty"`
 }
