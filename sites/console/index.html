@@ -115,7 +115,7 @@
                 <div id="members-user-quotas" class="quota-user-summary" hidden></div>
               </article>
               <article class="panel telemetry-card" aria-label="工作空间计量摘要">
-                <div class="telemetry-card-head"><h3>计量摘要</h3><span class="tag">纯计量记账</span></div>
+                <div class="telemetry-card-head"><h3>计量摘要</h3><span id="members-metering-scope" class="tag">纯计量记账</span></div>
                 <div id="members-metering-body" class="metering-summary-body"></div>
               </article>
             </div>
@@ -236,11 +236,11 @@
       <div class="dialog-heading"><div><span class="detail-kicker">团队协作</span><h2 id="team-dialog-title">新建团队工作空间</h2></div><button id="team-close" class="icon-button" type="button" aria-label="关闭新建团队工作空间"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
       <p id="team-dialog-description" class="dialog-description">创建独立的团队工作空间，拥有专属计算节点、成员权限与资源配额。</p>
       <label for="team-name">团队名称</label>
-      <input id="team-name" name="name" required maxlength="64" placeholder="例如 AI Infra" autocomplete="off">
-      <p class="field-help">展示在左上角工作空间切换器与成员列表中。</p>
+      <input id="team-name" name="name" required maxlength="80" placeholder="例如 AI Infra" autocomplete="off">
+      <p class="field-help">最多 80 个字符，展示在左上角工作空间切换器与成员列表中。</p>
       <label for="team-slug">工作空间标识（slug）</label>
-      <input id="team-slug" name="slug" required pattern="[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?" maxlength="40" placeholder="ai-infra" autocomplete="off">
-      <p class="field-help">仅支持小写字母、数字与连字符（a-z, 0-9, -），已根据名称自动生成，可手动修改。</p>
+      <input id="team-slug" name="slug" required pattern="[a-z][a-z0-9-]{0,62}" maxlength="63" placeholder="ai-infra" autocomplete="off">
+      <p class="field-help">必须以小写字母开头，仅支持小写字母、数字与连字符（a-z, 0-9, -），最长 63 个字符；已根据名称自动生成，可手动修改。</p>
       <p id="team-error" class="field-error" role="alert" hidden></p>
       <div class="dialog-actions"><button id="team-cancel" type="button" class="button secondary">取消</button><button id="team-submit" type="submit" class="button primary">创建并进入</button></div>
     </form>

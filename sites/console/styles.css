@@ -124,6 +124,8 @@ dialog{border:1px solid #bdc7b4;border-radius:3px;padding:26px;width:460px;max-w
 .metering-balance-row{display:flex;justify-content:space-between;gap:12px;color:var(--muted)}
 .metering-balance-row strong{color:var(--ink);font-variant-numeric:tabular-nums;font-weight:550}
 .metering-empty{font-size:12px;color:var(--muted);line-height:1.6}
+.metering-note{font-size:12px;color:var(--warn);background:#fbf2ec;border:1px solid #dfb7a9;border-radius:3px;padding:8px 10px;line-height:1.5}
+.quota-meter-sub{font-size:11px;color:var(--dim);font-variant-numeric:tabular-nums}
 .team-dialog,.invite-accept-dialog{width:480px}
 .invite-accept-card{display:grid;gap:10px;padding:14px 16px;border:1px solid var(--line);border-radius:3px;background:var(--bg);margin-bottom:14px;font-size:13px}
 .invite-accept-card>div{display:flex;justify-content:space-between;align-items:center;gap:12px}
