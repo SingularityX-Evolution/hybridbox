@@ -49,19 +49,28 @@ if (typeof document !== 'undefined') {
   const action = document.getElementById('login-action');
   const button = document.getElementById('login-submit');
   const label = document.getElementById('login-label');
+  const description = document.getElementById('login-description');
+  const providerNote = document.getElementById('provider-note');
+  const helpText = document.getElementById('login-help-text');
   const githubIcon = button.querySelector('.github-icon');
   let providerName = 'GitHub';
   let submitting = false;
-  const applyProviderLabel = () => {
+  const applyProviderCopy = () => {
+    const isGitHub = providerName.toLowerCase() === 'github';
     label.textContent = submitting ? `正在前往 ${providerName} 授权…` : `使用 ${providerName} 登录`;
-    if (githubIcon) githubIcon.hidden = providerName.toLowerCase() !== 'github';
+    if (githubIcon) githubIcon.classList.toggle('is-hidden', !isGitHub);
+    if (description) description.textContent = `使用 ${providerName} 账号进入你的工作空间，接入闲置计算节点或启动隔离沙箱。`;
+    if (providerNote) providerNote.textContent = isGitHub
+      ? '通过 OAuth 安全认证，仅读取基础资料与邮箱，不访问你的代码仓库。'
+      : `通过 ${providerName} OAuth 安全认证，仅读取身份基础资料与邮箱。`;
+    if (helpText) helpText.textContent = `首次使用 ${providerName} 登录即可进入工作空间；也可随时阅读文档自托管部署。`;
   };
   fetch('/auth/config', {credentials: 'same-origin', cache: 'no-store'})
     .then(res => (res.ok ? res.json() : null))
     .then(config => {
       if (!config || typeof config !== 'object') return;
       providerName = resolveProviderName(config);
-      applyProviderLabel();
+      applyProviderCopy();
     })
     .catch(() => {});
   button.addEventListener('click', event => {
@@ -70,13 +79,13 @@ if (typeof document !== 'undefined') {
     submitting = true;
     button.setAttribute('aria-disabled', 'true');
     action.setAttribute('aria-busy', 'true');
-    applyProviderLabel();
+    applyProviderCopy();
   });
   window.addEventListener('pageshow', () => {
     submitting = false;
     button.removeAttribute('aria-disabled');
     action.removeAttribute('aria-busy');
-    applyProviderLabel();
+    applyProviderCopy();
   });
 }
 if (typeof module !== 'undefined') module.exports = {safeNext, loginNotice, resolveProviderName};

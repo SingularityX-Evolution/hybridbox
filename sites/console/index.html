@@ -27,7 +27,7 @@
   <div class="app">
     <header class="topbar"><div><span class="muted">工作空间</span><span class="slash">/</span><span id="breadcrumb">实例</span></div><span class="connection" id="connection">正在连接</span></header>
     <main id="main-content" tabindex="-1">
-      <div id="login-panel" class="notice" hidden><p>使用 GitHub 登录，进入你的工作空间与算力池。</p><a id="sso-login" class="button primary" href="/login">前往登录</a></div>
+      <div id="login-panel" class="notice" hidden><p id="login-panel-text">登录后进入你的工作空间与算力池。</p><a id="sso-login" class="button primary" href="/login">前往登录</a></div>
       <div id="global-error" class="notice error" role="alert" hidden></div>
       <section class="page-heading"><div><h1 id="page-title">实例</h1><p id="page-subtitle">打开环境，继续工作。</p></div><div class="heading-actions"><button id="limits-open" class="button secondary" hidden disabled>资源配额</button><button id="refresh" class="button secondary"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>刷新</button><button id="create-open" class="button primary" disabled><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>创建实例</button></div></section>
       <div class="summary-strip" aria-label="资源概览"><span><i class="live-dot"></i><strong id="metric-nodes">—</strong> 在线节点</span><span><strong id="metric-running">—</strong> 运行中 <small id="metric-limit">/ 配额待同步</small></span><span><strong id="metric-cpu">—</strong> <small id="metric-memory"></small></span><span><strong id="metric-storage">—</strong> 数据源</span></div>
@@ -44,14 +44,14 @@
   </div>
   <dialog id="node-dialog" class="node-dialog" aria-labelledby="node-dialog-title" aria-describedby="node-dialog-description">
     <div class="dialog-heading"><div><span class="detail-kicker">计算节点</span><h2 id="node-dialog-title">添加计算节点</h2></div><button id="node-dialog-close" class="icon-button" type="button" aria-label="关闭节点接入，保留进度"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
-    <p id="node-dialog-description" class="dialog-description">在要提供算力的 Mac 或 Linux 机器上运行命令。确认后，它将成为当前工作空间的可用计算节点。</p>
+    <p id="node-dialog-description" class="dialog-description">在要提供算力的 Mac 或 Linux 机器上运行命令。确认后即可完成节点接入；创建 VM 需满足目标平台运行时前提。</p>
     <ol class="node-steps" aria-label="接入步骤"><li id="node-step-command"><span>1</span>运行命令</li><li id="node-step-confirm"><span>2</span>确认机器</li><li id="node-step-ready"><span>3</span>准备完成</li></ol>
     <div class="node-context"><span id="node-platform-badge" class="tag">macOS · Apple Silicon</span><span id="node-pair-project"></span></div>
     <section id="node-command-section">
       <div id="node-platform-switch" class="node-platforms" role="group" aria-label="选择目标平台">
-        <button id="node-platform-darwin-arm64" type="button" class="node-platform" data-target="darwin/arm64" aria-pressed="true"><span>macOS · Apple Silicon</span><small id="node-platform-status-darwin-arm64">一键安装可用</small></button>
-        <button id="node-platform-linux-amd64" type="button" class="node-platform" data-target="linux/amd64" aria-pressed="false"><span>Linux · x86_64 (KVM)</span><small id="node-platform-status-linux-amd64">手动 CLI 接入</small></button>
-        <button id="node-platform-linux-arm64" type="button" class="node-platform" data-target="linux/arm64" aria-pressed="false"><span>Linux · ARM64 (KVM)</span><small id="node-platform-status-linux-arm64">手动 CLI 接入</small></button>
+        <button id="node-platform-darwin-arm64" type="button" class="node-platform" data-target="darwin/arm64" aria-pressed="true"><span>macOS · Apple Silicon</span><small id="node-platform-status-darwin-arm64">检测发布状态…</small></button>
+        <button id="node-platform-linux-amd64" type="button" class="node-platform" data-target="linux/amd64" aria-pressed="false"><span>Linux · x86_64 (KVM)</span><small id="node-platform-status-linux-amd64">检测发布状态…</small></button>
+        <button id="node-platform-linux-arm64" type="button" class="node-platform" data-target="linux/arm64" aria-pressed="false"><span>Linux · ARM64 (KVM)</span><small id="node-platform-status-linux-arm64">检测发布状态…</small></button>
       </div>
       <div class="node-command-heading"><h3>在目标机器的终端运行</h3><button id="node-command-mode" class="text-button" type="button">已安装 CLI？</button></div>
       <div class="node-command"><pre><code id="node-install-command">正在准备接入命令…</code></pre><button id="node-command-copy" class="icon-button" type="button" aria-label="复制接入命令" disabled><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg></button></div>
