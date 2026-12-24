@@ -4,6 +4,7 @@
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light"><meta name="referrer" content="no-referrer">
   <title>Hybridbox · 控制台</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/brand.css"><link rel="stylesheet" href="/console/vendor/xterm/xterm.css"><link rel="stylesheet" href="/console/styles.css">
   <script src="/console/vendor/xterm/xterm.js" defer></script><script src="/console/vendor/xterm/addon-fit.js" defer></script><script src="/console/app.js" defer></script>
 </head>
@@ -11,22 +12,22 @@
   <svg class="icon-definitions" aria-hidden="true" xmlns="http://www.w3.org/2000/svg"><defs><symbol id="i-box" viewBox="0 0 24 24"><path d="m12 3 9 5v9l-9 5-9-5V8l9-5Z M3 8l9 5 9-5 M12 13v9 M7.5 5.5l9 5"/></symbol><symbol id="i-terminal" viewBox="0 0 24 24"><path d="m5 6 5 6-5 6 M13 18h6"/></symbol><symbol id="i-server" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01 M7 17.5h.01 M11 6.5h6 M11 17.5h6"/></symbol><symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol><symbol id="i-arrow" viewBox="0 0 24 24"><path d="M7 17 17 7 M7 7h10v10"/></symbol><symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 7v5h-5 M4 17v-5h5 M6 6a8 8 0 0 1 13 2 M18 18A8 8 0 0 1 5 16"/></symbol><symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14 M5 12h14"/></symbol><symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></symbol><symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12 M18 6 6 18"/></symbol><symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h4"/></symbol><symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></symbol><symbol id="i-drive" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 14h18 M7 17h.01 M11 17h.01"/></symbol><symbol id="i-up" viewBox="0 0 24 24"><path d="m6 10 6-6 6 6 M12 4v16"/></symbol><symbol id="i-left" viewBox="0 0 24 24"><path d="m14 6-6 6 6 6"/></symbol><symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol><symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M10 4v16 M6 10l-2 2 2 2"/></symbol><symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6 M12 7h.01"/></symbol></defs></svg>
   <a href="#main-content" class="skip-link">跳到主要内容</a>
   <aside class="sidebar">
-    <a class="brand" href="/" aria-label="Hybridbox 首页"><span class="brand-mark"><svg class="icon" aria-hidden="true"><use href="#i-box"/></svg></span><span class="brand-name">hybrid<span class="brand-light">box</span><span class="brand-dot">_</span></span><span id="environment-badge" class="brand-version">LOCAL</span></a>
-    <div class="workspace"><span class="avatar">P</span><span>研发工作空间<small id="project-label">连接中…</small></span></div>
+    <a class="brand" href="/" aria-label="Hybridbox 首页"><span class="brand-mark"><svg class="icon" aria-hidden="true"><use href="#i-box"/></svg></span><span class="brand-name">hybrid<span class="brand-light">box</span><span class="brand-dot">_</span></span></a>
+    <div class="workspace"><span class="avatar">W</span><span>工作空间<small id="project-label">连接中…</small></span></div>
     <nav aria-label="控制台导航">
       <p class="nav-label">工作空间</p>
       <button class="nav-item active" data-view="sandboxes" aria-current="page"><svg class="icon" aria-hidden="true"><use href="#i-box"/></svg>实例<span class="nav-count" id="nav-count">—</span></button>
       <button class="nav-item" data-view="nodes"><svg class="icon" aria-hidden="true"><use href="#i-server"/></svg>计算节点</button>
       <button class="nav-item" data-view="operations"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg>操作记录</button>
     </nav>
-    <div class="sidebar-links"><a href="/"><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg>产品首页</a><a href="/#workflow-demo"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg>使用指南</a></div>
-    <div id="environment-note" class="sidebar-note"><span class="live-dot"></span>本地演示环境<p>你的算力，你的工作环境。</p><small>两个 Agent 共享这台 Mac。<br>JuiceFS 使用本地演示数据。</small></div>
-    <div class="profile"><span class="avatar">A</span><span><span id="identity-name">演示管理员</span><small id="identity-role">本机会话 · 项目权限</small><button id="logout" class="text-button" hidden>退出登录</button></span></div>
+    <div class="sidebar-links"><a href="/"><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg>产品首页</a><a href="/#start"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg>快速上手</a></div>
+    <div id="environment-note" class="sidebar-note"><span class="live-dot"></span>本地演示环境<p>你的算力，你的工作环境。</p><small>连接本地或共享计算节点。<br>独立微虚机隔离运行。</small></div>
+    <div class="profile"><span id="identity-avatar" class="avatar">H</span><span><span id="identity-name">演示管理员</span><small id="identity-role">本机会话 · 工作空间权限</small><button id="logout" class="text-button" hidden>退出登录</button></span></div>
   </aside>
   <div class="app">
     <header class="topbar"><div><span class="muted">工作空间</span><span class="slash">/</span><span id="breadcrumb">实例</span></div><span class="connection" id="connection">正在连接</span></header>
     <main id="main-content" tabindex="-1">
-      <div id="login-panel" class="notice" hidden><p>使用企业账号登录，访问分配给你的开发环境。</p><a id="sso-login" class="button primary" href="/login">前往登录</a></div>
+      <div id="login-panel" class="notice" hidden><p id="login-panel-text">登录后进入你的工作空间与算力池。</p><a id="sso-login" class="button primary" href="/login">前往登录</a></div>
       <div id="global-error" class="notice error" role="alert" hidden></div>
       <section class="page-heading"><div><h1 id="page-title">实例</h1><p id="page-subtitle">打开环境，继续工作。</p></div><div class="heading-actions"><button id="limits-open" class="button secondary" hidden disabled>资源配额</button><button id="refresh" class="button secondary"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>刷新</button><button id="create-open" class="button primary" disabled><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>创建实例</button></div></section>
       <div class="summary-strip" aria-label="资源概览"><span><i class="live-dot"></i><strong id="metric-nodes">—</strong> 在线节点</span><span><strong id="metric-running">—</strong> 运行中 <small id="metric-limit">/ 配额待同步</small></span><span><strong id="metric-cpu">—</strong> <small id="metric-memory"></small></span><span><strong id="metric-storage">—</strong> 数据源</span></div>
@@ -36,21 +37,26 @@
         <div class="panel table-scroll"><table class="sandbox-table"><thead><tr><th>实例名称</th><th>状态</th><th>节点 / 运行时</th><th>分配资源</th><th>操作</th></tr></thead><tbody id="sandbox-rows"><tr><td colspan="5" class="empty">正在读取实例…</td></tr></tbody></table></div>
         <div class="list-footnote"><p class="table-note">停止保留工作盘 · 节点离线不代表 VM 已停止</p><p id="refresh-note" class="table-note">每 3 秒同步一次</p></div>
       </section>
-      <section id="view-nodes" class="view" hidden><div class="section-title"><div><h2>已纳管节点</h2><p class="section-note">让你自己的 Mac 成为项目的计算节点。</p></div><button id="node-add-open" class="button primary" hidden disabled><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>添加节点</button></div><div id="node-pending" class="node-pending" hidden><div><strong>有一个节点正在接入</strong><p id="node-pending-note">继续查看连接、确认和安装进度。</p></div><button id="node-pending-open" class="button secondary compact">继续接入</button></div><p class="node-connection-note">在线表示已建立控制连接；运行时与访问检查通过后，才可创建 VM。</p><div id="node-cards" class="node-grid"></div></section>
+      <section id="view-nodes" class="view" hidden><div class="section-title"><div><h2>已纳管节点</h2><p class="section-note">将你的 Mac 或 Linux 机器接入当前工作空间作为计算节点。</p></div><button id="node-add-open" class="button primary" hidden disabled><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>添加节点</button></div><div id="node-pending" class="node-pending" hidden><div><strong>有一个节点正在接入</strong><p id="node-pending-note">继续查看连接、确认和安装进度。</p></div><button id="node-pending-open" class="button secondary compact">继续接入</button></div><p class="node-connection-note">在线表示已建立控制连接；运行时与访问检查通过后，才可创建 VM。</p><div id="node-cards" class="node-grid"></div></section>
       <section id="view-operations" class="view" hidden><div class="section-title"><h2>操作记录</h2><span class="section-note">异步操作的真实结果</span></div><div class="panel table-scroll"><table><thead><tr><th>操作 / 实例</th><th>结果</th><th>时间</th><th>详情</th></tr></thead><tbody id="operation-rows"></tbody></table></div></section>
 
     </main>
   </div>
   <dialog id="node-dialog" class="node-dialog" aria-labelledby="node-dialog-title" aria-describedby="node-dialog-description">
-    <div class="dialog-heading"><div><span class="detail-kicker">计算节点</span><h2 id="node-dialog-title">添加一台 Mac</h2></div><button id="node-dialog-close" class="icon-button" type="button" aria-label="关闭节点接入，保留进度"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
-    <p id="node-dialog-description" class="dialog-description">在要提供算力的 Mac 上运行命令。确认机器后，它将成为项目的共享节点。</p>
+    <div class="dialog-heading"><div><span class="detail-kicker">计算节点</span><h2 id="node-dialog-title">添加计算节点</h2></div><button id="node-dialog-close" class="icon-button" type="button" aria-label="关闭节点接入，保留进度"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+    <p id="node-dialog-description" class="dialog-description">在要提供算力的 Mac 或 Linux 机器上运行命令。确认后即可完成节点接入；创建 VM 需满足目标平台运行时前提。</p>
     <ol class="node-steps" aria-label="接入步骤"><li id="node-step-command"><span>1</span>运行命令</li><li id="node-step-confirm"><span>2</span>确认机器</li><li id="node-step-ready"><span>3</span>准备完成</li></ol>
-    <div class="node-context"><span class="tag">macOS · Apple Silicon</span><span id="node-pair-project"></span></div>
+    <div class="node-context"><span id="node-platform-badge" class="tag">macOS · Apple Silicon</span><span id="node-pair-project"></span></div>
     <section id="node-command-section">
+      <div id="node-platform-switch" class="node-platforms" role="group" aria-label="选择目标平台">
+        <button id="node-platform-darwin-arm64" type="button" class="node-platform" data-target="darwin/arm64" aria-pressed="true"><span>macOS · Apple Silicon</span><small id="node-platform-status-darwin-arm64">检测发布状态…</small></button>
+        <button id="node-platform-linux-amd64" type="button" class="node-platform" data-target="linux/amd64" aria-pressed="false"><span>Linux · x86_64 (KVM)</span><small id="node-platform-status-linux-amd64">检测发布状态…</small></button>
+        <button id="node-platform-linux-arm64" type="button" class="node-platform" data-target="linux/arm64" aria-pressed="false"><span>Linux · ARM64 (KVM)</span><small id="node-platform-status-linux-arm64">检测发布状态…</small></button>
+      </div>
       <div class="node-command-heading"><h3>在目标机器的终端运行</h3><button id="node-command-mode" class="text-button" type="button">已安装 CLI？</button></div>
       <div class="node-command"><pre><code id="node-install-command">正在准备接入命令…</code></pre><button id="node-command-copy" class="icon-button" type="button" aria-label="复制接入命令" disabled><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg></button></div>
-      <p class="field-help">安装固定版本 CLI 与专属运行环境；不接管这台 Mac 已有的 VM。关闭终端后，后台 Agent 会继续运行。</p>
-      <div class="node-waiting" role="status"><span class="node-status-dot"></span><div><strong id="node-waiting-title">等待机器连接</strong><p id="node-waiting-description">命令运行后，机器信息会出现在这里。</p></div><span id="node-pair-expiry"></span></div>
+      <p id="node-platform-help" class="field-help">安装固定版本 hbx 与专属轻量隔离环境（Apple Virtualization）；不接管已有 VM，关闭终端后后台守护进程继续运行。</p>
+      <div class="node-waiting" role="status"><span class="node-status-dot"></span><div><strong id="node-waiting-title">等待机器连接</strong><p id="node-waiting-description">在目标机器终端运行命令后，机器信息会出现在这里。</p></div><span id="node-pair-expiry"></span></div>
     </section>
     <section id="node-claims-section" hidden aria-labelledby="node-confirm-title"><h3 id="node-confirm-title">确认你要接入的机器</h3><p class="field-help">核对机器信息与终端显示的验证码，选择匹配的设备。</p><div id="node-claims" class="node-claims"></div>
       <form id="node-approve-form"><fieldset class="node-budget"><legend>这个节点允许分配的资源</legend><div class="node-budget-grid"><label for="node-limit-cpu">vCPU 总量<input id="node-limit-cpu" type="number" min="1" max="1024" step="1" required value="4"></label><label for="node-limit-memory">内存总量 · GiB<input id="node-limit-memory" type="number" min="1" max="16384" step="1" required value="4"></label><label for="node-limit-vms">同时运行 VM<input id="node-limit-vms" type="number" min="1" max="1024" step="1" required value="2"></label><label for="node-limit-disk">项目磁盘预算 · GiB<input id="node-limit-disk" type="number" min="1" max="1048576" step="1" required value="20"></label><label for="node-limit-free">宿主最少保留 · GiB<input id="node-limit-free" type="number" min="1" max="1048576" step="1" required value="20"></label></div><p class="field-help">目标机器会再次校验资源。共享节点供项目成员运行各自的 VM。</p></fieldset>
@@ -89,7 +95,7 @@
             <div id="file-workspace" class="file-workspace"><div id="files-list-pane" class="files-list-pane"><div id="file-list" class="file-list"></div></div><section id="file-preview" class="file-preview" hidden><div class="preview-heading"><button id="preview-back" class="icon-button" aria-label="返回目录" title="返回目录"><svg class="icon" aria-hidden="true"><use href="#i-left"/></svg></button><strong id="preview-name"></strong><button id="preview-close" class="icon-button" aria-label="关闭文件预览" title="关闭文件预览"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div><p id="preview-meta"></p><pre id="preview-text" tabindex="0"></pre></section></div>
             <div class="files-footer"><span id="file-selection-count">选择目录</span><span>只读浏览 · 使用终端编辑文件</span></div>
           </section>
-          <section id="panel-storage" role="tabpanel" aria-labelledby="tab-storage" hidden><div class="section-title"><div><h3>存储与数据</h3><p class="panel-description">工作盘和已连接的数据源。</p></div><button id="mount-refresh" class="button secondary compact" disabled><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>检查挂载</button></div><div id="mount-status" class="mount-content"></div><details class="technical-details storage-scope"><summary>本地演示数据源<span>关于此环境</span></summary><p>当前 JuiceFS 使用 SQLite 元数据与本地对象目录，尚未接入公司共享数据卷。</p></details></section>
+          <section id="panel-storage" role="tabpanel" aria-labelledby="tab-storage" hidden><div class="section-title"><div><h3>存储与数据</h3><p class="panel-description">工作盘和已连接的数据源。</p></div><button id="mount-refresh" class="button secondary compact" disabled><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>检查挂载</button></div><div id="mount-status" class="mount-content"></div><details class="technical-details storage-scope"><summary>本地演示数据源<span>关于此环境</span></summary><p>当前 JuiceFS 使用 SQLite 元数据与本地对象目录，尚未接入共享数据卷。</p></details></section>
           <section id="panel-operations" role="tabpanel" aria-labelledby="tab-operations" hidden><div class="section-title"><div><h3>实例活动</h3><p class="panel-description">查看启动、停止及其他操作的结果。</p></div></div><div id="detail-operations"></div></section>
         </div>
       </section>

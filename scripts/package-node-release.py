@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a signed Mac node release without copying VM data or introducing deps.
+"""Build signed Mac and Linux node releases without copying VM data or introducing deps.
 
 The supplied hbx must already contain node connect. All component paths are
 explicit. Publishing uses verified regular-file hardlinks; signing material
@@ -11,6 +11,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import platform
 from pathlib import Path, PurePosixPath
 import re
 import shutil
@@ -44,7 +45,9 @@ def regular(path, private=False):
 
 def origin(value):
     u = urlsplit(value)
-    if u.scheme != 'https' or not u.hostname or u.username or u.password or u.query or u.fragment or u.path not in ('', '/'):
+    if (not value.startswith('https://') or not u.hostname or u.username is not None or u.password is not None
+            or '?' in value or '#' in value or u.path not in ('', '/') or u.port == 0
+            or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value)):
         raise ValueError('An HTTPS origin without credentials, path or query is required')
     if any(c in value for c in "'\"\n\r`$\\"):
         raise ValueError('Origin contains unsupported characters')
@@ -144,14 +147,97 @@ def signed(payload, private, openssl):
     return {'payload': base64.b64encode(payload).decode(), 'signature': base64.b64encode(signature).decode(), 'public_key': base64.b64encode(pub[-32:]).decode()}
 
 
-def render_installer(template, version, checksum, size, public_origin):
-    values = {'__SBX_VERSION__': version, '__SBX_SHA256__': checksum, '__SBX_SIZE__': str(size), '__PUBLIC_ORIGIN__': public_origin}
+TARGETS = ('darwin/arm64', 'linux/amd64', 'linux/arm64')
+
+
+def render_installer(template, version, checksum, size, public_origin, pins=None):
+    pins = pins or {'darwin/arm64': (checksum, size, '')}
+    cases = []
+    for target, (sha, length, manifest_sha) in pins.items():
+        if (target not in TARGETS or not re.fullmatch('[0-9a-f]{64}', sha)
+                or type(length) is not int or length <= 0
+                or manifest_sha and not re.fullmatch('[0-9a-f]{64}', manifest_sha)):
+            raise ValueError('Invalid installer pin')
+        suffix = target.replace('/', '-')
+        cases.append(f'    {target}) sbx_sha256={sha}; sbx_size={length}; '
+                     f'sbx_cli=/downloads/hbx-{suffix}; sbx_manifest={manifest_sha} ;;')
+    if not ID.fullmatch(version):
+        raise ValueError('Invalid release version')
+    values = {'__SBX_VERSION__': version, '# __SBX_TARGETS__': '\n'.join(cases),
+              '__PUBLIC_ORIGIN__': origin(public_origin)}
     content = template.read_text()
     for key, value in values.items():
         content = content.replace(key, value)
     if any(key in content for key in values):
         raise ValueError('Installer placeholders were not fully replaced')
     return content.encode()
+
+
+def check_binary(source, system, arch):
+    with source.open('rb') as file:
+        header = file.read(20)
+    if system == 'darwin':
+        if header[:4] != bytes.fromhex('cffaedfe') or int.from_bytes(header[4:8], 'little') != 0x0100000c:
+            raise ValueError('CLI must be a Darwin ARM64 executable')
+    elif (header[:6] != b'\x7fELF\x02\x01'
+          or int.from_bytes(header[18:20], 'little') != {'amd64': 62, 'arm64': 183}[arch]):
+        raise ValueError(f'{source.name} must be a Linux {arch} ELF executable')
+
+
+def components(args, target, relay, public_origin):
+    system, arch = target.split('/')
+    suffix = target.replace('/', '-')
+    unpacked = 0
+    if system == 'darwin':
+        sources = {'hbx': args.cli, 'lima': args.lima, 'guest-helper': args.helper,
+                   'juicefs': args.juicefs, 'image': args.image}
+        names = {'hbx': 'hbx-darwin-arm64', 'lima': LIMA_NAME, 'guest-helper': 'sbx-guest-helper-linux-arm64',
+                 'juicefs': 'juicefs-1.3.1-linux-arm64.tar.gz', 'image': 'ubuntu-24.04-arm64.img'}
+        environment_id = args.environment_id
+    else:
+        def path(kind):
+            return getattr(args, f'linux_{arch}_{kind}')
+        sources = {'hbx': path('cli'), 'guest-helper': path('helper'), 'juicefs': path('juicefs'),
+                   'image': path('rootfs'), 'kernel': path('kernel')}
+        # Target-specific basenames keep the gateway allowlist unambiguous,
+        # even if both ARM64 releases use the same source inode.
+        names = {'hbx': f'hbx-{suffix}', 'guest-helper': f'guest-helper-{suffix}',
+                 'juicefs': f'juicefs-{suffix}.tar.gz', 'image': f'rootfs-{suffix}.ext4',
+                 'kernel': f'vmlinux-{suffix}'}
+        environment_id = f'ubuntu-2404-{arch}'
+    sources = {k: regular(v) for k, v in sources.items()}
+    check_binary(sources['hbx'], system, arch)
+    check_binary(sources['guest-helper'], 'linux', arch)
+    native_arch = {'x86_64': 'amd64', 'aarch64': 'arm64'}.get(platform.machine(), platform.machine())
+    if (platform.system().lower(), native_arch) == (system, arch):
+        check = subprocess.run([str(sources['hbx']), 'node', 'connect', '--help'], capture_output=True, text=True)
+        if check.returncode or any(k not in check.stdout + check.stderr for k in ('-pair', '-server', '-token', '-release-sha256')):
+            raise ValueError('Supplied CLI must implement node connect with --token and --pair')
+    if system == 'darwin':
+        unpacked = lima_size(sources['lima'], regular(args.lima_checksums))
+    sizes = {name: source.stat().st_size for name, source in sources.items()}
+    if min(sizes.values()) <= 0 or sum(sizes.values()) + unpacked > 8 * 2**30:
+        raise ValueError('Empty component or release exceeds the installer component budget')
+    checksums = {name: digest(source) for name, source in sources.items()}
+    pinned = json.loads((ROOT / 'images/manifest.json').read_text())
+    if (checksums['juicefs'] != pinned['juicefs'][arch]['sha256'] or
+            system == 'darwin' and checksums['image'] != pinned['images'][arch]['sha256']):
+        raise ValueError('Guest image or JuiceFS archive does not match the project-pinned source')
+    urls = {key: public_origin + '/downloads/' + name for key, name in names.items()}
+    artifacts = []
+    for name in sources:
+        artifact = {'name': name, 'url': urls[name], 'sha256': checksums[name], 'size': sizes[name],
+                    'format': 'tar.gz' if name == 'lima' else 'file'}
+        if name == 'lima':
+            artifact['unpacked_size'] = unpacked
+        artifacts.append(artifact)
+    env = {'id': environment_id, 'arch': arch, 'image': urls['image'], 'image_sha256': checksums['image']}
+    if system == 'linux':
+        env.update(kernel=urls['kernel'], kernel_sha256=checksums['kernel'])
+    manifest = {'version': args.version, 'os': system, 'arch': arch, 'artifacts': artifacts,
+                'environment': env, 'relay_region': relay}
+    files = {names[k]: (source, checksums[k]) for k, source in sources.items()}
+    return manifest, files, checksums, unpacked
 
 
 def package(args):
@@ -175,23 +261,10 @@ def package(args):
         previous_manifest = json.loads(regular(output / 'release.json').read_text())
         if set(previous_manifest) != {'payload', 'signature', 'public_key'}:
             raise ValueError('Refusing to replace a directory without an owned release manifest')
-    sources = {
-        'hbx': regular(args.cli),
-        'lima': regular(args.lima),
-        'guest-helper': regular(args.helper),
-        'juicefs': regular(args.juicefs),
-        'image': regular(args.image),
-    }
-    # Validate the new command exists before publishing a binary from an older build.
-    check = subprocess.run([str(sources['hbx']), 'node', 'connect', '--help'], capture_output=True, text=True)
-    if check.returncode or '-pair' not in check.stdout + check.stderr or '-server' not in check.stdout + check.stderr:
-        raise ValueError('Supplied CLI does not implement node connect; build the new CLI first')
-    sizes = {name: source.stat().st_size for name, source in sources.items()}
-    if any(size <= 0 for size in sizes.values()):
-        raise ValueError('Empty release component')
-    unpacked = lima_size(sources['lima'], regular(args.lima_checksums))
-    if sum(sizes.values()) + unpacked > 8 * 2**30:
-        raise ValueError('Release exceeds the installer component budget')
+    targets = getattr(args, 'target', None) or ['darwin/arm64']
+    if len(set(targets)) != len(targets):
+        raise ValueError('Each target may be specified only once')
+    primary = 'darwin/arm64' if 'darwin/arm64' in targets else targets[0]
     relay = public_relay(args.relay_json)
     ca_file = regular(args.ca)
     ca_text = ca_file.read_text()
@@ -205,33 +278,29 @@ def package(args):
     grant_key = regular(args.grant_public_key).read_text().strip()
     if len(base64.b64decode(grant_key, validate=True)) != 32:
         raise ValueError('Grant public key is not Ed25519')
-    names = {'hbx': 'hbx-darwin-arm64', 'lima': LIMA_NAME, 'guest-helper': 'sbx-guest-helper-linux-arm64', 'juicefs': 'juicefs-1.3.1-linux-arm64.tar.gz', 'image': 'ubuntu-24.04-arm64.img'}
-    checksums = {name: digest(source) for name, source in sources.items()}
-    image_manifest = json.loads((ROOT / 'images/manifest.json').read_text())
-    if checksums['image'] != image_manifest['images']['arm64']['sha256'] or checksums['juicefs'] != image_manifest['juicefs']['arm64']['sha256']:
-        raise ValueError('Guest image or JuiceFS archive does not match the project-pinned source')
-    with sources['hbx'].open('rb') as file:
-        header = file.read(8)
-    if header[:4] != bytes.fromhex('cffaedfe') or int.from_bytes(header[4:8], 'little') != 0x0100000c:
-        raise ValueError('CLI must be a Darwin ARM64 executable')
-    with sources['guest-helper'].open('rb') as file:
-        header = file.read(20)
-    if header[:6] != b'\x7fELF\x02\x01' or int.from_bytes(header[18:20], 'little') != 183:
-        raise ValueError('Guest helper must be a Linux ARM64 ELF executable')
-    artifacts = []
-    for name in ('hbx', 'lima', 'guest-helper', 'juicefs', 'image'):
-        artifact = {'name': name, 'url': public_origin + '/downloads/' + names[name], 'sha256': checksums[name], 'size': sizes[name], 'format': 'tar.gz' if name == 'lima' else 'file'}
-        if name == 'lima':
-            artifact['unpacked_size'] = unpacked
-        artifacts.append(artifact)
-    manifest = {'version': args.version, 'os': 'darwin', 'arch': 'arm64', 'artifacts': artifacts,
-                'environment': {'id': args.environment_id, 'arch': 'arm64', 'image': public_origin + '/downloads/' + names['image'], 'image_sha256': checksums['image']},
-                'relay_region': relay}
     openssl = args.openssl or shutil.which('openssl')
     if not openssl:
         raise ValueError('An existing OpenSSL with Ed25519 support is required')
-    envelope = signed(canonical(manifest), private, openssl)
-    bootstrap = {'version': 'v1', 'control_url': control_origin, 'ca': ca_text, 'grant_public_key': grant_key, 'release': envelope}
+    files, releases, pins, digests = {}, {}, {}, {}
+    unpacked = 0
+    for target in targets:
+        manifest, components_by_name, digests[target], extracted = components(args, target, relay, public_origin)
+        if files.keys() & components_by_name.keys():
+            raise ValueError('Duplicate download name')
+        files.update(components_by_name)
+        unpacked += extracted
+        releases[target] = signed(canonical(manifest), private, openssl)
+        cli = manifest['artifacts'][0]
+        pins[target] = (cli['sha256'], cli['size'], hashlib.sha256(canonical(releases[target])).hexdigest())
+    envelope = releases[primary]
+    bootstrap = {'version': 'v1', 'control_url': control_origin, 'ca': ca_text, 'grant_public_key': grant_key,
+                 'release': envelope}
+    # With no explicit --target retain the old Mac-only wire shape for
+    # clients which use DisallowUnknownFields on their first bootstrap.
+    if getattr(args, 'target', None):
+        bootstrap.update(supported_targets=targets, releases=releases)
+    if len(canonical(bootstrap)) >= 2**20:
+        raise ValueError('Bootstrap exceeds gateway metadata limit')
     output.parent.mkdir(parents=True, exist_ok=True)
     bootstrap_file.parent.mkdir(parents=True, exist_ok=True)
     # All large files are hardlinks, so this does not duplicate the cached image
@@ -240,13 +309,16 @@ def package(args):
     published = False
     previous = None
     try:
-        for name, source in sources.items():
-            target = staging / names[name]
+        for name, (source, checksum) in files.items():
+            target = staging / name
             os.link(source, target)
-            if target.is_symlink() or digest(target) != checksums[name]:
+            if target.is_symlink() or digest(target) != checksum:
                 raise ValueError('Linked component changed while packaging')
         write_private(staging / 'release.json', canonical(envelope) + b'\n')
-        write_private(staging / 'install.sh', render_installer(ROOT / 'scripts/install-node.sh', args.version, checksums['hbx'], sizes['hbx'], public_origin))
+        for name, release in releases.items():
+            write_private(staging / ('release-' + name.replace('/', '-') + '.json'), canonical(release))
+        write_private(staging / 'install.sh', render_installer(ROOT / 'scripts/install-node.sh', args.version,
+                                                             pins[primary][0], pins[primary][1], public_origin, pins))
         subprocess.run(['sh', '-n', str(staging / 'install.sh')], check=True, capture_output=True)
         if output.exists():
             previous = output.with_name(output.name + '.previous-' + str(time.time_ns()))
@@ -263,8 +335,9 @@ def package(args):
         if not published:
             shutil.rmtree(staging)
     return {'version': args.version, 'output': str(output), 'bootstrap': str(bootstrap_file), 'signing_public_key': envelope['public_key'],
-            'download_bytes': sum(sizes.values()), 'lima_unpacked_bytes': unpacked, 'additional_large_file_copies': 0,
-            'previous_release': str(previous) if previous else None, 'component_sha256': checksums}
+            'download_bytes': sum(src.stat().st_size for src, _ in files.values()), 'lima_unpacked_bytes': unpacked, 'additional_large_file_copies': 0,
+            'previous_release': str(previous) if previous else None, 'component_sha256': digests[primary],
+            'target_sha256': digests}
 
 
 def main():
@@ -275,6 +348,18 @@ def main():
     parser.add_argument('--ca', type=Path, required=True)
     parser.add_argument('--grant-public-key', type=Path, required=True)
     parser.add_argument('--relay-json', type=Path, required=True)
+    parser.add_argument('--target', choices=TARGETS, action='append', help='repeat for each target, default darwin/arm64')
+    for arch in ('amd64', 'arm64'):
+        prefix = f'--linux-{arch}-'
+        bindir = ROOT / 'bin' / ('linux-' + arch)
+        cache = ROOT / '.cache/images'
+        parser.add_argument(prefix + 'cli', type=Path, default=bindir / 'hbx')
+        parser.add_argument(prefix + 'helper', type=Path, default=bindir / 'sbx-guest-helper')
+        parser.add_argument(prefix + 'juicefs', type=Path, default=cache / f'juicefs-1.3.1-linux-{arch}.tar.gz')
+        parser.add_argument(prefix + 'rootfs', type=Path, default=cache / f'rootfs-linux-{arch}.ext4',
+                            help='administrator-approved Firecracker rootfs, not a cloud disk image')
+        parser.add_argument(prefix + 'kernel', type=Path, default=cache / f'vmlinux-linux-{arch}',
+                            help='administrator-approved native Firecracker kernel')
     parser.add_argument('--cli', type=Path, default=ROOT / 'bin/darwin-arm64/hbx')
     parser.add_argument('--helper', type=Path, default=ROOT / 'bin/linux-arm64/sbx-guest-helper')
     parser.add_argument('--lima', type=Path, default=ROOT / '.cache/node-downloads' / LIMA_NAME)
@@ -283,11 +368,14 @@ def main():
     parser.add_argument('--image', type=Path, default=ROOT / '.cache/images/ubuntu-24.04-arm64.img')
     parser.add_argument('--environment-id', default='ubuntu-2404-arm64')
     parser.add_argument('--output', type=Path, default=ROOT / '.sbx/node-release/current')
-    parser.add_argument('--bootstrap-output', type=Path, default=ROOT / '.sbx/node-release/bootstrap.json')
+    parser.add_argument('--bootstrap-output', type=Path, help='default .sbx/node-release/onboarding-bootstrap.json with --target, otherwise legacy bootstrap.json')
     parser.add_argument('--private-dir', type=Path, default=ROOT / '.sbx/node-release-private')
     parser.add_argument('--openssl')
     parser.add_argument('--replace', action='store_true', help='retain previous release directory and replace current after complete staging')
     args = parser.parse_args()
+    if args.bootstrap_output is None:
+        filename = 'onboarding-bootstrap.json' if args.target else 'bootstrap.json'
+        args.bootstrap_output = ROOT / '.sbx/node-release' / filename
     try:
         result = package(args)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:

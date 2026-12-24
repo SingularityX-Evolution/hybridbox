@@ -136,7 +136,7 @@ func TestGatewayRenewsTerminalOverRealTransportAndClosesOnDenial(t *testing.T) {
 	defer node.Close()
 	go func() { _ = node.Run(ctx) }()
 	s, renewals, denied := terminalTestControl(t, node.Address(), private)
-	stream, initialExpiry, err := s.openTerminal(ctx, "gateway-user", Identity{"alice", "operator", "project"}, "sbx-test", protocol.TerminalRequest{Cols: 80, Rows: 24})
+	stream, initialExpiry, err := s.openTerminal(ctx, "gateway-user", Identity{Subject: "alice", Role: "operator", Project: "project"}, "sbx-test", protocol.TerminalRequest{Cols: 80, Rows: 24})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +214,7 @@ func TestGatewayProductionDialDetectsLegacyNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	s, _, _ := terminalTestControl(t, string(legacy.TailcatAddr()), private)
-	stream, _, err := s.openTerminal(ctx, "gateway-user", Identity{"alice", "operator", "project"}, "sbx-test", protocol.TerminalRequest{Cols: 80, Rows: 24})
+	stream, _, err := s.openTerminal(ctx, "gateway-user", Identity{Subject: "alice", Role: "operator", Project: "project"}, "sbx-test", protocol.TerminalRequest{Cols: 80, Rows: 24})
 	if stream != nil || !errors.Is(err, errTerminalRenewalUnsupported) {
 		t.Fatalf("legacy node not rejected: %v", err)
 	}
@@ -327,7 +327,7 @@ func TestGatewayProductionDialRejectsConcurrentLegacyNodesWithoutLeak(t *testing
 		dialWG.Add(1)
 		go func() {
 			defer dialWG.Done()
-			stream, _, err := s.openTerminal(ctx, "gateway-user", Identity{"alice", "operator", "project"}, "sbx-test", protocol.TerminalRequest{Cols: 80, Rows: 24})
+			stream, _, err := s.openTerminal(ctx, "gateway-user", Identity{Subject: "alice", Role: "operator", Project: "project"}, "sbx-test", protocol.TerminalRequest{Cols: 80, Rows: 24})
 			if stream != nil {
 				_ = stream.Close()
 				dialErrs <- errors.New("legacy node returned non-nil stream")

@@ -106,7 +106,7 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request, v *session, ident
 		return
 	}
 	checkCtx, stopCheck := context.WithTimeout(r.Context(), s.terminalPolicy.checkTimeout)
-	accessErr := s.checkSandboxUse(checkCtx, v.token, id)
+	accessErr := s.checkSandboxUse(checkCtx, v.token, identity.Project, id)
 	stopCheck()
 	if accessErr != nil {
 		s.mu.Lock()
@@ -334,6 +334,7 @@ func (s *Server) openFiles(ctx context.Context, token string, identity Identity,
 		return nil, time.Time{}, errors.New("file grant unavailable")
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-HBX-Project", identity.Project)
 	req.Header.Set("Content-Type", "application/json")
 	response, err := s.controlClient.Do(req)
 	if err != nil {

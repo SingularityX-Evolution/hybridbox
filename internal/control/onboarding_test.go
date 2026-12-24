@@ -2,19 +2,23 @@ package control
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/authz"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
 	"tailscale.com/types/key"
 )
 
@@ -425,5 +429,138 @@ func TestOnboardingSetupCannotMakeReadyAndCatalogRedactsPaths(t *testing.T) {
 	stored, err := get[protocol.Node](f.s.store.db, "node", n.ID)
 	if err != nil || stored.Status.Environments[0].Image == "" {
 		t.Fatal("redaction modified persisted recipe")
+	}
+}
+
+func TestClosedEnrollmentLimit(t *testing.T) {
+	f := newFixture(t, "operator")
+	for range 32 {
+		tenantCall(t, f, f.alice, "", "POST", "/v1/enrollment-sessions", protocol.EnrollmentSessionRequest{}, 201)
+	}
+	tenantCall(t, f, f.alice, "", "POST", "/v1/enrollment-sessions", protocol.EnrollmentSessionRequest{}, 429)
+}
+
+func TestEnrollmentLimitIsPerProject(t *testing.T) {
+	f := tenantFixture(t, protocol.RegistrationOpen, protocol.QuotaSpec{})
+	sign := tenantIssuer(t, f)
+	alice, bob := sign("personal-a", "", false), sign("personal-b", "", false)
+	project := func(token string) string {
+		return tenantJSON[protocol.IdentityInfo](t, tenantCall(t, f, token, "", "GET", "/v1/identity", nil, 200)).Project
+	}
+	a, b := project(alice), project(bob)
+	const path = "/v1/enrollment-sessions"
+	var session protocol.EnrollmentSession
+	for range 8 {
+		session = tenantJSON[protocol.EnrollmentSession](t, tenantCall(t, f, alice, a, "POST", path, protocol.EnrollmentSessionRequest{}, 201))
+	}
+	tenantCall(t, f, alice, a, "POST", path, protocol.EnrollmentSessionRequest{}, 429)
+	tenantCall(t, f, bob, b, "POST", path, protocol.EnrollmentSessionRequest{}, 201)
+	tenantCall(t, f, alice, a, "POST", path+"/"+session.ID+"/cancel", struct{}{}, 200)
+	tenantCall(t, f, alice, a, "POST", path, protocol.EnrollmentSessionRequest{}, 201)
+}
+
+// Exercise two Linux claim types on the test host. Transport and mTLS are
+// real loopback connections. No KVM runtime or VM is needed for this probe.
+func TestLinuxPersonalEnrollmentAndProbe(t *testing.T) {
+	isolateEgressRelay()
+	for _, arch := range []string{"amd64", "arm64"} {
+		t.Run(arch, func(t *testing.T) {
+			f := tenantFixture(t, protocol.RegistrationOpen, protocol.QuotaSpec{})
+			sign := tenantIssuer(t, f)
+			f.alice = sign("personal-a", "", false)
+			f.bob = sign("personal-b", "", false)
+			identity := func(token string) protocol.IdentityInfo {
+				return tenantJSON[protocol.IdentityInfo](t, tenantCall(t, f, token, "", "GET", "/v1/identity", nil, 200))
+			}
+			alice, bob := identity(f.alice), identity(f.bob)
+			if alice.Project == bob.Project || alice.Project == "" || bob.Project == "" {
+				t.Fatal("registration failed")
+			}
+			path := "/v1/enrollment-sessions"
+			session := tenantJSON[protocol.EnrollmentSession](t, tenantCall(t, f, f.alice, alice.Project, "POST", path, protocol.EnrollmentSessionRequest{Project: alice.Project}, 201))
+			path += "/" + session.ID
+			tenantCall(t, f, f.bob, bob.Project, "GET", path, nil, 404)
+			tenantCall(t, f, f.bob, alice.Project, "GET", path, nil, 403)
+			tenantCall(t, f, f.bob, bob.Project, "POST", path+"/cancel", map[string]string{}, 404)
+			csr, private := makeCSR(t)
+			claim := protocol.EnrollmentClaimRequest{AttemptID: protocol.NewID("attempt"), Name: "linux-node", OS: "linux", Arch: arch, Hostname: "test", CSR: csr}
+			bad := claim
+			bad.Arch = "386"
+			tenantCall(t, f, "", "", "POST", path+"/claims", bad, 400)
+			proof := tenantJSON[protocol.EnrollmentChallenge](t, tenantCall(t, f, "", "", "POST", path+"/claims", claim, 200))
+			p := pairing{session, claim, proof, private}
+			approval := protocol.EnrollmentApproveRequest{AttemptID: claim.AttemptID, Fingerprint: proof.Fingerprint, Limits: protocol.DefaultNodeLimits()}
+			tenantCall(t, f, f.bob, bob.Project, "POST", path+"/approve", approval, 404)
+			p.approve(t, f)
+			en := p.exchange(t, f)
+			if en.Node.Project != alice.Project {
+				t.Fatal("enrolled outside creator project")
+			}
+			device := pairClient(t, p, en)
+			instance := protocol.NewID("agent")
+			code, body := f.request(device, "", "POST", "/v1/nodes/self/lease", "", protocol.NodeLeaseRequest{InstanceID: instance})
+			lease := decode[protocol.NodeLease](t, code, body, 200)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			relay, err := transport.NewLocalRelay(ctx, "127.0.0.1:0", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer relay.Close()
+			peer, err := transport.NewServer(ctx, transport.Config{NodeID: en.Node.ID, KeyPath: filepath.Join(t.TempDir(), "peer"), Region: relay.Region, GrantPublicKey: f.s.grantKey.Public().(ed25519.PublicKey),
+				Lookup: func(context.Context, string, string) (protocol.Sandbox, protocol.Service, error) {
+					return protocol.Sandbox{}, protocol.Service{}, errors.New("no sandbox")
+				},
+				Authorize: func(_ context.Context, g protocol.Grant) error {
+					if g.Project != alice.Project || g.Actor != alice.Subject || g.TargetLeaseEpoch != lease.Epoch || g.Action != "node-probe" {
+						return errors.New("wrong scope")
+					}
+					return nil
+				}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peer.Close()
+			go func() { _ = peer.Run(ctx) }()
+			code, body = f.request(device, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{InstanceID: instance, LeaseEpoch: lease.Epoch, Address: peer.Address(), PeerKey: peer.PeerKey(), Status: &protocol.NodeStatus{Platform: "linux", Arch: arch, Phase: "initializing", Limits: *en.Node.Limits}})
+			if code != 200 {
+				t.Fatalf("report %d: %s", code, body)
+			}
+			client := transport.NewClient("")
+			defer client.Close()
+			base := "/v1/nodes/" + en.Node.ID
+			req := protocol.NodeProbeRequest{Nonce: protocol.NewID("probe"), SourcePeerKey: client.PeerKey()}
+			tenantCall(t, f, f.bob, bob.Project, "POST", base+"/probe-grants", req, 404)
+			conn := tenantJSON[protocol.Connection](t, tenantCall(t, f, f.alice, alice.Project, "POST", base+"/probe-grants", req, 201))
+			grant, err := authz.Verify(f.s.grantKey.Public().(ed25519.PublicKey), conn.Grant, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			client.SetAddress(conn.Address)
+			result, err := client.Probe(ctx, conn.Grant)
+			if err != nil || result.Nonce != req.Nonce || result.Version != protocol.Version {
+				t.Fatalf("probe failed %v %v", result, err)
+			}
+			verified := tenantJSON[protocol.Node](t, tenantCall(t, f, f.alice, alice.Project, "POST", base+"/probe-results", protocol.NodeProbeResultRequest{GrantID: grant.ID, Nonce: result.Nonce}, 200))
+			if verified.AccessLeaseEpoch != lease.Epoch || verified.AccessVerifiedAt.IsZero() {
+				t.Fatal("probe not recorded")
+			}
+		})
+	}
+}
+
+func TestLinuxKernelProjectionRequiresExactApprovedRecipe(t *testing.T) {
+	local := protocol.Environment{ID: "linux", Arch: "amd64", Image: "https://example.test/downloads/rootfs-linux-amd64.ext4", Kernel: "/var/lib/hybridbox/images/vmlinux", KernelSHA256: strings.Repeat("a", 64)}
+	node := protocol.Node{OwnerKind: "project", Status: &protocol.NodeStatus{Platform: "linux", Environments: []protocol.Environment{local}}}
+	public := publicNode(node).Status.Environments[0]
+	if public.Kernel != "https://example.test/downloads/vmlinux-linux-amd64" || node.Status.Environments[0] != local {
+		t.Fatal(public)
+	}
+	sb := protocol.Sandbox{Runtime: "linux-firecracker", Environment: public}
+	out := protocol.Desired{Sandboxes: []protocol.Sandbox{sb, sb}, Commands: []protocol.Command{{Sandbox: sb}}}
+	out.Sandboxes[1].Environment.KernelSHA256 = strings.Repeat("b", 64)
+	bindAgentKernels(node, &out)
+	if out.Sandboxes[0].Environment != local || out.Commands[0].Sandbox.Environment != local || out.Sandboxes[1].Environment.Kernel != public.Kernel {
+		t.Fatal("kernel mapping not bound to full approval")
 	}
 }

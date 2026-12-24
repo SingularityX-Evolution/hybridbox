@@ -270,8 +270,8 @@ func TestEnrollmentProofIsBoundToSessionAndAttempt(t *testing.T) {
 }
 
 func TestConnectRecoversCommittedEnrollmentAndNeverAllocatesVM(t *testing.T) {
-	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
-		t.Skip("CLI platform precheck is intentionally Mac-only")
+	if !SupportedTarget(runtime.GOOS, runtime.GOARCH) {
+		t.Skip("unsupported node platform")
 	}
 	state, e := os.MkdirTemp("/tmp", "sbx-onboard-test-")
 	if e != nil {
@@ -294,6 +294,9 @@ func TestConnectRecoversCommittedEnrollmentAndNeverAllocatesVM(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case BootstrapPath:
+			if r.URL.Query().Get("os") != runtime.GOOS || r.URL.Query().Get("arch") != runtime.GOARCH {
+				t.Error("wrong bootstrap target")
+			}
 			_ = json.NewEncoder(w).Encode(boot)
 		case PairPath + "pair-test/claims", PairPath + "pair-repair/claims", PairPath + "pair-wrong/claims":
 			sessionID := strings.Split(r.URL.Path, "/")[4]
@@ -303,6 +306,9 @@ func TestConnectRecoversCommittedEnrollmentAndNeverAllocatesVM(t *testing.T) {
 			}
 			if claim.AttemptID != "" && ((sessionID == "pair-test" && claim.AttemptID != next.AttemptID) || claim.CSR != next.CSR) {
 				t.Error("retry changed persisted identity")
+			}
+			if next.OS != runtime.GOOS || next.Arch != runtime.GOARCH {
+				t.Error("wrong claim target")
 			}
 			claim = next
 			claimCalls++
@@ -368,8 +374,19 @@ func TestConnectRecoversCommittedEnrollmentAndNeverAllocatesVM(t *testing.T) {
 	srv.StartTLS()
 	defer srv.Close()
 	release, _ := signedFixture(t, srv.URL)
+	if runtime.GOOS == "linux" {
+		_, sign := linuxFixture(t, srv.URL, runtime.GOARCH)
+		release = sign()
+	}
 	boot = Bootstrap{Version: "v1", ControlURL: srv.URL, CA: caPEM, GrantPublicKey: "test-grant", Release: release}
 	opts := Options{Server: srv.URL, PairID: "pair-test", Name: "test-mac", StateDir: state, HTTPClient: srv.Client(), ApprovalTimeout: time.Second}
+	opts.ReleaseSHA256 = strings.Repeat("0", 64)
+	if _, err := Connect(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "SHA256") || claimCalls != 0 {
+		t.Fatal("installer mismatch reached enrollment")
+	}
+	envelope, _ := release.CanonicalJSON()
+	digest := sha256.Sum256(envelope)
+	opts.ReleaseSHA256 = hex.EncodeToString(digest[:])
 	if _, e = Connect(context.Background(), opts); e == nil {
 		t.Fatal("lost enrollment response appeared successful")
 	}
@@ -417,5 +434,71 @@ func TestConnectRecoversCommittedEnrollmentAndNeverAllocatesVM(t *testing.T) {
 	preserved, err := client.Load(filepath.Join(state, "node.json"))
 	if err != nil || preserved.NodeID != "node-test" {
 		t.Fatal("existing NodeID was overwritten")
+	}
+}
+
+func linuxFixture(t *testing.T, origin, arch string) (*Release, func() SignedRelease) {
+	t.Helper()
+	_, r := signedFixture(t, origin)
+	r.OS, r.Arch, r.Environment.Arch = "linux", arch, arch
+	r.Environment.Image = origin + "/downloads/rootfs-linux-" + arch + ".ext4"
+	r.Environment.Kernel = LinuxKernelURL(r.Environment.Image, arch)
+	r.Environment.KernelSHA256 = r.Environment.ImageSHA256
+	r.Artifacts[4].URL = r.Environment.Image
+	r.Artifacts[1] = Artifact{Name: "kernel", URL: r.Environment.Kernel, SHA256: r.Environment.KernelSHA256, Size: 4, Format: "file"}
+	pub, key, _ := ed25519.GenerateKey(rand.Reader)
+	sign := func() SignedRelease {
+		raw, _ := json.Marshal(r)
+		return SignedRelease{Payload: base64.StdEncoding.EncodeToString(raw), Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(key, raw)), PublicKey: base64.StdEncoding.EncodeToString(pub)}
+	}
+	return &r, sign
+}
+
+func TestLinuxReleasesMatchHostAndService(t *testing.T) {
+	for _, arch := range []string{"amd64", "arm64"} {
+		t.Run(arch, func(t *testing.T) {
+			r, sign := linuxFixture(t, "https://example.test", arch)
+			if _, err := hostRelease(sign(), "linux", arch); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := hostRelease(sign(), "darwin", "arm64"); err == nil {
+				t.Fatal("wrong host")
+			}
+			r.Environment.KernelSHA256 = strings.Repeat("a", 64)
+			if _, err := DecodeRelease(sign()); err == nil {
+				t.Fatal("accepted mismatched kernel")
+			}
+			r.Artifacts[1].Name = "lima"
+			if _, err := DecodeRelease(sign()); err == nil {
+				t.Fatal("accepted Lima on Linux")
+			}
+			home, _ := os.UserHomeDir()
+			state := filepath.Join(home, "test %i $HOME")
+			dir := filepath.Join(state, "releases", "test-v1")
+			args := targetArguments(state, dir, "linux", arch)
+			inst := Installation{Version: "test-v1", NodeID: "node-test", ReleaseDir: dir, Program: args[0], ServiceLabel: "sh.hybridbox.node-test", ServicePath: linuxUnitPath(home, "sh.hybridbox.node-test"), Arguments: args}
+			data, err := serviceUnit(inst, state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			unit := string(data)
+			if !strings.Contains(unit, "--host-helper") || !strings.Contains(unit, "linux-"+arch) || !strings.Contains(unit, "ExecStart=:") || !strings.Contains(unit, "%%i $HOME") || strings.Contains(unit, "lima") || strings.Contains(unit, "launch") {
+				t.Fatal(unit)
+			}
+			for _, path := range []string{state + "\\", state + "\\dir", state + " ", state + "\t", " " + state} {
+				if _, err := serviceUnit(inst, path); err == nil {
+					t.Fatalf("accepted working directory %q", path)
+				}
+				bad := inst
+				bad.Arguments = append(inst.Arguments, path)
+				if _, err := serviceUnit(bad, state); err == nil {
+					t.Fatalf("accepted service argument %q", path)
+				}
+			}
+			inst.Arguments = append(inst.Arguments, "\nExecStart=bad")
+			if _, err := serviceUnit(inst, state); err == nil {
+				t.Fatal("accepted service directive injection")
+			}
+		})
 	}
 }

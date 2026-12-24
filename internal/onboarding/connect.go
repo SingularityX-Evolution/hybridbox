@@ -3,6 +3,7 @@ package onboarding
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,7 @@ import (
 
 type Options struct {
 	Server, PairID, Name, StateDir string
+	ReleaseSHA256                  string
 	LocalLimits                    protocol.NodeLimits
 	Foreground                     bool
 	ApprovalTimeout                time.Duration
@@ -43,8 +45,8 @@ func progress(w io.Writer, format string, args ...any) {
 	}
 }
 func normalizeOptions(o Options) (Options, error) {
-	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
-		return o, errors.New("automatic node installation currently supports macOS Apple Silicon only")
+	if !SupportedTarget(runtime.GOOS, runtime.GOARCH) {
+		return o, errors.New("node installation requires macOS arm64 or Linux amd64/arm64")
 	}
 	if o.StateDir == "" {
 		var e error
@@ -59,7 +61,7 @@ func normalizeOptions(o Options) (Options, error) {
 	}
 	o.StateDir = dir
 	// Runtime Lima names and control sockets must fit macOS sockaddr_un.
-	if len(filepath.Join(dir, "runtime", "mac", "lima")) > 60 {
+	if runtime.GOOS == "darwin" && len(filepath.Join(dir, "runtime", "mac", "lima")) > 60 {
 		return o, errors.New("node state path is too long for Lima sockets; choose a shorter --state directory")
 	}
 	if o.ApprovalTimeout == 0 {
@@ -82,7 +84,7 @@ func normalizeOptions(o Options) (Options, error) {
 func Hostname() string {
 	h, e := os.Hostname()
 	if e != nil || h == "" {
-		return "mac-node"
+		return runtime.GOOS + "-node"
 	}
 	if len(h) > 200 {
 		return h[:200]
@@ -101,7 +103,11 @@ func NodeName(h string) string {
 	}
 	name := strings.Trim(out.String(), "-")
 	if name == "" || name[0] < 'a' || name[0] > 'z' {
-		name = "mac-" + name
+		if runtime.GOOS == "linux" {
+			name = "linux-" + name
+		} else {
+			name = "mac-" + name
+		}
 	}
 	if len(name) > 48 {
 		name = name[:48]
@@ -143,7 +149,13 @@ func Connect(ctx context.Context, o Options) (Result, error) {
 		}
 		progress(o.Progress, "正在检查发布包与服务器身份…")
 		requestCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		_, err = FetchJSON(requestCtx, o.HTTPClient, "GET", server+BootstrapPath, nil, &bootstrap)
+		// Old Mac-only gateways reject every query. Their primary release
+		// remains the default for Darwin. Linux always selects an explicit target.
+		endpoint := server + BootstrapPath
+		if runtime.GOOS == "linux" || o.ReleaseSHA256 != "" {
+			endpoint += "?os=" + runtime.GOOS + "&arch=" + runtime.GOARCH
+		}
+		_, err = FetchJSON(requestCtx, o.HTTPClient, "GET", endpoint, nil, &bootstrap)
 		cancel()
 		if err != nil {
 			return result, err
@@ -154,7 +166,17 @@ func Connect(ctx context.Context, o Options) (Result, error) {
 		if _, err = HTTPSOrigin(bootstrap.ControlURL); err != nil {
 			return result, errors.New("invalid device control endpoint")
 		}
-		release, err := DecodeRelease(bootstrap.Release)
+		if selected, ok := bootstrap.Releases[runtime.GOOS+"/"+runtime.GOARCH]; ok {
+			bootstrap.Release = selected
+		}
+		bootstrap.Releases, bootstrap.SupportedTargets = nil, nil
+		if o.ReleaseSHA256 != "" {
+			envelope, err := bootstrap.Release.CanonicalJSON()
+			if err != nil || fmt.Sprintf("%x", sha256.Sum256(envelope)) != o.ReleaseSHA256 {
+				return result, errors.New("bootstrap does not match the installer release SHA256; fetch the current installer")
+			}
+		}
+		release, err := hostRelease(bootstrap.Release, runtime.GOOS, runtime.GOARCH)
 		if err != nil {
 			return result, err
 		}
@@ -201,7 +223,7 @@ func Connect(ctx context.Context, o Options) (Result, error) {
 		}
 		progress(o.Progress, "恢复已有节点接入记录，不覆盖设备身份。")
 	}
-	release, e := DecodeRelease(bootstrap.Release)
+	release, e := hostRelease(bootstrap.Release, runtime.GOOS, runtime.GOARCH)
 	if e != nil {
 		return result, e
 	}
@@ -215,7 +237,7 @@ func Connect(ctx context.Context, o Options) (Result, error) {
 		if err != nil {
 			return result, err
 		}
-		claim := protocol.EnrollmentClaimRequest{AttemptID: attempt.AttemptID, Name: attempt.Name, OS: "darwin", Arch: "arm64", Hostname: attempt.Hostname, CSR: attempt.CSR}
+		claim := protocol.EnrollmentClaimRequest{AttemptID: attempt.AttemptID, Name: attempt.Name, OS: release.OS, Arch: release.Arch, Hostname: attempt.Hostname, CSR: attempt.CSR}
 		var challenge protocol.EnrollmentChallenge
 		requestCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		_, err = FetchJSON(requestCtx, o.HTTPClient, "POST", attempt.Server+PairPath+attempt.SessionID+"/claims", claim, &challenge)
@@ -226,7 +248,7 @@ func Connect(ctx context.Context, o Options) (Result, error) {
 		if challenge.SessionID != attempt.SessionID || challenge.AttemptID != attempt.AttemptID || challenge.Challenge == "" {
 			return result, errors.New("enrollment challenge does not match this attempt")
 		}
-		progress(o.Progress, "请在控制台确认这台 Mac：%s\n核对码：%s\n设备指纹：%s", attempt.Name, challenge.VerificationCode, challenge.Fingerprint)
+		progress(o.Progress, "请在控制台确认这台计算节点：%s\n核对码：%s\n设备指纹：%s", attempt.Name, challenge.VerificationCode, challenge.Fingerprint)
 		progress(o.Progress, "本机硬上限：%d vCPU / %d MiB / %d 台 VM；磁盘预算 %d GiB，至少保留 %d GiB。", o.LocalLimits.MaxVCPU, o.LocalLimits.MaxMemoryMiB, o.LocalLimits.MaxVMs, o.LocalLimits.MaxDiskGiB, o.LocalLimits.MinFreeDiskGiB)
 		exchange := protocol.EnrollmentExchangeRequest{AttemptID: attempt.AttemptID, Challenge: challenge.Challenge, Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(key, protocol.EnrollmentProof(attempt.SessionID, attempt.AttemptID, challenge.Challenge)))}
 		approvalCtx, cancel := context.WithTimeout(ctx, o.ApprovalTimeout)
@@ -370,9 +392,26 @@ func install(ctx context.Context, o Options, a Attempt, r Release, nodeID string
 	if e := privateDir(dir); e != nil {
 		return inst, e
 	}
+	files := artifactFiles(r.OS, r.Arch)
 	var required int64
 	for _, item := range r.Artifacts {
-		if !matchesFile(filepath.Join(dir, artifactFiles[item.Name]), item) {
+		if r.OS == "linux" && (item.Name == "image" || item.Name == "kernel") {
+			// The privileged helper accepts only root-owned files under image_dir.
+			// Never write or elevate privileges to replace those files here.
+			if _, err := os.Lstat(linuxHostFile(item.Name)); errors.Is(err, os.ErrNotExist) {
+				if _, err := os.Lstat(linuxHelperPath); errors.Is(err, os.ErrNotExist) {
+					// Transport and device approval work without a privileged runtime.
+					// The Agent reports the unavailable helper as blocked, never ready.
+					progress(o.Progress, "缺少 Linux 宿主工具和 %s，节点仅可接入和探测。请管理员按签名清单预置文件后重新检查。", linuxHostFile(item.Name))
+					continue
+				}
+			}
+			if !matchesFile(linuxHostFile(item.Name), item) {
+				return inst, fmt.Errorf("ask the host administrator to stage the signed %s at %s with its matching SHA256, then resume node connect", item.Name, linuxHostFile(item.Name))
+			}
+			continue
+		}
+		if !matchesFile(filepath.Join(dir, files[item.Name]), item) {
 			required += item.Size
 		}
 		if item.Name == "lima" {
@@ -385,8 +424,11 @@ func install(ctx context.Context, o Options, a Attempt, r Release, nodeID string
 		return inst, e
 	}
 	for _, item := range r.Artifacts {
+		if r.OS == "linux" && (item.Name == "image" || item.Name == "kernel") {
+			continue
+		}
 		progress(o.Progress, "准备组件：%s", item.Name)
-		if e := download(ctx, o.HTTPClient, item, filepath.Join(dir, artifactFiles[item.Name]), limits.MinFreeDiskGiB); e != nil {
+		if e := download(ctx, o.HTTPClient, item, filepath.Join(dir, files[item.Name]), limits.MinFreeDiskGiB); e != nil {
 			return inst, e
 		}
 		if item.Name == "lima" {
@@ -395,7 +437,7 @@ func install(ctx context.Context, o Options, a Attempt, r Release, nodeID string
 				if e = checkSpace(dir, item.UnpackedSize, limits.MinFreeDiskGiB); e != nil {
 					return inst, e
 				}
-				if e = extractLima(filepath.Join(dir, artifactFiles[item.Name]), limaDir, item.UnpackedSize); e != nil {
+				if e = extractLima(filepath.Join(dir, files[item.Name]), limaDir, item.UnpackedSize); e != nil {
 					return inst, e
 				}
 			} else if e != nil {
@@ -408,9 +450,13 @@ func install(ctx context.Context, o Options, a Attempt, r Release, nodeID string
 			}
 		}
 	}
-	report("verify", "running", "正在验证 Lima、宿主隔离和本地配置")
-	if e := VerifyRuntime(ctx, filepath.Join(dir, "lima", "bin", "limactl")); e != nil {
-		return inst, e
+	if r.OS == "darwin" {
+		report("verify", "running", "正在验证 Lima、宿主隔离和本地配置")
+		if e := VerifyRuntime(ctx, filepath.Join(dir, "lima", "bin", "limactl")); e != nil {
+			return inst, e
+		}
+	} else {
+		report("verify", "running", "正在验证 Linux 组件与本地配置，KVM 和宿主隔离由 Agent 探测")
 	}
 	egressPolicy, e := installationEgressPolicy(a, r)
 	if e != nil {
@@ -420,8 +466,16 @@ func install(ctx context.Context, o Options, a Attempt, r Release, nodeID string
 		return inst, e
 	}
 	environment := r.Environment
-	environment.Image = filepath.Join(dir, artifactFiles["image"])
-	for name, v := range map[string]any{"environments.json": []protocol.Environment{environment}, "source-environments.json": []protocol.Environment{r.Environment}, "limits.json": limits, "relay.json": json.RawMessage(r.RelayRegion)} {
+	source := r.Environment
+	environment.Image = filepath.Join(dir, files["image"])
+	if r.OS == "linux" {
+		environment.Image = linuxHostFile("image")
+		environment.Kernel = linuxHostFile("kernel")
+		// The Agent currently substitutes the image URL only. Pin both
+		// catalogs to the same administrator-owned kernel.
+		source.Kernel = environment.Kernel
+	}
+	for name, v := range map[string]any{"environments.json": []protocol.Environment{environment}, "source-environments.json": []protocol.Environment{source}, "limits.json": limits, "relay.json": json.RawMessage(r.RelayRegion)} {
 		if e := savePrivate(filepath.Join(o.StateDir, name), v); e != nil {
 			return inst, e
 		}
@@ -440,6 +494,9 @@ func install(ctx context.Context, o Options, a Attempt, r Release, nodeID string
 	}
 	label := "sh.hybridbox." + nodeID
 	inst = Installation{Version: r.Version, Server: a.Server, NodeID: nodeID, ReleaseDir: dir, Program: program, Arguments: args, ServiceLabel: label, ServicePath: filepath.Join(h, "Library", "LaunchAgents", label+".plist"), Limits: limits}
+	if r.OS == "linux" {
+		inst.ServicePath = linuxUnitPath(h, label)
+	}
 	if e = savePrivate(filepath.Join(o.StateDir, "installation.json"), inst); e != nil {
 		return inst, e
 	}
@@ -448,6 +505,16 @@ func install(ctx context.Context, o Options, a Attempt, r Release, nodeID string
 }
 
 func agentArguments(state, dir string) []string {
+	return targetArguments(state, dir, runtime.GOOS, runtime.GOARCH)
+}
+func targetArguments(state, dir, platform, arch string) []string {
+	files := artifactFiles(platform, arch)
 	program := filepath.Join(dir, "hbx")
-	return []string{program, "agent", "--config", filepath.Join(state, "node.json"), "--helper", filepath.Join(dir, artifactFiles["guest-helper"]), "--juicefs", filepath.Join(dir, artifactFiles["juicefs"]), "--runtime-state", filepath.Join(state, "runtime"), "--secrets", filepath.Join(state, "secrets"), "--environments", filepath.Join(state, "environments.json"), "--source-environments", filepath.Join(state, "source-environments.json"), "--lima", filepath.Join(dir, "lima", "bin", "limactl"), "--relay-json", filepath.Join(state, "relay.json"), "--limits-file", filepath.Join(state, "limits.json"), "--egress-policy", filepath.Join(state, "egress-policy.json"), "--poll", "5s"}
+	args := []string{program, "agent", "--config", filepath.Join(state, "node.json"), "--helper", filepath.Join(dir, files["guest-helper"]), "--juicefs", filepath.Join(dir, files["juicefs"]), "--runtime-state", filepath.Join(state, "runtime"), "--secrets", filepath.Join(state, "secrets"), "--environments", filepath.Join(state, "environments.json"), "--source-environments", filepath.Join(state, "source-environments.json")}
+	if platform == "darwin" {
+		args = append(args, "--lima", filepath.Join(dir, "lima", "bin", "limactl"))
+	} else {
+		args = append(args, "--host-helper", linuxHelperPath)
+	}
+	return append(args, "--relay-json", filepath.Join(state, "relay.json"), "--limits-file", filepath.Join(state, "limits.json"), "--egress-policy", filepath.Join(state, "egress-policy.json"), "--poll", "5s")
 }

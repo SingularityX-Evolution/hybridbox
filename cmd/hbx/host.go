@@ -12,7 +12,7 @@ hbx metering adjust --metric KIND --delta INT64 [--idempotency-key KEY] [--subje
 
 const nodeHelp = `  node enrollment create    Issue a single-use enrollment token
   node join                 Exchange a token from stdin for a device identity
-  node connect              Pair a Mac node with --server and --pair
+  node connect              Pair a Mac or Linux node with --server and --token (--pair also accepted)
   node status|doctor        Inspect the installed node and prerequisites
   node service install|start|stop
   node warm-pool status     Inspect warm pool capacity

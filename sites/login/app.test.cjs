@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {safeNext, loginNotice} = require('./app.js');
+const {safeNext, loginNotice, resolveProviderName} = require('./app.js');
 
 test('login retains console deep links and encoded query ordering', () => {
   for (const next of ['/console', '/console/', '/console/index.html', '/console/?instance=sbx-123&tab=files', '/console?view=nodes', '/console/?filter=a%26b', '/console/?filter=hello%20world']) assert.equal(safeNext(next), next);
@@ -13,5 +13,15 @@ test('login feedback uses bounded messages and does not render provider text', (
   assert.equal(loginNotice(new URLSearchParams('error=expired')).error, true);
   assert.equal(loginNotice(new URLSearchParams('reason=signed-out')).message, '你已退出当前工作空间。');
   assert.match(loginNotice(new URLSearchParams('reason=expired')).message, /返回/);
+  assert.doesNotMatch(loginNotice(new URLSearchParams('error=failed')).message, /企业/);
+  assert.doesNotMatch(loginNotice(new URLSearchParams('error=denied')).message, /管理员/);
   for (const value of ['<script>alert(1)</script>', '__proto__', 'constructor', 'unknown']) assert.equal(loginNotice(new URLSearchParams({error: value})), null);
+});
+test('login provider label defaults to GitHub and validates server provider_name', () => {
+  assert.equal(resolveProviderName(null), 'GitHub');
+  assert.equal(resolveProviderName({}), 'GitHub');
+  assert.equal(resolveProviderName({provider_name: 'GitLab'}), 'GitLab');
+  assert.equal(resolveProviderName({provider_name: '  Google Workspace  '}), 'Google Workspace');
+  assert.equal(resolveProviderName({provider_name: '<script>'}), 'GitHub');
+  assert.equal(resolveProviderName({provider_name: 'a'.repeat(50)}), 'GitHub');
 });

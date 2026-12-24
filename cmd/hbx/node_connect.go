@@ -17,9 +17,11 @@ func (a *app) nodeConnect(ctx context.Context, args []string) error {
 	defaults := protocol.DefaultNodeLimits()
 	server := fs.String("server", "", "public HTTPS console origin")
 	pair := fs.String("pair", "", "non-secret pairing ID from Add Node")
+	token := fs.String("token", "", "pairing ID from Add Node (alias for --pair)")
+	releaseSHA := fs.String("release-sha256", "", "expected SHA256 of the installer release envelope on first enrollment")
 	state := fs.String("state", "", "dedicated node state directory (default ~/.sbx-node)")
 	name := fs.String("name", "", "node name, defaults to normalized hostname")
-	foreground := fs.Bool("foreground", false, "explicitly run Agent in foreground instead of launchd")
+	foreground := fs.Bool("foreground", false, "run Agent in foreground instead of the user service")
 	timeout := fs.Duration("approval-timeout", 15*time.Minute, "maximum time to wait for administrator approval")
 	cpu := fs.Int("max-vcpu", defaults.MaxVCPU, "local hard maximum allocated vCPU")
 	mem := fs.Int("max-memory-mib", defaults.MaxMemoryMiB, "local hard maximum allocated memory")
@@ -32,10 +34,16 @@ func (a *app) nodeConnect(ctx context.Context, args []string) error {
 	if fs.NArg() != 0 {
 		return errors.New("unexpected node connect argument")
 	}
+	if *token != "" {
+		if *pair != "" {
+			return errors.New("specify only one of --token and --pair")
+		}
+		*pair = *token
+	}
 	if *timeout < time.Second || *timeout > time.Hour {
 		return errors.New("approval timeout must be between one second and one hour")
 	}
-	result, e := onboarding.Connect(ctx, onboarding.Options{Server: *server, PairID: *pair, Name: *name, StateDir: *state, Foreground: *foreground, ApprovalTimeout: *timeout, Progress: a.errout, LocalLimits: protocol.NodeLimits{MaxVCPU: *cpu, MaxMemoryMiB: *mem, MaxDiskGiB: *disk, MinFreeDiskGiB: *reserve, MaxVMs: *count}})
+	result, e := onboarding.Connect(ctx, onboarding.Options{Server: *server, PairID: *pair, ReleaseSHA256: *releaseSHA, Name: *name, StateDir: *state, Foreground: *foreground, ApprovalTimeout: *timeout, Progress: a.errout, LocalLimits: protocol.NodeLimits{MaxVCPU: *cpu, MaxMemoryMiB: *mem, MaxDiskGiB: *disk, MinFreeDiskGiB: *reserve, MaxVMs: *count}})
 	if e != nil {
 		return e
 	}

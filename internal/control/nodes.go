@@ -87,6 +87,7 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 		if err := s.addWorkloadCommands(&out, byID, objects); err != nil {
 			return err
 		}
+		bindAgentKernels(*a.node, &out)
 		write(w, 200, out)
 		return nil
 	}
@@ -268,6 +269,7 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 	if e != nil {
 		return e
 	}
+	bindAgentKernels(*a.node, &out)
 	write(w, 200, out)
 	return nil
 }

@@ -26,7 +26,19 @@ import (
 
 const maxReleaseBytes int64 = 8 << 30
 
-var artifactFiles = map[string]string{"hbx": "hbx", "lima": "lima.tar.gz", "guest-helper": "sbx-guest-helper-linux-arm64", "juicefs": "juicefs-1.3.1-linux-arm64.tar.gz", "image": "image.img"}
+func SupportedTarget(platform, arch string) bool {
+	return platform == "darwin" && arch == "arm64" || platform == "linux" && (arch == "amd64" || arch == "arm64")
+}
+
+func artifactFiles(platform, arch string) map[string]string {
+	files := map[string]string{"hbx": "hbx", "guest-helper": "sbx-guest-helper-linux-" + arch, "juicefs": "juicefs-1.3.1-linux-" + arch + ".tar.gz", "image": "image.img"}
+	if platform == "darwin" {
+		files["lima"] = "lima.tar.gz"
+	} else {
+		files["kernel"] = "vmlinux"
+	}
+	return files
+}
 
 func HTTPSOrigin(raw string) (string, error) {
 	u, e := url.Parse(raw)
@@ -37,7 +49,7 @@ func HTTPSOrigin(raw string) (string, error) {
 }
 func validDownloadURL(raw string) bool {
 	u, e := url.Parse(raw)
-	return e == nil && u.Scheme == "https" && u.Host != "" && u.User == nil && u.Fragment == ""
+	return e == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil && u.Fragment == "" && !strings.ContainsAny(raw, " \\#")
 }
 func PublicClient() *http.Client {
 	return &http.Client{Timeout: 15 * time.Minute, CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -47,7 +59,16 @@ func PublicClient() *http.Client {
 		return nil
 	}}
 }
-func DecodeRelease(en SignedRelease) (Release, error) {
+
+// CanonicalJSON produces the exact compact, sorted-key envelope pinned by
+// the generated installer, independently of JSON field order on the wire.
+func (en SignedRelease) CanonicalJSON() ([]byte, error) {
+	return json.Marshal(map[string]string{"payload": en.Payload, "public_key": en.PublicKey, "signature": en.Signature})
+}
+
+// VerifyManifest checks the signed download list without assuming the gateway
+// installs components locally. DecodeRelease additionally enforces host policy.
+func VerifyManifest(en SignedRelease) (Release, error) {
 	var r Release
 	pub, e := base64.StdEncoding.DecodeString(en.PublicKey)
 	if e != nil || len(pub) != ed25519.PublicKeySize {
@@ -64,13 +85,14 @@ func DecodeRelease(en SignedRelease) (Release, error) {
 	if e = strictJSON(raw, &r); e != nil {
 		return r, errors.New("invalid release manifest")
 	}
-	if !protocol.ValidID(r.Version) || r.OS != "darwin" || r.Arch != "arm64" || len(r.Artifacts) != len(artifactFiles) {
-		return r, errors.New("release must target macOS Apple Silicon with the full component set")
+	if !protocol.ValidID(r.Version) || !SupportedTarget(r.OS, r.Arch) || len(r.Artifacts) == 0 || len(r.Artifacts) > 16 {
+		return r, errors.New("invalid release version, target or component count")
 	}
+	files := artifactFiles(r.OS, r.Arch)
 	seen := map[string]bool{}
 	var total int64
 	for _, a := range r.Artifacts {
-		if _, ok := artifactFiles[a.Name]; !ok || seen[a.Name] {
+		if _, ok := files[a.Name]; !ok || seen[a.Name] {
 			return r, errors.New("release contains unknown or duplicate component")
 		}
 		seen[a.Name] = true
@@ -86,12 +108,31 @@ func DecodeRelease(en SignedRelease) (Release, error) {
 			return r, errors.New("invalid component format")
 		}
 		total += a.Size + a.UnpackedSize
+		if total > maxReleaseBytes {
+			return r, errors.New("release exceeds the component budget")
+		}
+	}
+	return r, nil
+}
+
+func DecodeRelease(en SignedRelease) (Release, error) {
+	r, e := VerifyManifest(en)
+	if e != nil {
+		return r, e
+	}
+	if len(r.Artifacts) != len(artifactFiles(r.OS, r.Arch)) {
+		return r, errors.New("release requires the full platform component set")
+	}
+	for _, a := range r.Artifacts {
+		if a.Name == "kernel" && (r.Environment.Kernel != a.URL || r.Environment.KernelSHA256 != a.SHA256) {
+			return r, errors.New("environment kernel must match the signed kernel component")
+		}
 		if a.Name == "image" && (r.Environment.Image != a.URL || r.Environment.ImageSHA256 != a.SHA256) {
 			return r, errors.New("environment image must match the signed image component")
 		}
 	}
-	if total > maxReleaseBytes || !protocol.ValidID(r.Environment.ID) || r.Environment.Arch != "arm64" || r.Environment.Kernel != "" || r.Environment.HelperPath != "" {
-		return r, errors.New("invalid Mac release environment")
+	if !protocol.ValidID(r.Environment.ID) || r.Environment.Arch != r.Arch || r.OS == "darwin" && (r.Environment.Kernel != "" || r.Environment.KernelSHA256 != "") || r.Environment.HelperPath != "" {
+		return r, errors.New("invalid release environment")
 	}
 	var relay struct {
 		RegionID int               `json:"RegionID"`
@@ -377,4 +418,38 @@ func extractLima(archive, dest string, limit int64) error {
 		return e
 	}
 	return os.Rename(tmp, dest)
+}
+
+func hostRelease(en SignedRelease, platform, arch string) (Release, error) {
+	r, err := DecodeRelease(en)
+	if err != nil {
+		return r, err
+	}
+	if r.OS != platform || r.Arch != arch {
+		return r, errors.New("signed release does not match this host")
+	}
+	if platform == "linux" && (LinuxKernelURL(r.Environment.Image, arch) == "" || LinuxKernelURL(r.Environment.Image, arch) != r.Environment.Kernel) {
+		return r, errors.New("invalid Linux rootfs and kernel release URLs")
+	}
+	return r, nil
+}
+
+const LinuxKernelPath = "/var/lib/hybridbox/images/vmlinux"
+
+func linuxHostFile(name string) string {
+	if name == "kernel" {
+		return LinuxKernelPath
+	}
+	return "/var/lib/hybridbox/images/rootfs.ext4"
+}
+
+// LinuxKernelURL is the public sibling of the signed rootfs. It never uses
+// a private filename from an arbitrary node report.
+func LinuxKernelURL(image, arch string) string {
+	u, err := url.Parse(image)
+	if err != nil || !SupportedTarget("linux", arch) || !validDownloadURL(image) || u.RawQuery != "" || u.ForceQuery || u.EscapedPath() != "/downloads/rootfs-linux-"+arch+".ext4" {
+		return ""
+	}
+	u.Path = "/downloads/vmlinux-linux-" + arch
+	return u.String()
 }

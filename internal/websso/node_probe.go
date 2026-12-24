@@ -64,7 +64,7 @@ func (s *Server) privateNodeProbe(w http.ResponseWriter, r *http.Request, v *ses
 	return true
 }
 
-func (s *Server) onboardingPost(ctx context.Context, token, path string, body, result any) error {
+func (s *Server) onboardingPost(ctx context.Context, token, project, path string, body, result any) error {
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return err
@@ -74,6 +74,7 @@ func (s *Server) onboardingPost(ctx context.Context, token, path string, body, r
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-HBX-Project", project)
 	req.Header.Set("Content-Type", "application/json")
 	res, err := s.controlClient.Do(req)
 	if err != nil {
@@ -100,7 +101,7 @@ func (s *Server) probeNode(ctx context.Context, token string, identity Identity,
 	defer peer.Close()
 	nonce := protocol.NewID("probe")
 	var connection protocol.Connection
-	if err := s.onboardingPost(ctx, token, "/v1/nodes/"+nodeID+"/probe-grants", protocol.NodeProbeRequest{SourcePeerKey: peer.PeerKey(), Nonce: nonce}, &connection); err != nil {
+	if err := s.onboardingPost(ctx, token, identity.Project, "/v1/nodes/"+nodeID+"/probe-grants", protocol.NodeProbeRequest{SourcePeerKey: peer.PeerKey(), Nonce: nonce}, &connection); err != nil {
 		return err
 	}
 	var grant protocol.Grant
@@ -115,5 +116,5 @@ func (s *Server) probeNode(ctx context.Context, token string, identity Identity,
 	if err != nil || result.Nonce != nonce || result.Version != protocol.Version || result.Error != "" {
 		return errors.New("node probe challenge mismatch")
 	}
-	return s.onboardingPost(probeCtx, token, "/v1/nodes/"+nodeID+"/probe-results", protocol.NodeProbeResultRequest{GrantID: grant.ID, Nonce: nonce}, nil)
+	return s.onboardingPost(probeCtx, token, identity.Project, "/v1/nodes/"+nodeID+"/probe-results", protocol.NodeProbeResultRequest{GrantID: grant.ID, Nonce: nonce}, nil)
 }

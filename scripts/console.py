@@ -248,7 +248,10 @@ class Console:
                              'creation': self.creation_choice(lab, node)} for node in nodes]
             profiles = [{k: v for k, v in profile.items() if k != 'secret_ref'}
                         for profile in catalog['storage']]
-            env = load(lab.path / 'environment.json')
+            try:
+                env = load(lab.path / 'environment.json')
+            except FileNotFoundError:
+                env = {'id': 'ubuntu-24.04-default', 'arch': 'amd64'}
             result = {'nodes': safe_nodes, 'sandboxes': sandboxes,
                     'operations': sorted([o for o in operations if o['sandbox_id'] in owned],
                                          key=lambda o: o['created_at'], reverse=True),
@@ -306,7 +309,7 @@ class Console:
         if catalog is None:
             catalog = lab.cli('list') or []
         registry = ROOT / '.sbx/resource-roots.json'
-        roots = load(registry) if registry.exists() else [str(lab.path)]
+        roots = load(registry) if not getattr(self, 'isolated_project', False) and registry.exists() else []
         roots = {Path(root).resolve() for root in roots} | {lab.path.resolve()}
         homes = {home.resolve() for root in roots for home in root.glob('**/lima')}
         active_ids = {s['id'] for s in catalog if s.get('observed') not in ('stopped', 'deleted')}

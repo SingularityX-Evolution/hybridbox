@@ -347,6 +347,15 @@ class ServiceFixture(Fixture):
         self.assertEqual(caught.exception.code, code)
 
 class ServiceTest(ServiceFixture):
+    def test_snapshot_falls_back_only_when_environment_is_missing(self):
+        path = self.state / 'environment.json'
+        self.assertEqual(self.app.snapshot()['environment'], {'id': 'env-demo', 'arch': 'arm64'})
+        path.unlink()
+        self.assertEqual(self.app.snapshot()['environment'], {'id': 'ubuntu-24.04-default', 'arch': 'amd64'})
+        path.write_text('invalid')
+        with self.assertRaises(ValueError):
+            self.app.snapshot()
+
     def test_snapshot_keeps_existing_nodes_visible_while_new_node_awaits_capabilities(self):
         self.lab.nodes.append({'id': 'node-pending', 'name': 'new-mac',
                                'owner_kind': 'project', 'capabilities': None})

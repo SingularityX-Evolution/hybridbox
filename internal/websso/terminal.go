@@ -384,6 +384,7 @@ func (s *Server) openTerminal(ctx context.Context, token string, identity Identi
 		return nil, time.Time{}, errors.New("terminal grant unavailable")
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-HBX-Project", identity.Project)
 	req.Header.Set("Content-Type", "application/json")
 	response, err := s.controlClient.Do(req)
 	if err != nil {
@@ -431,6 +432,7 @@ func (s *Server) renewTerminalGrant(ctx context.Context, token string, grant pro
 		return renewed, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-HBX-Project", grant.Project)
 	req.Header.Set("Content-Type", "application/json")
 	res, err := s.controlClient.Do(req)
 	if err != nil {

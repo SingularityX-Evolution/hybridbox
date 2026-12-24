@@ -184,7 +184,7 @@ func TestPrivatePairingRequiresCurrentOwnerAndCSRF(t *testing.T) {
 			t.Error("did not use current session token")
 		}
 		if r.URL.Path == "/v1/identity" {
-			respond(w, 200, Identity{"admin", role, "test-project"})
+			respond(w, 200, Identity{Subject: "admin", Role: role, Project: "test-project"})
 			return
 		}
 		mutations++
@@ -244,7 +244,7 @@ func TestNodeProbeRecordsOnlyVerifiedBoundChallenge(t *testing.T) {
 			control := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/v1/identity":
-					respond(w, 200, Identity{"admin", "owner", "test-project"})
+					respond(w, 200, Identity{Subject: "admin", Role: "owner", Project: "test-project"})
 				case "/v1/nodes/node-test/probe-grants":
 					var request protocol.NodeProbeRequest
 					if json.NewDecoder(r.Body).Decode(&request) != nil {
@@ -291,5 +291,124 @@ func TestNodeProbeRecordsOnlyVerifiedBoundChallenge(t *testing.T) {
 				t.Error("probe leaked peer")
 			}
 		})
+	}
+}
+
+func TestPersonalProjectPairingAndSharingUseLiveBinding(t *testing.T) {
+	f := setup(t)
+	prepareOnboarding(t, f.s)
+	control := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		sub := f.tokens[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")]
+		f.mu.Unlock()
+		project := "prj-" + sub
+		if r.URL.Path == "/v1/identity" {
+			respond(w, 200, Identity{Subject: sub, Role: "owner", Project: project})
+			return
+		}
+		if sub == "" || r.Header.Get("X-HBX-Project") != project {
+			t.Error("missing verified project")
+			w.WriteHeader(403)
+			return
+		}
+		if r.URL.Path == "/v1/enrollment-sessions" {
+			var req protocol.EnrollmentSessionRequest
+			if json.NewDecoder(r.Body).Decode(&req) != nil || req.Project != project {
+				t.Error("wrong project in creation request")
+			}
+		}
+		respond(w, 200, map[string]string{"project": project})
+	}))
+	defer control.Close()
+	f.s.cfg.ControlURL, f.s.controlClient = control.URL, control.Client()
+	for _, name := range []string{"alice", "bob"} {
+		c, csrf := f.login(name)
+		for _, path := range []string{"/api/members", "/api/enrollment-sessions/pair-id"} {
+			w := f.request("GET", path, c, map[string]string{"X-HBX-Project": "other"})
+			if w.Code != 200 || !strings.Contains(w.Body.String(), "prj-"+name) {
+				t.Fatal(w.Code, w.Body.String())
+			}
+		}
+		if w := onboardingRequest(f.s, "POST", "/api/enrollment-sessions", "{}", c, csrf); w.Code != 200 {
+			t.Fatal(w.Code)
+		}
+		if w := onboardingRequest(f.s, "POST", "/api/enrollment-sessions", `{"project":"foreign"}`, c, csrf); w.Code != 403 {
+			t.Fatal(w.Code)
+		}
+	}
+}
+
+func TestTargetedBootstrapAndDownloads(t *testing.T) {
+	f := setup(t)
+	boot := prepareOnboarding(t, f.s)
+	get := func(path string, want int) []byte {
+		t.Helper()
+		w := onboardingRequest(f.s, "GET", path, "", nil, "")
+		if w.Code != want {
+			t.Fatalf("%s status %d want %d: %s", path, w.Code, want, w.Body.String())
+		}
+		return w.Body.Bytes()
+	}
+	path := onboarding.BootstrapPath
+	get(path+"?os=darwin&arch=arm64", 200)
+	get(path+"?os=linux&arch=amd64", 404)
+	for _, q := range []string{"?os=linux", "?arch=arm64", "?os=linux&os=linux&arch=amd64", "?os=linux&arch=arm64&arch=arm64", "?os=linux&arch=arm64&x=1", "?os=linux&arch=arm64&", "?os=linux&arch=386", "?os=win&arch=amd64", "?os=%zz&arch=amd64", "?os=linux;arch=arm64"} {
+		get(path+q, 400)
+	}
+	get(path+"?os=darwin&arch=amd64", 404)
+	get("/downloads/release.json?os=linux&arch=amd64", 400)
+	get("/api/node-onboarding/sessions/pair-x/claims?os=linux&arch=amd64", 400)
+	pub, key, _ := ed25519.GenerateKey(rand.Reader)
+	sign := func(arch, name string, size int64) onboarding.SignedRelease {
+		sum := sha256.Sum256([]byte("test"))
+		release := onboarding.Release{Version: "test-v1", OS: "linux", Arch: arch, Artifacts: []onboarding.Artifact{{Name: "hbx", Size: size, Format: "file", URL: f.s.cfg.PublicOrigin + "/downloads/" + name, SHA256: hex.EncodeToString(sum[:])}}}
+		payload, _ := json.Marshal(release)
+		return onboarding.SignedRelease{Payload: base64.StdEncoding.EncodeToString(payload), Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(key, payload)), PublicKey: base64.StdEncoding.EncodeToString(pub)}
+	}
+	boot.Releases = map[string]onboarding.SignedRelease{"darwin/arm64": boot.Release}
+	boot.SupportedTargets = []string{"darwin/arm64", "linux/amd64", "linux/arm64"}
+	for _, arch := range []string{"amd64", "arm64"} {
+		name := "hbx-linux-" + arch
+		boot.Releases["linux/"+arch] = sign(arch, name, 4)
+		if err := os.WriteFile(filepath.Join(f.s.cfg.OnboardingReleaseDir, name), []byte("test"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	load := func() error {
+		data, _ := json.Marshal(boot)
+		if err := os.WriteFile(f.s.cfg.OnboardingBootstrapFile, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		f.s.onboarding, err = loadOnboarding(f.s.cfg)
+		return err
+	}
+	if err := load(); err != nil {
+		t.Fatal(err)
+	}
+	var full onboarding.Bootstrap
+	if json.Unmarshal(get(path, 200), &full) != nil || full.Release != boot.Release || len(full.Releases) != 3 || len(full.SupportedTargets) != 3 {
+		t.Fatal("incomplete bootstrap")
+	}
+	for target, en := range boot.Releases {
+		osName, arch, _ := strings.Cut(target, "/")
+		var selected onboarding.Bootstrap
+		if json.Unmarshal(get(path+"?arch="+arch+"&os="+osName, 200), &selected) != nil || selected.Release != en || selected.Releases != nil {
+			t.Fatal("wrong selected release")
+		}
+		suffix := osName + "-" + arch
+		get("/downloads/hbx-"+suffix, 200)
+		raw, _ := json.Marshal(map[string]string{"payload": en.Payload, "public_key": en.PublicKey, "signature": en.Signature})
+		if string(get("/downloads/release-"+suffix+".json", 200)) != string(raw) {
+			t.Fatal("installer pin drift")
+		}
+	}
+	broken := boot.Releases["linux/amd64"]
+	broken.Signature = boot.Release.Signature
+	for _, bad := range []onboarding.SignedRelease{broken, sign("arm64", "other", 4), sign("amd64", "hbx-darwin-arm64", 4), sign("amd64", "../secret", 4), sign("amd64", "install.sh", 4), sign("amd64", "other", 0), sign("amd64", "other", (8<<30)+1)} {
+		boot.Releases["linux/amd64"] = bad
+		if load() == nil {
+			t.Fatal("accepted invalid target")
+		}
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/onboarding"
@@ -24,7 +25,8 @@ import (
 // can never be addressed through a URL.
 type onboardingFiles struct {
 	bootstrap []byte
-	release   []byte
+	targets   map[string][]byte
+	manifests map[string][]byte
 	directory string
 	files     map[string]int64
 }
@@ -100,50 +102,100 @@ func loadOnboarding(c Config) (*onboardingFiles, error) {
 	if err != nil || len(grant) != ed25519.PublicKeySize {
 		return nil, errors.New("onboarding grant key is invalid")
 	}
-	payload, err := base64.StdEncoding.DecodeString(boot.Release.Payload)
-	if err != nil || len(payload) > 512<<10 {
-		return nil, errors.New("invalid onboarding release payload")
-	}
-	key, err := base64.StdEncoding.DecodeString(boot.Release.PublicKey)
-	if err != nil || len(key) != ed25519.PublicKeySize {
-		return nil, errors.New("invalid onboarding release key")
-	}
-	sig, err := base64.StdEncoding.DecodeString(boot.Release.Signature)
-	if err != nil || !ed25519.Verify(key, payload, sig) {
-		return nil, errors.New("onboarding release signature mismatch")
-	}
-	var release onboarding.Release
-	d = json.NewDecoder(bytes.NewReader(payload))
-	d.DisallowUnknownFields()
-	if d.Decode(&release) != nil || d.Decode(new(any)) != io.EOF || release.Version == "" || release.OS != "darwin" || release.Arch != "arm64" || len(release.Artifacts) == 0 || len(release.Artifacts) > 16 {
-		return nil, errors.New("onboarding requires a Mac ARM64 release")
-	}
-	out := &onboardingFiles{directory: dir, files: map[string]int64{"install.sh": 1 << 20}}
-	for _, artifact := range release.Artifacts {
-		u, err := url.Parse(artifact.URL)
-		if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || artifact.Size <= 0 {
-			return nil, errors.New("invalid onboarding artifact URL or size")
-		}
-		// Upstream image URLs may be pinned in the release; only this origin's
-		// exact /downloads/<basename> paths are served by this gateway.
-		if u.Scheme+"://"+u.Host != c.PublicOrigin {
-			continue
-		}
-		name := strings.TrimPrefix(u.Path, "/downloads/")
-		if !strings.HasPrefix(u.Path, "/downloads/") || !downloadName(name) || u.EscapedPath() != u.Path || name == "install.sh" || name == "release.json" {
-			return nil, errors.New("invalid onboarding download name")
-		}
-		if _, exists := out.files[name]; exists {
-			return nil, errors.New("duplicate onboarding download")
-		}
-		out.files[name] = artifact.Size
-	}
-	out.bootstrap, err = json.Marshal(boot)
+	primary, err := onboarding.VerifyManifest(boot.Release)
 	if err != nil {
 		return nil, err
 	}
-	out.release, err = json.Marshal(boot.Release)
+	target := primary.OS + "/" + primary.Arch
+	all := make(map[string]onboarding.SignedRelease, len(boot.Releases)+1)
+	for k, v := range boot.Releases {
+		all[k] = v
+	}
+	if other, ok := all[target]; ok && other != boot.Release {
+		return nil, errors.New("primary release conflicts with target entry")
+	}
+	all[target] = boot.Release
+	if len(boot.SupportedTargets) > 0 {
+		seen := map[string]bool{}
+		for _, k := range boot.SupportedTargets {
+			if _, ok := all[k]; !ok || seen[k] {
+				return nil, errors.New("invalid or repeated supported target")
+			}
+			seen[k] = true
+		}
+		if len(seen) != len(all) {
+			return nil, errors.New("incomplete supported targets")
+		}
+	}
+	out := &onboardingFiles{directory: dir, files: map[string]int64{"install.sh": 1 << 20}, targets: map[string][]byte{}, manifests: map[string][]byte{}}
+	for k, v := range all {
+		release := primary
+		if k != target {
+			release, err = onboarding.VerifyManifest(v)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if release.OS+"/"+release.Arch != k || len(v.Payload) > base64.StdEncoding.EncodedLen(512<<10) {
+			return nil, errors.New("invalid onboarding release payload or target")
+		}
+		if err := out.registerDownloads(c.PublicOrigin, release); err != nil {
+			return nil, err
+		}
+		// Selected responses retain the legacy shape, including strict JSON decoders.
+		selected := boot
+		selected.Release, selected.Releases, selected.SupportedTargets = v, nil, nil
+		out.targets[k], err = json.Marshal(selected)
+		if err != nil {
+			return nil, err
+		}
+		// Sorted envelope keys match the bytes pinned in the packaged installer.
+		data, err := v.CanonicalJSON()
+		if err != nil {
+			return nil, err
+		}
+		out.manifests["/downloads/release-"+release.OS+"-"+release.Arch+".json"] = data
+		if k == target {
+			out.manifests["/downloads/release.json"] = data
+		}
+	}
+	if len(boot.Releases) > 0 || len(boot.SupportedTargets) > 0 {
+		boot.Releases = all
+		if len(boot.SupportedTargets) == 0 {
+			for k := range all {
+				boot.SupportedTargets = append(boot.SupportedTargets, k)
+			}
+			slices.Sort(boot.SupportedTargets)
+		}
+	}
+	out.bootstrap, err = json.Marshal(boot)
+	if len(out.bootstrap) > 1<<20 {
+		return nil, errors.New("expanded bootstrap exceeds limit")
+	}
 	return out, err
+}
+
+func (out *onboardingFiles) registerDownloads(origin string, release onboarding.Release) error {
+	for _, artifact := range release.Artifacts {
+		u, err := url.Parse(artifact.URL)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.ForceQuery || strings.Contains(artifact.URL, "#") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || artifact.Size <= 0 {
+			return errors.New("invalid onboarding artifact URL or size")
+		}
+		// Upstream image URLs may be pinned in the release; only this origin's
+		// exact /downloads/<basename> paths are served by this gateway.
+		if u.Scheme+"://"+u.Host != origin {
+			continue
+		}
+		name := strings.TrimPrefix(u.Path, "/downloads/")
+		if !strings.HasPrefix(u.Path, "/downloads/") || !downloadName(name) || u.EscapedPath() != u.Path || name == "install.sh" || name == "release.json" || strings.HasPrefix(name, "release-") && strings.HasSuffix(name, ".json") {
+			return errors.New("invalid onboarding download name")
+		}
+		if _, exists := out.files[name]; exists {
+			return errors.New("duplicate onboarding download")
+		}
+		out.files[name] = artifact.Size
+	}
+	return nil
 }
 
 func downloadName(name string) bool {
@@ -155,7 +207,18 @@ func (s *Server) publicOnboarding(w http.ResponseWriter, r *http.Request) bool {
 	if !strings.HasPrefix(path, "/api/node-onboarding/") && !strings.HasPrefix(path, "/downloads/") {
 		return false
 	}
-	if r.URL.RawQuery != "" || r.URL.EscapedPath() != path {
+	var target string
+	if path == onboarding.BootstrapPath && r.URL.RawQuery != "" {
+		q, err := url.ParseQuery(r.URL.RawQuery)
+		platform, arch := q.Get("os"), q.Get("arch")
+		if err != nil || len(q) != 2 || strings.Count(r.URL.RawQuery, "&") != 1 || len(q["os"]) != 1 || len(q["arch"]) != 1 ||
+			(platform != "darwin" && platform != "linux") || (arch != "arm64" && arch != "amd64") {
+			fail(w, 400, "expected exactly one os and arch")
+			return true
+		}
+		target = platform + "/" + arch
+	}
+	if r.URL.ForceQuery || r.URL.RawQuery != "" && target == "" || r.URL.EscapedPath() != path {
 		fail(w, 400, "invalid onboarding path")
 		return true
 	}
@@ -168,11 +231,18 @@ func (s *Server) publicOnboarding(w http.ResponseWriter, r *http.Request) bool {
 			fail(w, 405, "GET required")
 			return true
 		}
-		if path == onboarding.BootstrapPath || path == "/downloads/release.json" {
-			body := s.onboarding.bootstrap
-			if path == "/downloads/release.json" {
-				body = s.onboarding.release
+		body := s.onboarding.manifests[path]
+		if path == onboarding.BootstrapPath {
+			body = s.onboarding.bootstrap
+			if target != "" {
+				body = s.onboarding.targets[target]
+				if body == nil {
+					fail(w, 404, "release target not configured")
+					return true
+				}
 			}
+		}
+		if body != nil {
 			w.Header().Set("Content-Type", "application/json")
 			if r.Method == http.MethodGet {
 				_, _ = w.Write(body)
@@ -191,7 +261,7 @@ func (s *Server) publicOnboarding(w http.ResponseWriter, r *http.Request) bool {
 		fail(w, 405, "POST required")
 		return true
 	}
-	s.proxyControlJSON(w, r, "/v1/enrollment-sessions/"+parts[0]+"/"+parts[1], "")
+	s.proxyControlJSON(w, r, "/v1/enrollment-sessions/"+parts[0]+"/"+parts[1], "", "")
 	return true
 }
 
@@ -252,11 +322,11 @@ func (s *Server) privateOnboarding(w http.ResponseWriter, r *http.Request, v *se
 		fail(w, 404, "enrollment endpoint not found")
 		return true
 	}
-	s.proxyControlJSON(w, r, "/v1/enrollment-sessions"+path, v.token)
+	s.proxyControlJSON(w, r, "/v1/enrollment-sessions"+path, v.token, identity.Project)
 	return true
 }
 
-func (s *Server) proxyControlJSON(w http.ResponseWriter, r *http.Request, path, token string) {
+func (s *Server) proxyControlJSON(w http.ResponseWriter, r *http.Request, path, token, project string) {
 	var body []byte
 	if r.Method != http.MethodGet {
 		var err error
@@ -264,6 +334,25 @@ func (s *Server) proxyControlJSON(w http.ResponseWriter, r *http.Request, path, 
 		if err != nil || len(body) > 64<<10 || !json.Valid(body) {
 			fail(w, 400, "bounded JSON body required")
 			return
+		}
+		if path == "/v1/enrollment-sessions" {
+			var create protocol.EnrollmentSessionRequest
+			d := json.NewDecoder(bytes.NewReader(body))
+			d.DisallowUnknownFields()
+			if d.Decode(&create) != nil {
+				fail(w, 400, "invalid pairing request")
+				return
+			}
+			if create.Project != "" && create.Project != project {
+				fail(w, 403, "wrong project")
+				return
+			}
+			create.Project = project
+			body, err = json.Marshal(create)
+			if err != nil {
+				fail(w, 400, "invalid pairing request")
+				return
+			}
 		}
 	}
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, s.cfg.ControlURL+path, bytes.NewReader(body))
@@ -274,6 +363,7 @@ func (s *Server) proxyControlJSON(w http.ResponseWriter, r *http.Request, path, 
 	req.Header.Set("Content-Type", "application/json")
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("X-HBX-Project", project)
 	}
 	res, err := s.controlClient.Do(req)
 	if err != nil {

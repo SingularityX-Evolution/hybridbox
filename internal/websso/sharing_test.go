@@ -23,7 +23,7 @@ func TestSharingRoutesForwardOnlyCurrentSessionIdentity(t *testing.T) {
 			t.Error("browser credentials crossed the sharing boundary")
 		}
 		if r.URL.Path == "/v1/identity" {
-			respond(w, 200, Identity{"alice", "operator", "test-project"})
+			respond(w, 200, Identity{Subject: "alice", Role: "operator", Project: "test-project"})
 			return
 		}
 		body, _ := io.ReadAll(r.Body)
@@ -84,7 +84,7 @@ func TestSharingRoutesRejectCSRFAndPreserveControlDenial(t *testing.T) {
 			t.Error("session token missing")
 		}
 		if r.URL.Path == "/v1/identity" {
-			respond(w, 200, Identity{"alice", "operator", "test-project"})
+			respond(w, 200, Identity{Subject: "alice", Role: "operator", Project: "test-project"})
 			return
 		}
 		respond(w, 403, map[string]string{"error": "sharing owner required"})
