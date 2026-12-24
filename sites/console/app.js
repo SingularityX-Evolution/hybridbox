@@ -1,7 +1,7 @@
 'use strict';
 
 const $ = (id) => document.getElementById(id);
-const app = {authEpoch: 0, authMode: 'local-demo', user: null, csrf: '', workspaces: [], hasWorkspacesFeature: false, canCreateTeam: false, workspaceMenuOpen: false, workspaceSwitching: false, workspaceTransitioning: false, workspaceTransitionSeq: 0, reconcilingSession: false, syncingIdentity: false, identityPendingSync: false, identityPendingSyncError: '', identityPendingRemoved: false, identityPendingOldProject: '', identityPendingPriorWorkspaces: [], teamSubmitting: false, quotas: null, metering: null, quotasStatus: 'idle', meteringStatus: 'idle', quotasError: '', meteringError: '', quotasStale: false, meteringStale: false, quotasUpdatedAt: null, meteringUpdatedAt: null, telemetryEnabled: false, telemetryRequest: 0, telemetryInFlight: {quotas: null, metering: null}, quotasUnsupported: false, meteringUnsupported: false, data: null, selected: null, tab: 'overview', view: 'sandboxes', loading: false, refreshSeq: 0, lastUpdated: null, authorized: false, connected: false, createSubmitting: false, busy: new Set(), mounts: new Map(), files: new Map(), fileBusy: new Map(), createRequest: null, sandboxSignature: null, terminal: null, terminalOpen: false, terminalRatio: 45, fileSelection: null, fileSignature: null, fileRequest: 0, limitsRequest: 0, limitsLoading: false, limitsSubmitting: false, limitsRevision: 0};
+const app = {authEpoch: 0, authMode: 'local-demo', user: null, csrf: '', workspaces: [], hasWorkspacesFeature: false, canCreateTeam: false, workspaceMenuOpen: false, workspaceSwitching: false, workspaceTransitioning: false, workspaceTransitionSeq: 0, reconcilingSession: false, syncingIdentity: false, identitySyncNeedsRecheck: false, identityPendingSync: false, identityPendingSyncError: '', identityPendingRemoved: false, identityPendingOldProject: '', identityPendingPriorWorkspaces: [], teamSubmitting: false, quotas: null, metering: null, quotasStatus: 'idle', meteringStatus: 'idle', quotasError: '', meteringError: '', quotasStale: false, meteringStale: false, quotasUpdatedAt: null, meteringUpdatedAt: null, telemetryEnabled: false, telemetryRequest: 0, telemetryInFlight: {quotas: null, metering: null}, quotasUnsupported: false, meteringUnsupported: false, data: null, selected: null, tab: 'overview', view: 'sandboxes', loading: false, refreshSeq: 0, lastUpdated: null, authorized: false, connected: false, createSubmitting: false, busy: new Set(), mounts: new Map(), files: new Map(), fileBusy: new Map(), createRequest: null, sandboxSignature: null, terminal: null, terminalOpen: false, terminalRatio: 45, fileSelection: null, fileSignature: null, fileRequest: 0, limitsRequest: 0, limitsLoading: false, limitsSubmitting: false, limitsRevision: 0};
 const roleLabels = {owner: '所有者', operator: '操作员', viewer: '只读成员'};
 const teamDialog = {slugEdited: false};
 const membersState = {loading: false, loaded: false, unsupported: false, busy: new Set(), items: [], error: '', feedback: '', confirmRemove: null, request: 0};
@@ -45,15 +45,24 @@ function isProjectScopedAPI(path, method = 'GET') {
   if (typeof path !== 'string' || !path.startsWith('/api/')) return false;
   const clean = path.split('?')[0];
   const verb = String(method || 'GET').toUpperCase();
-  if (clean === '/api/session' || clean === '/api/session/project' || clean === '/api/invites/accept') return false;
-  if (clean === '/api/workspaces' && verb === 'POST') return false;
+  if (verb === 'GET' && clean === '/api/session') return false;
+  if (verb === 'POST' && (clean === '/api/session/project' || clean === '/api/invites/accept' || clean === '/api/workspaces')) return false;
+  return true;
+}
+function createReconcileBudget(allow = true) {
+  return {used: !allow};
+}
+function consumeReconcileBudget(budget) {
+  if (!budget) return true;
+  if (budget.used) return false;
+  budget.used = true;
   return true;
 }
 function isUncertainWriteError(error) {
   return Boolean(error && (error.network || error.parseError || !error.status || error.status >= 500));
 }
 async function api(path, body, options = {}) {
-  const {allowReconcile = true, ...fetchOptions} = options || {};
+  const {allowReconcile = true, reconcileBudget = null, ...fetchOptions} = options || {};
   const epoch = app.authEpoch;
   const config = {method: body === undefined ? 'GET' : 'POST', credentials: 'same-origin', cache: 'no-store', headers: {}, ...fetchOptions};
   const method = String(config.method || 'GET').toUpperCase();
@@ -75,12 +84,13 @@ async function api(path, body, options = {}) {
     const error = new Error(message || `请求失败（${response.status}）`); error.status = response.status; if (typeof code === 'string' && code) error.code = code;
     if (response.status === 409 && projectScoped && app.authorized && app.authMode === 'sso' && /workspace[_\s-]*changed/i.test(`${code || ''} ${message || ''}`)) {
       error.workspaceChanged = true;
+      const budget = reconcileBudget || createReconcileBudget(allowReconcile);
       if (app.identityPendingSync) {
-        if (allowReconcile && !app.syncingIdentity && !app.reconcilingSession && !app.workspaceTransitioning) {
-          void syncSessionAfterMembershipChange({allowReconcile: false});
+        if (!app.syncingIdentity && !app.reconcilingSession && !app.workspaceTransitioning && consumeReconcileBudget(budget)) {
+          void syncSessionAfterMembershipChange({reconcileBudget: budget});
         }
-      } else if (allowReconcile && !app.reconcilingSession && !app.workspaceTransitioning) {
-        void reconcileSessionFromServer('检测到工作空间已在其他标签页切换，正在同步最新工作空间…', {allowReconcile: false});
+      } else if (!app.reconcilingSession && !app.workspaceTransitioning && consumeReconcileBudget(budget)) {
+        void reconcileSessionFromServer('检测到工作空间已在其他标签页切换，正在同步最新工作空间…', {reconcileBudget: budget});
       }
     }
     throw error;
@@ -938,35 +948,38 @@ function syncConnectionControls() {
   renderInvites();
   if ($('invite-accept-dialog').open || pendingInvite.token) renderInviteAccept();
 }
-async function refresh({allowReconcile = true, allowMembersLoad = true} = {}) {
+async function refresh({allowReconcile = true, allowMembersLoad = true, reconcileBudget = null} = {}) {
   if (!app.authorized || app.loading || app.workspaceTransitioning || app.workspaceSwitching || app.reconcilingSession) return false;
+  const budget = reconcileBudget || createReconcileBudget(allowReconcile);
   if (app.identityPendingSync) {
+    budget.used = true;
     return await syncSessionAfterMembershipChange({
       removedSelf: app.identityPendingRemoved,
       oldProject: app.identityPendingOldProject || app.user?.project || '',
       priorWorkspaces: app.identityPendingPriorWorkspaces,
-      allowReconcile: false,
+      reconcileBudget: budget,
     });
   }
   const epoch = app.authEpoch; const seq = ++app.refreshSeq; const limitsRevision = app.limitsRevision;
   app.loading = true; $('refresh').disabled = true; setButtonContent($('refresh'), 'refresh', '同步中'); $('view-sandboxes').setAttribute('aria-busy', 'true');
   try {
-    const data = await api('/api/state', undefined, allowReconcile ? undefined : {allowReconcile: false});
+    const data = await api('/api/state', undefined, {reconcileBudget: budget});
     if (epoch !== app.authEpoch || seq !== app.refreshSeq || app.workspaceTransitioning || app.workspaceSwitching || app.reconcilingSession || !app.authorized) return false;
     if (app.identityPendingSync) {
       app.loading = false; $('refresh').disabled = !app.authorized; setButtonContent($('refresh'), 'refresh', '刷新'); $('view-sandboxes').setAttribute('aria-busy', 'false');
+      budget.used = true;
       return await syncSessionAfterMembershipChange({
         removedSelf: app.identityPendingRemoved,
         oldProject: app.identityPendingOldProject || app.user?.project || '',
         priorWorkspaces: app.identityPendingPriorWorkspaces,
-        allowReconcile: false,
+        reconcileBudget: budget,
       });
     }
     const stateProject = typeof data?.project === 'string' ? data.project.trim() : '';
     const userProject = typeof app.user?.project === 'string' ? app.user.project.trim() : '';
     if (app.authMode === 'sso' && stateProject && userProject && stateProject !== userProject) {
       app.loading = false; $('refresh').disabled = !app.authorized; setButtonContent($('refresh'), 'refresh', '刷新'); $('view-sandboxes').setAttribute('aria-busy', 'false');
-      if (!allowReconcile) {
+      if (!consumeReconcileBudget(budget)) {
         app.connected = false;
         const driftMsg = `工作空间会话与状态持续不一致（会话：${userProject}，状态：${stateProject}），请点击重试核对。`;
         showError(driftMsg);
@@ -975,7 +988,7 @@ async function refresh({allowReconcile = true, allowMembersLoad = true} = {}) {
         disableActions();
         return false;
       }
-      return await reconcileSessionFromServer('检测到工作空间会话已在其他页面切换，正在同步最新工作空间…', {allowReconcile: false});
+      return await reconcileSessionFromServer('检测到工作空间会话已在其他页面切换，正在同步最新工作空间…', {reconcileBudget: budget});
     }
     if (limitsRevision !== app.limitsRevision && app.data) data.limits = app.data.limits;
     data.nodes ||= []; data.sandboxes ||= []; data.operations ||= []; data.storage ||= [];
@@ -997,9 +1010,9 @@ async function refresh({allowReconcile = true, allowMembersLoad = true} = {}) {
     if (allowMembersLoad && app.view === 'members' && supportsWorkspaces() && !isProjectBlocked()) {
       const needMembers = !membersState.loaded && !membersState.loading && !membersState.unsupported;
       const needInvites = isOwner() && !invitesState.loaded && !invitesState.loading && !invitesState.unsupported;
-      if (needMembers || needInvites) void loadMembersView({allowReconcile});
+      if (needMembers || needInvites) void loadMembersView({reconcileBudget: budget});
     }
-    if (app.authMode === 'sso' && app.telemetryEnabled) void refreshWorkspaceTelemetry({allowReconcile});
+    if (app.authMode === 'sso' && app.telemetryEnabled) void refreshWorkspaceTelemetry({reconcileBudget: budget});
     return true;
   } catch (error) {
     if (epoch !== app.authEpoch || seq !== app.refreshSeq || app.workspaceTransitioning || app.reconcilingSession) return false;
@@ -1485,6 +1498,7 @@ function mismatchProject(expected, actual) {
 }
 function clearIdentityPendingSync() {
   app.identityPendingSync = false;
+  app.identitySyncNeedsRecheck = false;
   app.identityPendingSyncError = '';
   app.identityPendingRemoved = false;
   app.identityPendingOldProject = '';
@@ -1570,16 +1584,19 @@ function resetWorkspaceScopedState() {
   app.sandboxSignature = app.nodeSignature = app.operationSignature = app.mountSignature = app.detailSignature = app.lifecycleSignature = app.detailOperationSignature = null;
   clearQuotaForm(); clearMembersAndInvitesState(); renderControlPlaneQuotas(); disableActions();
 }
-async function activateWorkspaceSession(nextSession, {allowMembersLoad = true, allowReconcile = true} = {}) {
+async function activateWorkspaceSession(nextSession, {allowMembersLoad = true, allowReconcile = true, reconcileBudget = null} = {}) {
   resetWorkspaceScopedState();
   clearIdentityPendingSync();
   applySession(nextSession);
   app.authorized = true;
   renderInvites();
-  return await refresh({allowReconcile, allowMembersLoad});
+  const budget = reconcileBudget || createReconcileBudget(allowReconcile);
+  return await refresh({reconcileBudget: budget, allowMembersLoad});
 }
-async function reconcileSessionFromServer(noticeMessage = '', {allowReconcile = false} = {}) {
+async function reconcileSessionFromServer(noticeMessage = '', {allowReconcile = false, reconcileBudget = null} = {}) {
   if (!app.authorized || app.authMode !== 'sso' || app.reconcilingSession) return false;
+  const budget = reconcileBudget || createReconcileBudget(allowReconcile);
+  budget.used = true;
   app.reconcilingSession = true;
   app.workspaceTransitionSeq++;
   const prevProject = app.user?.project || '';
@@ -1596,7 +1613,7 @@ async function reconcileSessionFromServer(noticeMessage = '', {allowReconcile = 
     app.workspaceTransitioning = false;
     app.workspaceSwitching = false;
     renderInvites();
-    const ok = await refresh({allowReconcile});
+    const ok = await refresh({reconcileBudget: budget});
     if (ok && latest.user.project && latest.user.project !== prevProject) {
       const ws = currentWorkspace();
       toast(`已同步至最新工作空间「${ws?.name || latest.user.project}」。`);
@@ -1608,16 +1625,18 @@ async function reconcileSessionFromServer(noticeMessage = '', {allowReconcile = 
     app.workspaceSwitching = false;
     app.connected = false;
     const msg = error.message || '工作空间会话同步失败，请刷新页面重试。';
-    if (app.identityPendingSync) {
-      app.identityPendingSyncError = `${msg}；已暂停旧角色写操作，请点击刷新重新同步。`;
-      showError(app.identityPendingSyncError);
-      renderMembers(); renderInvites();
-    } else {
-      showError(msg);
-    }
+    app.identityPendingSync = true;
+    app.identityPendingOldProject = app.identityPendingOldProject || prevProject;
+    if (!app.identityPendingPriorWorkspaces.length) app.identityPendingPriorWorkspaces = [...app.workspaces];
+    app.identityPendingSyncError = `${msg}；在取得最新权威会话前已暂停旧角色写操作，请点击刷新重试。`;
+    clearLatestInvite();
+    showError(app.identityPendingSyncError);
     renderWorkspaceErrorPlaceholders(`工作空间会话同步失败：${error.message || '请重试'}`);
     disableActions();
     renderWorkspaceSwitcher();
+    renderAdminControls();
+    renderMembers();
+    renderInvites();
     return false;
   }
 }
@@ -1656,7 +1675,7 @@ async function calibrateAfterUncertainTransition({epoch, previousProject, error,
     return {calibrated: false, switched: false};
   }
 }
-async function switchWorkspace(projectId, {bypassIdentityLock = false, allowReconcile = true} = {}) {
+async function switchWorkspace(projectId, {bypassIdentityLock = false, allowReconcile = true, reconcileBudget = null} = {}) {
   const blocked = app.workspaceTransitioning || app.workspaceSwitching || app.reconcilingSession || (!bypassIdentityLock && app.identityPendingSync);
   if (!app.authorized || app.authMode !== 'sso' || blocked || !projectId) return false;
   if (projectId === app.user?.project) { setWorkspaceMenuOpen(false); return true; }
@@ -1669,7 +1688,7 @@ async function switchWorkspace(projectId, {bypassIdentityLock = false, allowReco
     if (epoch !== app.authEpoch || !app.authorized || tx.token !== app.workspaceTransitionSeq) return false;
     if (!next?.csrf || !next?.user) throw new Error('切换工作空间失败：会话响应无效。');
     endWorkspaceTransition(tx.token);
-    const ok = await activateWorkspaceSession(next, {allowReconcile});
+    const ok = await activateWorkspaceSession(next, {allowReconcile, reconcileBudget});
     if (ok) {
       const active = currentWorkspace();
       toast(`已切换至工作空间「${active?.name || next.user.project}」。`);
@@ -1942,11 +1961,22 @@ function renderInvites() {
     rows.append(tr);
   }
 }
-async function syncSessionAfterMembershipChange({removedSelf = false, oldProject = '', priorWorkspaces = null, allowReconcile = false} = {}) {
-  if (!app.authorized || app.authMode !== 'sso' || app.syncingIdentity) return false;
+async function syncSessionAfterMembershipChange({removedSelf = false, oldProject = '', priorWorkspaces = null, allowReconcile = false, reconcileBudget = null} = {}) {
+  if (!app.authorized || app.authMode !== 'sso') return false;
   const previousProject = oldProject || app.identityPendingOldProject || app.user?.project || '';
   const savedWorkspaces = Array.isArray(priorWorkspaces) && priorWorkspaces.length ? [...priorWorkspaces] : (app.identityPendingPriorWorkspaces.length ? [...app.identityPendingPriorWorkspaces] : [...app.workspaces]);
+  if (app.syncingIdentity) {
+    app.identityPendingSync = true;
+    app.identitySyncNeedsRecheck = true;
+    app.identityPendingRemoved = Boolean(removedSelf || app.identityPendingRemoved);
+    app.identityPendingOldProject = previousProject;
+    app.identityPendingPriorWorkspaces = savedWorkspaces;
+    return false;
+  }
+  const budget = reconcileBudget || createReconcileBudget(allowReconcile);
+  budget.used = true;
   app.syncingIdentity = true;
+  app.identitySyncNeedsRecheck = false;
   app.identityPendingSync = true;
   app.identityPendingRemoved = Boolean(removedSelf || app.identityPendingRemoved);
   app.identityPendingOldProject = previousProject;
@@ -1961,6 +1991,16 @@ async function syncSessionAfterMembershipChange({removedSelf = false, oldProject
     const next = await api('/api/session');
     if (epoch !== app.authEpoch || !app.authorized) return false;
     if (!next?.csrf || !next?.user) throw new Error('会话同步响应无效。');
+    if (app.identitySyncNeedsRecheck) {
+      app.identitySyncNeedsRecheck = false;
+      app.syncingIdentity = false;
+      return await syncSessionAfterMembershipChange({
+        removedSelf: app.identityPendingRemoved,
+        oldProject: app.identityPendingOldProject || previousProject,
+        priorWorkspaces: app.identityPendingPriorWorkspaces.length ? app.identityPendingPriorWorkspaces : savedWorkspaces,
+        reconcileBudget: budget,
+      });
+    }
     const nextWorkspaces = Array.isArray(next.workspaces) ? next.workspaces : [];
     const stillMember = nextWorkspaces.some(ws => ws.project_id === next.user.project);
     clearIdentityPendingSync();
@@ -1968,7 +2008,7 @@ async function syncSessionAfterMembershipChange({removedSelf = false, oldProject
       const fallback = nextWorkspaces.find(ws => ws.project_id !== previousProject) || savedWorkspaces.find(ws => ws.project_id !== previousProject);
       applySession(next);
       if (fallback) {
-        const switched = await switchWorkspace(fallback.project_id, {allowReconcile});
+        const switched = await switchWorkspace(fallback.project_id, {reconcileBudget: budget});
         if (switched) toast(`你已退出原工作空间，已切换至「${fallback.name || fallback.project_id}」。`);
         return switched;
       }
@@ -1978,7 +2018,7 @@ async function syncSessionAfterMembershipChange({removedSelf = false, oldProject
       return false;
     }
     if (next.user.project !== previousProject) {
-      const ok = await activateWorkspaceSession(next, {allowReconcile});
+      const ok = await activateWorkspaceSession(next, {reconcileBudget: budget});
       if (ok) {
         const ws = currentWorkspace();
         toast(removedSelf ? `你已退出原工作空间，已切换至「${ws?.name || next.user.project}」。` : `工作空间权限已更新，当前位于「${ws?.name || next.user.project}」。`);
@@ -1988,19 +2028,20 @@ async function syncSessionAfterMembershipChange({removedSelf = false, oldProject
     applySession(next);
     if (!stillMember && nextWorkspaces.length) {
       const fallback = nextWorkspaces[0];
-      const switched = await switchWorkspace(fallback.project_id, {allowReconcile});
+      const switched = await switchWorkspace(fallback.project_id, {reconcileBudget: budget});
       if (switched) toast(`当前工作空间访问权限已变更，已切换至「${fallback.name || fallback.project_id}」。`);
       return switched;
     }
-    const ok = await refresh({allowReconcile, allowMembersLoad: false});
-    if (ok && app.view === 'members' && supportsWorkspaces() && !isProjectBlocked()) void loadMembersView({allowReconcile});
+    const ok = await refresh({reconcileBudget: budget, allowMembersLoad: false});
+    if (ok && app.view === 'members' && supportsWorkspaces() && !isProjectBlocked()) void loadMembersView({reconcileBudget: budget});
     return ok;
   } catch (error) {
     if (epoch === app.authEpoch) {
+      app.identitySyncNeedsRecheck = false;
       const fallback = savedWorkspaces.find(ws => ws.project_id !== previousProject);
       if (removedSelf && fallback) {
         showError(`已退出原工作空间，正在尝试切回「${fallback.name || fallback.project_id}」…`);
-        const switched = await switchWorkspace(fallback.project_id, {bypassIdentityLock: true, allowReconcile});
+        const switched = await switchWorkspace(fallback.project_id, {bypassIdentityLock: true, reconcileBudget: budget});
         if (!switched) {
           app.identityPendingSync = true;
           app.identityPendingSyncError = error.message || '切回有效工作空间失败，请点击刷新重试。';
@@ -2021,22 +2062,23 @@ async function syncSessionAfterMembershipChange({removedSelf = false, oldProject
     app.syncingIdentity = false;
   }
 }
-async function loadMembersList({allowReconcile = true} = {}) {
+async function loadMembersList({allowReconcile = true, reconcileBudget = null} = {}) {
   if (!app.authorized || !supportsWorkspaces() || isProjectBlocked()) return;
+  const budget = reconcileBudget || createReconcileBudget(allowReconcile);
   const epoch = app.authEpoch;
   const targetProject = app.user?.project || '';
   const memberReq = ++membersState.request;
   membersState.loading = true; membersState.error = '';
   renderMembers();
   try {
-    const data = await api('/api/workspaces/members', undefined, allowReconcile ? undefined : {allowReconcile: false});
+    const data = await api('/api/workspaces/members', undefined, {reconcileBudget: budget});
     if (epoch !== app.authEpoch || memberReq !== membersState.request || isProjectBlocked() || (app.user?.project || '') !== targetProject) return;
     const list = Array.isArray(data) ? data : (Array.isArray(data?.members) ? data.members : null);
     if (!list) throw new Error('成员列表响应无效。');
     if (list.some(item => mismatchProject(targetProject, item?.project_id))) {
       membersState.loading = false;
-      if (allowReconcile) {
-        void reconcileSessionFromServer('检测到成员列表归属工作空间已变化，正在同步最新工作空间…', {allowReconcile: false});
+      if (consumeReconcileBudget(budget)) {
+        void reconcileSessionFromServer('检测到成员列表归属工作空间已变化，正在同步最新工作空间…', {reconcileBudget: budget});
       } else {
         membersState.error = '成员列表归属工作空间与当前会话持续不一致，请点击刷新重试。';
         renderMembers();
@@ -2055,7 +2097,7 @@ async function loadMembersList({allowReconcile = true} = {}) {
       clearLatestInvite();
       disableActions();
       renderAdminControls();
-      if (!allowReconcile) {
+      if (!consumeReconcileBudget(budget)) {
         app.identityPendingSyncError = !selfMember
           ? '成员列表与当前工作空间身份持续不一致，已暂停旧角色操作，请点击刷新重试。'
           : `成员角色（${roleLabel(selfMember.role)}）与当前会话（${roleLabel(app.user.role)}）持续不一致，已暂停旧角色操作，请点击刷新重试。`;
@@ -2064,7 +2106,7 @@ async function loadMembersList({allowReconcile = true} = {}) {
         return;
       }
       renderMembers(); renderInvites();
-      await syncSessionAfterMembershipChange({removedSelf: !selfMember, oldProject: app.user.project, allowReconcile: false});
+      await syncSessionAfterMembershipChange({removedSelf: !selfMember, oldProject: app.user.project, reconcileBudget: budget});
       return;
     }
   } catch (error) {
@@ -2081,22 +2123,23 @@ async function loadMembersList({allowReconcile = true} = {}) {
     }
   }
 }
-async function loadInvitesList({allowReconcile = true} = {}) {
+async function loadInvitesList({allowReconcile = true, reconcileBudget = null} = {}) {
   if (!app.authorized || !supportsWorkspaces() || !isOwner() || isProjectBlocked()) return;
+  const budget = reconcileBudget || createReconcileBudget(allowReconcile);
   const epoch = app.authEpoch;
   const targetProject = app.user?.project || '';
   const inviteReq = ++invitesState.request;
   invitesState.loading = true; invitesState.error = '';
   renderInvites();
   try {
-    const data = await api('/api/workspaces/invites', undefined, allowReconcile ? undefined : {allowReconcile: false});
+    const data = await api('/api/workspaces/invites', undefined, {reconcileBudget: budget});
     if (epoch !== app.authEpoch || inviteReq !== invitesState.request || isProjectBlocked() || (app.user?.project || '') !== targetProject) return;
     const list = Array.isArray(data) ? data : (Array.isArray(data?.invites) ? data.invites : null);
     if (!list) throw new Error('邀请列表响应无效。');
     if (list.some(item => mismatchProject(targetProject, item?.project_id))) {
       invitesState.loading = false;
-      if (allowReconcile) {
-        void reconcileSessionFromServer('检测到邀请列表归属工作空间已变化，正在同步最新工作空间…', {allowReconcile: false});
+      if (consumeReconcileBudget(budget)) {
+        void reconcileSessionFromServer('检测到邀请列表归属工作空间已变化，正在同步最新工作空间…', {reconcileBudget: budget});
       } else {
         invitesState.error = '邀请列表归属工作空间与当前会话持续不一致，请点击刷新重试。';
         renderInvites();
@@ -2118,11 +2161,12 @@ async function loadInvitesList({allowReconcile = true} = {}) {
     }
   }
 }
-async function loadMembersView({allowReconcile = true} = {}) {
+async function loadMembersView({allowReconcile = true, reconcileBudget = null} = {}) {
   if (!app.authorized || !supportsWorkspaces() || isProjectBlocked()) return;
-  if (app.telemetryEnabled) void refreshWorkspaceTelemetry({allowReconcile});
-  const tasks = [loadMembersList({allowReconcile})];
-  if (isOwner()) tasks.push(loadInvitesList({allowReconcile}));
+  const budget = reconcileBudget || createReconcileBudget(allowReconcile);
+  if (app.telemetryEnabled) void refreshWorkspaceTelemetry({reconcileBudget: budget});
+  const tasks = [loadMembersList({reconcileBudget: budget})];
+  if (isOwner()) tasks.push(loadInvitesList({reconcileBudget: budget}));
   else renderInvites();
   await Promise.allSettled(tasks);
 }
@@ -2135,7 +2179,20 @@ async function updateMemberRole(subject, role) {
   }
   const epoch = app.authEpoch;
   const isSelf = subject === app.user?.subject;
-  membersState.busy.add(subject); membersState.error = ''; membersState.feedback = ''; renderMembers();
+  const expectedProject = app.user?.project || '';
+  const priorWorkspaces = [...app.workspaces];
+  const prevPendingSync = app.identityPendingSync;
+  membersState.busy.add(subject); membersState.error = ''; membersState.feedback = '';
+  if (isSelf) {
+    app.identityPendingSync = true;
+    app.identityPendingOldProject = app.identityPendingOldProject || expectedProject;
+    if (!app.identityPendingPriorWorkspaces.length) app.identityPendingPriorWorkspaces = priorWorkspaces;
+    clearLatestInvite();
+    disableActions();
+    renderAdminControls();
+    renderInvites();
+  }
+  renderMembers();
   try {
     await api('/api/workspaces/members', {subject, role}, {method: 'PUT'});
     if (epoch !== app.authEpoch) return;
@@ -2146,13 +2203,26 @@ async function updateMemberRole(subject, role) {
     toast(membersState.feedback);
     membersState.busy.delete(subject);
     if (isSelf) {
-      await syncSessionAfterMembershipChange({oldProject: app.user?.project});
+      await syncSessionAfterMembershipChange({oldProject: expectedProject, priorWorkspaces});
       return;
     }
     renderMembers();
     void loadMembersList();
   } catch (error) {
-    if (epoch === app.authEpoch) membersState.error = error.message;
+    if (epoch === app.authEpoch) {
+      membersState.error = error.message;
+      if (isSelf && !prevPendingSync && !error.workspaceChanged && !isUncertainWriteError(error) && !app.reconcilingSession) {
+        clearIdentityPendingSync();
+        if (app.connected) syncConnectionControls();
+      } else if (isSelf) {
+        app.identityPendingSync = true;
+        app.identityPendingSyncError = `${error.message || '角色变更结果待核对'}；已暂停旧角色写操作，请点击刷新确认最新身份。`;
+        showError(app.identityPendingSyncError);
+        disableActions();
+        renderAdminControls();
+        renderInvites();
+      }
+    }
   } finally {
     if (epoch === app.authEpoch) { membersState.busy.delete(subject); renderMembers(); }
   }
@@ -2168,7 +2238,20 @@ async function removeMember(subject) {
   }
   const epoch = app.authEpoch;
   const isSelf = subject === app.user?.subject;
-  membersState.busy.add(subject); membersState.error = ''; membersState.feedback = ''; renderMembers();
+  const priorWorkspaces = [...app.workspaces];
+  const prevPendingSync = app.identityPendingSync;
+  membersState.busy.add(subject); membersState.error = ''; membersState.feedback = '';
+  if (isSelf) {
+    app.identityPendingSync = true;
+    app.identityPendingRemoved = true;
+    app.identityPendingOldProject = app.identityPendingOldProject || expectedProject;
+    if (!app.identityPendingPriorWorkspaces.length) app.identityPendingPriorWorkspaces = priorWorkspaces;
+    clearLatestInvite();
+    disableActions();
+    renderAdminControls();
+    renderInvites();
+  }
+  renderMembers();
   try {
     if (app.user?.project !== expectedProject) return;
     await api('/api/workspaces/members', {subject}, {method: 'DELETE'});
@@ -2181,13 +2264,26 @@ async function removeMember(subject) {
     toast(membersState.feedback);
     membersState.busy.delete(subject);
     if (isSelf) {
-      await syncSessionAfterMembershipChange({removedSelf: true, oldProject: expectedProject});
+      await syncSessionAfterMembershipChange({removedSelf: true, oldProject: expectedProject, priorWorkspaces});
       return;
     }
     renderMembers();
     void loadMembersList();
   } catch (error) {
-    if (epoch === app.authEpoch) membersState.error = error.message;
+    if (epoch === app.authEpoch) {
+      membersState.error = error.message;
+      if (isSelf && !prevPendingSync && !error.workspaceChanged && !isUncertainWriteError(error) && !app.reconcilingSession) {
+        clearIdentityPendingSync();
+        if (app.connected) syncConnectionControls();
+      } else if (isSelf) {
+        app.identityPendingSync = true;
+        app.identityPendingSyncError = `${error.message || '退出工作空间结果待核对'}；已暂停旧角色写操作，请点击刷新确认最新身份。`;
+        showError(app.identityPendingSyncError);
+        disableActions();
+        renderAdminControls();
+        renderInvites();
+      }
+    }
   } finally {
     if (epoch === app.authEpoch) { membersState.busy.delete(subject); renderMembers(); }
   }
@@ -2613,9 +2709,10 @@ function renderMembersTelemetry() {
   text('telemetry-period', summary?.period ? `统计窗口：${summary.period}` : '');
   renderMeteringInto($('members-metering-body'), summary, app.meteringStatus, app.meteringError, {stale: app.meteringStale, updatedAt: app.meteringUpdatedAt});
 }
-async function refreshWorkspaceTelemetry({allowReconcile = true} = {}) {
+async function refreshWorkspaceTelemetry({allowReconcile = true, reconcileBudget = null} = {}) {
   if (!app.authorized || app.authMode !== 'sso' || isProjectBlocked()) return;
   if (app.quotasUnsupported && app.meteringUnsupported) return;
+  const budget = reconcileBudget || createReconcileBudget(allowReconcile);
   const epoch = app.authEpoch;
   const targetProject = app.user?.project || '';
   const tasks = [];
@@ -2625,7 +2722,7 @@ async function refreshWorkspaceTelemetry({allowReconcile = true} = {}) {
       tasks.push(existing.promise);
     } else {
       if (app.quotasStatus === 'idle') app.quotasStatus = 'loading';
-      const promise = api('/api/workspaces/quotas', undefined, allowReconcile ? undefined : {allowReconcile: false}).then(
+      const promise = api('/api/workspaces/quotas', undefined, {reconcileBudget: budget}).then(
         data => {
           if (epoch !== app.authEpoch || !app.authorized || isProjectBlocked() || (app.user?.project || '') !== targetProject) return;
           if (!validQuotasPayload(data)) {
@@ -2634,8 +2731,8 @@ async function refreshWorkspaceTelemetry({allowReconcile = true} = {}) {
             return;
           }
           if (mismatchProject(targetProject, data.project?.project_id) || mismatchProject(targetProject, data.user?.project_id)) {
-            if (allowReconcile) {
-              void reconcileSessionFromServer('检测到配额归属工作空间已变化，正在同步最新工作空间…', {allowReconcile: false});
+            if (consumeReconcileBudget(budget)) {
+              void reconcileSessionFromServer('检测到配额归属工作空间已变化，正在同步最新工作空间…', {reconcileBudget: budget});
             } else if (app.quotas) {
               app.quotasStale = true; app.quotasError = '控制面配额归属与当前工作空间持续不一致';
             } else {
@@ -2673,7 +2770,7 @@ async function refreshWorkspaceTelemetry({allowReconcile = true} = {}) {
       tasks.push(existing.promise);
     } else {
       if (app.meteringStatus === 'idle') app.meteringStatus = 'loading';
-      const promise = api('/api/workspaces/metering', undefined, allowReconcile ? undefined : {allowReconcile: false}).then(
+      const promise = api('/api/workspaces/metering', undefined, {reconcileBudget: budget}).then(
         data => {
           if (epoch !== app.authEpoch || !app.authorized || isProjectBlocked() || (app.user?.project || '') !== targetProject) return;
           if (!validMeteringPayload(data)) {
@@ -2682,8 +2779,8 @@ async function refreshWorkspaceTelemetry({allowReconcile = true} = {}) {
             return;
           }
           if (lower(data.scope) === 'project' && mismatchProject(targetProject, data.scope_id)) {
-            if (allowReconcile) {
-              void reconcileSessionFromServer('检测到计量数据归属工作空间已变化，正在同步最新工作空间…', {allowReconcile: false});
+            if (consumeReconcileBudget(budget)) {
+              void reconcileSessionFromServer('检测到计量数据归属工作空间已变化，正在同步最新工作空间…', {reconcileBudget: budget});
             } else if (app.metering) {
               app.meteringStale = true; app.meteringError = '计量归属与当前工作空间持续不一致';
             } else {

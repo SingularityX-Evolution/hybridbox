@@ -2235,12 +2235,23 @@ test('Cross-track contracts: X-HBX-Project header on project APIs, 409 workspace
   ui.app.authorized = true; ui.app.connected = true;
   ui.applySession(workspaceSession());
 
-  // Non-project endpoints omit X-HBX-Project; project endpoints include X-HBX-Project.
-  assert.equal(ui.isProjectScopedAPI('/api/session'), false);
+  // Non-project endpoints omit X-HBX-Project (exact method+path match); all other /api/* include X-HBX-Project.
+  assert.equal(ui.isProjectScopedAPI('/api/session', 'GET'), false);
+  assert.equal(ui.isProjectScopedAPI('/api/session', 'POST'), true);
+  assert.equal(ui.isProjectScopedAPI('/api/session', 'PUT'), true);
+  assert.equal(ui.isProjectScopedAPI('/api/session', 'DELETE'), true);
   assert.equal(ui.isProjectScopedAPI('/api/session/project', 'POST'), false);
+  assert.equal(ui.isProjectScopedAPI('/api/session/project', 'GET'), true);
+  assert.equal(ui.isProjectScopedAPI('/api/session/project', 'PUT'), true);
+  assert.equal(ui.isProjectScopedAPI('/api/session/project', 'DELETE'), true);
   assert.equal(ui.isProjectScopedAPI('/api/invites/accept', 'POST'), false);
+  assert.equal(ui.isProjectScopedAPI('/api/invites/accept', 'GET'), true);
+  assert.equal(ui.isProjectScopedAPI('/api/invites/accept', 'PUT'), true);
+  assert.equal(ui.isProjectScopedAPI('/api/invites/accept', 'DELETE'), true);
   assert.equal(ui.isProjectScopedAPI('/api/workspaces', 'POST'), false);
   assert.equal(ui.isProjectScopedAPI('/api/workspaces', 'GET'), true);
+  assert.equal(ui.isProjectScopedAPI('/api/workspaces', 'PUT'), true);
+  assert.equal(ui.isProjectScopedAPI('/api/workspaces', 'DELETE'), true);
   assert.equal(ui.isProjectScopedAPI('/auth/logout', 'POST'), false);
   assert.equal(ui.isProjectScopedAPI('/api/workspaces/members', 'GET'), true);
   assert.equal(ui.isProjectScopedAPI('/api/workspaces/members', 'DELETE'), true);
@@ -2571,4 +2582,219 @@ test('R3 P2-1 & P2-2: rejected switch recovers interrupted members/invites loadi
   assert.equal(zeroUI.app.meteringStatus, 'loaded');
   assert.match(treeText(zeroUI.node('members-metering-body')), /0 vCPU·h/);
   assert.match(treeText(zeroUI.node('members-metering-body')), /暂无累计计量记录/);
+});
+
+test('R4 P1-1: old 409 arriving before self-demotion PUT 200 with session 503 preserves identityPendingSync lock until authoritative viewer session arrives', async () => {
+  const conflictPayloads = [
+    {error: {code: 'Conflict', message: 'active workspace changed in another tab'}},
+    {error: {code: 'workspace_changed', message: 'workspace changed'}},
+  ];
+  for (const conflictBody of conflictPayloads) {
+    let resolveOldState, resolvePut, resolveSession1;
+    let stateCalls = 0, sessionCalls = 0;
+    let sessionMode = 'hold503';
+    const ui = load({
+      fetch: (path, config) => {
+        if (path === '/api/state') {
+          stateCalls++;
+          if (stateCalls === 1) return new Promise(r => { resolveOldState = r; });
+          return Promise.resolve({ok: true, status: 200, json: async () => ({project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: []})});
+        }
+        if (path === '/api/workspaces/members' && config.method === 'PUT') {
+          return new Promise(r => { resolvePut = r; });
+        }
+        if (path === '/api/session') {
+          sessionCalls++;
+          if (sessionCalls === 1 && sessionMode === 'hold503') {
+            return new Promise(r => { resolveSession1 = r; });
+          }
+          if (sessionMode === 'fail503') {
+            return Promise.resolve({ok: false, status: 503, json: async () => ({error: 'session 503'})});
+          }
+          return Promise.resolve({ok: true, status: 200, json: async () => workspaceSession({csrf: 'csrf-v4', user: {subject: 'u-aaron', role: 'viewer', project: 'proj-personal', preferred_username: 'aaron'}})});
+        }
+        if (path === '/api/workspaces/members') {
+          return Promise.resolve({ok: false, status: 500, json: async () => ({error: 'members unavailable'})});
+        }
+        if (path === '/api/workspaces/invites') {
+          return Promise.resolve({ok: false, status: 403, json: async () => ({error: 'forbidden'})});
+        }
+        return Promise.resolve({ok: false, status: 404, json: async () => ({error: 'not found'})});
+      },
+    });
+    ui.app.authorized = true; ui.app.connected = true;
+    ui.applySession(workspaceSession());
+    ui.app.view = 'members';
+    ui.membersState.items = [
+      {subject: 'u-aaron', role: 'owner', preferred_username: 'aaron'},
+      {subject: 'u-other', role: 'owner', preferred_username: 'other'},
+    ];
+    ui.membersState.loaded = true;
+
+    // 1. Hold old state GET and self-demotion PUT.
+    const oldRefresh = ui.refresh();
+    await new Promise(r => setTimeout(r, 0));
+    const demoting = ui.updateMemberRole('u-aaron', 'viewer');
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(ui.app.identityPendingSync, true);
+    assert.equal(ui.isOwner(), false);
+
+    // 2. Release old state with 409 FIRST (starts GET /api/session #1).
+    resolveOldState({ok: false, status: 409, json: async () => conflictBody});
+    await oldRefresh;
+    await new Promise(r => setTimeout(r, 5));
+    assert.equal(sessionCalls, 1);
+
+    // 3. Release self-demotion PUT 200 BEFORE session #1 resolves.
+    resolvePut({ok: true, status: 200, json: async () => ({updated: true})});
+    await demoting;
+    await new Promise(r => setTimeout(r, 5));
+
+    // 4. Now let session #1 fail with 503 -> lock MUST remain active!
+    sessionMode = 'fail503';
+    resolveSession1({ok: false, status: 503, json: async () => ({error: 'session 503'})});
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(ui.app.identityPendingSync, true);
+    assert.equal(ui.isOwner(), false);
+    assert.equal(ui.node('invites-section').hidden, true);
+    assert.equal(ui.node('invite-create-submit').disabled, true);
+
+    // 5. Ordinary refresh while session is still 503 must retry /api/session, NOT restore owner via state 200!
+    assert.equal(await ui.refresh(), false);
+    assert.equal(stateCalls, 1);
+    assert.equal(sessionCalls, 2);
+    assert.equal(ui.app.identityPendingSync, true);
+    assert.equal(ui.isOwner(), false);
+    assert.equal(ui.node('invites-section').hidden, true);
+    assert.equal(ui.node('invite-create-submit').disabled, true);
+
+    // 6. Authoritative viewer session finally arrives -> unlocks cleanly as viewer.
+    sessionMode = 'viewer';
+    assert.equal(await ui.refresh(), true);
+    assert.equal(sessionCalls, 3);
+    assert.equal(ui.app.identityPendingSync, false);
+    assert.equal(ui.app.user.role, 'viewer');
+    assert.equal(ui.isOwner(), false);
+    assert.equal(ui.node('invites-section').hidden, true);
+  }
+
+  // Standalone reconcileSessionFromServer failing with 503 also locks identityPendingSync so next refresh checks /api/session first.
+  let recSessions = 0, recStates = 0, recFail = true;
+  const recUI = load({
+    fetch: async (path) => {
+      if (path === '/api/session') {
+        recSessions++;
+        if (recFail) return {ok: false, status: 503, json: async () => ({error: 'unavailable'})};
+        return {ok: true, status: 200, json: async () => workspaceSession({csrf: 'csrf-ok', user: {subject: 'u-aaron', role: 'viewer', project: 'proj-personal', preferred_username: 'aaron'}})};
+      }
+      if (path === '/api/state') {
+        recStates++;
+        return {ok: true, status: 200, json: async () => ({project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: []})};
+      }
+      return {ok: false, status: 404, json: async () => ({error: 'not found'})};
+    },
+  });
+  recUI.app.authorized = true; recUI.app.connected = true;
+  recUI.applySession(workspaceSession());
+  assert.equal(await recUI.reconcileSessionFromServer('drift'), false);
+  assert.equal(recUI.app.identityPendingSync, true);
+  assert.equal(recUI.isOwner(), false);
+  assert.equal(await recUI.refresh(), false);
+  assert.equal(recStates, 0);
+  assert.equal(recSessions, 2);
+  recFail = false;
+  assert.equal(await recUI.refresh(), true);
+  assert.equal(recUI.app.identityPendingSync, false);
+  assert.equal(recUI.app.user.role, 'viewer');
+
+  // Definite business 403 on self-demotion PUT restores original non-pending state.
+  const bizUI = load({
+    fetch: async (path, config) => {
+      if (path === '/api/workspaces/members' && config.method === 'PUT') {
+        return {ok: false, status: 403, json: async () => ({error: 'policy denied'})};
+      }
+      return {ok: false, status: 404, json: async () => ({error: 'not found'})};
+    },
+  });
+  bizUI.app.authorized = true; bizUI.app.connected = true;
+  bizUI.applySession(workspaceSession());
+  bizUI.membersState.items = [{subject: 'u-aaron', role: 'owner'}, {subject: 'u-other', role: 'owner'}];
+  await bizUI.updateMemberRole('u-aaron', 'viewer');
+  assert.equal(bizUI.app.identityPendingSync, false);
+  assert.equal(bizUI.isOwner(), true);
+});
+
+test('R4 P2-1: parallel requests from a single refresh share one consumable reconcile budget across staggered 409s while next independent refresh can still retry', async () => {
+  for (const mode of ['503', 'owner', 'viewer']) {
+    let resolveInvites, resolveQuotas, resolveMetering;
+    let sessionCalls = 0, invitesCalls = 0, quotasCalls = 0, meteringCalls = 0;
+    const ui = load({
+      fetch: (path) => {
+        if (path === '/api/state') {
+          return Promise.resolve({ok: true, status: 200, json: async () => ({project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: []})});
+        }
+        if (path === '/api/workspaces/members') {
+          return Promise.resolve({ok: true, status: 200, json: async () => [{subject: 'u-aaron', project_id: 'proj-personal', role: 'viewer'}]});
+        }
+        if (path === '/api/workspaces/invites') {
+          invitesCalls++;
+          if (invitesCalls === 1) return new Promise(r => { resolveInvites = r; });
+          return Promise.resolve({ok: true, status: 200, json: async () => []});
+        }
+        if (path === '/api/workspaces/quotas') {
+          quotasCalls++;
+          if (quotasCalls === 1) return new Promise(r => { resolveQuotas = r; });
+          return Promise.resolve({ok: true, status: 200, json: async () => ({project: {project_id: 'proj-personal', quota: {max_disk_gib: 100}, usage: {committed_disk_gib: 0}}})});
+        }
+        if (path === '/api/workspaces/metering') {
+          meteringCalls++;
+          if (meteringCalls === 1) return new Promise(r => { resolveMetering = r; });
+          return Promise.resolve({ok: true, status: 200, json: async () => ({scope: 'project', scope_id: 'proj-personal', vcpu_seconds: 0, memory_mib_seconds: 0, relay_bytes: 0, negative_balance: false})});
+        }
+        if (path === '/api/session') {
+          sessionCalls++;
+          if (mode === '503') {
+            return Promise.resolve({ok: false, status: 503, json: async () => ({error: 'session 503'})});
+          }
+          const role = mode === 'owner' ? 'owner' : 'viewer';
+          return Promise.resolve({ok: true, status: 200, json: async () => workspaceSession({csrf: `csrf-${role}`, user: {subject: 'u-aaron', role, project: 'proj-personal', preferred_username: 'aaron'}})});
+        }
+        return Promise.resolve({ok: false, status: 404, json: async () => ({error: 'not found'})});
+      },
+    });
+    ui.app.authorized = true; ui.app.connected = true;
+    ui.app.telemetryEnabled = true;
+    ui.applySession(workspaceSession());
+    ui.app.view = 'members';
+
+    // Single members-view refresh triggers state -> members (viewer -> 1st session) + held invites/quotas/metering.
+    await ui.refresh();
+    await new Promise(r => setTimeout(r, 25));
+    assert.equal(sessionCalls, 1);
+
+    // Staggered release of same-cycle invites, quotas, metering returning gateway 409 -> MUST NOT trigger extra /api/session calls!
+    const resp409 = {ok: false, status: 409, json: async () => ({error: {code: 'Conflict', message: 'active workspace changed'}})};
+    resolveInvites(resp409);
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(sessionCalls, 1);
+
+    resolveQuotas(resp409);
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(sessionCalls, 1);
+
+    resolveMetering(resp409);
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(sessionCalls, 1);
+
+    if (mode === '503' || mode === 'owner') {
+      assert.equal(ui.app.identityPendingSync, true);
+      // A brand-new independent refresh gets a fresh budget and CAN retry /api/session.
+      await ui.refresh();
+      await new Promise(r => setTimeout(r, 20));
+      assert.equal(sessionCalls, 2);
+    } else {
+      assert.equal(ui.app.identityPendingSync, false);
+      assert.equal(ui.app.user.role, 'viewer');
+    }
+  }
 });
