@@ -263,7 +263,7 @@ func (s *Server) createSandbox(w http.ResponseWriter, r *http.Request, a actor) 
 	if n.OwnerKind == "project" {
 		approved := false
 		for _, env := range n.Status.Environments {
-			if env.ID == b.Environment.ID && env.Arch == b.Environment.Arch && env.Image == b.Environment.Image && env.ImageSHA256 == b.Environment.ImageSHA256 && env.Kernel == b.Environment.Kernel && env.KernelSHA256 == b.Environment.KernelSHA256 && b.Environment.HelperPath == "" {
+			if env.ID == b.Environment.ID && env.Arch == b.Environment.Arch && env.Image == b.Environment.Image && env.ImageSHA256 == b.Environment.ImageSHA256 && publicRecipe(env).Kernel == b.Environment.Kernel && env.KernelSHA256 == b.Environment.KernelSHA256 && b.Environment.HelperPath == "" {
 				approved = true
 			}
 		}

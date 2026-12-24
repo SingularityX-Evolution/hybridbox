@@ -20,6 +20,9 @@ import (
 )
 
 func environment(inst Installation) []string {
+	if runtime.GOOS == "linux" {
+		return os.Environ()
+	}
 	env := os.Environ()
 	out := make([]string, 0, len(env)+1)
 	for _, v := range env {
@@ -64,6 +67,9 @@ func xmlText(v string) string {
 	return b.String()
 }
 func validateInstallation(inst Installation) error {
+	return validateService(inst, runtime.GOOS)
+}
+func validateService(inst Installation, platform string) error {
 	if !protocol.ValidID(inst.NodeID) || !protocol.ValidID(inst.Version) || inst.ServiceLabel != "sh.hybridbox."+inst.NodeID || !filepath.IsAbs(inst.Program) || !filepath.IsAbs(inst.ReleaseDir) || !filepath.IsAbs(inst.ServicePath) || len(inst.Arguments) < 4 || inst.Arguments[0] != inst.Program || inst.Arguments[1] != "agent" {
 		return errors.New("invalid node service installation")
 	}
@@ -75,8 +81,11 @@ func validateInstallation(inst Installation) error {
 		return e
 	}
 	want := filepath.Join(h, "Library", "LaunchAgents", inst.ServiceLabel+".plist")
+	if platform == "linux" {
+		want = linuxUnitPath(h, inst.ServiceLabel)
+	}
 	if inst.ServicePath != want {
-		return errors.New("node service must belong to the current user's LaunchAgents directory")
+		return errors.New("node service must belong to the current user's service directory")
 	}
 	for _, arg := range inst.Arguments {
 		if strings.ContainsRune(arg, 0) || strings.ContainsAny(arg, "\r\n") {
@@ -86,7 +95,7 @@ func validateInstallation(inst Installation) error {
 	return nil
 }
 func ServicePlist(inst Installation, state string) ([]byte, error) {
-	if e := validateInstallation(inst); e != nil {
+	if e := validateService(inst, "darwin"); e != nil {
 		return nil, e
 	}
 	if !filepath.IsAbs(state) {
@@ -115,8 +124,8 @@ func installationState(inst Installation) (string, error) {
 	return "", errors.New("node service has no identity configuration")
 }
 func InstallService(ctx context.Context, inst Installation) error {
-	if runtime.GOOS != "darwin" {
-		return errors.New("launchd service installation requires macOS")
+	if !SupportedTarget(runtime.GOOS, runtime.GOARCH) {
+		return errors.New("unsupported node service platform")
 	}
 	if e := validateInstallation(inst); e != nil {
 		return e
@@ -125,31 +134,36 @@ func InstallService(ctx context.Context, inst Installation) error {
 	if e != nil {
 		return e
 	}
-	data, e := ServicePlist(inst, state)
+	var data []byte
+	if runtime.GOOS == "linux" {
+		data, e = serviceUnit(inst, state)
+	} else {
+		data, e = ServicePlist(inst, state)
+	}
 	if e != nil {
 		return e
 	}
 	if st, e := os.Lstat(inst.ServicePath); e == nil {
 		if !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 {
-			return errors.New("existing LaunchAgent file is not a private regular file")
+			return errors.New("existing node service file is not a private regular file")
 		}
 		old, e := os.ReadFile(inst.ServicePath)
 		if e != nil {
 			return e
 		}
 		if !bytes.Equal(old, data) {
-			return errors.New("existing LaunchAgent configuration differs; preserve it and stop the owned service before an explicit upgrade")
+			return errors.New("existing node service configuration differs; preserve it and stop the owned service before an explicit upgrade")
 		}
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return e
 	} else {
-		// The user's existing LaunchAgents directory may be 0755; do not chmod it.
+		// The user's existing service directory may be 0755; do not chmod it.
 		if e = os.MkdirAll(filepath.Dir(inst.ServicePath), 0755); e != nil {
 			return e
 		}
 		st, e := os.Lstat(filepath.Dir(inst.ServicePath))
 		if e != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
-			return errors.New("LaunchAgents directory must not be a symlink")
+			return errors.New("service directory must not be a symlink")
 		}
 		f, e := os.OpenFile(inst.ServicePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if e != nil {
@@ -166,6 +180,12 @@ func InstallService(ctx context.Context, inst Installation) error {
 		if e != nil {
 			return e
 		}
+	}
+	if runtime.GOOS == "linux" {
+		if !systemctl(ctx, "daemon-reload") || !systemctl(ctx, "enable", "--now", filepath.Base(inst.ServicePath)) {
+			return errors.New("systemd user manager unavailable or could not enable the service; check systemctl --user, or resume node connect with the same --state and --foreground")
+		}
+		return nil
 	}
 	if exec.CommandContext(ctx, "/bin/launchctl", "print", launchTarget(inst)).Run() == nil {
 		return nil
@@ -215,6 +235,12 @@ func ServiceAction(ctx context.Context, state, action string) error {
 	case "install", "start":
 		return InstallService(ctx, inst)
 	case "stop":
+		if runtime.GOOS == "linux" {
+			if !systemctl(ctx, "stop", filepath.Base(inst.ServicePath)) {
+				return errors.New("could not stop the systemd user service")
+			}
+			return nil
+		}
 		if exec.CommandContext(ctx, "/bin/launchctl", "print", launchTarget(inst)).Run() != nil {
 			return nil
 		}
@@ -262,10 +288,14 @@ func Inspect(ctx context.Context, state string, doctor bool) (Status, error) {
 	out.Installed = true
 	out.NodeID = inst.NodeID
 	out.Version = inst.Version
-	if runtime.GOOS == "darwin" {
+	service := "launchd"
+	if runtime.GOOS == "linux" {
+		service = "systemd --user"
+		out.ServiceLoaded = systemctl(ctx, "is-active", "--quiet", filepath.Base(inst.ServicePath))
+	} else if runtime.GOOS == "darwin" {
 		out.ServiceLoaded = exec.CommandContext(ctx, "/bin/launchctl", "print", launchTarget(inst)).Run() == nil
 	}
-	out.Checks = append(out.Checks, Check{"launchd", out.ServiceLoaded, "用户后台服务；前台模式不注册此服务"})
+	out.Checks = append(out.Checks, Check{service, out.ServiceLoaded, "用户后台服务；前台模式不注册此服务"})
 	cfg, e := client.Load(filepath.Join(abs, "node.json"))
 	if e != nil {
 		return out, e
@@ -286,8 +316,13 @@ func Inspect(ctx context.Context, state string, doctor bool) (Status, error) {
 		out.Checks = append(out.Checks, Check{"control", true, "设备 mTLS 身份有效"})
 	}
 	if doctor {
-		e = VerifyRuntime(ctx, filepath.Join(inst.ReleaseDir, "lima", "bin", "limactl"))
 		detail := "Lima 版本、虚拟化与宿主隔离检查通过"
+		if runtime.GOOS == "linux" {
+			detail = "Linux KVM 设备与宿主工具已就位，隔离和容量以 Agent 上报为准"
+			e = checkLinuxPrerequisites()
+		} else {
+			e = VerifyRuntime(ctx, filepath.Join(inst.ReleaseDir, "lima", "bin", "limactl"))
+		}
 		if e != nil {
 			detail = e.Error()
 		}
@@ -300,4 +335,48 @@ func Inspect(ctx context.Context, state string, doctor bool) (Status, error) {
 		out.Checks = append(out.Checks, Check{"disk", e == nil && free >= int64(inst.Limits.MinFreeDiskGiB)<<30, detail})
 	}
 	return out, nil
+}
+
+func linuxUnitPath(home, label string) string {
+	dir := os.Getenv("XDG_CONFIG_HOME")
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join(home, ".config")
+	}
+	return filepath.Join(dir, "systemd", "user", label+".service")
+}
+
+func serviceUnit(inst Installation, state string) ([]byte, error) {
+	if err := validateService(inst, "linux"); err != nil {
+		return nil, err
+	}
+	if !filepath.IsAbs(state) || strings.ContainsAny(state, "\n\r\x00") {
+		return nil, errors.New("invalid Linux service state directory")
+	}
+	// ':' disables environment substitution for ExecStart. Escape systemd
+	// specifiers separately, including those inside quoted arguments.
+	escape := strings.NewReplacer("\\", "\\\\", "\"", "\\\"", "%", "%%", "\t", "\\t")
+	args := make([]string, len(inst.Arguments))
+	for i, arg := range inst.Arguments {
+		args[i] = "\"" + escape.Replace(arg) + "\""
+	}
+	unit := "[Unit]\nDescription=Hybridbox node agent\n\n[Service]\nType=simple\nUMask=0077\nWorkingDirectory=" + strings.ReplaceAll(state, "%", "%%") + "\nExecStart=:" + strings.Join(args, " ") + "\nRestart=on-failure\nRestartSec=10\n\n[Install]\nWantedBy=default.target\n"
+	return []byte(unit), nil
+}
+
+func systemctl(ctx context.Context, args ...string) bool {
+	check, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	return exec.CommandContext(check, "systemctl", append([]string{"--user"}, args...)...).Run() == nil
+}
+
+const linuxHelperPath = "/usr/local/libexec/sbx-host-helper"
+
+func checkLinuxPrerequisites() error {
+	if st, err := os.Stat("/dev/kvm"); err != nil || st.Mode()&os.ModeCharDevice == 0 {
+		return errors.New("Linux node requires /dev/kvm")
+	}
+	if st, err := os.Lstat(linuxHelperPath); err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0111 == 0 {
+		return errors.New("administrator-installed Firecracker host helper required")
+	}
+	return nil
 }

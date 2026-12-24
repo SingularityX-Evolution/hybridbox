@@ -1,8 +1,9 @@
-// Package onboarding installs a versioned, independently verified Mac node.
+// Package onboarding installs a versioned, independently verified Mac or Linux node.
 package onboarding
 
 import (
 	"encoding/json"
+
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
@@ -12,11 +13,13 @@ const PairPath = "/api/node-onboarding/sessions/"
 // Bootstrap is received only from the administrator-selected, system-trusted
 // HTTPS origin. Its release key and control CA are pinned in private node state.
 type Bootstrap struct {
-	Version        string        `json:"version"`
-	ControlURL     string        `json:"control_url"`
-	CA             string        `json:"ca"`
-	GrantPublicKey string        `json:"grant_public_key"`
-	Release        SignedRelease `json:"release"`
+	SupportedTargets []string                 `json:"supported_targets,omitempty"`
+	Releases         map[string]SignedRelease `json:"releases,omitempty"`
+	Version          string                   `json:"version"`
+	ControlURL       string                   `json:"control_url"`
+	CA               string                   `json:"ca"`
+	GrantPublicKey   string                   `json:"grant_public_key"`
+	Release          SignedRelease            `json:"release"`
 }
 type SignedRelease struct {
 	Payload   string `json:"payload"`

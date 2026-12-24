@@ -337,3 +337,78 @@ func TestPersonalProjectPairingAndSharingUseLiveBinding(t *testing.T) {
 		}
 	}
 }
+
+func TestTargetedBootstrapAndDownloads(t *testing.T) {
+	f := setup(t)
+	boot := prepareOnboarding(t, f.s)
+	get := func(path string, want int) []byte {
+		t.Helper()
+		w := onboardingRequest(f.s, "GET", path, "", nil, "")
+		if w.Code != want {
+			t.Fatalf("%s status %d want %d: %s", path, w.Code, want, w.Body.String())
+		}
+		return w.Body.Bytes()
+	}
+	path := onboarding.BootstrapPath
+	get(path+"?os=darwin&arch=arm64", 200)
+	get(path+"?os=linux&arch=amd64", 404)
+	for _, q := range []string{"?os=linux", "?arch=arm64", "?os=linux&os=linux&arch=amd64", "?os=linux&arch=arm64&arch=arm64", "?os=linux&arch=arm64&x=1", "?os=linux&arch=arm64&", "?os=linux&arch=386", "?os=win&arch=amd64", "?os=%zz&arch=amd64", "?os=linux;arch=arm64"} {
+		get(path+q, 400)
+	}
+	get(path+"?os=darwin&arch=amd64", 404)
+	get("/downloads/release.json?os=linux&arch=amd64", 400)
+	get("/api/node-onboarding/sessions/pair-x/claims?os=linux&arch=amd64", 400)
+	pub, key, _ := ed25519.GenerateKey(rand.Reader)
+	sign := func(arch, name string, size int64) onboarding.SignedRelease {
+		sum := sha256.Sum256([]byte("test"))
+		release := onboarding.Release{Version: "test-v1", OS: "linux", Arch: arch, Artifacts: []onboarding.Artifact{{Name: "hbx", Size: size, Format: "file", URL: f.s.cfg.PublicOrigin + "/downloads/" + name, SHA256: hex.EncodeToString(sum[:])}}}
+		payload, _ := json.Marshal(release)
+		return onboarding.SignedRelease{Payload: base64.StdEncoding.EncodeToString(payload), Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(key, payload)), PublicKey: base64.StdEncoding.EncodeToString(pub)}
+	}
+	boot.Releases = map[string]onboarding.SignedRelease{"darwin/arm64": boot.Release}
+	boot.SupportedTargets = []string{"darwin/arm64", "linux/amd64", "linux/arm64"}
+	for _, arch := range []string{"amd64", "arm64"} {
+		name := "hbx-linux-" + arch
+		boot.Releases["linux/"+arch] = sign(arch, name, 4)
+		if err := os.WriteFile(filepath.Join(f.s.cfg.OnboardingReleaseDir, name), []byte("test"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	load := func() error {
+		data, _ := json.Marshal(boot)
+		if err := os.WriteFile(f.s.cfg.OnboardingBootstrapFile, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		f.s.onboarding, err = loadOnboarding(f.s.cfg)
+		return err
+	}
+	if err := load(); err != nil {
+		t.Fatal(err)
+	}
+	var full onboarding.Bootstrap
+	if json.Unmarshal(get(path, 200), &full) != nil || full.Release != boot.Release || len(full.Releases) != 3 || len(full.SupportedTargets) != 3 {
+		t.Fatal("incomplete bootstrap")
+	}
+	for target, en := range boot.Releases {
+		osName, arch, _ := strings.Cut(target, "/")
+		var selected onboarding.Bootstrap
+		if json.Unmarshal(get(path+"?arch="+arch+"&os="+osName, 200), &selected) != nil || selected.Release != en || selected.Releases != nil {
+			t.Fatal("wrong selected release")
+		}
+		suffix := osName + "-" + arch
+		get("/downloads/hbx-"+suffix, 200)
+		raw, _ := json.Marshal(map[string]string{"payload": en.Payload, "public_key": en.PublicKey, "signature": en.Signature})
+		if string(get("/downloads/release-"+suffix+".json", 200)) != string(raw) {
+			t.Fatal("installer pin drift")
+		}
+	}
+	broken := boot.Releases["linux/amd64"]
+	broken.Signature = boot.Release.Signature
+	for _, bad := range []onboarding.SignedRelease{broken, sign("arm64", "other", 4), sign("amd64", "hbx-darwin-arm64", 4), sign("amd64", "../secret", 4), sign("amd64", "install.sh", 4), sign("amd64", "other", 0), sign("amd64", "other", (8<<30)+1)} {
+		boot.Releases["linux/amd64"] = bad
+		if load() == nil {
+			t.Fatal("accepted invalid target")
+		}
+	}
+}

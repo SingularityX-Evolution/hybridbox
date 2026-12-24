@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/onboarding"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
@@ -276,8 +277,8 @@ func (s *Server) claimEnrollment(w http.ResponseWriter, r *http.Request, id stri
 	if err := read(r, &req); err != nil {
 		return err
 	}
-	if !protocol.ValidID(req.AttemptID) || !protocol.ValidID(req.Name) || !cleanLabel(req.Hostname, 253) || req.OS != "darwin" || req.Arch != "arm64" {
-		return fail(400, "invalid_device", "valid attempt, node name and macOS arm64 machine required")
+	if !protocol.ValidID(req.AttemptID) || !protocol.ValidID(req.Name) || !cleanLabel(req.Hostname, 253) || !onboarding.SupportedTarget(req.OS, req.Arch) {
+		return fail(400, "invalid_device", "valid attempt, node name and supported Mac or Linux machine required")
 	}
 	pub, err := csrPublicKey(req.CSR)
 	if err != nil {
@@ -465,6 +466,39 @@ func (s *Server) nodeEligible(n protocol.Node) error {
 	return nil
 }
 
+// The paired Linux Agent compares the kernel literally in both local and
+// published recipes. Translate only the fixed path for this release format.
+func publicRecipe(env protocol.Environment) protocol.Environment {
+	if env.Kernel == onboarding.LinuxKernelPath {
+		env.Kernel = onboarding.LinuxKernelURL(env.Image, env.Arch)
+	}
+	return env
+}
+
+func bindAgentKernels(node protocol.Node, out *protocol.Desired) {
+	if node.OwnerKind != "project" || node.Status == nil || node.Status.Platform != "linux" {
+		return
+	}
+	kernels := map[protocol.Environment]string{}
+	for _, env := range node.Status.Environments {
+		public := publicRecipe(env)
+		if env.Kernel == onboarding.LinuxKernelPath && public.Kernel != "" {
+			kernels[public] = env.Kernel
+		}
+	}
+	bind := func(b *protocol.Sandbox) {
+		if local, ok := kernels[b.Environment]; ok && b.Runtime == "linux-firecracker" {
+			b.Environment.Kernel = local
+		}
+	}
+	for i := range out.Sandboxes {
+		bind(&out.Sandboxes[i])
+	}
+	for i := range out.Commands {
+		bind(&out.Commands[i].Sandbox)
+	}
+}
+
 func publicNode(n protocol.Node) protocol.Node {
 	n.Address, n.PeerKey = "", ""
 	if n.Status != nil {
@@ -473,6 +507,7 @@ func publicNode(n protocol.Node) protocol.Node {
 		status.Environments = append([]protocol.Environment{}, status.Environments...)
 		for i := range status.Environments {
 			env := &status.Environments[i]
+			*env = publicRecipe(*env)
 			env.HelperPath = ""
 			for _, value := range []*string{&env.Image, &env.Kernel} {
 				u, err := url.Parse(*value)
