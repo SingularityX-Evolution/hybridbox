@@ -40,7 +40,7 @@ function load(overrides = {}) {
   const stored = new Map();
   const context = vm.createContext({document, window: {addEventListener() {}, matchMedia: () => ({matches: false})}, localStorage: {getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value)}, requestAnimationFrame: callback => callback(), TextEncoder, Uint8Array, AbortController, URL, URLSearchParams, setTimeout, clearTimeout, btoa: value => Buffer.from(value, 'binary').toString('base64'), atob: value => Buffer.from(value, 'base64').toString('binary'), ...overrides});
   const source = fs.readFileSync(__dirname + '/app.js', 'utf8').replace(/\nboot\(\);\s*$/, '\n');
-  vm.runInContext(source + '\nglobalThis.testing={openCreate,nodePair,nodePairCommand,nodeDisplayState,nodeOnline,nodeRuntimeReady,nodeAccessReady,usableNode,setNodePairSession,renderNodePair,renderNodePending,approveNodePair,cancelNodePair,closeNodePair,pollNodePair,app,sendInput,connectTerminal,disposeTerminal,stopTerminal,encodeBytes,decodeBytes,bytes,canWrite,isOwner,canManageLimits,quotaLabel,renderMetrics,renderAdminControls,openLimits,saveLimits,showSSO,discoverLogin,clearPrivateState,renderSandboxes,filteredSandboxes,routeFromSearch,loginLocation,redirectToLogin,refresh,clampTerminalRatio,setTerminalRatio,setTerminalOpen,fitTerminal,resizeTerminalByKey,closeFilePreview,filteredFileEntries,parentDirectory,renderFiles,renderDetail,browse,changeTab,node:document.getElementById,setAPI:fn=>{api=fn;}};', context);
+  vm.runInContext(source + '\nglobalThis.testing={openCreate,openNodePair,nodePair,nodePairCommand,parseSupportedTargets,selectNodePlatform,nodeDisplayState,nodeOnline,nodeRuntimeReady,nodeAccessReady,usableNode,setNodePairSession,renderNodePair,renderNodePending,approveNodePair,cancelNodePair,closeNodePair,pollNodePair,app,sendInput,connectTerminal,disposeTerminal,stopTerminal,encodeBytes,decodeBytes,bytes,canWrite,isOwner,canManageLimits,quotaLabel,renderMetrics,renderAdminControls,openLimits,saveLimits,showSSO,safeAvatarURL,formatIdentityName,discoverLogin,clearPrivateState,renderSandboxes,filteredSandboxes,routeFromSearch,loginLocation,redirectToLogin,refresh,clampTerminalRatio,setTerminalRatio,setTerminalOpen,fitTerminal,resizeTerminalByKey,closeFilePreview,filteredFileEntries,parentDirectory,renderFiles,renderDetail,browse,changeTab,node:document.getElementById,setAPI:fn=>{api=fn;}};', context);
   vm.runInContext('Object.assign(testing, {checkMounts:(...args)=>checkMounts(...args),openShares:(...args)=>openShares(...args),closeShares:(...args)=>closeShares(...args),saveShare:(...args)=>saveShare(...args),revokeShare:(...args)=>revokeShare(...args),canAccess:(...args)=>canAccess(...args),lifecycle:(...args)=>lifecycle(...args)});', context);
   return Object.assign(context.testing, {document});
 }
@@ -201,17 +201,63 @@ test('SSO login discovery exposes only the same-origin login route', async () =>
   const other = load(); other.setAPI(async () => ({mode: 'sso', login_url: 'https://untrusted.test/login'}));
   await other.discoverLogin(); assert.equal(other.app.authMode, 'local-demo');
 });
-test('SSO profile uses text and clears subject on logout', () => {
-  const ui = load(); ui.showSSO({subject: '<img src=x>', role: 'operator', project: 'enterprise'});
-  assert.equal(ui.node('identity-name').textContent, '企业账号');
+test('SSO profile uses text, GitHub handle priority, safe https avatar fallback, and clears subject on logout', () => {
+  const ui = load();
+  ui.showSSO({subject: '<img src=x>', role: 'operator', project: 'public-beta'});
+  assert.equal(ui.node('identity-name').textContent, '已登录用户');
   assert.equal(ui.node('identity-name').title, '<img src=x>');
-  assert.match(ui.node('identity-role').textContent, /enterprise/);
-  ui.showSSO({subject: 'opaque-id', name: '<img src=x>', role: 'operator', project: 'enterprise'});
+  assert.match(ui.node('identity-role').textContent, /public-beta · operator/);
+  assert.doesNotMatch(ui.node('environment-note').textContent, /企业/);
+  ui.showSSO({subject: 'CggyMTAyMTIzNA==', role: 'owner', project: 'default'});
+  assert.equal(ui.node('identity-name').textContent, '已登录用户');
+  ui.showSSO({subject: 'CggyMTAyMTIzNA==', preferred_username: 'Airine', name: 'Aaron', email: 'a@example.test', picture: 'https://avatars.githubusercontent.com/u/1?v=4', role: 'owner', project: 'default'});
+  assert.equal(ui.node('identity-name').textContent, '@Airine');
+  assert.equal(ui.node('identity-avatar').children.length, 1);
+  assert.equal(ui.node('identity-avatar').children[0].tagName, 'IMG');
+  assert.equal(ui.node('identity-avatar').children[0].src, 'https://avatars.githubusercontent.com/u/1?v=4');
+  assert.equal(ui.node('identity-avatar').children[0].referrerPolicy, 'no-referrer');
+  ui.node('identity-avatar').children[0].events.get('error')();
+  assert.equal(ui.node('identity-avatar').children.length, 0);
+  assert.equal(ui.node('identity-avatar').textContent, 'A');
+  ui.showSSO({subject: 'opaque-id', name: '<img src=x>', picture: 'javascript:alert(1)', role: 'operator', project: 'public-beta'});
   assert.equal(ui.node('identity-name').textContent, '<img src=x>');
   assert.equal(ui.node('identity-name').children.length, 0);
+  assert.equal(ui.node('identity-avatar').children.length, 0);
   assert.equal(ui.node('logout').hidden, false); assert.equal(ui.node('login-panel').hidden, true);
   ui.showSSO(null); assert.equal(ui.app.user, null); assert.equal(ui.node('logout').hidden, true);
+  assert.equal(ui.node('identity-name').textContent, '尚未登录');
   assert.equal(ui.node('identity-name').title, '');
+  assert.doesNotMatch(ui.node('identity-role').textContent, /企业/);
+});
+test('node onboarding supports Mac and Linux platform switching, supported_targets fallback, and 503 CLI fallback', async () => {
+  const ui = load({location: {origin: 'https://app.hybridbox.singularity-x.ai'}}); onboardingOwner(ui);
+  assert.deepEqual(Array.from(ui.parseSupportedTargets(null)), ['darwin/arm64']);
+  assert.deepEqual(Array.from(ui.parseSupportedTargets({supported_targets: ['darwin/arm64', 'linux/amd64', 'linux/arm64', 'invalid']})), ['darwin/arm64', 'linux/amd64', 'linux/arm64']);
+  ui.setAPI(async path => {
+    if (path === '/api/node-onboarding/bootstrap') return {supported_targets: ['darwin/arm64', 'linux/amd64', 'linux/arm64']};
+    return pairingSession({state: 'waiting', claims: []});
+  });
+  await ui.openNodePair();
+  assert.equal(ui.node('node-platform-darwin-arm64').getAttribute('aria-pressed'), 'true');
+  assert.equal(ui.node('node-platform-status-linux-amd64').textContent, '一键安装可用');
+  assert.match(ui.node('node-platform-help').textContent, /Apple Virtualization/);
+  ui.selectNodePlatform('linux/amd64');
+  assert.equal(ui.node('node-platform-linux-amd64').getAttribute('aria-pressed'), 'true');
+  assert.equal(ui.node('node-platform-darwin-arm64').getAttribute('aria-pressed'), 'false');
+  assert.equal(ui.node('node-platform-badge').textContent, 'Linux · x86_64 (KVM)');
+  assert.match(ui.node('node-platform-help').textContent, /Firecracker\/KVM.*panic-stop/);
+  ui.selectNodePlatform('linux/arm64');
+  assert.equal(ui.node('node-platform-badge').textContent, 'Linux · ARM64 (KVM)');
+
+  const fallback = load({location: {origin: 'https://app.hybridbox.singularity-x.ai'}}); onboardingOwner(fallback);
+  fallback.setAPI(async path => {
+    if (path === '/api/node-onboarding/bootstrap') { const err = new Error('unconfigured'); err.status = 503; throw err; }
+    return pairingSession({state: 'waiting', claims: []});
+  });
+  await fallback.openNodePair();
+  assert.equal(fallback.nodePair.installedCLI, true);
+  assert.match(fallback.node('node-install-command').textContent, /^hbx node connect /);
+  assert.match(fallback.node('node-pair-error').textContent, /503/);
 });
 
 test('viewer controls cannot enable guest execution or VM mutations', () => {

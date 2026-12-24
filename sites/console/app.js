@@ -44,7 +44,7 @@ async function api(path, body, options = {}) {
   try { result = await response.json(); } catch { throw new Error(`响应无法读取（${response.status}）。请核对实际结果。`); }
   if (epoch !== app.authEpoch) throw new Error('会话已结束。');
   if (!response.ok) {
-    if (response.status === 401) { clearPrivateState(); showError(app.authMode === 'sso' ? '企业登录已失效，请重新登录。' : '本机会话已失效。请重新打开启动命令输出的授权链接。'); if (app.authMode === 'sso') redirectToLogin('expired'); disableActions(); }
+    if (response.status === 401) { clearPrivateState(); showError(app.authMode === 'sso' ? '登录会话已失效，请重新登录。' : '本机会话已失效。请重新打开启动命令输出的授权链接。'); if (app.authMode === 'sso') redirectToLogin('expired'); disableActions(); }
     const message = result.error && typeof result.error === 'object' ? result.error.message : result.error;
     const error = new Error(message || `请求失败（${response.status}）`); error.status = response.status; throw error;
   }
@@ -257,7 +257,7 @@ function renderMetrics() {
   text('metric-nodes', data.nodes.filter(n => n.online && !n.revoked).length); text('metric-running', running.length);
   text('metric-cpu', `${running.reduce((n, s) => n + (s.resources?.vcpu || 0), 0)} vCPU`);
   text('metric-memory', `/ ${(running.reduce((n, s) => n + (s.resources?.memory_mib || 0), 0) / 1024).toFixed(0)} GiB 已分配`);
-  text('metric-storage', data.storage.length); text('metric-limit', `/ ${quotaLabel(data.limits?.max_vms)}`); text('project-label', `${data.project || 'poc'} · ${app.authMode === 'sso' ? '企业开发环境' : 'Local workspace'}`);  text('nav-count', boxes.length);
+  text('metric-storage', data.storage.length); text('metric-limit', `/ ${quotaLabel(data.limits?.max_vms)}`); text('project-label', `${data.project || 'default'} · ${app.authMode === 'sso' ? '个人与团队算力池' : '本地工作空间'}`);  text('nav-count', boxes.length);
   $('create-open').disabled = !canWrite() || !app.connected || !data.nodes.some(usableNode); $('create-submit').disabled = app.createSubmitting || $('create-open').disabled; renderAdminControls();
 }
 function filteredSandboxes(sandboxes, query = '', status = 'all') {
@@ -317,7 +317,7 @@ function renderSandboxes() {
 }
 function renderNodes() {
   const container = $('node-cards'); const signature = JSON.stringify([app.data.nodes, isOwner(), canWrite(), app.connected, [...app.busy].filter(key => key.startsWith('probe:'))]); if (app.nodeSignature === signature) return; app.nodeSignature = signature; const focused = container.contains(document.activeElement) ? document.activeElement?.id : null; container.replaceChildren();
-  if (!app.data.nodes.length) { const empty = el('div', 'panel empty node-empty'); empty.append(icon('box', 'empty-icon'), el('h3', '', '接入你的第一台计算节点'), el('p', '', isOwner() ? '在自己的 Mac 上运行一条命令，让项目成员在这里创建工作环境。' : '管理员接入计算节点后，你就可以在这里创建工作环境。')); if (isOwner()) { const button = el('button', 'button primary', '添加节点'); button.addEventListener('click', openNodePair); empty.append(button); } container.append(empty); return; }
+  if (!app.data.nodes.length) { const empty = el('div', 'panel empty node-empty'); empty.append(icon('box', 'empty-icon'), el('h3', '', '接入你的第一台计算节点'), el('p', '', isOwner() ? '在你的 Mac 或 Linux 机器上运行一条命令，即可接入当前工作空间。' : '工作空间管理员接入计算节点后，你就可以在这里创建工作环境。')); if (isOwner()) { const button = el('button', 'button primary', '添加节点'); button.addEventListener('click', openNodePair); empty.append(button); } container.append(empty); return; }
   for (const node of app.data.nodes) {
     const state = nodeDisplayState(node); const card = el('article', 'panel node-card'); const header = el('div', 'node-card-head'); header.append(el('h3', '', node.name), badge(state.state, state.label));
     const list = el('dl'); for (const [label, value] of [['节点 ID', node.id], ['归属项目', node.project], ['最近心跳', time(node.last_seen)], ['归属', node.owner_kind === 'project' ? '项目共享节点' : node.owner || '—']]) list.append(el('dt', '', label), el('dd', '', value)); card.append(header, list);
@@ -330,7 +330,43 @@ function renderNodes() {
 
 // Pairing state is scoped to the current person and project. Only the public
 // session ID is persisted; CSRs, tokens and device keys stay out of the browser.
-const nodePair = {session: null, busy: false, polling: false, timer: null, installedCLI: false, selected: null, claimsSignature: '', origin: '', request: 0, probeAttempt: null, probeError: '', missingSession: false};
+const nodePlatforms = [
+  {target: 'darwin/arm64', os: 'darwin', arch: 'arm64', buttonId: 'node-platform-darwin-arm64', statusId: 'node-platform-status-darwin-arm64', label: 'macOS · Apple Silicon', help: '安装固定版本 hbx 与专属轻量隔离环境（Apple Virtualization）；不接管已有 VM，关闭终端后后台守护进程继续运行。'},
+  {target: 'linux/amd64', os: 'linux', arch: 'amd64', buttonId: 'node-platform-linux-amd64', statusId: 'node-platform-status-linux-amd64', label: 'Linux · x86_64 (KVM)', help: '安装固定版本 hbx 与 Firecracker/KVM 隔离环境（需宿主支持 /dev/kvm）；支持随时通过 hbx node panic-stop 强制停机。'},
+  {target: 'linux/arm64', os: 'linux', arch: 'arm64', buttonId: 'node-platform-linux-arm64', statusId: 'node-platform-status-linux-arm64', label: 'Linux · ARM64 (KVM)', help: '安装固定版本 hbx 与 Firecracker/KVM 隔离环境（需宿主支持 /dev/kvm）；支持随时通过 hbx node panic-stop 强制停机。'},
+];
+const nodePair = {session: null, busy: false, polling: false, timer: null, installedCLI: false, selected: null, claimsSignature: '', origin: '', request: 0, probeAttempt: null, probeError: '', missingSession: false, platform: 'darwin/arm64', supportedTargets: ['darwin/arm64'], bootstrapUnavailable: false};
+function parseSupportedTargets(bootstrap) {
+  const valid = new Set(nodePlatforms.map(item => item.target));
+  if (Array.isArray(bootstrap?.supported_targets)) {
+    const filtered = [...new Set(bootstrap.supported_targets.filter(target => typeof target === 'string' && valid.has(target)))];
+    if (filtered.length) return filtered;
+  }
+  return ['darwin/arm64'];
+}
+function selectedNodePlatform() {
+  return nodePlatforms.find(item => item.target === nodePair.platform) || nodePlatforms[0];
+}
+function selectNodePlatform(target) {
+  if (!nodePlatforms.some(item => item.target === target)) return;
+  nodePair.platform = target;
+  renderNodePair();
+}
+function renderNodePlatforms() {
+  const active = selectedNodePlatform();
+  const supportedSet = new Set(nodePair.supportedTargets || []);
+  text('node-platform-badge', active.label);
+  for (const item of nodePlatforms) {
+    const button = $(item.buttonId);
+    const supported = supportedSet.has(item.target);
+    button.setAttribute('aria-pressed', String(item.target === active.target));
+    button.classList.toggle('is-supported', supported);
+    text(item.statusId, supported ? '一键安装可用' : '手动 CLI 接入');
+  }
+  const activeSupported = supportedSet.has(active.target);
+  const suffix = activeSupported || nodePair.installedCLI ? '' : ' 当前服务端未托管该平台一键安装包，可先安装 hbx 后点击右上角「已安装 CLI？」通过 hbx node connect 手动接入。';
+  text('node-platform-help', active.help + suffix);
+}
 function nodePairKey() { return `hybrid-node-pair:${app.user?.project || ''}:${app.user?.subject || ''}`; }
 function savedNodePair() { try { const value = localStorage.getItem(nodePairKey()); return /^[a-z][a-z0-9-]{0,62}$/.test(value || '') ? value : ''; } catch { return ''; } }
 function rememberNodePair(id) { try { localStorage.setItem(nodePairKey(), id || ''); } catch { /* Session progress remains usable without browser storage. */ } }
@@ -372,16 +408,40 @@ function setNodePairSession(value, reset = false) {
 async function openNodePair() {
   if (!isOwner() || !app.connected || nodePair.busy) return;
   $('node-dialog').showModal(); $('node-dialog-close').focus(); pairError(''); pairFeedback('');
-  const request = ++nodePair.request; nodePair.busy = true; renderNodePair();
+  const request = ++nodePair.request; nodePair.busy = true; nodePair.bootstrapUnavailable = false; renderNodePair();
   try {
-    await api('/api/node-onboarding/bootstrap');
-    if (request !== nodePair.request) return;
+    let bootstrapMissing = false;
+    try {
+      const bootstrap = await api('/api/node-onboarding/bootstrap');
+      if (request !== nodePair.request) return;
+      nodePair.supportedTargets = parseSupportedTargets(bootstrap);
+      if (!nodePair.supportedTargets.includes(nodePair.platform)) nodePair.platform = nodePair.supportedTargets[0];
+    } catch (error) {
+      if (request !== nodePair.request) return;
+      if (error.status !== 503) throw error;
+      bootstrapMissing = true;
+      nodePair.bootstrapUnavailable = true;
+      nodePair.supportedTargets = [];
+    }
     nodePair.origin = location.origin;
     const saved = savedNodePair();
     const session = saved ? await api(`/api/enrollment-sessions/${saved}`) : await api('/api/enrollment-sessions', {project: app.user.project, ttl_seconds: 600});
     if (request !== nodePair.request) return;
+    if (bootstrapMissing) {
+      nodePair.installedCLI = true;
+      pairError('节点一键安装托管包尚未配置（503），已切换为手动 hbx CLI 接入命令。');
+    }
     setNodePairSession(session, true);
-  } catch (error) { if (request === nodePair.request) { pairError(error.message); if ([404, 410].includes(error.status) && savedNodePair()) { nodePair.missingSession = true; nodePair.session = null; rememberNodePair(''); } } }
+  } catch (error) {
+    if (request === nodePair.request) {
+      if (error.status === 503 || nodePair.bootstrapUnavailable) {
+        pairError('节点一键安装服务尚未配置（503）。请先在服务端配置 onboarding release，或使用已安装的 hbx CLI 手动登记节点。');
+      } else {
+        pairError(error.message);
+      }
+      if ([404, 410].includes(error.status) && savedNodePair()) { nodePair.missingSession = true; nodePair.session = null; rememberNodePair(''); }
+    }
+  }
   finally { if (request === nodePair.request) { nodePair.busy = false; renderNodePair(); scheduleNodePair(); } }
 }
 async function newNodePair() {
@@ -420,7 +480,7 @@ function renderNodeClaims(session) {
   for (const claim of claims) {
     const card = el('label', 'node-claim'); const radio = el('input'); radio.type = 'radio'; radio.name = 'node-claim'; radio.value = claim.attempt_id; radio.checked = claim.attempt_id === nodePair.selected;
     radio.addEventListener('change', () => { nodePair.selected = claim.attempt_id; $('node-key-confirm').checked = false; renderNodePair(); });
-    const detail = el('span', 'node-claim-detail'); detail.append(el('strong', '', claim.hostname || claim.name), el('span', 'muted', `${claim.os === 'darwin' ? 'macOS' : claim.os} · ${claim.arch} · ${claim.name}`));
+    const detail = el('span', 'node-claim-detail'); detail.append(el('strong', '', claim.hostname || claim.name), el('span', 'muted', `${claim.os === 'darwin' ? 'macOS' : claim.os === 'linux' ? 'Linux' : claim.os} · ${claim.arch} · ${claim.name}`));
     const code = el('span', 'node-verification'); code.append(el('small', '', '核对终端验证码'), el('code', '', claim.verification_code));
     const fingerprint = el('span', 'node-fingerprint'); fingerprint.append(el('small', '', '设备密钥 SHA-256'), el('code', '', claim.fingerprint));
     detail.append(fingerprint); card.append(radio, detail, code); list.append(card);
@@ -429,7 +489,8 @@ function renderNodeClaims(session) {
 function renderNodePair() {
   const session = nodePair.session, state = session?.state, approved = ['approved', 'enrolled'].includes(state), finished = ['cancelled', 'expired'].includes(state), node = session?.node;
   const ready = Boolean(node && usableNode(node));
-  text('node-pair-project', `${app.user?.project || '当前项目'} · 项目共享`);
+  text('node-pair-project', `${app.user?.project || '当前工作空间'} · 共享算力池`);
+  renderNodePlatforms();
   $('node-command-section').hidden = approved || finished;
   $('node-claims-section').hidden = approved || finished || !session?.claims?.length;
   $('node-progress-section').hidden = !approved && !finished;
@@ -443,7 +504,7 @@ function renderNodePair() {
   const remaining = session ? Math.max(0, Math.ceil((Date.parse(session.expires_at) - Date.now()) / 1000)) : 0;
   text('node-pair-expiry', remaining ? `${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, '0')} 后过期` : session ? '等待更新有效期' : '');
   text('node-waiting-title', session?.claims?.length ? '已发现机器，请核对下方信息' : nodePair.busy && !session ? '正在准备接入' : '等待机器连接');
-  text('node-waiting-description', session?.claims?.length ? '复制命令本身不会授权，确认后才会接入。' : '在目标 Mac 运行命令后，这里会自动更新。');
+  text('node-waiting-description', session?.claims?.length ? '复制命令本身不会授权，确认后才会接入。' : '在目标机器终端运行命令后，这里会自动更新。');
   if (session && !approved) renderNodeClaims(session);
   const locked = nodePair.busy || !isOwner() || finished || approved;
   for (const id of ['node-limit-cpu', 'node-limit-memory', 'node-limit-vms', 'node-limit-disk', 'node-limit-free', 'node-key-confirm']) $(id).disabled = locked;
@@ -456,7 +517,7 @@ function renderNodePair() {
   if (finished) { text('node-result-title', state === 'expired' ? '这次接入已过期' : '这次接入已取消'); text('node-result-description', '现有节点和 VM 不受影响。需要接入时，重新生成命令。'); $('node-install-progress').replaceChildren(); text('node-result-detail', ''); }
   else if (approved) {
     text('node-result-title', ready ? `${node.name} 已准备好` : node?.setup?.state === 'failed' ? '安装需要处理' : '正在准备计算节点');
-    text('node-result-description', ready ? '可以在这台 Mac 上创建 VM，进入终端并保存工作文件。' : '设备身份已经确认。安装与能力检查可能需要几分钟，可关闭面板稍后继续。');
+    text('node-result-description', ready ? '可以在这台计算节点上创建 VM，进入终端并保存工作文件。' : '设备身份已经确认。安装与能力检查可能需要几分钟，可关闭面板稍后继续。');
     const stage = node?.setup?.stage, status = node?.status;
     const phases = [
       ['机器身份已确认', true, false],
@@ -466,7 +527,7 @@ function renderNodePair() {
     ];
     const progress = $('node-install-progress'); progress.replaceChildren();
     for (const [label, done, active] of phases) { const item = el('li', done ? 'complete' : active ? 'active' : ''); item.append(el('span', 'node-check-mark', done ? '✓' : active ? '•' : '○'), el('span', '', label), el('small', '', done ? '已完成' : active ? '检查中' : '等待')); progress.append(item); }
-    text('node-result-detail', node?.setup?.state === 'failed' ? node.setup.message || '请查看目标 Mac 的安装输出，修复后重新运行同一命令。' : status?.reason || node?.setup?.message || (node ? `最后联系：${time(node.last_seen)}` : '等待目标 Mac 领取设备身份并继续安装。'));
+    text('node-result-detail', node?.setup?.state === 'failed' ? node.setup.message || '请查看目标机器的安装输出，修复后重新运行同一命令。' : status?.reason || node?.setup?.message || (node ? `最后联系：${time(node.last_seen)}` : '等待目标机器领取设备身份并继续安装。'));
     if (ready) rememberNodePair('');
   }
 }
@@ -870,8 +931,9 @@ $('node-add-open').addEventListener('click', openNodePair); $('node-pending-open
 for (const id of ['node-dialog-close', 'node-pair-done']) $(id).addEventListener('click', closeNodePair);
 $('node-dialog').addEventListener('close', () => { clearTimeout(nodePair.timer); nodePair.timer = null; renderNodePending(); });
 $('node-dialog').addEventListener('cancel', () => { clearTimeout(nodePair.timer); nodePair.timer = null; });
+for (const item of nodePlatforms) $(item.buttonId).addEventListener('click', () => selectNodePlatform(item.target));
 $('node-command-mode').addEventListener('click', () => { nodePair.installedCLI = !nodePair.installedCLI; renderNodePair(); });
-$('node-command-copy').addEventListener('click', async () => { const value = nodePairCommand(nodePair.origin, nodePair.session?.id, nodePair.installedCLI); if (!value) return; try { await navigator.clipboard.writeText(value); pairFeedback('接入命令已复制。请在目标 Mac 的终端运行。'); } catch { pairFeedback('浏览器未允许复制，请选中命令手动复制。'); } });
+$('node-command-copy').addEventListener('click', async () => { const value = nodePairCommand(nodePair.origin, nodePair.session?.id, nodePair.installedCLI); if (!value) return; try { await navigator.clipboard.writeText(value); pairFeedback('接入命令已复制。请在目标机器的终端运行。'); } catch { pairFeedback('浏览器未允许复制，请选中命令手动复制。'); } });
 $('node-key-confirm').addEventListener('change', renderNodePair); $('node-approve-form').addEventListener('submit', approveNodePair);
 $('node-pair-cancel').addEventListener('click', cancelNodePair); $('node-pair-retry').addEventListener('click', retryNodePair); $('node-pair-new').addEventListener('click', newNodePair);
 $('node-pair-create').addEventListener('click', async () => { const id = nodePair.session?.node_id; closeNodePair(); await refresh(); if (id && usableNode(nodeFor(id) || {})) { changeView('sandboxes'); openCreate(id); } else showError('节点状态已变化，请检查运行时与访问连接。'); });
@@ -942,7 +1004,7 @@ function clearPrivateState() {
   app.data = null; app.selected = null; app.fileSelection = null; app.fileSignature = null; app.fileRequest++; app.files.clear(); app.fileBusy.clear(); app.mounts.clear(); app.busy.clear();
   const terminal = app.terminal; app.terminal = null;
   if (terminal) { terminal.closed = true; terminal.ready = false; terminal.abort.abort(); clearTimeout(terminal.pollTimer); clearTimeout(terminal.resizeTimer); closeTerminalSocket(terminal); terminal.observer?.disconnect(); terminal.term.dispose?.(); }
-  nodePair.request++; clearTimeout(nodePair.timer); nodePair.timer = null; nodePair.session = null; nodePair.busy = nodePair.polling = false; nodePair.claimsSignature = ''; nodePair.selected = null; nodePair.probeAttempt = null; nodePair.probeError = ''; nodePair.missingSession = false;
+  nodePair.request++; clearTimeout(nodePair.timer); nodePair.timer = null; nodePair.session = null; nodePair.busy = nodePair.polling = false; nodePair.claimsSignature = ''; nodePair.selected = null; nodePair.probeAttempt = null; nodePair.probeError = ''; nodePair.missingSession = false; nodePair.platform = 'darwin/arm64'; nodePair.supportedTargets = ['darwin/arm64']; nodePair.bootstrapUnavailable = false;
   resizing.sandbox = null; resizing.request = null;
   for (const id of ['detail-dialog', 'create-dialog', 'resize-dialog', 'limits-dialog', 'node-dialog']) if ($(id).open) $(id).close();
   for (const id of ['sandbox-rows', 'node-cards', 'operation-rows', 'detail-info', 'detail-technical', 'detail-resources', 'detail-operations', 'detail-lifecycle', 'file-list', 'file-breadcrumbs', 'mount-status', 'terminal-host', 'node-claims', 'node-install-progress']) $(id).replaceChildren();
@@ -953,13 +1015,58 @@ function clearPrivateState() {
   app.sandboxSignature = app.nodeSignature = app.operationSignature = app.mountSignature = null;
   clearQuotaForm(); renderAdminControls(); disableActions(); if (app.authMode === 'sso') showSSO(null);
 }
+function safeAvatarURL(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 1024) return '';
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' && !parsed.username && !parsed.password ? parsed.href : '';
+  } catch { return ''; }
+}
+function formatIdentityName(user) {
+  if (!user) return '尚未登录';
+  const handle = typeof user.preferred_username === 'string' ? user.preferred_username.trim() : '';
+  if (handle) return handle.startsWith('@') ? handle : `@${handle}`;
+  const name = typeof user.name === 'string' ? user.name.trim() : '';
+  if (name) return name;
+  const email = typeof user.email === 'string' ? user.email.trim() : '';
+  if (email) return email;
+  const subject = typeof user.subject === 'string' ? user.subject.trim() : '';
+  if (subject && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(subject)) return subject;
+  return '已登录用户';
+}
+function renderIdentityAvatar(user, displayName) {
+  const avatar = $('identity-avatar');
+  const fallback = user ? (displayName.replace(/^@/, '').trim().slice(0, 1).toUpperCase() || 'U') : 'H';
+  const picture = user ? safeAvatarURL(user.picture) : '';
+  if (!picture) {
+    avatar.classList.remove('has-image');
+    avatar.replaceChildren();
+    avatar.textContent = fallback;
+    return;
+  }
+  const img = el('img', 'avatar-img');
+  img.alt = '';
+  img.referrerPolicy = 'no-referrer';
+  img.src = picture;
+  img.addEventListener('error', () => {
+    if (avatar.contains(img)) {
+      avatar.classList.remove('has-image');
+      avatar.replaceChildren();
+      avatar.textContent = fallback;
+    }
+  });
+  avatar.classList.add('has-image');
+  avatar.replaceChildren(img);
+}
 function showSSO(user) {
   app.authMode = 'sso'; app.user = user || null;
-  text('environment-badge', 'DEV');
-  text('environment-note', '企业 SSO 开发环境 · 实例与操作受项目权限约束');
-  const displayName = user?.name || user?.email || (user?.subject && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(user.subject) ? user.subject : user ? '企业账号' : '尚未登录');
-  text('identity-name', displayName); $('identity-name').title = user?.subject || '';
-  text('identity-role', user ? `${user.project} · ${user.role}` : '企业单点登录');
+  text('environment-note', 'GitHub OAuth 已认证 · 权限按工作空间隔离');
+  const displayName = formatIdentityName(user);
+  text('identity-name', displayName); $('identity-name').title = user?.email || user?.preferred_username || user?.subject || '';
+  renderIdentityAvatar(user, displayName);
+  text('identity-role', user ? `${user.project} · ${user.role}` : 'GitHub OAuth 登录');
   $('logout').hidden = !user;
   $('login-panel').hidden = Boolean(user); renderAdminControls();
 }

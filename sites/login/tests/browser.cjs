@@ -122,6 +122,8 @@ async function run() {
     await logout.page.locator('#login-notice').waitFor({state: 'visible'});
     assert.equal(logout.state.logoutCalls, 1);
     assert.match(await logout.page.locator('#login-notice').innerText(), /已退出/);
+    assert.equal(await logout.page.locator('#login-label').innerText(), '使用 GitHub 登录');
+    assert.doesNotMatch(await logout.page.locator('body').innerText(), /企业 SSO|企业账号|团队管理员/);
     await assertCleanup(logout.page);
     checks.push('Authenticated console logout makes one CSRF-bound request, clears private DOM, and opens the standalone signed-out login page');
 
