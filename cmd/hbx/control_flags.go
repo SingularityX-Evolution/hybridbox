@@ -13,6 +13,11 @@ import (
 )
 
 func applyM1ControlFlags(fs *flag.FlagSet) func(*control.Config) error {
+	var extraClientIDs []string
+	fs.Func("oidc-extra-client-id", "additional allowed OIDC token audience (repeatable or comma-separated, exact match)", func(value string) error {
+		extraClientIDs = append(extraClientIDs, strings.Split(value, ",")...)
+		return nil
+	})
 	mode := fs.String("registration-mode", string(protocol.RegistrationClosed), "closed, oidc-domain or open")
 	domains := fs.String("registration-domains", "", "comma-separated OIDC domains")
 	var q protocol.QuotaSpec
@@ -22,6 +27,7 @@ func applyM1ControlFlags(fs *flag.FlagSet) func(*control.Config) error {
 	fs.IntVar(&q.MaxDiskGiB, "default-max-disk-gib", 0, "default disk limit in GiB")
 	secret := fs.String("relay-report-secret-file", "", "private relay reporting secret file")
 	return func(cfg *control.Config) error {
+		cfg.ExtraClientIDs = extraClientIDs
 		cfg.RegistrationMode = protocol.RegistrationMode(*mode)
 		for _, d := range strings.Split(*domains, ",") {
 			if d = strings.TrimSpace(d); d != "" {

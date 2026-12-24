@@ -66,6 +66,8 @@ func NewSupervisor(ctx context.Context, cfg Config) (*Supervisor, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Freeze the validated audience list across writer recovery generations.
+	cfg.ExtraClientIDs = initial.cfg.ExtraClientIDs
 	tc, err := initial.TLSConfig()
 	if err != nil {
 		_ = initial.Close()

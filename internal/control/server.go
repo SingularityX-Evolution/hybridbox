@@ -17,9 +17,11 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/oidcnet"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
@@ -33,6 +35,7 @@ type Config struct {
 
 	RegistrationMode                     protocol.RegistrationMode
 	RegistrationDomains                  []string
+	ExtraClientIDs                       []string
 	DefaultQuota                         protocol.QuotaSpec
 	RelayReportSecret                    string `json:"-"`
 	StateDir, Issuer, ClientID, Project  string
@@ -87,6 +90,33 @@ type apiError struct {
 
 func (e *apiError) Error() string             { return e.msg }
 func fail(status int, code, msg string) error { return &apiError{status, code, msg} }
+func (cfg *Config) normalizeExtraClientIDs() error {
+	seen := map[string]bool{cfg.ClientID: true}
+	var extra []string
+	for _, raw := range cfg.ExtraClientIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || strings.IndexFunc(raw, unicode.IsControl) >= 0 {
+			return errors.New("extra OIDC client IDs must be nonempty and contain no control characters")
+		}
+		if !seen[id] {
+			extra = append(extra, id)
+			seen[id] = true
+		}
+	}
+	cfg.ExtraClientIDs = extra
+	return nil
+}
+
+// Called only after the provider has verified the signature, issuer and time.
+func (cfg Config) acceptsAudience(aud []string) bool {
+	for _, value := range aud {
+		if value == cfg.ClientID || slices.Contains(cfg.ExtraClientIDs, value) {
+			return true
+		}
+	}
+	return false
+}
+
 func New(cfg Config) (*Server, error) {
 	return newServer(context.Background(), cfg, false)
 }
@@ -104,6 +134,9 @@ func newServer(parent context.Context, cfg Config, recovery bool) (*Server, erro
 		return nil, fmt.Errorf("state directory, issuer, client ID and valid project are required")
 	}
 	if err := (protocol.SnapshotQuotaSpec{MaxSnapshots: cfg.DefaultMaxSnapshots, MaxSnapshotMiB: cfg.DefaultMaxSnapshotMiB}).Validate(); err != nil {
+		return nil, err
+	}
+	if err := cfg.normalizeExtraClientIDs(); err != nil {
 		return nil, err
 	}
 	if err := cfg.configureM1(); err != nil {
@@ -199,7 +232,11 @@ func newServer(parent context.Context, cfg Config, recovery bool) (*Server, erro
 		return nil, fmt.Errorf("OIDC discovery: %w", e)
 	}
 	// The provider's remote keyset outlives startup's discovery timeout.
-	s.verifier = provider.Verifier(&oidc.Config{ClientID: cfg.ClientID, SupportedSigningAlgs: []string{"RS256", "ES256", "EdDSA"}})
+	if len(cfg.ExtraClientIDs) == 0 {
+		s.verifier = provider.Verifier(&oidc.Config{ClientID: cfg.ClientID, SupportedSigningAlgs: []string{"RS256", "ES256", "EdDSA"}})
+	} else {
+		s.verifier = provider.Verifier(&oidc.Config{SkipClientIDCheck: true, SupportedSigningAlgs: []string{"RS256", "ES256", "EdDSA"}})
+	}
 	if err := parent.Err(); err != nil {
 		_ = st.close()
 		return nil, err
@@ -342,6 +379,9 @@ func (s *Server) authenticate(r *http.Request) (actor, error) {
 		id, e := s.verifier.Verify(r.Context(), strings.TrimPrefix(token, "Bearer "))
 		if e != nil {
 			return actor{}, fail(401, "unauthorized", "token verification failed")
+		}
+		if len(s.cfg.ExtraClientIDs) > 0 && !s.cfg.acceptsAudience(id.Audience) {
+			return actor{}, fail(401, "unauthorized", "token audience rejected")
 		}
 		if id.Subject == "" {
 			return actor{}, fail(401, "unauthorized", "token subject missing")
