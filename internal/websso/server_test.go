@@ -111,7 +111,7 @@ func setup(t *testing.T) *fixture {
 			respond(w, 200, map[string]bool{"view": true, "use": !f.sandboxUseDenied && role != "viewer", "manage": !f.sandboxUseDenied && role != "viewer", "share": role == "owner", "delete": role == "owner"})
 			return
 		}
-		respond(w, 200, Identity{sub, role, "test-project"})
+		respond(w, 200, Identity{Subject: sub, Role: role, Project: "test-project"})
 	}))
 	t.Cleanup(control.Close)
 	ca := filepath.Join(t.TempDir(), "ca.pem")
@@ -581,5 +581,43 @@ func TestExpiredPageSessionReturnsToLoginWithoutAffectingPublicLanding(t *testin
 	}
 	if retry := f.request("GET", w.Header().Get("Location"), nil, nil); retry.Code != http.StatusOK {
 		t.Fatal("expired login page unavailable", retry.Code)
+	}
+}
+
+func TestVerifiedProfileSeparateFromLiveAuthority(t *testing.T) {
+	f := setup(t)
+	f.claims = map[string]any{"name": " \n李" + strings.Repeat("华", 200), "preferred_username": "ali\x00ce", "email": "a\r@example.test", "picture": "https://images.example.test/avatar?a=1", "project": "other", "role": "owner", "subject": "mallory"}
+	cookie, _ := f.login("alice")
+	f.mu.Lock()
+	f.controlRole = "viewer"
+	f.mu.Unlock()
+	w := f.request("GET", "/api/session", cookie, nil)
+	var got struct{ User Identity }
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	want := Identity{Subject: "alice", Role: "viewer", Project: "test-project", Name: "李" + strings.Repeat("华", 127), PreferredUsername: "alice", Email: "a@example.test", Picture: "https://images.example.test/avatar?a=1"}
+	if got.User != want {
+		t.Errorf("session user = %+v", got.User)
+	}
+	for _, picture := range []any{"javascript:alert(1)", "http://example.test", "https://", "https://:443", "https://a@b/", "https://a/\\x", "https://a/\n", "https://a/" + strings.Repeat("p", 503), 123} {
+		f.mu.Lock()
+		f.claims = map[string]any{"picture": picture, "name": "Bob"}
+		f.mu.Unlock()
+		bob, _ := f.login("bob")
+		w = f.request("GET", "/api/session", bob, nil)
+		if strings.Contains(w.Body.String(), "picture") || !strings.Contains(w.Body.String(), "\"name\":\"Bob\"") {
+			t.Fatalf("unexpected display data: %s", w.Body.String())
+		}
+	}
+	for _, path := range []string{"/auth/config", "/api/auth/config"} {
+		f.s.cfg.AuthProviderName = ""
+		if w := f.request("GET", path, nil, nil); w.Code != 200 || strings.Contains(w.Body.String(), "provider_name") {
+			t.Fatal(w.Body.String())
+		}
+		f.s.cfg.AuthProviderName = "Example"
+		if w := f.request("GET", path, nil, nil); w.Code != 200 || !strings.Contains(w.Body.String(), "\"provider_name\":\"Example\"") {
+			t.Fatal(w.Body.String())
+		}
 	}
 }

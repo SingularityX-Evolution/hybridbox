@@ -442,7 +442,7 @@ func TestOpenFilesRejectsUnboundGrantAndIncompleteResponse(t *testing.T) {
 			defer control.Close()
 			f.s.cfg.ControlURL = control.URL
 			f.s.controlClient = control.Client()
-			client, _, err := f.s.openFiles(context.Background(), "existing-token", Identity{"alice", "operator", "test-project"}, "sbx-test")
+			client, _, err := f.s.openFiles(context.Background(), "existing-token", Identity{Subject: "alice", Role: "operator", Project: "test-project"}, "sbx-test")
 			if client != nil {
 				defer client.Close()
 			}

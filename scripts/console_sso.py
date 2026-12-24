@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 from console import APIError, Console, sizing_cli_error
 from dev import Lab, ROOT, load, save
 
+PROJECT = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
 SESSION = re.compile(r'^[A-Za-z0-9_-]{24,128}$')
 
 
@@ -53,7 +54,8 @@ class UserLab(Lab):
 
 class UserConsole(Console):
     def __init__(self, manager, ident, token, csrf, user, expires):
-        super().__init__(manager.state)
+        super().__init__(manager.project_state(user['project']))
+        self.isolated_project = manager.multi_tenant
         self.manager, self.user, self.expires = manager, user, expires
         self.token = token
         self.csrf = csrf
@@ -65,7 +67,7 @@ class UserConsole(Console):
         cfg = manager.config
         save(self.config_path, {'url': cfg['control_url'], 'ca_file': cfg['control_ca_file'],
                                'token': token, 'issuer': cfg['issuer'], 'client_id': cfg['client_id'],
-                               'project': cfg['project']})
+                               'project': user['project']})
         self.terminals.expired = lambda: self.closed or time.time() >= self.expires
 
     def lab(self):
@@ -140,9 +142,13 @@ class SSOConsole:
             raise ValueError('SSO configuration must be a private regular file (0600)')
         self.config = load(config_file)
         cfg = self.config
-        required = ('public_origin', 'bridge_key', 'control_url', 'control_ca_file', 'issuer', 'client_id', 'project')
+        required = ('public_origin', 'bridge_key', 'control_url', 'control_ca_file', 'issuer', 'client_id')
+        if cfg.get('multi_tenant') is not True:
+            required += ('project',)
         if any(not isinstance(cfg.get(key), str) or not cfg[key] for key in required):
             raise ValueError('Incomplete enterprise bridge configuration')
+        if type(cfg.get('multi_tenant', False)) is not bool:
+            raise ValueError('multi_tenant must be boolean')
         for key in ('public_origin', 'control_url'):
             value = urlsplit(cfg[key])
             if value.scheme != 'https' or not value.netloc or value.username or value.password or value.query or value.fragment or value.path:
@@ -174,6 +180,24 @@ class SSOConsole:
         self.thread = threading.Thread(target=self.sweep, daemon=True)
         self.thread.start()
 
+    @property
+    def multi_tenant(self):
+        return self.config.get('multi_tenant') is True or self.config['project'] == '*'
+
+    def project_state(self, project):
+        if not self.multi_tenant:
+            return self.state
+        # Limits, operation intents and generated recipes must not share the
+        # demo manifest. Hashing also separates IDs on case-insensitive hosts.
+        directory = self.state / ('project-' + hashlib.sha256(project.encode()).hexdigest())
+        directory.mkdir(mode=0o700, exist_ok=True)
+        if directory.is_symlink() or directory.stat().st_mode & 0o077:
+            raise ValueError('Project directory must be private')
+        manifest = directory / 'lab.json'
+        if not manifest.exists():
+            save(manifest, {'repository': str(ROOT), 'sandboxes': [], 'create_intents': []})
+        return directory
+
     def bridge_identity(self, headers):
         key, ident = headers.get('X-Sbx-Bridge-Key', ''), headers.get('X-Sbx-Session', '')
         if not secrets.compare_digest(key, self.config['bridge_key']) or not SESSION.fullmatch(ident):
@@ -197,7 +221,9 @@ class SSOConsole:
             raise APIError(503, 'identity_unavailable', '暂时无法验证企业身份，请稍后重试') from None
         if (not isinstance(user, dict) or not isinstance(user.get('subject'), str) or not user['subject']
                 or user.get('role') not in ('owner', 'operator', 'viewer')
-                or user.get('project') != self.config['project']):
+                or not isinstance(user.get('project'), str)
+                or (not PROJECT.fullmatch(user['project']) if self.multi_tenant
+                    else user['project'] != self.config['project'])):
             raise APIError(403, 'identity_denied', '当前身份未加入此项目')
         return {key: user[key] for key in ('subject', 'role', 'project')}
 
@@ -213,6 +239,8 @@ class SSOConsole:
             raise APIError(401, 'session_required', '企业会话无效')
         try:
             user = self.verify(token)
+            if headers.get('X-HBX-Project', user['project']) != user['project']:
+                raise APIError(403, 'identity_changed', '项目已变化，请重新登录')
             # exp is read only after control has cryptographically verified this exact token.
             payload = token.split('.')[1]
             claims = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))

@@ -184,7 +184,7 @@ func TestPrivatePairingRequiresCurrentOwnerAndCSRF(t *testing.T) {
 			t.Error("did not use current session token")
 		}
 		if r.URL.Path == "/v1/identity" {
-			respond(w, 200, Identity{"admin", role, "test-project"})
+			respond(w, 200, Identity{Subject: "admin", Role: role, Project: "test-project"})
 			return
 		}
 		mutations++
@@ -244,7 +244,7 @@ func TestNodeProbeRecordsOnlyVerifiedBoundChallenge(t *testing.T) {
 			control := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/v1/identity":
-					respond(w, 200, Identity{"admin", "owner", "test-project"})
+					respond(w, 200, Identity{Subject: "admin", Role: "owner", Project: "test-project"})
 				case "/v1/nodes/node-test/probe-grants":
 					var request protocol.NodeProbeRequest
 					if json.NewDecoder(r.Body).Decode(&request) != nil {
@@ -291,5 +291,49 @@ func TestNodeProbeRecordsOnlyVerifiedBoundChallenge(t *testing.T) {
 				t.Error("probe leaked peer")
 			}
 		})
+	}
+}
+
+func TestPersonalProjectPairingAndSharingUseLiveBinding(t *testing.T) {
+	f := setup(t)
+	prepareOnboarding(t, f.s)
+	control := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		sub := f.tokens[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")]
+		f.mu.Unlock()
+		project := "prj-" + sub
+		if r.URL.Path == "/v1/identity" {
+			respond(w, 200, Identity{Subject: sub, Role: "owner", Project: project})
+			return
+		}
+		if sub == "" || r.Header.Get("X-HBX-Project") != project {
+			t.Error("missing verified project")
+			w.WriteHeader(403)
+			return
+		}
+		if r.URL.Path == "/v1/enrollment-sessions" {
+			var req protocol.EnrollmentSessionRequest
+			if json.NewDecoder(r.Body).Decode(&req) != nil || req.Project != project {
+				t.Error("wrong project in creation request")
+			}
+		}
+		respond(w, 200, map[string]string{"project": project})
+	}))
+	defer control.Close()
+	f.s.cfg.ControlURL, f.s.controlClient = control.URL, control.Client()
+	for _, name := range []string{"alice", "bob"} {
+		c, csrf := f.login(name)
+		for _, path := range []string{"/api/members", "/api/enrollment-sessions/pair-id"} {
+			w := f.request("GET", path, c, map[string]string{"X-HBX-Project": "other"})
+			if w.Code != 200 || !strings.Contains(w.Body.String(), "prj-"+name) {
+				t.Fatal(w.Code, w.Body.String())
+			}
+		}
+		if w := onboardingRequest(f.s, "POST", "/api/enrollment-sessions", "{}", c, csrf); w.Code != 200 {
+			t.Fatal(w.Code)
+		}
+		if w := onboardingRequest(f.s, "POST", "/api/enrollment-sessions", `{"project":"foreign"}`, c, csrf); w.Code != 403 {
+			t.Fatal(w.Code)
+		}
 	}
 }

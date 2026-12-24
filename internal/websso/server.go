@@ -18,12 +18,15 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/oidcnet"
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
 )
@@ -34,6 +37,7 @@ const maxTransactions = 256
 const maxSessions = 256
 
 type Config struct {
+	AuthProviderName        string `json:"auth_provider_name,omitempty"`
 	OnboardingBootstrapFile string `json:"onboarding_bootstrap_file,omitempty"`
 	OnboardingReleaseDir    string `json:"onboarding_release_dir,omitempty"`
 	IssuerConnectAddress    string `json:"issuer_connect_address"`
@@ -50,6 +54,11 @@ type Config struct {
 }
 
 type Identity struct {
+	Name              string `json:"name,omitempty"`
+	PreferredUsername string `json:"preferred_username,omitempty"`
+	Email             string `json:"email,omitempty"`
+	Picture           string `json:"picture,omitempty"`
+
 	Subject string `json:"subject"`
 	Role    string `json:"role"`
 	Project string `json:"project"`
@@ -62,6 +71,7 @@ type session struct {
 	active          sync.RWMutex
 	id, csrf, token string
 	identity        Identity
+	profile         displayProfile
 	expires         time.Time
 	// Protected by Server.mu. Cancelling a stream never waits for active HTTP requests.
 	terminals map[string]context.CancelFunc
@@ -221,6 +231,7 @@ func newServer(ctx context.Context, c Config, oidcClient *http.Client) (*Server,
 		p.Out.Header.Set("X-Sbx-Bridge-Key", s.cfg.BridgeKey)
 		if v, ok := p.In.Context().Value(sessionContextKey{}).(*session); ok {
 			p.Out.Header.Set("Authorization", "Bearer "+v.token)
+			p.Out.Header.Set("X-HBX-Project", v.identity.Project)
 			p.Out.Header.Set("X-Sbx-Session", v.id)
 			p.Out.Header.Set("X-CSRF-Token", v.csrf)
 			p.Out.Header.Set("X-Sbx-CSRF", v.csrf)
@@ -382,9 +393,13 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.URL.Path {
-	case "/auth/config":
+	case "/auth/config", "/api/auth/config":
 		if r.Method == "GET" {
-			respond(w, 200, map[string]string{"mode": "sso", "login_url": "/auth/login"})
+			cfg := map[string]string{"mode": "sso", "login_url": "/auth/login"}
+			if s.cfg.AuthProviderName != "" {
+				cfg["provider_name"] = s.cfg.AuthProviderName
+			}
+			respond(w, 200, cfg)
 			return
 		}
 	case "/auth/login":
@@ -448,7 +463,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		if identity.Subject != v.identity.Subject {
+		if identity.Subject != v.identity.Subject || identity.Project != v.identity.Project {
 			v.active.RUnlock()
 			s.remove(v.id)
 			v.active.RLock()
@@ -460,6 +475,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 				fail(w, 405, "GET required")
 				return
 			}
+			identity.Name, identity.PreferredUsername = v.profile.name, v.profile.username
+			identity.Email, identity.Picture = v.profile.email, v.profile.picture
 			respond(w, 200, map[string]any{"csrf": v.csrf, "user": identity, "expires_at": v.expires})
 			return
 		}
@@ -532,7 +549,7 @@ func (s *Server) pageSession(w http.ResponseWriter, r *http.Request) (bool, stri
 	if err != nil && !errors.Is(err, errDenied) {
 		return false, "unavailable"
 	}
-	if err != nil || identity.Subject != v.identity.Subject {
+	if err != nil || identity.Subject != v.identity.Subject || identity.Project != v.identity.Project {
 		s.remove(v.id)
 		cookie(w, sessionCookie, "", -1)
 		return false, "denied"
@@ -558,6 +575,48 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	cookie(w, transactionCookie, binding, 300)
 	http.Redirect(w, r, s.oauth.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier), oidc.Nonce(nonce)), http.StatusFound)
 }
+
+// Keep optional display data out of the live authority comparisons used by
+// terminals and file peers. A malformed optional claim has no effect on login.
+type displayProfile struct{ name, username, email, picture string }
+
+func verifiedProfile(id *oidc.IDToken) displayProfile {
+	var claims map[string]any
+	if id.Claims(&claims) != nil {
+		return displayProfile{}
+	}
+	text := func(key string) string {
+		value, _ := claims[key].(string)
+		cleaned := strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+				return -1
+			}
+			return r
+		}, value)
+		runes := []rune(strings.TrimSpace(cleaned))
+		return string(runes[:min(128, len(runes))])
+	}
+	picture, _ := claims["picture"].(string)
+	return displayProfile{text("name"), text("preferred_username"), text("email"), profilePicture(picture)}
+}
+
+func profilePicture(raw string) string {
+	if !strings.HasPrefix(raw, "https://") || utf8.RuneCountInString(raw) > 512 || strings.Contains(raw, "\\") ||
+		strings.IndexFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) }) >= 0 {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || strings.HasSuffix(u.Host, ":") {
+		return ""
+	}
+	if port := u.Port(); port != "" {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return ""
+		}
+	}
+	return raw
+}
+
 func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	state := q.Get("state")
@@ -648,7 +707,7 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 	if id.Expiry.Before(expires) {
 		expires = id.Expiry
 	}
-	v := &session{id: random(), csrf: random(), token: raw, identity: identity, expires: expires}
+	v := &session{id: random(), csrf: random(), token: raw, identity: identity, profile: verifiedProfile(id), expires: expires}
 	s.mu.Lock()
 	if len(s.sessions) >= maxSessions {
 		s.mu.Unlock()
@@ -737,10 +796,10 @@ func (s *Server) identity(ctx context.Context, token string) (Identity, error) {
 	if e = json.NewDecoder(io.LimitReader(res.Body, 8192)).Decode(&identity); e != nil {
 		return identity, e
 	}
-	if identity.Subject == "" || identity.Project == "" || (identity.Role != "owner" && identity.Role != "operator" && identity.Role != "viewer") {
+	if identity.Subject == "" || !protocol.ValidID(identity.Project) || (identity.Role != "owner" && identity.Role != "operator" && identity.Role != "viewer") {
 		return identity, errDenied
 	}
-	return identity, nil
+	return Identity{Subject: identity.Subject, Role: identity.Role, Project: identity.Project}, nil
 }
 func (s *Server) getSession(r *http.Request) *session {
 	c, e := r.Cookie(sessionCookie)

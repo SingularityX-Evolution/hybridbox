@@ -279,7 +279,7 @@ func TestTerminalGrantRequestUsesAuthenticatedPinnedControl(t *testing.T) {
 	defer control.Close()
 	f.s.cfg.ControlURL = control.URL
 	f.s.controlClient = control.Client()
-	stream, _, err := f.s.openTerminal(context.Background(), "verified-test-token", Identity{"alice", "operator", "test-project"}, "sbx-test", protocol.TerminalRequest{Cols: 80, Rows: 24})
+	stream, _, err := f.s.openTerminal(context.Background(), "verified-test-token", Identity{Subject: "alice", Role: "operator", Project: "test-project"}, "sbx-test", protocol.TerminalRequest{Cols: 80, Rows: 24})
 	if stream != nil || err == nil {
 		t.Fatal("invalid grant accepted")
 	}

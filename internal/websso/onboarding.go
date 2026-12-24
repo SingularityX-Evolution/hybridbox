@@ -191,7 +191,7 @@ func (s *Server) publicOnboarding(w http.ResponseWriter, r *http.Request) bool {
 		fail(w, 405, "POST required")
 		return true
 	}
-	s.proxyControlJSON(w, r, "/v1/enrollment-sessions/"+parts[0]+"/"+parts[1], "")
+	s.proxyControlJSON(w, r, "/v1/enrollment-sessions/"+parts[0]+"/"+parts[1], "", "")
 	return true
 }
 
@@ -252,11 +252,11 @@ func (s *Server) privateOnboarding(w http.ResponseWriter, r *http.Request, v *se
 		fail(w, 404, "enrollment endpoint not found")
 		return true
 	}
-	s.proxyControlJSON(w, r, "/v1/enrollment-sessions"+path, v.token)
+	s.proxyControlJSON(w, r, "/v1/enrollment-sessions"+path, v.token, identity.Project)
 	return true
 }
 
-func (s *Server) proxyControlJSON(w http.ResponseWriter, r *http.Request, path, token string) {
+func (s *Server) proxyControlJSON(w http.ResponseWriter, r *http.Request, path, token, project string) {
 	var body []byte
 	if r.Method != http.MethodGet {
 		var err error
@@ -264,6 +264,25 @@ func (s *Server) proxyControlJSON(w http.ResponseWriter, r *http.Request, path, 
 		if err != nil || len(body) > 64<<10 || !json.Valid(body) {
 			fail(w, 400, "bounded JSON body required")
 			return
+		}
+		if path == "/v1/enrollment-sessions" {
+			var create protocol.EnrollmentSessionRequest
+			d := json.NewDecoder(bytes.NewReader(body))
+			d.DisallowUnknownFields()
+			if d.Decode(&create) != nil {
+				fail(w, 400, "invalid pairing request")
+				return
+			}
+			if create.Project != "" && create.Project != project {
+				fail(w, 403, "wrong project")
+				return
+			}
+			create.Project = project
+			body, err = json.Marshal(create)
+			if err != nil {
+				fail(w, 400, "invalid pairing request")
+				return
+			}
 		}
 	}
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, s.cfg.ControlURL+path, bytes.NewReader(body))
@@ -274,6 +293,7 @@ func (s *Server) proxyControlJSON(w http.ResponseWriter, r *http.Request, path, 
 	req.Header.Set("Content-Type", "application/json")
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("X-HBX-Project", project)
 	}
 	res, err := s.controlClient.Do(req)
 	if err != nil {

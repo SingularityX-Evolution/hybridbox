@@ -39,18 +39,19 @@ func (s *Server) sharing(w http.ResponseWriter, r *http.Request, v *session) boo
 			return true
 		}
 	}
-	s.proxyControlJSON(w, r, "/v1/"+strings.TrimPrefix(path, "/api/"), v.token)
+	s.proxyControlJSON(w, r, "/v1/"+strings.TrimPrefix(path, "/api/"), v.token, v.identity.Project)
 	return true
 }
 
 // The cached file transport peer is not an authorization cache. Each explicit
 // file request rechecks instance use before reusing its existing grant.
-func (s *Server) checkSandboxUse(ctx context.Context, token, id string) error {
+func (s *Server) checkSandboxUse(ctx context.Context, token, project, id string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.cfg.ControlURL+"/v1/sandboxes/"+id+"/access", nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-HBX-Project", project)
 	res, err := s.controlClient.Do(req)
 	if err != nil {
 		return err

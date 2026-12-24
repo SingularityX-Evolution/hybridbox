@@ -1,5 +1,6 @@
 """Enterprise bridge contracts with isolated fake control identity, no cloud or VM calls."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
 from pathlib import Path
@@ -83,6 +84,55 @@ class SSOTests(unittest.TestCase):
                 c.lab().cli('list')
             self.assertIn(str(c.config_path), run.call_args.args[0])
         self.assertEqual(self.app.verify.call_count, 2)
+
+    def use_control_identity(self):
+        del self.app.verify
+
+        def identity(request, timeout):
+            auth = request.get_header('Authorization')
+            name = next(n for n, value in self.tokens.items() if auth == 'Bearer ' + value)
+            response = MagicMock()
+            response.__enter__.return_value.read.return_value = json.dumps(self.users[name]).encode()
+            return response
+
+        self.app.opener.open = identity
+
+    def test_parallel_personal_projects_isolate_cli_state_and_limits(self):
+        self.use_control_identity()
+        self.app.config['multi_tenant'] = True
+        for name in self.users:
+            self.users[name].update(role='owner', project='prj-' + name)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(lambda name: self.request(user=name), self.users))
+        for name, (status, value) in zip(self.users, responses):
+            self.assertEqual(status, 200, value)
+            session = self.app.sessions[name * 8]
+            cfg = json.loads(session.config_path.read_text())
+            self.assertEqual((cfg['project'], cfg['token']), ('prj-' + name, self.tokens[name]))
+            self.assertEqual(value['user'], self.users[name])
+        alice, bob = (self.app.sessions[name * 8] for name in self.users)
+        self.assertNotEqual(alice.config_path.parent, bob.config_path.parent)
+        self.assertNotEqual(alice.lab().manifest, bob.lab().manifest)
+        alice.admin_limits({'max_vms': 7})
+        self.assertEqual(bob.limits()['max_vms'], 2)
+        self.assertEqual(self.request(headers={'X-HBX-Project': 'prj-bob'})[0], 403)
+        self.assertTrue(bob.config_path.exists())
+        self.assertFalse(alice.config_path.exists())
+
+    def test_project_validation_and_single_project_pin(self):
+        self.use_control_identity()
+        self.users['alice']['project'] = 'prj-alice'
+        with self.assertRaises(console.APIError):
+            self.app.verify(self.tokens['alice'])
+        self.app.config['project'] = '*'
+        for valid in ('prj-alice', '9.A_bc-' + 'x' * 57):
+            self.users['alice']['project'] = valid
+            self.assertEqual(self.app.verify(self.tokens['alice'])['project'], valid)
+        for bad in ('', None, '*', '../other', 'a/b', 'a b', 'a\n', 'a' * 65, 1):
+            self.users['alice']['project'] = bad
+            with self.assertRaises(console.APIError) as caught:
+                self.app.verify(self.tokens['alice'])
+            self.assertEqual(caught.exception.status, 403)
 
     def test_forged_key_never_checks_control_or_creates_session(self):
         self.assertEqual(self.request(headers={'X-Sbx-Bridge-Key': 'forged'})[0], 401)
