@@ -368,7 +368,7 @@
           <summary data-zh="查看完整架构">Explore the architecture</summary>
           <div class="architecture">
             <div class="architecture-intro">
-              <p data-zh="一个控制面管理所有节点。不管宿主机用的是 Linux 还是 macOS，虚拟机里跑的都是 Linux。">One control plane manages the fleet. Both kinds of host run Linux guests.</p>
+              <p data-zh="一个控制面管理所有节点。不管宿主机用的是 Linux 还是 macOS，虚拟机里跑的都是 Linux。">One control plane manages the fleet. Both host types run Linux guests.</p>
               <div class="map" aria-hidden="true">
                 <svg viewBox="0 0 360 252" preserveAspectRatio="none" fill="none">
                   <path d="M60 126V42h240v84L180 42" class="edge"/>
@@ -401,8 +401,8 @@
     <section id="pool" class="chapter wrap" aria-labelledby="pool-title">
       <div class="pool-intro">
         <h2 id="pool-title" data-zh="提前开机，只用一次。">Already booted. Never reused.</h2>
-        <p class="lede"><span data-zh="上午，你把闲置的 Mac 借给同事的 Agent 跑测试。">This morning your Mac runs a teammate’s tests.</span> <span data-zh="下午，你让四个 Agent 在四台电脑上各试一种解法。">This afternoon, you pick four machines and let four agents try four fixes in parallel.</span></p>
-        <p class="lede"><span data-zh="开启预热后，节点提前离线启动空白微虚机。规格合适，几秒就能领用。">A warm pool boots blank microVMs offline. Claim a match and you can start in seconds with fresh keys.</span> <span data-zh="每台微虚机领用时换上新密钥，用完即销毁，内存不会留给下一个人。">After one run, the VM is destroyed. Nobody inherits its memory.</span></p>
+        <p class="lede"><span data-zh="上午，你把闲置的 Mac 借给同事的 Agent 跑测试。">Your Mac runs a teammate’s morning tests.</span> <span data-zh="下午，你让四个 Agent 在四台电脑上各试一种解法。">That afternoon, four agents try four fixes on four machines in parallel.</span></p>
+        <p class="lede"><span data-zh="开启预热后，节点提前离线启动空白微虚机。规格合适，几秒就能领用。">A warm pool boots blank microVMs offline. Claim a match in seconds with fresh keys.</span> <span data-zh="每台微虚机领用时换上新密钥，用完即销毁，内存不会留给下一个人。">After one run, the VM and its memory are destroyed.</span></p>
       </div>
       <div class="lifecycle" role="region" aria-label="Single-use warm pool simulation" data-zh-label="一次性预热池模拟演示" data-phase="blank">
         <svg class="library" width="0" height="0" fill="none" aria-hidden="true">
@@ -481,7 +481,7 @@
         <div class="detail-prose">
           <p data-zh="节点用 hbx agent --warm-pool-config FILE 开启预热。池里的机器没有租户密钥、数据挂载或出网授权。没有合适的就新开一台。领用时检查 BootID，轮换 SSH 密钥。领用失败或停机后，虚拟机直接销毁。">Enable prewarming with hbx agent --warm-pool-config FILE. Idle machines have no tenant keys, mounts or egress grants. If no VM matches, the node boots a new one. A claim verifies BootID and rotates SSH keys. A failed claim or a stop destroys that VM.</p>
           <p data-zh="Firecracker 的 overlay-ro 模式用硬链接共享只读 RootFS，每台虚拟机预分配 1 GiB 增量盘。纯 Go 生成的 seed.img 写入启动配置，无需 debugfs。符合条件的 XFS 工作盘可用 FICLONE 克隆，Mac 使用 APFS clonefile。">In overlay-ro mode, Firecracker hardlinks a read-only base RootFS and gives each VM a 1 GiB preallocated delta disk. Pure Go writes seed.img without debugfs. Eligible XFS work disks can use FICLONE. Macs use APFS clonefile.</p>
-          <p data-zh="工作盘单独管理。销毁计算实例后，保留的工作盘仍可能存在。">Workspace disks are managed separately. A retained disk can outlive the compute instance.</p>
+          <p data-zh="工作盘单独管理。销毁计算实例后，保留的工作盘仍可能存在。">Workspace disks are managed separately; retained disks can outlive compute instances.</p>
           <a class="source" href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/internal/warmpool/pool.go" data-zh="查看预热池实现">Read the pool implementation</a>
         </div>
       </details>
@@ -490,7 +490,7 @@
     <section id="snapshots" class="chapter wrap split" aria-labelledby="snapshot-title">
       <div class="explanation">
         <h2 id="snapshot-title"><span data-zh="换台机器，">Switch machines.</span> <span data-zh="接着写。">Keep your work.</span></h2>
-        <p data-zh="同事贡献的是 Linux 主机，你手边却只有一台 Mac？把 /workspace 做成加密快照，在 Mac 上的新 Linux 虚拟机里恢复。文件跟着你走，进程重新启动。">You started on a teammate’s Linux server. Now your Mac is free. Take an encrypted snapshot of /workspace and restore it in a new Linux VM on your Mac. Restart your processes there.</p>
+        <p data-zh="同事贡献的是 Linux 主机，你手边却只有一台 Mac？把 /workspace 做成加密快照，在 Mac 上的新 Linux 虚拟机里恢复。文件跟着你走，进程重新启动。">Move from a teammate’s Linux server to your now-free Mac: take an encrypted /workspace snapshot, restore it in a new Linux VM, and restart your processes.</p>
         <p data-zh="专用内存目录里的临时令牌不会进快照。打包前先检查工作目录里的 .env 文件，写在里面的密码也会跟着走。">Tokens in the memory-only secrets directory stay behind. Check your .env files first. Any password saved in the workspace travels with it.</p>
         <details>
           <summary data-zh="谁负责导出、加密和签名？">Who exports, encrypts and signs?</summary>
@@ -972,16 +972,70 @@ hbx create demo-mac --node "$MAC_NODE" \
       </div>
     </section>
   </main>
-  <footer class="wrap">
-    <a class="brand" href="#top" aria-label="Back to Hybridbox home" data-zh-label="回到 Hybridbox 首页"><svg aria-hidden="true"><use href="#mark"/></svg>Hybridbox</a>
-    <nav aria-label="Resources" data-zh-label="相关资料">
-      <a href="https://app.hybridbox.singularity-x.ai/console/" target="_blank" rel="noopener noreferrer" data-zh="控制台 ↗">Console ↗</a>
-      <a href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/README.md" data-zh="文档">Docs</a>
-      <a href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/cmd/hbx/main.go" data-zh="命令行源码">CLI source</a>
-      <a href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/SECURITY.md" data-zh="安全政策">Security policy</a>
-      <a href="https://github.com/SingularityX-Evolution/hybridbox">GitHub ↗</a>
-    </nav>
-    <a href="#top" data-zh="回到顶部 ↑">Back to top ↑</a>
-  </footer>
+<footer class="site-footer">
+  <div class="wrap">
+    <div class="footer-main">
+      <div class="footer-about">
+        <a class="brand" href="#top"
+           aria-label="Back to Hybridbox home"
+           data-zh-label="回到 Hybridbox 首页">
+          <svg aria-hidden="true">
+            <use href="#mark"/>
+          </svg>
+          Hybridbox
+        </a>
+
+        <p data-zh="隔离运行 AI Agent。">
+          Isolated AI agents.
+        </p>
+
+        <a class="footer-license"
+           href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/LICENSE"
+           data-zh="开源 · MIT 许可证">
+          Open source · MIT License
+        </a>
+      </div>
+
+      <nav class="footer-nav"
+           aria-label="Footer navigation"
+           data-zh-label="页脚导航">
+
+        <div class="footer-column">
+          <h2 data-zh="产品">Product</h2>
+          <a href="#pool" data-zh="共享算力">Shared compute</a>
+          <a href="#snapshots" data-zh="工作空间">Workspaces</a>
+          <a href="#security" data-zh="安全">Security</a>
+          <a href="#start" data-zh="快速开始">Quickstart</a>
+        </div>
+
+        <div class="footer-column">
+          <h2 data-zh="相关资料">Resources</h2>
+          <a href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/README.md"
+             data-zh="文档">Docs</a>
+          <a href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/cmd/hbx/main.go"
+             data-zh="命令行源码">CLI source</a>
+          <a href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/SECURITY.md"
+             data-zh="安全政策">Security policy</a>
+          <a href="https://github.com/SingularityX-Evolution/hybridbox">
+            GitHub ↗
+          </a>
+        </div>
+
+        <div class="footer-column">
+          <h2 data-zh="开始使用">Launch</h2>
+          <a class="footer-console"
+             href="https://app.hybridbox.singularity-x.ai/console/"
+             target="_blank"
+             rel="noopener noreferrer"
+             data-zh="控制台 ↗">Console ↗</a>
+        </div>
+      </nav>
+    </div>
+
+    <div class="footer-bottom">
+      <a href="#top" data-zh="回到顶部 ↑">Back to top ↑</a>
+    </div>
+  </div>
+</footer>
 </body>
 </html>
