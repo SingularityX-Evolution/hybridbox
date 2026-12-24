@@ -116,6 +116,16 @@ async function verify(page, origin, session) {
     assert.match(await text('title'), lang === 'en' ? /cluster/ : /集群/);
     assert.equal(await text('a[href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/LICENSE"]'),
       lang === 'en' ? 'MIT License' : 'MIT 许可证');
+    const consoleUrl = 'https://app.hybridbox.singularity-x.ai/console/';
+    const consoleLinks = await page.evaluate(target => [...document.querySelectorAll('a[href="' + target + '"]')]
+      .map(el => ({ area: el.closest('header,dialog,main,footer')?.tagName.toLowerCase(), cls: el.className, text: el.textContent.trim(), rel: el.getAttribute('rel') })), consoleUrl);
+    assert.equal(consoleLinks.length, 5, 'Header, drawer, hero, quickstart and footer Console entries');
+    for (const entry of consoleLinks) assert.equal(entry.rel, 'noopener noreferrer', 'Safe external Console link');
+    assert.equal(await text('.nav-console'), lang === 'en' ? 'Console' : '控制台');
+    assert.equal(await text('#drawer .drawer-console'), lang === 'en' ? 'Console' : '控制台');
+    assert.equal(await text('.intro .actions .primary'), lang === 'en' ? 'Open Console' : '进入控制台');
+    assert.equal(await text('footer nav a[href="' + consoleUrl + '"]'), lang === 'en' ? 'Console ↗' : '控制台 ↗');
+    assert.match(await text('.hosted-hint'), lang === 'en' ? /GitHub.*app\.hybridbox\.singularity-x\.ai/ : /GitHub.*控制台.*app\.hybridbox\.singularity-x\.ai/);
     assert.match(await text('.milestones p'), lang === 'en' ? /M3 and M4 are planned/ : /M3、M4 仍在规划中/);
     assert.match(await attr('#theme', 'aria-label'), lang === 'en' ? /theme/ : /模式/);
     if (lang === 'zh') {

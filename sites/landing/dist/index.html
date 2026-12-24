@@ -57,6 +57,7 @@
         <button id="language" aria-label="Switch to Chinese"><svg class="icon" aria-hidden="true"><use href="#i-globe"/></svg><span lang="zh-CN">中文</span></button>
         <button id="theme" aria-label="Switch to light theme"><svg class="icon" aria-hidden="true"><use class="sun" href="#i-sun"/><use class="moon" href="#i-moon"/></svg></button>
         <a class="repo" href="https://github.com/SingularityX-Evolution/hybridbox">GitHub <svg class="icon" aria-hidden="true"><use href="#i-away"/></svg></a>
+        <a class="nav-console" href="https://app.hybridbox.singularity-x.ai/console/" target="_blank" rel="noopener noreferrer"><span data-zh="控制台">Console</span><svg class="icon" aria-hidden="true"><use href="#i-away"/></svg></a>
         <button id="menu" aria-label="Open navigation" data-zh-label="打开导航" aria-haspopup="dialog" aria-controls="drawer" aria-expanded="false"><span></span><span></span></button>
       </div>
     </div>
@@ -70,6 +71,7 @@
         <a href="#security" data-zh="安全边界">Security</a>
         <a href="#start" data-zh="快速上手">Quickstart</a>
         <a href="https://github.com/SingularityX-Evolution/hybridbox">GitHub <svg class="icon" aria-hidden="true"><use href="#i-away"/></svg></a>
+        <a class="drawer-console" href="https://app.hybridbox.singularity-x.ai/console/" target="_blank" rel="noopener noreferrer"><span data-zh="控制台">Console</span><svg class="icon" aria-hidden="true"><use href="#i-away"/></svg></a>
       </nav>
     </dialog>
   </header>
@@ -83,7 +85,8 @@
         <p class="intro-narrow"><span data-zh="用 hbx 共享闲置的 Linux 主机或 Mac。">Share your Linux PC or Mac with hbx.</span>
           <span data-zh="需要时，调动整个集群并行跑 AI Agent。">Run AI agents across the same pool.</span></p>
         <div class="actions">
-          <a class="button primary" href="#start" data-start="use"><span data-zh="跑 Agent">Run agents</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
+          <a class="button primary" href="https://app.hybridbox.singularity-x.ai/console/" target="_blank" rel="noopener noreferrer"><span data-zh="进入控制台">Open Console</span><svg class="icon" aria-hidden="true"><use href="#i-away"/></svg></a>
+          <a class="button secondary" href="#start" data-start="use"><span data-zh="快速上手">Quickstart</span><svg class="icon down" aria-hidden="true"><use href="#i-arrow"/></svg></a>
           <a class="text-link" href="#start" data-start="share"><span data-zh="贡献电脑">Add my machine</span><svg class="icon down" aria-hidden="true"><use href="#i-arrow"/></svg></a>
         </div>
       </div>
@@ -767,7 +770,8 @@
             <code data-for="windows" hidden>irm https://hybridbox.singularity-x.ai/install.ps1 | iex</code>
             <button class="copy" data-copy="install" aria-label="Copy install command" data-zh-label="复制安装命令"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg></button>
           </div>
-          <p><span data-zh="从">Downloads from</span> <a class="source" href="https://github.com/SingularityX-Evolution/hybridbox/releases">GitHub Releases</a> <span data-zh="下载并自动核对 SHA256SUMS。macOS 和 Linux 安装完整版，Windows 安装纯 Go 客户端 hbx.exe。">and checks SHA256SUMS automatically. macOS/Linux get full hbx. Windows gets pure-Go client hbx.exe.</span></p>
+          <p><span data-zh="从">From</span> <a class="source" href="https://github.com/SingularityX-Evolution/hybridbox/releases">GitHub Releases</a> <span data-zh="下载并自动核对 SHA256SUMS。macOS 和 Linux 安装完整版，Windows 安装纯 Go 客户端 hbx.exe。">with SHA256SUMS checks. Full hbx on macOS/Linux; client hbx.exe on Windows.</span></p>
+          <p class="hosted-hint"><span data-zh="或直接用 GitHub 登录官方托管控制台">Hosted console (GitHub):</span> <a class="source" href="https://app.hybridbox.singularity-x.ai/console/" target="_blank" rel="noopener noreferrer">app.hybridbox.singularity-x.ai</a></p>
           <div id="install-status" role="status" aria-live="polite" aria-atomic="true"></div>
         </div>
         <p class="lede" id="prerequisite" aria-live="polite">Sign in to your cluster. Pick an available running sandbox. Replace demo with its name to check the guest’s CPU architecture.</p>
@@ -971,6 +975,7 @@ hbx create demo-mac --node "$MAC_NODE" \
   <footer class="wrap">
     <a class="brand" href="#top" aria-label="Back to Hybridbox home" data-zh-label="回到 Hybridbox 首页"><svg aria-hidden="true"><use href="#mark"/></svg>Hybridbox</a>
     <nav aria-label="Resources" data-zh-label="相关资料">
+      <a href="https://app.hybridbox.singularity-x.ai/console/" target="_blank" rel="noopener noreferrer" data-zh="控制台 ↗">Console ↗</a>
       <a href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/README.md" data-zh="文档">Docs</a>
       <a href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/cmd/hbx/main.go" data-zh="命令行源码">CLI source</a>
       <a href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/SECURITY.md" data-zh="安全政策">Security policy</a>
