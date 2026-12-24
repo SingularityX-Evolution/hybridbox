@@ -121,20 +121,21 @@ func (l quotaLimits) user(defaults protocol.QuotaSpec) protocol.QuotaSpec {
 // Identity advertises the most restrictive ceiling on each dimension.
 // Admission additionally checks shared consumption against each ancestor.
 func (l quotaLimits) effective(defaults protocol.QuotaSpec) protocol.QuotaSpec {
-	v := l.user(defaults)
+	return capQuota(l.user(defaults), capQuota(l["project"], l["org"]))
+}
+
+// A zero limit leaves the other scope's limit in force for that dimension.
+func capQuota(v, p protocol.QuotaSpec) protocol.QuotaSpec {
 	capAt := func(current, limit int) int {
 		if limit > 0 && (current == 0 || limit < current) {
 			return limit
 		}
 		return current
 	}
-	for _, kind := range []string{"project", "org"} {
-		p := l[kind]
-		v.MaxActiveSandboxes = capAt(v.MaxActiveSandboxes, p.MaxActiveSandboxes)
-		v.MaxActiveVCPU = capAt(v.MaxActiveVCPU, p.MaxActiveVCPU)
-		v.MaxActiveMemoryMiB = capAt(v.MaxActiveMemoryMiB, p.MaxActiveMemoryMiB)
-		v.MaxDiskGiB = capAt(v.MaxDiskGiB, p.MaxDiskGiB)
-	}
+	v.MaxActiveSandboxes = capAt(v.MaxActiveSandboxes, p.MaxActiveSandboxes)
+	v.MaxActiveVCPU = capAt(v.MaxActiveVCPU, p.MaxActiveVCPU)
+	v.MaxActiveMemoryMiB = capAt(v.MaxActiveMemoryMiB, p.MaxActiveMemoryMiB)
+	v.MaxDiskGiB = capAt(v.MaxDiskGiB, p.MaxDiskGiB)
 	return v
 }
 
@@ -505,8 +506,11 @@ func (d *tenantDirectory) quotas(w http.ResponseWriter, r *http.Request, a actor
 		return err
 	}
 	effective := limits[scope.kind]
-	if scope.kind == "user" {
+	switch scope.kind {
+	case "user":
 		effective = limits.effective(d.s.cfg.DefaultQuota)
+	case "project":
+		effective = capQuota(effective, limits["org"])
 	}
 	usage, err := scope.usage(q)
 	if err != nil {

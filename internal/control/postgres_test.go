@@ -96,6 +96,10 @@ func TestPostgresLifecycle(t *testing.T) {
 		name string
 		run  func(*testing.T)
 	}{
+		{"WorkspaceCreation", TestWorkspaceCreation},
+		{"MemberProfilesFromVerifiedClaims", TestMemberProfilesFromVerifiedClaims},
+		{"ProjectInviteLifecycle", TestProjectInviteLifecycle},
+		{"InviteLastUseIsAtomic", TestInviteLastUseIsAtomic},
 		{"TenantRegistration", TestTenantRegistrationModes},
 		{"TenantMembership", TestTenantDirectoryMembershipAndRestart},
 		{"TenantIsolation", TestTenantResourceIsolation},

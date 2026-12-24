@@ -163,6 +163,45 @@ class SSOTests(unittest.TestCase):
         self.assertFalse(again.config_path.exists())
         self.assertEqual(self.request(headers={'X-HBX-Project': 'team-b'})[0], 401)
 
+    def test_slow_verification_cannot_replace_new_workspace_credentials(self):
+        self.app.config['multi_tenant'] = True
+        entered, resume = threading.Event(), threading.Event()
+
+        def verify(token, project):
+            if project == 'team-a' and suspend.is_set():
+                entered.set()
+                if not resume.wait(5):
+                    raise AssertionError('verification was never resumed')
+            return dict(subject='alice', role='owner', project=project)
+
+        suspend = threading.Event()
+        self.app.verify.side_effect = verify
+        a, b = ({'X-HBX-Project': project} for project in ('team-a', 'team-b'))
+        self.assertEqual(self.request(headers=a)[0], 200)
+        old = self.app.sessions['alice' * 8]
+        suspend.set()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(self.request, '/api/admin/limits', 'POST',
+                                  headers=a, body={'max_vms': 9})
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(self.request(headers=b)[0], 200)
+                current = self.app.sessions['alice' * 8]
+                self.assertTrue(old.closed)
+                self.assertFalse(old.config_path.exists())
+                original = current.config_path.read_bytes()
+            finally:
+                resume.set()
+            status, value = pending.result(timeout=3)
+        self.assertEqual(status, 409, value)
+        self.assertEqual(value['error']['code'], 'workspace_changed')
+        self.assertIs(self.app.sessions['alice' * 8], current)
+        self.assertFalse(current.closed)
+        self.assertEqual(current.config_path.read_bytes(), original)
+        self.assertFalse((old.state / 'console-limits.json').exists())
+        self.assertEqual(self.request(headers=b)[0], 200)
+        self.assertIs(self.app.sessions['alice' * 8], current)
+
     def test_revoked_project_does_not_tombstone_browser(self):
         self.use_control_identity()
         self.app.config['multi_tenant'] = True

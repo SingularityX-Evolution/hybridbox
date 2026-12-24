@@ -1,6 +1,7 @@
 package websso
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -11,6 +12,40 @@ import (
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
+
+// Treat subjects as opaque data. The legacy path form accepts a single
+// escaped segment, but both forms forward only JSON to a fixed control URL.
+func memberDeleteBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	var req struct {
+		Subject string `json:"subject"`
+	}
+	if r.URL.Path == "/api/workspaces/members" {
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+		if err != nil || !utf8.Valid(raw) {
+			return nil, false
+		}
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF {
+			return nil, false
+		}
+	} else {
+		raw, ok := strings.CutPrefix(r.URL.EscapedPath(), "/api/workspaces/members/")
+		if !ok || strings.Contains(raw, "/") {
+			return nil, false
+		}
+		subject, err := url.PathUnescape(raw)
+		if err != nil || subject == "." || subject == ".." {
+			return nil, false
+		}
+		req.Subject = subject
+	}
+	if req.Subject == "" || len(req.Subject) > 1024 || !utf8.ValidString(req.Subject) || strings.IndexFunc(req.Subject, unicode.IsControl) >= 0 {
+		return nil, false
+	}
+	body, err := json.Marshal(req)
+	return body, err == nil
+}
 
 func (s *Server) workspaceAPI(w http.ResponseWriter, r *http.Request, v *session, identity Identity) bool {
 	path := r.URL.Path
@@ -43,6 +78,7 @@ func (s *Server) workspaceAPI(w http.ResponseWriter, r *http.Request, v *session
 
 	project := identity.Project
 	base := "/v1/projects/" + project
+	var body []byte
 	var target, wrapper string
 	var owner, issue bool
 	expected := 200
@@ -53,15 +89,14 @@ func (s *Server) workspaceAPI(w http.ResponseWriter, r *http.Request, v *session
 		target, wrapper = "/v1/invites/accept", "accepted"
 	case path == "/api/workspaces/members" && (r.Method == "GET" || r.Method == "PUT"):
 		target, owner = base+"/members", r.Method == "PUT"
-	case strings.HasPrefix(path, "/api/workspaces/members/") && r.Method == "DELETE":
-		// net/http has already URL-decoded Path. Require a single subject,
-		// then escape it exactly once for the outgoing request.
-		subject := strings.TrimPrefix(path, "/api/workspaces/members/")
-		if subject == "" || len(subject) > 1024 || subject == "." || subject == ".." || !utf8.ValidString(subject) || strings.ContainsAny(subject, "/\\%") || strings.IndexFunc(subject, unicode.IsControl) >= 0 {
+	case r.Method == "DELETE" && (path == "/api/workspaces/members" || strings.HasPrefix(path, "/api/workspaces/members/")):
+		var ok bool
+		body, ok = memberDeleteBody(w, r)
+		if !ok {
 			fail(w, 400, "invalid subject")
 			return true
 		}
-		target, owner = base+"/members/"+url.PathEscape(subject), true
+		target, owner = base+"/members", true
 	case path == "/api/workspaces/invites" && (r.Method == "GET" || r.Method == "POST"):
 		target, owner = base+"/invites", true
 		if r.Method == "POST" {
@@ -88,7 +123,6 @@ func (s *Server) workspaceAPI(w http.ResponseWriter, r *http.Request, v *session
 		return true
 	}
 
-	var body []byte
 	if r.Method == "PUT" || r.Method == "POST" {
 		var err error
 		body, err = io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))

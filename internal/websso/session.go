@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
@@ -27,24 +28,59 @@ func (v *session) payload(view sessionView) map[string]any {
 	return map[string]any{"csrf": v.csrf, "expires_at": v.expires, "user": user, "workspaces": view.Workspaces, "can_create_team": view.CanCreateTeam}
 }
 
-// Compare with the request's original binding before publishing a refresh.
-// A delayed check for A must never undo a completed switch to B. Detach all
-// capabilities while holding the same mutex used to register them.
-func (s *Server) bindSession(v *session, previous Identity, next sessionView) error {
-	if previous.Subject != next.Subject || previous.Project == next.Project && previous.OrgID != "" && previous.OrgID != next.OrgID {
-		return errDenied
+// The browser may assert its expected workspace, never select it by header.
+func checkProjectHeader(w http.ResponseWriter, r *http.Request, project string) bool {
+	switch r.Method + " " + r.URL.Path {
+	case "GET /api/session", "POST /api/session/project", "POST /api/invites/accept", "POST /api/workspaces", "POST /auth/logout":
+		return true
 	}
+	expected := r.Header.Values("X-HBX-Project")
+	if len(expected) == 0 {
+		return true
+	}
+	if len(expected) != 1 || strings.TrimSpace(expected[0]) == "" {
+		fail(w, 400, "invalid project header")
+		return false
+	}
+	if expected[0] != project {
+		fail(w, 409, "workspace changed, refresh session")
+		return false
+	}
+	return true
+}
+
+// Caller holds Server.mu. The reverse proxy may still be holding active.RLock.
+func (v *session) cancelBridge() {
+	if v.bridgeCancel != nil {
+		v.bridgeCancel()
+		v.bridgeCtx, v.bridgeCancel = nil, nil
+	}
+}
+
+// A passive refresh must match its original binding. Explicit switches pass
+// nil so a concurrent tab cannot hide a successful create or invite redemption.
+// Always retire the capabilities of the actual current binding under Server.mu.
+func (s *Server) bindSession(v *session, previous *Identity, next sessionView) error {
 	s.mu.Lock()
-	if s.sessions[v.id] != v || !s.now().Before(v.expires) {
+	current := v.identity
+	if s.sessions[v.id] != v || !s.now().Before(v.expires) || current.Subject != next.Subject {
 		s.mu.Unlock()
 		return errDenied
 	}
-	if v.identity != previous {
+	if previous != nil && current != *previous {
 		s.mu.Unlock()
 		return errBindingChanged
 	}
+	if previous != nil && current.Project == next.Project && current.OrgID != "" && current.OrgID != next.OrgID {
+		s.mu.Unlock()
+		return errDenied
+	}
 	v.identity, v.workspaces, v.canCreateTeam = next.Identity, next.Workspaces, next.CanCreateTeam
-	if previous == next.Identity {
+	if current != next.Identity || v.bridgeCtx == nil {
+		v.cancelBridge()
+		v.bridgeCtx, v.bridgeCancel = context.WithCancel(context.Background())
+	}
+	if current == next.Identity {
 		s.mu.Unlock()
 		return nil
 	}
@@ -81,7 +117,7 @@ func (s *Server) refreshSession(ctx context.Context, v *session) (sessionView, b
 	if err != nil {
 		return view, false, err
 	}
-	return view, fallback, s.bindSession(v, previous, view)
+	return view, fallback, s.bindSession(v, &previous, view)
 }
 
 func (s *Server) sessionError(w http.ResponseWriter, v *session, err error) {
@@ -107,7 +143,7 @@ func (s *Server) switchWorkspace(w http.ResponseWriter, r *http.Request, v *sess
 		return sessionView{}, false
 	}
 	if err == nil {
-		err = s.bindSession(v, previous, next)
+		err = s.bindSession(v, nil, next)
 	}
 	if err != nil {
 		s.sessionError(w, v, err)

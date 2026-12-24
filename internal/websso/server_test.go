@@ -150,6 +150,22 @@ func (f *fixture) request(method, path string, cookie *http.Cookie, headers map[
 	f.s.Handler().ServeHTTP(w, r)
 	return w
 }
+func onboardingRequest(s *Server, method, path, body string, cookie *http.Cookie, csrf string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, s.cfg.PublicOrigin+path, strings.NewReader(body))
+	if cookie != nil {
+		r.AddCookie(cookie)
+	}
+	if csrf != "" {
+		r.Header.Set("Origin", s.cfg.PublicOrigin)
+		r.Header.Set("X-CSRF-Token", csrf)
+	}
+	r.Header.Set("Authorization", "Bearer attacker")
+	r.Header.Set("X-Sbx-Bridge-Key", "untrusted")
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	return w
+}
+
 func findCookie(w *httptest.ResponseRecorder, name string) *http.Cookie {
 	for _, c := range w.Result().Cookies() {
 		if c.Name == name {

@@ -252,7 +252,7 @@ class SSOConsole:
             self.close(ident)
             raise APIError(401, 'session_required', '企业会话无效')
         with self.lock:
-            self.check_session(ident, token, csrf)
+            prior = self.check_session(ident, token, csrf)
         project = headers.get('X-HBX-Project')
         try:
             user = self.verify(token, project) if project is not None else self.verify(token)
@@ -275,6 +275,10 @@ class SSOConsole:
         with self.lock:
             # Recheck after control I/O, including logout racing verification.
             c = self.check_session(ident, token, csrf)
+            # Verification can finish after another request has already
+            # installed a new project or role. Leave its credentials intact.
+            if c is not prior and c is not None and c.user != user:
+                raise APIError(409, 'workspace_changed', '工作空间已切换，请刷新重试')
             expires = min(expires, time.time() + self.ttl)
             if c:
                 if c.user == user:

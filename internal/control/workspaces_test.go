@@ -26,7 +26,7 @@ func TestWorkspaceCreation(t *testing.T) {
 	call := func(body any, want int) []byte {
 		return tenantCall(t, f, token, personal.Project, "POST", "/v1/workspaces", body, want)
 	}
-	req := map[string]string{"slug": "infra", "name": " \nIn\x00fra "}
+	req := map[string]string{"slug": "infra", "name": " \nIn\u202e\x00f\u200bra "}
 	call(req, 403)
 	tenantCall(t, f, token, personal.Project, "POST", "/v1/orgs", map[string]string{"slug": "infra"}, 403)
 	tenantCall(t, f, token, personal.Project, "POST", "/v1/projects", map[string]string{"slug": "infra"}, 403)
@@ -62,18 +62,45 @@ func TestWorkspaceCreation(t *testing.T) {
 	}
 }
 
+func TestProjectQuotaReportsSharedCeilingAndRawRow(t *testing.T) {
+	f := tenantFixture(t, protocol.RegistrationClosed, protocol.QuotaSpec{MaxActiveVCPU: 1})
+	org := protocol.QuotaSpec{MaxActiveSandboxes: 2, MaxActiveVCPU: 6, MaxDiskGiB: 20}
+	project := protocol.QuotaSpec{MaxActiveVCPU: 12, MaxActiveMemoryMiB: 4096, MaxDiskGiB: 10}
+	tenantCall(t, f, f.alice, "poc", "PUT", "/v1/quotas?scope_kind=org", org, 200)
+	tenantCall(t, f, f.alice, "poc", "PUT", "/v1/quotas?scope_kind=project", project, 200)
+	view := tenantJSON[struct {
+		Quota  protocol.QuotaSpec `json:"quota"`
+		Limits protocol.QuotaSpec `json:"limits"`
+	}](t, tenantCall(t, f, f.bob, "poc", "GET", "/v1/quotas?scope_kind=project", nil, 200))
+	want := protocol.QuotaSpec{MaxActiveSandboxes: 2, MaxActiveVCPU: 6, MaxActiveMemoryMiB: 4096, MaxDiskGiB: 10}
+	if view.Quota != want || view.Limits != project {
+		t.Fatalf("project view %+v", view)
+	}
+}
+
 func TestMemberProfilesFromVerifiedClaims(t *testing.T) {
 	f := tenantFixture(t, protocol.RegistrationOpen, protocol.QuotaSpec{})
 	sign := tenantIssuer(t, f)
-	token := sign("alice", " A\n"+strings.Repeat("名", 140), true)
+	token := sign("alice", " A\n\u202e\u200b"+strings.Repeat("名", 140), true)
 	identity := func() { tenantCall(t, f, token, "poc", "GET", "/v1/identity", nil, 200) }
 	identity()
-	var before int
-	if err := f.s.store.db.QueryRow("SELECT total_changes()").Scan(&before); err != nil {
-		t.Fatal(err)
+	revision := func() string {
+		t.Helper()
+		query := "SELECT total_changes()"
+		if f.s.store.db.cloud() {
+			query = "SELECT xmin::text FROM objects WHERE kind='user-profile' AND id='alice'"
+		}
+		var rev string
+		if err := f.s.store.db.QueryRow(query).Scan(&rev); err != nil {
+			t.Fatal(err)
+		}
+		return rev
 	}
+	before := revision()
 	identity()
-	tenantCount(t, f, "SELECT total_changes()", before)
+	if revision() != before {
+		t.Fatal("unchanged claims rewrote profile")
+	}
 	for _, path := range []string{"/v1/members", "/v1/projects/poc/members"} {
 		members := tenantJSON[[]protocol.Member](t, tenantCall(t, f, token, "poc", "GET", path, nil, 200))
 		if len(members) != 2 || members[0].Email != "A"+strings.Repeat("名", 127) || members[1].Email != "" {
@@ -117,7 +144,10 @@ func TestProjectInviteLifecycle(t *testing.T) {
 	for _, req := range []map[string]any{{"extra": true}, {"ttl_seconds": nil}, {"role": nil}, {"max_uses": nil}, {"role": "root"}, {"ttl_seconds": 299}, {"ttl_seconds": 604801}, {"max_uses": 0}, {"max_uses": 51}} {
 		tenantCall(t, f, admin, p.ID, "POST", path, req, 400)
 	}
-	tenantCall(t, f, admin, "", "POST", "/v1/projects/poc/invites", map[string]any{}, 403)
+	const rootInvites = "/v1/projects/poc/invites"
+	tenantCall(t, f, admin, "", "POST", rootInvites, map[string]any{}, 403)
+	tenantCall(t, f, admin, "", "GET", rootInvites, nil, 403)
+	tenantCall(t, f, admin, "", "DELETE", rootInvites+"/invite-example", nil, 403)
 	tenantCall(t, f, admin, "poc", "POST", path, map[string]any{}, 403)
 	tenantCall(t, f, bob, "poc", "GET", "/v1/projects/poc/invites", nil, 403)
 	tenantCall(t, f, guest, "", "GET", "/v1/identity", nil, 403)

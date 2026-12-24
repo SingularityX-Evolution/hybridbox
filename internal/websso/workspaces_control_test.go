@@ -28,7 +28,12 @@ func TestWorkspaceControlRoundTrip(t *testing.T) {
 		respond(w, 200, map[string]string{"issuer": origin, "jwks_uri": origin + "/jwks"})
 	}))
 	defer issuer.Close()
-	backend, err := control.New(control.Config{StateDir: t.TempDir(), Issuer: issuer.URL, ClientID: "test", Project: "root", MaxOrgsPerUser: 1, Members: map[string]string{"alice": "operator", "bob": "viewer"}})
+	defaults := protocol.QuotaSpec{MaxActiveSandboxes: 3, MaxActiveVCPU: 8, MaxActiveMemoryMiB: 8192, MaxDiskGiB: 32}
+	backend, err := control.New(control.Config{
+		StateDir: t.TempDir(), Issuer: issuer.URL, ClientID: "test", Project: "root", MaxOrgsPerUser: 1,
+		DefaultQuota: defaults, RegistrationMode: protocol.RegistrationOpen,
+		Members: map[string]string{"alice": "operator", "bob": "viewer"},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,6 +70,26 @@ func TestWorkspaceControlRoundTrip(t *testing.T) {
 		}
 		return w.Body.Bytes()
 	}
+	checkQuotas := func(v *session, project string) {
+		t.Helper()
+		var quotas map[string]struct {
+			Project string             `json:"project_id"`
+			Quota   protocol.QuotaSpec `json:"quota"`
+			Limits  protocol.QuotaSpec `json:"limits"`
+		}
+		if err := json.Unmarshal(call(v, "GET", "/api/workspaces/quotas", "", 200), &quotas); err != nil {
+			t.Fatal(err)
+		}
+		if quotas["project"].Project != project || quotas["user"].Project != project ||
+			quotas["project"].Quota != defaults || quotas["project"].Limits != (protocol.QuotaSpec{}) || quotas["user"].Quota != defaults {
+			t.Fatalf("unexpected quota scope or limits %+v", quotas)
+		}
+	}
+	personal := login("charlie")
+	if personal.identity.Project == "root" {
+		t.Fatal("expected personal workspace")
+	}
+	checkQuotas(personal, personal.identity.Project)
 	type payload struct {
 		CSRF       string               `json:"csrf"`
 		User       Identity             `json:"user"`
@@ -90,9 +115,27 @@ func TestWorkspaceControlRoundTrip(t *testing.T) {
 	if !protocol.ValidID(project) || created.Session.User.Project != project || created.Session.User.OrgID != created.Workspace.OrgID || created.Session.User.Role != "owner" || created.Session.CSRF != alice.csrf || created.Session.CanCreate || len(created.Session.Workspaces) != 2 {
 		t.Fatal("creation did not switch identity")
 	}
+	checkQuotas(alice, project)
 	call(alice, "POST", "/api/workspaces", `{"slug":"extra"}`, 429)
 	call(alice, "PUT", "/api/workspaces/members", `{"subject":"guest+a@example.test","role":"operator"}`, 200)
 	call(alice, "DELETE", "/api/workspaces/members/"+url.PathEscape("guest+a@example.test"), "", 200)
+	// Sign the exact subject, including a literal %2F, and verify membership
+	// after both deletes. The legacy URL must be unescaped exactly once.
+	const subject = `https://idp.example/域\user%2F+a=`
+	guest := login(subject)
+	add, _ := json.Marshal(map[string]string{"subject": subject, "role": "operator"})
+	remove, _ := json.Marshal(map[string]string{"subject": subject})
+	selectTeam := `{"project_id":"` + project + `"}`
+	for _, endpoint := range []struct{ suffix, body string }{{"", string(remove)}, {"/" + url.PathEscape(subject), ""}} {
+		call(alice, "PUT", "/api/workspaces/members", string(add), 200)
+		call(guest, "POST", "/api/session/project", selectTeam, 200)
+		call(alice, "DELETE", "/api/workspaces/members"+endpoint.suffix, endpoint.body, 200)
+		call(guest, "POST", "/api/session/project", selectTeam, 403)
+	}
+	for _, body := range []string{`{}`, `{"subject":""}`, `{"subject":"a\u0000b"}`, `{"subject":"alice","role":"viewer"}`, `{"subject":"alice"} {}`,
+		`{"subject":"` + strings.Repeat("x", 1025) + `"}`, `{"subject":"` + string([]byte{0xff}) + `"}`} {
+		call(alice, "DELETE", "/api/workspaces/members", body, 400)
+	}
 
 	var invite struct {
 		ID    string `json:"invite_id"`
@@ -117,12 +160,7 @@ func TestWorkspaceControlRoundTrip(t *testing.T) {
 	}
 	call(bob, "GET", "/api/workspaces/invites", "", 403)
 	call(alice, "DELETE", "/api/workspaces/invites/"+invite.ID, "", 200)
-	var quotas map[string]struct {
-		Project string `json:"project_id"`
-	}
-	if json.Unmarshal(call(bob, "GET", "/api/workspaces/quotas", "", 200), &quotas) != nil || quotas["project"].Project != project || quotas["user"].Project != project {
-		t.Fatal("incorrect quota scope")
-	}
+	checkQuotas(bob, project)
 	call(bob, "GET", "/api/workspaces/metering", "", 200)
 	call(alice, "DELETE", "/api/workspaces/members/bob", "", 200)
 	var fallback payload

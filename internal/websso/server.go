@@ -82,6 +82,9 @@ type session struct {
 	canCreateTeam bool
 	profile       displayProfile
 	expires       time.Time
+	// One cancellation scope for all proxied requests on this binding.
+	bridgeCtx    context.Context
+	bridgeCancel context.CancelFunc
 	// Protected by Server.mu. Cancelling a stream never waits for active HTTP requests.
 	terminals map[string]context.CancelFunc
 	// Protected by Server.mu. File reads are serialized per browser session;
@@ -293,6 +296,9 @@ func (s *Server) Close() {
 		close(s.stop)
 		s.mu.Lock()
 		old := s.sessions
+		for _, v := range old {
+			v.cancelBridge()
+		}
 		s.sessions = map[string]*session{}
 		s.mu.Unlock()
 		for _, v := range old {
@@ -477,6 +483,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		identity := view.Identity
+		if !checkProjectHeader(w, r, identity.Project) {
+			return
+		}
 		if r.URL.Path == "/api/session" {
 			if r.Method != "GET" {
 				fail(w, 405, "GET required")
@@ -496,6 +505,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		defer v.active.RUnlock()
 		s.mu.Lock()
 		current := s.sessions[v.id] == v && v.identity == identity
+		bridgeCtx := v.bridgeCtx
 		s.mu.Unlock()
 		if !current {
 			fail(w, 403, "session binding changed")
@@ -511,7 +521,12 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			s.files(w, r, v, identity, identityTime)
 			return
 		}
-		s.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), sessionContextKey{}, bridgeBinding{v, identity.Project})))
+		// Stop on either a workspace change or a browser disconnect.
+		ctx, cancel := context.WithCancel(bridgeCtx)
+		defer cancel()
+		stop := context.AfterFunc(r.Context(), cancel)
+		defer stop()
+		s.proxy.ServeHTTP(w, r.WithContext(context.WithValue(ctx, sessionContextKey{}, bridgeBinding{v, identity.Project})))
 		return
 	}
 	if r.Method != "GET" && r.Method != "HEAD" {
@@ -896,6 +911,9 @@ func (s *Server) remove(id string) {
 	s.mu.Lock()
 	v, ok := s.sessions[id]
 	delete(s.sessions, id)
+	if ok {
+		v.cancelBridge()
+	}
 	s.mu.Unlock()
 	if ok {
 		s.cancelTerminals(v)

@@ -366,7 +366,7 @@ func (d *tenantDirectory) route(w http.ResponseWriter, r *http.Request, a actor)
 		}
 	case "projects", "orgs":
 		if len(path) >= 3 && path[0] == "projects" && path[2] == "invites" {
-			if path[1] != a.project || (r.Method == "POST" && requested != a.project) {
+			if path[1] != a.project || requested != a.project {
 				return tenantDenied()
 			}
 			return d.invites(w, r, a, path[3:])

@@ -96,6 +96,9 @@ func (s *Server) terminalStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer unregister()
+	if !checkProjectHeader(w, r, bound.Project) {
+		return
+	}
 	c, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
