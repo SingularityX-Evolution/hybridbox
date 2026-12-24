@@ -1,7 +1,7 @@
 'use strict';
 
 const $ = (id) => document.getElementById(id);
-const app = {authEpoch: 0, authMode: 'local-demo', user: null, csrf: '', workspaces: [], hasWorkspacesFeature: false, canCreateTeam: false, workspaceMenuOpen: false, workspaceSwitching: false, reconcilingSession: false, teamSubmitting: false, quotas: null, metering: null, quotasStatus: 'idle', meteringStatus: 'idle', quotasError: '', meteringError: '', telemetryEnabled: false, telemetryRequest: 0, telemetryInFlight: {quotas: null, metering: null}, quotasUnsupported: false, meteringUnsupported: false, data: null, selected: null, tab: 'overview', view: 'sandboxes', loading: false, lastUpdated: null, authorized: false, connected: false, createSubmitting: false, busy: new Set(), mounts: new Map(), files: new Map(), fileBusy: new Map(), createRequest: null, sandboxSignature: null, terminal: null, terminalOpen: false, terminalRatio: 45, fileSelection: null, fileSignature: null, fileRequest: 0, limitsRequest: 0, limitsLoading: false, limitsSubmitting: false, limitsRevision: 0};
+const app = {authEpoch: 0, authMode: 'local-demo', user: null, csrf: '', workspaces: [], hasWorkspacesFeature: false, canCreateTeam: false, workspaceMenuOpen: false, workspaceSwitching: false, workspaceTransitioning: false, reconcilingSession: false, identityPendingSync: false, identityPendingSyncError: '', identityPendingRemoved: false, identityPendingOldProject: '', identityPendingPriorWorkspaces: [], teamSubmitting: false, quotas: null, metering: null, quotasStatus: 'idle', meteringStatus: 'idle', quotasError: '', meteringError: '', quotasStale: false, meteringStale: false, quotasUpdatedAt: null, meteringUpdatedAt: null, telemetryEnabled: false, telemetryRequest: 0, telemetryInFlight: {quotas: null, metering: null}, quotasUnsupported: false, meteringUnsupported: false, data: null, selected: null, tab: 'overview', view: 'sandboxes', loading: false, refreshSeq: 0, lastUpdated: null, authorized: false, connected: false, createSubmitting: false, busy: new Set(), mounts: new Map(), files: new Map(), fileBusy: new Map(), createRequest: null, sandboxSignature: null, terminal: null, terminalOpen: false, terminalRatio: 45, fileSelection: null, fileSignature: null, fileRequest: 0, limitsRequest: 0, limitsLoading: false, limitsSubmitting: false, limitsRevision: 0};
 const roleLabels = {owner: '所有者', operator: '操作员', viewer: '只读成员'};
 const teamDialog = {slugEdited: false};
 const membersState = {loading: false, loaded: false, unsupported: false, busy: new Set(), items: [], error: '', feedback: '', confirmRemove: null, request: 0};
@@ -41,12 +41,24 @@ function identity(sandbox) { return JSON.stringify([sandbox?.id, sandbox?.genera
 function badge(value, label) { const state = lower(value); const cls = ['running', 'ready', 'succeeded', 'online', 'mounted'].includes(state) ? 'good' : ['failed', 'revoked', 'error'].includes(state) ? 'bad' : ['pending', 'queued', 'creating', 'starting', 'stopping', 'unknown', 'notready', 'dispatched'].includes(state) ? 'warn' : ''; return el('span', `badge ${cls}`, label || labels[state] || value || '未知'); }
 function toast(message) { const id = $('detail-dialog').open ? 'detail-toast' : 'toast'; text(id, message); $(id).hidden = false; clearTimeout(toast.timer); toast.timer = setTimeout(() => { $(id).hidden = true; }, 4500); }
 function showError(message) { text('global-error', message); $('global-error').hidden = !message; }
+function isProjectScopedAPI(path) {
+  if (typeof path !== 'string' || !path.startsWith('/api/')) return false;
+  const clean = path.split('?')[0];
+  if (clean === '/api/session' || clean === '/api/session/project' || clean === '/api/invites/accept' || clean === '/api/workspaces') return false;
+  return true;
+}
+function isUncertainWriteError(error) {
+  return Boolean(error && (error.network || error.parseError || !error.status || error.status >= 500));
+}
 async function api(path, body, options = {}) {
+  const {allowReconcile = true, ...fetchOptions} = options || {};
   const epoch = app.authEpoch;
-  const config = {method: body === undefined ? 'GET' : 'POST', credentials: 'same-origin', cache: 'no-store', headers: {}, ...options};
+  const projectScoped = isProjectScopedAPI(path);
+  const config = {method: body === undefined ? 'GET' : 'POST', credentials: 'same-origin', cache: 'no-store', headers: {}, ...fetchOptions};
   const method = String(config.method || 'GET').toUpperCase();
   config.method = method;
   if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && app.csrf) config.headers['X-CSRF-Token'] = app.csrf;
+  if (projectScoped && app.user?.project) config.headers['X-HBX-Project'] = app.user.project;
   if (body !== undefined) { config.headers['Content-Type'] = 'application/json'; config.body = JSON.stringify(body); }
   let response;
   try { response = await fetch(path, config); } catch { const err = new Error('连接中断。已提交操作的结果可能未知，请核对后再操作。'); err.network = true; throw err; }
@@ -58,10 +70,17 @@ async function api(path, body, options = {}) {
     if (response.status === 401) { clearPrivateState(); showError(app.authMode === 'sso' ? '登录会话已失效，请重新登录。' : '本机会话已失效。请重新打开启动命令输出的授权链接。'); if (app.authMode === 'sso') redirectToLogin('expired'); disableActions(); }
     const message = parsed && result && typeof result === 'object' ? (result.error && typeof result.error === 'object' ? result.error.message : result.error) : '';
     const code = parsed && result && typeof result === 'object' ? (result.error && typeof result.error === 'object' ? result.error.code : result.code) : '';
-    const error = new Error(message || `请求失败（${response.status}）`); error.status = response.status; if (typeof code === 'string' && code) error.code = code; throw error;
+    const error = new Error(message || `请求失败（${response.status}）`); error.status = response.status; if (typeof code === 'string' && code) error.code = code;
+    if (response.status === 409 && projectScoped && app.authorized && app.authMode === 'sso' && /workspace[_\s-]*changed/i.test(`${code || ''} ${message || ''}`)) {
+      error.workspaceChanged = true;
+      if (allowReconcile && !app.reconcilingSession && !app.workspaceTransitioning) {
+        void reconcileSessionFromServer('检测到工作空间已在其他标签页切换，正在同步最新工作空间…', {allowReconcile: false});
+      }
+    }
+    throw error;
   }
   if (!parsed) {
-    const error = new Error(`响应无法读取（${response.status}）。请核对实际结果。`); error.status = response.status; throw error;
+    const error = new Error(`响应无法读取（${response.status}）。请核对实际结果。`); error.status = response.status; error.parseError = true; throw error;
   }
   return result;
 }
@@ -86,8 +105,9 @@ function nodeRuntimeReady(node) {
 function nodeAccessReady(node) { return node.owner_kind !== 'project' || Date.parse(node.access_verified_at) > 0 && node.access_lease_epoch > 0 && (!node.lease_epoch || node.access_lease_epoch === node.lease_epoch); }
 function usableNode(node) { return nodeRuntimeReady(node) && nodeAccessReady(node); }
 function pending(sandbox) { return app.busy.has(sandbox.id) || (app.data?.operations || []).some((op) => op.sandbox_id === sandbox.id && !finalOperations.has(lower(op.state))); }
-function canWrite() { return app.authorized && (app.authMode !== 'sso' || ['owner', 'operator'].includes(app.user?.role)); }
-function isOwner() { return app.authorized && app.authMode === 'sso' && app.user?.role === 'owner'; }
+function isProjectBlocked() { return app.workspaceTransitioning || app.workspaceSwitching || app.reconcilingSession || app.identityPendingSync; }
+function canWrite() { return app.authorized && !isProjectBlocked() && (app.authMode !== 'sso' || ['owner', 'operator'].includes(app.user?.role)); }
+function isOwner() { return app.authorized && !isProjectBlocked() && app.authMode === 'sso' && app.user?.role === 'owner'; }
 function canAccess(sandbox, permission) {
   if (!app.authorized || !sandbox) return false;
   if (permission !== 'view' && sandbox.access_revoked) return false;
@@ -242,7 +262,7 @@ async function openLimits() {
     const result = await api('/api/admin/limits');
     if (epoch !== app.authEpoch || request !== app.limitsRequest || !canManageLimits() || !$('limits-dialog').open) return;
     if (result.limits?.can_manage !== true || (result.limits.max_vms !== null && (!Number.isInteger(result.limits.max_vms) || result.limits.max_vms < 1 || result.limits.max_vms > 10000))) throw new Error('配额响应无效，请刷新后重试。');
-    app.data.limits = result.limits; app.limitsRevision++; text('metric-limit', `/ ${quotaLabel(result.limits.max_vms)}`);
+    app.data.limits = result.limits; app.limitsRevision++; renderMetrics();
     $('limits-mode').value = result.limits.max_vms === null ? 'unlimited' : 'limited'; $('limits-max').value = result.limits.max_vms === null ? '' : String(result.limits.max_vms);
   } catch (error) { if (epoch === app.authEpoch && request === app.limitsRequest && canManageLimits()) { text('limits-error', error.message); $('limits-error').hidden = false; } }
   finally { if (epoch === app.authEpoch && request === app.limitsRequest) { app.limitsLoading = false; renderQuotaControls(); } }
@@ -539,7 +559,14 @@ function renderNodePlatforms(approved, finished) {
 }
 function nodePairKey() { return `hybrid-node-pair:${app.user?.project || ''}:${app.user?.subject || ''}`; }
 function savedNodePair() { try { const value = localStorage.getItem(nodePairKey()); return /^[a-z][a-z0-9-]{0,62}$/.test(value || '') ? value : ''; } catch { return ''; } }
-function rememberNodePair(id) { try { localStorage.setItem(nodePairKey(), id || ''); } catch { /* Session progress remains usable without browser storage. */ } }
+function rememberNodePair(id) {
+  try {
+    const key = nodePairKey();
+    if (id) localStorage.setItem(key, id);
+    else if (typeof localStorage.removeItem === 'function') localStorage.removeItem(key);
+    else localStorage.setItem(key, '');
+  } catch { /* Session progress remains usable without browser storage. */ }
+}
 function nodeDisplayState(node) {
   if (node.revoked) return {state: 'revoked', label: '身份已撤销'};
   if (!nodeOnline(node)) return {state: 'offline', label: '离线'};
@@ -905,18 +932,42 @@ function syncConnectionControls() {
   renderInvites();
   if ($('invite-accept-dialog').open || pendingInvite.token) renderInviteAccept();
 }
-async function refresh() {
-  if (!app.authorized || app.loading || app.workspaceSwitching || app.reconcilingSession) return false;
-  const epoch = app.authEpoch; const limitsRevision = app.limitsRevision;
+async function refresh({allowReconcile = true} = {}) {
+  if (!app.authorized || app.loading || app.workspaceTransitioning || app.workspaceSwitching || app.reconcilingSession) return false;
+  if (app.identityPendingSync) {
+    return await syncSessionAfterMembershipChange({
+      removedSelf: app.identityPendingRemoved,
+      oldProject: app.identityPendingOldProject || app.user?.project || '',
+      priorWorkspaces: app.identityPendingPriorWorkspaces,
+    });
+  }
+  const epoch = app.authEpoch; const seq = ++app.refreshSeq; const limitsRevision = app.limitsRevision;
   app.loading = true; $('refresh').disabled = true; setButtonContent($('refresh'), 'refresh', '同步中'); $('view-sandboxes').setAttribute('aria-busy', 'true');
   try {
-    const data = await api('/api/state');
-    if (epoch !== app.authEpoch || !app.authorized) return false;
+    const data = await api('/api/state', undefined, allowReconcile ? undefined : {allowReconcile: false});
+    if (epoch !== app.authEpoch || seq !== app.refreshSeq || app.workspaceTransitioning || app.workspaceSwitching || app.reconcilingSession || !app.authorized) return false;
+    if (app.identityPendingSync) {
+      app.loading = false; $('refresh').disabled = !app.authorized; setButtonContent($('refresh'), 'refresh', '刷新'); $('view-sandboxes').setAttribute('aria-busy', 'false');
+      return await syncSessionAfterMembershipChange({
+        removedSelf: app.identityPendingRemoved,
+        oldProject: app.identityPendingOldProject || app.user?.project || '',
+        priorWorkspaces: app.identityPendingPriorWorkspaces,
+      });
+    }
     const stateProject = typeof data?.project === 'string' ? data.project.trim() : '';
     const userProject = typeof app.user?.project === 'string' ? app.user.project.trim() : '';
     if (app.authMode === 'sso' && stateProject && userProject && stateProject !== userProject) {
       app.loading = false; $('refresh').disabled = !app.authorized; setButtonContent($('refresh'), 'refresh', '刷新'); $('view-sandboxes').setAttribute('aria-busy', 'false');
-      return await reconcileSessionFromServer('检测到工作空间会话已在其他页面切换，正在同步最新工作空间…');
+      if (!allowReconcile) {
+        app.connected = false;
+        const driftMsg = `工作空间会话与状态持续不一致（会话：${userProject}，状态：${stateProject}），请点击重试核对。`;
+        showError(driftMsg);
+        $('connection').classList.add('stale'); text('connection', '工作空间状态待核对');
+        if (!app.data) renderWorkspaceErrorPlaceholders(driftMsg);
+        disableActions();
+        return false;
+      }
+      return await reconcileSessionFromServer('检测到工作空间会话已在其他页面切换，正在同步最新工作空间…', {allowReconcile: false});
     }
     if (limitsRevision !== app.limitsRevision && app.data) data.limits = app.data.limits;
     data.nodes ||= []; data.sandboxes ||= []; data.operations ||= []; data.storage ||= [];
@@ -935,10 +986,15 @@ async function refresh() {
     $('connection').classList.remove('stale');
     text('refresh-note', '每 3 秒同步一次 · 状态来自节点上报');
     showError('');
-    if (app.authMode === 'sso' && app.telemetryEnabled) void refreshWorkspaceTelemetry();
+    if (app.view === 'members' && supportsWorkspaces() && !isProjectBlocked()) {
+      const needMembers = !membersState.loaded && !membersState.loading && !membersState.unsupported;
+      const needInvites = isOwner() && !invitesState.loaded && !invitesState.loading && !invitesState.unsupported;
+      if (needMembers || needInvites) void loadMembersView({allowReconcile});
+    }
+    if (app.authMode === 'sso' && app.telemetryEnabled) void refreshWorkspaceTelemetry({allowReconcile});
     return true;
   } catch (error) {
-    if (epoch !== app.authEpoch) return false;
+    if (epoch !== app.authEpoch || seq !== app.refreshSeq || app.workspaceTransitioning || app.reconcilingSession) return false;
     app.connected = false; showError(error.message);
     $('connection').classList.add('stale');
     text('connection', app.authorized ? '连接中断 · 状态可能已过期' : '需要重新登录');
@@ -951,7 +1007,7 @@ async function refresh() {
     if (app.terminal && !app.terminal.closed) void stopTerminal('控制面连接中断，结果可能未知；不会自动重连。');
     return false;
   } finally {
-    if (epoch === app.authEpoch) {
+    if (epoch === app.authEpoch && seq === app.refreshSeq) {
       app.loading = false; $('refresh').disabled = !app.authorized; setButtonContent($('refresh'), 'refresh', '刷新'); $('view-sandboxes').setAttribute('aria-busy', 'false');
     }
   }
@@ -981,7 +1037,10 @@ function changeView(view) {
   text('page-title', names[view][0]); text('breadcrumb', names[view][0]); text('page-subtitle', names[view][1]);
   $('create-open').hidden = view === 'operations' || view === 'members';
   renderAdminControls(); syncRoute();
-  if (view === 'members' && app.authorized && supportsWorkspaces()) void loadMembersView();
+  if (view === 'members' && app.authorized && supportsWorkspaces()) {
+    renderMembers(); renderInvites();
+    if (!isProjectBlocked()) void loadMembersView();
+  }
 }
 function changeTab(tab, {load = true} = {}) { app.tab = tab; document.querySelectorAll('[data-tab]').forEach(button => { const active = button.dataset.tab === tab; button.setAttribute('aria-selected', String(active)); button.tabIndex = active ? 0 : -1; $('panel-' + button.dataset.tab).hidden = !active; }); if (load && tab === 'files' && current() && isReady(current())) { const files = app.files.get(app.selected); if (files?.identity === identity(current())) renderFiles(files); else void browse('/workspace'); } if (tab === 'storage' && current() && app.mounts.get(app.selected)?.identity !== identity(current()) && isReady(current())) void checkMounts(); syncRoute(); }
 
@@ -1315,7 +1374,7 @@ function setWorkspaceMenuOpen(open, {focus = false} = {}) {
 function renderWorkspaceSwitcher() {
   const ws = currentWorkspace();
   const interactive = app.authorized && supportsWorkspaces() && (app.workspaces.length > 0 || app.canCreateTeam);
-  $('workspace-trigger').disabled = !interactive || app.workspaceSwitching || app.reconcilingSession;
+  $('workspace-trigger').disabled = !interactive || app.workspaceTransitioning || app.reconcilingSession;
   $('workspace-chevron').hidden = !interactive;
   $('workspace-chevron').classList.toggle('is-hidden', !interactive);
   if (!interactive) setWorkspaceMenuOpen(false);
@@ -1327,7 +1386,7 @@ function renderWorkspaceSwitcher() {
     $('workspace-kind').hidden = false;
     text('workspace-kind', ws.personal ? '个人' : '团队');
     $('workspace-kind').classList.toggle('is-team', !ws.personal);
-    text('project-label', app.workspaceSwitching || app.reconcilingSession ? '正在切换工作空间…' : `${ws.slug || ws.project_id} · ${roleLabel(ws.role || app.user?.role)}`);
+    text('project-label', app.workspaceTransitioning || app.reconcilingSession ? '正在切换工作空间…' : `${ws.slug || ws.project_id} · ${roleLabel(ws.role || app.user?.role)}`);
   } else if (supportsWorkspaces() && app.user?.project) {
     const fallbackName = app.user.project;
     text('workspace-avatar', fallbackName.trim().slice(0, 1).toUpperCase() || 'W');
@@ -1335,7 +1394,7 @@ function renderWorkspaceSwitcher() {
     text('topbar-workspace', fallbackName);
     $('workspace-kind').hidden = true;
     $('workspace-kind').classList.remove('is-team');
-    text('project-label', app.workspaceSwitching || app.reconcilingSession ? '正在同步工作空间…' : '当前工作空间不在列表中 · 请重新选择');
+    text('project-label', app.workspaceTransitioning || app.reconcilingSession ? '正在同步工作空间…' : '当前工作空间不在列表中 · 请重新选择');
   } else {
     text('workspace-avatar', 'W');
     text('workspace-name', '工作空间');
@@ -1359,7 +1418,7 @@ function renderWorkspaceSwitcher() {
       option.type = 'button';
       option.setAttribute('role', 'menuitemradio');
       option.setAttribute('aria-checked', String(selected));
-      option.disabled = app.workspaceSwitching || app.reconcilingSession;
+      option.disabled = app.workspaceTransitioning || app.reconcilingSession;
       const name = item.name || item.slug || item.project_id;
       const avatar = el('span', 'avatar', name.trim().slice(0, 1).toUpperCase() || 'W');
       const body = el('span', 'workspace-option-text');
@@ -1374,7 +1433,7 @@ function renderWorkspaceSwitcher() {
     }
   }
   $('workspace-menu-footer').hidden = !app.canCreateTeam;
-  $('team-create-open').disabled = !app.canCreateTeam || !app.authorized || app.workspaceSwitching || app.reconcilingSession;
+  $('team-create-open').disabled = !app.canCreateTeam || !app.authorized || isProjectBlocked();
 }
 function applySession(session) {
   if (!session || typeof session !== 'object') return;
@@ -1413,15 +1472,50 @@ function clearMembersAndInvitesState() {
   $('members-quotas-body').replaceChildren(); $('members-user-quotas').replaceChildren(); $('members-user-quotas').hidden = true;
   $('members-metering-body').replaceChildren(); $('members-telemetry-section').hidden = true;
 }
+function mismatchProject(expected, actual) {
+  return Boolean(expected && typeof actual === 'string' && actual.trim() && actual.trim() !== expected);
+}
+function beginWorkspaceTransition() {
+  app.workspaceTransitioning = true;
+  app.workspaceSwitching = true;
+  app.refreshSeq++;
+  app.loading = false;
+  membersState.request++;
+  invitesState.request++;
+  app.telemetryRequest++;
+  app.telemetryInFlight = {quotas: null, metering: null};
+  disableActions();
+  renderWorkspaceSwitcher();
+  renderAdminControls();
+}
+function endWorkspaceTransition() {
+  app.workspaceTransitioning = false;
+  app.workspaceSwitching = false;
+  renderWorkspaceSwitcher();
+  renderAdminControls();
+}
+function closeTransitionDialogs() {
+  app.teamSubmitting = false;
+  text('team-error', ''); $('team-error').hidden = true;
+  if ($('team-dialog').open) $('team-dialog').close();
+  renderTeamControls();
+  clearInviteAcceptPreview();
+  clearInviteFromURL();
+  if ($('invite-accept-dialog').open) $('invite-accept-dialog').close();
+  renderInviteAccept();
+}
 function resetWorkspaceScopedState() {
   if (app.user) rememberNodePair('');
   clearLatestInvite();
+  closeTransitionDialogs();
   closeShares(); setWorkspaceMenuOpen(false);
-  app.authEpoch++; app.limitsRequest++; app.fileRequest++; app.telemetryRequest++;
+  app.authEpoch++; app.refreshSeq++; app.limitsRequest++; app.fileRequest++; app.telemetryRequest++;
   app.loading = false; app.connected = false; app.lastUpdated = null;
+  app.identityPendingSync = false; app.identityPendingSyncError = ''; app.identityPendingRemoved = false; app.identityPendingOldProject = ''; app.identityPendingPriorWorkspaces = [];
   app.data = null; app.selected = null; app.fileSelection = null; app.fileSignature = null;
   app.files.clear(); app.fileBusy.clear(); app.mounts.clear(); app.busy.clear();
   app.quotas = null; app.metering = null; app.quotasStatus = 'idle'; app.meteringStatus = 'idle'; app.quotasError = ''; app.meteringError = '';
+  app.quotasStale = false; app.meteringStale = false; app.quotasUpdatedAt = null; app.meteringUpdatedAt = null;
   app.quotasUnsupported = false; app.meteringUnsupported = false;
   app.telemetryInFlight = {quotas: null, metering: null};
   const terminal = app.terminal; app.terminal = null;
@@ -1444,16 +1538,16 @@ function resetWorkspaceScopedState() {
   app.sandboxSignature = app.nodeSignature = app.operationSignature = app.mountSignature = app.detailSignature = app.lifecycleSignature = app.detailOperationSignature = null;
   clearQuotaForm(); clearMembersAndInvitesState(); renderControlPlaneQuotas(); disableActions();
 }
-async function activateWorkspaceSession(nextSession, {allowMembersLoad = true} = {}) {
+async function activateWorkspaceSession(nextSession, {allowMembersLoad = true, allowReconcile = true} = {}) {
   resetWorkspaceScopedState();
   applySession(nextSession);
   app.authorized = true;
   renderInvites();
-  const ok = await refresh();
-  if (ok && allowMembersLoad && app.view === 'members' && supportsWorkspaces()) void loadMembersView();
+  const ok = await refresh({allowReconcile});
+  if (ok && allowMembersLoad && app.view === 'members' && supportsWorkspaces() && !isProjectBlocked()) void loadMembersView();
   return ok;
 }
-async function reconcileSessionFromServer(noticeMessage = '') {
+async function reconcileSessionFromServer(noticeMessage = '', {allowReconcile = false} = {}) {
   if (!app.authorized || app.authMode !== 'sso' || app.reconcilingSession) return false;
   app.reconcilingSession = true;
   const prevProject = app.user?.project || '';
@@ -1466,9 +1560,11 @@ async function reconcileSessionFromServer(noticeMessage = '') {
     applySession(latest);
     app.authorized = true;
     app.reconcilingSession = false;
+    app.workspaceTransitioning = false;
+    app.workspaceSwitching = false;
     renderInvites();
-    const ok = await refresh();
-    if (ok && app.view === 'members' && supportsWorkspaces()) void loadMembersView();
+    const ok = await refresh({allowReconcile});
+    if (ok && app.view === 'members' && supportsWorkspaces() && !isProjectBlocked()) void loadMembersView({allowReconcile});
     if (ok && latest.user.project && latest.user.project !== prevProject) {
       const ws = currentWorkspace();
       toast(`已同步至最新工作空间「${ws?.name || latest.user.project}」。`);
@@ -1476,6 +1572,8 @@ async function reconcileSessionFromServer(noticeMessage = '') {
     return ok;
   } catch (error) {
     app.reconcilingSession = false;
+    app.workspaceTransitioning = false;
+    app.workspaceSwitching = false;
     app.connected = false;
     showError(error.message || '工作空间会话同步失败，请刷新页面重试。');
     renderWorkspaceErrorPlaceholders(`工作空间会话同步失败：${error.message || '请重试'}`);
@@ -1484,20 +1582,51 @@ async function reconcileSessionFromServer(noticeMessage = '') {
     return false;
   }
 }
+async function calibrateAfterUncertainTransition({epoch, previousProject, error, onStayedSame}) {
+  if (epoch !== app.authEpoch || !app.authorized) return {calibrated: false, switched: false};
+  try {
+    const synced = await api('/api/session');
+    if (epoch !== app.authEpoch || !app.authorized) return {calibrated: false, switched: false};
+    if (!synced?.csrf || !synced?.user) throw new Error('会话核对响应无效。');
+    if (synced.user.project !== previousProject) {
+      endWorkspaceTransition();
+      const ok = await activateWorkspaceSession(synced, {allowReconcile: false});
+      if (ok) {
+        const active = currentWorkspace();
+        toast(`操作结果已核对：已切换至工作空间「${active?.name || synced.user.project}」。`);
+      }
+      return {calibrated: true, switched: ok};
+    }
+    applySession(synced);
+    endWorkspaceTransition();
+    if (app.data && app.connected) { renderMetrics(); syncConnectionControls(); }
+    const uncertainMsg = `操作结果未知，已核对当前仍在原工作空间（${error.message}），请确认后再决定是否重试。`;
+    onStayedSame?.(uncertainMsg);
+    showError(uncertainMsg); toast(uncertainMsg);
+    return {calibrated: true, switched: false};
+  } catch {
+    endWorkspaceTransition();
+    app.connected = false;
+    const unknownMsg = `${error.message} 会话核对未完成，请点击刷新确认当前工作空间，勿盲目重复提交。`;
+    onStayedSame?.(unknownMsg);
+    showError(unknownMsg);
+    disableActions();
+    renderWorkspaceSwitcher();
+    return {calibrated: false, switched: false};
+  }
+}
 async function switchWorkspace(projectId) {
-  if (!app.authorized || app.authMode !== 'sso' || app.workspaceSwitching || app.reconcilingSession || !projectId) return false;
+  if (!app.authorized || app.authMode !== 'sso' || isProjectBlocked() || !projectId) return false;
   if (projectId === app.user?.project) { setWorkspaceMenuOpen(false); return true; }
   setWorkspaceMenuOpen(false);
   const epoch = app.authEpoch;
   const previousProject = app.user?.project || '';
-  app.workspaceSwitching = true;
-  disableActions();
-  renderWorkspaceSwitcher();
+  beginWorkspaceTransition();
   try {
     const next = await api('/api/session/project', {project_id: projectId});
     if (epoch !== app.authEpoch || !app.authorized) return false;
     if (!next?.csrf || !next?.user) throw new Error('切换工作空间失败：会话响应无效。');
-    app.workspaceSwitching = false;
+    endWorkspaceTransition();
     const ok = await activateWorkspaceSession(next);
     if (ok) {
       const active = currentWorkspace();
@@ -1505,52 +1634,28 @@ async function switchWorkspace(projectId) {
     }
     return ok;
   } catch (error) {
-    app.workspaceSwitching = false;
-    if (epoch !== app.authEpoch) return false;
-    const uncertain = error?.network || !error?.status || error.status >= 500;
-    if (uncertain && app.authorized) {
-      try {
-        const synced = await api('/api/session');
-        if (epoch !== app.authEpoch || !app.authorized) return false;
-        if (synced?.csrf && synced?.user) {
-          if (synced.user.project !== previousProject) {
-            const ok = await activateWorkspaceSession(synced);
-            if (ok) {
-              const active = currentWorkspace();
-              toast(`已校准并切换至工作空间「${active?.name || synced.user.project}」。`);
-            }
-            return ok;
-          }
-          applySession(synced);
-          if (app.data && app.connected) syncConnectionControls();
-          showError(error.message); toast(error.message);
-          return false;
-        }
-      } catch {
-        app.connected = false;
-        showError(`${error.message} 会话校准未完成，请点击刷新核对当前工作空间。`);
-        disableActions();
-        renderWorkspaceSwitcher();
-        return false;
-      }
+    if (epoch !== app.authEpoch) { endWorkspaceTransition(); return false; }
+    if (isUncertainWriteError(error) && app.authorized) {
+      const result = await calibrateAfterUncertainTransition({epoch, previousProject, error});
+      return result.switched;
     }
+    endWorkspaceTransition();
     showError(error.message); toast(error.message);
     if (app.data && app.connected) { renderMetrics(); syncConnectionControls(); }
-    else renderWorkspaceSwitcher();
     return false;
   } finally {
-    app.workspaceSwitching = false; renderWorkspaceSwitcher();
+    if (app.workspaceTransitioning) endWorkspaceTransition();
   }
 }
 function renderTeamControls() {
-  const blocked = !app.authorized || !app.connected || !app.canCreateTeam || app.teamSubmitting || app.workspaceSwitching || app.reconcilingSession;
+  const blocked = !app.authorized || !app.connected || !app.canCreateTeam || app.teamSubmitting || isProjectBlocked();
   $('team-submit').disabled = blocked;
   $('team-cancel').disabled = app.teamSubmitting;
   $('team-close').disabled = app.teamSubmitting;
   text('team-submit', app.teamSubmitting ? '创建中…' : '创建并进入');
 }
 function openTeamDialog() {
-  if (!app.authorized || !supportsWorkspaces() || !app.canCreateTeam || app.workspaceSwitching || app.reconcilingSession) return;
+  if (!app.authorized || !supportsWorkspaces() || !app.canCreateTeam || isProjectBlocked()) return;
   setWorkspaceMenuOpen(false);
   teamDialog.slugEdited = false;
   $('team-name').value = ''; $('team-slug').value = '';
@@ -1571,19 +1676,22 @@ function mapTeamCreateError(error, slug) {
 }
 async function submitTeamCreate(event) {
   event?.preventDefault();
-  if (!app.authorized || app.authMode !== 'sso' || !app.canCreateTeam || app.teamSubmitting || app.workspaceSwitching || app.reconcilingSession) return false;
+  if (!app.authorized || app.authMode !== 'sso' || !app.canCreateTeam || app.teamSubmitting || isProjectBlocked()) return false;
   const name = $('team-name').value.trim();
   const slug = $('team-slug').value.trim().toLowerCase();
   if (!name) { text('team-error', '请输入团队名称。'); $('team-error').hidden = false; return false; }
   if ([...name].length > 80) { text('team-error', '团队名称最多 80 个字符。'); $('team-error').hidden = false; return false; }
   if (!validWorkspaceSlug(slug)) { text('team-error', '标识必须以小写字母开头，仅允许小写字母、数字和连字符（a-z, 0-9, -），最长 63 个字符。'); $('team-error').hidden = false; return false; }
   const epoch = app.authEpoch;
+  const previousProject = app.user?.project || '';
   app.teamSubmitting = true; text('team-error', ''); $('team-error').hidden = true;
+  beginWorkspaceTransition();
   renderTeamControls();
   try {
     const result = await api('/api/workspaces', {name, slug});
     if (epoch !== app.authEpoch || !app.authorized) return false;
     $('team-dialog').close();
+    endWorkspaceTransition();
     let ok = false;
     if (result?.session?.csrf && result?.session?.user) {
       ok = await activateWorkspaceSession(result.session);
@@ -1597,13 +1705,24 @@ async function submitTeamCreate(event) {
     if (ok) toast(`已创建并切换至团队工作空间「${result?.workspace?.name || name}」。`);
     return ok;
   } catch (error) {
-    if (epoch === app.authEpoch) {
-      text('team-error', mapTeamCreateError(error, slug));
-      $('team-error').hidden = false;
+    if (epoch !== app.authEpoch) return false;
+    if (isUncertainWriteError(error) && app.authorized) {
+      const calibrated = await calibrateAfterUncertainTransition({
+        epoch,
+        previousProject,
+        error,
+        onStayedSame: msg => { text('team-error', msg); $('team-error').hidden = false; },
+      });
+      return calibrated.switched;
     }
+    endWorkspaceTransition();
+    text('team-error', mapTeamCreateError(error, slug));
+    $('team-error').hidden = false;
+    if (app.data && app.connected) { renderMetrics(); syncConnectionControls(); }
     return false;
   } finally {
     app.teamSubmitting = false;
+    if (app.workspaceTransitioning) endWorkspaceTransition();
     renderTeamControls();
   }
 }
@@ -1636,17 +1755,18 @@ function formatCreatorDisplay(subject) {
 }
 function renderMembers() {
   const owner = isOwner();
-  text('members-subtitle', owner ? '管理当前工作空间成员角色，或移除不再需要访问权限的成员。' : '查看当前工作空间成员与权限角色。仅所有者可调整成员角色。');
+  text('members-subtitle', app.identityPendingSync ? '权限变更待同步，正在核对最新会话身份…' : owner ? '管理当前工作空间成员角色，或移除不再需要访问权限的成员。' : '查看当前工作空间成员与权限角色。仅所有者可调整成员角色。');
   text('members-count', membersState.loaded ? `${membersState.items.length} 名成员` : '');
-  text('members-error', membersState.error); $('members-error').hidden = !membersState.error;
+  const memberErr = app.identityPendingSync ? (app.identityPendingSyncError || membersState.error) : membersState.error;
+  text('members-error', memberErr); $('members-error').hidden = !memberErr;
   text('members-feedback', membersState.feedback); $('members-feedback').hidden = !membersState.feedback;
-  $('members-refresh').disabled = membersState.loading || !app.authorized || !app.connected || app.workspaceSwitching || app.reconcilingSession;
+  $('members-refresh').disabled = membersState.loading || !app.authorized || !app.connected || isProjectBlocked();
   const rows = $('member-rows'); rows.replaceChildren();
-  if (membersState.loading && !membersState.loaded) {
-    const tr = el('tr'); const td = el('td', 'empty', '正在读取成员列表…'); td.colSpan = 4; tr.append(td); rows.append(tr); return;
+  if (!membersState.loaded) {
+    const tr = el('tr'); const td = el('td', 'empty', membersState.error ? '暂未能读取成员列表。' : membersState.loading ? '正在读取成员列表…' : '等待工作空间就绪后读取成员列表…'); td.colSpan = 4; tr.append(td); rows.append(tr); return;
   }
   if (!membersState.items.length) {
-    const tr = el('tr'); const td = el('td', 'empty', membersState.error ? '暂未能读取成员列表。' : '当前工作空间暂无成员记录。'); td.colSpan = 4; tr.append(td); rows.append(tr); return;
+    const tr = el('tr'); const td = el('td', 'empty', '当前工作空间暂无成员记录。'); td.colSpan = 4; tr.append(td); rows.append(tr); return;
   }
   const ownerCount = membersState.items.filter(item => item.role === 'owner').length;
   for (const member of membersState.items) {
@@ -1677,14 +1797,14 @@ function renderMembers() {
         const option = el('option', '', label); option.value = value; select.append(option);
       }
       select.value = member.role;
-      select.disabled = busy || !app.connected || isLastSelfOwner || app.workspaceSwitching || app.reconcilingSession;
+      select.disabled = busy || !app.connected || isLastSelfOwner || isProjectBlocked();
       if (isLastSelfOwner) select.title = '工作空间至少需要保留一名所有者';
       select.addEventListener('change', () => { void updateMemberRole(member.subject, select.value); });
       controls.append(select);
       if (membersState.confirmRemove === member.subject) {
         const group = el('span', 'member-confirm-group');
         const confirmBtn = el('button', 'button danger-button compact', busy ? '移除中…' : '确认移除');
-        confirmBtn.type = 'button'; confirmBtn.disabled = busy || !app.connected || isLastSelfOwner || app.workspaceSwitching || app.reconcilingSession;
+        confirmBtn.type = 'button'; confirmBtn.disabled = busy || !app.connected || isLastSelfOwner || isProjectBlocked();
         confirmBtn.setAttribute('aria-label', `确认移除 ${primary}`);
         confirmBtn.addEventListener('click', () => { void removeMember(member.subject); });
         const cancelBtn = el('button', 'button secondary compact', '取消');
@@ -1696,7 +1816,7 @@ function renderMembers() {
         const removeBtn = el('button', 'text-button danger-text', '移除');
         removeBtn.type = 'button';
         removeBtn.setAttribute('aria-label', `移除成员 ${primary}`);
-        removeBtn.disabled = busy || !app.connected || isLastSelfOwner || app.workspaceSwitching || app.reconcilingSession;
+        removeBtn.disabled = busy || !app.connected || isLastSelfOwner || isProjectBlocked();
         if (isLastSelfOwner) removeBtn.title = '不能移除工作空间的最后一名所有者';
         removeBtn.addEventListener('click', () => { membersState.confirmRemove = member.subject; renderMembers(); });
         controls.append(removeBtn);
@@ -1731,7 +1851,7 @@ function renderInvites() {
   $('invite-create-form').hidden = invitesState.unsupported;
   text('invites-count', invitesState.loaded ? `${invitesState.items.length} 条活跃邀请` : '');
   text('invites-error', invitesState.error); $('invites-error').hidden = !invitesState.error;
-  const blocked = invitesState.creating || invitesState.unsupported || !app.authorized || !app.connected || app.workspaceSwitching || app.reconcilingSession;
+  const blocked = invitesState.creating || invitesState.unsupported || !app.authorized || !app.connected || isProjectBlocked();
   $('invite-create-submit').disabled = blocked;
   setButtonContent($('invite-create-submit'), 'link', invitesState.creating ? '生成中…' : '生成邀请链接');
   $('invite-role').disabled = $('invite-ttl').disabled = $('invite-max-uses').disabled = blocked;
@@ -1748,8 +1868,8 @@ function renderInvites() {
   if (invitesState.unsupported) {
     const tr = el('tr'); const td = el('td', 'empty', '当前服务端尚未启用邀请链接功能。'); td.colSpan = 5; tr.append(td); rows.append(tr); return;
   }
-  if (invitesState.loading && !invitesState.loaded) {
-    const tr = el('tr'); const td = el('td', 'empty', '正在读取活跃邀请…'); td.colSpan = 5; tr.append(td); rows.append(tr); return;
+  if (!invitesState.loaded) {
+    const tr = el('tr'); const td = el('td', 'empty', invitesState.error ? '暂未能读取邀请列表。' : invitesState.loading ? '正在读取活跃邀请…' : '等待工作空间就绪后读取活跃邀请…'); td.colSpan = 5; tr.append(td); rows.append(tr); return;
   }
   if (!invitesState.items.length) {
     const tr = el('tr'); const td = el('td', 'empty', '暂无有效邀请链接。可在上方生成新的邀请链接。'); td.colSpan = 5; tr.append(td); rows.append(tr); return;
@@ -1766,28 +1886,40 @@ function renderInvites() {
     const revokeBtn = el('button', 'text-button danger-text', busy ? '撤销中…' : '撤销');
     revokeBtn.type = 'button';
     revokeBtn.setAttribute('aria-label', `撤销邀请 ${inv.invite_id}`);
-    revokeBtn.disabled = busy || !app.connected || app.workspaceSwitching || app.reconcilingSession;
+    revokeBtn.disabled = busy || !app.connected || isProjectBlocked();
     revokeBtn.addEventListener('click', () => { void revokeInvite(inv.invite_id); });
     actionCell.append(revokeBtn);
     tr.append(roleCell, usesCell, expCell, creatorCell, actionCell);
     rows.append(tr);
   }
 }
-async function syncSessionAfterMembershipChange({removedSelf = false, oldProject = ''} = {}) {
+async function syncSessionAfterMembershipChange({removedSelf = false, oldProject = '', priorWorkspaces = null} = {}) {
   if (!app.authorized || app.authMode !== 'sso') return false;
+  const previousProject = oldProject || app.identityPendingOldProject || app.user?.project || '';
+  const savedWorkspaces = Array.isArray(priorWorkspaces) && priorWorkspaces.length ? [...priorWorkspaces] : (app.identityPendingPriorWorkspaces.length ? [...app.identityPendingPriorWorkspaces] : [...app.workspaces]);
+  app.identityPendingSync = true;
+  app.identityPendingRemoved = Boolean(removedSelf || app.identityPendingRemoved);
+  app.identityPendingOldProject = previousProject;
+  app.identityPendingPriorWorkspaces = savedWorkspaces;
   clearLatestInvite();
   disableActions();
+  renderAdminControls();
+  renderMembers();
+  renderInvites();
   const epoch = app.authEpoch;
-  const previousProject = oldProject || app.user?.project || '';
-  const priorWorkspaces = [...app.workspaces];
   try {
     const next = await api('/api/session');
     if (epoch !== app.authEpoch || !app.authorized) return false;
     if (!next?.csrf || !next?.user) throw new Error('会话同步响应无效。');
     const nextWorkspaces = Array.isArray(next.workspaces) ? next.workspaces : [];
     const stillMember = nextWorkspaces.some(ws => ws.project_id === next.user.project);
+    app.identityPendingSync = false;
+    app.identityPendingSyncError = '';
+    app.identityPendingRemoved = false;
+    app.identityPendingOldProject = '';
+    app.identityPendingPriorWorkspaces = [];
     if (removedSelf && next.user.project === previousProject) {
-      const fallback = nextWorkspaces.find(ws => ws.project_id !== previousProject) || priorWorkspaces.find(ws => ws.project_id !== previousProject);
+      const fallback = nextWorkspaces.find(ws => ws.project_id !== previousProject) || savedWorkspaces.find(ws => ws.project_id !== previousProject);
       applySession(next);
       if (fallback) {
         const switched = await switchWorkspace(fallback.project_id);
@@ -1815,43 +1947,66 @@ async function syncSessionAfterMembershipChange({removedSelf = false, oldProject
       return switched;
     }
     const ok = await refresh();
-    if (ok && app.view === 'members' && supportsWorkspaces()) void loadMembersView();
+    if (ok && app.view === 'members' && supportsWorkspaces() && !isProjectBlocked()) void loadMembersView();
     return ok;
   } catch (error) {
     if (epoch === app.authEpoch) {
-      const fallback = priorWorkspaces.find(ws => ws.project_id !== previousProject);
+      const fallback = savedWorkspaces.find(ws => ws.project_id !== previousProject);
       if (removedSelf && fallback) {
+        app.identityPendingSync = false;
         showError(`已退出原工作空间，正在尝试切回「${fallback.name || fallback.project_id}」…`);
-        return await switchWorkspace(fallback.project_id);
+        const switched = await switchWorkspace(fallback.project_id);
+        if (!switched) {
+          app.identityPendingSync = true;
+          app.identityPendingSyncError = error.message || '切回有效工作空间失败，请点击刷新重试。';
+          showError(app.identityPendingSyncError);
+          disableActions();
+          renderAdminControls(); renderMembers(); renderInvites();
+        }
+        return switched;
       }
-      showError(error.message || '同步最新身份权限失败，请刷新页面。');
+      app.identityPendingSync = true;
+      app.identityPendingSyncError = `${error.message || '同步最新身份权限失败'}；已暂停旧角色写操作，请点击刷新重新同步。`;
+      showError(app.identityPendingSyncError);
       disableActions();
+      renderAdminControls(); renderMembers(); renderInvites();
     }
     return false;
   }
 }
-async function loadMembersList() {
-  if (!app.authorized || !supportsWorkspaces()) return;
+async function loadMembersList({allowReconcile = true} = {}) {
+  if (!app.authorized || !supportsWorkspaces() || isProjectBlocked()) return;
   const epoch = app.authEpoch;
+  const targetProject = app.user?.project || '';
   const memberReq = ++membersState.request;
   membersState.loading = true; membersState.error = '';
   renderMembers();
   try {
-    const data = await api('/api/workspaces/members');
-    if (epoch !== app.authEpoch || memberReq !== membersState.request) return;
+    const data = await api('/api/workspaces/members', undefined, allowReconcile ? undefined : {allowReconcile: false});
+    if (epoch !== app.authEpoch || memberReq !== membersState.request || isProjectBlocked() || (app.user?.project || '') !== targetProject) return;
     const list = Array.isArray(data) ? data : (Array.isArray(data?.members) ? data.members : null);
     if (!list) throw new Error('成员列表响应无效。');
+    if (list.some(item => mismatchProject(targetProject, item?.project_id))) {
+      membersState.loading = false;
+      if (allowReconcile) {
+        void reconcileSessionFromServer('检测到成员列表归属工作空间已变化，正在同步最新工作空间…', {allowReconcile: false});
+      } else {
+        membersState.error = '成员列表归属工作空间与当前会话持续不一致，请点击刷新重试。';
+        renderMembers();
+      }
+      return;
+    }
     membersState.items = list; membersState.loaded = true; membersState.unsupported = false;
     membersState.confirmRemove = null;
     const selfMember = list.find(item => item.subject === app.user?.subject);
-    if (app.user?.subject && (!selfMember || (selfMember.role && selfMember.role !== app.user.role))) {
+    if (app.user?.subject && list.length > 0 && (!selfMember || (selfMember.role && selfMember.role !== app.user.role))) {
       membersState.loading = false;
       renderMembers();
       await syncSessionAfterMembershipChange({removedSelf: !selfMember, oldProject: app.user.project});
       return;
     }
   } catch (error) {
-    if (epoch !== app.authEpoch || memberReq !== membersState.request) return;
+    if (epoch !== app.authEpoch || memberReq !== membersState.request || isProjectBlocked()) return;
     if ([404, 405, 501].includes(error.status)) {
       membersState.unsupported = true;
       membersState.error = '当前后端尚未启用工作空间成员管理接口。';
@@ -1864,20 +2019,31 @@ async function loadMembersList() {
     }
   }
 }
-async function loadInvitesList() {
-  if (!app.authorized || !supportsWorkspaces() || !isOwner()) return;
+async function loadInvitesList({allowReconcile = true} = {}) {
+  if (!app.authorized || !supportsWorkspaces() || !isOwner() || isProjectBlocked()) return;
   const epoch = app.authEpoch;
+  const targetProject = app.user?.project || '';
   const inviteReq = ++invitesState.request;
   invitesState.loading = true; invitesState.error = '';
   renderInvites();
   try {
-    const data = await api('/api/workspaces/invites');
-    if (epoch !== app.authEpoch || inviteReq !== invitesState.request) return;
+    const data = await api('/api/workspaces/invites', undefined, allowReconcile ? undefined : {allowReconcile: false});
+    if (epoch !== app.authEpoch || inviteReq !== invitesState.request || isProjectBlocked() || (app.user?.project || '') !== targetProject) return;
     const list = Array.isArray(data) ? data : (Array.isArray(data?.invites) ? data.invites : null);
     if (!list) throw new Error('邀请列表响应无效。');
+    if (list.some(item => mismatchProject(targetProject, item?.project_id))) {
+      invitesState.loading = false;
+      if (allowReconcile) {
+        void reconcileSessionFromServer('检测到邀请列表归属工作空间已变化，正在同步最新工作空间…', {allowReconcile: false});
+      } else {
+        invitesState.error = '邀请列表归属工作空间与当前会话持续不一致，请点击刷新重试。';
+        renderInvites();
+      }
+      return;
+    }
     invitesState.items = list; invitesState.loaded = true; invitesState.unsupported = false;
   } catch (error) {
-    if (epoch !== app.authEpoch || inviteReq !== invitesState.request) return;
+    if (epoch !== app.authEpoch || inviteReq !== invitesState.request || isProjectBlocked()) return;
     if ([404, 405, 501].includes(error.status)) {
       invitesState.unsupported = true;
       invitesState.error = '';
@@ -1890,16 +2056,16 @@ async function loadInvitesList() {
     }
   }
 }
-async function loadMembersView() {
-  if (!app.authorized || !supportsWorkspaces()) return;
-  if (app.telemetryEnabled) void refreshWorkspaceTelemetry();
-  const tasks = [loadMembersList()];
-  if (isOwner()) tasks.push(loadInvitesList());
+async function loadMembersView({allowReconcile = true} = {}) {
+  if (!app.authorized || !supportsWorkspaces() || isProjectBlocked()) return;
+  if (app.telemetryEnabled) void refreshWorkspaceTelemetry({allowReconcile});
+  const tasks = [loadMembersList({allowReconcile})];
+  if (isOwner()) tasks.push(loadInvitesList({allowReconcile}));
   else renderInvites();
   await Promise.allSettled(tasks);
 }
 async function updateMemberRole(subject, role) {
-  if (!isOwner() || !app.connected || !subject || !['owner', 'operator', 'viewer'].includes(role) || membersState.busy.has(subject) || app.workspaceSwitching || app.reconcilingSession) return;
+  if (!isOwner() || !app.connected || !subject || !['owner', 'operator', 'viewer'].includes(role) || membersState.busy.has(subject) || isProjectBlocked()) return;
   const ownerCount = membersState.items.filter(item => item.role === 'owner').length;
   const existing = membersState.items.find(item => item.subject === subject);
   if (existing && subject === app.user?.subject && existing.role === 'owner' && role !== 'owner' && ownerCount <= 1) {
@@ -1930,7 +2096,7 @@ async function updateMemberRole(subject, role) {
   }
 }
 async function removeMember(subject) {
-  if (!isOwner() || !app.connected || !subject || membersState.busy.has(subject) || app.workspaceSwitching || app.reconcilingSession) return;
+  if (!isOwner() || !app.connected || !subject || membersState.busy.has(subject) || isProjectBlocked()) return;
   const expectedProject = app.user?.project || '';
   const existing = membersState.items.find(item => item.subject === subject);
   if (!existing || membersState.confirmRemove !== subject) return;
@@ -1943,7 +2109,7 @@ async function removeMember(subject) {
   membersState.busy.add(subject); membersState.error = ''; membersState.feedback = ''; renderMembers();
   try {
     if (app.user?.project !== expectedProject) return;
-    await api(`/api/workspaces/members/${encodeURIComponent(subject)}`, undefined, {method: 'DELETE'});
+    await api('/api/workspaces/members', {subject}, {method: 'DELETE'});
     if (epoch !== app.authEpoch || app.user?.project !== expectedProject) return;
     membersState.request++;
     membersState.items = membersState.items.filter(item => item.subject !== subject);
@@ -1966,7 +2132,7 @@ async function removeMember(subject) {
 }
 async function createInvite(event) {
   event?.preventDefault();
-  if (!isOwner() || !supportsWorkspaces() || !app.connected || invitesState.creating || invitesState.unsupported || app.workspaceSwitching || app.reconcilingSession) return;
+  if (!isOwner() || !supportsWorkspaces() || !app.connected || invitesState.creating || invitesState.unsupported || isProjectBlocked()) return;
   const role = $('invite-role').value;
   const ttlSeconds = Number($('invite-ttl').value);
   const maxUses = Number($('invite-max-uses').value);
@@ -1998,7 +2164,7 @@ async function createInvite(event) {
   }
 }
 async function revokeInvite(inviteId) {
-  if (!isOwner() || !supportsWorkspaces() || !app.connected || !inviteId || invitesState.busy.has(inviteId) || app.workspaceSwitching || app.reconcilingSession) return;
+  if (!isOwner() || !supportsWorkspaces() || !app.connected || !inviteId || invitesState.busy.has(inviteId) || isProjectBlocked()) return;
   const epoch = app.authEpoch;
   invitesState.busy.add(inviteId); invitesState.error = ''; renderInvites();
   try {
@@ -2027,7 +2193,7 @@ function renderInviteAccept() {
   const token = pendingInvite.token;
   text('invite-accept-token-preview', token ? `${token.slice(0, 8)}…${token.slice(-4)}` : '');
   text('invite-accept-error', pendingInvite.error); $('invite-accept-error').hidden = !pendingInvite.error;
-  $('invite-accept-confirm').disabled = pendingInvite.submitting || pendingInvite.terminalError || !token || !app.authorized || !app.connected || app.workspaceSwitching || app.reconcilingSession;
+  $('invite-accept-confirm').disabled = pendingInvite.submitting || pendingInvite.terminalError || !token || !app.authorized || !app.connected || isProjectBlocked();
   text('invite-accept-confirm', pendingInvite.submitting ? '正在加入…' : '接受并切换');
   $('invite-accept-dismiss').disabled = pendingInvite.submitting;
   $('invite-accept-close').disabled = pendingInvite.submitting;
@@ -2062,16 +2228,20 @@ function mapInviteAcceptError(error) {
   return {message: error?.message || '加入工作空间失败，请稍后重试。', terminal: false};
 }
 async function acceptInvite() {
-  if (!pendingInvite.token || pendingInvite.submitting || pendingInvite.terminalError || !app.authorized || app.authMode !== 'sso' || app.workspaceSwitching || app.reconcilingSession) return false;
+  if (!pendingInvite.token || pendingInvite.submitting || pendingInvite.terminalError || !app.authorized || app.authMode !== 'sso' || isProjectBlocked()) return false;
   const epoch = app.authEpoch;
+  const previousProject = app.user?.project || '';
   const token = pendingInvite.token;
-  pendingInvite.submitting = true; pendingInvite.error = ''; renderInviteAccept();
+  pendingInvite.submitting = true; pendingInvite.error = '';
+  beginWorkspaceTransition();
+  renderInviteAccept();
   try {
     const result = await api('/api/invites/accept', {token});
     if (epoch !== app.authEpoch || !app.authorized) return false;
     clearInviteAcceptPreview();
     clearInviteFromURL();
     if ($('invite-accept-dialog').open) $('invite-accept-dialog').close();
+    endWorkspaceTransition();
     let ok = false;
     if (result?.session?.csrf && result?.session?.user) {
       ok = await activateWorkspaceSession(result.session);
@@ -2087,19 +2257,31 @@ async function acceptInvite() {
     }
     return ok;
   } catch (error) {
-    if (epoch === app.authEpoch) {
-      const mapped = mapInviteAcceptError(error);
-      pendingInvite.error = mapped.message;
-      pendingInvite.terminalError = mapped.terminal;
-      if (mapped.terminal) {
-        pendingInvite.token = '';
-        text('invite-accept-token-preview', '');
-        clearInviteFromURL();
-      }
+    if (epoch !== app.authEpoch) return false;
+    if (isUncertainWriteError(error) && app.authorized) {
+      const calibrated = await calibrateAfterUncertainTransition({
+        epoch,
+        previousProject,
+        error,
+        onStayedSame: msg => { pendingInvite.error = msg; },
+      });
+      return calibrated.switched;
     }
+    endWorkspaceTransition();
+    const mapped = mapInviteAcceptError(error);
+    pendingInvite.error = mapped.message;
+    pendingInvite.terminalError = mapped.terminal;
+    if (mapped.terminal) {
+      pendingInvite.token = '';
+      text('invite-accept-token-preview', '');
+      clearInviteFromURL();
+    }
+    if (app.data && app.connected) { renderMetrics(); syncConnectionControls(); }
     return false;
   } finally {
-    if (epoch === app.authEpoch) { pendingInvite.submitting = false; renderInviteAccept(); }
+    pendingInvite.submitting = false;
+    if (app.workspaceTransitioning) endWorkspaceTransition();
+    renderInviteAccept();
   }
 }
 
@@ -2109,10 +2291,17 @@ function validQuotasPayload(data) {
   const hasUser = Boolean(data.user && typeof data.user === 'object' && (data.user.quota || data.user.limits || data.user.usage));
   return hasProject || hasUser;
 }
+const meteringNumericKeys = ['vcpu_seconds', 'cpu_seconds', 'compute_vcpu_seconds', 'vcpu_hours', 'cpu_hours', 'compute_vcpu_hours', 'memory_mib_seconds', 'mem_mib_seconds', 'memory_gib_hours', 'mem_gib_hours', 'memory_gb_hours', 'storage_mib_seconds', 'disk_mib_seconds', 'disk_gib_hours', 'storage_gib_hours', 'storage_gb_hours', 'gpu_seconds', 'gpu_hours', 'relay_bytes', 'egress_bytes', 'network_bytes', 'traffic_bytes', 'relay_gib', 'egress_gib'];
 function validMeteringPayload(data) {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
-  if (data.totals || data.balances || data.windows || data.summary || data.usage || typeof data.scope === 'string') return true;
-  return Object.keys(data).some(key => /(vcpu|cpu|mem|disk|storage|gpu|relay|egress|traffic|sandbox|negative_balance)/i.test(key));
+  const windowList = Array.isArray(data.windows) ? data.windows : [];
+  const primaryWindow = windowList.length ? windowList[0] : (data.windows && typeof data.windows === 'object' ? Object.values(data.windows)[0] : null);
+  const sources = [data.totals, data.summary, data.usage, primaryWindow?.totals, primaryWindow, data];
+  if (firstFiniteSigned(sources, meteringNumericKeys) !== null) return true;
+  if (typeof data.negative_balance === 'boolean') return true;
+  if (Array.isArray(data.balances) && data.balances.some(e => e && typeof e === 'object' && Number.isFinite(e.remaining ?? e.balance ?? e.used ?? e.amount))) return true;
+  if (data.balances && typeof data.balances === 'object' && !Array.isArray(data.balances) && Object.values(data.balances).some(v => Number.isFinite(v) || (v && typeof v === 'object' && Number.isFinite(v.remaining ?? v.balance ?? v.used)))) return true;
+  return false;
 }
 function extractQuotaRows(section) {
   if (!section || typeof section !== 'object') return [];
@@ -2137,7 +2326,7 @@ function extractQuotaRows(section) {
       return {label: item.label, active, reserved, used: occupied, max: hasMax ? item.max : null, text: `${item.format(occupied)} / ${maxLabel}`, detail};
     });
 }
-function renderQuotaMeterGrid(container, rows, status = 'loaded', errorMessage = '') {
+function renderQuotaMeterGrid(container, rows, status = 'loaded', errorMessage = '', {stale = false, updatedAt = null} = {}) {
   container.replaceChildren();
   if (status === 'error') {
     container.append(el('p', 'field-error', `控制面配额读取失败：${errorMessage || '请稍后重试'}`));
@@ -2166,6 +2355,11 @@ function renderQuotaMeterGrid(container, rows, status = 'loaded', errorMessage =
     }
     if (row.detail) item.append(el('span', 'quota-meter-sub', row.detail));
     container.append(item);
+  }
+  if (stale) {
+    const staleNote = el('p', 'metering-note', `配额刷新失败（${errorMessage || '网络异常'}），当前显示${updatedAt ? ` ${time(updatedAt)} 的` : ''}缓存数据。`);
+    staleNote.setAttribute('role', 'status');
+    container.append(staleNote);
   }
 }
 function firstFiniteSigned(sources, keys) {
@@ -2272,7 +2466,7 @@ function extractMeteringSummary(metering) {
   const hasActivity = cpuHours !== 0 || memGibHours !== 0 || storageGibHours !== 0 || gpuHours !== 0 || relayBytes !== 0 || negativeBalance || balances.length > 0;
   return {stats, balances, period, scope, scopeLabel, negativeBalance, hasActivity};
 }
-function renderMeteringInto(container, summary, status = 'loaded', errorMessage = '') {
+function renderMeteringInto(container, summary, status = 'loaded', errorMessage = '', {stale = false, updatedAt = null} = {}) {
   container.replaceChildren();
   if (status === 'error') {
     container.append(el('p', 'field-error', `计量数据暂不可用：${errorMessage || '请稍后重试'}`));
@@ -2293,6 +2487,11 @@ function renderMeteringInto(container, summary, status = 'loaded', errorMessage 
     grid.append(card);
   }
   container.append(grid);
+  if (stale) {
+    const staleNote = el('p', 'metering-note', `计量最近一次刷新失败（${errorMessage || '网络异常'}），当前显示${updatedAt ? ` ${time(updatedAt)} 的` : ''}缓存数据。`);
+    staleNote.setAttribute('role', 'status');
+    container.append(staleNote);
+  }
   if (summary.negativeBalance) {
     container.append(el('p', 'metering-note', '当前统计包含负向冲正调整记录，账本按净增量记账。'));
   }
@@ -2322,7 +2521,7 @@ function renderControlPlaneQuotas() {
   $('limits-bridge-heading').hidden = !hasAny;
   if (!hasAny) return;
   const rows = extractQuotaRows(app.quotas?.project);
-  renderQuotaMeterGrid($('limits-cp-grid'), rows, app.quotasStatus, app.quotasError);
+  renderQuotaMeterGrid($('limits-cp-grid'), rows, app.quotasStatus, app.quotasError, {stale: app.quotasStale, updatedAt: app.quotasUpdatedAt});
   renderUserQuotaSummary($('limits-cp-user'), app.quotas?.user);
   const meteringBox = $('limits-cp-metering');
   const showMetering = app.meteringStatus === 'loaded' || app.meteringStatus === 'error';
@@ -2333,7 +2532,7 @@ function renderControlPlaneQuotas() {
     const periodText = summary?.period ? ` · ${summary.period}` : '';
     meteringBox.replaceChildren(el('h4', '', `计量摘要${scopeText}${periodText}`));
     const body = el('div', 'metering-summary-body');
-    renderMeteringInto(body, summary, app.meteringStatus, app.meteringError);
+    renderMeteringInto(body, summary, app.meteringStatus, app.meteringError, {stale: app.meteringStale, updatedAt: app.meteringUpdatedAt});
     meteringBox.append(body);
   }
 }
@@ -2342,15 +2541,15 @@ function renderMembersTelemetry() {
   $('members-telemetry-section').hidden = !show;
   if (!show) return;
   const rows = extractQuotaRows(app.quotas?.project);
-  renderQuotaMeterGrid($('members-quotas-body'), rows, app.quotasStatus, app.quotasError);
+  renderQuotaMeterGrid($('members-quotas-body'), rows, app.quotasStatus, app.quotasError, {stale: app.quotasStale, updatedAt: app.quotasUpdatedAt});
   renderUserQuotaSummary($('members-user-quotas'), app.quotas?.user);
   const summary = app.meteringStatus === 'loaded' ? extractMeteringSummary(app.metering) : null;
   text('members-metering-scope', summary?.scopeLabel || (app.meteringStatus === 'error' ? '读取失败' : '纯计量记账'));
   text('telemetry-period', summary?.period ? `统计窗口：${summary.period}` : '');
-  renderMeteringInto($('members-metering-body'), summary, app.meteringStatus, app.meteringError);
+  renderMeteringInto($('members-metering-body'), summary, app.meteringStatus, app.meteringError, {stale: app.meteringStale, updatedAt: app.meteringUpdatedAt});
 }
-async function refreshWorkspaceTelemetry() {
-  if (!app.authorized || app.authMode !== 'sso' || app.workspaceSwitching || app.reconcilingSession) return;
+async function refreshWorkspaceTelemetry({allowReconcile = true} = {}) {
+  if (!app.authorized || app.authMode !== 'sso' || isProjectBlocked()) return;
   if (app.quotasUnsupported && app.meteringUnsupported) return;
   const epoch = app.authEpoch;
   const targetProject = app.user?.project || '';
@@ -2361,26 +2560,39 @@ async function refreshWorkspaceTelemetry() {
       tasks.push(existing.promise);
     } else {
       if (app.quotasStatus === 'idle') app.quotasStatus = 'loading';
-      const promise = api('/api/workspaces/quotas').then(
+      const promise = api('/api/workspaces/quotas', undefined, allowReconcile ? undefined : {allowReconcile: false}).then(
         data => {
-          if (epoch !== app.authEpoch || !app.authorized || (app.user?.project || '') !== targetProject) return;
-          if (validQuotasPayload(data)) {
-            app.quotas = data; app.quotasStatus = 'loaded'; app.quotasError = '';
-          } else {
-            app.quotas = null; app.quotasStatus = 'error'; app.quotasError = '控制面配额响应格式无效';
+          if (epoch !== app.authEpoch || !app.authorized || isProjectBlocked() || (app.user?.project || '') !== targetProject) return;
+          if (!validQuotasPayload(data)) {
+            if (app.quotas) { app.quotasStale = true; app.quotasError = '控制面配额响应格式无效'; }
+            else { app.quotas = null; app.quotasStatus = 'error'; app.quotasError = '控制面配额响应格式无效'; }
+            return;
           }
+          if (mismatchProject(targetProject, data.project?.project_id) || mismatchProject(targetProject, data.user?.project_id)) {
+            if (allowReconcile) {
+              void reconcileSessionFromServer('检测到配额归属工作空间已变化，正在同步最新工作空间…', {allowReconcile: false});
+            } else if (app.quotas) {
+              app.quotasStale = true; app.quotasError = '控制面配额归属与当前工作空间持续不一致';
+            } else {
+              app.quotas = null; app.quotasStatus = 'error'; app.quotasError = '控制面配额归属与当前工作空间持续不一致';
+            }
+            return;
+          }
+          app.quotas = data; app.quotasStatus = 'loaded'; app.quotasError = ''; app.quotasStale = false; app.quotasUpdatedAt = new Date();
         },
         error => {
-          if (epoch !== app.authEpoch) return;
+          if (epoch !== app.authEpoch || isProjectBlocked()) return;
           if ([404, 405, 501].includes(error.status)) {
-            app.quotasUnsupported = true; app.quotas = null; app.quotasStatus = 'unsupported'; app.quotasError = '';
+            app.quotasUnsupported = true; app.quotas = null; app.quotasStatus = 'unsupported'; app.quotasError = ''; app.quotasStale = false;
+          } else if (app.quotas) {
+            app.quotasStatus = 'loaded'; app.quotasStale = true; app.quotasError = error.message;
           } else {
-            app.quotasStatus = app.quotas ? 'loaded' : 'error'; app.quotasError = error.message;
+            app.quotasStatus = 'error'; app.quotasStale = false; app.quotasError = error.message;
           }
         }
       ).finally(() => {
         if (app.telemetryInFlight.quotas?.promise === promise) app.telemetryInFlight.quotas = null;
-        if (epoch === app.authEpoch && app.authorized && (app.user?.project || '') === targetProject) {
+        if (epoch === app.authEpoch && app.authorized && !isProjectBlocked() && (app.user?.project || '') === targetProject) {
           if (app.data) renderMetrics();
           renderControlPlaneQuotas();
           renderMembersTelemetry();
@@ -2396,26 +2608,39 @@ async function refreshWorkspaceTelemetry() {
       tasks.push(existing.promise);
     } else {
       if (app.meteringStatus === 'idle') app.meteringStatus = 'loading';
-      const promise = api('/api/workspaces/metering').then(
+      const promise = api('/api/workspaces/metering', undefined, allowReconcile ? undefined : {allowReconcile: false}).then(
         data => {
-          if (epoch !== app.authEpoch || !app.authorized || (app.user?.project || '') !== targetProject) return;
-          if (validMeteringPayload(data)) {
-            app.metering = data; app.meteringStatus = 'loaded'; app.meteringError = '';
-          } else {
-            app.metering = null; app.meteringStatus = 'error'; app.meteringError = '计量摘要响应格式无效';
+          if (epoch !== app.authEpoch || !app.authorized || isProjectBlocked() || (app.user?.project || '') !== targetProject) return;
+          if (!validMeteringPayload(data)) {
+            if (app.metering) { app.meteringStale = true; app.meteringError = '计量摘要响应缺少有效指标字段'; }
+            else { app.metering = null; app.meteringStatus = 'error'; app.meteringError = '计量摘要响应缺少有效指标字段'; }
+            return;
           }
+          if (lower(data.scope) === 'project' && mismatchProject(targetProject, data.scope_id)) {
+            if (allowReconcile) {
+              void reconcileSessionFromServer('检测到计量数据归属工作空间已变化，正在同步最新工作空间…', {allowReconcile: false});
+            } else if (app.metering) {
+              app.meteringStale = true; app.meteringError = '计量归属与当前工作空间持续不一致';
+            } else {
+              app.metering = null; app.meteringStatus = 'error'; app.meteringError = '计量归属与当前工作空间持续不一致';
+            }
+            return;
+          }
+          app.metering = data; app.meteringStatus = 'loaded'; app.meteringError = ''; app.meteringStale = false; app.meteringUpdatedAt = new Date();
         },
         error => {
-          if (epoch !== app.authEpoch) return;
+          if (epoch !== app.authEpoch || isProjectBlocked()) return;
           if ([404, 405, 501].includes(error.status)) {
-            app.meteringUnsupported = true; app.metering = null; app.meteringStatus = 'unsupported'; app.meteringError = '';
+            app.meteringUnsupported = true; app.metering = null; app.meteringStatus = 'unsupported'; app.meteringError = ''; app.meteringStale = false;
+          } else if (app.metering) {
+            app.meteringStatus = 'loaded'; app.meteringStale = true; app.meteringError = error.message;
           } else {
-            app.meteringStatus = app.metering ? 'loaded' : 'error'; app.meteringError = error.message;
+            app.meteringStatus = 'error'; app.meteringStale = false; app.meteringError = error.message;
           }
         }
       ).finally(() => {
         if (app.telemetryInFlight.metering?.promise === promise) app.telemetryInFlight.metering = null;
-        if (epoch === app.authEpoch && app.authorized && (app.user?.project || '') === targetProject) {
+        if (epoch === app.authEpoch && app.authorized && !isProjectBlocked() && (app.user?.project || '') === targetProject) {
           renderControlPlaneQuotas();
           renderMembersTelemetry();
         }
@@ -2452,9 +2677,9 @@ function clearPrivateState() {
   clearLatestInvite();
   clearInviteAcceptPreview();
   closeShares(); setWorkspaceMenuOpen(false);
-  app.authEpoch++; app.limitsRequest++; app.telemetryRequest++; app.loading = false; app.authorized = false; app.connected = false; app.csrf = ''; app.user = null;
-  app.workspaces = []; app.hasWorkspacesFeature = false; app.canCreateTeam = false; app.workspaceSwitching = false; app.reconcilingSession = false; app.teamSubmitting = false;
-  app.quotas = null; app.metering = null; app.quotasStatus = 'idle'; app.meteringStatus = 'idle'; app.quotasError = ''; app.meteringError = '';
+  app.authEpoch++; app.refreshSeq++; app.limitsRequest++; app.telemetryRequest++; app.loading = false; app.authorized = false; app.connected = false; app.csrf = ''; app.user = null;
+  app.workspaces = []; app.hasWorkspacesFeature = false; app.canCreateTeam = false; app.workspaceSwitching = false; app.workspaceTransitioning = false; app.reconcilingSession = false; app.identityPendingSync = false; app.identityPendingSyncError = ''; app.identityPendingRemoved = false; app.identityPendingOldProject = ''; app.identityPendingPriorWorkspaces = []; app.teamSubmitting = false;
+  app.quotas = null; app.metering = null; app.quotasStatus = 'idle'; app.meteringStatus = 'idle'; app.quotasError = ''; app.meteringError = ''; app.quotasStale = false; app.meteringStale = false; app.quotasUpdatedAt = null; app.meteringUpdatedAt = null;
   app.telemetryEnabled = false; app.quotasUnsupported = false; app.meteringUnsupported = false; app.telemetryInFlight = {quotas: null, metering: null};
   app.data = null; app.selected = null; app.fileSelection = null; app.fileSignature = null; app.fileRequest++; app.files.clear(); app.fileBusy.clear(); app.mounts.clear(); app.busy.clear();
   const terminal = app.terminal; app.terminal = null;
