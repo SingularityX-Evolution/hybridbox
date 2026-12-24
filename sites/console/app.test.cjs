@@ -38,11 +38,12 @@ function load(overrides = {}) {
   const node = id => { if (!nodes.has(id)) nodes.set(id, element()); return nodes.get(id); };
   document = {getElementById: node, querySelectorAll: () => [], createElement: element, createElementNS: (_, tag) => element(tag), createTextNode: value => ({textContent: value}), activeElement: null};
   const stored = new Map();
-  const context = vm.createContext({document, window: {addEventListener() {}, matchMedia: () => ({matches: false})}, localStorage: {getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value)}, requestAnimationFrame: callback => callback(), TextEncoder, Uint8Array, AbortController, URL, URLSearchParams, setTimeout, clearTimeout, btoa: value => Buffer.from(value, 'binary').toString('base64'), atob: value => Buffer.from(value, 'base64').toString('binary'), ...overrides});
+  const unrefTimeout = (fn, ms, ...args) => { const t = setTimeout(fn, ms, ...args); t?.unref?.(); return t; };
+  const context = vm.createContext({document, window: {addEventListener() {}, matchMedia: () => ({matches: false})}, localStorage: {getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key), has: key => stored.has(key)}, requestAnimationFrame: callback => callback(), TextEncoder, Uint8Array, AbortController, URL, URLSearchParams, setTimeout: unrefTimeout, clearTimeout, btoa: value => Buffer.from(value, 'binary').toString('base64'), atob: value => Buffer.from(value, 'base64').toString('binary'), ...overrides});
   const source = fs.readFileSync(__dirname + '/app.js', 'utf8').replace(/\nboot\(\);\s*$/, '\n');
   vm.runInContext(source + '\nglobalThis.testing={openCreate,openNodePair,retryNodePair,nodePair,nodePairCommand,activeNodePairCommand,parseSupportedTargets,selectNodePlatform,sessionPlatformLabel,nodeDisplayState,nodeOnline,nodeRuntimeReady,nodeAccessReady,usableNode,setNodePairSession,renderNodePair,renderNodePending,approveNodePair,cancelNodePair,closeNodePair,pollNodePair,app,sendInput,connectTerminal,disposeTerminal,stopTerminal,encodeBytes,decodeBytes,bytes,canWrite,isOwner,canManageLimits,quotaLabel,renderMetrics,renderAdminControls,openLimits,saveLimits,showSSO,safeAvatarURL,formatIdentityName,discoverLogin,clearPrivateState,renderSandboxes,filteredSandboxes,routeFromSearch,loginLocation,redirectToLogin,refresh,clampTerminalRatio,setTerminalRatio,setTerminalOpen,fitTerminal,resizeTerminalByKey,closeFilePreview,filteredFileEntries,parentDirectory,renderFiles,renderDetail,browse,changeTab,node:document.getElementById,setAPI:fn=>{api=fn;}};', context);
-  vm.runInContext('Object.assign(testing, {checkMounts:(...args)=>checkMounts(...args),openShares:(...args)=>openShares(...args),closeShares:(...args)=>closeShares(...args),saveShare:(...args)=>saveShare(...args),revokeShare:(...args)=>revokeShare(...args),canAccess:(...args)=>canAccess(...args),lifecycle:(...args)=>lifecycle(...args)});', context);
-  return Object.assign(context.testing, {document});
+  vm.runInContext('Object.assign(testing, {renderNodes:(...args)=>renderNodes(...args),renderOperations:(...args)=>renderOperations(...args),checkMounts:(...args)=>checkMounts(...args),openShares:(...args)=>openShares(...args),closeShares:(...args)=>closeShares(...args),saveShare:(...args)=>saveShare(...args),revokeShare:(...args)=>revokeShare(...args),canAccess:(...args)=>canAccess(...args),lifecycle:(...args)=>lifecycle(...args),applySession:(...args)=>applySession(...args),switchWorkspace:(...args)=>switchWorkspace(...args),setWorkspaceMenuOpen:(...args)=>setWorkspaceMenuOpen(...args),openTeamDialog:(...args)=>openTeamDialog(...args),submitTeamCreate:(...args)=>submitTeamCreate(...args),slugifyWorkspaceName:(...args)=>slugifyWorkspaceName(...args),validWorkspaceSlug:(...args)=>validWorkspaceSlug(...args),changeView:(...args)=>changeView(...args),loadMembersView:(...args)=>loadMembersView(...args),loadMembersList:(...args)=>loadMembersList(...args),loadInvitesList:(...args)=>loadInvitesList(...args),updateMemberRole:(...args)=>updateMemberRole(...args),removeMember:(...args)=>removeMember(...args),createInvite:(...args)=>createInvite(...args),revokeInvite:(...args)=>revokeInvite(...args),clearLatestInvite:(...args)=>clearLatestInvite(...args),inviteFromSearch:(...args)=>inviteFromSearch(...args),hasInviteSearchParam:(...args)=>hasInviteSearchParam(...args),openInviteAccept:(...args)=>openInviteAccept(...args),acceptInvite:(...args)=>acceptInvite(...args),dismissInviteAccept:(...args)=>dismissInviteAccept(...args),refreshWorkspaceTelemetry:(...args)=>refreshWorkspaceTelemetry(...args),extractQuotaRows:(...args)=>extractQuotaRows(...args),extractMeteringSummary:(...args)=>extractMeteringSummary(...args),reconcileSessionFromServer:(...args)=>reconcileSessionFromServer(...args),isProjectScopedAPI:(...args)=>isProjectScopedAPI(...args),api:(...args)=>api(...args),membersState,invitesState,pendingInvite});', context);
+  return Object.assign(context.testing, {document, stored});
 }
 function terminal() { return {id: 'test-session', closed: false, ready: true, pendingBytes: 0, sending: Promise.resolve(), abort: new AbortController(), term: {options: {}}, observer: {disconnect() {}}}; }
 
@@ -1088,4 +1089,1935 @@ test('a project with only the instance owner and administrators offers no share 
   assert.equal(ui.node('share-member').disabled, true);
   assert.equal(ui.node('share-save').disabled, true);
   assert.match(treeText(ui.node('share-member')), /暂无/);
+});
+
+function workspaceSession(overrides = {}) {
+  return {
+    csrf: 'csrf-ws-1',
+    expires_at: new Date(Date.now() + 3600000).toISOString(),
+    user: {subject: 'u-aaron', role: 'owner', project: 'proj-personal', org_id: 'org-personal', name: 'Aaron', preferred_username: 'aaron', email: 'aaron@example.test'},
+    workspaces: [
+      {project_id: 'proj-personal', org_id: 'org-personal', slug: 'aaron', name: 'Aaron Personal', org_name: 'Aaron', personal: true, role: 'owner'},
+      {project_id: 'proj-ai', org_id: 'org-ai', slug: 'ai-infra', name: 'AI Infra', org_name: 'AI Infra', personal: false, role: 'operator'},
+    ],
+    can_create_team: true,
+    ...overrides,
+  };
+}
+
+test('workspace switcher groups personal and team spaces, degrades gracefully when workspaces are absent', () => {
+  const legacy = load();
+  legacy.app.authorized = true; legacy.app.connected = true;
+  legacy.applySession({csrf: 'csrf-legacy', user: {subject: 'u1', role: 'owner', project: 'default'}});
+  assert.equal(legacy.node('workspace-trigger').disabled, true);
+  assert.equal(legacy.node('workspace-chevron').hidden, true);
+  assert.equal(legacy.node('workspace-kind').hidden, true);
+
+  const ui = load();
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.applySession(workspaceSession());
+  assert.equal(ui.node('workspace-trigger').disabled, false);
+  assert.equal(ui.node('workspace-chevron').hidden, false);
+  assert.equal(ui.node('workspace-name').textContent, 'Aaron Personal');
+  assert.equal(ui.node('workspace-kind').textContent, '个人');
+  assert.equal(ui.node('workspace-menu-footer').hidden, false);
+  ui.setWorkspaceMenuOpen(true);
+  assert.equal(ui.node('workspace-menu').hidden, false);
+  assert.equal(ui.node('workspace-trigger').getAttribute('aria-expanded'), 'true');
+  const text = treeText(ui.node('workspace-list'));
+  assert.match(text, /个人工作空间/);
+  assert.match(text, /团队工作空间/);
+  assert.match(text, /AI Infra/);
+  const options = descendants(ui.node('workspace-list')).filter(n => n.className === 'workspace-option');
+  assert.equal(options.length, 2);
+  assert.equal(options[0].getAttribute('aria-checked'), 'true');
+  assert.equal(options[1].getAttribute('aria-checked'), 'false');
+});
+
+test('switching workspace clears old terminal/detail state, updates session, and preserves active view', async () => {
+  const ui = load();
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.applySession(workspaceSession());
+  ui.app.view = 'nodes';
+  const t = terminal(); let disposed = false; t.term.dispose = () => { disposed = true; };
+  ui.app.terminal = t; ui.app.selected = 'old-vm'; ui.app.files.set('old-vm', {path: '/workspace'});
+  ui.node('detail-dialog').showModal();
+  const calls = [];
+  ui.setAPI(async (path, body) => {
+    calls.push({path, body});
+    if (path === '/api/session/project') {
+      return workspaceSession({
+        csrf: 'csrf-ws-2',
+        user: {subject: 'u-aaron', role: 'operator', project: 'proj-ai', org_id: 'org-ai', preferred_username: 'aaron'},
+      });
+    }
+    if (path === '/api/state') return {project: 'proj-ai', nodes: [], sandboxes: [], operations: [], storage: []};
+    const err = new Error('not found'); err.status = 404; throw err;
+  });
+  await ui.switchWorkspace('proj-ai');
+  assert.equal(calls[0].path, '/api/session/project');
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0].body)), {project_id: 'proj-ai'});
+  assert.equal(disposed, true);
+  assert.equal(ui.app.selected, null);
+  assert.equal(ui.app.files.size, 0);
+  assert.equal(ui.node('detail-dialog').open, false);
+  assert.equal(ui.app.csrf, 'csrf-ws-2');
+  assert.equal(ui.app.user.project, 'proj-ai');
+  assert.equal(ui.node('workspace-name').textContent, 'AI Infra');
+  assert.equal(ui.node('workspace-kind').textContent, '团队');
+  assert.equal(ui.app.view, 'nodes');
+});
+
+test('team workspace creation auto-syncs slug, handles 409/429 errors, and switches into created team', async () => {
+  const ui = load();
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.applySession(workspaceSession());
+  assert.equal(ui.slugifyWorkspaceName('AI Infra Lab!'), 'ai-infra-lab');
+  assert.equal(ui.validWorkspaceSlug('ai-infra-1'), true);
+  assert.equal(ui.validWorkspaceSlug('-bad'), false);
+  assert.equal(ui.validWorkspaceSlug('Bad_Slug'), false);
+
+  ui.openTeamDialog();
+  assert.equal(ui.node('team-dialog').open, true);
+  ui.node('team-name').value = 'GPU Research';
+  ui.node('team-name').events.get('input')();
+  assert.equal(ui.node('team-slug').value, 'gpu-research');
+
+  ui.setAPI(async () => { const err = new Error('slug conflict'); err.status = 409; err.code = 'slug_conflict'; throw err; });
+  await ui.submitTeamCreate(submitEvent);
+  assert.equal(ui.node('team-dialog').open, true);
+  assert.match(ui.node('team-error').textContent, /已被占用/);
+
+  ui.setAPI(async () => { const err = new Error('limit reached'); err.status = 429; err.code = 'quota_exceeded'; throw err; });
+  await ui.submitTeamCreate(submitEvent);
+  assert.match(ui.node('team-error').textContent, /上限/);
+
+  const calls = [];
+  ui.setAPI(async (path, body) => {
+    calls.push({path, body});
+    if (path === '/api/workspaces') {
+      const ws = {project_id: 'proj-gpu', org_id: 'org-gpu', slug: 'gpu-research', name: 'GPU Research', personal: false, role: 'owner'};
+      return {
+        workspace: ws,
+        session: workspaceSession({
+          csrf: 'csrf-gpu',
+          user: {subject: 'u-aaron', role: 'owner', project: 'proj-gpu', org_id: 'org-gpu', preferred_username: 'aaron'},
+          workspaces: [...workspaceSession().workspaces, ws],
+        }),
+      };
+    }
+    if (path === '/api/state') return {project: 'proj-gpu', nodes: [], sandboxes: [], operations: [], storage: []};
+    const err = new Error('not found'); err.status = 404; throw err;
+  });
+  await ui.submitTeamCreate(submitEvent);
+  assert.equal(calls[0].path, '/api/workspaces');
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0].body)), {name: 'GPU Research', slug: 'gpu-research'});
+  assert.equal(ui.node('team-dialog').open, false);
+  assert.equal(ui.app.user.project, 'proj-gpu');
+  assert.equal(ui.node('workspace-name').textContent, 'GPU Research');
+});
+
+test('members view supports role updates, two-step removal, last-owner protection, and non-owner isolation', async () => {
+  const ui = load();
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.applySession(workspaceSession());
+  assert.equal(ui.node('nav-members').hidden, false);
+  let memberStore = [
+    {subject: 'u-aaron', role: 'owner', preferred_username: 'aaron', name: 'Aaron', email: 'aaron@example.test', added_at: '2026-12-20T10:00:00Z'},
+    {subject: 'u-bob/1', role: 'operator', preferred_username: 'bob_dev', name: '<img src=x>', email: 'bob@example.test', added_at: '2026-12-21T10:00:00Z'},
+  ];
+  const calls = [];
+  ui.setAPI(async (path, body, options) => {
+    const method = options?.method || (body === undefined ? 'GET' : 'POST');
+    calls.push({path, body, method});
+    if (path === '/api/workspaces/members' && method === 'GET') return memberStore.map(m => ({...m}));
+    if (path === '/api/workspaces/invites') return [];
+    if (path === '/api/workspaces/members' && method === 'PUT') {
+      memberStore = memberStore.map(m => m.subject === body.subject ? {...m, role: body.role} : m);
+      return {ok: true};
+    }
+    if (path === '/api/workspaces/members' && method === 'DELETE') {
+      memberStore = memberStore.filter(m => m.subject !== body.subject);
+      return {removed: true};
+    }
+    const err = new Error('not found'); err.status = 404; throw err;
+  });
+  await ui.loadMembersView();
+  assert.equal(ui.node('invites-section').hidden, false);
+  const rowsText = treeText(ui.node('member-rows'));
+  assert.match(rowsText, /@aaron/);
+  assert.match(rowsText, /@bob_dev/);
+  assert.match(rowsText, /<img src=x>/);
+
+  // Last owner cannot demote or remove self.
+  const selects = descendants(ui.node('member-rows')).filter(n => n.tagName === 'SELECT');
+  assert.equal(selects[0].disabled, true);
+  assert.equal(selects[1].disabled, false);
+
+  await ui.updateMemberRole('u-aaron', 'operator');
+  assert.equal(calls.some(c => c.method === 'PUT'), false);
+
+  await ui.updateMemberRole('u-bob/1', 'viewer');
+  const putCall = calls.find(c => c.method === 'PUT');
+  assert.ok(putCall);
+  assert.deepEqual(JSON.parse(JSON.stringify(putCall.body)), {subject: 'u-bob/1', role: 'viewer'});
+  assert.equal(ui.membersState.items.find(m => m.subject === 'u-bob/1').role, 'viewer');
+
+  // Direct remove without two-step confirm is ignored; confirm sends collection DELETE with JSON subject body.
+  await ui.removeMember('u-bob/1');
+  assert.equal(calls.some(c => c.method === 'DELETE'), false);
+  ui.membersState.confirmRemove = 'u-bob/1';
+  await ui.removeMember('u-bob/1');
+  const delCall = calls.find(c => c.method === 'DELETE');
+  assert.ok(delCall);
+  assert.equal(delCall.path, '/api/workspaces/members');
+  assert.deepEqual(JSON.parse(JSON.stringify(delCall.body)), {subject: 'u-bob/1'});
+  assert.equal(ui.membersState.items.length, 1);
+
+  // Non-owner hides invites section.
+  ui.showSSO({subject: 'u-bob/1', role: 'operator', project: 'proj-ai'});
+  await ui.loadMembersView();
+  assert.equal(ui.node('invites-section').hidden, true);
+});
+
+const VALID_INVITE_TOKEN = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijk012345';
+const VALID_INVITE_TOKEN_2 = '0123456789-_ABCDEFGHIJKLMNOPQRSTUVWXYZabcde';
+
+test('invites creation shows one-time URL highlight box and revocation removes active invite', async () => {
+  const ui = load({location: {origin: 'https://app.hybridbox.test', href: 'https://app.hybridbox.test/console/?view=members', pathname: '/console/', search: '?view=members'}});
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.applySession(workspaceSession());
+  ui.app.view = 'members';
+  ui.node('invite-role').value = 'operator';
+  ui.node('invite-ttl').value = '86400';
+  ui.node('invite-max-uses').value = '5';
+  let inviteStore = [];
+  const calls = [];
+  ui.setAPI(async (path, body, options) => {
+    const method = options?.method || (body === undefined ? 'GET' : 'POST');
+    calls.push({path, body, method});
+    if (path === '/api/workspaces/invites' && method === 'POST') {
+      const rec = {invite_id: 'inv-01', project_id: 'proj-personal', role: 'operator', max_uses: 5, uses: 0, expires_at: '2026-12-25T10:00:00Z'};
+      inviteStore = [rec];
+      return {...rec, token: VALID_INVITE_TOKEN, invite_url: `https://app.hybridbox.test/console/?invite=${VALID_INVITE_TOKEN}`};
+    }
+    if (path === '/api/workspaces/invites' && method === 'GET') return inviteStore.map(i => ({...i}));
+    if (path === '/api/workspaces/invites/inv-01' && method === 'DELETE') {
+      inviteStore = [];
+      return {revoked: true};
+    }
+    return [];
+  });
+  await ui.createInvite(submitEvent);
+  assert.equal(calls[0].path, '/api/workspaces/invites');
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0].body)), {role: 'operator', ttl_seconds: 86400, max_uses: 5});
+  assert.equal(ui.node('invite-created-box').hidden, false);
+  assert.equal(ui.node('invite-created-url').textContent, `https://app.hybridbox.test/console/?invite=${VALID_INVITE_TOKEN}`);
+  assert.equal(ui.invitesState.items.length, 1);
+
+  await ui.revokeInvite('inv-01');
+  const delCall = calls.find(c => c.method === 'DELETE');
+  assert.ok(delCall);
+  assert.equal(delCall.path, '/api/workspaces/invites/inv-01');
+  assert.equal(ui.invitesState.items.length, 0);
+  assert.equal(ui.node('invite-created-box').hidden, true);
+  assert.equal(ui.node('invite-created-url').textContent, '');
+});
+
+test('api() attaches X-CSRF-Token on DELETE and PUT requests even without body', async () => {
+  const requests = [];
+  const ui = load({
+    fetch: async (path, config) => {
+      requests.push({path, method: config.method, headers: config.headers, body: config.body});
+      return {ok: true, status: 200, json: async () => ({revoked: true})};
+    },
+  });
+  ui.app.csrf = 'csrf-token-xyz';
+  await ui.api('/api/workspaces/invites/inv-1', undefined, {method: 'DELETE'});
+  await ui.api('/api/workspaces/members', {subject: 'u1', role: 'viewer'}, {method: 'PUT'});
+  assert.equal(requests[0].method, 'DELETE');
+  assert.equal(requests[0].headers['X-CSRF-Token'], 'csrf-token-xyz');
+  assert.equal(requests[1].method, 'PUT');
+  assert.equal(requests[1].headers['X-CSRF-Token'], 'csrf-token-xyz');
+  assert.equal(requests[1].headers['Content-Type'], 'application/json');
+});
+
+test('invite accept flow enforces 43-char base64url token, switches workspace, cleans URL/preview, and handles errors', async () => {
+  const replaced = [];
+  const ui = load({
+    location: {href: `https://app.hybridbox.test/console/?invite=${VALID_INVITE_TOKEN}&view=sandboxes`, origin: 'https://app.hybridbox.test', pathname: '/console/', search: `?invite=${VALID_INVITE_TOKEN}&view=sandboxes`},
+    history: {replaceState: (_, __, next) => replaced.push(next)},
+  });
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.applySession(workspaceSession());
+  assert.equal(ui.inviteFromSearch(`?invite=${VALID_INVITE_TOKEN}&view=sandboxes`), VALID_INVITE_TOKEN);
+  assert.equal(ui.inviteFromSearch(`?invite=${VALID_INVITE_TOKEN}&invite=${VALID_INVITE_TOKEN_2}`), '');
+  assert.equal(ui.inviteFromSearch('?invite=short-token'), '');
+  assert.equal(ui.inviteFromSearch(`?invite=%20${VALID_INVITE_TOKEN}`), '');
+  assert.equal(ui.inviteFromSearch(`?invite=${'a'.repeat(42)}=`), '');
+
+  ui.openInviteAccept(VALID_INVITE_TOKEN);
+  assert.equal(ui.node('invite-accept-dialog').open, true);
+  assert.notEqual(ui.node('invite-accept-token-preview').textContent, '');
+  ui.setAPI(async () => { const err = new Error('gone'); err.status = 410; err.code = 'invite_expired'; throw err; });
+  await ui.acceptInvite();
+  assert.match(ui.node('invite-accept-error').textContent, /过期|撤销/);
+  assert.equal(ui.node('invite-accept-confirm').disabled, true);
+  assert.equal(ui.node('invite-accept-token-preview').textContent, '');
+  assert.ok(replaced.some(url => !url.includes('invite=')));
+
+  // Dismissing dialog also clears preview and URL.
+  replaced.length = 0;
+  ui.openInviteAccept(VALID_INVITE_TOKEN_2);
+  ui.dismissInviteAccept();
+  assert.equal(ui.node('invite-accept-dialog').open, false);
+  assert.equal(ui.node('invite-accept-token-preview').textContent, '');
+  assert.equal(ui.pendingInvite.token, '');
+  assert.ok(replaced.some(url => !url.includes('invite=')));
+
+  replaced.length = 0;
+  ui.openInviteAccept(VALID_INVITE_TOKEN_2);
+  ui.setAPI(async (path, body) => {
+    if (path === '/api/invites/accept') {
+      assert.equal(body.token, VALID_INVITE_TOKEN_2);
+      return {
+        accepted: {project_id: 'proj-ai', org_id: 'org-ai', name: 'AI Infra', role: 'operator', already_member: false},
+        session: workspaceSession({
+          csrf: 'csrf-joined',
+          user: {subject: 'u-aaron', role: 'operator', project: 'proj-ai', org_id: 'org-ai', preferred_username: 'aaron'},
+        }),
+      };
+    }
+    if (path === '/api/state') return {project: 'proj-ai', nodes: [], sandboxes: [], operations: [], storage: []};
+    const err = new Error('not found'); err.status = 404; throw err;
+  });
+  await ui.acceptInvite();
+  assert.equal(ui.node('invite-accept-dialog').open, false);
+  assert.equal(ui.node('invite-accept-token-preview').textContent, '');
+  assert.equal(ui.app.user.project, 'proj-ai');
+  assert.equal(ui.node('workspace-name').textContent, 'AI Infra');
+  assert.ok(replaced.some(url => !url.includes('invite=')));
+});
+
+test('P1-1: switching, creating, and accepting workspaces synchronously clear old DOM/pairing and do not toast success on first state 500', async () => {
+  const ui = load();
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.applySession(workspaceSession());
+  ui.app.data = {
+    project: 'proj-personal',
+    nodes: [{id: 'n-old', name: 'Old Mac', online: true}],
+    sandboxes: [{id: 'sbx-old', name: 'old-box', node_id: 'n-old', observed: 'running', readiness: 'ready', runtime: 'mac-vz', resources: {vcpu: 2, memory_mib: 2048}}],
+    operations: [{id: 'op-old', sandbox_id: 'sbx-old', action: 'start', state: 'succeeded', created_at: '2026-12-24T00:00:00Z'}],
+    storage: [{id: 'st-old'}],
+  };
+  ui.renderMetrics(); ui.renderSandboxes(); ui.renderNodes(); ui.renderOperations();
+  ui.node('sandbox-search').value = 'old-box';
+  ui.node('node-install-command').textContent = 'curl -fsSL https://old.example/install.sh';
+  ui.setNodePairSession(pairingSession({id: 'pair-old'}), true);
+  ui.app.view = 'operations';
+
+  let resolveState;
+  ui.setAPI((path) => {
+    if (path === '/api/session/project') {
+      return Promise.resolve(workspaceSession({
+        csrf: 'csrf-b',
+        user: {subject: 'u-aaron', role: 'operator', project: 'proj-ai', org_id: 'org-ai', preferred_username: 'aaron'},
+      }));
+    }
+    if (path === '/api/state') return new Promise((_, reject) => { resolveState = reject; });
+    const err = new Error('not found'); err.status = 404; return Promise.reject(err);
+  });
+
+  const switching = ui.switchWorkspace('proj-ai');
+  await new Promise(r => setTimeout(r, 0));
+  // During slow state load: old rows, metrics, filters, pairing command, and invites section are already cleared/updated.
+  assert.equal(ui.app.connected, false);
+  assert.equal(ui.node('workspace-name').textContent, 'AI Infra');
+  assert.equal(ui.node('invites-section').hidden, true);
+  assert.doesNotMatch(treeText(ui.node('operation-rows')), /op-old/);
+  assert.doesNotMatch(treeText(ui.node('sandbox-rows')), /old-box/);
+  assert.equal(ui.node('metric-storage').textContent, '—');
+  assert.equal(ui.node('sandbox-search').value, '');
+  assert.equal(ui.node('node-install-command').textContent, '');
+  assert.equal(ui.node('create-open').disabled, true);
+
+  // First state fails with 500: must NOT toast success and must show error placeholder.
+  const err500 = new Error('gateway 500'); err500.status = 500;
+  resolveState(err500);
+  const switchResult = await switching;
+  assert.equal(switchResult, false);
+  assert.equal(ui.app.connected, false);
+  assert.doesNotMatch(ui.node('toast').textContent, /已切换/);
+  assert.match(ui.node('global-error').textContent, /gateway 500/);
+  assert.match(treeText(ui.node('operation-rows')), /状态读取失败/);
+
+  // Recovery succeeds and restores controls.
+  ui.setAPI(async (path) => {
+    if (path === '/api/state') return {project: 'proj-ai', nodes: [], sandboxes: [], operations: [{id: 'op-new', sandbox_id: 's-new', action: 'create', state: 'succeeded', created_at: '2026-12-24T01:00:00Z'}], storage: []};
+    const err = new Error('not found'); err.status = 404; throw err;
+  });
+  const recovered = await ui.refresh();
+  assert.equal(recovered, true);
+  assert.equal(ui.app.connected, true);
+  assert.match(treeText(ui.node('operation-rows')), /op-new/);
+  assert.equal(ui.node('global-error').hidden, true);
+
+  // Create-team path: first state 500 clears old rows and must not toast success.
+  ui.openTeamDialog();
+  ui.node('team-name').value = 'Fail State Team';
+  ui.node('team-slug').value = 'fail-state-team';
+  ui.setAPI(async (path) => {
+    if (path === '/api/workspaces') {
+      const ws = {project_id: 'proj-fail', org_id: 'org-fail', slug: 'fail-state-team', name: 'Fail State Team', personal: false, role: 'owner'};
+      return {workspace: ws, session: workspaceSession({csrf: 'csrf-fail', user: {subject: 'u-aaron', role: 'owner', project: 'proj-fail', preferred_username: 'aaron'}, workspaces: [...workspaceSession().workspaces, ws]})};
+    }
+    const err = new Error('new team state 500'); err.status = 500; throw err;
+  });
+  const createOk = await ui.submitTeamCreate(submitEvent);
+  assert.equal(createOk, false);
+  assert.doesNotMatch(treeText(ui.node('operation-rows')), /op-new/);
+  assert.doesNotMatch(ui.node('toast').textContent, /已创建并切换/);
+
+  // Accept-invite path: first state 500 clears old rows and must not toast success.
+  ui.app.connected = true;
+  ui.openInviteAccept(VALID_INVITE_TOKEN);
+  ui.setAPI(async (path) => {
+    if (path === '/api/invites/accept') {
+      return {
+        accepted: {project_id: 'proj-ai', org_id: 'org-ai', name: 'AI Infra', role: 'viewer', already_member: false},
+        session: workspaceSession({csrf: 'csrf-acc', user: {subject: 'u-aaron', role: 'viewer', project: 'proj-ai', preferred_username: 'aaron'}}),
+      };
+    }
+    const err = new Error('accepted state 500'); err.status = 500; throw err;
+  });
+  const acceptOk = await ui.acceptInvite();
+  assert.equal(acceptOk, false);
+  assert.equal(ui.node('invites-section').hidden, true);
+  assert.doesNotMatch(ui.node('toast').textContent, /已加入工作空间/);
+});
+
+test('P1-2: state project drift triggers session reconciliation, uncertain switch calibrates, missing project is not defaulted, and compat fallback checks switch failure', async () => {
+  // 1. Cross-tab drift: A receives state with project=proj-ai -> reconciles session before rendering.
+  const ui = load();
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.applySession(workspaceSession());
+  let reconciled = false;
+  ui.setAPI(async (path) => {
+    if (path === '/api/state' && !reconciled) return {project: 'proj-ai', nodes: [], sandboxes: [], operations: [{id: 'op-b'}], storage: []};
+    if (path === '/api/session') {
+      reconciled = true;
+      return workspaceSession({csrf: 'csrf-synced', user: {subject: 'u-aaron', role: 'operator', project: 'proj-ai', org_id: 'org-ai', preferred_username: 'aaron'}});
+    }
+    if (path === '/api/state' && reconciled) return {project: 'proj-ai', nodes: [], sandboxes: [], operations: [{id: 'op-b-clean'}], storage: []};
+    const err = new Error('not found'); err.status = 404; throw err;
+  });
+  const ok = await ui.refresh();
+  assert.equal(ok, true);
+  assert.equal(reconciled, true);
+  assert.equal(ui.app.user.project, 'proj-ai');
+  assert.equal(ui.node('workspace-name').textContent, 'AI Infra');
+  assert.match(treeText(ui.node('operation-rows')), /op-b-clean/);
+
+  // 2. Missing active project in workspaces does not silently check workspaces[0].
+  ui.applySession(workspaceSession({user: {subject: 'u-aaron', role: 'owner', project: 'proj-deleted', preferred_username: 'aaron'}}));
+  const options = descendants(ui.node('workspace-list')).filter(n => n.className === 'workspace-option');
+  assert.ok(options.every(opt => opt.getAttribute('aria-checked') === 'false'));
+  assert.equal(ui.node('workspace-name').textContent, 'proj-deleted');
+
+  // 3. Uncertain network error during switchWorkspace reconciles actual server project.
+  const netUI = load();
+  netUI.app.authorized = true; netUI.app.connected = true;
+  netUI.applySession(workspaceSession());
+  netUI.setAPI(async (path) => {
+    if (path === '/api/session/project') { const err = new Error('connection reset'); err.network = true; throw err; }
+    if (path === '/api/session') return workspaceSession({csrf: 'csrf-cal', user: {subject: 'u-aaron', role: 'operator', project: 'proj-ai', org_id: 'org-ai', preferred_username: 'aaron'}});
+    if (path === '/api/state') return {project: 'proj-ai', nodes: [], sandboxes: [], operations: [], storage: []};
+    const err = new Error('not found'); err.status = 404; throw err;
+  });
+  const calibrated = await netUI.switchWorkspace('proj-ai');
+  assert.equal(calibrated, true);
+  assert.equal(netUI.app.user.project, 'proj-ai');
+
+  // 4. Create team compat fallback checks switchWorkspace failure and does not toast success.
+  const fbUI = load();
+  fbUI.app.authorized = true; fbUI.app.connected = true;
+  fbUI.applySession(workspaceSession());
+  fbUI.openTeamDialog();
+  fbUI.node('team-name').value = 'New Lab';
+  fbUI.node('team-slug').value = 'new-lab';
+  fbUI.setAPI(async (path) => {
+    if (path === '/api/workspaces') return {workspace: {project_id: 'proj-new-lab', slug: 'new-lab', name: 'New Lab', personal: false, role: 'owner'}};
+    if (path === '/api/session/project') { const err = new Error('switch denied'); err.status = 403; throw err; }
+    const err = new Error('not found'); err.status = 404; throw err;
+  });
+  const created = await fbUI.submitTeamCreate(submitEvent);
+  assert.equal(created, false);
+  assert.doesNotMatch(fbUI.node('toast').textContent, /已创建并切换/);
+});
+
+test('P1-3: one-time invite URL clears DOM on dismiss, view leave, pagehide, and discards late in-flight creates', async () => {
+  const pagehideHandlers = [];
+  const ui = load({
+    location: {origin: 'https://app.hybridbox.test', href: 'https://app.hybridbox.test/console/?view=members', pathname: '/console/', search: '?view=members'},
+    window: {addEventListener: (type, fn) => { if (type === 'pagehide') pagehideHandlers.push(fn); }, matchMedia: () => ({matches: false})},
+  });
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.applySession(workspaceSession());
+  ui.app.view = 'members';
+  ui.node('invite-role').value = 'operator';
+  ui.node('invite-ttl').value = '86400';
+  ui.node('invite-max-uses').value = '5';
+
+  // Generate, then dismiss -> DOM code & meta must be empty.
+  ui.setAPI(async (path, body) => {
+    if (path === '/api/workspaces/invites' && body) return {invite_id: 'inv-a', role: 'operator', max_uses: 5, token: VALID_INVITE_TOKEN, invite_url: `https://app.hybridbox.test/console/?invite=${VALID_INVITE_TOKEN}`};
+    return [];
+  });
+  await ui.createInvite(submitEvent);
+  assert.equal(ui.node('invite-created-url').textContent, `https://app.hybridbox.test/console/?invite=${VALID_INVITE_TOKEN}`);
+  ui.node('invite-created-dismiss').events.get('click')();
+  assert.equal(ui.invitesState.latest, null);
+  assert.equal(ui.node('invite-created-box').hidden, true);
+  assert.equal(ui.node('invite-created-url').textContent, '');
+  assert.equal(ui.node('invite-created-meta').textContent, '');
+
+  // Generate, then leave members view and return -> must not reappear.
+  await ui.createInvite(submitEvent);
+  assert.notEqual(ui.node('invite-created-url').textContent, '');
+  ui.changeView('sandboxes');
+  assert.equal(ui.invitesState.latest, null);
+  assert.equal(ui.node('invite-created-url').textContent, '');
+  ui.changeView('members');
+  assert.equal(ui.node('invite-created-box').hidden, true);
+  assert.equal(ui.node('invite-created-url').textContent, '');
+
+  // In-flight create returning after leaving members view must be discarded.
+  let resolveCreate;
+  ui.setAPI((path, body) => {
+    if (path === '/api/workspaces/invites' && body) return new Promise(r => { resolveCreate = r; });
+    return Promise.resolve([]);
+  });
+  const pending = ui.createInvite(submitEvent);
+  ui.changeView('nodes');
+  resolveCreate({invite_id: 'inv-late', role: 'operator', max_uses: 5, token: VALID_INVITE_TOKEN_2, invite_url: `https://app.hybridbox.test/console/?invite=${VALID_INVITE_TOKEN_2}`});
+  await pending;
+  assert.equal(ui.invitesState.latest, null);
+  assert.equal(ui.node('invite-created-url').textContent, '');
+
+  // pagehide clears latest invite.
+  ui.app.view = 'members';
+  ui.setAPI(async (path, body) => {
+    if (path === '/api/workspaces/invites' && body) return {invite_id: 'inv-ph', role: 'operator', max_uses: 5, token: VALID_INVITE_TOKEN, invite_url: `https://app.hybridbox.test/console/?invite=${VALID_INVITE_TOKEN}`};
+    return [];
+  });
+  await ui.createInvite(submitEvent);
+  assert.notEqual(ui.node('invite-created-url').textContent, '');
+  for (const fn of pagehideHandlers) fn();
+  assert.equal(ui.invitesState.latest, null);
+  assert.equal(ui.node('invite-created-url').textContent, '');
+});
+
+test('P1-4: multi-owner self-demotion, self-removal, and external role change sync session and UI permissions', async () => {
+  // 1. Dual owner self-demotes to viewer -> /api/session synced, invites hidden immediately.
+  const ui = load();
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.applySession(workspaceSession());
+  ui.app.view = 'members';
+  ui.membersState.items = [
+    {subject: 'u-aaron', role: 'owner', preferred_username: 'aaron'},
+    {subject: 'u-other', role: 'owner', preferred_username: 'other_owner'},
+  ];
+  ui.membersState.loaded = true;
+  ui.invitesState.latest = {invite_id: 'inv-1', url: 'https://secret', role: 'operator', max_uses: 1};
+
+  let sessionSynced = false;
+  ui.setAPI(async (path, body, options) => {
+    if (path === '/api/workspaces/members' && options?.method === 'PUT') return {ok: true};
+    if (path === '/api/session') {
+      sessionSynced = true;
+      return workspaceSession({user: {subject: 'u-aaron', role: 'viewer', project: 'proj-personal', org_id: 'org-personal', preferred_username: 'aaron'}});
+    }
+    if (path === '/api/state') return {project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: []};
+    if (path === '/api/workspaces/members') return [{subject: 'u-aaron', role: 'viewer'}, {subject: 'u-other', role: 'owner'}];
+    const err = new Error('not found'); err.status = 404; throw err;
+  });
+  await ui.updateMemberRole('u-aaron', 'viewer');
+  assert.equal(sessionSynced, true);
+  assert.equal(ui.app.user.role, 'viewer');
+  assert.equal(ui.node('invites-section').hidden, true);
+  assert.equal(ui.invitesState.latest, null);
+
+  // 2. Dual owner self-removes -> switches smoothly to remaining valid workspace.
+  const rmUI = load();
+  rmUI.app.authorized = true; rmUI.app.connected = true;
+  rmUI.applySession(workspaceSession());
+  rmUI.membersState.items = [
+    {subject: 'u-aaron', role: 'owner', preferred_username: 'aaron'},
+    {subject: 'u-other', role: 'owner', preferred_username: 'other_owner'},
+  ];
+  rmUI.membersState.confirmRemove = 'u-aaron';
+  rmUI.setAPI(async (path, body, options) => {
+    if (path === '/api/workspaces/members' && options?.method === 'DELETE') return {removed: true};
+    if (path === '/api/session') {
+      return workspaceSession({
+        user: {subject: 'u-aaron', role: 'owner', project: 'proj-personal', preferred_username: 'aaron'},
+        workspaces: [{project_id: 'proj-ai', org_id: 'org-ai', slug: 'ai-infra', name: 'AI Infra', personal: false, role: 'operator'}],
+      });
+    }
+    if (path === '/api/session/project') {
+      return workspaceSession({
+        csrf: 'csrf-ai',
+        user: {subject: 'u-aaron', role: 'operator', project: 'proj-ai', org_id: 'org-ai', preferred_username: 'aaron'},
+        workspaces: [{project_id: 'proj-ai', org_id: 'org-ai', slug: 'ai-infra', name: 'AI Infra', personal: false, role: 'operator'}],
+      });
+    }
+    if (path === '/api/state') return {project: 'proj-ai', nodes: [], sandboxes: [], operations: [], storage: []};
+    const err = new Error('not found'); err.status = 404; throw err;
+  });
+  await rmUI.removeMember('u-aaron');
+  assert.equal(rmUI.app.user.project, 'proj-ai');
+  assert.equal(rmUI.node('workspace-name').textContent, 'AI Infra');
+
+  // 3. External role change detected on member list refresh triggers session sync.
+  const driftUI = load();
+  driftUI.app.authorized = true; driftUI.app.connected = true;
+  driftUI.applySession(workspaceSession());
+  let syncedOnDrift = false;
+  driftUI.setAPI(async (path) => {
+    if (path === '/api/workspaces/members') return [{subject: 'u-aaron', role: 'operator'}, {subject: 'u-other', role: 'owner'}];
+    if (path === '/api/session') {
+      syncedOnDrift = true;
+      return workspaceSession({user: {subject: 'u-aaron', role: 'operator', project: 'proj-personal', preferred_username: 'aaron'}});
+    }
+    if (path === '/api/state') return {project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: []};
+    const err = new Error('not found'); err.status = 404; throw err;
+  });
+  await driftUI.loadMembersList();
+  assert.equal(syncedOnDrift, true);
+  assert.equal(driftUI.app.user.role, 'operator');
+  assert.equal(driftUI.node('invites-section').hidden, true);
+});
+
+test('P1-5 & P1-6: verbatim control-plane quotas (committed_disk_gib, effective user quota, reserved) and top-level metering (storage, gpu, negative, scope, partial failure)', async () => {
+  const ui = load();
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.applySession(workspaceSession());
+  ui.app.data = {project: 'proj-personal', nodes: [{id: 'n1', online: true}], sandboxes: [], operations: [], storage: [], limits: {max_vms: 2, can_manage: true}};
+
+  // Verbatim control-plane QuotaSpec/QuotaUsage & MeteringSummary JSON shapes.
+  ui.setAPI(async (path) => {
+    if (path === '/api/workspaces/quotas') {
+      return {
+        project: {
+          scope_kind: 'project',
+          scope_id: 'proj-personal',
+          project_id: 'proj-personal',
+          quota: {max_active_sandboxes: 10, max_active_vcpu: 32, max_active_memory_mib: 65536, max_disk_gib: 200},
+          limits: {max_active_sandboxes: 10, max_active_vcpu: 32, max_active_memory_mib: 65536, max_disk_gib: 200},
+          usage: {active_sandboxes: 2, reserved_sandboxes: 1, active_vcpu: 6, reserved_vcpu: 2, active_memory_mib: 12288, reserved_memory_mib: 4096, committed_disk_gib: 45},
+        },
+        user: {
+          scope_kind: 'user',
+          scope_id: 'u-aaron',
+          project_id: 'proj-personal',
+          quota: {max_active_sandboxes: 5, max_active_vcpu: 4, max_active_memory_mib: 8192, max_disk_gib: 80},
+          limits: {max_active_sandboxes: 0, max_active_vcpu: 0, max_active_memory_mib: 0, max_disk_gib: 0},
+          usage: {active_sandboxes: 1, reserved_sandboxes: 0, active_vcpu: 1, reserved_vcpu: 0, active_memory_mib: 2048, reserved_memory_mib: 0, committed_disk_gib: 12},
+        },
+      };
+    }
+    if (path === '/api/workspaces/metering') {
+      return {
+        scope: 'project',
+        scope_id: 'proj-personal',
+        from: '0001-01-01T00:00:00Z',
+        to: '0001-01-01T00:00:00Z',
+        vcpu_seconds: 0,
+        memory_mib_seconds: 0,
+        storage_mib_seconds: 3686400,
+        relay_bytes: 0,
+        gpu_seconds: 0,
+        cpu_hours_display: '0.0000',
+        memory_gb_hours_display: '0.0000',
+        gpu_hours_display: '0.0000',
+        negative_balance: false,
+      };
+    }
+    throw new Error('unexpected ' + path);
+  });
+
+  await ui.refreshWorkspaceTelemetry();
+  // Top summary strip: committed_disk_gib=45, reserved shown, no fabricated snapshots.
+  assert.equal(ui.node('metric-running').textContent, '2');
+  assert.equal(ui.node('metric-limit').textContent, '(+1 预留) / 配额 10 台');
+  assert.equal(ui.node('metric-cpu').textContent, '6+2 / 32 vCPU');
+  assert.equal(ui.node('metric-memory').textContent, '· 12+4 / 64 GiB');
+  assert.equal(ui.node('metric-disk-wrap').hidden, false);
+  assert.equal(ui.node('metric-disk').textContent, '45 / 200 GiB');
+  assert.equal(ui.node('metric-snapshot-wrap').hidden, true);
+
+  // Limits dialog and members page: user quota uses effective `quota` (4 vCPU, NOT "不限") and project-local wording.
+  const userText = treeText(ui.node('limits-cp-user'));
+  assert.match(userText, /当前项目个人配额/);
+  assert.doesNotMatch(userText, /跨工作空间/);
+  assert.match(userText, /1 vCPU \/ 4 vCPU/);
+  assert.match(treeText(ui.node('members-quotas-body')), /45 GiB \/ 200 GiB/);
+  assert.match(treeText(ui.node('members-quotas-body')), /活跃 2 台 · 预留 1 台/);
+
+  // Storage-only metering (storage_mib_seconds=3686400 -> 1 GiB·h) must NOT say "暂无累计计量记录".
+  const storageMeterText = treeText(ui.node('members-metering-body'));
+  assert.match(storageMeterText, /存储时.*1 GiB·h/);
+  assert.doesNotMatch(storageMeterText, /暂无累计计量记录/);
+  assert.equal(ui.node('members-metering-scope').textContent, '工作空间汇总用量');
+
+  // GPU-only metering with scope="user".
+  const gpuSummary = ui.extractMeteringSummary({scope: 'user', vcpu_seconds: 0, memory_mib_seconds: 0, relay_bytes: 0, gpu_seconds: 7200, negative_balance: false});
+  assert.equal(gpuSummary.hasActivity, true);
+  assert.equal(gpuSummary.scopeLabel, '当前项目个人用量');
+  assert.ok(gpuSummary.stats.some(s => s.label === 'GPU 核时' && s.value === '2 GPU·h'));
+
+  // Negative adjustment / negative_balance preserved and displayed.
+  const negSummary = ui.extractMeteringSummary({scope: 'project', vcpu_seconds: -3600, memory_mib_seconds: 0, relay_bytes: -1048576, gpu_seconds: 0, negative_balance: true});
+  assert.equal(negSummary.hasActivity, true);
+  assert.equal(negSummary.negativeBalance, true);
+  assert.ok(negSummary.stats.some(s => s.value === '-1 vCPU·h'));
+  assert.ok(negSummary.stats.some(s => s.value === '-1.0 MiB'));
+
+  // Quotas succeed, Metering fails with 500 -> members page must show error, NEVER synthesize zero metering!
+  const partialUI = load();
+  partialUI.app.authorized = true; partialUI.app.connected = true;
+  partialUI.applySession(workspaceSession());
+  partialUI.app.data = {project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: []};
+  partialUI.setAPI(async (path) => {
+    if (path === '/api/workspaces/quotas') return {project: {quota: {max_disk_gib: 100}, usage: {committed_disk_gib: 10}}};
+    const err = new Error('metering down'); err.status = 500; throw err;
+  });
+  await partialUI.refreshWorkspaceTelemetry();
+  assert.equal(partialUI.node('members-telemetry-section').hidden, false);
+  const partialMeterText = treeText(partialUI.node('members-metering-body'));
+  assert.match(partialMeterText, /计量数据暂不可用/);
+  assert.doesNotMatch(partialMeterText, /0 vCPU·h/);
+
+  // Legacy backend 404 fallback: silent, zero errors, restores legacy limits display.
+  const fallback = load();
+  fallback.app.authorized = true; fallback.app.connected = true;
+  fallback.applySession(workspaceSession());
+  fallback.app.data = {project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: [], limits: {max_vms: 6, can_manage: true}};
+  fallback.setAPI(async () => { const err = new Error('not found'); err.status = 404; throw err; });
+  await fallback.refreshWorkspaceTelemetry();
+  assert.equal(fallback.app.quotasUnsupported, true);
+  assert.equal(fallback.app.meteringUnsupported, true);
+  assert.equal(fallback.node('global-error').textContent, '');
+  assert.equal(fallback.node('metric-limit').textContent, '/ 最多 6 台');
+  assert.equal(fallback.node('metric-disk-wrap').hidden, true);
+  assert.equal(fallback.node('limits-control-plane').hidden, true);
+});
+
+test('P2-1, P2-2, P2-4, P2-6: stale member GET invalidation, old SSO degradation, non-JSON 404 status, slug rules, reconnect enablement, and telemetry coalescing', async () => {
+  // P2-1: stale member GET resolving after DELETE cannot resurrect removed member; refresh clears confirmRemove.
+  const mUI = load();
+  mUI.app.authorized = true; mUI.app.connected = true;
+  mUI.applySession(workspaceSession());
+  mUI.membersState.items = [{subject: 'u-aaron', role: 'owner'}, {subject: 'u-bob', role: 'operator'}];
+  mUI.membersState.confirmRemove = 'u-bob';
+  let resolveStaleGet;
+  let getCount = 0;
+  mUI.setAPI((path, body, options) => {
+    const method = options?.method || (body === undefined ? 'GET' : 'POST');
+    if (path === '/api/workspaces/members' && method === 'GET') {
+      getCount++;
+      if (getCount === 1) return new Promise(r => { resolveStaleGet = r; });
+      return Promise.resolve([{subject: 'u-aaron', role: 'owner'}]);
+    }
+    if (path === '/api/workspaces/members' && method === 'DELETE') return Promise.resolve({removed: true});
+    return Promise.resolve([]);
+  });
+  const staleGet = mUI.loadMembersList();
+  mUI.membersState.confirmRemove = 'u-bob';
+  await mUI.removeMember('u-bob');
+  resolveStaleGet([{subject: 'u-aaron', role: 'owner'}, {subject: 'u-bob', role: 'operator'}]);
+  await staleGet;
+  assert.equal(mUI.membersState.items.length, 1);
+  assert.equal(mUI.membersState.confirmRemove, null);
+
+  // P2-2: old SSO session without workspaces hides nav-members and falls back ?view=members to sandboxes; non-JSON 404 keeps err.status=404.
+  const oldSSO = load({
+    fetch: async () => ({ok: false, status: 404, json: async () => { throw new SyntaxError('html'); }}),
+  });
+  oldSSO.app.authorized = true; oldSSO.app.connected = true;
+  oldSSO.applySession({csrf: 'c1', user: {subject: 'u1', role: 'owner', project: 'default'}});
+  assert.equal(oldSSO.node('nav-members').hidden, true);
+  oldSSO.changeView('members');
+  assert.equal(oldSSO.app.view, 'sandboxes');
+  await assert.rejects(() => oldSSO.api('/api/workspaces/quotas'), err => err.status === 404);
+
+  // P2-4: team slug aligns with protocol.ValidID (lowercase letter start, <=63) and name <=80.
+  assert.equal(mUI.slugifyWorkspaceName('2026 Lab'), 'team-2026-lab');
+  assert.equal(mUI.validWorkspaceSlug('2026-lab'), false);
+  assert.equal(mUI.validWorkspaceSlug('a' + 'b'.repeat(62)), true);
+  assert.equal(mUI.validWorkspaceSlug('a' + 'b'.repeat(63)), false);
+  mUI.openTeamDialog();
+  mUI.node('team-name').value = 'a'.repeat(81);
+  mUI.node('team-slug').value = 'valid-slug';
+  assert.equal(await mUI.submitTeamCreate(submitEvent), false);
+  assert.match(mUI.node('team-error').textContent, /80/);
+
+  // P2-6: reconnect restores disabled invite controls, and slow telemetry coalesces without discarding.
+  const recUI = load();
+  recUI.app.authorized = true; recUI.app.connected = true;
+  recUI.applySession(workspaceSession());
+  recUI.app.view = 'members';
+  recUI.setAPI(async () => { const err = new Error('temp 500'); err.status = 500; throw err; });
+  await recUI.refresh();
+  assert.equal(recUI.app.connected, false);
+  assert.equal(recUI.node('invite-create-submit').disabled, true);
+
+  let quotaCalls = 0, resolveSlowQuota;
+  recUI.setAPI((path) => {
+    if (path === '/api/state') return Promise.resolve({project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: []});
+    if (path === '/api/workspaces/quotas') {
+      quotaCalls++;
+      return new Promise(r => { resolveSlowQuota = r; });
+    }
+    if (path === '/api/workspaces/metering') return Promise.resolve({scope: 'project', vcpu_seconds: 3600, memory_mib_seconds: 0, relay_bytes: 0, gpu_seconds: 0, negative_balance: false});
+    return Promise.resolve([]);
+  });
+  await recUI.refresh();
+  assert.equal(recUI.app.connected, true);
+  assert.equal(recUI.node('invite-create-submit').disabled, false);
+  // Second refresh while quotas is still in flight must coalesce instead of discarding slow quota call.
+  await recUI.refresh();
+  assert.equal(quotaCalls, 1);
+  assert.equal(recUI.app.meteringStatus, 'loaded');
+  resolveSlowQuota({project: {quota: {max_disk_gib: 150}, usage: {committed_disk_gib: 30}}});
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(recUI.app.quotasStatus, 'loaded');
+  assert.equal(recUI.node('metric-disk').textContent, '30 / 150 GiB');
+});
+
+test('R2 P1-1: invite accept and team create share workspaceTransitioning lock so polling cannot hijack and lock dialogs', async () => {
+  const replaced = [];
+  const ui = load({
+    location: {href: `https://app.hybridbox.test/console/?invite=${VALID_INVITE_TOKEN}`, origin: 'https://app.hybridbox.test', pathname: '/console/', search: `?invite=${VALID_INVITE_TOKEN}`},
+    history: {replaceState: (_, __, next) => replaced.push(next)},
+  });
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.applySession(workspaceSession());
+
+  let resolveAccept;
+  let stateCalls = 0;
+  ui.setAPI((path) => {
+    if (path === '/api/invites/accept') return new Promise(r => { resolveAccept = r; });
+    if (path === '/api/state') {
+      stateCalls++;
+      return Promise.resolve({project: 'proj-ai', nodes: [], sandboxes: [], operations: [], storage: []});
+    }
+    if (path === '/api/session') {
+      return Promise.resolve(workspaceSession({csrf: 'csrf-b', user: {subject: 'u-aaron', role: 'operator', project: 'proj-ai', preferred_username: 'aaron'}}));
+    }
+    const err = new Error('not found'); err.status = 404; return Promise.reject(err);
+  });
+
+  ui.openInviteAccept(VALID_INVITE_TOKEN);
+  const accepting = ui.acceptInvite();
+  assert.equal(ui.app.workspaceTransitioning, true);
+  // Periodic poll during in-flight invite accept must be ignored (cannot hijack!).
+  const pollDuringAccept = await ui.refresh();
+  assert.equal(pollDuringAccept, false);
+  assert.equal(stateCalls, 0);
+
+  // Even if reconcileSessionFromServer runs concurrently, dialog must be cleanly closed and unlocked.
+  const reconciled = await ui.reconcileSessionFromServer('drift');
+  assert.equal(reconciled, true);
+  assert.equal(ui.node('invite-accept-dialog').open, false);
+  assert.equal(ui.pendingInvite.submitting, false);
+  assert.equal(ui.pendingInvite.token, '');
+  assert.equal(ui.node('invite-accept-token-preview').textContent, '');
+  assert.equal(ui.node('invite-accept-close').disabled, false);
+  assert.ok(replaced.some(u => !u.includes('invite=')));
+
+  // Releasing old accept POST afterwards must not break state or re-lock dialog.
+  resolveAccept({accepted: {project_id: 'proj-ai', name: 'AI Infra', role: 'operator'}, session: workspaceSession({csrf: 'csrf-late', user: {subject: 'u-aaron', role: 'operator', project: 'proj-ai'}})});
+  await accepting;
+  assert.equal(ui.pendingInvite.submitting, false);
+  assert.equal(ui.app.workspaceTransitioning, false);
+  assert.equal(ui.node('invite-accept-dialog').open, false);
+
+  // Re-opening invite dialog works cleanly afterwards.
+  ui.openInviteAccept(VALID_INVITE_TOKEN_2);
+  assert.equal(ui.node('invite-accept-dialog').open, true);
+  assert.equal(ui.node('invite-accept-confirm').disabled, false);
+  ui.dismissInviteAccept();
+  assert.equal(ui.node('invite-accept-dialog').open, false);
+});
+
+test('R2 P1-2: during workspace switch, members reads are blocked, stale in-flight state is discarded, and foreign project_id/scope_id payloads trigger reconciliation', async () => {
+  const ui = load();
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.applySession(workspaceSession());
+  ui.app.data = {project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: [], limits: {max_vms: 2, can_manage: true}};
+  ui.renderAdminControls();
+
+  let resolveOldState, resolveSwitch, rejectSwitch;
+  const calls = [];
+  ui.setAPI((path) => {
+    calls.push(path);
+    if (path === '/api/state') return new Promise(r => { resolveOldState = r; });
+    if (path === '/api/session/project') return new Promise((r, rej) => { resolveSwitch = r; rejectSwitch = rej; });
+    return Promise.resolve([]);
+  });
+
+  // Start old A state refresh, then begin switch to B.
+  const oldRefresh = ui.refresh();
+  const switching = ui.switchWorkspace('proj-ai');
+  assert.equal(ui.app.workspaceTransitioning, true);
+  assert.equal(ui.node('node-add-open').disabled, true);
+  assert.equal(ui.node('limits-open').disabled, true);
+
+  // Clicking Members view during switch must NOT issue members/invites GETs.
+  ui.changeView('members');
+  assert.equal(calls.includes('/api/workspaces/members'), false);
+  assert.equal(calls.includes('/api/workspaces/invites'), false);
+
+  // Old A state resolves while switch is still in flight -> must be discarded, controls stay disabled!
+  resolveOldState({project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: [], limits: {max_vms: 2, can_manage: true}});
+  assert.equal(await oldRefresh, false);
+  assert.equal(ui.node('node-add-open').disabled, true);
+  assert.equal(ui.node('limits-open').disabled, true);
+
+  // Switch fails with ordinary 403 -> cleanly restores A controls.
+  const err403 = new Error('forbidden'); err403.status = 403;
+  rejectSwitch(err403);
+  assert.equal(await switching, false);
+  assert.equal(ui.app.workspaceTransitioning, false);
+  assert.equal(ui.node('node-add-open').disabled, false);
+
+  // Foreign project_id on members/invites/quotas/metering triggers reconciliation instead of mixing B data under A title.
+  const mixUI = load();
+  mixUI.app.authorized = true; mixUI.app.connected = true;
+  mixUI.applySession(workspaceSession());
+  let reconciledCount = 0;
+  mixUI.setAPI(async (path) => {
+    if (path === '/api/workspaces/members') return [{subject: 'u-foreign', project_id: 'proj-ai', role: 'owner'}];
+    if (path === '/api/session') {
+      reconciledCount++;
+      return workspaceSession({csrf: 'csrf-reconciled', user: {subject: 'u-aaron', role: 'operator', project: 'proj-ai', preferred_username: 'aaron'}});
+    }
+    if (path === '/api/state') return {project: 'proj-ai', nodes: [], sandboxes: [], operations: [], storage: []};
+    const err = new Error('not found'); err.status = 404; throw err;
+  });
+  await mixUI.loadMembersList();
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(reconciledCount, 1);
+  assert.equal(mixUI.app.user.project, 'proj-ai');
+  assert.doesNotMatch(treeText(mixUI.node('member-rows')), /u-foreign/);
+
+  // Foreign scope_id when scope==='project' on metering triggers bounded reconciliation (even if quotas keeps returning old project_id, never loops!).
+  const mMix = load();
+  mMix.app.authorized = true; mMix.app.connected = true;
+  mMix.applySession(workspaceSession());
+  let mReconcileCount = 0;
+  mMix.setAPI(async (path) => {
+    if (path === '/api/workspaces/quotas') return {project: {project_id: 'proj-personal', quota: {max_disk_gib: 100}, usage: {committed_disk_gib: 10}}};
+    if (path === '/api/workspaces/metering') return {scope: 'project', scope_id: 'proj-ai', vcpu_seconds: 3600, memory_mib_seconds: 0, relay_bytes: 0, gpu_seconds: 0, negative_balance: false};
+    if (path === '/api/session') {
+      mReconcileCount++;
+      return workspaceSession({csrf: 'csrf-m2', user: {subject: 'u-aaron', role: 'operator', project: 'proj-ai', preferred_username: 'aaron'}});
+    }
+    if (path === '/api/state') return {project: 'proj-ai', nodes: [], sandboxes: [], operations: [], storage: []};
+    const err = new Error('not found'); err.status = 404; throw err;
+  });
+  await mMix.refreshWorkspaceTelemetry();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(mReconcileCount, 1);
+  assert.equal(mMix.app.user.project, 'proj-ai');
+  assert.equal(mMix.app.quotasStatus, 'error');
+  assert.match(mMix.app.quotasError, /持续不一致/);
+});
+
+test('R2 P1-3: self-demotion followed by failed /api/session holds identityPendingSync lock across state 200 until /api/session succeeds', async () => {
+  const ui = load();
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.applySession(workspaceSession());
+  ui.app.view = 'members';
+  ui.membersState.items = [
+    {subject: 'u-aaron', role: 'owner', preferred_username: 'aaron'},
+    {subject: 'u-other', role: 'owner', preferred_username: 'other'},
+  ];
+  ui.membersState.loaded = true;
+
+  let sessionFails = true;
+  let sessionCalls = 0;
+  ui.setAPI(async (path, body, options) => {
+    if (path === '/api/workspaces/members' && options?.method === 'PUT') return {ok: true};
+    if (path === '/api/session') {
+      sessionCalls++;
+      if (sessionFails) { const err = new Error('session 500'); err.status = 500; throw err; }
+      return workspaceSession({csrf: 'csrf-viewer', user: {subject: 'u-aaron', role: 'viewer', project: 'proj-personal', preferred_username: 'aaron'}});
+    }
+    if (path === '/api/state') return {project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: []};
+    if (path === '/api/workspaces/members') return [{subject: 'u-aaron', role: 'viewer'}, {subject: 'u-other', role: 'owner'}];
+    const err = new Error('not found'); err.status = 404; throw err;
+  });
+
+  await ui.updateMemberRole('u-aaron', 'viewer');
+  assert.equal(ui.app.identityPendingSync, true);
+  assert.equal(ui.node('invites-section').hidden, true);
+  assert.equal(ui.isOwner(), false);
+  assert.equal(ui.canWrite(), false);
+  assert.match(ui.node('global-error').textContent, /session 500/);
+
+  // Next refresh while session still returns 500 must NOT restore old owner UI or clear error.
+  const stillFailed = await ui.refresh();
+  assert.equal(stillFailed, false);
+  assert.equal(sessionCalls, 2);
+  assert.equal(ui.app.identityPendingSync, true);
+  assert.equal(ui.node('invites-section').hidden, true);
+  assert.equal(ui.node('global-error').hidden, false);
+
+  // Now /api/session recovers with viewer role -> clears lock and renders viewer UI cleanly.
+  sessionFails = false;
+  const recovered = await ui.refresh();
+  assert.equal(recovered, true);
+  assert.equal(ui.app.identityPendingSync, false);
+  assert.equal(ui.app.user.role, 'viewer');
+  assert.equal(ui.node('invites-section').hidden, true);
+  assert.equal(ui.node('global-error').hidden, true);
+});
+
+test('R2 P2-1..P2-5 & physical pairing removal: uncertain JSON-parse/500 calibration, bounded reconcile, members recovery, stale telemetry cache & incomplete 200, limits dialog preserving metric-limit', async () => {
+  // P2-1: HTTP 200 with invalid JSON during switchWorkspace calibrates via /api/session.
+  const parseUI = load({
+    fetch: async (path) => {
+      if (path === '/api/session/project') return {ok: true, status: 200, json: async () => { throw new SyntaxError('bad json'); }};
+      if (path === '/api/session') return {ok: true, status: 200, json: async () => workspaceSession({csrf: 'csrf-b', user: {subject: 'u-aaron', role: 'operator', project: 'proj-ai', preferred_username: 'aaron'}})};
+      if (path === '/api/state') return {ok: true, status: 200, json: async () => ({project: 'proj-ai', nodes: [], sandboxes: [], operations: [], storage: []})};
+      return {ok: false, status: 404, json: async () => ({error: 'not found'})};
+    },
+  });
+  parseUI.app.authorized = true; parseUI.app.connected = true;
+  parseUI.applySession(workspaceSession());
+  assert.equal(await parseUI.switchWorkspace('proj-ai'), true);
+  assert.equal(parseUI.app.user.project, 'proj-ai');
+
+  // P2-1: create team returning 500 calibrates via /api/session and does not blind-retry.
+  const create500 = load();
+  create500.app.authorized = true; create500.app.connected = true;
+  create500.applySession(workspaceSession());
+  create500.openTeamDialog();
+  create500.node('team-name').value = 'Cal Team';
+  create500.node('team-slug').value = 'cal-team';
+  let calSessionChecked = false;
+  create500.setAPI(async (path) => {
+    if (path === '/api/workspaces') { const err = new Error('upstream 500'); err.status = 500; throw err; }
+    if (path === '/api/session') { calSessionChecked = true; return workspaceSession(); }
+    const err = new Error('not found'); err.status = 404; throw err;
+  });
+  assert.equal(await create500.submitTeamCreate(submitEvent), false);
+  assert.equal(calSessionChecked, true);
+  assert.match(create500.node('team-error').textContent, /结果未知|已核对/);
+
+  // P2-2: persistent A/B mismatch does at most 1 reconcile per refresh, never infinite recursion.
+  const loopUI = load();
+  loopUI.app.authorized = true; loopUI.app.connected = true;
+  loopUI.applySession(workspaceSession());
+  let sessionLoops = 0, stateLoops = 0;
+  loopUI.setAPI(async (path) => {
+    if (path === '/api/state') { stateLoops++; return {project: 'proj-ai', nodes: [], sandboxes: [], operations: [], storage: []}; }
+    if (path === '/api/session') { sessionLoops++; return workspaceSession(); }
+    const err = new Error('not found'); err.status = 404; throw err;
+  });
+  assert.equal(await loopUI.refresh(), false);
+  assert.equal(sessionLoops, 1);
+  assert.equal(stateLoops, 2);
+  assert.match(loopUI.node('global-error').textContent, /持续不一致/);
+
+  // P2-3: staying on members view, switching to B with first state 500 then recovering auto-loads members (no fake empty state).
+  const memRec = load();
+  memRec.app.authorized = true; memRec.app.connected = true;
+  memRec.applySession(workspaceSession());
+  memRec.app.view = 'members';
+  let failState = true;
+  let memberGetCount = 0;
+  memRec.setAPI(async (path) => {
+    if (path === '/api/session/project') return workspaceSession({csrf: 'csrf-b', user: {subject: 'u-aaron', role: 'operator', project: 'proj-ai', preferred_username: 'aaron'}});
+    if (path === '/api/state') {
+      if (failState) { const err = new Error('booting 500'); err.status = 500; throw err; }
+      return {project: 'proj-ai', nodes: [], sandboxes: [], operations: [], storage: []};
+    }
+    if (path === '/api/workspaces/members') { memberGetCount++; return [{subject: 'u-aaron', role: 'operator', preferred_username: 'aaron'}]; }
+    const err = new Error('not found'); err.status = 404; throw err;
+  });
+  assert.equal(await memRec.switchWorkspace('proj-ai'), false);
+  assert.equal(memberGetCount, 0);
+  // Before loaded, members table must NOT claim "暂无成员记录".
+  memRec.changeView('members');
+  assert.doesNotMatch(treeText(memRec.node('member-rows')), /暂无成员记录/);
+  failState = false;
+  assert.equal(await memRec.refresh(), true);
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(memberGetCount, 1);
+  assert.match(treeText(memRec.node('member-rows')), /@aaron/);
+
+  // P2-4: cached metering followed by 500 keeps cache AND shows stale warning; incomplete 200 {scope, scope_id} is rejected.
+  const staleUI = load();
+  staleUI.app.authorized = true; staleUI.app.connected = true;
+  staleUI.applySession(workspaceSession());
+  staleUI.app.data = {project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: []};
+  let failMeter = false;
+  staleUI.setAPI(async (path) => {
+    if (path === '/api/workspaces/quotas') return {project: {project_id: 'proj-personal', quota: {max_disk_gib: 100}, usage: {committed_disk_gib: 20}}};
+    if (path === '/api/workspaces/metering') {
+      if (failMeter) { const err = new Error('meter 500'); err.status = 500; throw err; }
+      return {scope: 'project', scope_id: 'proj-personal', vcpu_seconds: 3600, memory_mib_seconds: 0, relay_bytes: 0, gpu_seconds: 0, negative_balance: false};
+    }
+    throw new Error('unexpected');
+  });
+  await staleUI.refreshWorkspaceTelemetry();
+  assert.equal(staleUI.app.meteringStale, false);
+  failMeter = true;
+  await staleUI.refreshWorkspaceTelemetry();
+  assert.equal(staleUI.app.meteringStale, true);
+  assert.match(treeText(staleUI.node('members-metering-body')), /刷新失败.*缓存数据/);
+
+  const incompleteUI = load();
+  incompleteUI.app.authorized = true; incompleteUI.app.connected = true;
+  incompleteUI.applySession(workspaceSession());
+  incompleteUI.app.data = {project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: []};
+  incompleteUI.setAPI(async (path) => {
+    if (path === '/api/workspaces/quotas') return {project: {project_id: 'proj-personal', quota: {max_disk_gib: 100}, usage: {committed_disk_gib: 20}}};
+    if (path === '/api/workspaces/metering') return {scope: 'project', scope_id: 'proj-personal'};
+    throw new Error('unexpected');
+  });
+  await incompleteUI.refreshWorkspaceTelemetry();
+  assert.equal(incompleteUI.app.meteringStatus, 'error');
+  assert.match(treeText(incompleteUI.node('members-metering-body')), /计量数据暂不可用/);
+  assert.doesNotMatch(treeText(incompleteUI.node('members-metering-body')), /暂无累计计量记录/);
+
+  // P2-5: opening limits dialog does NOT overwrite top #metric-limit when control-plane quotas are active.
+  const limUI = load();
+  limUI.app.authorized = true; limUI.app.connected = true;
+  limUI.applySession(workspaceSession());
+  limUI.app.data = {project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: [], limits: {max_vms: 2, can_manage: true}};
+  limUI.app.quotas = {project: {quota: {max_active_sandboxes: 8}, usage: {active_sandboxes: 2, reserved_sandboxes: 1}}};
+  limUI.app.quotasStatus = 'loaded';
+  limUI.renderMetrics();
+  assert.equal(limUI.node('metric-limit').textContent, '(+1 预留) / 配额 8 台');
+  limUI.setAPI(async (path) => path === '/api/admin/limits' ? {limits: {max_vms: 2, can_manage: true}} : {});
+  await limUI.openLimits();
+  assert.equal(limUI.node('metric-limit').textContent, '(+1 预留) / 配额 8 台');
+
+  // Physical removal of pairing key via localStorage.removeItem on workspace switch.
+  const pairUI = load();
+  pairUI.app.authorized = true; pairUI.app.connected = true;
+  pairUI.applySession(workspaceSession());
+  pairUI.setNodePairSession(pairingSession({id: 'pair-phys'}), true);
+  assert.equal(pairUI.stored.has('hybrid-node-pair:proj-personal:u-aaron'), true);
+  pairUI.clearPrivateState();
+  assert.equal(pairUI.stored.has('hybrid-node-pair:proj-personal:u-aaron'), false);
+});
+
+test('Cross-track contracts: X-HBX-Project header on project APIs, 409 workspace changed reconcile without logout, and collection DELETE /api/workspaces/members for special subjects', async () => {
+  const sent = [];
+  let force409 = false;
+  const ui = load({
+    fetch: async (path, config) => {
+      sent.push({path, method: config.method, headers: {...config.headers}, body: config.body ? JSON.parse(config.body) : undefined});
+      if (force409 && path === '/api/sandboxes') {
+        force409 = false;
+        return {ok: false, status: 409, json: async () => ({error: {code: 'workspace_changed', message: 'workspace changed in another tab'}})};
+      }
+      if (path === '/api/session') return {ok: true, status: 200, json: async () => workspaceSession({csrf: 'csrf-re', user: {subject: 'u-aaron', role: 'operator', project: 'proj-ai', preferred_username: 'aaron'}})};
+      if (path === '/api/state') return {ok: true, status: 200, json: async () => ({project: 'proj-ai', nodes: [], sandboxes: [], operations: [], storage: []})};
+      return {ok: true, status: 200, json: async () => ({ok: true})};
+    },
+  });
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.applySession(workspaceSession());
+
+  // Non-project endpoints omit X-HBX-Project (exact method+path match); all other /api/* include X-HBX-Project.
+  assert.equal(ui.isProjectScopedAPI('/api/session', 'GET'), false);
+  assert.equal(ui.isProjectScopedAPI('/api/session', 'POST'), true);
+  assert.equal(ui.isProjectScopedAPI('/api/session', 'PUT'), true);
+  assert.equal(ui.isProjectScopedAPI('/api/session', 'DELETE'), true);
+  assert.equal(ui.isProjectScopedAPI('/api/session/project', 'POST'), false);
+  assert.equal(ui.isProjectScopedAPI('/api/session/project', 'GET'), true);
+  assert.equal(ui.isProjectScopedAPI('/api/session/project', 'PUT'), true);
+  assert.equal(ui.isProjectScopedAPI('/api/session/project', 'DELETE'), true);
+  assert.equal(ui.isProjectScopedAPI('/api/invites/accept', 'POST'), false);
+  assert.equal(ui.isProjectScopedAPI('/api/invites/accept', 'GET'), true);
+  assert.equal(ui.isProjectScopedAPI('/api/invites/accept', 'PUT'), true);
+  assert.equal(ui.isProjectScopedAPI('/api/invites/accept', 'DELETE'), true);
+  assert.equal(ui.isProjectScopedAPI('/api/workspaces', 'POST'), false);
+  assert.equal(ui.isProjectScopedAPI('/api/workspaces', 'GET'), true);
+  assert.equal(ui.isProjectScopedAPI('/api/workspaces', 'PUT'), true);
+  assert.equal(ui.isProjectScopedAPI('/api/workspaces', 'DELETE'), true);
+  assert.equal(ui.isProjectScopedAPI('/auth/logout', 'POST'), false);
+  assert.equal(ui.isProjectScopedAPI('/api/workspaces/members', 'GET'), true);
+  assert.equal(ui.isProjectScopedAPI('/api/workspaces/members', 'DELETE'), true);
+  assert.equal(ui.isProjectScopedAPI('/api/state', 'GET'), true);
+
+  await ui.api('/api/session');
+  await ui.api('/api/workspaces', {name: 'X', slug: 'x'});
+  assert.equal(sent[0].headers['X-HBX-Project'], undefined);
+  assert.equal(sent[1].headers['X-HBX-Project'], undefined);
+
+  // Special subject removal uses collection DELETE /api/workspaces/members with JSON body, X-CSRF-Token, and X-HBX-Project.
+  const weirdSubject = 'https://idp.example/users/a+b=c%20\\d';
+  ui.membersState.items = [{subject: 'u-aaron', role: 'owner'}, {subject: weirdSubject, role: 'operator'}];
+  ui.membersState.confirmRemove = weirdSubject;
+  await ui.removeMember(weirdSubject);
+  const delReq = sent.find(r => r.method === 'DELETE' && r.path === '/api/workspaces/members');
+  assert.ok(delReq);
+  assert.deepEqual(delReq.body, {subject: weirdSubject});
+  assert.equal(delReq.headers['X-CSRF-Token'], 'csrf-ws-1');
+  assert.equal(delReq.headers['X-HBX-Project'], 'proj-personal');
+  assert.equal(delReq.headers['Content-Type'], 'application/json');
+
+  // 409 workspace changed triggers reconcile without logging out.
+  force409 = true;
+  await assert.rejects(() => ui.api('/api/sandboxes', {name: 'vm1'}), err => err.status === 409 && err.workspaceChanged === true);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(ui.app.authorized, true);
+  assert.equal(ui.app.user.project, 'proj-ai');
+});
+
+test('R3 P1-1: member role divergence shares allowReconcile budget without infinite session loops and switching into members view emits single GET each', async () => {
+  // (a) Direct refresh on members view with persistent owner session vs viewer member list -> strictly bounded /api/session (1 call) and owner controls locked.
+  const uiA = load();
+  uiA.app.authorized = true; uiA.app.connected = true;
+  uiA.applySession(workspaceSession());
+  uiA.app.view = 'members';
+  let sessionA = 0;
+  uiA.setAPI(async (path) => {
+    if (path === '/api/session') { sessionA++; return workspaceSession(); }
+    if (path === '/api/state') return {project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: []};
+    if (path === '/api/workspaces/members') return [{subject: 'u-aaron', project_id: 'proj-personal', role: 'viewer'}];
+    if (path === '/api/workspaces/invites') return [];
+    const err = new Error('not found'); err.status = 404; throw err;
+  });
+  await uiA.refresh();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(sessionA, 1);
+  assert.equal(uiA.app.identityPendingSync, true);
+  assert.equal(uiA.isOwner(), false);
+  assert.equal(uiA.node('invites-section').hidden, true);
+  assert.match(uiA.node('global-error').textContent, /持续不一致/);
+
+  // (b) Initial state returns foreign project (or 409), session returns A owner, members persists viewer -> strictly 1 /api/session call and locked.
+  const uiB = load();
+  uiB.app.authorized = true; uiB.app.connected = true;
+  uiB.applySession(workspaceSession());
+  uiB.app.view = 'members';
+  let sessionB = 0, stateCountB = 0;
+  uiB.setAPI(async (path) => {
+    if (path === '/api/session') { sessionB++; return workspaceSession(); }
+    if (path === '/api/state') {
+      stateCountB++;
+      return {project: stateCountB === 1 ? 'proj-ai' : 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: []};
+    }
+    if (path === '/api/workspaces/members') return [{subject: 'u-aaron', project_id: 'proj-personal', role: 'viewer'}];
+    if (path === '/api/workspaces/invites') return [];
+    const err = new Error('not found'); err.status = 404; throw err;
+  });
+  await uiB.refresh();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(sessionB, 1);
+  assert.equal(uiB.app.identityPendingSync, true);
+  assert.equal(uiB.isOwner(), false);
+
+  // (c) Switch POST returns 200 invalid JSON -> calibrates to B -> members keeps returning A (or 409) -> only 1 /api/session call, never loops.
+  let sessionC = 0, membersCallsC = 0;
+  const uiC = load({
+    fetch: async (path) => {
+      if (path === '/api/session/project') return {ok: true, status: 200, json: async () => { throw new SyntaxError('bad json'); }};
+      if (path === '/api/session') {
+        sessionC++;
+        return {ok: true, status: 200, json: async () => workspaceSession({csrf: 'csrf-b', user: {subject: 'u-aaron', role: 'owner', project: 'proj-ai', preferred_username: 'aaron'}})};
+      }
+      if (path === '/api/state') return {ok: true, status: 200, json: async () => ({project: 'proj-ai', nodes: [], sandboxes: [], operations: [], storage: []})};
+      if (path === '/api/workspaces/members') {
+        membersCallsC++;
+        return {ok: true, status: 200, json: async () => [{subject: 'u-aaron', project_id: 'proj-personal', role: 'owner'}]};
+      }
+      if (path === '/api/workspaces/invites') return {ok: true, status: 200, json: async () => []};
+      return {ok: false, status: 404, json: async () => ({error: 'not found'})};
+    },
+  });
+  uiC.app.authorized = true; uiC.app.connected = true;
+  uiC.applySession(workspaceSession());
+  uiC.app.view = 'members';
+  await uiC.switchWorkspace('proj-ai');
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(sessionC, 1);
+  assert.equal(membersCallsC, 1);
+  assert.match(uiC.membersState.error, /持续不一致/);
+
+  // (d) Normal switch into members view issues members & invites GET exactly once each (no duplicate load).
+  const uiD = load();
+  uiD.app.authorized = true; uiD.app.connected = true;
+  uiD.applySession(workspaceSession());
+  uiD.app.view = 'members';
+  let mGets = 0, iGets = 0;
+  uiD.setAPI(async (path) => {
+    if (path === '/api/session/project') return workspaceSession({csrf: 'csrf-d', user: {subject: 'u-aaron', role: 'owner', project: 'proj-ai', preferred_username: 'aaron'}});
+    if (path === '/api/state') return {project: 'proj-ai', nodes: [], sandboxes: [], operations: [], storage: []};
+    if (path === '/api/workspaces/members') { mGets++; return [{subject: 'u-aaron', project_id: 'proj-ai', role: 'owner'}]; }
+    if (path === '/api/workspaces/invites') { iGets++; return []; }
+    const err = new Error('not found'); err.status = 404; throw err;
+  });
+  await uiD.switchWorkspace('proj-ai');
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(mGets, 1);
+  assert.equal(iGets, 1);
+});
+
+test('R3 P1-2: earlier switch finally cannot unlock a newer in-flight switch workspaceTransitioning lock', async () => {
+  const ui = load();
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.applySession(workspaceSession());
+
+  let resolveBState, resolveSecondPost;
+  const switchPosts = [];
+  ui.setAPI((path, body) => {
+    if (path === '/api/session/project') {
+      switchPosts.push(body.project_id);
+      if (switchPosts.length === 1) {
+        return Promise.resolve(workspaceSession({csrf: 'csrf-b', user: {subject: 'u-aaron', role: 'operator', project: 'proj-ai', preferred_username: 'aaron'}}));
+      }
+      return new Promise(r => { resolveSecondPost = r; });
+    }
+    if (path === '/api/state') {
+      if (!resolveBState) return new Promise(r => { resolveBState = r; });
+      return Promise.resolve({project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: []});
+    }
+    const err = new Error('not found'); err.status = 404; return Promise.reject(err);
+  });
+
+  // 1. Switch A -> B: POST succeeds immediately, B's first state is held.
+  const firstSwitch = ui.switchWorkspace('proj-ai');
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(ui.app.user.project, 'proj-ai');
+  assert.equal(ui.app.workspaceTransitioning, false);
+
+  // 2. Initiate switch B -> A while B's first state is still pending; hold second POST.
+  const secondSwitch = ui.switchWorkspace('proj-personal');
+  assert.equal(ui.app.workspaceTransitioning, true);
+  assert.equal(ui.node('workspace-trigger').disabled, true);
+
+  // 3. Release B's state -> firstSwitch finishes and runs finally, MUST NOT unlock secondSwitch!
+  resolveBState({project: 'proj-ai', nodes: [], sandboxes: [], operations: [], storage: []});
+  assert.equal(await firstSwitch, false);
+  assert.equal(ui.app.workspaceTransitioning, true);
+  assert.equal(ui.node('workspace-trigger').disabled, true);
+
+  // Duplicate click while second POST is in flight must be blocked (no 3rd POST!).
+  assert.equal(await ui.switchWorkspace('proj-personal'), false);
+  assert.deepEqual(switchPosts, ['proj-ai', 'proj-personal']);
+
+  // 4. Release second POST -> completes cleanly and unlocks.
+  resolveSecondPost(workspaceSession({csrf: 'csrf-a2', user: {subject: 'u-aaron', role: 'owner', project: 'proj-personal', preferred_username: 'aaron'}}));
+  assert.equal(await secondSwitch, true);
+  assert.equal(ui.app.workspaceTransitioning, false);
+  assert.equal(ui.app.user.project, 'proj-personal');
+  assert.equal(ui.node('workspace-trigger').disabled, false);
+});
+
+test('R3 P1-3: late 409 after self-demotion preserves identityPendingSync across repeated session 500s until authoritative viewer session arrives', async () => {
+  let resolveOldState;
+  let sessionCount = 0;
+  let sessionMode = 'fail';
+  let stateRequests = 0;
+  const ui = load({
+    fetch: (path, config) => {
+      if (path === '/api/state') {
+        stateRequests++;
+        if (stateRequests === 1) {
+          return new Promise(r => { resolveOldState = r; });
+        }
+        return Promise.resolve({ok: true, status: 200, json: async () => ({project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: []})});
+      }
+      if (path === '/api/workspaces/members' && config.method === 'PUT') {
+        return Promise.resolve({ok: true, status: 200, json: async () => ({updated: true})});
+      }
+      if (path === '/api/session') {
+        sessionCount++;
+        if (sessionMode === 'fail') {
+          return Promise.resolve({ok: false, status: 500, json: async () => ({error: 'session unavailable'})});
+        }
+        return Promise.resolve({ok: true, status: 200, json: async () => workspaceSession({csrf: 'csrf-v', user: {subject: 'u-aaron', role: 'viewer', project: 'proj-personal', preferred_username: 'aaron'}})});
+      }
+      if (path === '/api/workspaces/members') {
+        return Promise.resolve({ok: true, status: 200, json: async () => [{subject: 'u-aaron', role: 'viewer'}, {subject: 'u-other', role: 'owner'}]});
+      }
+      return Promise.resolve({ok: false, status: 404, json: async () => ({error: 'not found'})});
+    },
+  });
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.applySession(workspaceSession());
+  ui.app.view = 'members';
+  ui.membersState.items = [
+    {subject: 'u-aaron', role: 'owner', preferred_username: 'aaron'},
+    {subject: 'u-other', role: 'owner', preferred_username: 'other'},
+  ];
+  ui.membersState.loaded = true;
+
+  // 1. Start old /api/state request and hold it.
+  const oldRefresh = ui.refresh();
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(stateRequests, 1);
+
+  // 2. Self-demote PUT succeeds -> 1st GET /api/session returns 500 -> identity lock active.
+  await ui.updateMemberRole('u-aaron', 'viewer');
+  assert.equal(sessionCount, 1);
+  assert.equal(ui.app.identityPendingSync, true);
+  assert.equal(ui.isOwner(), false);
+  assert.equal(ui.node('invites-section').hidden, true);
+  assert.equal(ui.node('invite-create-submit').disabled, true);
+
+  // 3. Release old /api/state with A1 gateway nested Conflict 409 -> 2nd GET /api/session also returns 500.
+  resolveOldState({ok: false, status: 409, json: async () => ({error: {code: 'Conflict', message: 'active workspace changed in another tab'}})});
+  await oldRefresh;
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(sessionCount, 2);
+  assert.equal(ui.app.identityPendingSync, true);
+  assert.equal(ui.isOwner(), false);
+  assert.equal(ui.node('invites-section').hidden, true);
+  assert.equal(ui.node('invite-create-submit').disabled, true);
+
+  // 4. Next refresh MUST retry /api/session (NOT call /api/state 200 to unlock old owner!).
+  const blockedRefresh = await ui.refresh();
+  assert.equal(blockedRefresh, false);
+  assert.equal(sessionCount, 3);
+  assert.equal(stateRequests, 1);
+  assert.equal(ui.app.identityPendingSync, true);
+  assert.equal(ui.isOwner(), false);
+  assert.equal(ui.node('invites-section').hidden, true);
+  assert.equal(ui.node('invite-create-submit').disabled, true);
+
+  // 5. Finally /api/session recovers with viewer role -> unlocks cleanly as viewer.
+  sessionMode = 'viewer';
+  const ok = await ui.refresh();
+  assert.equal(ok, true);
+  assert.equal(sessionCount, 4);
+  assert.equal(ui.app.identityPendingSync, false);
+  assert.equal(ui.app.user.role, 'viewer');
+  assert.equal(ui.isOwner(), false);
+  assert.equal(ui.node('invites-section').hidden, true);
+});
+
+test('R3 P2-1 & P2-2: rejected switch recovers interrupted members/invites loading and metering rejects boolean-only negative_balance payloads', async () => {
+  // R3 P2-1: A's members & invites GETs in flight -> switch B fails with 403 -> old responses resolve -> loading resets and lists reload cleanly.
+  const ui = load();
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.applySession(workspaceSession());
+  ui.app.data = {project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: []};
+  ui.app.view = 'members';
+
+  let resolveOldMembers, resolveOldInvites;
+  let membersCalls = 0, invitesCalls = 0;
+  ui.setAPI((path) => {
+    if (path === '/api/workspaces/members') {
+      membersCalls++;
+      if (membersCalls === 1) return new Promise(r => { resolveOldMembers = r; });
+      return Promise.resolve([{subject: 'u-aaron', project_id: 'proj-personal', role: 'owner', preferred_username: 'aaron'}]);
+    }
+    if (path === '/api/workspaces/invites') {
+      invitesCalls++;
+      if (invitesCalls === 1) return new Promise(r => { resolveOldInvites = r; });
+      return Promise.resolve([{invite_id: 'inv-1', project_id: 'proj-personal', role: 'operator', max_uses: 5, uses: 0, created_by: 'u-aaron', expires_at: '2026-12-30T00:00:00Z'}]);
+    }
+    if (path === '/api/session/project') {
+      const err = new Error('forbidden'); err.status = 403; return Promise.reject(err);
+    }
+    const err = new Error('not found'); err.status = 404; return Promise.reject(err);
+  });
+
+  const initialLoad = ui.loadMembersView();
+  assert.equal(ui.membersState.loading, true);
+  assert.equal(ui.invitesState.loading, true);
+
+  assert.equal(await ui.switchWorkspace('proj-ai'), false);
+  resolveOldMembers([{subject: 'stale-old', role: 'owner'}]);
+  resolveOldInvites([]);
+  await initialLoad;
+  await new Promise(r => setTimeout(r, 15));
+
+  assert.equal(membersCalls, 2);
+  assert.equal(invitesCalls, 2);
+  assert.equal(ui.membersState.loading, false);
+  assert.equal(ui.invitesState.loading, false);
+  assert.equal(ui.membersState.loaded, true);
+  assert.equal(ui.invitesState.loaded, true);
+  assert.equal(ui.node('members-refresh').disabled, false);
+  assert.match(treeText(ui.node('member-rows')), /@aaron/);
+
+  // R3 P2-2: metering payloads with only negative_balance (false or true) and no numeric fields are rejected; explicit numeric zeros are accepted.
+  for (const negFlag of [false, true]) {
+    const mUI = load();
+    mUI.app.authorized = true; mUI.app.connected = true;
+    mUI.applySession(workspaceSession());
+    mUI.app.data = {project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: []};
+    mUI.setAPI(async (path) => {
+      if (path === '/api/workspaces/quotas') return {project: {project_id: 'proj-personal', quota: {max_disk_gib: 100}, usage: {committed_disk_gib: 0}}};
+      if (path === '/api/workspaces/metering') return {scope: 'project', scope_id: 'proj-personal', negative_balance: negFlag};
+      const err = new Error('not found'); err.status = 404; throw err;
+    });
+    await mUI.refreshWorkspaceTelemetry();
+    assert.equal(mUI.app.meteringStatus, 'error');
+    assert.match(treeText(mUI.node('members-metering-body')), /计量数据暂不可用/);
+    assert.doesNotMatch(treeText(mUI.node('members-metering-body')), /暂无累计计量记录/);
+  }
+
+  const zeroUI = load();
+  zeroUI.app.authorized = true; zeroUI.app.connected = true;
+  zeroUI.applySession(workspaceSession());
+  zeroUI.app.data = {project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: []};
+  zeroUI.setAPI(async (path) => {
+    if (path === '/api/workspaces/quotas') return {project: {project_id: 'proj-personal', quota: {max_disk_gib: 100}, usage: {committed_disk_gib: 0}}};
+    if (path === '/api/workspaces/metering') return {scope: 'project', scope_id: 'proj-personal', vcpu_seconds: 0, memory_mib_seconds: 0, relay_bytes: 0, negative_balance: false};
+    const err = new Error('not found'); err.status = 404; throw err;
+  });
+  await zeroUI.refreshWorkspaceTelemetry();
+  assert.equal(zeroUI.app.meteringStatus, 'loaded');
+  assert.match(treeText(zeroUI.node('members-metering-body')), /0 vCPU·h/);
+  assert.match(treeText(zeroUI.node('members-metering-body')), /暂无累计计量记录/);
+});
+
+test('R4 P1-1: old 409 arriving before self-demotion PUT 200 with session 503 preserves identityPendingSync lock until authoritative viewer session arrives', async () => {
+  const conflictPayloads = [
+    {error: {code: 'Conflict', message: 'active workspace changed in another tab'}},
+    {error: {code: 'workspace_changed', message: 'workspace changed'}},
+  ];
+  for (const conflictBody of conflictPayloads) {
+    let resolveOldState, resolvePut, resolveSession1;
+    let stateCalls = 0, sessionCalls = 0;
+    let sessionMode = 'hold503';
+    const ui = load({
+      fetch: (path, config) => {
+        if (path === '/api/state') {
+          stateCalls++;
+          if (stateCalls === 1) return new Promise(r => { resolveOldState = r; });
+          return Promise.resolve({ok: true, status: 200, json: async () => ({project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: []})});
+        }
+        if (path === '/api/workspaces/members' && config.method === 'PUT') {
+          return new Promise(r => { resolvePut = r; });
+        }
+        if (path === '/api/session') {
+          sessionCalls++;
+          if (sessionCalls === 1 && sessionMode === 'hold503') {
+            return new Promise(r => { resolveSession1 = r; });
+          }
+          if (sessionMode === 'fail503') {
+            return Promise.resolve({ok: false, status: 503, json: async () => ({error: 'session 503'})});
+          }
+          return Promise.resolve({ok: true, status: 200, json: async () => workspaceSession({csrf: 'csrf-v4', user: {subject: 'u-aaron', role: 'viewer', project: 'proj-personal', preferred_username: 'aaron'}})});
+        }
+        if (path === '/api/workspaces/members') {
+          return Promise.resolve({ok: false, status: 500, json: async () => ({error: 'members unavailable'})});
+        }
+        if (path === '/api/workspaces/invites') {
+          return Promise.resolve({ok: false, status: 403, json: async () => ({error: 'forbidden'})});
+        }
+        return Promise.resolve({ok: false, status: 404, json: async () => ({error: 'not found'})});
+      },
+    });
+    ui.app.authorized = true; ui.app.connected = true;
+    ui.applySession(workspaceSession());
+    ui.app.view = 'members';
+    ui.membersState.items = [
+      {subject: 'u-aaron', role: 'owner', preferred_username: 'aaron'},
+      {subject: 'u-other', role: 'owner', preferred_username: 'other'},
+    ];
+    ui.membersState.loaded = true;
+
+    // 1. Hold old state GET and self-demotion PUT.
+    const oldRefresh = ui.refresh();
+    await new Promise(r => setTimeout(r, 0));
+    const demoting = ui.updateMemberRole('u-aaron', 'viewer');
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(ui.app.identityPendingSync, true);
+    assert.equal(ui.isOwner(), false);
+
+    // 2. Release old state with 409 FIRST (starts GET /api/session #1).
+    resolveOldState({ok: false, status: 409, json: async () => conflictBody});
+    await oldRefresh;
+    await new Promise(r => setTimeout(r, 5));
+    assert.equal(sessionCalls, 1);
+
+    // 3. Release self-demotion PUT 200 BEFORE session #1 resolves.
+    resolvePut({ok: true, status: 200, json: async () => ({updated: true})});
+    await demoting;
+    await new Promise(r => setTimeout(r, 5));
+
+    // 4. Now let session #1 fail with 503 -> lock MUST remain active!
+    sessionMode = 'fail503';
+    resolveSession1({ok: false, status: 503, json: async () => ({error: 'session 503'})});
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(ui.app.identityPendingSync, true);
+    assert.equal(ui.isOwner(), false);
+    assert.equal(ui.node('invites-section').hidden, true);
+    assert.equal(ui.node('invite-create-submit').disabled, true);
+
+    // 5. Ordinary refresh while session is still 503 must retry /api/session, NOT restore owner via state 200!
+    assert.equal(await ui.refresh(), false);
+    assert.equal(stateCalls, 1);
+    assert.equal(sessionCalls, 2);
+    assert.equal(ui.app.identityPendingSync, true);
+    assert.equal(ui.isOwner(), false);
+    assert.equal(ui.node('invites-section').hidden, true);
+    assert.equal(ui.node('invite-create-submit').disabled, true);
+
+    // 6. Authoritative viewer session finally arrives -> unlocks cleanly as viewer.
+    sessionMode = 'viewer';
+    assert.equal(await ui.refresh(), true);
+    assert.equal(sessionCalls, 3);
+    assert.equal(ui.app.identityPendingSync, false);
+    assert.equal(ui.app.user.role, 'viewer');
+    assert.equal(ui.isOwner(), false);
+    assert.equal(ui.node('invites-section').hidden, true);
+  }
+
+  // Standalone reconcileSessionFromServer failing with 503 also locks identityPendingSync so next refresh checks /api/session first.
+  let recSessions = 0, recStates = 0, recFail = true;
+  const recUI = load({
+    fetch: async (path) => {
+      if (path === '/api/session') {
+        recSessions++;
+        if (recFail) return {ok: false, status: 503, json: async () => ({error: 'unavailable'})};
+        return {ok: true, status: 200, json: async () => workspaceSession({csrf: 'csrf-ok', user: {subject: 'u-aaron', role: 'viewer', project: 'proj-personal', preferred_username: 'aaron'}})};
+      }
+      if (path === '/api/state') {
+        recStates++;
+        return {ok: true, status: 200, json: async () => ({project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: []})};
+      }
+      return {ok: false, status: 404, json: async () => ({error: 'not found'})};
+    },
+  });
+  recUI.app.authorized = true; recUI.app.connected = true;
+  recUI.applySession(workspaceSession());
+  assert.equal(await recUI.reconcileSessionFromServer('drift'), false);
+  assert.equal(recUI.app.identityPendingSync, true);
+  assert.equal(recUI.isOwner(), false);
+  assert.equal(await recUI.refresh(), false);
+  assert.equal(recStates, 0);
+  assert.equal(recSessions, 2);
+  recFail = false;
+  assert.equal(await recUI.refresh(), true);
+  assert.equal(recUI.app.identityPendingSync, false);
+  assert.equal(recUI.app.user.role, 'viewer');
+
+  // Definite business 403 on self-demotion PUT restores original non-pending state.
+  const bizUI = load({
+    fetch: async (path, config) => {
+      if (path === '/api/workspaces/members' && config.method === 'PUT') {
+        return {ok: false, status: 403, json: async () => ({error: 'policy denied'})};
+      }
+      return {ok: false, status: 404, json: async () => ({error: 'not found'})};
+    },
+  });
+  bizUI.app.authorized = true; bizUI.app.connected = true;
+  bizUI.applySession(workspaceSession());
+  bizUI.membersState.items = [{subject: 'u-aaron', role: 'owner'}, {subject: 'u-other', role: 'owner'}];
+  await bizUI.updateMemberRole('u-aaron', 'viewer');
+  assert.equal(bizUI.app.identityPendingSync, false);
+  assert.equal(bizUI.isOwner(), true);
+});
+
+test('R4 P2-1: parallel requests from a single refresh share one consumable reconcile budget across staggered 409s while next independent refresh can still retry', async () => {
+  for (const mode of ['503', 'owner', 'viewer']) {
+    let resolveInvites, resolveQuotas, resolveMetering;
+    let sessionCalls = 0, invitesCalls = 0, quotasCalls = 0, meteringCalls = 0;
+    const ui = load({
+      fetch: (path) => {
+        if (path === '/api/state') {
+          return Promise.resolve({ok: true, status: 200, json: async () => ({project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: []})});
+        }
+        if (path === '/api/workspaces/members') {
+          return Promise.resolve({ok: true, status: 200, json: async () => [{subject: 'u-aaron', project_id: 'proj-personal', role: 'viewer'}]});
+        }
+        if (path === '/api/workspaces/invites') {
+          invitesCalls++;
+          if (invitesCalls === 1) return new Promise(r => { resolveInvites = r; });
+          return Promise.resolve({ok: true, status: 200, json: async () => []});
+        }
+        if (path === '/api/workspaces/quotas') {
+          quotasCalls++;
+          if (quotasCalls === 1) return new Promise(r => { resolveQuotas = r; });
+          return Promise.resolve({ok: true, status: 200, json: async () => ({project: {project_id: 'proj-personal', quota: {max_disk_gib: 100}, usage: {committed_disk_gib: 0}}})});
+        }
+        if (path === '/api/workspaces/metering') {
+          meteringCalls++;
+          if (meteringCalls === 1) return new Promise(r => { resolveMetering = r; });
+          return Promise.resolve({ok: true, status: 200, json: async () => ({scope: 'project', scope_id: 'proj-personal', vcpu_seconds: 0, memory_mib_seconds: 0, relay_bytes: 0, negative_balance: false})});
+        }
+        if (path === '/api/session') {
+          sessionCalls++;
+          if (mode === '503') {
+            return Promise.resolve({ok: false, status: 503, json: async () => ({error: 'session 503'})});
+          }
+          const role = mode === 'owner' ? 'owner' : 'viewer';
+          return Promise.resolve({ok: true, status: 200, json: async () => workspaceSession({csrf: `csrf-${role}`, user: {subject: 'u-aaron', role, project: 'proj-personal', preferred_username: 'aaron'}})});
+        }
+        return Promise.resolve({ok: false, status: 404, json: async () => ({error: 'not found'})});
+      },
+    });
+    ui.app.authorized = true; ui.app.connected = true;
+    ui.app.telemetryEnabled = true;
+    ui.applySession(workspaceSession());
+    ui.app.view = 'members';
+
+    // Single members-view refresh triggers state -> members (viewer -> 1st session) + held invites/quotas/metering.
+    await ui.refresh();
+    await new Promise(r => setTimeout(r, 25));
+    assert.equal(sessionCalls, 1);
+
+    // Staggered release of same-cycle invites, quotas, metering returning gateway 409 -> MUST NOT trigger extra /api/session calls!
+    const resp409 = {ok: false, status: 409, json: async () => ({error: {code: 'Conflict', message: 'active workspace changed'}})};
+    resolveInvites(resp409);
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(sessionCalls, 1);
+
+    resolveQuotas(resp409);
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(sessionCalls, 1);
+
+    resolveMetering(resp409);
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(sessionCalls, 1);
+
+    if (mode === '503' || mode === 'owner') {
+      assert.equal(ui.app.identityPendingSync, true);
+      // A brand-new independent refresh gets a fresh budget and CAN retry /api/session.
+      await ui.refresh();
+      await new Promise(r => setTimeout(r, 20));
+      assert.equal(sessionCalls, 2);
+    } else {
+      assert.equal(ui.app.identityPendingSync, false);
+      assert.equal(ui.app.user.role, 'viewer');
+    }
+  }
+});
+
+test('R5 P1-1: in-flight self DELETE/PUT blocks polling switches/unlocks, uncertain DELETE 500/503 never auto-switches while still member, and pre-write session snapshot is discarded on PUT 503', async () => {
+  // (a) Self DELETE held while polling refresh() runs -> zero /api/session, zero /api/session/project, stays locked; then 403 / 409 / 503 handled cleanly.
+  for (const status of [403, 409, 503]) {
+    let resolveDel;
+    let sessionCalls = 0, switchCalls = 0;
+    const teamSession = workspaceSession({
+      csrf: 'csrf-ai',
+      user: {subject: 'u-aaron', role: 'owner', project: 'proj-ai', org_id: 'org-ai', preferred_username: 'aaron'},
+      workspaces: [
+        {project_id: 'proj-personal', org_id: 'org-personal', slug: 'aaron-personal', name: 'Aaron Personal', personal: true, role: 'owner'},
+        {project_id: 'proj-ai', org_id: 'org-ai', slug: 'ai-infra', name: 'AI Infra', personal: false, role: 'owner'},
+      ],
+    });
+    const ui = load({
+      fetch: (path, config) => {
+        if (path === '/api/workspaces/members' && config.method === 'DELETE') {
+          return new Promise(r => { resolveDel = r; });
+        }
+        if (path === '/api/session') {
+          sessionCalls++;
+          return Promise.resolve({ok: true, status: 200, json: async () => teamSession});
+        }
+        if (path === '/api/session/project') {
+          switchCalls++;
+          return Promise.resolve({ok: true, status: 200, json: async () => workspaceSession()});
+        }
+        if (path === '/api/state') {
+          return Promise.resolve({ok: true, status: 200, json: async () => ({project: 'proj-ai', nodes: [], sandboxes: [], operations: [], storage: []})});
+        }
+        if (path === '/api/workspaces/members') {
+          return Promise.resolve({ok: true, status: 200, json: async () => [{subject: 'u-aaron', project_id: 'proj-ai', role: 'owner'}, {subject: 'u-other', project_id: 'proj-ai', role: 'owner'}]});
+        }
+        if (path === '/api/workspaces/invites') return Promise.resolve({ok: true, status: 200, json: async () => []});
+        return Promise.resolve({ok: false, status: 404, json: async () => ({error: 'not found'})});
+      },
+    });
+    ui.app.authorized = true; ui.app.connected = true;
+    ui.applySession(teamSession);
+    ui.app.view = 'members';
+    ui.membersState.items = [{subject: 'u-aaron', role: 'owner'}, {subject: 'u-other', role: 'owner'}];
+    ui.membersState.loaded = true;
+    ui.membersState.confirmRemove = 'u-aaron';
+
+    const deleting = ui.removeMember('u-aaron');
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(ui.app.selfMutationInFlight, 1);
+    assert.equal(ui.app.identityPendingRemoved, false);
+
+    // Polling refresh while DELETE is in flight MUST NOT call /api/session, MUST NOT switch to B, MUST NOT unlock!
+    assert.equal(await ui.refresh(), false);
+    assert.equal(sessionCalls, 0);
+    assert.equal(switchCalls, 0);
+    assert.equal(ui.app.user.project, 'proj-ai');
+    assert.equal(ui.isOwner(), false);
+
+    const errBody = status === 409 ? {error: {code: 'last_owner', message: 'cannot remove last owner'}} : {error: `http ${status}`};
+    resolveDel({ok: false, status, json: async () => errBody});
+    await deleting;
+    assert.equal(ui.app.selfMutationInFlight, 0);
+    assert.equal(switchCalls, 0);
+    assert.equal(ui.app.user.project, 'proj-ai');
+    assert.doesNotMatch(ui.node('toast').textContent, /已退出原工作空间/);
+
+    if (status === 403 || status === 409) {
+      assert.equal(ui.app.identityPendingSync, false);
+      assert.equal(ui.isOwner(), true);
+      assert.ok(ui.membersState.error);
+    } else {
+      assert.equal(ui.app.identityPendingSync, true);
+      // Subsequent refresh checks /api/session -> still member of proj-ai -> MUST stay in proj-ai without switching or claiming exit!
+      assert.equal(await ui.refresh(), true);
+      assert.equal(sessionCalls, 1);
+      assert.equal(switchCalls, 0);
+      assert.equal(ui.app.user.project, 'proj-ai');
+      assert.doesNotMatch(ui.node('toast').textContent, /已退出原工作空间/);
+    }
+  }
+
+  // (b) Non-concurrent DELETE 500 followed by refresh showing still owner of A -> stays in A, never switches to B or toasts exit.
+  let nonConcSwitch = 0;
+  const teamSess2 = workspaceSession({
+    csrf: 'csrf-ai2',
+    user: {subject: 'u-aaron', role: 'owner', project: 'proj-ai', org_id: 'org-ai', preferred_username: 'aaron'},
+    workspaces: [
+      {project_id: 'proj-personal', org_id: 'org-personal', slug: 'aaron-personal', name: 'Aaron Personal', personal: true, role: 'owner'},
+      {project_id: 'proj-ai', org_id: 'org-ai', slug: 'ai-infra', name: 'AI Infra', personal: false, role: 'owner'},
+    ],
+  });
+  const ncUI = load({
+    fetch: async (path, config) => {
+      if (path === '/api/workspaces/members' && config.method === 'DELETE') return {ok: false, status: 500, json: async () => ({error: 'db timeout'})};
+      if (path === '/api/session') return {ok: true, status: 200, json: async () => teamSess2};
+      if (path === '/api/session/project') { nonConcSwitch++; return {ok: true, status: 200, json: async () => workspaceSession()}; }
+      if (path === '/api/state') return {ok: true, status: 200, json: async () => ({project: 'proj-ai', nodes: [], sandboxes: [], operations: [], storage: []})};
+      if (path === '/api/workspaces/members') return {ok: true, status: 200, json: async () => [{subject: 'u-aaron', project_id: 'proj-ai', role: 'owner'}, {subject: 'u-other', project_id: 'proj-ai', role: 'owner'}]};
+      if (path === '/api/workspaces/invites') return {ok: true, status: 200, json: async () => []};
+      return {ok: false, status: 404, json: async () => ({error: 'not found'})};
+    },
+  });
+  ncUI.app.authorized = true; ncUI.app.connected = true;
+  ncUI.applySession(teamSess2);
+  ncUI.app.view = 'members';
+  ncUI.membersState.items = [{subject: 'u-aaron', role: 'owner'}, {subject: 'u-other', role: 'owner'}];
+  ncUI.membersState.confirmRemove = 'u-aaron';
+  await ncUI.removeMember('u-aaron');
+  assert.equal(ncUI.app.identityPendingSync, true);
+  assert.equal(await ncUI.refresh(), true);
+  assert.equal(nonConcSwitch, 0);
+  assert.equal(ncUI.app.user.project, 'proj-ai');
+  assert.doesNotMatch(ncUI.node('toast').textContent, /已退出原工作空间/);
+
+  // (c) Self PUT held -> polling refresh stays locked; and old state 409 -> PUT 503 -> pre-write owner session is discarded & triggers 2nd post-write session.
+  let resolveOldState, resolvePut, resolveSession1;
+  let stateCalls = 0, sessionCalls = 0;
+  const putUI = load({
+    fetch: (path, config) => {
+      if (path === '/api/state') {
+        stateCalls++;
+        if (stateCalls === 1) return new Promise(r => { resolveOldState = r; });
+        return Promise.resolve({ok: true, status: 200, json: async () => ({project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: []})});
+      }
+      if (path === '/api/workspaces/members' && config.method === 'PUT') {
+        return new Promise(r => { resolvePut = r; });
+      }
+      if (path === '/api/session') {
+        sessionCalls++;
+        if (sessionCalls === 1) return new Promise(r => { resolveSession1 = r; });
+        return Promise.resolve({ok: false, status: 503, json: async () => ({error: 'post-write session 503'})});
+      }
+      if (path === '/api/workspaces/members') return Promise.resolve({ok: false, status: 503, json: async () => ({error: 'members 503'})});
+      if (path === '/api/workspaces/invites') return Promise.resolve({ok: false, status: 403, json: async () => ({error: 'invites 403'})});
+      return Promise.resolve({ok: false, status: 404, json: async () => ({error: 'not found'})});
+    },
+  });
+  putUI.app.authorized = true; putUI.app.connected = true;
+  putUI.applySession(workspaceSession());
+  putUI.app.view = 'members';
+  putUI.membersState.items = [{subject: 'u-aaron', role: 'owner'}, {subject: 'u-other', role: 'owner'}];
+  putUI.membersState.loaded = true;
+
+  const oldStateRefresh = putUI.refresh();
+  await new Promise(r => setTimeout(r, 0));
+  const demoting = putUI.updateMemberRole('u-aaron', 'viewer');
+  await new Promise(r => setTimeout(r, 0));
+  // Polling refresh during held PUT stays blocked & emits 0 session calls.
+  assert.equal(await putUI.refresh(), false);
+  assert.equal(sessionCalls, 0);
+  assert.equal(putUI.isOwner(), false);
+
+  // Release old state 409 -> starts pre-write session #1.
+  resolveOldState({ok: false, status: 409, json: async () => ({error: {code: 'Conflict', message: 'active workspace changed'}})});
+  await oldStateRefresh;
+  await new Promise(r => setTimeout(r, 5));
+  assert.equal(sessionCalls, 1);
+
+  // Release PUT 503 -> increments identitySyncRequiredVersion!
+  resolvePut({ok: false, status: 503, json: async () => ({error: 'upstream 503'})});
+  await demoting;
+  assert.equal(putUI.app.selfMutationInFlight, 0);
+
+  // Now release pre-write owner session #1 -> MUST be discarded and trigger post-write session #2 (which returns 503 -> stays locked!).
+  resolveSession1({ok: true, status: 200, json: async () => workspaceSession()});
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(sessionCalls, 2);
+  assert.equal(stateCalls, 1);
+  assert.equal(putUI.app.identityPendingSync, true);
+  assert.equal(putUI.isOwner(), false);
+  assert.equal(putUI.node('invites-section').hidden, true);
+  assert.equal(putUI.node('invite-create-submit').disabled, true);
+});
+
+test('R5 P1-2: repeated polling refresh() during slow GET /api/session does not invalidate or starve post-write session verification', async () => {
+  let resolveSlowSession;
+  let sessionCalls = 0, stateCalls = 0;
+  const ui = load({
+    fetch: (path, config) => {
+      if (path === '/api/workspaces/members' && config.method === 'PUT') {
+        return Promise.resolve({ok: true, status: 200, json: async () => ({updated: true})});
+      }
+      if (path === '/api/session') {
+        sessionCalls++;
+        return new Promise(r => { resolveSlowSession = r; });
+      }
+      if (path === '/api/state') {
+        stateCalls++;
+        return Promise.resolve({ok: true, status: 200, json: async () => ({project: 'proj-personal', nodes: [], sandboxes: [], operations: [], storage: []})});
+      }
+      if (path === '/api/workspaces/members') {
+        return Promise.resolve({ok: true, status: 200, json: async () => [{subject: 'u-aaron', project_id: 'proj-personal', role: 'viewer'}, {subject: 'u-other', project_id: 'proj-personal', role: 'owner'}]});
+      }
+      return Promise.resolve({ok: false, status: 404, json: async () => ({error: 'not found'})});
+    },
+  });
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.applySession(workspaceSession());
+  ui.app.view = 'members';
+  ui.membersState.items = [{subject: 'u-aaron', role: 'owner'}, {subject: 'u-other', role: 'owner'}];
+  ui.membersState.loaded = true;
+
+  const demoting = ui.updateMemberRole('u-aaron', 'viewer');
+  await new Promise(r => setTimeout(r, 5));
+  assert.equal(sessionCalls, 1);
+  assert.equal(ui.app.syncingIdentity, true);
+
+  // Simulate 5 polling refresh() ticks arriving while the slow 3.2s /api/session is still in flight.
+  for (let i = 0; i < 5; i++) {
+    assert.equal(await ui.refresh(), false);
+  }
+  assert.equal(sessionCalls, 1);
+  assert.equal(stateCalls, 0);
+
+  // First and only valid viewer session resolves -> immediately applied and unlocked!
+  resolveSlowSession({ok: true, status: 200, json: async () => workspaceSession({csrf: 'csrf-v-slow', user: {subject: 'u-aaron', role: 'viewer', project: 'proj-personal', preferred_username: 'aaron'}})});
+  await demoting;
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(sessionCalls, 1);
+  assert.equal(stateCalls, 1);
+  assert.equal(ui.app.identityPendingSync, false);
+  assert.equal(ui.app.syncingIdentity, false);
+  assert.equal(ui.app.user.role, 'viewer');
+  assert.equal(ui.node('invites-section').hidden, true);
 });

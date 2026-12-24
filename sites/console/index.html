@@ -9,28 +9,44 @@
   <script src="/console/vendor/xterm/xterm.js" defer></script><script src="/console/vendor/xterm/addon-fit.js" defer></script><script src="/console/app.js" defer></script>
 </head>
 <body>
-  <svg class="icon-definitions" aria-hidden="true" xmlns="http://www.w3.org/2000/svg"><defs><symbol id="i-box" viewBox="0 0 24 24"><path d="m12 3 9 5v9l-9 5-9-5V8l9-5Z M3 8l9 5 9-5 M12 13v9 M7.5 5.5l9 5"/></symbol><symbol id="i-terminal" viewBox="0 0 24 24"><path d="m5 6 5 6-5 6 M13 18h6"/></symbol><symbol id="i-server" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01 M7 17.5h.01 M11 6.5h6 M11 17.5h6"/></symbol><symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol><symbol id="i-arrow" viewBox="0 0 24 24"><path d="M7 17 17 7 M7 7h10v10"/></symbol><symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 7v5h-5 M4 17v-5h5 M6 6a8 8 0 0 1 13 2 M18 18A8 8 0 0 1 5 16"/></symbol><symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14 M5 12h14"/></symbol><symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></symbol><symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12 M18 6 6 18"/></symbol><symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h4"/></symbol><symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></symbol><symbol id="i-drive" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 14h18 M7 17h.01 M11 17h.01"/></symbol><symbol id="i-up" viewBox="0 0 24 24"><path d="m6 10 6-6 6 6 M12 4v16"/></symbol><symbol id="i-left" viewBox="0 0 24 24"><path d="m14 6-6 6 6 6"/></symbol><symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol><symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M10 4v16 M6 10l-2 2 2 2"/></symbol><symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6 M12 7h.01"/></symbol></defs></svg>
+  <svg class="icon-definitions" aria-hidden="true" xmlns="http://www.w3.org/2000/svg"><defs><symbol id="i-box" viewBox="0 0 24 24"><path d="m12 3 9 5v9l-9 5-9-5V8l9-5Z M3 8l9 5 9-5 M12 13v9 M7.5 5.5l9 5"/></symbol><symbol id="i-terminal" viewBox="0 0 24 24"><path d="m5 6 5 6-5 6 M13 18h6"/></symbol><symbol id="i-server" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01 M7 17.5h.01 M11 6.5h6 M11 17.5h6"/></symbol><symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol><symbol id="i-arrow" viewBox="0 0 24 24"><path d="M7 17 17 7 M7 7h10v10"/></symbol><symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 7v5h-5 M4 17v-5h5 M6 6a8 8 0 0 1 13 2 M18 18A8 8 0 0 1 5 16"/></symbol><symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14 M5 12h14"/></symbol><symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></symbol><symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12 M18 6 6 18"/></symbol><symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h4"/></symbol><symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></symbol><symbol id="i-drive" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 14h18 M7 17h.01 M11 17h.01"/></symbol><symbol id="i-up" viewBox="0 0 24 24"><path d="m6 10 6-6 6 6 M12 4v16"/></symbol><symbol id="i-left" viewBox="0 0 24 24"><path d="m14 6-6 6 6 6"/></symbol><symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol><symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M10 4v16 M6 10l-2 2 2 2"/></symbol><symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6 M12 7h.01"/></symbol><symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87 M16 3.13a4 4 0 0 1 0 7.75"/></symbol><symbol id="i-check" viewBox="0 0 24 24"><path d="m5 13 4 4L19 7"/></symbol><symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-2 2 M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l2-2"/></symbol></defs></svg>
   <a href="#main-content" class="skip-link">跳到主要内容</a>
   <aside class="sidebar">
     <a class="brand" href="/" aria-label="Hybridbox 首页"><span class="brand-mark"><svg class="icon" aria-hidden="true"><use href="#i-box"/></svg></span><span class="brand-name">hybrid<span class="brand-light">box</span><span class="brand-dot">_</span></span></a>
-    <div class="workspace"><span class="avatar">W</span><span>工作空间<small id="project-label">连接中…</small></span></div>
+    <div id="workspace-switcher" class="workspace-switcher">
+      <button id="workspace-trigger" class="workspace" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="workspace-menu" disabled>
+        <span id="workspace-avatar" class="avatar">W</span>
+        <span class="workspace-meta">
+          <span class="workspace-title-row"><strong id="workspace-name">工作空间</strong><span id="workspace-kind" class="ws-pill" hidden>个人</span></span>
+          <small id="project-label">连接中…</small>
+        </span>
+        <svg id="workspace-chevron" class="icon workspace-chevron is-hidden" aria-hidden="true"><use href="#i-chevron"/></svg>
+      </button>
+      <div id="workspace-menu" class="workspace-menu" role="menu" aria-label="切换工作空间" hidden>
+        <div id="workspace-list" class="workspace-list"></div>
+        <div id="workspace-menu-footer" class="workspace-menu-footer" hidden>
+          <button id="team-create-open" class="workspace-create-btn" type="button" role="menuitem"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span>新建团队工作空间</span></button>
+        </div>
+      </div>
+    </div>
     <nav aria-label="控制台导航">
       <p class="nav-label">工作空间</p>
       <button class="nav-item active" data-view="sandboxes" aria-current="page"><svg class="icon" aria-hidden="true"><use href="#i-box"/></svg>实例<span class="nav-count" id="nav-count">—</span></button>
       <button class="nav-item" data-view="nodes"><svg class="icon" aria-hidden="true"><use href="#i-server"/></svg>计算节点</button>
       <button class="nav-item" data-view="operations"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg>操作记录</button>
+      <button id="nav-members" class="nav-item" data-view="members" hidden><svg class="icon" aria-hidden="true"><use href="#i-users"/></svg>成员与邀请</button>
     </nav>
     <div class="sidebar-links"><a href="/"><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg>产品首页</a><a href="/#start"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg>快速上手</a></div>
     <div id="environment-note" class="sidebar-note"><span class="live-dot"></span>本地演示环境<p>你的算力，你的工作环境。</p><small>连接本地或共享计算节点。<br>独立微虚机隔离运行。</small></div>
     <div class="profile"><span id="identity-avatar" class="avatar">H</span><span><span id="identity-name">演示管理员</span><small id="identity-role">本机会话 · 工作空间权限</small><button id="logout" class="text-button" hidden>退出登录</button></span></div>
   </aside>
   <div class="app">
-    <header class="topbar"><div><span class="muted">工作空间</span><span class="slash">/</span><span id="breadcrumb">实例</span></div><span class="connection" id="connection">正在连接</span></header>
+    <header class="topbar"><div><span id="topbar-workspace" class="muted">工作空间</span><span class="slash">/</span><span id="breadcrumb">实例</span></div><span class="connection" id="connection">正在连接</span></header>
     <main id="main-content" tabindex="-1">
       <div id="login-panel" class="notice" hidden><p id="login-panel-text">登录后进入你的工作空间与算力池。</p><a id="sso-login" class="button primary" href="/login">前往登录</a></div>
       <div id="global-error" class="notice error" role="alert" hidden></div>
       <section class="page-heading"><div><h1 id="page-title">实例</h1><p id="page-subtitle">打开环境，继续工作。</p></div><div class="heading-actions"><button id="limits-open" class="button secondary" hidden disabled>资源配额</button><button id="refresh" class="button secondary"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>刷新</button><button id="create-open" class="button primary" disabled><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>创建实例</button></div></section>
-      <div class="summary-strip" aria-label="资源概览"><span><i class="live-dot"></i><strong id="metric-nodes">—</strong> 在线节点</span><span><strong id="metric-running">—</strong> 运行中 <small id="metric-limit">/ 配额待同步</small></span><span><strong id="metric-cpu">—</strong> <small id="metric-memory"></small></span><span><strong id="metric-storage">—</strong> 数据源</span></div>
+      <div class="summary-strip" aria-label="资源概览"><span><i class="live-dot"></i><strong id="metric-nodes">—</strong> 在线节点</span><span><strong id="metric-running">—</strong> 运行中 <small id="metric-limit">/ 配额待同步</small></span><span><strong id="metric-cpu">—</strong> <small id="metric-memory"></small></span><span id="metric-disk-wrap" hidden><strong id="metric-disk">—</strong> <small>磁盘</small></span><span id="metric-snapshot-wrap" hidden><strong id="metric-snapshots">—</strong> <small>快照</small></span><span><strong id="metric-storage">—</strong> 数据源</span></div>
       <div id="inventory-summary" class="inventory-summary" hidden><span id="inventory-scope" class="tag">当前项目全部实例</span><p id="inventory-counts"></p><span id="inventory-status" role="status"></span></div>
       <section id="view-sandboxes" class="view">
         <div class="list-toolbar"><div class="list-filters"><label class="search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><input id="sandbox-search" type="search" placeholder="搜索名称、ID 或节点…" aria-label="搜索实例名称、ID 或节点"></label><label class="status-filter"><span class="sr-only">按实例状态筛选</span><select id="sandbox-status"><option value="all">全部状态</option><option value="running">运行中</option><option value="stopped">已停止</option><option value="pending">操作中</option><option value="attention">需要关注</option></select></label><button id="filter-clear" class="text-button" hidden>清除筛选</button></div><span id="result-count" class="section-note" role="status"><span id="sandbox-count">—</span> 个实例</span></div>
@@ -39,6 +55,73 @@
       </section>
       <section id="view-nodes" class="view" hidden><div class="section-title"><div><h2>已纳管节点</h2><p class="section-note">将你的 Mac 或 Linux 机器接入当前工作空间作为计算节点。</p></div><button id="node-add-open" class="button primary" hidden disabled><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>添加节点</button></div><div id="node-pending" class="node-pending" hidden><div><strong>有一个节点正在接入</strong><p id="node-pending-note">继续查看连接、确认和安装进度。</p></div><button id="node-pending-open" class="button secondary compact">继续接入</button></div><p class="node-connection-note">在线表示已建立控制连接；运行时与访问检查通过后，才可创建 VM。</p><div id="node-cards" class="node-grid"></div></section>
       <section id="view-operations" class="view" hidden><div class="section-title"><h2>操作记录</h2><span class="section-note">异步操作的真实结果</span></div><div class="panel table-scroll"><table><thead><tr><th>操作 / 实例</th><th>结果</th><th>时间</th><th>详情</th></tr></thead><tbody id="operation-rows"></tbody></table></div></section>
+      <section id="view-members" class="view" hidden>
+        <div class="members-stack">
+          <section class="members-block" aria-labelledby="members-heading">
+            <div class="section-title">
+              <div><h2 id="members-heading">工作空间成员</h2><p class="section-note" id="members-subtitle">查看当前工作空间成员与权限角色。</p></div>
+              <div class="section-actions"><span id="members-count" class="section-note"></span><button id="members-refresh" class="button secondary compact" type="button"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>刷新成员</button></div>
+            </div>
+            <p id="members-error" class="notice error" role="alert" hidden></p>
+            <p id="members-feedback" class="notice" role="status" hidden></p>
+            <div class="panel table-scroll">
+              <table class="members-table">
+                <thead><tr><th>成员</th><th>角色</th><th>加入时间</th><th>操作</th></tr></thead>
+                <tbody id="member-rows"><tr><td colspan="4" class="empty">正在读取成员…</td></tr></tbody>
+              </table>
+            </div>
+          </section>
+          <section id="invites-section" class="members-block" aria-labelledby="invites-heading" hidden>
+            <div class="section-title">
+              <div><h2 id="invites-heading">邀请链接</h2><p class="section-note">生成一次性邀请链接，让成员通过 OAuth 登录后加入当前工作空间。</p></div>
+              <span id="invites-count" class="section-note"></span>
+            </div>
+            <form id="invite-create-form" class="panel invite-creator">
+              <div class="invite-creator-fields">
+                <div><label for="invite-role">受邀角色</label><select id="invite-role"><option value="operator" selected>操作员 (operator)</option><option value="viewer">只读成员 (viewer)</option><option value="owner">所有者 (owner)</option></select></div>
+                <div><label for="invite-ttl">有效期</label><select id="invite-ttl"><option value="86400" selected>24 小时</option><option value="604800">7 天</option></select></div>
+                <div><label for="invite-max-uses">最大使用次数</label><select id="invite-max-uses"><option value="1">1 次</option><option value="5" selected>5 次</option><option value="20">20 次</option></select></div>
+                <button id="invite-create-submit" class="button primary" type="submit"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg>生成邀请链接</button>
+              </div>
+              <p id="invites-error" class="field-error" role="alert" hidden></p>
+            </form>
+            <div id="invite-created-box" class="invite-created-box" role="status" hidden>
+              <div class="invite-created-head">
+                <div><strong>邀请链接已生成</strong><p class="invite-once-warning">链接明文仅展示一次，关闭或离开页面后不可再次查看，请立即复制发送给受邀成员。</p></div>
+                <button id="invite-created-dismiss" class="icon-button" type="button" aria-label="关闭一次性链接提示"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+              </div>
+              <div class="invite-url-bar">
+                <code id="invite-created-url"></code>
+                <button id="invite-created-copy" class="button primary compact" type="button"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg>复制链接</button>
+              </div>
+              <p id="invite-created-meta" class="field-help"></p>
+            </div>
+            <div class="panel table-scroll">
+              <table class="invites-table">
+                <thead><tr><th>角色 / 标识</th><th>使用次数</th><th>过期时间</th><th>创建者</th><th>操作</th></tr></thead>
+                <tbody id="invite-rows"><tr><td colspan="5" class="empty">暂无有效邀请链接。</td></tr></tbody>
+              </table>
+            </div>
+          </section>
+          <section id="members-telemetry-section" class="members-block" aria-labelledby="telemetry-heading" hidden>
+            <div class="section-title">
+              <div><h2 id="telemetry-heading">控制面配额与用量账本</h2><p class="section-note">当前工作空间的权威配额占用与纯计量累计摘要。</p></div>
+              <span id="telemetry-period" class="section-note"></span>
+            </div>
+            <div class="telemetry-grid">
+              <article class="panel telemetry-card" aria-label="控制面资源配额">
+                <div class="telemetry-card-head"><h3>资源配额与实时占用</h3><span class="tag">控制面</span></div>
+                <div id="members-quotas-body" class="quota-meter-grid"></div>
+                <div id="members-user-quotas" class="quota-user-summary" hidden></div>
+              </article>
+              <article class="panel telemetry-card" aria-label="工作空间计量摘要">
+                <div class="telemetry-card-head"><h3>计量摘要</h3><span id="members-metering-scope" class="tag">纯计量记账</span></div>
+                <div id="members-metering-body" class="metering-summary-body"></div>
+              </article>
+            </div>
+          </section>
+        </div>
+      </section>
 
     </main>
   </div>
@@ -111,9 +194,16 @@
     <p id="share-error" class="field-error" role="alert" hidden></p><p id="share-feedback" class="field-help" role="status" hidden></p>
     <div class="dialog-actions"><button id="share-done" class="button secondary" type="button">完成</button></div>
   </dialog>
-  <dialog id="limits-dialog" aria-labelledby="limits-title" aria-describedby="limits-description"><form id="limits-form">
+  <dialog id="limits-dialog" class="limits-dialog" aria-labelledby="limits-title" aria-describedby="limits-description"><form id="limits-form">
     <div class="dialog-heading"><h2 id="limits-title">资源配额</h2><button id="limits-close" class="icon-button" type="button" aria-label="关闭资源配额"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
-    <p id="limits-description" class="dialog-description">设置本控制台新建和启动 VM 的同时运行上限。调整配额不会停止已有实例。</p>
+    <p id="limits-description" class="dialog-description">查看当前工作空间的控制面权威配额与用量，并可调整本控制台桥接运行上限。</p>
+    <section id="limits-control-plane" class="quota-cp-section" hidden>
+      <div class="quota-cp-head"><h3>控制面工作空间配额</h3><span class="tag">权威配额</span></div>
+      <div id="limits-cp-grid" class="quota-meter-grid"></div>
+      <div id="limits-cp-user" class="quota-user-summary" hidden></div>
+      <div id="limits-cp-metering" class="quota-metering-box" hidden></div>
+    </section>
+    <h3 id="limits-bridge-heading" class="quota-subhead" hidden>本控制台桥接运行上限</h3>
     <div class="quota-usage"><span>当前配额占用</span><strong id="limits-allocated">—</strong><p id="limits-usage-note">正在读取…</p></div>
     <label for="limits-mode">运行数量</label><select id="limits-mode" disabled><option value="limited">设置上限</option><option value="unlimited">不限制数量</option></select>
     <div id="limits-number-field"><label for="limits-max">最多同时运行</label><div class="quota-number"><input id="limits-max" type="number" inputmode="numeric" min="1" max="10000" step="1" required disabled aria-describedby="limits-help"><span>台 VM</span></div><p id="limits-help" class="field-help">1–10000 台。创建与启动中的实例也会占用配额。</p></div>
@@ -141,6 +231,33 @@
     <div><label for="create-cpu">CPU 核数（vCPU）</label><input id="create-cpu" type="number" min="1" step="1" value="2" aria-describedby="create-sizing-help" required></div>
     <div><label for="create-ram">内存（MiB）</label><input id="create-ram" type="number" min="512" step="256" value="2048" aria-describedby="create-sizing-help" required></div>
   </div><p id="create-sizing-help" class="field-help"></p><p class="field-help">工作盘 1 GiB。</p><div class="notice">使用所选节点已验证的运行时和匹配架构的镜像。新建实例默认不挂载 JuiceFS。已有挂载可在「存储」中检查。</div><p id="create-error" class="field-error" role="alert" hidden></p><div class="dialog-actions"><button id="create-cancel" type="button" class="button secondary">取消</button><button id="create-submit" type="submit" class="button primary">创建并启动</button></div></form></dialog>
+  <dialog id="team-dialog" class="team-dialog" aria-labelledby="team-dialog-title" aria-describedby="team-dialog-description">
+    <form id="team-form">
+      <div class="dialog-heading"><div><span class="detail-kicker">团队协作</span><h2 id="team-dialog-title">新建团队工作空间</h2></div><button id="team-close" class="icon-button" type="button" aria-label="关闭新建团队工作空间"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+      <p id="team-dialog-description" class="dialog-description">创建独立的团队工作空间，拥有专属计算节点、成员权限与资源配额。</p>
+      <label for="team-name">团队名称</label>
+      <input id="team-name" name="name" required maxlength="80" placeholder="例如 AI Infra" autocomplete="off">
+      <p class="field-help">最多 80 个字符，展示在左上角工作空间切换器与成员列表中。</p>
+      <label for="team-slug">工作空间标识（slug）</label>
+      <input id="team-slug" name="slug" required pattern="[a-z][a-z0-9-]{0,62}" maxlength="63" placeholder="ai-infra" autocomplete="off">
+      <p class="field-help">必须以小写字母开头，仅支持小写字母、数字与连字符（a-z, 0-9, -），最长 63 个字符；已根据名称自动生成，可手动修改。</p>
+      <p id="team-error" class="field-error" role="alert" hidden></p>
+      <div class="dialog-actions"><button id="team-cancel" type="button" class="button secondary">取消</button><button id="team-submit" type="submit" class="button primary">创建并进入</button></div>
+    </form>
+  </dialog>
+  <dialog id="invite-accept-dialog" class="invite-accept-dialog" aria-labelledby="invite-accept-title" aria-describedby="invite-accept-description">
+    <div class="dialog-heading"><div><span class="detail-kicker">工作空间邀请</span><h2 id="invite-accept-title">收到工作空间邀请</h2></div><button id="invite-accept-close" class="icon-button" type="button" aria-label="关闭邀请确认"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+    <p id="invite-accept-description" class="dialog-description">你打开了一个团队工作空间邀请链接。接受后将立即加入该工作空间并切换当前视图。</p>
+    <div class="invite-accept-card">
+      <div><span class="muted">当前登录账号</span><strong id="invite-accept-account">—</strong></div>
+      <div><span class="muted">邀请凭证</span><code id="invite-accept-token-preview">—</code></div>
+    </div>
+    <p id="invite-accept-error" class="field-error" role="alert" hidden></p>
+    <div class="dialog-actions">
+      <button id="invite-accept-dismiss" type="button" class="button secondary">暂不加入</button>
+      <button id="invite-accept-confirm" type="button" class="button primary">接受并切换</button>
+    </div>
+  </dialog>
   <div id="toast" class="toast" role="status" hidden></div>
 </body>
 </html>
