@@ -10,6 +10,7 @@ type SandboxAccess struct {
 }
 
 type Member struct {
+	UserProfile
 	Subject string `json:"subject"`
 	Role    string `json:"role"`
 }

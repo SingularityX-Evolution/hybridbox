@@ -91,7 +91,7 @@ const activeMembershipsSQL = `
  AND (m.project_id<>$1 OR NOT EXISTS (SELECT 1 FROM objects WHERE kind='revoked-member' AND id=m.subject))
 `
 
-const membershipSQL = `SELECT m.org_id,m.project_id,m.subject,m.role,m.added_by,m.added_at` + activeMembershipsSQL + `
+const membershipFilter = activeMembershipsSQL + `
  AND (m.subject=$2 OR $2 IS NULL) AND (m.project_id=$3 OR $3 IS NULL)
  ORDER BY CASE WHEN m.project_id=$1 THEN 0 WHEN o.personal=1 AND o.created_by=m.subject THEN 1 ELSE 2 END,
  m.added_at,m.project_id,m.subject`
@@ -99,13 +99,26 @@ const membershipSQL = `SELECT m.org_id,m.project_id,m.subject,m.role,m.added_by,
 // A lookup always binds at least one dimension. No inactive rows escape
 // through directory listings, dispatch checks, or reauthorization.
 func (d *tenantDirectory) memberships(q querier, subject, project string) ([]protocol.ProjectMember, error) {
+	return d.memberDetails(q, subject, project, nil, false)
+}
+
+// Fetch presentation fields only for identity and member views. Keep the
+// authorization path independent of optional profile data.
+func (d *tenantDirectory) memberDetails(q querier, subject, project string, workspaces *[]protocol.Workspace, profiles bool) ([]protocol.ProjectMember, error) {
 	if d.startErr != nil {
 		return nil, databaseUnavailable()
 	}
 	if subject == "" && project == "" {
 		return nil, tenantDenied()
 	}
-	rows, err := q.Query(membershipSQL, d.s.cfg.Project,
+	columns := "SELECT m.org_id,m.project_id,m.subject,m.role,m.added_by,m.added_at"
+	if workspaces != nil {
+		columns += ",p.slug,p.name,o.name,o.personal"
+	}
+	if profiles {
+		columns += ",(SELECT data FROM objects WHERE kind='user-profile' AND id=m.subject)"
+	}
+	rows, err := q.Query(columns+membershipFilter, d.s.cfg.Project,
 		sql.NullString{String: subject, Valid: subject != ""},
 		sql.NullString{String: project, Valid: project != ""})
 	if err != nil {
@@ -116,13 +129,29 @@ func (d *tenantDirectory) memberships(q querier, subject, project string) ([]pro
 	for rows.Next() {
 		var m protocol.ProjectMember
 		var added int64
-		if err := rows.Scan(&m.OrgID, &m.ProjectID, &m.Subject, &m.Role, &m.AddedBy, &added); err != nil {
+		var workspace protocol.Workspace
+		var raw []byte
+		fields := []any{&m.OrgID, &m.ProjectID, &m.Subject, &m.Role, &m.AddedBy, &added}
+		if workspaces != nil {
+			fields = append(fields, &workspace.Slug, &workspace.Name, &workspace.OrgName, &workspace.Personal)
+		}
+		if profiles {
+			fields = append(fields, &raw)
+		}
+		if err := rows.Scan(fields...); err != nil {
 			return nil, databaseUnavailable()
 		}
 		if (subject != "" && subject != m.Subject) || (project != "" && project != m.ProjectID) {
 			return nil, tenantDenied()
 		}
 		if !validTenantRole(m.Role) || !protocol.ValidID(m.ProjectID) || !protocol.ValidID(m.OrgID) || !validTenantSubject(m.Subject) {
+			return nil, databaseUnavailable()
+		}
+		if workspaces != nil {
+			workspace.ProjectID, workspace.OrgID, workspace.Role = m.ProjectID, m.OrgID, m.Role
+			*workspaces = append(*workspaces, workspace)
+		}
+		if len(raw) > 0 && json.Unmarshal(raw, &m.UserProfile) != nil {
 			return nil, databaseUnavailable()
 		}
 		m.AddedAt = time.UnixMilli(added).UTC()
@@ -149,7 +178,7 @@ func (d *tenantDirectory) ListMembers(q querier, a actor) ([]protocol.Member, er
 	if a.project == "" || a.node != nil {
 		return nil, tenantDenied()
 	}
-	members, err := d.memberships(q, "", a.project)
+	members, err := d.memberDetails(q, "", a.project, nil, true)
 	if err != nil {
 		return nil, err
 	}
@@ -157,7 +186,7 @@ func (d *tenantDirectory) ListMembers(q querier, a actor) ([]protocol.Member, er
 	authorized := false
 	for _, m := range members {
 		authorized = authorized || m.Subject == a.subject && m.Role == a.role
-		out = append(out, protocol.Member{Subject: m.Subject, Role: m.Role})
+		out = append(out, protocol.Member{Subject: m.Subject, Role: m.Role, UserProfile: m.UserProfile})
 	}
 	if !authorized {
 		return nil, tenantDenied()
@@ -217,7 +246,7 @@ func (d *tenantDirectory) members(w http.ResponseWriter, r *http.Request, a acto
 				return tenantMissing()
 			}
 		}
-		m, err := d.memberships(d.s.store.db, subject, a.project)
+		m, err := d.memberDetails(d.s.store.db, subject, a.project, nil, true)
 		if err != nil {
 			return err
 		}
@@ -226,7 +255,10 @@ func (d *tenantDirectory) members(w http.ResponseWriter, r *http.Request, a acto
 	if err := requireOwner(a); err != nil {
 		return err
 	}
-	var req protocol.Member
+	var req struct {
+		Subject string `json:"subject"`
+		Role    string `json:"role"`
+	}
 	switch {
 	case r.Method == "DELETE" || r.Method == "POST" && len(tail) == 1 && tail[0] == "revoke":
 		if r.Method == "DELETE" && len(tail) == 1 {

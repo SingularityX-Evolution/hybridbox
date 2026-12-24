@@ -67,6 +67,7 @@ type Identity struct {
 	Subject string `json:"subject"`
 	Role    string `json:"role"`
 	Project string `json:"project"`
+	OrgID   string `json:"org_id"`
 }
 type transaction struct {
 	binding, verifier, nonce, next string
@@ -75,9 +76,12 @@ type transaction struct {
 type session struct {
 	active          sync.RWMutex
 	id, csrf, token string
-	identity        Identity
-	profile         displayProfile
-	expires         time.Time
+	// Project binding and workspace metadata are protected by Server.mu.
+	identity      Identity
+	workspaces    []protocol.Workspace
+	canCreateTeam bool
+	profile       displayProfile
+	expires       time.Time
 	// Protected by Server.mu. Cancelling a stream never waits for active HTTP requests.
 	terminals map[string]context.CancelFunc
 	// Protected by Server.mu. File reads are serialized per browser session;
@@ -247,9 +251,10 @@ func newServer(ctx context.Context, c Config, oidcClient *http.Client) (*Server,
 		}
 		p.Out.Header.Set("Origin", s.cfg.PublicOrigin)
 		p.Out.Header.Set("X-Sbx-Bridge-Key", s.cfg.BridgeKey)
-		if v, ok := p.In.Context().Value(sessionContextKey{}).(*session); ok {
+		if binding, ok := p.In.Context().Value(sessionContextKey{}).(bridgeBinding); ok {
+			v := binding.session
 			p.Out.Header.Set("Authorization", "Bearer "+v.token)
-			p.Out.Header.Set("X-HBX-Project", v.identity.Project)
+			p.Out.Header.Set("X-HBX-Project", binding.project)
 			p.Out.Header.Set("X-Sbx-Session", v.id)
 			p.Out.Header.Set("X-CSRF-Token", v.csrf)
 			p.Out.Header.Set("X-Sbx-CSRF", v.csrf)
@@ -276,6 +281,10 @@ func newServer(ctx context.Context, c Config, oidcClient *http.Client) (*Server,
 }
 
 type sessionContextKey struct{}
+type bridgeBinding struct {
+	session *session
+	project string
+}
 
 func (s *Server) ListenAddress() string { return s.cfg.Listen }
 func (s *Server) Handler() http.Handler { return http.HandlerFunc(s.serve) }
@@ -460,58 +469,49 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			respond(w, 200, map[string]bool{"ok": true})
 			return
 		}
-		v.active.RLock()
-		defer v.active.RUnlock()
-		s.mu.Lock()
-		current := s.sessions[v.id] == v
-		s.mu.Unlock()
-		if !current {
-			fail(w, 401, "session ended")
-			return
-		}
 		identityStarted := time.Now()
-		identity, e := s.identity(r.Context(), v.token)
+		view, fallback, err := s.refreshSession(r.Context(), v)
 		identityTime := time.Since(identityStarted)
-		if e != nil {
-			if errors.Is(e, errDenied) {
-				v.active.RUnlock()
-				s.remove(v.id)
-				v.active.RLock()
-				cookie(w, sessionCookie, "", -1)
-				fail(w, 401, "project access revoked or session expired")
-			} else {
-				fail(w, 503, "identity verification unavailable")
-			}
+		if err != nil {
+			s.sessionError(w, v, err)
 			return
 		}
-		if identity.Subject != v.identity.Subject || identity.Project != v.identity.Project {
-			v.active.RUnlock()
-			s.remove(v.id)
-			v.active.RLock()
-			fail(w, 401, "identity mismatch")
-			return
-		}
+		identity := view.Identity
 		if r.URL.Path == "/api/session" {
 			if r.Method != "GET" {
 				fail(w, 405, "GET required")
 				return
 			}
-			identity.Name, identity.PreferredUsername = v.profile.name, v.profile.username
-			identity.Email, identity.Picture = v.profile.email, v.profile.picture
-			respond(w, 200, map[string]any{"csrf": v.csrf, "user": identity, "expires_at": v.expires})
+			respond(w, 200, v.payload(view))
+			return
+		}
+		if fallback && r.URL.Path != "/api/session/project" {
+			fail(w, 403, "project no longer available, refresh session")
+			return
+		}
+		if s.workspaceAPI(w, r, v, identity) {
+			return
+		}
+		v.active.RLock()
+		defer v.active.RUnlock()
+		s.mu.Lock()
+		current := s.sessions[v.id] == v && v.identity == identity
+		s.mu.Unlock()
+		if !current {
+			fail(w, 403, "session binding changed")
 			return
 		}
 		if s.privateOnboarding(w, r, v, identity) {
 			return
 		}
-		if s.sharing(w, r, v) {
+		if s.sharing(w, r, v, identity.Project) {
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/sandboxes/") && strings.HasSuffix(r.URL.Path, "/files") {
 			s.files(w, r, v, identity, identityTime)
 			return
 		}
-		s.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), sessionContextKey{}, v)))
+		s.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), sessionContextKey{}, bridgeBinding{v, identity.Project})))
 		return
 	}
 	if r.Method != "GET" && r.Method != "HEAD" {
@@ -557,20 +557,11 @@ func (s *Server) pageSession(w http.ResponseWriter, r *http.Request) (bool, stri
 		}
 		return false, ""
 	}
-	v.active.RLock()
-	s.mu.Lock()
-	current := s.sessions[v.id] == v
-	s.mu.Unlock()
-	if !current {
-		v.active.RUnlock()
-		return false, "expired"
-	}
-	identity, err := s.identity(r.Context(), v.token)
-	v.active.RUnlock()
-	if err != nil && !errors.Is(err, errDenied) {
-		return false, "unavailable"
-	}
-	if err != nil || identity.Subject != v.identity.Subject || identity.Project != v.identity.Project {
+	_, _, err := s.refreshSession(r.Context(), v)
+	if err != nil {
+		if !errors.Is(err, errDenied) {
+			return false, "unavailable"
+		}
 		s.remove(v.id)
 		cookie(w, sessionCookie, "", -1)
 		return false, "denied"
@@ -744,7 +735,7 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		redirectLogin(w, r, tx.next, "failed")
 		return
 	}
-	identity, e := s.identity(r.Context(), raw)
+	identity, e := s.lookupIdentity(r.Context(), raw, "")
 	if e != nil && !errors.Is(e, errDenied) {
 		s.logCallback("identity", callbackErrorClass(e, "unavailable"))
 		redirectLogin(w, r, tx.next, "unavailable")
@@ -763,7 +754,7 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 	if id.Expiry.Before(expires) {
 		expires = id.Expiry
 	}
-	v := &session{id: random(), csrf: random(), token: raw, identity: identity, profile: s.verifiedProfile(id), expires: expires}
+	v := &session{id: random(), csrf: random(), token: raw, identity: identity.Identity, workspaces: identity.Workspaces, canCreateTeam: identity.CanCreateTeam, profile: s.verifiedProfile(id), expires: expires}
 	s.mu.Lock()
 	if len(s.sessions) >= maxSessions {
 		s.mu.Unlock()
@@ -831,31 +822,61 @@ func callbackErrorClass(err error, fallback string) string {
 
 var errDenied = errors.New("identity denied")
 
-func (s *Server) identity(ctx context.Context, token string) (Identity, error) {
-	var identity Identity
-	req, e := http.NewRequestWithContext(ctx, "GET", s.cfg.ControlURL+"/v1/identity", nil)
-	if e != nil {
-		return identity, e
+// Stream callers only need the comparable authority fields.
+func (s *Server) identity(ctx context.Context, token string, requested ...string) (Identity, error) {
+	project := ""
+	if len(requested) > 0 {
+		project = requested[0]
+	}
+	view, err := s.lookupIdentity(ctx, token, project)
+	return view.Identity, err
+}
+
+func (s *Server) lookupIdentity(ctx context.Context, token, project string) (sessionView, error) {
+	var view sessionView
+	req, err := http.NewRequestWithContext(ctx, "GET", s.cfg.ControlURL+"/v1/identity", nil)
+	if err != nil {
+		return view, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	res, e := s.controlClient.Do(req)
-	if e != nil {
-		return identity, e
+	if project != "" {
+		req.Header.Set("X-HBX-Project", project)
+	}
+	res, err := s.controlClient.Do(req)
+	if err != nil {
+		return view, err
 	}
 	defer res.Body.Close()
-	if res.StatusCode == 401 || res.StatusCode == 403 {
-		return identity, errDenied
+	switch res.StatusCode {
+	case 401:
+		return view, errDenied
+	case 403:
+		return view, errProjectDenied
+	case 200:
+	default:
+		return view, errors.New("identity unavailable")
 	}
-	if res.StatusCode != 200 {
-		return identity, errors.New("identity unavailable")
+	var info protocol.IdentityInfo
+	if err = json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&info); err != nil {
+		return view, err
 	}
-	if e = json.NewDecoder(io.LimitReader(res.Body, 8192)).Decode(&identity); e != nil {
-		return identity, e
+	view.Identity = Identity{Subject: info.Subject, Role: info.Role, Project: info.Project, OrgID: info.OrgID}
+	if info.Subject == "" || !protocol.ValidID(info.Project) || (info.OrgID != "" && !protocol.ValidID(info.OrgID)) || (info.Role != "owner" && info.Role != "operator" && info.Role != "viewer") {
+		return view, errDenied
 	}
-	if identity.Subject == "" || !protocol.ValidID(identity.Project) || (identity.Role != "owner" && identity.Role != "operator" && identity.Role != "viewer") {
-		return identity, errDenied
+	if len(info.Projects) > 0 {
+		if _, err = ResolveTenant(TenantContext{Identity: Identity{Subject: info.Subject}}, info, info.Project); err != nil {
+			return view, err
+		}
 	}
-	return Identity{Subject: identity.Subject, Role: identity.Role, Project: identity.Project}, nil
+	if project != "" && project != info.Project {
+		return view, errProjectDenied
+	}
+	view.Workspaces, view.CanCreateTeam = info.Workspaces, info.CanCreateTeam
+	if view.Workspaces == nil {
+		view.Workspaces = []protocol.Workspace{}
+	}
+	return view, nil
 }
 func (s *Server) getSession(r *http.Request) *session {
 	c, e := r.Cookie(sessionCookie)

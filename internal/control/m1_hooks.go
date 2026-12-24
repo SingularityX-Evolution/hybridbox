@@ -54,6 +54,9 @@ var (
 )
 
 func (cfg *Config) configureM1() error {
+	if cfg.MaxOrgsPerUser < 0 {
+		return errors.New("max-orgs-per-user must be non-negative")
+	}
 	switch cfg.RegistrationMode {
 	case "":
 		cfg.RegistrationMode = protocol.RegistrationClosed
@@ -163,7 +166,7 @@ func (noopRelay) RelayAdmissionExtra(querier, string) (bool, bool, error) { retu
 func tenantRoute(path string) bool {
 	root, _, _ := strings.Cut(strings.TrimPrefix(path, "/v1/"), "/")
 	switch root {
-	case "orgs", "projects", "quotas", "register":
+	case "orgs", "projects", "quotas", "register", "workspaces", "invites":
 		return strings.HasPrefix(path, "/v1/")
 	}
 	return false

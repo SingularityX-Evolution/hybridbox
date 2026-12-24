@@ -61,7 +61,10 @@ class UserConsole(Console):
         self.csrf = csrf
         self.lock = manager.resource_lock
         self.closed = False
-        directory = manager.sessions_path / hashlib.sha256(ident.encode()).hexdigest()
+        # An in-flight command from another workspace must never resolve its
+        # config path to credentials for the newly selected project.
+        key = ident + '\0' + user['project']
+        directory = manager.sessions_path / hashlib.sha256(key.encode()).hexdigest()
         directory.mkdir(mode=0o700)
         self.config_path = directory / 'client.json'
         cfg = manager.config
@@ -118,12 +121,15 @@ class UserConsole(Console):
     def validate_terminal(self, original):
         if self.closed or time.time() >= self.expires:
             raise APIError(401, 'session_required', '企业登录已过期')
-        user = self.manager.verify(self.token)
+        user = (self.manager.verify(self.token, self.user['project']) if self.isolated_project
+                else self.manager.verify(self.token))
         if user != self.user:
             raise APIError(403, 'identity_changed', '企业身份权限已变化，请重新登录')
         super().validate_terminal(original)
 
     def shutdown(self):
+        if self.closed:
+            return
         self.closed = True
         super().shutdown()
         self.config_path.unlink(missing_ok=True)
@@ -204,12 +210,19 @@ class SSOConsole:
             raise APIError(401, 'gateway_required', '需要可信企业登录网关')
         return ident
 
-    def verify(self, token):
-        req = urllib.request.Request(self.config['control_url'] + '/v1/identity',
-                                     headers={'Authorization': 'Bearer ' + token})
+    def verify(self, token, project=None):
+        headers = {'Authorization': 'Bearer ' + token}
+        if project is not None:
+            if not PROJECT.fullmatch(project):
+                raise APIError(403, 'identity_denied', '无效的项目标识')
+            headers['X-HBX-Project'] = project
+        req = urllib.request.Request(self.config['control_url'] + '/v1/identity', headers=headers)
         try:
             with self.opener.open(req, timeout=10) as response:
-                user = json.loads(response.read(16385))
+                payload = response.read((1 << 20) + 1)
+                if len(payload) > 1 << 20:
+                    raise ValueError('identity response too large')
+                user = json.loads(payload)
         except urllib.error.HTTPError as error:
             code = error.code
             error.close()
@@ -222,6 +235,7 @@ class SSOConsole:
         if (not isinstance(user, dict) or not isinstance(user.get('subject'), str) or not user['subject']
                 or user.get('role') not in ('owner', 'operator', 'viewer')
                 or not isinstance(user.get('project'), str)
+                or (project is not None and user['project'] != project)
                 or (not PROJECT.fullmatch(user['project']) if self.multi_tenant
                     else user['project'] != self.config['project'])):
             raise APIError(403, 'identity_denied', '当前身份未加入此项目')
@@ -237,10 +251,11 @@ class SSOConsole:
         if not token or len(token) > 16384:
             self.close(ident)
             raise APIError(401, 'session_required', '企业会话无效')
+        with self.lock:
+            self.check_session(ident, token, csrf)
+        project = headers.get('X-HBX-Project')
         try:
-            user = self.verify(token)
-            if headers.get('X-HBX-Project', user['project']) != user['project']:
-                raise APIError(403, 'identity_changed', '项目已变化，请重新登录')
+            user = self.verify(token, project) if project is not None else self.verify(token)
             # exp is read only after control has cryptographically verified this exact token.
             payload = token.split('.')[1]
             claims = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))
@@ -251,23 +266,42 @@ class SSOConsole:
             self.close(ident)
             raise APIError(401, 'session_required', '企业登录已过期') from None
         except APIError as error:
-            if error.status in (401, 403):
+            # A valid token can lose one project while retaining others.
+            project_denied = (self.multi_tenant and error.status == 403
+                              and error.code == 'session_required')
+            if error.status in (401, 403) and not project_denied:
                 self.close(ident)
             raise
         with self.lock:
-            if ident in self.closed_ids:
-                raise APIError(401, 'session_closed', '企业会话已结束，请重新登录')
-            c = self.sessions.get(ident)
+            # Recheck after control I/O, including logout racing verification.
+            c = self.check_session(ident, token, csrf)
+            expires = min(expires, time.time() + self.ttl)
             if c:
-                if c.closed or time.time() >= c.expires or c.user != user or not secrets.compare_digest(c.token, token) or not secrets.compare_digest(c.csrf, csrf):
+                if c.user == user:
+                    return c
+                if (c.user['subject'] != user['subject'] or not self.multi_tenant
+                        or project != user['project']):
                     self.close(ident)
                     raise APIError(401, 'session_changed', '企业会话已变化，请重新登录')
-                return c
-            if len(self.sessions) >= 128:
+                # Retire only the previous project, without tombstoning the
+                # browser or renewing its original session lifetime.
+                expires = min(expires, c.expires)
+                c.shutdown()
+            elif len(self.sessions) >= 128:
                 raise APIError(503, 'session_limit', '登录会话已达到上限')
-            c = UserConsole(self, ident, token, csrf, user, min(expires, time.time() + self.ttl))
+            c = UserConsole(self, ident, token, csrf, user, expires)
             self.sessions[ident] = c
             return c
+
+    def check_session(self, ident, token, csrf):
+        if ident in self.closed_ids:
+            raise APIError(401, 'session_closed', '企业会话已结束，请重新登录')
+        c = self.sessions.get(ident)
+        if c and (c.closed or time.time() >= c.expires or not secrets.compare_digest(c.token, token)
+                  or not secrets.compare_digest(c.csrf, csrf)):
+            self.close(ident)
+            raise APIError(401, 'session_changed', '企业会话已变化，请重新登录')
+        return c
 
     def close(self, ident):
         with self.lock:

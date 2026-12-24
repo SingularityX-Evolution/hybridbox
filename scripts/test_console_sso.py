@@ -119,6 +119,76 @@ class SSOTests(unittest.TestCase):
         self.assertTrue(bob.config_path.exists())
         self.assertFalse(alice.config_path.exists())
 
+    def test_same_browser_switches_projects_without_sharing_files_or_renewing(self):
+        self.use_control_identity()
+        self.app.config['multi_tenant'] = True
+        user = self.users['alice']
+        user['role'] = 'owner'
+        opener = self.app.opener.open
+        projects = []
+
+        def identity(req, timeout):
+            project = req.get_header('X-hbx-project')
+            projects.append(project)
+            user['project'] = project
+            return opener(req, timeout)
+
+        self.app.opener.open = identity
+
+        def switch(project):
+            status, value = self.request(headers={'X-HBX-Project': project})
+            self.assertEqual(status, 200, value)
+            self.assertEqual(value['user']['project'], project)
+            c = self.app.sessions['alice' * 8]
+            self.assertEqual(json.loads(c.config_path.read_text())['project'], project)
+            return c
+
+        first = switch('team-a')
+        first.admin_limits({'max_vms': 7})
+        first.terminals.shutdown = Mock()
+        second = switch('team-b')
+        first.terminals.shutdown.assert_called_once()
+        self.assertTrue(first.closed)
+        self.assertFalse(first.config_path.exists())
+        self.assertNotEqual(first.config_path, second.config_path)
+        self.assertNotEqual(first.state, second.state)
+        self.assertEqual(second.limits()['max_vms'], 2)
+        second.admin_limits({'max_vms': 4})
+        again = switch('team-a')
+        self.assertEqual(again.limits()['max_vms'], 7)
+        self.assertEqual(again.expires, first.expires)
+        self.assertFalse(second.config_path.exists())
+        self.assertEqual(projects, ['team-a', 'team-b', 'team-a'])
+        self.app.close('alice' * 8)
+        self.assertFalse(again.config_path.exists())
+        self.assertEqual(self.request(headers={'X-HBX-Project': 'team-b'})[0], 401)
+
+    def test_revoked_project_does_not_tombstone_browser(self):
+        self.use_control_identity()
+        self.app.config['multi_tenant'] = True
+        self.users['alice']['project'] = 'team-a'
+        self.assertEqual(self.request(headers={'X-HBX-Project': 'team-a'})[0], 200)
+        error = urllib.error.HTTPError('https://control', 403, 'denied', {}, None)
+        with patch.object(self.app.opener, 'open', side_effect=error):
+            self.assertEqual(self.request(headers={'X-HBX-Project': 'team-a'})[0], 403)
+        self.users['alice']['project'] = 'team-b'
+        self.assertEqual(self.request(headers={'X-HBX-Project': 'team-b'})[0], 200)
+        self.app.sessions['alice' * 8].shutdown()
+        self.assertEqual(self.request(headers={'X-HBX-Project': 'team-a'})[0], 401)
+
+    def test_project_change_never_overrides_session_credentials(self):
+        self.use_control_identity()
+        self.app.config['multi_tenant'] = True
+        for i, change in enumerate(({'Authorization': 'Bearer ' + self.tokens['bob']},
+                                    {'X-Sbx-CSRF': 'z' * 40}, {'subject': 'bob'})):
+            session = {'X-Sbx-Session': 'session-' + str(i) * 24}
+            self.users['alice'].update(project='team-a', subject='alice')
+            self.assertEqual(self.request(headers={**session, 'X-HBX-Project': 'team-a'})[0], 200)
+            self.users['alice'].update(project='team-b', subject=change.get('subject', 'alice'))
+            status, _ = self.request(headers={**session, 'X-HBX-Project': 'team-b', **change})
+            self.assertEqual(status, 401)
+            self.assertNotIn(session['X-Sbx-Session'], self.app.sessions)
+
     def test_project_validation_and_single_project_pin(self):
         self.use_control_identity()
         self.users['alice']['project'] = 'prj-alice'
