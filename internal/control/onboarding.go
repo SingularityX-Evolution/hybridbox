@@ -109,16 +109,31 @@ func (s *Server) createEnrollmentSession(w http.ResponseWriter, r *http.Request,
 	if err != nil {
 		return err
 	}
-	active := 0
-	for _, rec := range records {
-		if rec.Session.State != "cancelled" && rec.Enrollment == nil && s.now().Before(rec.Session.ExpiresAt) {
-			active++
-		}
-	}
-	if active >= 32 {
-		return fail(429, "too_many_sessions", "cancel or wait for existing pairing sessions")
+	// Preserve the single-project allowance when self-registration is disabled.
+	selfRegistration := s.cfg.RegistrationMode != protocol.RegistrationClosed
+	projectLimit := 32
+	if selfRegistration {
+		projectLimit = 8
 	}
 	now := s.now()
+	active, projectActive := 0, 0
+	for _, rec := range records {
+		deadline := rec.Session.ExpiresAt
+		// Approved devices may still finish pairing during the recovery window.
+		if selfRegistration && rec.Session.ApprovedAttemptID != "" {
+			deadline = rec.RecoveryUntil
+		}
+		if rec.Session.State == "cancelled" || rec.Enrollment != nil || !now.Before(deadline) {
+			continue
+		}
+		active++
+		if rec.Session.Project == a.project {
+			projectActive++
+		}
+	}
+	if active >= 256 || projectActive >= projectLimit {
+		return fail(429, "too_many_sessions", "cancel or wait for existing pairing sessions")
+	}
 	rec := enrollmentRecord{Session: protocol.EnrollmentSession{ID: protocol.NewID("pair"), Project: a.project, CreatedBy: a.subject, State: "waiting", CreatedAt: now, ExpiresAt: now.Add(time.Duration(req.TTLSeconds) * time.Second), Claims: []protocol.EnrollmentClaimSummary{}, Limits: protocol.DefaultNodeLimits()}, Claims: []enrollmentClaim{}}
 	if err := s.tx(func(tx *storeTx) error {
 		if err := put(tx, enrollmentKind, rec.Session.ID, rec); err != nil {

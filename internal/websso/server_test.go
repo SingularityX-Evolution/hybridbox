@@ -42,7 +42,7 @@ type fixture struct {
 	accessCalls         int
 }
 
-func setup(t *testing.T) *fixture {
+func setup(t *testing.T, avatarOrigins ...string) *fixture {
 	t.Helper()
 	f := &fixture{t: t, tokens: map[string]string{}, revoked: map[string]bool{}}
 	key, e := rsa.GenerateKey(rand.Reader, 2048)
@@ -125,10 +125,12 @@ func setup(t *testing.T) *fixture {
 			return
 		}
 		f.forwarded = r.Header.Clone()
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
 		respond(w, 200, map[string]bool{"ok": true})
 	}))
 	t.Cleanup(bridge.Close)
 	cfg := Config{PublicOrigin: "https://sandbox.example:9443", Issuer: f.issuer.URL, ClientID: "client", ClientSecret: "secret", Upstream: bridge.URL, BridgeKey: strings.Repeat("k", 32), ControlURL: control.URL, ControlCAFile: ca}
+	cfg.AllowedAvatarOrigins = avatarOrigins
 	f.s, e = newServer(context.Background(), cfg, f.issuer.Client())
 	if e != nil {
 		t.Fatal(e)
@@ -585,7 +587,7 @@ func TestExpiredPageSessionReturnsToLoginWithoutAffectingPublicLanding(t *testin
 }
 
 func TestVerifiedProfileSeparateFromLiveAuthority(t *testing.T) {
-	f := setup(t)
+	f := setup(t, "https://images.example.test")
 	f.claims = map[string]any{"name": " \n李" + strings.Repeat("华", 200), "preferred_username": "ali\x00ce", "email": "a\r@example.test", "picture": "https://images.example.test/avatar?a=1", "project": "other", "role": "owner", "subject": "mallory"}
 	cookie, _ := f.login("alice")
 	f.mu.Lock()
@@ -600,7 +602,7 @@ func TestVerifiedProfileSeparateFromLiveAuthority(t *testing.T) {
 	if got.User != want {
 		t.Errorf("session user = %+v", got.User)
 	}
-	for _, picture := range []any{"javascript:alert(1)", "http://example.test", "https://", "https://:443", "https://a@b/", "https://a/\\x", "https://a/\n", "https://a/" + strings.Repeat("p", 503), 123} {
+	for _, picture := range []any{"javascript:alert(1)", "http://example.test", "https://", "https://:443", "https://a@b/", "https://images.example.test/\\x", "https://images.example.test/\n", "https://images.example.test/" + strings.Repeat("p", 503), 123} {
 		f.mu.Lock()
 		f.claims = map[string]any{"picture": picture, "name": "Bob"}
 		f.mu.Unlock()
@@ -618,6 +620,59 @@ func TestVerifiedProfileSeparateFromLiveAuthority(t *testing.T) {
 		f.s.cfg.AuthProviderName = "Example"
 		if w := f.request("GET", path, nil, nil); w.Code != 200 || !strings.Contains(w.Body.String(), "\"provider_name\":\"Example\"") {
 			t.Fatal(w.Body.String())
+		}
+	}
+}
+
+func TestAvatarOriginsAndConsoleCSP(t *testing.T) {
+	const external = "https://images.example.test"
+	const picture = external + "/avatar.jpg"
+	const base = "default-src 'self'; img-src 'self' data:; connect-src 'self' wss://sandbox.example:9443; frame-ancestors 'none'"
+	for _, tc := range []struct {
+		name                    string
+		origins                 []string
+		wantPicture, wantPolicy string
+	}{
+		{"default", nil, "", base},
+		{"configured", []string{external, "https://IMAGES.example.test:443", "https://cdn.example.test:8443"}, picture,
+			"default-src 'self'; img-src 'self' data: https://images.example.test https://cdn.example.test:8443; connect-src 'self' wss://sandbox.example:9443; frame-ancestors 'none'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setup(t, tc.origins...)
+			f.claims = map[string]any{"picture": picture}
+			cookie, _ := f.login("alice")
+			w := f.request("GET", "/api/session", cookie, nil)
+			var got struct{ User Identity }
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.User.Picture != tc.wantPicture {
+				t.Fatalf("unexpected session: %s", w.Body.String())
+			}
+			for path, want := range map[string]string{"/console/": tc.wantPolicy, "/": base} {
+				w = f.request("GET", path, cookie, nil)
+				if policy := w.Header().Get("Content-Security-Policy"); w.Code != 200 || policy != want {
+					t.Fatalf("%s: code %d, CSP %q", path, w.Code, policy)
+				}
+			}
+			same := f.s.cfg.PublicOrigin + "/avatar"
+			if f.s.profilePicture(same) != same {
+				t.Fatal("same-origin avatar rejected")
+			}
+			for _, raw := range []string{external + ".other.test/pic", external + ":444/pic", "https://cdn.example.test/pic", "https://sandbox.example/pic"} {
+				if f.s.profilePicture(raw) != "" {
+					t.Fatalf("accepted unlisted origin in %q", raw)
+				}
+			}
+		})
+	}
+}
+
+func TestRejectInvalidAvatarOrigins(t *testing.T) {
+	f := setup(t)
+	for _, raw := range []string{"", "http://a", "https://*.example.test", "https://a/", "https://a/path", "https://a?", "https://a?q", "https://a#", "https://a#frag", "https://user@a", "https://a:", "https://a:0", "https://a:65536", "https://a;b", "https://a,b", "https://a 'unsafe-inline'"} {
+		cfg := f.s.cfg
+		cfg.AllowedAvatarOrigins = []string{raw}
+		if s, err := newServer(context.Background(), cfg, f.issuer.Client()); err == nil {
+			s.Close()
+			t.Errorf("accepted avatar origin %q", raw)
 		}
 	}
 }

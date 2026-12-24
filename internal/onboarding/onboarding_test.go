@@ -485,6 +485,16 @@ func TestLinuxReleasesMatchHostAndService(t *testing.T) {
 			if !strings.Contains(unit, "--host-helper") || !strings.Contains(unit, "linux-"+arch) || !strings.Contains(unit, "ExecStart=:") || !strings.Contains(unit, "%%i $HOME") || strings.Contains(unit, "lima") || strings.Contains(unit, "launch") {
 				t.Fatal(unit)
 			}
+			for _, path := range []string{state + "\\", state + "\\dir", state + " ", state + "\t", " " + state} {
+				if _, err := serviceUnit(inst, path); err == nil {
+					t.Fatalf("accepted working directory %q", path)
+				}
+				bad := inst
+				bad.Arguments = append(inst.Arguments, path)
+				if _, err := serviceUnit(bad, state); err == nil {
+					t.Fatalf("accepted service argument %q", path)
+				}
+			}
 			inst.Arguments = append(inst.Arguments, "\nExecStart=bad")
 			if _, err := serviceUnit(inst, state); err == nil {
 				t.Fatal("accepted service directive injection")

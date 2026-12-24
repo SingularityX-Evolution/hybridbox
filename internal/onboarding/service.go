@@ -349,12 +349,18 @@ func serviceUnit(inst Installation, state string) ([]byte, error) {
 	if err := validateService(inst, "linux"); err != nil {
 		return nil, err
 	}
-	if !filepath.IsAbs(state) || strings.ContainsAny(state, "\n\r\x00") {
+	if !filepath.IsAbs(state) {
 		return nil, errors.New("invalid Linux service state directory")
+	}
+	// systemd trims surrounding whitespace and joins lines ending in a backslash.
+	for _, value := range append([]string{state, inst.ReleaseDir, inst.ServicePath}, inst.Arguments...) {
+		if strings.ContainsAny(value, "\\\n\r\x00") || strings.TrimSpace(value) != value {
+			return nil, errors.New("invalid Linux service path or argument")
+		}
 	}
 	// ':' disables environment substitution for ExecStart. Escape systemd
 	// specifiers separately, including those inside quoted arguments.
-	escape := strings.NewReplacer("\\", "\\\\", "\"", "\\\"", "%", "%%", "\t", "\\t")
+	escape := strings.NewReplacer("\"", "\\\"", "%", "%%", "\t", "\\t")
 	args := make([]string, len(inst.Arguments))
 	for i, arg := range inst.Arguments {
 		args[i] = "\"" + escape.Replace(arg) + "\""

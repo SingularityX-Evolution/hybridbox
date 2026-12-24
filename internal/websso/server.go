@@ -18,6 +18,8 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,6 +53,9 @@ type Config struct {
 	ControlURL              string `json:"control_url"`
 	ControlCAFile           string `json:"control_ca_file"`
 	SessionTTLSeconds       int    `json:"session_ttl_seconds"`
+
+	// AllowedAvatarOrigins adds HTTPS origins to the console's same-origin avatar policy.
+	AllowedAvatarOrigins []string `json:"allowed_avatar_origins,omitempty"`
 }
 
 type Identity struct {
@@ -155,6 +160,19 @@ func newServer(ctx context.Context, c Config, oidcClient *http.Client) (*Server,
 	if e != nil {
 		return nil, fmt.Errorf("public origin: %w", e)
 	}
+	// Only validated configuration may supply additional CSP source expressions.
+	var avatars []string
+	for _, raw := range c.AllowedAvatarOrigins {
+		u, err := originURL(raw, "https")
+		src := avatarOrigin(u)
+		if err != nil || src == "" || raw != "https://"+u.Host {
+			return nil, errors.New("invalid HTTPS avatar origin")
+		}
+		if src != avatarOrigin(origin) && !slices.Contains(avatars, src) {
+			avatars = append(avatars, src)
+		}
+	}
+	c.AllowedAvatarOrigins = avatars
 	upstream, e := originURL(c.Upstream, "http")
 	if e != nil || !loopback(upstream.Hostname()) {
 		return nil, errors.New("bridge must use an HTTP loopback IP origin")
@@ -238,9 +256,12 @@ func newServer(ctx context.Context, c Config, oidcClient *http.Client) (*Server,
 		}
 	}, ModifyResponse: func(r *http.Response) error {
 		// Safari does not consistently expand HTTPS 'self' to its WSS origin.
-		// Keep every other bridge CSP restriction and allow only our validated host.
 		if policy := r.Header.Get("Content-Security-Policy"); policy != "" {
-			r.Header.Set("Content-Security-Policy", strings.Replace(policy, "connect-src 'self';", "connect-src 'self' wss://"+s.origin.Host+";", 1))
+			policy = strings.Replace(policy, "connect-src 'self';", "connect-src 'self' wss://"+s.origin.Host+";", 1)
+			if len(avatars) > 0 && r.Request != nil && consolePage(r.Request.URL.Path) {
+				policy = strings.Replace(policy, "img-src 'self' data:;", "img-src 'self' data: "+strings.Join(avatars, " ")+";", 1)
+			}
+			r.Header.Set("Content-Security-Policy", policy)
 		}
 		r.Header.Del("Set-Cookie")
 		r.Header.Del("Access-Control-Allow-Origin")
@@ -580,7 +601,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 // terminals and file peers. A malformed optional claim has no effect on login.
 type displayProfile struct{ name, username, email, picture string }
 
-func verifiedProfile(id *oidc.IDToken) displayProfile {
+func (s *Server) verifiedProfile(id *oidc.IDToken) displayProfile {
 	var claims map[string]any
 	if id.Claims(&claims) != nil {
 		return displayProfile{}
@@ -597,22 +618,57 @@ func verifiedProfile(id *oidc.IDToken) displayProfile {
 		return string(runes[:min(128, len(runes))])
 	}
 	picture, _ := claims["picture"].(string)
-	return displayProfile{text("name"), text("preferred_username"), text("email"), profilePicture(picture)}
+	return displayProfile{text("name"), text("preferred_username"), text("email"), s.profilePicture(picture)}
 }
 
-func profilePicture(raw string) string {
+var avatarHostLabel = regexp.MustCompile("^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$")
+
+// Use the same canonical HTTPS origin for matching claims and emitting CSP.
+func avatarOrigin(u *url.URL) string {
+	if u == nil || u.Scheme != "https" || u.User != nil {
+		return ""
+	}
+	host := u.Hostname()
+	if host == "" || len(host) > 253 || strings.HasSuffix(u.Host, ":") {
+		return ""
+	}
+	if strings.HasPrefix(u.Host, "[") {
+		if !strings.Contains(host, ":") || net.ParseIP(host) == nil {
+			return ""
+		}
+		host = "[" + host + "]"
+	} else {
+		for label := range strings.SplitSeq(host, ".") {
+			if !avatarHostLabel.MatchString(label) {
+				return ""
+			}
+		}
+	}
+	origin := "https://" + strings.ToLower(host)
+	if port := u.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return ""
+		}
+		if n != 443 {
+			origin += ":" + strconv.FormatUint(n, 10)
+		}
+	}
+	return origin
+}
+
+func (s *Server) profilePicture(raw string) string {
 	if !strings.HasPrefix(raw, "https://") || utf8.RuneCountInString(raw) > 512 || strings.Contains(raw, "\\") ||
 		strings.IndexFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) }) >= 0 {
 		return ""
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || strings.HasSuffix(u.Host, ":") {
+	if err != nil {
 		return ""
 	}
-	if port := u.Port(); port != "" {
-		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
-			return ""
-		}
+	src := avatarOrigin(u)
+	if src == "" || (src != avatarOrigin(s.origin) && !slices.Contains(s.cfg.AllowedAvatarOrigins, src)) {
+		return ""
 	}
 	return raw
 }
@@ -707,7 +763,7 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 	if id.Expiry.Before(expires) {
 		expires = id.Expiry
 	}
-	v := &session{id: random(), csrf: random(), token: raw, identity: identity, profile: verifiedProfile(id), expires: expires}
+	v := &session{id: random(), csrf: random(), token: raw, identity: identity, profile: s.verifiedProfile(id), expires: expires}
 	s.mu.Lock()
 	if len(s.sessions) >= maxSessions {
 		s.mu.Unlock()

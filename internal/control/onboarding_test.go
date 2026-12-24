@@ -432,6 +432,33 @@ func TestOnboardingSetupCannotMakeReadyAndCatalogRedactsPaths(t *testing.T) {
 	}
 }
 
+func TestClosedEnrollmentLimit(t *testing.T) {
+	f := newFixture(t, "operator")
+	for range 32 {
+		tenantCall(t, f, f.alice, "", "POST", "/v1/enrollment-sessions", protocol.EnrollmentSessionRequest{}, 201)
+	}
+	tenantCall(t, f, f.alice, "", "POST", "/v1/enrollment-sessions", protocol.EnrollmentSessionRequest{}, 429)
+}
+
+func TestEnrollmentLimitIsPerProject(t *testing.T) {
+	f := tenantFixture(t, protocol.RegistrationOpen, protocol.QuotaSpec{})
+	sign := tenantIssuer(t, f)
+	alice, bob := sign("personal-a", "", false), sign("personal-b", "", false)
+	project := func(token string) string {
+		return tenantJSON[protocol.IdentityInfo](t, tenantCall(t, f, token, "", "GET", "/v1/identity", nil, 200)).Project
+	}
+	a, b := project(alice), project(bob)
+	const path = "/v1/enrollment-sessions"
+	var session protocol.EnrollmentSession
+	for range 8 {
+		session = tenantJSON[protocol.EnrollmentSession](t, tenantCall(t, f, alice, a, "POST", path, protocol.EnrollmentSessionRequest{}, 201))
+	}
+	tenantCall(t, f, alice, a, "POST", path, protocol.EnrollmentSessionRequest{}, 429)
+	tenantCall(t, f, bob, b, "POST", path, protocol.EnrollmentSessionRequest{}, 201)
+	tenantCall(t, f, alice, a, "POST", path+"/"+session.ID+"/cancel", struct{}{}, 200)
+	tenantCall(t, f, alice, a, "POST", path, protocol.EnrollmentSessionRequest{}, 201)
+}
+
 // Exercise two Linux claim types on the test host. Transport and mTLS are
 // real loopback connections. No KVM runtime or VM is needed for this probe.
 func TestLinuxPersonalEnrollmentAndProbe(t *testing.T) {
