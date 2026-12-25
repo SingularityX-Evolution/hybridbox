@@ -67,3 +67,91 @@ func TestDaemonKeyPathBareFilename(t *testing.T) {
 		t.Fatalf("key path %q must be absolute and next to client.json", path)
 	}
 }
+
+func TestDaemonKeyPathAcrossLogin(t *testing.T) {
+	t.Chdir(t.TempDir())
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := app{config: defaultConfig, implicitConfig: true}
+	oldDir, newDir := filepath.Join(cwd, ".sbx"), filepath.Join(cwd, ".hbx")
+	const name = "egress-creator.json"
+	check := func(dir string) {
+		t.Helper()
+		got, err := a.daemonKeyPath("creator")
+		if err != nil || got != filepath.Join(dir, name) {
+			t.Fatalf("key path = %q, %v, want key in %q", got, err, dir)
+		}
+	}
+	write := func(dir, file string) {
+		t.Helper()
+		if err := client.EnsurePrivateDir(dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.WritePrivateFile(filepath.Join(dir, file), []byte("{}")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write(oldDir, "client.json")
+	check(oldDir) // First daemon launch with only the legacy login.
+	write(oldDir, name)
+	check(oldDir)
+	if _, err := os.Lstat(newDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("legacy login created the new config directory: %v", err)
+	}
+	write(newDir, "client.json")
+	check(oldDir) // A new login must not rotate the registered peer key.
+	a.implicitConfig = false
+	check(newDir)
+	a.implicitConfig = true
+	write(newDir, name)
+	check(newDir)
+}
+
+func TestDaemonKeyPathNewLogin(t *testing.T) {
+	t.Chdir(t.TempDir())
+	cfg, err := filepath.Abs(defaultConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.EnsurePrivateDir(filepath.Dir(cfg)); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.WritePrivateFile(cfg, []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	a := app{config: defaultConfig, implicitConfig: true}
+	path, err := a.daemonKeyPath("creator")
+	if err != nil || path != filepath.Join(filepath.Dir(cfg), "egress-creator.json") {
+		t.Fatalf("new key path = %q, %v", path, err)
+	}
+	if err := client.CreatePrivateFile(path, []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(".sbx"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("new login touched the legacy directory: %v", err)
+	}
+}
+
+func TestDaemonKeyPathIgnoresLegacySymlink(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.Mkdir(".sbx", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("target", []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("..", "target"), filepath.Join(".sbx", "egress-creator.json")); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skip(err)
+		}
+		t.Fatal(err)
+	}
+	a := app{config: defaultConfig, implicitConfig: true}
+	path, err := a.daemonKeyPath("creator")
+	if err != nil || filepath.Base(filepath.Dir(path)) != ".hbx" {
+		t.Fatalf("legacy symlink selected: %q, %v", path, err)
+	}
+}

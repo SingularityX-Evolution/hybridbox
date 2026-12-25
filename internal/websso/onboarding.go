@@ -32,7 +32,12 @@ type onboardingFiles struct {
 	targets          map[string][]byte
 	manifests        map[string][]byte
 	directory        string
-	files            map[string]int64
+	files            map[string]downloadSpec
+}
+
+type downloadSpec struct {
+	size   int64
+	sha256 string // Verified manifest digest. The installer has only a size limit.
 }
 
 func privateRegularRead(path string, limit int64) ([]byte, error) {
@@ -131,7 +136,12 @@ func loadOnboarding(c Config) (*onboardingFiles, error) {
 			return nil, errors.New("incomplete supported targets")
 		}
 	}
-	out := &onboardingFiles{directory: dir, files: map[string]int64{"install.sh": 1 << 20}, targets: map[string][]byte{}, manifests: map[string][]byte{}}
+	out := &onboardingFiles{
+		directory: dir,
+		files:     map[string]downloadSpec{"install.sh": {size: 1 << 20}},
+		targets:   map[string][]byte{},
+		manifests: map[string][]byte{},
+	}
 	for k, v := range all {
 		release := primary
 		if k != target {
@@ -197,7 +207,7 @@ func (out *onboardingFiles) registerDownloads(origin string, release onboarding.
 		if _, exists := out.files[name]; exists {
 			return errors.New("duplicate onboarding download")
 		}
-		out.files[name] = artifact.Size
+		out.files[name] = downloadSpec{size: artifact.Size, sha256: artifact.SHA256}
 	}
 	return nil
 }
@@ -271,14 +281,14 @@ func (s *Server) publicOnboarding(w http.ResponseWriter, r *http.Request) bool {
 
 func (s *Server) serveOnboardingDownload(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(r.URL.Path, "/downloads/")
-	limit, ok := s.onboarding.files[name]
+	spec, ok := s.onboarding.files[name]
 	if !ok || !downloadName(name) {
 		fail(w, 404, "release artifact not found")
 		return
 	}
 	path := filepath.Join(s.onboarding.directory, name)
 	st, err := os.Lstat(path)
-	if err != nil || !st.Mode().IsRegular() || st.Size() > limit || (name != "install.sh" && st.Size() != limit) {
+	if err != nil || !st.Mode().IsRegular() || st.Size() > spec.size || (name != "install.sh" && st.Size() != spec.size) {
 		fail(w, 503, "release artifact is not available")
 		return
 	}
@@ -305,6 +315,9 @@ func (s *Server) serveOnboardingDownload(w http.ResponseWriter, r *http.Request)
 	if err := stream.refresh(); err != nil {
 		fail(w, 503, "download stream unavailable")
 		return
+	}
+	if spec.sha256 != "" {
+		w.Header().Set("ETag", `"`+spec.sha256+`"`)
 	}
 	http.ServeContent(stream, r, name, st.ModTime(), f)
 }

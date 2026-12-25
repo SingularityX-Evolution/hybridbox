@@ -67,6 +67,12 @@ func TestOnboardingPublicDownloadsAreClosedAndVerified(t *testing.T) {
 		if w.Code != 200 || w.Body.Len() == 0 {
 			t.Fatalf("%s: %d %s", path, w.Code, w.Body.String())
 		}
+		if path == "/downloads/hbx-darwin-arm64" && w.Header().Get("ETag") != fmt.Sprintf(`"%x"`, sha256.Sum256(w.Body.Bytes())) {
+			t.Fatal("missing signed artifact ETag")
+		}
+		if path == "/downloads/install.sh" && w.Header().Get("ETag") != "" {
+			t.Fatal("unexpected installer ETag")
+		}
 	}
 	for _, path := range []string{"/downloads/private-key.pem", "/downloads/bootstrap.json", "/downloads/../private-key.pem", "/downloads/%2e%2e/private-key.pem", "/downloads/install.sh?path=private-key.pem", "/api/node-onboarding/identity"} {
 		w := onboardingRequest(f.s, "GET", path, "", nil, "")
@@ -411,11 +417,11 @@ func downloadServer(t *testing.T, body []byte, idle, absolute time.Duration) (*h
 	if err := os.WriteFile(filepath.Join(dir, "image"), body, 0600); err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{onboarding: &onboardingFiles{directory: dir, files: map[string]int64{"image": int64(len(body))}, writeIdleTimeout: idle}}
+	image := downloadSpec{size: int64(len(body)), sha256: fmt.Sprintf("%x", sha256.Sum256(body))}
+	s := &Server{onboarding: &onboardingFiles{directory: dir, files: map[string]downloadSpec{"image": image}, writeIdleTimeout: idle}}
 	done := make(chan time.Duration, 4)
 	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		w.Header().Set("ETag", `"fixture"`)
 		s.serveOnboardingDownload(w, r)
 		done <- time.Since(start)
 	}))
@@ -463,10 +469,14 @@ func TestDownloadProgressOutlivesServerWriteTimeout(t *testing.T) {
 func TestDownloadRangeAndValidators(t *testing.T) {
 	body := bytes.Repeat([]byte("abcdef"), 100)
 	ts, _ := downloadServer(t, body, downloadWriteIdleTimeout, 120*time.Millisecond)
-	for _, tc := range []struct{ offset, status int }{{100, 206}, {600, 416}} {
+	etag := fmt.Sprintf(`"%x"`, sha256.Sum256(body))
+	for _, tc := range []struct {
+		offset, status int
+		ifRange        string
+	}{{100, 206, etag}, {600, 416, etag}, {100, 200, `"stale"`}} {
 		req, _ := http.NewRequest("GET", ts.URL+"/downloads/image", nil)
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", tc.offset))
-		req.Header.Set("If-Range", `"fixture"`)
+		req.Header.Set("If-Range", tc.ifRange)
 		resp, err := ts.Client().Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -476,7 +486,10 @@ func TestDownloadRangeAndValidators(t *testing.T) {
 		if err != nil || resp.StatusCode != tc.status {
 			t.Fatalf("%v %v", resp.Status, err)
 		}
-		if tc.status == 206 && (!bytes.Equal(data, body[100:]) || resp.ContentLength != 500 || resp.Header.Get("Content-Range") != "bytes 100-599/600" || resp.Header.Get("ETag") != `"fixture"`) {
+		if tc.status == 200 && (!bytes.Equal(data, body) || resp.Header.Get("ETag") != etag || resp.Header.Get("Content-Range") != "") {
+			t.Fatalf("stale If-Range did not return a full response: %v", resp.Header)
+		}
+		if tc.status == 206 && (!bytes.Equal(data, body[100:]) || resp.ContentLength != 500 || resp.Header.Get("Content-Range") != "bytes 100-599/600" || resp.Header.Get("ETag") != etag) {
 			t.Fatalf("incorrect partial response: %v", resp.Header)
 		}
 		if tc.status == 416 && resp.Header.Get("Content-Range") != "bytes */600" {

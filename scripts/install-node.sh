@@ -101,7 +101,9 @@ while :; do
     if [ -f "$hbx_temporary/hbx" ]; then
         hbx_actual_size=$(wc -c < "$hbx_temporary/hbx" | tr -d ' ')
     fi
-    if [ "$hbx_actual_size" = "$hbx_size" ]; then
+    if [ "$hbx_actual_size" -gt "$hbx_size" ]; then
+        rm -f "$hbx_temporary/hbx"
+    elif [ "$hbx_actual_size" = "$hbx_size" ]; then
         if [ "$(sha256 "$hbx_temporary/hbx")" = "$hbx_sha256" ]; then
             break
         fi

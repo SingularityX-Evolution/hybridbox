@@ -238,6 +238,12 @@ case "$(basename "$src")" in
             tr h x < "$src" > "$2"
             exit 0
         fi
+        if [ -f "$FIXTURES/oversize" ]; then
+            rm "$FIXTURES/oversize"
+            cp "$src" "$2"
+            echo extra >> "$2"
+            exit 0
+        fi
         if [ -s "$2" ]; then
             [ "$(wc -c < "$2" | tr -d ' ')" = 10 ] || exit 33
             tail -c +11 "$src" >> "$2"
@@ -292,6 +298,10 @@ cp "$src" "$2"
         self.assertEqual(recovered.returncode, 0, recovered.stderr)
         self.assertIn('CLI SHA256 mismatch', recovered.stderr)
         self.assertIn('--state ' + str(self.root / '.hbx-node'), called.read_text())
+        (self.root / 'oversize').touch()
+        recovered = run('Linux', 'arm64')
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertEqual(recovered.stderr.count('CLI download interrupted'), 1, recovered.stderr)
         for os_name, machine, target in [('Darwin', 'arm64', 'darwin/arm64'), ('Linux', 'x86_64', 'linux/amd64'),
                                          ('Linux', 'aarch64', 'linux/arm64'), ('Linux', 'arm64', 'linux/arm64')]:
             result = run(os_name, machine, '--pair' if os_name == 'Darwin' else '--token')

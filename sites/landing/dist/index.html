@@ -796,6 +796,7 @@
             <pre class="commands" data-for="host" hidden><code>hbx control serve \
   --state ./control \
   --issuer "${ISSUER:?}" \
+  --client-id hybridbox-cli \
   --project "${PROJECT:?}" \
   --members-file ./members.json \
   --database-config ./pg.json \
@@ -936,6 +937,7 @@ hbx create demo-mac --node "$MAC_NODE" \
             <pre><code>hbx control serve --state /var/lib/hybridbox/control \
   --listen 127.0.0.1:8443 \
   --issuer "${ISSUER:?}" --project "${PROJECT:?}" \
+  --client-id hybridbox-cli \
   --members-file /etc/hybridbox/members.json \
   --database-config /etc/hybridbox/postgres.json \
   --snapshot-store-local-dir /var/lib/hybridbox/snapshots \
