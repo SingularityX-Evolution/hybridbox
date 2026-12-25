@@ -233,9 +233,9 @@ class HTTPTest(HTTPFixture):
         headers, body = self.login()
         self.assertIn('HttpOnly', headers['Set-Cookie'])
         self.assertIn('SameSite=Strict', headers['Set-Cookie'])
-        self.assertEqual(body, {'csrf': self.app.csrf})
+        self.assertEqual(body, {'csrf': self.app.csrf, 'preview_enabled': False})
         self.assertEqual(self.request()[0], 200)
-        self.assertEqual(self.request(path='/api/session')[2], {'csrf': self.app.csrf})
+        self.assertEqual(self.request(path='/api/session')[2], {'csrf': self.app.csrf, 'preview_enabled': False})
 
     def test_bootstrap_is_single_use(self):
         self.login()
@@ -449,6 +449,26 @@ class ServiceTest(ServiceFixture):
         self.assertNotIn('address', result['nodes'][0])
         self.assertNotIn('peer_key', result['nodes'][0])
         self.assertNotIn('secret_ref', result['storage'][0])
+
+    def test_snapshot_listening_ports_only_when_running_ready_with_use_access(self):
+        ports = [{'port': 3000, 'address': '127.0.0.1', 'process': 'node'},
+                 {'port': 5173, 'address': '0.0.0.0', 'process': 'vite'}]
+        self.lab.catalog[0].update(observed='running', readiness='ready',
+                                   access={'view': True, 'use': True}, listening_ports=ports)
+        self.lab.data['sandboxes'].extend(['sbx-stopped', 'sbx-viewonly', 'sbx-revoked'])
+        self.lab.catalog.extend([
+            {'id': 'sbx-stopped', 'observed': 'stopped', 'readiness': 'notready',
+             'access': {'view': True, 'use': True}, 'listening_ports': ports},
+            {'id': 'sbx-viewonly', 'observed': 'running', 'readiness': 'ready',
+             'access': {'view': True, 'use': False}, 'listening_ports': ports},
+            {'id': 'sbx-revoked', 'observed': 'running', 'readiness': 'ready', 'access_revoked': True,
+             'access': {'view': True, 'use': True}, 'listening_ports': ports},
+        ])
+        by_id = {s['id']: s['listening_ports'] for s in self.app.snapshot()['sandboxes']}
+        self.assertEqual(by_id['sbx-owned'], ports)
+        self.assertEqual(by_id['sbx-stopped'], [])
+        self.assertEqual(by_id['sbx-viewonly'], [])
+        self.assertEqual(by_id['sbx-revoked'], [])
 
     def test_snapshot_reconciles_completed_creation_before_filtering_catalog(self):
         self.lab.data['create_intents'] = [{'idempotency_key': 'request-new'}]

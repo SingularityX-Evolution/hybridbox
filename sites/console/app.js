@@ -1,7 +1,7 @@
 'use strict';
 
 const $ = (id) => document.getElementById(id);
-const app = {authEpoch: 0, authMode: 'local-demo', user: null, csrf: '', workspaces: [], hasWorkspacesFeature: false, canCreateTeam: false, workspaceMenuOpen: false, workspaceSwitching: false, workspaceTransitioning: false, workspaceTransitionSeq: 0, reconcilingSession: false, syncingIdentity: false, selfMutationInFlight: 0, identitySyncRequiredVersion: 0, bindingDriftSeq: 0, identityPendingSync: false, identityPendingSyncError: '', identityPendingRemoved: false, identityPendingOldProject: '', identityPendingPriorWorkspaces: [], teamSubmitting: false, quotas: null, metering: null, quotasStatus: 'idle', meteringStatus: 'idle', quotasError: '', meteringError: '', quotasStale: false, meteringStale: false, quotasUpdatedAt: null, meteringUpdatedAt: null, telemetryEnabled: false, telemetryRequest: 0, telemetryInFlight: {quotas: null, metering: null}, quotasUnsupported: false, meteringUnsupported: false, data: null, selected: null, tab: 'overview', view: 'sandboxes', loading: false, refreshSeq: 0, lastUpdated: null, authorized: false, connected: false, createSubmitting: false, busy: new Set(), mounts: new Map(), files: new Map(), fileBusy: new Map(), fileAbort: new Map(), createRequest: null, sandboxSignature: null, terminal: null, listWidth: 344, preferredListWidth: 344, listCollapsed: false, sidecarWidth: 380, preferredSidecarWidth: 380, sidecarCollapsed: false, fitFrame: 0, fileSelection: null, fileSignature: null, fileRequest: 0, limitsRequest: 0, limitsLoading: false, limitsSubmitting: false, limitsRevision: 0, grouping: 'status', cpQuotasGridSig: null, cpMeteringSig: null, membersQuotasGridSig: null, membersMeteringSig: null, invitesSignature: null};
+const app = {authEpoch: 0, authMode: 'local-demo', user: null, csrf: '', previewEnabled: false, previewBaseDomain: '', workspaces: [], hasWorkspacesFeature: false, canCreateTeam: false, workspaceMenuOpen: false, workspaceSwitching: false, workspaceTransitioning: false, workspaceTransitionSeq: 0, reconcilingSession: false, syncingIdentity: false, selfMutationInFlight: 0, identitySyncRequiredVersion: 0, bindingDriftSeq: 0, identityPendingSync: false, identityPendingSyncError: '', identityPendingRemoved: false, identityPendingOldProject: '', identityPendingPriorWorkspaces: [], teamSubmitting: false, quotas: null, metering: null, quotasStatus: 'idle', meteringStatus: 'idle', quotasError: '', meteringError: '', quotasStale: false, meteringStale: false, quotasUpdatedAt: null, meteringUpdatedAt: null, telemetryEnabled: false, telemetryRequest: 0, telemetryInFlight: {quotas: null, metering: null}, quotasUnsupported: false, meteringUnsupported: false, data: null, selected: null, tab: 'overview', view: 'sandboxes', loading: false, refreshSeq: 0, lastUpdated: null, authorized: false, connected: false, createSubmitting: false, busy: new Set(), mounts: new Map(), files: new Map(), fileBusy: new Map(), fileAbort: new Map(), createRequest: null, sandboxSignature: null, portsSignature: null, centerMenuOpen: false, terminal: null, listWidth: 344, preferredListWidth: 344, listCollapsed: false, sidecarWidth: 380, preferredSidecarWidth: 380, sidecarCollapsed: false, fitFrame: 0, fileSelection: null, fileSignature: null, fileRequest: 0, limitsRequest: 0, limitsLoading: false, limitsSubmitting: false, limitsRevision: 0, grouping: 'status', cpQuotasGridSig: null, cpMeteringSig: null, membersQuotasGridSig: null, membersMeteringSig: null, invitesSignature: null};
 const roleLabels = {owner: t('role.owner'), operator: t('role.operator'), viewer: t('role.viewer')};
 const teamDialog = {slugEdited: false};
 const membersState = {loading: false, loaded: false, unsupported: false, busy: new Set(), items: [], error: '', feedback: '', confirmRemove: null, request: 0};
@@ -506,20 +506,604 @@ async function copyText(value, label) {
   try { await navigator.clipboard.writeText(value); toast(t('toast.copied', {what: label})); }
   catch { toast(t('toast.copyBlocked')); }
 }
+const RESERVED_PREVIEW_PORTS = new Set([22, 53, 3128, 9222]);
+function validatePreviewPort(raw) {
+  const value = String(raw ?? '').trim();
+  if (!/^[1-9][0-9]{0,4}$/.test(value)) return {error: t('preview.error.invalidPort')};
+  const port = Number(value);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return {error: t('preview.error.invalidPort')};
+  if (RESERVED_PREVIEW_PORTS.has(port)) return {error: t('preview.error.reserved', {port})};
+  return {port};
+}
+function normalizePreviewPath(raw) {
+  const trimmed = String(raw ?? '').trim();
+  const path = !trimmed ? '/' : trimmed.startsWith('/') ? trimmed : '/' + trimmed;
+  if (path.length > 2048 || path.startsWith('//') || path.startsWith('/\\') || path.includes('\\') || /[\s\u0000-\u001f\u007f]/.test(path)) {
+    return {error: t('preview.error.invalidPath')};
+  }
+  return {path};
+}
+function safePreviewURL(raw) {
+  if (typeof raw !== 'string' || !raw) return '';
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+    return parsed.href;
+  } catch { return ''; }
+}
+function parseWorkRoute(raw) {
+  if (typeof raw !== 'string' || !raw) return null;
+  const match = /^preview:([1-9][0-9]{0,4})$/.exec(raw.trim());
+  if (!match) return null;
+  const checked = validatePreviewPort(match[1]);
+  return checked.port ? {kind: 'preview', port: checked.port} : null;
+}
+function sandboxPorts(sandbox) {
+  if (!sandbox || !isReady(sandbox) || !canAccess(sandbox, 'use') || !Array.isArray(sandbox.listening_ports)) return [];
+  const seen = new Set(), out = [];
+  for (const item of sandbox.listening_ports) {
+    const port = Number(item?.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || RESERVED_PREVIEW_PORTS.has(port) || seen.has(port)) continue;
+    seen.add(port);
+    out.push({port, address: typeof item.address === 'string' ? item.address : '127.0.0.1', process: typeof item.process === 'string' ? item.process : ''});
+  }
+  return out.sort((a, b) => a.port - b.port);
+}
+function portForwardCommand(sandbox, port) {
+  const name = sandbox?.name || sandbox?.id || 'sandbox';
+  return `hbx port-forward ${name} ${port}:${port}`;
+}
+function detachNode(node, parent) {
+  if (!node) return;
+  if (typeof node.remove === 'function') { node.remove(); return; }
+  if (parent && Array.isArray(parent.children)) parent.children = parent.children.filter(child => child !== node);
+}
+const hbxWorkbench = (() => {
+  const kinds = new Map();
+  const tabs = new Map();
+  let active = 'terminal';
+  let sandboxId = null;
+  let sandboxIdentity = '';
+
+  function syncTabBarSelection() {
+    const termTab = $('center-tab-terminal');
+    const isTerminal = active === 'terminal';
+    if (termTab) {
+      termTab.setAttribute('aria-selected', String(isTerminal));
+      termTab.tabIndex = isTerminal ? 0 : -1;
+    }
+    for (const [id, entry] of tabs) {
+      const selected = id === active;
+      entry.tabButton.setAttribute('aria-selected', String(selected));
+      entry.tabButton.tabIndex = selected ? 0 : -1;
+      entry.tabGroup.classList.toggle('active', selected);
+      entry.panel.hidden = !selected;
+    }
+    $('terminal-pane').hidden = !isTerminal;
+    $('center-dynamic-panels').hidden = isTerminal;
+    $('terminal-bar-tools').hidden = !isTerminal;
+    $('terminal-message').hidden = !isTerminal;
+    $('terminal-exit-hint').hidden = !isTerminal;
+    $('preview-footer-message').hidden = isTerminal;
+  }
+
+  function setFooterMessage(message) {
+    text('preview-footer-message', message || '');
+  }
+
+  function registerTabKind(kind, definition) {
+    if (!kind || !definition || typeof definition.create !== 'function') return;
+    kinds.set(kind, definition);
+  }
+
+  function openTab(kind, params = {}, {activate = true, sync = true} = {}) {
+    const def = kinds.get(kind);
+    if (!def) return null;
+    const id = typeof def.key === 'function' ? def.key(params) : `${kind}:${Date.now()}`;
+    const existing = tabs.get(id);
+    if (existing) {
+      if (typeof def.onReopen === 'function') def.onReopen(existing, params, apiContext);
+      if (activate) activateTab(id, {sync});
+      return existing;
+    }
+    const panelId = 'center-panel-' + id.replace(/[^a-zA-Z0-9_-]/g, '-');
+    const tabIdAttr = 'center-tab-' + id.replace(/[^a-zA-Z0-9_-]/g, '-');
+    const tabGroup = el('div', 'center-tab-group');
+    tabGroup.dataset.workGroup = id;
+    const tabButton = el('button', 'center-tab');
+    tabButton.type = 'button';
+    tabButton.id = tabIdAttr;
+    tabButton.setAttribute('role', 'tab');
+    tabButton.setAttribute('aria-selected', 'false');
+    tabButton.setAttribute('aria-controls', panelId);
+    tabButton.tabIndex = -1;
+    tabButton.dataset.workTab = id;
+    const iconName = typeof def.icon === 'function' ? def.icon(params) : 'globe';
+    const labelText = typeof def.label === 'function' ? def.label(params) : id;
+    tabButton.append(icon(iconName), el('span', '', labelText));
+    tabButton.addEventListener('click', () => activateTab(id));
+
+    const closeBtn = el('button', 'center-tab-close');
+    closeBtn.type = 'button';
+    closeBtn.append(icon('close'));
+    const closeLabel = typeof def.closeLabel === 'function' ? def.closeLabel(params) : t('common.close');
+    attr(closeBtn, 'aria-label', closeLabel);
+    attr(closeBtn, 'title', closeLabel);
+    closeBtn.addEventListener('click', event => { event.stopPropagation?.(); closeTab(id); });
+    tabGroup.append(tabButton, closeBtn);
+
+    const panel = el('section', 'center-panel');
+    panel.id = panelId;
+    panel.hidden = true;
+    panel.setAttribute('role', 'tabpanel');
+    panel.setAttribute('aria-labelledby', tabIdAttr);
+
+    const entry = {id, kind, params, def, tabGroup, tabButton, closeBtn, panel, disposed: false};
+    tabs.set(id, entry);
+    $('center-tabs').append(tabGroup);
+    $('center-dynamic-panels').append(panel);
+    def.create(entry, apiContext);
+    if (activate) activateTab(id, {sync});
+    else syncTabBarSelection();
+    return entry;
+  }
+
+  function activateTab(id, {sync = true, focus = false} = {}) {
+    const nextId = id === 'terminal' || tabs.has(id) ? id : 'terminal';
+    const prevId = active;
+    if (prevId !== nextId && prevId !== 'terminal') {
+      const prevEntry = tabs.get(prevId);
+      prevEntry?.def.onDeactivate?.(prevEntry, apiContext);
+    }
+    active = nextId;
+    syncTabBarSelection();
+    if (nextId === 'terminal') {
+      scheduleFitTerminal();
+      if (focus && app.terminal && !app.terminal.closed && app.terminal.ready) app.terminal.term.focus();
+    } else {
+      const entry = tabs.get(nextId);
+      entry?.def.onActivate?.(entry, apiContext);
+    }
+    if (sync) syncRoute();
+    return active;
+  }
+
+  function closeTab(id, {sync = true} = {}) {
+    if (id === 'terminal') return false;
+    const entry = tabs.get(id);
+    if (!entry) return false;
+    const order = ['terminal', ...tabs.keys()];
+    const idx = order.indexOf(id);
+    entry.disposed = true;
+    try { entry.def.onDispose?.(entry, apiContext); } catch { /* Best-effort cleanup. */ }
+    tabs.delete(id);
+    detachNode(entry.tabGroup, $('center-tabs'));
+    detachNode(entry.panel, $('center-dynamic-panels'));
+    if (active === id) {
+      const fallback = order[idx + 1] && tabs.has(order[idx + 1]) ? order[idx + 1] : order[Math.max(0, idx - 1)] || 'terminal';
+      activateTab(fallback, {sync});
+    } else {
+      syncTabBarSelection();
+      if (sync) syncRoute();
+    }
+    return true;
+  }
+
+  function clearAll({sync = false} = {}) {
+    for (const entry of [...tabs.values()]) {
+      entry.disposed = true;
+      try { entry.def.onDispose?.(entry, apiContext); } catch { /* Best-effort cleanup. */ }
+      detachNode(entry.tabGroup, $('center-tabs'));
+      detachNode(entry.panel, $('center-dynamic-panels'));
+    }
+    tabs.clear();
+    sandboxId = null;
+    sandboxIdentity = '';
+    active = 'terminal';
+    setFooterMessage('');
+    syncTabBarSelection();
+    if (sync) syncRoute();
+  }
+
+  function resetForSandbox(nextSandboxId, nextIdentity) {
+    clearAll({sync: false});
+    sandboxId = nextSandboxId || null;
+    sandboxIdentity = nextIdentity || '';
+  }
+
+  function onSandboxUpdate(sandbox) {
+    for (const entry of [...tabs.values()]) {
+      entry.def.onSandboxUpdate?.(entry, sandbox, apiContext);
+    }
+  }
+
+  function routeWorkValue() {
+    if (active === 'terminal') return '';
+    const entry = tabs.get(active);
+    return entry?.def.routeValue ? entry.def.routeValue(entry) : '';
+  }
+
+  const apiContext = {
+    getSandbox: () => current(),
+    setFooterMessage,
+    isActive: id => active === id,
+  };
+
+  return {
+    registerTabKind,
+    openTab,
+    activateTab,
+    closeTab,
+    clearAll,
+    resetForSandbox,
+    onSandboxUpdate,
+    routeWorkValue,
+    activeTab: () => active,
+    listTabs: () => [...tabs.values()].map(e => ({id: e.id, kind: e.kind, port: e.port, path: e.path})),
+    get sandboxId() { return sandboxId; },
+    set sandboxId(v) { sandboxId = v; },
+    get sandboxIdentity() { return sandboxIdentity; },
+    set sandboxIdentity(v) { sandboxIdentity = v; },
+  };
+})();
+if (typeof window !== 'undefined') window.hbxWorkbench = hbxWorkbench;
+
+function renderPreviewState(tab, mode, detail = '') {
+  const sandbox = current();
+  tab.mode = mode;
+  if (tab.frame) {
+    tab.frame.hidden = true;
+    tab.frame.src = 'about:blank';
+  }
+  const box = tab.stateBox;
+  box.replaceChildren();
+  box.hidden = false;
+  if (mode === 'loading') {
+    box.append(el('div', 'preview-skeleton'), el('h3', '', t('preview.loading')), el('p', '', t('preview.loadingOrigin', {port: tab.port})));
+    return;
+  }
+  if (mode === 'notConfigured') {
+    const cmdText = portForwardCommand(sandbox, tab.port);
+    const cmdBox = el('div', 'command');
+    const pre = el('pre');
+    pre.append(el('code', '', cmdText));
+    const copyBtn = el('button', 'icon-button');
+    copyBtn.type = 'button';
+    copyBtn.append(icon('copy'));
+    attr(copyBtn, 'aria-label', t('preview.copyCli'));
+    attr(copyBtn, 'title', t('preview.copyCli'));
+    copyBtn.addEventListener('click', () => void copyText(cmdText, t('preview.cliCopiedLabel')));
+    cmdBox.append(pre, copyBtn);
+    box.append(el('h3', '', t('preview.notConfiguredTitle')), el('p', '', t('preview.notConfiguredNote')), cmdBox);
+    return;
+  }
+  if (mode === 'stopped') {
+    box.append(el('h3', '', t('preview.stoppedTitle')), el('p', '', t('preview.stoppedNote')));
+    return;
+  }
+  if (mode === 'notReady') {
+    box.append(el('h3', '', t('preview.notReadyTitle')), el('p', '', t('preview.notReadyNote')));
+    return;
+  }
+  if (mode === 'needUse') {
+    box.append(el('h3', '', t('preview.needUseTitle')), el('p', '', t('preview.needUseNote')));
+    return;
+  }
+  const actions = el('div', 'preview-state-actions');
+  const retry = el('button', 'button primary', t('common.retry'));
+  retry.type = 'button';
+  retry.addEventListener('click', () => void loadPreviewTab(tab));
+  actions.append(retry);
+  box.append(el('h3', '', t('preview.failedTitle')), el('p', '', detail || t('error.network')), actions);
+}
+
+function updatePreviewPortTag(tab, sandbox) {
+  if (!tab.portTag) return;
+  const discovered = sandboxPorts(sandbox).find(p => p.port === tab.port);
+  tab.portTag.textContent = discovered?.process ? `:${tab.port} · ${discovered.process}` : `:${tab.port}`;
+}
+
+async function loadPreviewTab(tab, {path} = {}) {
+  if (!tab || tab.disposed) return;
+  if (path !== undefined) {
+    tab.path = path;
+    if (tab.pathInput) tab.pathInput.value = path;
+  }
+  tab.abort?.abort();
+  tab.abort = null;
+  const sandbox = current();
+  updatePreviewPortTag(tab, sandbox);
+  if (!sandbox || !app.authorized || !canAccess(sandbox, 'use')) {
+    renderPreviewState(tab, 'needUse');
+    return;
+  }
+  if (!app.previewEnabled) {
+    renderPreviewState(tab, 'notConfigured');
+    return;
+  }
+  if (!isReady(sandbox)) {
+    renderPreviewState(tab, lower(sandbox.observed) === 'stopped' ? 'stopped' : 'notReady');
+    return;
+  }
+  const controller = new AbortController();
+  tab.abort = controller;
+  const epoch = app.authEpoch;
+  const targetIdentity = identity(sandbox);
+  const seq = ++tab.reqSeq;
+  renderPreviewState(tab, 'loading');
+  try {
+    const res = await api(`/api/sandboxes/${encodeURIComponent(sandbox.id)}/ports/${tab.port}/preview-ticket`, {path: tab.path}, {signal: controller.signal});
+    if (tab.disposed || tab.reqSeq !== seq || epoch !== app.authEpoch || identity(current()) !== targetIdentity) return;
+    const url = safePreviewURL(res?.url);
+    if (!url) throw problem('error.unreadable', {status: 502});
+    tab.origin = typeof res.origin === 'string' ? res.origin : '';
+    tab.mode = 'loaded';
+    tab.stateBox.hidden = true;
+    tab.frame.hidden = false;
+    tab.frame.src = url;
+    if (hbxWorkbench.activeTab() === tab.id) {
+      text('preview-footer-message', tab.origin ? t('preview.footer', {origin: tab.origin}) : t('preview.footerPort', {port: tab.port}));
+    }
+  } catch (error) {
+    if (error?.aborted || tab.disposed || tab.reqSeq !== seq || epoch !== app.authEpoch) return;
+    if (error?.code === 'preview_not_configured') {
+      app.previewEnabled = false;
+      renderPreviewState(tab, 'notConfigured');
+      return;
+    }
+    renderPreviewState(tab, 'error', errorText(error));
+  }
+}
+
+async function openPreviewNewWindow(tab) {
+  const sandbox = current();
+  if (!sandbox || !app.authorized || !canAccess(sandbox, 'use') || !isReady(sandbox)) return;
+  if (!app.previewEnabled) {
+    toast(t('preview.notConfiguredTitle'));
+    return;
+  }
+  tab.openWindowAbort?.abort();
+  const controller = new AbortController();
+  tab.openWindowAbort = controller;
+  const epoch = app.authEpoch;
+  try {
+    const res = await api(`/api/sandboxes/${encodeURIComponent(sandbox.id)}/ports/${tab.port}/preview-ticket`, {path: tab.path}, {signal: controller.signal});
+    if (tab.disposed || epoch !== app.authEpoch) return;
+    const url = safePreviewURL(res?.url);
+    if (!url) return;
+    const opened = typeof window !== 'undefined' ? window.open?.(url, '_blank', 'noopener,noreferrer') : null;
+    if (!opened) toast(t('preview.popupBlocked'));
+  } catch (error) {
+    if (!error?.aborted && epoch === app.authEpoch) toast(errorText(error));
+  }
+}
+
+hbxWorkbench.registerTabKind('preview', {
+  key: ({port}) => 'preview:' + port,
+  icon: () => 'globe',
+  label: ({port}) => ':' + port,
+  closeLabel: ({port}) => t('preview.closeTab', {port}),
+  routeValue: tab => 'preview:' + tab.port,
+  create(tab, ctx) {
+    tab.port = tab.params.port;
+    tab.path = tab.params.path || '/';
+    tab.origin = '';
+    tab.reqSeq = 0;
+    tab.abort = null;
+    tab.openWindowAbort = null;
+    tab.mode = 'init';
+
+    const wrap = el('div', 'preview-panel');
+    const bar = el('div', 'preview-bar');
+    const reloadBtn = el('button', 'icon-button');
+    reloadBtn.type = 'button';
+    reloadBtn.append(icon('refresh'));
+    attr(reloadBtn, 'aria-label', t('preview.reload'));
+    attr(reloadBtn, 'title', t('preview.reload'));
+    reloadBtn.addEventListener('click', () => void loadPreviewTab(tab));
+
+    const portTag = el('span', 'preview-port-tag', `:${tab.port}`);
+    tab.portTag = portTag;
+
+    const pathForm = el('form', 'preview-path-form');
+    const pathInput = el('input', 'preview-path-input');
+    pathInput.type = 'text';
+    pathInput.value = tab.path;
+    pathInput.autocomplete = 'off';
+    pathInput.spellcheck = false;
+    attr(pathInput, 'aria-label', t('preview.pathLabel'));
+    tab.pathInput = pathInput;
+    pathForm.append(pathInput);
+    pathForm.addEventListener('submit', event => {
+      event.preventDefault();
+      const checked = normalizePreviewPath(pathInput.value);
+      if (checked.error) { toast(checked.error); return; }
+      void loadPreviewTab(tab, {path: checked.path});
+    });
+
+    const actions = el('div', 'preview-bar-actions');
+    const openBtn = el('button', 'icon-button');
+    openBtn.type = 'button';
+    openBtn.append(icon('external'));
+    attr(openBtn, 'aria-label', t('preview.openWindow'));
+    attr(openBtn, 'title', t('preview.openWindow'));
+    openBtn.addEventListener('click', () => void openPreviewNewWindow(tab));
+
+    const copyBtn = el('button', 'icon-button');
+    copyBtn.type = 'button';
+    copyBtn.append(icon('copy'));
+    attr(copyBtn, 'aria-label', t('preview.copyCli'));
+    attr(copyBtn, 'title', t('preview.copyCli'));
+    copyBtn.addEventListener('click', () => void copyText(portForwardCommand(ctx.getSandbox(), tab.port), t('preview.cliCopiedLabel')));
+
+    actions.append(openBtn, copyBtn);
+    bar.append(reloadBtn, portTag, pathForm, actions);
+
+    const stage = el('div', 'preview-stage');
+    const stateBox = el('div', 'preview-state');
+    const frame = el('iframe', 'preview-frame');
+    frame.hidden = true;
+    frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-downloads allow-popups allow-popups-to-escape-sandbox');
+    frame.setAttribute('referrerpolicy', 'no-referrer');
+    attr(frame, 'title', t('preview.frameTitle', {port: tab.port}));
+    stage.append(stateBox, frame);
+
+    tab.stateBox = stateBox;
+    tab.frame = frame;
+    wrap.append(bar, stage);
+    tab.panel.append(wrap);
+    void loadPreviewTab(tab);
+  },
+  onReopen(tab, params) {
+    if (params?.path && params.path !== tab.path) void loadPreviewTab(tab, {path: params.path});
+  },
+  onActivate(tab, ctx) {
+    ctx.setFooterMessage(tab.origin ? t('preview.footer', {origin: tab.origin}) : t('preview.footerPort', {port: tab.port}));
+  },
+  onSandboxUpdate(tab, sandbox) {
+    updatePreviewPortTag(tab, sandbox);
+    if (!sandbox || !app.authorized || !canAccess(sandbox, 'use')) {
+      tab.abort?.abort();
+      if (tab.mode !== 'needUse') renderPreviewState(tab, 'needUse');
+      return;
+    }
+    if (!isReady(sandbox)) {
+      tab.abort?.abort();
+      const want = lower(sandbox.observed) === 'stopped' ? 'stopped' : 'notReady';
+      if (tab.mode !== want) renderPreviewState(tab, want);
+      return;
+    }
+    if (tab.mode === 'stopped' || tab.mode === 'notReady' || tab.mode === 'needUse') {
+      void loadPreviewTab(tab);
+    }
+  },
+  onDispose(tab) {
+    tab.abort?.abort();
+    tab.abort = null;
+    tab.openWindowAbort?.abort();
+    tab.openWindowAbort = null;
+    if (tab.frame) {
+      tab.frame.src = 'about:blank';
+      tab.frame.hidden = true;
+    }
+  },
+});
+
+function openPreviewTab(rawPort, {path = '/', activate = true, sync = true} = {}) {
+  const checked = validatePreviewPort(rawPort);
+  if (checked.error) { toast(checked.error); return null; }
+  const normalized = normalizePreviewPath(path);
+  if (normalized.error) { toast(normalized.error); return null; }
+  setCenterMenuOpen(false);
+  return hbxWorkbench.openTab('preview', {port: checked.port, path: normalized.path}, {activate, sync});
+}
+
+function openPreviewForSandbox(sandboxId, port) {
+  if (app.selected !== sandboxId || !$('detail-dialog').open) select(sandboxId);
+  return openPreviewTab(port, {activate: true, sync: true});
+}
+
+function setCenterMenuOpen(open, {focus = false} = {}) {
+  const next = Boolean(open) && Boolean(current()) && Boolean(app.authorized);
+  app.centerMenuOpen = next;
+  const menu = $('center-tab-menu'), trigger = $('center-tab-add');
+  if (menu) menu.hidden = !next;
+  if (trigger) trigger.setAttribute('aria-expanded', String(next));
+  if (!next) {
+    text('center-tab-menu-error', '');
+    $('center-tab-menu-error').hidden = true;
+    if (focus) trigger?.focus?.({preventScroll: true});
+  } else {
+    renderCenterTabMenu(current());
+    $('center-tab-custom-port')?.focus?.({preventScroll: true});
+  }
+}
+
+function renderCenterTabMenu(sandbox) {
+  const container = $('center-tab-menu-ports');
+  if (!container) return;
+  const ports = sandboxPorts(sandbox);
+  container.replaceChildren();
+  if (!ports.length) {
+    container.append(el('p', 'center-tab-menu-empty', t('preview.noneDiscovered')));
+  } else {
+    for (const entry of ports) {
+      const item = el('button', 'menu-item');
+      item.type = 'button';
+      item.setAttribute('role', 'menuitem');
+      item.append(el('span', 'mono', `:${entry.port}`), el('span', 'quiet', entry.process || entry.address));
+      item.addEventListener('click', () => openPreviewTab(entry.port));
+      container.append(item);
+    }
+  }
+  const canPreview = Boolean(sandbox && app.authorized && canAccess(sandbox, 'use') && isReady(sandbox));
+  $('center-tab-custom-open').disabled = !canPreview;
+  $('center-tab-custom-port').disabled = !canPreview;
+}
+
+function renderPorts(sandbox) {
+  const list = $('ports-list'), badgeCount = $('ports-tab-count');
+  if (!list) return;
+  const ports = sandboxPorts(sandbox);
+  const ready = Boolean(sandbox && app.authorized && isReady(sandbox));
+  const usable = Boolean(sandbox && canAccess(sandbox, 'use'));
+  if (badgeCount) {
+    badgeCount.hidden = ports.length === 0;
+    badgeCount.textContent = ports.length > 0 ? String(ports.length) : '';
+  }
+  const sig = JSON.stringify([sandbox?.id, sandbox?.name, ready, usable, app.previewEnabled, ports]);
+  if (app.portsSignature === sig) return;
+  app.portsSignature = sig;
+
+  work.keepFocus(list, () => {
+    list.replaceChildren();
+    if (!usable) {
+      list.append(el('p', 'quiet', t('ports.needUse')));
+    } else if (!ready) {
+      list.append(el('p', 'quiet', t('ports.stopped')));
+    } else if (!ports.length) {
+      list.append(el('p', 'quiet', t('ports.empty')));
+    } else {
+      for (const entry of ports) {
+        const row = el('div', 'port-row');
+        const meta = el('div', 'port-meta');
+        meta.append(el('strong', '', `:${entry.port}`), el('span', '', entry.process ? `${entry.process} · ${entry.address}` : entry.address));
+        const actions = el('div', 'port-actions');
+        const previewBtn = el('button', 'button primary', t('ports.preview'));
+        previewBtn.type = 'button';
+        previewBtn.dataset.key = `port-preview:${entry.port}`;
+        previewBtn.addEventListener('click', () => openPreviewTab(entry.port));
+        const copyBtn = el('button', 'button', t('ports.copyCli'));
+        copyBtn.type = 'button';
+        copyBtn.dataset.key = `port-cli:${entry.port}`;
+        copyBtn.addEventListener('click', () => void copyText(portForwardCommand(sandbox, entry.port), t('preview.cliCopiedLabel')));
+        actions.append(previewBtn, copyBtn);
+        row.append(meta, actions);
+        list.append(row);
+      }
+    }
+  });
+  $('ports-custom-input').disabled = !ready || !usable;
+  $('ports-custom-open').disabled = !ready || !usable;
+  text('ports-note', usable && ready && !app.previewEnabled ? t('ports.gatewayOff') : '');
+}
 function routeFromSearch(search) {
   const params = new URLSearchParams(search);
   const rawTab = params.get('tab') === 'activity' ? 'operations' : params.get('tab');
-  return {view: ['sandboxes', 'nodes', 'operations', 'members'].includes(params.get('view')) ? params.get('view') : 'sandboxes', sandbox: params.get('instance'), tab: ['overview', 'files', 'storage', 'operations'].includes(rawTab) ? rawTab : 'overview'};
+  const work = parseWorkRoute(params.get('work'));
+  return {view: ['sandboxes', 'nodes', 'operations', 'members'].includes(params.get('view')) ? params.get('view') : 'sandboxes', sandbox: params.get('instance'), tab: ['overview', 'files', 'ports', 'storage', 'operations'].includes(rawTab) ? rawTab : 'overview', ...(work ? {work} : {})};
 }
 function applyInitialRoute(search) {
   const initialRoute = routeFromSearch(search);
   const params = new URLSearchParams(search || '');
   const computer = params.get('computer');
-  const validExplicitTab = ['overview', 'files', 'storage', 'operations', 'activity'].includes(params.get('tab'));
+  const validExplicitTab = ['overview', 'files', 'ports', 'storage', 'operations', 'activity'].includes(params.get('tab'));
   changeView(initialRoute.view);
   if (initialRoute.sandbox && app.data?.sandboxes.some(s => s.id === initialRoute.sandbox)) {
     select(initialRoute.sandbox);
     changeTab(initialRoute.tab, {reveal: validExplicitTab || initialRoute.tab !== 'overview'});
+    if (initialRoute.work?.kind === 'preview') openPreviewTab(initialRoute.work.port, {activate: true, sync: false});
+    syncRoute();
   }
   if (initialRoute.view === 'nodes' && app.data?.nodes.some(node => node.id === computer)) selectComputer(computer);
 }
@@ -545,9 +1129,14 @@ function clearInviteFromURL() {
 function syncRoute() {
   if (typeof location === 'undefined' || typeof history === 'undefined') return;
   const url = new URL(location.href);
-  url.searchParams.delete('view'); url.searchParams.delete('instance'); url.searchParams.delete('tab'); url.searchParams.delete('computer'); url.hash = '';
+  url.searchParams.delete('view'); url.searchParams.delete('instance'); url.searchParams.delete('tab'); url.searchParams.delete('work'); url.searchParams.delete('computer'); url.hash = '';
   if (app.view !== 'sandboxes') url.searchParams.set('view', app.view);
-  if (app.view === 'sandboxes' && $('detail-dialog').open && app.selected) { url.searchParams.set('instance', app.selected); if (app.tab !== 'overview') url.searchParams.set('tab', app.tab); }
+  if (app.view === 'sandboxes' && $('detail-dialog').open && app.selected) {
+    url.searchParams.set('instance', app.selected);
+    if (app.tab !== 'overview') url.searchParams.set('tab', app.tab);
+    const workRoute = hbxWorkbench.routeWorkValue();
+    if (workRoute) url.searchParams.set('work', workRoute);
+  }
   if (app.view === 'nodes' && $('computer-dialog').open && app.computer) url.searchParams.set('computer', app.computer);
   history.replaceState(null, '', url.pathname + url.search);
 }
@@ -1114,6 +1703,15 @@ function renderDetail() {
   text('terminal-hint', !canAccess(sandbox, 'use') ? t('terminal.needUse') : ready ? t('terminal.hint') : lower(sandbox.observed) === 'stopped' ? t('terminal.hint.stopped') : t('terminal.hint.waiting'));
   $('copy-sandbox-id').disabled = !app.authorized;
   const currentIdentity = identity(sandbox);
+  if (hbxWorkbench.sandboxId === sandbox.id && hbxWorkbench.sandboxIdentity && hbxWorkbench.sandboxIdentity !== currentIdentity) {
+    hbxWorkbench.resetForSandbox(sandbox.id, currentIdentity);
+  } else if (!canAccess(sandbox, 'use')) {
+    hbxWorkbench.resetForSandbox(sandbox.id, currentIdentity);
+  } else {
+    hbxWorkbench.sandboxId = sandbox.id;
+    hbxWorkbench.sandboxIdentity = currentIdentity;
+    hbxWorkbench.onSandboxUpdate(sandbox);
+  }
   let files = app.files.get(sandbox.id);
   const inflight = app.fileAbort.get(sandbox.id);
   const staleCache = Boolean(files && (files.identity !== currentIdentity || !ready));
@@ -1133,6 +1731,7 @@ function renderDetail() {
     text('files-status', t('files.stateChanged'));
   }
   renderFileControls(files);
+  renderPorts(sandbox); renderCenterTabMenu(sandbox);
   renderMounts(sandbox); renderDetailOperations(sandbox);
 }
 function renderDetailOperations(sandbox) {
@@ -1173,7 +1772,8 @@ function measuredEmpty(record, valid) { return valid && !record.error ? t('stora
 
 function select(id) {
   if (app.view !== 'sandboxes') changeView('sandboxes');
-  if (app.selected !== id) { closeShares(); void stopTerminal(); disposeTerminal(); cancelFileRequest(app.selected); app.fileRequest++; app.mountSignature = null; app.detailOperationSignature = null; app.lifecycleSignature = null; app.detailSignature = null; app.fileSignature = null; $('file-search').value = ''; $('file-list').replaceChildren(); $('file-breadcrumbs').replaceChildren(); closeFilePreview(); text('files-status', isReady((app.data?.sandboxes || []).find(box => box.id === id)) ? t('files.start') : t('files.waiting')); }
+  const targetBox = (app.data?.sandboxes || []).find(box => box.id === id);
+  if (app.selected !== id) { closeShares(); void stopTerminal(); disposeTerminal(); hbxWorkbench.resetForSandbox(id, identity(targetBox)); setCenterMenuOpen(false); cancelFileRequest(app.selected); app.fileRequest++; app.mountSignature = null; app.portsSignature = null; app.detailOperationSignature = null; app.lifecycleSignature = null; app.detailSignature = null; app.fileSignature = null; $('file-search').value = ''; $('file-list').replaceChildren(); $('file-breadcrumbs').replaceChildren(); closeFilePreview(); text('files-status', isReady(targetBox) ? t('files.start') : t('files.waiting')); }
   app.selected = id; if (!$('detail-dialog').open) $('detail-dialog').show();
   if (!app.listCollapsed) applyListWidth();
   if (!app.sidecarCollapsed) applySidecarWidth();
@@ -1255,8 +1855,9 @@ async function refresh({allowReconcile = true, allowMembersLoad = true, reconcil
     renderMetrics(); renderSandboxes(); renderNodes(); renderOperations();
     if (app.selected && !current()) {
       const removed = app.selected; closeShares(); void stopTerminal(t('terminal.accessRevoked')); disposeTerminal();
+      hbxWorkbench.clearAll(); setCenterMenuOpen(false);
       cancelFileRequest(removed);
-      app.fileRequest++; app.files.delete(removed); app.mounts.delete(removed); app.fileSignature = null;
+      app.fileRequest++; app.files.delete(removed); app.mounts.delete(removed); app.fileSignature = null; app.portsSignature = null;
       $('file-list').replaceChildren(); $('file-breadcrumbs').replaceChildren(); closeFilePreview(); app.selected = null; $('detail-dialog').close();
     }
     renderDetail(); if ($('share-dialog').open) renderShareControls();
@@ -1751,7 +2352,7 @@ function sendInput(terminal, data) {
   for (let offset = 0; offset < data.length; offset += 1536) { const chunk = data.slice(offset, offset + 1536); terminal.pendingBytes += chunk.length; queueTerminal(terminal, 'input', {data: encodeBytes(chunk)}).finally(() => { terminal.pendingBytes -= chunk.length; }); }
 }
 // Connecting takes a moment. Someone who has gone on to type elsewhere must not end up in the shell.
-function terminalMayFocus() { const active = document.activeElement; return app.view === 'sandboxes' && (!active || active === document.body || active === $('terminal-connect') || active === $('terminal-empty-connect') || $('terminal-pane').contains(active)); }
+function terminalMayFocus() { const active = document.activeElement; return app.view === 'sandboxes' && hbxWorkbench.activeTab() === 'terminal' && (!active || active === document.body || active === $('terminal-connect') || active === $('terminal-empty-connect') || $('terminal-pane').contains(active)); }
 async function applyTerminalEvent(terminal, event) {
   if (terminal.closed) return;
   if (event.type === 'output') await new Promise(resolve => terminal.term.write(decodeBytes(event.data), resolve));
@@ -1932,6 +2533,8 @@ $('detail-dialog').addEventListener('close', () => {
   if ($('detail-dialog').open) return;
   const closedId = app.selected;
   closeShares();
+  hbxWorkbench.clearAll({sync: false});
+  setCenterMenuOpen(false);
   if (app.terminal && (!closedId || app.terminal.sandbox === closedId)) void stopTerminal();
   if (closedId) { cancelFileRequest(closedId); app.fileRequest++; }
   else $('file-list').setAttribute('aria-busy', 'false');
@@ -1940,6 +2543,26 @@ $('detail-dialog').addEventListener('close', () => {
 });
 $('terminal-empty-connect').addEventListener('click', connectTerminal);
 $('terminal-connect').addEventListener('click', connectTerminal); $('terminal-disconnect').addEventListener('click', () => void stopTerminal());
+$('center-tab-terminal')?.addEventListener('click', () => hbxWorkbench.activateTab('terminal', {focus: true}));
+$('center-tab-add')?.addEventListener('click', event => { event.stopPropagation?.(); setCenterMenuOpen(!app.centerMenuOpen); });
+$('center-tab-custom-form')?.addEventListener('submit', event => {
+  event.preventDefault();
+  const checked = validatePreviewPort($('center-tab-custom-port').value);
+  if (checked.error) { text('center-tab-menu-error', checked.error); $('center-tab-menu-error').hidden = false; return; }
+  text('center-tab-menu-error', ''); $('center-tab-menu-error').hidden = true;
+  $('center-tab-custom-port').value = '';
+  openPreviewTab(checked.port);
+});
+$('ports-custom-form')?.addEventListener('submit', event => {
+  event.preventDefault();
+  const checked = validatePreviewPort($('ports-custom-input').value);
+  if (checked.error) { text('ports-custom-error', checked.error); $('ports-custom-error').hidden = false; return; }
+  text('ports-custom-error', ''); $('ports-custom-error').hidden = true;
+  $('ports-custom-input').value = '';
+  openPreviewTab(checked.port);
+});
+document.addEventListener?.('click', event => { if (app.centerMenuOpen && !$('center-tab-add-wrap').contains(event.target)) setCenterMenuOpen(false); });
+document.addEventListener?.('keydown', event => { if (event.key === 'Escape' && app.centerMenuOpen) { event.preventDefault(); setCenterMenuOpen(false, {focus: true}); } });
 $('mount-refresh').addEventListener('click', checkMounts); $('files-refresh').addEventListener('click', () => browse(app.files.get(app.selected)?.path || '/workspace')); document.querySelectorAll('[data-root]').forEach(button => button.addEventListener('click', () => browse(button.dataset.root))); $('preview-close').addEventListener('click', () => closeFilePreview({focus: true})); $('preview-back').addEventListener('click', () => closeFilePreview({focus: true})); $('files-up').addEventListener('click', () => { const path = parentDirectory(app.files.get(app.selected)); if (path) void browse(path); }); $('file-search').addEventListener('input', () => { const record = app.files.get(app.selected); if (record) renderFiles(record); });
 $('create-open').addEventListener('click', () => openCreate());
 $('vm-node').addEventListener('change', () => showSizing('create', creationSizing()));
@@ -2078,6 +2701,8 @@ function renderWorkspaceSwitcher() {
 function applySession(session) {
   if (!session || typeof session !== 'object') return;
   if (typeof session.csrf === 'string' && session.csrf) app.csrf = session.csrf;
+  if (Object.hasOwn(session, 'preview_enabled')) app.previewEnabled = Boolean(session.preview_enabled);
+  if (Object.hasOwn(session, 'preview_base_domain')) app.previewBaseDomain = typeof session.preview_base_domain === 'string' ? session.preview_base_domain : '';
   if (Array.isArray(session.workspaces)) {
     app.hasWorkspacesFeature = true;
     app.workspaces = session.workspaces.filter(ws => ws && typeof ws.project_id === 'string' && ws.project_id);
@@ -2186,6 +2811,7 @@ function resetWorkspaceScopedState() {
   app.telemetryInFlight = {quotas: null, metering: null};
   const terminal = app.terminal; app.terminal = null;
   if (terminal) { terminal.closed = true; terminal.ready = false; terminal.abort.abort(); clearTimeout(terminal.pollTimer); clearTimeout(terminal.resizeTimer); closeTerminalSocket(terminal); terminal.observer?.disconnect(); terminal.term.dispose?.(); }
+  hbxWorkbench.clearAll({sync: false}); setCenterMenuOpen(false); app.portsSignature = null; $('ports-list').replaceChildren(); $('ports-tab-count').hidden = true; text('ports-tab-count', ''); text('ports-note', ''); $('ports-custom-error').hidden = true; text('ports-custom-error', ''); $('ports-custom-input').value = '';
   nodePair.request++; clearTimeout(nodePair.timer); nodePair.timer = null; nodePair.session = null; nodePair.busy = nodePair.polling = false; nodePair.claimsSignature = ''; nodePair.selected = null; nodePair.probeAttempt = null; nodePair.probeError = ''; nodePair.missingSession = false;
   resizing.sandbox = null; resizing.request = null; resizing.fingerprint = null;
   for (const id of ['detail-dialog', 'computer-dialog', 'create-dialog', 'resize-dialog', 'limits-dialog', 'node-dialog']) if ($(id).open) $(id).close();
@@ -3548,14 +4174,16 @@ $('invite-accept-dialog').addEventListener('cancel', event => { if (pendingInvit
 document.addEventListener?.('click', event => { if (app.workspaceMenuOpen && !$('workspace-switcher').contains(event.target)) setWorkspaceMenuOpen(false); });
 document.addEventListener?.('keydown', event => { if (event.key === 'Escape' && app.workspaceMenuOpen) { event.preventDefault(); setWorkspaceMenuOpen(false, {focus: true}); } });
 
-window.addEventListener('pagehide', () => { clearLatestInvite(); void stopTerminal(); });
+window.addEventListener('pagehide', () => { clearLatestInvite(); hbxWorkbench.clearAll({sync: false}); void stopTerminal(); });
 function clearPrivateState() {
   work.forget();
   if (app.user) rememberNodePair('');
   clearLatestInvite();
   clearInviteAcceptPreview();
-  closeShares(); setWorkspaceMenuOpen(false);
-  app.authEpoch++; app.refreshSeq++; app.limitsRequest++; app.telemetryRequest++; app.loading = false; app.authorized = false; app.connected = false; app.csrf = ''; app.user = null;
+  closeShares(); setWorkspaceMenuOpen(false); setCenterMenuOpen(false);
+  hbxWorkbench.clearAll({sync: false});
+  app.authEpoch++; app.refreshSeq++; app.limitsRequest++; app.telemetryRequest++; app.loading = false; app.authorized = false; app.connected = false; app.csrf = ''; app.user = null; app.previewEnabled = false; app.previewBaseDomain = ''; app.portsSignature = null;
+  $('ports-list').replaceChildren(); $('ports-tab-count').hidden = true; text('ports-tab-count', ''); text('ports-note', ''); $('ports-custom-error').hidden = true; text('ports-custom-error', ''); $('ports-custom-input').value = '';
   app.workspaces = []; app.hasWorkspacesFeature = false; app.canCreateTeam = false; app.workspaceSwitching = false; app.workspaceTransitioning = false; app.workspaceTransitionSeq++; app.reconcilingSession = false; app.syncingIdentity = false; app.selfMutationInFlight = 0; app.identitySyncRequiredVersion++; clearIdentityPendingSync(); app.teamSubmitting = false;
   app.quotas = null; app.metering = null; app.quotasStatus = 'idle'; app.meteringStatus = 'idle'; app.quotasError = ''; app.meteringError = ''; app.quotasStale = false; app.meteringStale = false; app.quotasUpdatedAt = null; app.meteringUpdatedAt = null;
   app.telemetryEnabled = false; app.quotasUnsupported = false; app.meteringUnsupported = false; app.telemetryInFlight = {quotas: null, metering: null};
@@ -3563,6 +4191,7 @@ function clearPrivateState() {
   app.cpQuotasGridSig = app.cpMeteringSig = app.membersQuotasGridSig = app.membersMeteringSig = app.invitesSignature = null;
   const terminal = app.terminal; app.terminal = null;
   if (terminal) { terminal.closed = true; terminal.ready = false; terminal.abort.abort(); clearTimeout(terminal.pollTimer); clearTimeout(terminal.resizeTimer); closeTerminalSocket(terminal); terminal.observer?.disconnect(); terminal.term.dispose?.(); }
+  hbxWorkbench.clearAll({sync: false}); setCenterMenuOpen(false); app.portsSignature = null; $('ports-list').replaceChildren(); $('ports-tab-count').hidden = true; text('ports-tab-count', ''); text('ports-note', ''); $('ports-custom-error').hidden = true; text('ports-custom-error', ''); $('ports-custom-input').value = '';
   nodePair.request++; clearTimeout(nodePair.timer); nodePair.timer = null; nodePair.session = null; nodePair.busy = nodePair.polling = false; nodePair.claimsSignature = ''; nodePair.selected = null; nodePair.probeAttempt = null; nodePair.probeError = ''; nodePair.missingSession = false; nodePair.platform = 'darwin/arm64'; nodePair.supportedTargets = ['darwin/arm64']; nodePair.bootstrapUnavailable = false; nodePair.sessionUnavailable = false;
   resizing.sandbox = null; resizing.request = null;
   for (const id of ['detail-dialog', 'computer-dialog', 'create-dialog', 'resize-dialog', 'limits-dialog', 'node-dialog', 'team-dialog', 'invite-accept-dialog']) if ($(id).open) $(id).close();

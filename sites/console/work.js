@@ -235,7 +235,7 @@ const work = (() => {
   function ready(id) { const node = $(id); return node && !node.hidden && !node.disabled; }
   const press = id => () => $(id).click();
   function subject() { const id = document.activeElement?.closest?.('[data-id]')?.dataset.id; return (app.data?.sandboxes || []).find(box => box.id === id) || ($('detail-dialog').open ? current() : null) || null; }
-  async function openTerminal(box) { if (app.selected !== box.id || !$('detail-dialog').open) select(box.id); if (isReady(current())) return connectTerminal(); $('terminal-connect')?.focus?.(); return undefined; }
+  async function openTerminal(box) { if (app.selected !== box.id || !$('detail-dialog').open) select(box.id); if (typeof hbxWorkbench !== 'undefined') hbxWorkbench.activateTab('terminal', {focus: true}); if (isReady(current())) return connectTerminal(); $('terminal-connect')?.focus?.(); return undefined; }
   function boxCommands(box) {
     const list = [], node = nodeFor(box.node_id)?.name || '', words = [box.id, node, (isOwner() ? box.owner || '' : '') + ' ' + shownOwner(box)].join(' ');
     const add = (code, run, hint) => list.push({id: code + ':' + box.id, group: 'sandbox', label: t('palette.' + code, {name: box.name}), also: words + ' ' + alias('palette.' + code, {name: box.name}), run, hint});
@@ -243,6 +243,15 @@ const work = (() => {
     if (app.selected !== box.id || !$('detail-dialog').open) add('openNamed', () => select(box.id), 'Enter');
     if (isReady(box)) add('terminal', () => openTerminal(box), 't');
     if (isReady(box)) add('files', () => { select(box.id); changeTab('files'); });
+    if (isReady(box) && canAccess(box, 'use')) {
+      add('ports', () => { select(box.id); changeTab('ports', {reveal: true}); $('ports-custom-input')?.focus?.(); });
+      const ports = typeof sandboxPorts === 'function' ? sandboxPorts(box) : [];
+      for (const entry of ports) {
+        const keyName = entry.process ? 'palette.previewPort' : 'palette.previewPortPlain';
+        const vals = entry.process ? {port: entry.port, process: entry.process} : {port: entry.port};
+        list.push({id: 'preview:' + box.id + ':' + entry.port, group: 'sandbox', label: t(keyName, vals), detail: box.name, also: words + ' ' + entry.port + ' ' + (entry.process || '') + ' ' + alias(keyName, vals), run: () => openPreviewForSandbox(box.id, entry.port)});
+      }
+    }
     if (canAccess(box, 'delete') && !resizeBlocker(box)) add('resize', () => { select(box.id); openResize(current()); });
     if (canAccess(box, 'share') && !box.access_revoked && app.connected) add('share', () => { select(box.id); return openShares(); });
     const op = latest(box.id), again = op && retryAction(op);

@@ -45,7 +45,7 @@ function load(overrides = {}) {
   vm.runInContext(fs.readFileSync(__dirname + '/i18n.js', 'utf8'), context);
   vm.runInContext(fs.readFileSync(__dirname + '/work.js', 'utf8'), context);
   vm.runInContext(source + '\nglobalThis.testing={openCreate,openNodePair,retryNodePair,nodePair,nodePairCommand,activeNodePairCommand,parseSupportedTargets,selectNodePlatform,sessionPlatformLabel,nodeDisplayState,nodeOnline,nodeRuntimeReady,nodeAccessReady,usableNode,setNodePairSession,renderNodePair,renderNodePending,approveNodePair,cancelNodePair,closeNodePair,pollNodePair,app,sendInput,connectTerminal,disposeTerminal,stopTerminal,encodeBytes,decodeBytes,bytes,canWrite,isOwner,canManageLimits,quotaLabel,renderMetrics,renderAdminControls,openLimits,saveLimits,showSSO,safeAvatarURL,formatIdentityName,discoverLogin,clearPrivateState,renderSandboxes,filteredSandboxes,routeFromSearch,applyInitialRoute,loginLocation,redirectToLogin,refresh,clampSidecarWidth,sidecarWidthMax,applySidecarWidth,syncSplitLayout,setSidecarWidth,setSidecarCollapsed,toggleSidecarCollapsed,resizeSidecarByKey,initSidecarLayout,fitTerminal,closeFilePreview,filteredFileEntries,parentDirectory,renderFiles,renderDetail,browse,changeTab,node:document.getElementById,setAPI:fn=>{api=fn;}};', context);
-  vm.runInContext('Object.assign(testing, {renderNodes:(...args)=>renderNodes(...args),renderOperations:(...args)=>renderOperations(...args),checkMounts:(...args)=>checkMounts(...args),openShares:(...args)=>openShares(...args),closeShares:(...args)=>closeShares(...args),saveShare:(...args)=>saveShare(...args),revokeShare:(...args)=>revokeShare(...args),canAccess:(...args)=>canAccess(...args),lifecycle:(...args)=>lifecycle(...args),applySession:(...args)=>applySession(...args),switchWorkspace:(...args)=>switchWorkspace(...args),setWorkspaceMenuOpen:(...args)=>setWorkspaceMenuOpen(...args),openTeamDialog:(...args)=>openTeamDialog(...args),submitTeamCreate:(...args)=>submitTeamCreate(...args),slugifyWorkspaceName:(...args)=>slugifyWorkspaceName(...args),validWorkspaceSlug:(...args)=>validWorkspaceSlug(...args),changeView:(...args)=>changeView(...args),loadMembersView:(...args)=>loadMembersView(...args),loadMembersList:(...args)=>loadMembersList(...args),loadInvitesList:(...args)=>loadInvitesList(...args),updateMemberRole:(...args)=>updateMemberRole(...args),removeMember:(...args)=>removeMember(...args),createInvite:(...args)=>createInvite(...args),revokeInvite:(...args)=>revokeInvite(...args),clearLatestInvite:(...args)=>clearLatestInvite(...args),inviteFromSearch:(...args)=>inviteFromSearch(...args),hasInviteSearchParam:(...args)=>hasInviteSearchParam(...args),openInviteAccept:(...args)=>openInviteAccept(...args),acceptInvite:(...args)=>acceptInvite(...args),dismissInviteAccept:(...args)=>dismissInviteAccept(...args),refreshWorkspaceTelemetry:(...args)=>refreshWorkspaceTelemetry(...args),extractQuotaRows:(...args)=>extractQuotaRows(...args),extractMeteringSummary:(...args)=>extractMeteringSummary(...args),reconcileSessionFromServer:(...args)=>reconcileSessionFromServer(...args),isProjectScopedAPI:(...args)=>isProjectScopedAPI(...args),api:(...args)=>api(...args),clampListWidth:(...args)=>clampListWidth(...args),applyListWidth:(...args)=>applyListWidth(...args),setListWidth:(...args)=>setListWidth(...args),setListCollapsed:(...args)=>setListCollapsed(...args),toggleListCollapsed:(...args)=>toggleListCollapsed(...args),resizeListByKey:(...args)=>resizeListByKey(...args),initListLayout:(...args)=>initListLayout(...args),cancelFileRequest:(...args)=>cancelFileRequest(...args),observedProjectQuotaFloor:(...args)=>observedProjectQuotaFloor(...args),reconcileProjectQuotaUsage:(...args)=>reconcileProjectQuotaUsage(...args),renderControlPlaneQuotas:(...args)=>renderControlPlaneQuotas(...args),renderMembersTelemetry:(...args)=>renderMembersTelemetry(...args),renderInvites:(...args)=>renderInvites(...args),terminalScreenReaderEnabled:(...args)=>terminalScreenReaderEnabled(...args),setTerminalScreenReader:(...args)=>setTerminalScreenReader(...args),setupTerminal:(...args)=>setupTerminal(...args),select:(...args)=>select(...args),membersState,invitesState,pendingInvite});', context);
+  vm.runInContext('Object.assign(testing, {renderNodes:(...args)=>renderNodes(...args),renderOperations:(...args)=>renderOperations(...args),checkMounts:(...args)=>checkMounts(...args),openShares:(...args)=>openShares(...args),closeShares:(...args)=>closeShares(...args),saveShare:(...args)=>saveShare(...args),revokeShare:(...args)=>revokeShare(...args),canAccess:(...args)=>canAccess(...args),lifecycle:(...args)=>lifecycle(...args),applySession:(...args)=>applySession(...args),switchWorkspace:(...args)=>switchWorkspace(...args),setWorkspaceMenuOpen:(...args)=>setWorkspaceMenuOpen(...args),openTeamDialog:(...args)=>openTeamDialog(...args),submitTeamCreate:(...args)=>submitTeamCreate(...args),slugifyWorkspaceName:(...args)=>slugifyWorkspaceName(...args),validWorkspaceSlug:(...args)=>validWorkspaceSlug(...args),changeView:(...args)=>changeView(...args),loadMembersView:(...args)=>loadMembersView(...args),loadMembersList:(...args)=>loadMembersList(...args),loadInvitesList:(...args)=>loadInvitesList(...args),updateMemberRole:(...args)=>updateMemberRole(...args),removeMember:(...args)=>removeMember(...args),createInvite:(...args)=>createInvite(...args),revokeInvite:(...args)=>revokeInvite(...args),clearLatestInvite:(...args)=>clearLatestInvite(...args),inviteFromSearch:(...args)=>inviteFromSearch(...args),hasInviteSearchParam:(...args)=>hasInviteSearchParam(...args),openInviteAccept:(...args)=>openInviteAccept(...args),acceptInvite:(...args)=>acceptInvite(...args),dismissInviteAccept:(...args)=>dismissInviteAccept(...args),refreshWorkspaceTelemetry:(...args)=>refreshWorkspaceTelemetry(...args),extractQuotaRows:(...args)=>extractQuotaRows(...args),extractMeteringSummary:(...args)=>extractMeteringSummary(...args),reconcileSessionFromServer:(...args)=>reconcileSessionFromServer(...args),isProjectScopedAPI:(...args)=>isProjectScopedAPI(...args),api:(...args)=>api(...args),clampListWidth:(...args)=>clampListWidth(...args),applyListWidth:(...args)=>applyListWidth(...args),setListWidth:(...args)=>setListWidth(...args),setListCollapsed:(...args)=>setListCollapsed(...args),toggleListCollapsed:(...args)=>toggleListCollapsed(...args),resizeListByKey:(...args)=>resizeListByKey(...args),initListLayout:(...args)=>initListLayout(...args),cancelFileRequest:(...args)=>cancelFileRequest(...args),observedProjectQuotaFloor:(...args)=>observedProjectQuotaFloor(...args),reconcileProjectQuotaUsage:(...args)=>reconcileProjectQuotaUsage(...args),renderControlPlaneQuotas:(...args)=>renderControlPlaneQuotas(...args),renderMembersTelemetry:(...args)=>renderMembersTelemetry(...args),renderInvites:(...args)=>renderInvites(...args),terminalScreenReaderEnabled:(...args)=>terminalScreenReaderEnabled(...args),setTerminalScreenReader:(...args)=>setTerminalScreenReader(...args),setupTerminal:(...args)=>setupTerminal(...args),select:(...args)=>select(...args),hbxWorkbench,openPreviewTab:(...args)=>openPreviewTab(...args),validatePreviewPort:(...args)=>validatePreviewPort(...args),normalizePreviewPath:(...args)=>normalizePreviewPath(...args),sandboxPorts:(...args)=>sandboxPorts(...args),renderPorts:(...args)=>renderPorts(...args),setCenterMenuOpen:(...args)=>setCenterMenuOpen(...args),membersState,invitesState,pendingInvite});', context);
   return Object.assign(context.testing, {document, stored});
 }
 function terminal() { return {id: 'test-session', closed: false, ready: true, pendingBytes: 0, sending: Promise.resolve(), abort: new AbortController(), term: {options: {}}, observer: {disconnect() {}}}; }
@@ -3809,4 +3809,110 @@ test('console assets share footer bar height token, expose sidecar controls with
     const src = fs.readFileSync(__dirname + '/' + file, 'utf8');
     assert.doesNotMatch(src, /\.innerHTML\b/);
   }
+});
+
+test('hbxWorkbench switches between terminal and preview tabs without disposing PTY, deduplicates ports, and cleans up on generation change or workspace switch', async () => {
+  let replacedURL = '';
+  const ui = load({
+    location: {href: 'https://app.hybridbox.singularity-x.ai/console/', pathname: '/console/', search: ''},
+    history: {replaceState(_, __, next) { replacedURL = next; }},
+  });
+  ui.applySession({csrf: 'csrf-1', preview_enabled: true, preview_base_domain: 'preview.hybridbox.singularity-x.ai', user: {subject: 'alice', role: 'operator', project: 'prj-a'}, workspaces: [{project_id: 'prj-a', name: 'A'}, {project_id: 'prj-b', name: 'B'}]});
+  ui.app.authorized = ui.app.connected = true;
+  const sbx = {id: 'sbx-web', name: 'web', node_id: 'node-1', runtime: 'linux-firecracker', desired: 'running', observed: 'running', readiness: 'ready', generation: 2, boot_id: 'boot-2', access: {view: true, use: true, manage: true}, listening_ports: [{port: 3000, address: '127.0.0.1', process: 'node'}, {port: 5173, address: '0.0.0.0', process: 'vite'}, {port: 9222, address: '127.0.0.1', process: 'chrome'}]};
+  ui.app.data = {nodes: [{id: 'node-1', name: 'n1', online: true}], sandboxes: [sbx], operations: [], storage: []};
+
+  const ticketCalls = [];
+  const signals = [];
+  let resolveTicket;
+  ui.setAPI((path, body, opts) => {
+    ticketCalls.push({path, body});
+    if (opts?.signal) signals.push(opts.signal);
+    if (path.endsWith('/ports/3000/preview-ticket')) {
+      return Promise.resolve({url: 'https://3000-sbx-web.preview.hybridbox.singularity-x.ai/_hbx_auth?ticket=ptk_abc', origin: 'https://3000-sbx-web.preview.hybridbox.singularity-x.ai', port: 3000});
+    }
+    return new Promise(resolve => { resolveTicket = resolve; });
+  });
+
+  ui.select('sbx-web');
+  // Simulate live PTY terminal attached.
+  let disposed = 0, fits = 0, focused = 0;
+  ui.app.terminal = {...terminal(), sandbox: 'sbx-web', identity: JSON.stringify(['sbx-web', 2, 'boot-2']), fit: {fit() { fits++; }}, term: {cols: 80, rows: 24, options: {}, focus() { focused++; }, dispose() { disposed++; }}};
+
+  // Discovered ports omit blocked CDP 9222 and show count 2.
+  assert.deepEqual(Array.from(ui.sandboxPorts(sbx), p => p.port), [3000, 5173]);
+  assert.equal(ui.node('ports-tab-count').textContent, '2');
+  assert.equal(ui.node('ports-tab-count').hidden, false);
+
+  // Reserved ports rejected on frontend.
+  for (const bad of [22, 53, 3128, 9222, 0, 70000, 'abc']) {
+    assert.equal(ui.openPreviewTab(bad), null);
+  }
+  assert.equal(ui.hbxWorkbench.listTabs().length, 0);
+
+  // Open :3000 preview tab.
+  const tab3000 = ui.openPreviewTab(3000);
+  assert.ok(tab3000);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(ui.hbxWorkbench.activeTab(), 'preview:3000');
+  assert.equal(ui.node('terminal-pane').hidden, true);
+  assert.equal(ui.node('center-dynamic-panels').hidden, false);
+  assert.equal(disposed, 0, 'opening preview must never dispose live PTY');
+  assert.equal(tab3000.frame.hidden, false);
+  assert.equal(tab3000.frame.src, 'https://3000-sbx-web.preview.hybridbox.singularity-x.ai/_hbx_auth?ticket=ptk_abc');
+  assert.equal(tab3000.frame.getAttribute('referrerpolicy'), 'no-referrer');
+  assert.match(tab3000.frame.getAttribute('sandbox'), /allow-scripts/);
+  assert.match(replacedURL, /work=preview(?:%3A|:)3000/);
+
+  // Opening :3000 again deduplicates without adding a second tab.
+  ui.openPreviewTab(3000);
+  assert.equal(ui.hbxWorkbench.listTabs().length, 1);
+
+  // Switch back to Terminal tab -> preserves PTY and refits/focuses.
+  ui.hbxWorkbench.activateTab('terminal', {focus: true});
+  assert.equal(ui.node('terminal-pane').hidden, false);
+  assert.equal(ui.node('center-dynamic-panels').hidden, true);
+  assert.equal(disposed, 0);
+  assert.ok(fits >= 1 && focused >= 1);
+
+  // Open :5173 with pending ticket, then bump generation -> aborts in-flight ticket and resets to Terminal.
+  const tab5173 = ui.openPreviewTab(5173);
+  assert.equal(signals.at(-1).aborted, false);
+  sbx.generation = 3;
+  ui.renderDetail();
+  assert.equal(signals.at(-1).aborted, true, 'generation change must abort in-flight preview-ticket');
+  assert.equal(ui.hbxWorkbench.listTabs().length, 0);
+  assert.equal(ui.hbxWorkbench.activeTab(), 'terminal');
+  assert.equal(tab5173.frame.src, 'about:blank');
+
+  // Reopen :3000 and verify clearPrivateState (logout) destroys iframe and resets.
+  const tabAgain = ui.openPreviewTab(3000);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  ui.clearPrivateState();
+  assert.equal(ui.hbxWorkbench.listTabs().length, 0);
+  assert.equal(ui.hbxWorkbench.activeTab(), 'terminal');
+  assert.equal(tabAgain.frame.src, 'about:blank');
+  assert.equal(ui.app.previewEnabled, false);
+  if (resolveTicket) resolveTicket({});
+});
+
+test('deep link &work=preview:3000 restores preview tab and rejects reserved ports, and unconfigured gateway degrades gracefully', () => {
+  const ui = load({
+    location: {href: 'https://app.hybridbox.singularity-x.ai/console/?instance=sbx-one&tab=ports&work=preview:3000', pathname: '/console/', search: '?instance=sbx-one&tab=ports&work=preview:3000'},
+    history: {replaceState() {}},
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(ui.routeFromSearch('?instance=sbx-one&tab=ports&work=preview:3000'))), {view: 'sandboxes', sandbox: 'sbx-one', tab: 'ports', work: {kind: 'preview', port: 3000}});
+  assert.deepEqual(JSON.parse(JSON.stringify(ui.routeFromSearch('?instance=sbx-one&work=preview:9222'))), {view: 'sandboxes', sandbox: 'sbx-one', tab: 'overview'});
+  assert.deepEqual(JSON.parse(JSON.stringify(ui.routeFromSearch('?instance=sbx-one&work=preview:22'))), {view: 'sandboxes', sandbox: 'sbx-one', tab: 'overview'});
+
+  ui.applySession({csrf: 'csrf-1', preview_enabled: false});
+  ui.app.authorized = ui.app.connected = true;
+  ui.app.data = {nodes: [{id: 'n1', name: 'n1', online: true}], sandboxes: [{id: 'sbx-one', name: 'app-box', node_id: 'n1', runtime: 'mac-vz', desired: 'running', observed: 'running', readiness: 'ready', generation: 1, access: {view: true, use: true}, listening_ports: [{port: 3000, address: '127.0.0.1', process: 'node'}]}], operations: [], storage: []};
+
+  ui.applyInitialRoute('?instance=sbx-one&tab=ports&work=preview:3000');
+  assert.equal(ui.app.selected, 'sbx-one');
+  assert.equal(ui.app.tab, 'ports');
+  assert.equal(ui.hbxWorkbench.activeTab(), 'preview:3000');
+  const openTab = ui.hbxWorkbench.listTabs()[0];
+  assert.equal(openTab.port, 3000);
 });

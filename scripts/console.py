@@ -310,6 +310,7 @@ class Console:
             for sandbox in sandboxes:
                 recipe = sandbox.get('environment', {})
                 sandbox['environment'] = {k: recipe[k] for k in ('id', 'arch') if k in recipe}
+                sandbox['listening_ports'] = self.sandbox_listening_ports(sandbox)
             safe_nodes = [{k: v for k, v in node.items() if k not in ('address', 'peer_key')}
                           | {'online': online(node), 'transport_connected': bool(node.get('peer_key') and node.get('address')),
                              'creation': self.creation_choice(lab, node)} for node in nodes]
@@ -328,6 +329,24 @@ class Console:
             if self.can_manage_limits():
                 result['inventory'] = self.inventory(lab, operations, sandboxes)
             return result
+
+    def sandbox_can_use(self, sandbox):
+        access = sandbox.get('access')
+        if access is not None:
+            return isinstance(access, dict) and access.get('use') is True
+        if hasattr(self, 'user'):
+            return ((self.user['role'] == 'owner' or sandbox.get('owner') == self.user['subject'])
+                    and self.user['role'] != 'viewer')
+        return True
+
+    def sandbox_listening_ports(self, sandbox):
+        observed = str(sandbox.get('observed') or '').lower()
+        readiness = str(sandbox.get('readiness') or '').lower()
+        if (observed != 'running' or readiness != 'ready'
+                or sandbox.get('access_revoked') or not self.sandbox_can_use(sandbox)):
+            return []
+        ports = sandbox.get('listening_ports')
+        return list(ports) if isinstance(ports, list) else []
 
     def owned(self, lab, ident, permission='view'):
         if not isinstance(ident, str) or not ID.fullmatch(ident):
@@ -946,13 +965,13 @@ class Handler(BaseHTTPRequestHandler):
                     if c.bootstrap_used or not isinstance(token, str) or not secrets.compare_digest(token, c.bootstrap_token):
                         raise APIError(401, 'invalid_token', '登录链接已使用或无效，请重新生成')
                     c.bootstrap_used = True
-                return self.respond(200, {'csrf': c.csrf}, cookie='sbx_console=' + c.session_token + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800')
+                return self.respond(200, {'csrf': c.csrf, 'preview_enabled': False}, cookie='sbx_console=' + c.session_token + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800')
             if not sso:
                 self.identity()
             sharing_route = re.fullmatch(r'/api/sandboxes/([a-z][a-z0-9-]{0,62})/shares(/revoke)?', path)
             if not post:
                 if path == '/api/session':
-                    return self.respond(200, {'csrf': c.csrf, **({'user': c.user, 'mode': 'sso'} if sso else {})})
+                    return self.respond(200, {'csrf': c.csrf, 'preview_enabled': False, **({'user': c.user, 'mode': 'sso'} if sso else {})})
                 if path == '/api/state':
                     return self.respond(200, c.snapshot())
                 if path == '/api/admin/limits':

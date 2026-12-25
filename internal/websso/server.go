@@ -56,6 +56,10 @@ type Config struct {
 
 	// AllowedAvatarOrigins adds HTTPS origins to the console's same-origin avatar policy.
 	AllowedAvatarOrigins []string `json:"allowed_avatar_origins,omitempty"`
+
+	// PreviewBaseDomain enables isolated web preview origins at
+	// <port>-<sandbox-id>.<preview_base_domain> (e.g. preview.hybridbox.singularity-x.ai).
+	PreviewBaseDomain string `json:"preview_base_domain,omitempty"`
 }
 
 type Identity struct {
@@ -92,6 +96,11 @@ type session struct {
 	files      map[string]*filePeer
 	fileBusy   bool
 	fileCancel context.CancelFunc
+	// Protected by Server.mu. Isolated preview bindings, PortForwardSession pools,
+	// and active preview WebSockets revoked atomically on logout or workspace switch.
+	previewSessions map[string]*previewSession
+	previewPools    map[previewPoolKey]*previewPool
+	previewWS       map[string]*trackedPreviewWS
 }
 type Server struct {
 	onboarding                              *onboardingFiles
@@ -106,6 +115,8 @@ type Server struct {
 	mu                                      sync.Mutex
 	transactions                            map[string]transaction
 	sessions                                map[string]*session
+	previewTickets                          map[string]previewTicket
+	previewSessions                         map[string]*previewSession
 	now                                     func() time.Time
 	stop                                    chan struct{}
 	done                                    chan struct{}
@@ -114,6 +125,7 @@ type Server struct {
 	terminalPolicy                          terminalPolicy
 	callbackLog                             *log.Logger
 	dialFiles                               fileDialer
+	dialPreview                             previewDialer
 }
 
 func ReadConfig(path string) (Config, error) {
@@ -167,6 +179,12 @@ func newServer(ctx context.Context, c Config, oidcClient *http.Client) (*Server,
 	if e != nil {
 		return nil, fmt.Errorf("public origin: %w", e)
 	}
+	if e := validatePreviewBaseDomain(c.PreviewBaseDomain); e != nil {
+		return nil, fmt.Errorf("preview base domain: %w", e)
+	}
+	if c.PreviewBaseDomain != "" && (c.PreviewBaseDomain == origin.Host || strings.HasSuffix(origin.Host, "."+c.PreviewBaseDomain)) {
+		return nil, errors.New("preview_base_domain must not overlap public_origin")
+	}
 	// Only validated configuration may supply additional CSP source expressions.
 	var avatars []string
 	for _, raw := range c.AllowedAvatarOrigins {
@@ -213,7 +231,7 @@ func newServer(ctx context.Context, c Config, oidcClient *http.Client) (*Server,
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}
 	transport.Proxy = nil
-	s := &Server{cfg: c, origin: origin, upstream: upstream, now: time.Now, transactions: map[string]transaction{}, sessions: map[string]*session{}, stop: make(chan struct{}), done: make(chan struct{}), oidcClient: &http.Client{Timeout: 10 * time.Second, CheckRedirect: noRedirect}, controlClient: &http.Client{Transport: transport, Timeout: 5 * time.Second, CheckRedirect: noRedirect}, bridgeClient: &http.Client{Timeout: 2 * time.Second, CheckRedirect: noRedirect}}
+	s := &Server{cfg: c, origin: origin, upstream: upstream, now: time.Now, transactions: map[string]transaction{}, sessions: map[string]*session{}, previewTickets: map[string]previewTicket{}, previewSessions: map[string]*previewSession{}, stop: make(chan struct{}), done: make(chan struct{}), oidcClient: &http.Client{Timeout: 10 * time.Second, CheckRedirect: noRedirect}, controlClient: &http.Client{Transport: transport, Timeout: 5 * time.Second, CheckRedirect: noRedirect}, bridgeClient: &http.Client{Timeout: 2 * time.Second, CheckRedirect: noRedirect}}
 	if s.onboarding, e = loadOnboarding(c); e != nil {
 		return nil, e
 	}
@@ -221,6 +239,7 @@ func newServer(ctx context.Context, c Config, oidcClient *http.Client) (*Server,
 	s.terminalPolicy = defaultTerminalPolicy()
 	s.callbackLog = log.Default()
 	s.dialFiles = s.openFiles
+	s.dialPreview = s.openPreviewTransport
 	if c.IssuerConnectAddress != "" {
 		s.oidcClient, e = oidcnet.NewClient(c.Issuer, c.IssuerConnectAddress)
 		if e != nil {
@@ -269,6 +288,9 @@ func newServer(ctx context.Context, c Config, oidcClient *http.Client) (*Server,
 			if len(avatars) > 0 && r.Request != nil && consolePage(r.Request.URL.Path) {
 				policy = strings.Replace(policy, "img-src 'self' data:;", "img-src 'self' data: "+strings.Join(avatars, " ")+";", 1)
 			}
+			if s.cfg.PreviewBaseDomain != "" && r.Request != nil && consolePage(r.Request.URL.Path) {
+				policy = strings.TrimRight(strings.TrimSpace(policy), ";") + "; frame-src " + s.previewOriginWildcard() + ";"
+			}
 			r.Header.Set("Content-Security-Policy", policy)
 		}
 		r.Header.Del("Set-Cookie")
@@ -300,10 +322,13 @@ func (s *Server) Close() {
 			v.cancelBridge()
 		}
 		s.sessions = map[string]*session{}
+		s.previewTickets = map[string]previewTicket{}
+		s.previewSessions = map[string]*previewSession{}
 		s.mu.Unlock()
 		for _, v := range old {
 			s.cancelTerminals(v)
 			s.cancelFiles(v)
+			s.cancelPreviews(v)
 		}
 		// Cancel every stream before waiting for the janitor or a slow, unrelated
 		// proxied HTTP request to release its active lock.
@@ -463,17 +488,33 @@ func publicAsset(path string) bool {
 	return false
 }
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
+	if r.Host != s.origin.Host {
+		if port, sandboxID, ok := parsePreviewHost(r.Host, s.cfg.PreviewBaseDomain); ok {
+			s.servePreview(w, r, port, sandboxID)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("X-Frame-Options", "DENY")
+		fail(w, 403, "host mismatch")
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Frame-Options", "DENY")
-	if r.Host != s.origin.Host {
-		fail(w, 403, "host mismatch")
-		return
-	}
 	if o := r.Header.Get("Origin"); o != "" && o != s.cfg.PublicOrigin {
 		fail(w, 403, "origin mismatch")
 		return
+	}
+	// Preview subdomains are same-site to the main console origin; reject any
+	// non-same-origin browser fetch to /api/* or /auth/logout.
+	if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/auth/logout" {
+		if sfs := r.Header.Get("Sec-Fetch-Site"); sfs != "" && sfs != "same-origin" {
+			fail(w, 403, "cross-origin API request denied")
+			return
+		}
 	}
 	// Company portals may link to the console. Only top-level document GETs
 	// enter anonymously across sites; API calls and embedded resources remain blocked.
@@ -551,7 +592,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 				fail(w, 405, "GET required")
 				return
 			}
-			respond(w, 200, v.payload(view))
+			respond(w, 200, s.sessionPayload(v, view))
 			return
 		}
 		if fallback && r.URL.Path != "/api/session/project" {
@@ -575,6 +616,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if s.sharing(w, r, v, identity.Project) {
+			return
+		}
+		if s.previewTicketRoute(w, r, v, identity) {
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/sandboxes/") && strings.HasSuffix(r.URL.Path, "/files") {
@@ -978,6 +1022,7 @@ func (s *Server) remove(id string) {
 	if ok {
 		s.cancelTerminals(v)
 		s.cancelFiles(v)
+		s.cancelPreviews(v)
 		v.active.Lock()
 		defer v.active.Unlock()
 		s.closeBackend(id)
@@ -1021,6 +1066,7 @@ func (s *Server) janitor() {
 			for _, id := range expired {
 				s.remove(id)
 			}
+			s.sweepPreviews()
 		}
 	}
 }

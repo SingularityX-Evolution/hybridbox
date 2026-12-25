@@ -71,7 +71,7 @@ func (s *Server) workspaceAPI(w http.ResponseWriter, r *http.Request, v *session
 			return true
 		}
 		if next, ok := s.switchWorkspace(w, r, v, identity, req.ProjectID); ok {
-			respond(w, 200, v.payload(next))
+			respond(w, 200, s.sessionPayload(v, next))
 		}
 		return true
 	}
@@ -146,7 +146,7 @@ func (s *Server) workspaceAPI(w http.ResponseWriter, r *http.Request, v *session
 			return true
 		}
 		if next, ok := s.switchWorkspace(w, r, v, identity, result.ProjectID); ok {
-			respond(w, status, map[string]any{wrapper: data, "session": v.payload(next)})
+			respond(w, status, map[string]any{wrapper: data, "session": s.sessionPayload(v, next)})
 		}
 	case issue:
 		var invite map[string]any
