@@ -1,0 +1,178 @@
+{
+  "budget_kb": 900,
+  "scroll_budget_kb": 1600,
+  "render": true,
+  "demos": [
+    {
+      "name": "use",
+      "steps": [
+        {
+          "act": "copy-in",
+          "state": "running",
+          "says": {
+            "en": "/workspace",
+            "zh": "/workspace"
+          }
+        },
+        {
+          "act": "test",
+          "state": "running"
+        },
+        {
+          "act": "fix",
+          "state": "running"
+        },
+        {
+          "act": "test",
+          "state": "running"
+        },
+        {
+          "act": "snapshot",
+          "state": "running"
+        },
+        {
+          "act": "stop",
+          "state": "stopped",
+          "says": {
+            "en": "secrets",
+            "zh": "机密数据"
+          }
+        },
+        {
+          "act": "start",
+          "state": "running"
+        },
+        {
+          "act": "delete",
+          "state": "deleted"
+        },
+        {
+          "act": "settings"
+        },
+        {
+          "act": "memory",
+          "value": "4096"
+        },
+        {
+          "act": "create",
+          "state": "running"
+        }
+      ]
+    },
+    {
+      "name": "request",
+      "steps": [
+        {
+          "act": "next",
+          "state": "asked"
+        },
+        {
+          "act": "next",
+          "state": "checked"
+        },
+        {
+          "act": "next",
+          "state": "started"
+        },
+        {
+          "act": "next",
+          "state": "granted",
+          "says": {
+            "en": "5 minutes",
+            "zh": "5 分钟"
+          }
+        },
+        {
+          "act": "next",
+          "state": "connected"
+        },
+        {
+          "act": "control"
+        },
+        {
+          "act": "open",
+          "value": "40"
+        }
+      ]
+    },
+    {
+      "name": "network",
+      "steps": [
+        {
+          "act": "stop",
+          "state": "closed"
+        },
+        {
+          "act": "start",
+          "state": "open"
+        }
+      ]
+    },
+    {
+      "name": "snapshots",
+      "steps": [
+        {
+          "act": "next",
+          "state": "restored"
+        },
+        {
+          "act": "next",
+          "state": "changed",
+          "says": {
+            "en": "3 of the 16",
+            "zh": "3 个"
+          }
+        },
+        {
+          "act": "next",
+          "state": "updated"
+        }
+      ]
+    },
+    {
+      "name": "pool",
+      "steps": [
+        {
+          "act": "claim",
+          "state": "claimed"
+        },
+        {
+          "act": "delete",
+          "state": "destroyed"
+        }
+      ]
+    },
+    {
+      "name": "teams",
+      "steps": [
+        {
+          "act": "manage",
+          "state": "manage"
+        },
+        {
+          "act": "view",
+          "state": "view"
+        },
+        {
+          "act": "revoke",
+          "state": "private"
+        }
+      ]
+    },
+    {
+      "name": "quota",
+      "steps": [
+        {
+          "act": "vcpu",
+          "state": "refused",
+          "value": "6"
+        },
+        {
+          "act": "vcpu",
+          "state": "allowed",
+          "value": "2"
+        }
+      ]
+    }
+  ]
+}

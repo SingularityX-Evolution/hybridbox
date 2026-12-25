@@ -440,7 +440,7 @@ func TestCrossSitePortalNavigationIsNarrowlyAllowed(t *testing.T) {
 
 func TestPublicProductAssetsAreAllowlisted(t *testing.T) {
 	f := setup(t)
-	for _, path := range []string{"/", "/login", "/login/", "/login?next=%2Fconsole%2F", "/login/styles.css", "/login/app.js", "/brand.css", "/console/app.js", "/console/prefs.js", "/console/theme.css", "/console/i18n.js", "/console/work.js", "/console/favicon.svg", "/console/vendor/xterm/xterm.js", "/favicon.svg", "/hybrid-landscape.svg"} {
+	for _, path := range []string{"/", "/login", "/login/", "/login?next=%2Fconsole%2F", "/login/styles.css", "/login/app.js", "/brand.css", "/console/app.js", "/console/prefs.js", "/console/theme.css", "/console/i18n.js", "/console/work.js", "/console/favicon.svg", "/console/vendor/xterm/xterm.js", "/favicon.svg"} {
 		if w := f.request("GET", path, nil, nil); w.Code != 200 {
 			t.Fatalf("public asset %s: %d", path, w.Code)
 		}
@@ -452,6 +452,60 @@ func TestPublicProductAssetsAreAllowlisted(t *testing.T) {
 	}
 	if w := f.request("GET", "/api/state", nil, nil); w.Code != 401 {
 		t.Fatal("API became public", w.Code)
+	}
+}
+
+// A landing file that is missing from the list breaks the page only in
+// production, so compare the list with the directory in both directions.
+func TestLandingAssetsMatchDist(t *testing.T) {
+	unserved := map[string]bool{"index.html": true, "install.sh": true, "install.ps1": true}
+	entries, err := os.ReadDir(filepath.Join("..", "..", "sites", "landing", "dist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]bool{}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == ".DS_Store" {
+			continue
+		}
+		if entry.IsDir() {
+			t.Errorf("sites/landing/dist/%s: the gateway serves flat files only", name)
+			continue
+		}
+		found[name] = true
+		if !unserved[name] && !landingAssets["/"+name] {
+			t.Errorf("sites/landing/dist/%s is missing from landingAssets", name)
+		}
+	}
+	for name := range unserved {
+		if !found[name] {
+			t.Errorf("sites/landing/dist/%s is missing", name)
+		}
+		if name != "index.html" && publicAsset("/"+name) {
+			t.Errorf("%s must stay out of the gateway", name)
+		}
+	}
+	f := setup(t)
+	for path := range landingAssets {
+		if !found[strings.TrimPrefix(path, "/")] {
+			t.Errorf("landingAssets has %s, which is not in sites/landing/dist", path)
+		}
+		for _, method := range []string{"GET", "HEAD"} {
+			if w := f.request(method, path, nil, nil); w.Code != http.StatusOK {
+				t.Errorf("anonymous %s %s: %d", method, path, w.Code)
+			}
+		}
+		for _, bad := range []string{path + "/", path + "/secret", "/." + path, "/.." + path, "/%2e%2e" + path, "/dist" + path, "/console/.." + path, path + ".map"} {
+			if w := f.request("GET", bad, nil, nil); w.Code == http.StatusOK {
+				t.Errorf("GET %s was served", bad)
+			}
+		}
+	}
+	for _, path := range []string{"/install.sh", "/install.ps1", "/preview.html", "/README.md", "/hybridbox-site.zip", "/.gitignore"} {
+		if w := f.request("GET", path, nil, nil); w.Code != http.StatusNotFound {
+			t.Errorf("unlisted file %s: %d", path, w.Code)
+		}
 	}
 }
 

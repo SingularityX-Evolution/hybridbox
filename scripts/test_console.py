@@ -160,6 +160,43 @@ class HTTPTest(HTTPFixture):
                          '/login/%2e%2e/config.json', '/login/vendor/private', '/brand.css/secret'):
                 self.assertIsNone(console.static_asset(path, enterprise))
 
+    def test_landing_assets_match_dist(self):
+        unserved = {'index.html', 'brand.css', 'install.sh', 'install.ps1'}
+        entries = [item for item in console.LANDING.iterdir() if item.name != '.DS_Store']
+        self.assertEqual([item.name for item in entries if not item.is_file()], [], 'dist must stay flat')
+        self.assertEqual(sorted(console.LANDING_ASSETS), sorted({item.name for item in entries} - unserved))
+        self.assertEqual(unserved - {item.name for item in entries}, set())
+        self.assertEqual(len(console.LANDING_ASSETS), len(set(console.LANDING_ASSETS)))
+        for name in console.LANDING_ASSETS:
+            self.assertIn(Path(name).suffix, console.CONTENT_TYPES, name)
+
+    def test_landing_page_is_public_in_enterprise_mode_only_by_exact_name(self):
+        # The enterprise bridge needs only these to answer public requests.
+        self.server.sso = SimpleNamespace(authenticate=Mock(side_effect=console.APIError(401, 'session_required', 'login')))
+        types = {'html': 'text/html; charset=utf-8', 'js': 'text/javascript; charset=utf-8',
+                 'css': 'text/css; charset=utf-8', 'svg': 'image/svg+xml', 'woff2': 'font/woff2',
+                 'webp': 'image/webp', 'avif': 'image/avif', 'png': 'image/png', 'txt': 'text/plain; charset=utf-8'}
+        for path, name in [('/', 'index.html'), ('/?lang=zh', 'index.html'), ('/brand.css', 'brand.css')] + [
+                ('/' + name, name) for name in console.LANDING_ASSETS]:
+            with self.subTest(path=path):
+                status, headers, body = self.request(path=path)
+                self.assertEqual(status, 200)
+                self.assertEqual(headers['Content-Type'], types[name.rsplit('.', 1)[1]])
+                self.assertEqual(headers['X-Content-Type-Options'], 'nosniff')
+                self.assertEqual(headers['Cache-Control'], 'no-store')
+                self.assertIn("script-src 'self';", headers['Content-Security-Policy'])
+                self.assertEqual(body, (console.LANDING / name).read_bytes())
+        self.server.sso.authenticate.assert_not_called()
+        for name in console.LANDING_ASSETS:
+            for path in ('/' + name + '/', '/' + name + '/secret', '/../' + name, '/%2e%2e/' + name,
+                         '/./' + name, '//' + name, '/dist/' + name, '/' + name + '.map', '/' + name.upper()):
+                with self.subTest(path=path):
+                    self.assertIsNone(console.static_asset(path, True))
+        for path in ('/install.sh', '/install.ps1', '/preview.html', '/hybridbox-site.zip', '/README.md',
+                     '/.gitignore', '/../../scripts/console.py', '/%2e%2e/%2e%2e/scripts/console.py'):
+            with self.subTest(path=path):
+                self.assertEqual(self.request(path=path)[0], 404)
+
     def test_every_asset_linked_by_the_pages_is_served_in_all_modes(self):
         # A linked file missing from the allowlist is a 404 only in production.
         for page in (console.STATIC / 'index.html', console.LOGIN / 'index.html'):

@@ -38,8 +38,74 @@ LOGIN = ROOT / 'sites/login'
 CONSOLE_ASSETS = ('app.js', 'styles.css', 'prefs.js', 'theme.css', 'i18n.js', 'work.js',
                   'favicon.svg', 'vendor/xterm/xterm.js',
                   'vendor/xterm/xterm.css', 'vendor/xterm/addon-fit.js')
-LANDING_ASSETS = ('app.js', 'styles.css', 'favicon.svg', 'hybrid-landscape.svg',
-                  'hybrid-landscape-mobile.svg')
+# Files of the landing page, by exact name. internal/websso/server.go keeps the same
+# list and tests on both sides compare it with the directory. The installers stay out.
+LANDING_ASSETS = (
+    'app.js',
+    'architecture.js',
+    'arrow.svg',
+    'explain.js',
+    'favicon.svg',
+    'fonts-license.txt',
+    'gl.js',
+    'language.js',
+    'mark.svg',
+    'mono.woff2',
+    'network.js',
+    'pool.js',
+    'sandbox.js',
+    'sc-400.woff2',
+    'sc-700.woff2',
+    'scene.js',
+    'shaders.js',
+    'shapes.js',
+    'snapshots.js',
+    'still-architecture-closed.webp',
+    'still-architecture-open.webp',
+    'still-network-off.webp',
+    'still-network-on.webp',
+    'still-pool-taken.webp',
+    'still-pool-waiting.webp',
+    'still-sandbox-linux-copied.webp',
+    'still-sandbox-linux-created.webp',
+    'still-sandbox-linux-deleted.webp',
+    'still-sandbox-linux-none.webp',
+    'still-sandbox-linux-project.webp',
+    'still-sandbox-linux-stopped.webp',
+    'still-sandbox-mac-copied.webp',
+    'still-sandbox-mac-created.webp',
+    'still-sandbox-mac-deleted.webp',
+    'still-sandbox-mac-none.webp',
+    'still-sandbox-mac-project.webp',
+    'still-sandbox-mac-stopped.webp',
+    'still-snapshots-tall-0.webp',
+    'still-snapshots-tall-1.webp',
+    'still-snapshots-tall-2.webp',
+    'still-snapshots-tall-3.webp',
+    'still-snapshots-tall-4.webp',
+    'still-snapshots-wide-0.webp',
+    'still-snapshots-wide-1.webp',
+    'still-snapshots-wide-2.webp',
+    'still-snapshots-wide-3.webp',
+    'still-snapshots-wide-4.webp',
+    'styles.css',
+    'teams.js',
+    'text.woff2',
+    'use.js',
+    'wide.woff2',
+    'words.js',
+)
+CONTENT_TYPES = {
+    '.html': 'text/html; charset=utf-8',
+    '.js': 'text/javascript; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.svg': 'image/svg+xml',
+    '.woff2': 'font/woff2',
+    '.webp': 'image/webp',
+    '.avif': 'image/avif',
+    '.png': 'image/png',
+    '.txt': 'text/plain; charset=utf-8',
+}
 MAX_BODY = 16 * 1024
 ID = re.compile(r'^[a-z][a-z0-9-]{0,62}$')
 REQUEST = re.compile(r'^[a-zA-Z0-9-]{8,80}$')
@@ -862,9 +928,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise APIError(400, 'invalid_path', '不支持查询参数')
             c = self.server.console
             if not post and asset:
-                kind = {'.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
-                        '.svg': 'image/svg+xml'}.get(asset.suffix, 'text/html; charset=utf-8')
-                return self.respond(200, asset.read_bytes(), kind)
+                return self.respond(200, asset.read_bytes(), CONTENT_TYPES[asset.suffix])
             if not path.startswith('/api/'):
                 return self.respond(404, {'error': {'code': 'not_found', 'message': '页面不存在'}})
             if sso:
