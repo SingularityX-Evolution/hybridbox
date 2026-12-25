@@ -26,7 +26,7 @@ float exitRB(vec3 ro, vec3 rd, vec3 h, float r, out vec3 n){
   vec3 m=1./(rd+vec3(equal(rd,vec3(0.)))*1e-6);
   vec3 s=sign(m);
   vec3 t3=(s*h-ro)*m;
-  float t; 
+  float t;
   if(t3.x<t3.y&&t3.x<t3.z){t=t3.x;n=vec3(s.x,0.,0.);} else if(t3.y<t3.z){t=t3.y;n=vec3(0.,s.y,0.);} else {t=t3.z;n=vec3(0.,0.,s.z);}
   t=max(t,0.);
   vec3 p=ro+rd*t; vec2 q=abs(p.xz)-(h.xz-r);
@@ -106,7 +106,7 @@ vec3 floorT(vec2 xz){ vec2 uv=(xz-uFloor.yz)/uFloor.w*.5+.5; vec2 e=smoothstep(v
 
 const toneS = /* glsl */`
 uniform float uExpo;
-vec3 tone(vec3 c){ c*=uExpo; vec3 k=vec3(.80); vec3 hi=k+(1.-k)*(1.-exp(-(c-k)/(1.-k)*.55)); c=mix(c,hi,step(k,c)); 
+vec3 tone(vec3 c){ c*=uExpo; vec3 k=vec3(.80); vec3 hi=k+(1.-k)*(1.-exp(-(c-k)/(1.-k)*.55)); c=mix(c,hi,step(k,c));
   return mix(c*12.92,1.055*pow(max(c,1e-5),vec3(1./2.4))-.055,step(.0031308,c)); }
 `;
 
@@ -141,7 +141,7 @@ vec3 outside(int skip, vec3 p, vec3 d, int steps){
     if(k>=steps) break;
     float best=1e9,bf=0.; int bi=-1; vec3 bn;
     for(int i=0;i<MAXB;i++){ if(i>=uN) break; if(i==skip) continue;
-      vec3 o=toL(i,p); vec3 e=dirL(i,d); 
+      vec3 o=toL(i,p); vec3 e=dirL(i,d);
       float r2=dot(bh[i].xyz,bh[i].xyz); float tb=dot(o,e); if(dot(o,o)-tb*tb>r2) continue;
       float a,b; vec3 n;
       if(hitRB(o,e,bh[i].xyz,br[i],a,b,n)&&b>.004&&max(a,0.)<best){best=max(a,0.);bf=b;bi=i;bn=n;} }
@@ -189,7 +189,7 @@ void medium(vec3 o, vec3 r, float t, inout vec3 T, inout vec3 L){
 // the seed coin, milled steel, sunk in the slab
 bool coin(vec3 o, vec3 r, float t, out vec3 n, out float th){
   vec3 p=o-uCyl.xyz; float R=uCyl.w,H=.045; float a=dot(r.xz,r.xz)+1e-7,b=dot(p.xz,r.xz),c=dot(p.xz,p.xz)-R*R; float d=b*b-a*c; if(d<0.) return false;
-  float s=sqrt(d),t0=(-b-s)/a; float y=p.y+r.y*t0; 
+  float s=sqrt(d),t0=(-b-s)/a; float y=p.y+r.y*t0;
   if(t0>0.&&abs(y)<H){ th=t0; n=normalize(vec3(p.x+r.x*t0,0.,p.z+r.z*t0)); return th<t; }
   th=(-sign(r.y)*H-p.y)/r.y; vec2 q=p.xz+r.xz*th; if(th>0.&&dot(q,q)<R*R&&th<t){ n=vec3(0.,-sign(r.y),0.); return true; }
   return false;
@@ -217,7 +217,7 @@ vec3 inside(vec3 P, vec3 d){
 }
 float occl(vec3 P, vec3 N, out vec3 tint){ // soft contact darkening of metal by what stands on it
   float a=1.; tint=vec3(1.);
-  for(int i=0;i<MAXB;i++){ if(i>=uN) break; if(i==uId) continue; vec3 q=toL(i,P+N*.01); vec3 h=bh[i].xyz; 
+  for(int i=0;i<MAXB;i++){ if(i>=uN) break; if(i==uId) continue; vec3 q=toL(i,P+N*.01); vec3 h=bh[i].xyz;
     float gy=max(abs(q.y)-h.y,0.); if(gy>1.6) continue;
     vec2 e=abs(q.xz)-h.xz+br[i]; float s=length(max(e,0.))+min(max(e.x,e.y),0.)-br[i];
     float spread=.10+gy*.55+h.y*.22; float o=smoothstep(spread,-spread*.9,s)*exp(-gy*1.5);
@@ -230,9 +230,9 @@ void main(){
   if(dot(N,V)<0.) N=normalize(N-V*dot(N,V)*1.02);
   vec3 lp=vL;
   if(uDissolve>0.){ float n=hash(floor(vL.xz*34.))*.45+hash(floor(vL.xz*90.+7.))*.25+.3*(vL.y*2.+.5); if(n<uDissolve*1.15-.08) discard; }
-  vec3 col; 
+  vec3 col;
   // printed marks
-  float ink=0.; 
+  float ink=0.;
   if(uDecal.w>0.){ vec3 ln=vLN; vec2 q=vec2(-9.); bool on=false;
     if(uDecalPos.w>.5){ if(ln.y>.99){ q=vec2(lp.x,-lp.z); on=true; } }
     else { if(abs(ln.z)>.99){q=vec2(lp.x*sign(ln.z),lp.y);on=true;} else if(abs(ln.x)>.99&&uDecalPos.w>-.5){q=vec2(-lp.z*sign(ln.x),lp.y);on=true;} }
@@ -331,7 +331,7 @@ uniform float uFade; uniform float uGain;
 ${floorS}
 float hash(vec2 p){ vec3 q=fract(vec3(p.xyx)*.1031); q+=dot(q,q.yzx+33.33); return fract((q.x+q.y)*q.z); }
 void main(){
-  float e=uFloor.w/uShadowPx; vec3 s=(floorT(vP.xz+vec2(e,e*.4))+floorT(vP.xz+vec2(-e*.4,e))+floorT(vP.xz+vec2(-e,-e*.4))+floorT(vP.xz+vec2(e*.4,-e)))*.25; s=clamp(s,0.,1.); s=pow(s,vec3(uGain)); 
+  float e=uFloor.w/uShadowPx; vec3 s=(floorT(vP.xz+vec2(e,e*.4))+floorT(vP.xz+vec2(-e*.4,e))+floorT(vP.xz+vec2(-e,-e*.4))+floorT(vP.xz+vec2(e*.4,-e)))*.25; s=clamp(s,0.,1.); s=pow(s,vec3(uGain));
   s=mix(s*12.92,1.055*pow(s,vec3(1./2.4))-.055,step(.0031308,s)); // multiply in display space
   vec2 ed=gl_FragCoord.xy/uRes.xy; float ef=mix(1.,smoothstep(0.,.2,ed.y),uRes.z)*mix(1.,smoothstep(0.,.07,min(ed.x,1.-ed.x)),uRes.w); s=1.-(1.-s)*uFade*ef; s+=(hash(gl_FragCoord.xy+9.)-.5)/200.*step(.001,1.-min(s.r,min(s.g,s.b)));
   s=clamp(s,0.,1.);

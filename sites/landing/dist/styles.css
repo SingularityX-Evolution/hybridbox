@@ -2,8 +2,8 @@
 @font-face { font-family: "Cast"; src: url("text.woff2") format("woff2"); font-weight: 400 700; font-stretch: 75% 100%; font-display: swap; }
 @font-face { font-family: "Cast Wide"; src: url("wide.woff2") format("woff2"); font-display: swap; }
 @font-face { font-family: "Cast Mono"; src: url("mono.woff2") format("woff2"); font-weight: 100 800; font-stretch: 75% 112.5%; font-display: swap; }
-@font-face { font-family: "Cast SC"; src: url("sc-400.woff2") format("woff2"); font-weight: 400; font-display: swap; unicode-range: U+3000-303F, U+4E00-9FFF, U+FF00-FFEF; }
-@font-face { font-family: "Cast SC"; src: url("sc-700.woff2") format("woff2"); font-weight: 700; font-display: swap; unicode-range: U+3000-303F, U+4E00-9FFF, U+FF00-FFEF; }
+@font-face { font-family: "Cast SC"; src: url("sc-400.woff2") format("woff2"); font-weight: 400; font-display: swap; unicode-range: U+2014, U+3000-303F, U+4E00-9FFF, U+FF00-FFEF; }
+@font-face { font-family: "Cast SC"; src: url("sc-700.woff2") format("woff2"); font-weight: 700; font-display: swap; unicode-range: U+2014, U+3000-303F, U+4E00-9FFF, U+FF00-FFEF; }
 
 :root {
   --bg: #e9edf0; --paper: #f7f9fa; --ink: #101415; --line: #aab4b8; --edge: #7b878c;

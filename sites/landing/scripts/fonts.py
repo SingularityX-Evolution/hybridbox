@@ -20,9 +20,9 @@ dist = Path(__file__).resolve().parents[1] / "dist"
 FONTS = [
     # output, source, Latin range (empty: the page's Chinese text), layout features
     ("wide.woff2", "@fontsource/special-gothic-expanded-one/files/special-gothic-expanded-one-latin-400-normal.woff2",
-     "U+0020-007E", "*"),
+     "U+0020-007E,U+2014,U+2018,U+2019", "*"),
     ("text.woff2", "@fontsource-variable/special-gothic/files/special-gothic-latin-standard-normal.woff2",
-     "U+0020-007E,U+00A0,U+00B7,U+00D7,U+2013,U+2018,U+2019,U+201C,U+201D,U+2026,U+2190-2193,U+2713", "*"),
+     "U+0020-007E,U+00A0,U+00B7,U+00D7,U+2013,U+2014,U+2018,U+2019,U+201C,U+201D,U+2026,U+2190-2193,U+2713", "*"),
     ("mono.woff2", "@fontsource-variable/martian-mono/files/martian-mono-latin-standard-normal.woff2",
      "U+0020-007E,U+2026", "*"),
     ("sc-400.woff2", "@fontsource/noto-sans-sc/files/noto-sans-sc-chinese-simplified-400-normal.woff2", "", ""),
@@ -36,7 +36,7 @@ def page_text():
 
 def han(text):
     """Chinese characters and full-width marks: everything the Latin fonts lack."""
-    return {char for char in text if ord(char) > 0x2E7F or char in "“”‘’·…"}
+    return {char for char in text if ord(char) > 0x2E7F or char in "“”‘’·…—"}
 
 
 def build(packages):
@@ -51,7 +51,14 @@ def check():
     text, failed = han(page_text()), False
     for output, _, latin, _ in FONTS:
         cmap = TTFont(dist / output).getBestCmap()
-        wanted = {chr(code) for code in range(0x20, 0x7F)} if latin else {char for char in text if ord(char) > 0x2E7F}
+        if latin:
+            wanted = {chr(code) for code in range(0x20, 0x7F)}
+            if "U+2014" in latin:
+                wanted.add("—")
+            if "U+2019" in latin:
+                wanted.add("’")
+        else:
+            wanted = text
         missing = "".join(sorted(char for char in wanted if ord(char) not in cmap))
         failed = failed or bool(missing)
         print(f"{output}: {len(cmap)} characters, missing: {missing or 'none'}")

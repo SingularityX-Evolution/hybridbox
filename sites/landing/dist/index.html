@@ -4,8 +4,11 @@
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Hybridbox: Linux sandboxes for developers and AI coding agents</title>
-<meta name="description" content="Hybridbox starts small, isolated Linux virtual machines on the Macs and Linux boxes you own, for developers and AI coding agents.">
+<title>Hybridbox — Share one computer. Use a whole cluster.</title>
+<meta name="description" content="Contribute an idle Linux PC or Apple silicon Mac to a shared sandbox pool, and run developers’ and AI coding agents’ workloads in isolated microVMs across the cluster.">
+<meta property="og:title" content="Hybridbox — Share one computer. Use a whole cluster.">
+<meta property="og:description" content="Contribute an idle Linux PC or Apple silicon Mac to a shared sandbox pool, and run developers’ and AI coding agents’ workloads in isolated microVMs across the cluster.">
+<meta property="og:type" content="website">
 <meta name="theme-color" content="#e9edf0">
 <link rel="icon" href="mark.svg" type="image/svg+xml">
 <link rel="preload" href="text.woff2" as="font" type="font/woff2" crossorigin>
@@ -30,13 +33,13 @@
 
 <section class="hero" id="top">
   <div class="hero-words">
-    <h1 data-t="h1">Linux sandboxes for developers and AI coding agents, on machines you own</h1>
-    <p data-t="lead">Small virtual machines on your own Mac or Linux box, where an agent can run code and tests. It sees only the files you give it, and has no network until you allow it.</p>
+    <h1 data-t="h1">Share one computer. Use a whole cluster.</h1>
+    <p data-t="lead">Contribute an idle Mac or Linux box to a shared pool—and spin up isolated Linux microVMs for your coding agents across the cluster whenever you need them. Self-hosted and team pools today, built toward open community compute. Every sandbox is isolated by default: it sees only the files you give it, and has no network until you allow it.</p>
     <div class="install">
       <div class="pick os needs-script" role="group" aria-label="Operating system" data-ta="osLabel"><button type="button" data-os="sh" aria-pressed="true">macOS, Linux</button><button type="button" data-os="ps" aria-pressed="false">Windows</button></div>
       <div class="command"><code tabindex="0" data-install>curl -fsSL https://<span>hybridbox.singularity-x.ai/install.sh | sh</span></code><button type="button" class="needs-script" data-copy><span data-t="copy">Copy</span></button></div>
     </div>
-    <p class="links"><a href="https://app.hybridbox.singularity-x.ai/console/" target="_blank" rel="noopener noreferrer" data-t="openConsole">Open the console</a><a href="#use" data-t="heroTry">Try one</a><a href="https://github.com/SingularityX-Evolution/hybridbox/tree/main/docs" data-t="docs">Docs</a><a href="https://github.com/SingularityX-Evolution/hybridbox">GitHub</a></p>
+    <p class="links"><a href="https://app.hybridbox.singularity-x.ai/console/" target="_blank" rel="noopener noreferrer" data-t="openConsole">Open Console</a><a href="#use" data-t="heroTry">Try the demo</a><a href="https://github.com/SingularityX-Evolution/hybridbox/tree/main/docs" data-t="docs">Docs</a><a href="https://github.com/SingularityX-Evolution/hybridbox">GitHub</a></p>
   </div>
   <div class="hero-show">
     <figure class="picture" id="hero-picture">
@@ -59,8 +62,8 @@
 
 <section class="use" id="use" data-demo="use" data-state="none" aria-labelledby="use-h">
   <div class="words">
-    <h2 id="use-h" data-t="useH">Use one, from create to delete</h2>
-    <p data-t="useP">Each step shows the command, its output and the part that changes.</p>
+    <h2 id="use-h" data-t="useH">Inside a sandbox, from create to delete</h2>
+    <p data-t="useP">Step through a sandbox lifecycle on any Linux or Mac node—each action shows the real command, output and the layer that changes.</p>
   </div>
   <figure class="picture use-picture" id="use-picture">
     <canvas aria-hidden="true"></canvas><svg class="lines" aria-hidden="true"></svg>
@@ -127,8 +130,8 @@ $ hbx delete research --wait</span></code></pre>
 
 <section class="arch" id="request" data-demo="request" data-state="ready" aria-labelledby="request-h">
   <div class="words">
-    <h2 id="request-h" data-t="archH">The whole system in five layers</h2>
-    <p data-t="archP">Your tools are at the top, your snapshots at the bottom. Point at anything to see what it is, or follow a request down.</p>
+    <h2 id="request-h" data-t="archH">How a cluster works, in five layers</h2>
+    <p data-t="archP">Your tools sit at the top, portable snapshots at the bottom. Hover any component to inspect it, or trace a request across the stack.</p>
   </div>
   <figure class="picture" id="arch-picture">
     <div class="scene">
@@ -148,27 +151,27 @@ $ hbx delete research --wait</span></code></pre>
     </ol>
   </figure>
   <div class="panel needs-script">
-    <div class="do"><button type="button" class="key" data-act="next" data-t="archGo_request">Follow a request</button></div>
+    <div class="do"><button type="button" class="key" data-act="next" data-t="archGo_request">Trace a request</button></div>
     <p class="result" data-result role="status" data-t="archR_request0">Five steps, from your terminal to the sandbox.</p>
-    <fieldset class="choice"><legend data-t="archWhat">What to follow</legend>
+    <fieldset class="choice"><legend data-t="archWhat">Trace</legend>
       <label><input type="radio" name="route" value="request" data-act="route-request" checked><span data-t="archRoute1">A request</span></label>
       <label><input type="radio" name="route" value="network" data-act="route-network"><span data-t="archRoute2">Network</span></label>
       <label><input type="radio" name="route" value="snapshot" data-act="route-snapshot"><span data-t="archRoute3">A snapshot</span></label>
     </fieldset>
-    <label class="slide apart"><span data-t="archApart">Pull apart</span><input type="range" min="0" max="100" step="5" value="100" data-act="open"></label>
+    <label class="slide apart"><span data-t="archApart">Explode layers</span><input type="range" min="0" max="100" step="5" value="100" data-act="open"></label>
   </div>
 </section>
 
 <section class="network field-yellow" id="network" data-demo="network" data-state="open" aria-labelledby="network-h">
   <div class="split">
     <div class="words">
-      <h2 id="network-h" data-t="netH">Let a sandbox use your network</h2>
-      <p data-t="netP">Its web traffic leaves through your laptop and your proxy. Today this works for sandboxes on Mac nodes, and you set it through the API.</p>
-      <details class="info"><summary data-t="more">More</summary><p data-t="netMoreInfo">Create the sandbox with <code>egress_mode: "creator"</code>, your laptop as <code>egress_node_id</code>, and <code>allow_public_internet</code>. The proxy address and password stay on the laptop.</p></details>
+      <h2 id="network-h" data-t="netH">Use your own network—never the host’s IP</h2>
+      <p data-t="netP">Sandboxes have no internet by default, so contributing a machine never exposes the host’s network. Need packages or APIs? Creator egress tunnels outbound HTTP/HTTPS traffic back through your own machine and local proxy—credentials never leave your device. Currently supported for sandboxes on Mac nodes via the API.</p>
+      <details class="info"><summary data-t="more">More</summary><p data-t="netMoreInfo">Create the sandbox with <code>egress_mode: "creator"</code>, your machine as <code>egress_node_id</code>, and <code>allow_public_internet</code>. The proxy address and credentials stay strictly on your device.</p></details>
     </div>
     <div class="panel">
       <div class="do needs-script"><button type="button" class="key" data-act="stop" data-t="netStop">Stop hbx daemon</button></div>
-      <p class="result" data-result role="status" data-t="netR0">Open. The sandbox reaches the internet through your laptop.</p>
+      <p class="result" data-result role="status" data-t="netR0">Open. Outbound traffic leaves through your machine.</p>
       <div class="console">
         <div class="console-bar"><span data-t="simulation">Simulation</span></div>
         <pre tabindex="0" data-console><code><span class="line cmd">$ hbx exec research-mac -- \
@@ -186,7 +189,7 @@ $ hbx delete research --wait</span></code></pre>
     <noscript><img class="still" loading="lazy" src="still-network-on.webp" alt=""></noscript>
     <div class="tags">
       <button type="button" class="tag" data-tag="box" data-t="netBox">Sandbox on a Mac node</button>
-      <button type="button" class="tag" data-tag="laptop" data-t="netLaptop">Your laptop</button>
+      <button type="button" class="tag" data-tag="laptop" data-t="netLaptop">Your machine</button>
       <button type="button" class="tag" data-tag="web" data-t="netWeb">The internet</button>
     </div>
   </figure>
@@ -203,9 +206,9 @@ $ hbx delete research --wait</span></code></pre>
 
 <section class="snapshots field-green" id="snapshots" data-demo="snapshots" data-state="ready" aria-labelledby="snapshots-h">
   <div class="split">
-    <h2 id="snapshots-h" data-t="snapH">Move your work between Linux and a Mac</h2>
+    <h2 id="snapshots-h" data-t="snapH">Move your workspace across Linux and Mac</h2>
     <div>
-      <p data-t="snapP">A snapshot is an encrypted copy of the files in <code>/workspace</code>. Open it in a new sandbox on the other system.</p>
+      <p data-t="snapP">A snapshot is an encrypted copy of the files in <code>/workspace</code>. Restore it in a new sandbox on another architecture across the pool.</p>
       <details class="info"><summary data-t="more">More</summary><p data-t="snapMoreInfo">Never in a snapshot: secrets, SSH keys, changes to the system, data mounted under <code>/data</code>, memory and running programs. The store is a folder or S3-compatible storage.</p></details>
     </div>
   </div>
@@ -251,15 +254,15 @@ $ hbx delete research --wait</span></code></pre>
     </div>
     <noscript><img class="still" loading="lazy" src="still-pool-taken.webp" alt=""></noscript>
     <div class="tags">
-      <button type="button" class="tag" data-tag="blanks" data-t="poolBlanks">Blank machines</button>
+      <button type="button" class="tag" data-tag="blanks" data-t="poolBlanks">Warm pool VMs</button>
       <button type="button" class="tag" data-tag="yours" data-t="poolYours">Your sandbox</button>
     </div>
   </figure>
   <div class="panel">
-    <h2 id="pool-h" data-t="poolH">Keep a few blank machines ready</h2>
-    <p data-t="poolP">A node can start some machines before anyone asks. Each is used for one sandbox and destroyed with it. This is off by default.</p>
+    <h2 id="pool-h" data-t="poolH">Keep clean pre-warmed machines ready</h2>
+    <p data-t="poolP">A node can pre-warm a few zero-tenant, offline VMs ahead of demand. Each is assigned to one sandbox, destroyed with it, and never reused. Off by default.</p>
     <div class="do needs-script"><button type="button" class="key" data-act="claim" data-t="poolClaim">Create a sandbox</button></div>
-    <p class="result needs-script" data-result role="status" data-t="poolR0">Four blank machines are waiting.</p>
+    <p class="result needs-script" data-result role="status" data-t="poolR0">Four pre-warmed machines are ready.</p>
     <div class="console">
       <div class="console-bar"><span data-t="simulation">Simulation</span></div>
       <pre tabindex="0" data-console><code><span class="line cmd">$ hbx node warm-pool status --node node-3c9a51f07be2d4886a10c7de</span>
@@ -271,10 +274,10 @@ dev-toolchain-ubuntu2404  2     2048        8         4       4      0</span></c
 
 <section class="teams field-paper" id="teams" aria-labelledby="teams-h">
   <div class="split">
-    <h2 id="teams-h" data-t="teamH">Share a single sandbox with a colleague</h2>
+    <h2 id="teams-h" data-t="teamH">Workspaces, sandbox sharing and team quotas</h2>
     <div>
-      <p data-t="teamP">Choose how much they may do, and take it back at any time.</p>
-      <details class="info"><summary data-t="more">More</summary><p data-t="teamMoreInfo">Every member of a project also has a role. An <b>owner</b> manages every sandbox and all members of the project. An <b>operator</b> creates sandboxes and uses their own. A <b>viewer</b> can look, and can only be given View.</p></details>
+      <p data-t="teamP">Invite teammates to a workspace via link, or share a single sandbox with fine-grained permissions—and revoke anytime.</p>
+      <details class="info"><summary data-t="more">More</summary><p data-t="teamMoreInfo">Every member of a workspace also has a role. An <b>owner</b> manages all sandboxes, invitations and members. An <b>operator</b> creates sandboxes and uses their own. A <b>viewer</b> can look, and can only be given View.</p></details>
     </div>
   </div>
   <div class="share" data-demo="teams" data-state="use">
@@ -318,8 +321,8 @@ dev-toolchain-ubuntu2404  2     2048        8         4       4      0</span></c
 
   <div class="split metering">
     <div class="words">
-      <h3 data-t="meterH">Use is counted in whole units</h3>
-      <p data-t="meterP">vCPU and memory count from the moment a sandbox is ready. Snapshot storage, GPU and relay bytes are counted too. There are no prices.</p>
+      <h3 data-t="meterH">Usage is metered in exact integer units</h3>
+      <p data-t="meterP">vCPU and memory are metered from the moment a sandbox is ready. Snapshot storage, GPU and relay bytes are accounted in whole integers too. Pure resource accounting—no billing or pricing lock-in.</p>
     </div>
     <div class="console">
       <div class="console-bar"><span data-t="simulation">Simulation</span></div>
@@ -353,13 +356,13 @@ NEGATIVE BALANCE     false</span></code></pre>
       <tr><th scope="row" data-t="sec2">Process</th><td data-t="sec2l">Jailer, seccomp on every thread</td><td data-t="sec2m">Seatbelt profile that blocks the network</td></tr>
       <tr><th scope="row" data-t="sec3">Limits</th><td data-t="sec3l">cgroup v2: CPU, memory, processes, disk speed</td><td data-t="sec3m">Fixed vCPU, memory and disk size</td></tr>
       <tr><th scope="row" data-t="sec4">Network</th><td data-t="sec4l">Own namespace, nftables blocks traffic by default</td><td data-t="sec4m">Only a proxy that you allow</td></tr>
-      <tr><th scope="row" data-t="sec6">Access</th><td colspan="2" data-t="sec6b">People sign in with your OIDC provider, nodes use mutual TLS, and each connection needs a signed grant that lasts up to 5 minutes</td></tr>
+      <tr><th scope="row" data-t="sec6">Access</th><td colspan="2" data-t="sec6b">Sign in with GitHub on the hosted console or your own OIDC provider when self-hosting; nodes use mutual TLS, and each connection needs a signed grant that lasts up to 5 minutes</td></tr>
     </tbody>
   </table>
   </div>
   <div class="limit">
     <h3 data-t="secLimitH">What this does not protect you from</h3>
-    <p data-t="secLimitP">Whoever controls a node can read the memory and files of the sandboxes running on it. Run confidential work only on nodes that you control.</p>
+    <p data-t="secLimitP">Whoever controls a node can read the memory and files of the sandboxes running on it. Use shared or community nodes for public or sanitized workloads, and keep confidential code and secrets on nodes you or your organization control.</p>
   </div>
 </section>
 
@@ -372,9 +375,9 @@ NEGATIVE BALANCE     false</span></code></pre>
   <table class="systems">
     <thead><tr><th scope="col" data-t="platPart">Part</th><th scope="col" data-t="platMac">macOS, Apple silicon</th><th scope="col">Linux, x86-64</th><th scope="col">Linux, arm64</th><th scope="col">Windows, x64</th></tr></thead>
     <tbody>
-      <tr><th scope="row"><span data-t="plat1">hbx and hbx daemon</span></th><td data-t="yes">Yes</td><td data-t="yes">Yes</td><td data-t="yes">Yes</td><td data-t="yes">Yes</td></tr>
-      <tr><th scope="row" data-t="plat3">Node</th><td data-t="yes">Yes</td><td data-t="yes">Yes</td><td data-t="yes">Yes</td><td data-t="no">No</td></tr>
-      <tr><th scope="row" data-t="arch_control">Control plane</th><td data-t="yes">Yes</td><td data-t="yes">Yes</td><td data-t="yes">Yes</td><td data-t="no">No</td></tr>
+      <tr><th scope="row"><span data-t="plat1">hbx and hbx daemon</span></th><td data-t="supported">Yes</td><td data-t="supported">Yes</td><td data-t="supported">Yes</td><td data-t="supported">Yes</td></tr>
+      <tr><th scope="row" data-t="plat3">Node</th><td data-t="supported">Yes</td><td data-t="supported">Yes</td><td data-t="supported">Yes</td><td data-t="unsupported">No</td></tr>
+      <tr><th scope="row" data-t="arch_control">Control plane</th><td data-t="supported">Yes</td><td data-t="supported">Yes</td><td data-t="supported">Yes</td><td data-t="unsupported">No</td></tr>
     </tbody>
   </table>
   </div>
@@ -382,8 +385,8 @@ NEGATIVE BALANCE     false</span></code></pre>
 
 <section class="start field-orange" id="start" aria-labelledby="start-h">
   <div class="words">
-    <h2 id="start-h" data-t="startH">Install it and start a sandbox</h2>
-    <p data-t="startP">The script checks the download against the published SHA-256 sums. No control plane yet? <a href="https://github.com/SingularityX-Evolution/hybridbox#quickstart-try-the-control-plane-without-a-vm">The Quickstart</a> runs one on your own computer.</p>
+    <h2 id="start-h" data-t="startH">Start in the hosted console—or self-host with hbx</h2>
+    <p data-t="startP">Open the hosted console with GitHub login to create a workspace, invite teammates and pair your first Mac or Linux node in one command—or install <code>hbx</code> below (verified against published SHA-256 sums) and follow <a href="https://github.com/SingularityX-Evolution/hybridbox#quickstart-try-the-control-plane-without-a-vm">the self-hosted Quickstart</a>.</p>
     <div class="install">
       <div class="pick os needs-script" role="group" aria-label="Operating system" data-ta="osLabel"><button type="button" data-os="sh" aria-pressed="true">macOS, Linux</button><button type="button" data-os="ps" aria-pressed="false">Windows</button></div>
       <div class="command"><code tabindex="0" data-install>curl -fsSL https://<span>hybridbox.singularity-x.ai/install.sh | sh</span></code><button type="button" class="needs-script" data-copy><span data-t="copy">Copy</span></button></div>
@@ -392,7 +395,7 @@ NEGATIVE BALANCE     false</span></code></pre>
   <ol class="first">
     <li><h3 data-t="start1">Sign in</h3><pre tabindex="0"><code>hbx login --url https://hybridbox.example.com \
   --issuer https://id.example.com --ca ca.pem</code></pre></li>
-    <li><h3 data-t="start3">Create a sandbox</h3><pre tabindex="0"><code>hbx nodes
+    <li><h3 data-t="start3">Create a sandbox</h3><p data-t="start3Note">Requires an <code>env.json</code> manifest—see <a href="https://github.com/SingularityX-Evolution/hybridbox/tree/main/docs">Docs</a>.</p><pre tabindex="0"><code>hbx nodes
 hbx create research --node studio \
   --runtime linux-firecracker --environment env.json --wait</code></pre></li>
     <li><h3 data-t="start4">Run something in it</h3><pre tabindex="0"><code>hbx exec research --stdin -- tar xf - -C /workspace &lt; shop.tar
