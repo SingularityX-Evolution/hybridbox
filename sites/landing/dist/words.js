@@ -7,7 +7,7 @@ export const zh = {
   copy: '复制', simulation: '模拟演示', more: '更多', moreOutput: '显示全部', yes: '可以', no: '不可以', supported: '支持', unsupported: '不支持',
 
   h1: '贡献一台电脑，拥有一个计算集群',
-  lead: '把闲置的 Mac 或 Linux 主机接入共享算力池，需要时随时调用集群中的隔离 Linux 微虚拟机跑代码和 AI 编程智能体——同一个人既是算力贡献者，也是开发者。当前支持自托管与团队池，面向开放的社区算力共享演进。每个沙箱默认严格隔离：只看得到你给的文件，未经允许无法联网。',
+  lead: '把闲置的 Mac 或 Linux 主机接入共享算力池，需要时随时调用集群中的隔离 Linux 微虚拟机跑代码和 AI 编程智能体——同一个人既是算力贡献者，也是开发者。当前支持自托管与团队池，面向开放的社区算力共享演进。每个沙箱默认禁止直连公网，只看得到你给的文件；需要出网时可使用节点受控代理，或在 Mac 节点通过创建者出口经本机代理访问。',
   openConsole: '打开控制台', heroTry: '在线体验沙箱',
   partSecrets: '机密数据', partSeed: '种子盘', partWritable: '可写层', partRoot: '根镜像', partNode: '你的节点',
 
@@ -16,7 +16,7 @@ export const zh = {
   fNode: '节点', oStudio: 'studio（Linux）', oMac: 'mac-mini（Mac）', fMemory: '内存，MiB', fDisk: '磁盘，GiB',
   useMoreInfo: '图中是用 <code>hbx agent --cow-mode auto</code> 启动的 Linux 节点：沙箱共享根镜像，各有自己的可写层，以及一块存放 SSH 密钥的小种子盘。在 Mac 上，每个沙箱改为拥有自己的系统盘克隆。<code>hbx exec</code> 的输入最大 4 MiB。',
 
-  archH: '五层架构，看懂算力池如何运转', archP: '最上层是你的工具，最下层是可迁移快照。悬停任意组件查看说明，或追踪一次请求如何穿过五层到达计算节点。',
+  archH: '五层架构，看懂算力池如何运转', archP: '最上层是你的工具，最下层是可迁移快照。悬停任意组件查看说明，或追踪一次请求，看看它如何从终端到达沙箱。',
   chipLinux: 'Linux 节点', chipMac: 'Mac 节点', chipStore: '快照存储',
   arch_clients: '客户端',
   arch_transport: '传输',
@@ -25,13 +25,13 @@ export const zh = {
   arch_snapshots: '快照',
   archGo_request: '追踪一次请求', archR_request0: '共五步，从你的终端到沙箱。', archWhat: '追踪路径', archRoute1: '一次请求', archRoute2: '出网流量', archRoute3: '一次快照', archApart: '展开层级',
 
-  netH: '用你自己的网络出网，绝不占用机主 IP', netP: '沙箱默认断网，贡献电脑不会把你的家庭或公司公网 IP 借给他人。需要拉取依赖或访问 API 时，创建者出口可将沙箱的 HTTP/HTTPS 出网流量加密回流到你的本机与本地代理，代理凭据绝不离开你的设备。当前版本支持 Mac 节点上的沙箱，通过 API 配置。',
-  netMoreInfo: '创建沙箱时指定 <code>egress_mode: "creator"</code>，把 <code>egress_node_id</code> 设为你的本机，并开启 <code>allow_public_internet</code>。代理地址与凭据只留在你的设备上。',
+  netH: '用你自己的网络出网，不借用节点公网出口', netP: '沙箱默认不能直连公网，节点可按需提供受控代理。对于 Mac 节点上的沙箱，可通过 API 启用创建者出口，将 HTTP/HTTPS 流量加密回流到你的本机或本地代理（上游代理凭据绝不离开你的设备，断连也不会回落到节点代理）。',
+  netMoreInfo: '创建沙箱时指定 <code>egress_mode: "creator"</code>，把 <code>egress_node_id</code> 设为你的本机，并开启 <code>allow_public_internet</code>。上游代理地址与凭据只留在你的设备上。',
   netStop: '停掉 hbx daemon', netR0: '出口隧道已开启：沙箱经由你的本机访问外网。', netBox: 'Mac 节点上的沙箱', netLaptop: '你的本机', netWeb: '互联网',
   netRuler: 'hbx daemon 停止之后，以三分之一的真实速度播放', net200: '200 毫秒：应收到心跳', net650: '650 毫秒：授权作废', net1000: '1,000 毫秒内：全部关闭',
 
-  snapH: '在 Linux 与 Mac 节点间无缝迁移工作区', snapP: '快照是 <code>/workspace</code> 的加密副本，可在池内另一架构节点的新沙箱中直接恢复。',
-  snapMoreInfo: '快照里绝不会有：机密数据、SSH 私钥、对系统的改动、挂载在 <code>/data</code> 下的数据、内存和运行中的程序。快照存放在本地目录或兼容 S3 的存储里。',
+  snapH: '在 Linux 与 Mac 节点间无缝迁移工作区', snapP: '快照是 <code>/workspace</code> 全部文件的加密副本，可在池内另一架构节点的新沙箱中直接恢复。',
+  snapMoreInfo: '快照不包含系统注入的运行时密钥（<code>/run/sbx-secrets</code>）或外部挂载（<code>/data</code>），也不包含系统改动、内存和运行中的程序；你主动保存在 <code>/workspace</code> 中的文件会随工作区一并加密备份。快照存放在本地目录或兼容 S3 的存储里。',
   snapA: 'Linux 节点，amd64', snapB: 'Mac 节点，arm64', snapB0: '做一份快照', snapR0: '存储还是空的。',
 
   poolH: '提前预热纯净空机，用后即毁', poolP: '节点可提前启动几台零租户、断网状态的纯净虚拟机待命。每台只分配给一个沙箱，随沙箱一起销毁、绝不复用。默认关闭。', poolBlanks: '预热空机', poolYours: '你的沙箱', poolClaim: '创建沙箱', poolR0: '四台预热空机已待命。',
@@ -51,7 +51,7 @@ export const zh = {
   platH: '跨平台支持矩阵', platP: '同一个控制面可以同时使用 Linux 节点和 Mac 节点。Web 控制台在浏览器里打开。', platTable: '支持的系统', platPart: '组件', platMac: 'macOS，Apple 芯片', plat1: 'hbx 和 hbx daemon', plat3: '节点',
 
   startH: '用托管控制台快速上手，或安装 hbx 自托管', startP: '可直接打开托管控制台（GitHub 登录），创建工作空间、邀请成员并一键接入你的第一台 Mac 或 Linux 节点；或安装下方 <code>hbx</code> 命令行（脚本自动校验官方 SHA-256），按<a href="https://github.com/SingularityX-Evolution/hybridbox#quickstart-try-the-control-plane-without-a-vm">快速开始</a>在本地启动自托管控制面。',
-  start1: '登录', start3: '创建沙箱', start3Note: '需要环境清单 <code>env.json</code>，配置示例见<a href="https://github.com/SingularityX-Evolution/hybridbox/tree/main/docs">文档</a>。', start4: '在里面运行', start5: '停止它', linkReleases: '版本发布', linkSecurity: '安全策略', linkLicence: 'MIT 许可证',
+  start1: '登录', start3: '创建沙箱', start3Note: '请使用目标节点批准的环境清单 <code>env.json</code>（Linux Firecracker 需含 <code>kernel</code> 与 <code>kernel_sha256</code>，结构见仓库内 <a href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/sites/docs/content/docs/api/lifecycle.mdx"><code>sites/docs/content/docs/api/lifecycle.mdx</code></a>）。', start4: '在里面运行', start5: '停止它', linkReleases: '版本发布', linkSecurity: '安全策略', linkLicence: 'MIT 许可证',
 };
 
 export const live = {
@@ -65,10 +65,10 @@ export const live = {
     x_clients: 'What you use. It runs on macOS, Linux and Windows.', x_transport: 'Nodes use mutual TLS. Connections run directly or through a relay, and STUN is optional.', x_control: 'Decides who may do what, and keeps the records.', x_compute: 'Linux and Mac compute nodes in the pool. Each runs hbx agent.', x_snapshots: 'Copies of /workspace, encrypted with AES-256-GCM. A signed manifest lists the pieces of each.',
     n_laptop: 'hbx', x_laptop: 'The command line, for macOS, Linux and Windows.', n_browser: 'Web console', x_browser: 'Hosted or self-hosted Web console: workspaces, invites, nodes and sandboxes in a browser.', n_daemon: 'hbx daemon', x_daemon: 'Forwards your machine’s network and local proxy to a sandbox (currently supported on Mac nodes).', n_grant: 'Signed grant', x_grant: 'Opens connections to one sandbox, for up to 5 minutes.', n_relay: 'sbx-relay', x_relay: 'Passes traffic on when there is no direct way.', n_tunnel: 'Egress tunnel', x_tunnel: 'Tunnels a sandbox’s outbound HTTP/HTTPS traffic back to your machine. Closes in under one second if your machine goes offline or access is revoked.',
     n_server: 'hbx control serve', x_server: 'Checks sign-in, role and quota, then gives the node its order.', n_db: 'Database', x_db: 'PostgreSQL in production, SQLite for a local start.', n_ledger: 'Usage ledger', x_ledger: 'Counts what sandboxes use, in whole units.', n_linux: 'Linux node', x_linux: 'Runs sandboxes with Firecracker on KVM.', n_sandbox: 'Sandbox', x_sandbox: 'A virtual machine with its own Linux kernel and disks.', n_pool: 'Warm pool', x_pool: 'Zero-tenant pre-warmed VMs ready ahead of demand.', n_mac: 'Mac node', x_mac: 'Runs sandboxes with Apple Virtualization.', n_chunks: 'Pieces of /workspace', x_chunks: 'With --parent, only the pieces that changed are stored again.', n_store: 'Snapshot store', x_store: 'A folder or S3-compatible storage.',
-    netBox: 'Sandbox on a Mac node', xNetBox: 'Its outbound HTTP/HTTPS traffic can only enter the tunnel.', netLaptop: 'Your machine', xNetLaptop: 'hbx daemon forwards traffic through your network and local proxy.', netWeb: 'The internet', xNetWeb: 'Sees your machine or local proxy—never the host’s IP.', snapA: 'Linux node, amd64', xSnapA: 'The sandbox “research” works here.', snapB: 'Mac node, arm64', xSnapB: 'A new sandbox opens the same files here.', poolBlanks: 'Warm pool VMs', xBlank: 'No user, no files, no internet access.', poolYours: 'Your sandbox', xYours: 'New identity, new keys, and a /workspace for your files.',
+    netBox: 'Sandbox on a Mac node', xNetBox: 'Its outbound HTTP/HTTPS traffic can only enter the tunnel.', netLaptop: 'Your machine', xNetLaptop: 'hbx daemon forwards traffic through your network and local proxy.', netWeb: 'The internet', xNetWeb: 'Sees your machine or its local proxy—not the node’s exit.', snapA: 'Linux node, amd64', xSnapA: 'The sandbox “research” works here.', snapB: 'Mac node, arm64', xSnapB: 'A new sandbox opens the same files here.', poolBlanks: 'Warm pool VMs', xBlank: 'No user, no files, no internet access.', poolYours: 'Your sandbox', xYours: 'New identity, new keys, and a /workspace for your files.',
     bTest: 'Run its tests', bTestAgain: 'Run the tests again',
     rForm: '{node}, {cpu} vCPU, {memory} MiB, {disk} GiB.',
-    rCreated: 'It is running. By default it has no network.', rCopied: 'The project is in /workspace.', rFailed: 'One of four tests fails.', rFixed: 'The agent’s patch changed one file.', rPassed: 'All four tests pass.',
+    rCreated: 'It is running. Direct internet access is blocked by default.', rCopied: 'The project is in /workspace.', rFailed: 'One of four tests fails.', rFixed: 'The agent’s patch changed one file.', rPassed: 'All four tests pass.',
     rOutside: 'This file is in the writable layer. A snapshot will not include it.', rOutsideMac: 'This file is on the system disk. A snapshot will not include it.',
     rSnapshot: 'An encrypted copy of /workspace is stored.', rStopped: 'The disks are kept. The secrets were only in memory, so they are gone.', rStarted: 'It is running again, with the same files.',
     rResized: 'The next start uses {cpu} vCPU and {memory} MiB.', rDeleted: 'The machine is gone. The work disk stays on the node.',
@@ -81,7 +81,7 @@ export const live = {
     archR_network0: 'Three steps, for a sandbox on a Mac node.', archR_network1: 'Outbound HTTP/HTTPS traffic can only enter the egress tunnel.', archR_network2: 'The tunnel ends at hbx daemon on your machine.', archR_network3: 'The daemon sends it on, through your network and proxy.',
     archR_snapshot0: 'Three steps, from Linux to a Mac.', archR_snapshot1: 'The files in /workspace are cut into pieces, compressed and encrypted.', archR_snapshot2: 'The pieces and a signed list go to the store.', archR_snapshot3: 'A new sandbox on a Mac opens them.',
 
-    netStop: 'Stop hbx daemon', netStart: 'Start hbx daemon', netR0: 'Open. Outbound traffic leaves through your machine.', netR1: 'The control plane waits for the next heartbeat…', netR2: 'Closed. The sandbox runs on, without a way out.',
+    netStop: 'Stop hbx daemon', netStart: 'Start hbx daemon', netR0: 'Open. Outbound traffic leaves through your machine.', netR1: 'The control plane waits for the next heartbeat…', netR2: 'Closed. The sandbox runs on, without falling back to the node proxy.',
 
     snapB0: 'Take a snapshot', snapB1: 'Open it on the Mac', snapB2: 'Change some files', snapB3: 'Take the next snapshot', snapB4: 'Start over',
     snapR0: 'The store is empty.', snapR1: 'An encrypted copy is in the store.', snapR2: 'A new sandbox on the Mac has the same files.', snapR3: 'The edit touched 3 of the 16 pieces.', snapR4: 'With --parent, only those 3 pieces were stored.',
@@ -100,23 +100,23 @@ export const live = {
     x_clients: '你使用的工具，可在 macOS、Linux 和 Windows 上运行。', x_transport: '节点用双向 TLS。连接可以直连，也可以走中继，STUN 可选。', x_control: '决定谁能做什么，并留下记录。', x_compute: '算力池中的 Linux 和 Mac 节点，每台都运行 hbx agent。', x_snapshots: '/workspace 的副本，用 AES-256-GCM 加密。每份的数据块都列在一份签名清单里。',
     n_laptop: 'hbx', x_laptop: '命令行，可在 macOS、Linux 和 Windows 上使用。', n_browser: 'Web 控制台', x_browser: '托管或自托管 Web 控制台：在浏览器里管理工作空间、邀请成员、节点与沙箱。', n_daemon: 'hbx daemon', x_daemon: '将你本机的网络与本地代理安全转发给沙箱（当前支持 Mac 节点）。', n_grant: '签名授权', x_grant: '打开通往一个沙箱的连接，最长 5 分钟。', n_relay: 'sbx-relay', x_relay: '无法直连时，由它转送流量。', n_tunnel: '出口隧道', x_tunnel: '将沙箱的 HTTP/HTTPS 出网流量回流至你的本机；一旦本机离线或撤权，隧道在 1 秒内关闭。',
     n_server: 'hbx control serve', x_server: '核对登录、角色和配额，再给节点下达指令。', n_db: '数据库', x_db: '生产环境用 PostgreSQL，本地试用可用 SQLite。', n_ledger: '用量账本', x_ledger: '以整数记录沙箱用了多少资源。', n_linux: 'Linux 节点', x_linux: '用 Firecracker 和 KVM 运行沙箱。', n_sandbox: '沙箱', x_sandbox: '一台虚拟机，有自己的 Linux 内核和磁盘。', n_pool: '预热池', x_pool: '提前启动好的零租户预热空机。', n_mac: 'Mac 节点', x_mac: '用 Apple 虚拟化运行沙箱。', n_chunks: '/workspace 的数据块', x_chunks: '用 --parent 时，只重新存有变化的数据块。', n_store: '快照存储', x_store: '本地目录或兼容 S3 的存储。',
-    netBox: 'Mac 节点上的沙箱', xNetBox: '它的 HTTP/HTTPS 出网流量只能进入出口隧道。', netLaptop: '你的本机', xNetLaptop: 'hbx daemon 经由你的网络与本地代理转发流量。', netWeb: '互联网', xNetWeb: '对端看到的是你的本机或本地代理，而非机主 IP。', snapA: 'Linux 节点，amd64', xSnapA: '沙箱 research 在这里工作。', snapB: 'Mac 节点，arm64', xSnapB: '新沙箱在这里打开同样的文件。', poolBlanks: '预热空机', xBlank: '没有用户和文件，也不能上网。', poolYours: '你的沙箱', xYours: '新身份、新密钥，还有存放你文件的 /workspace。',
+    netBox: 'Mac 节点上的沙箱', xNetBox: '它的 HTTP/HTTPS 出网流量只能进入出口隧道。', netLaptop: '你的本机', xNetLaptop: 'hbx daemon 经由你的网络与本地代理转发流量。', netWeb: '互联网', xNetWeb: '对端看到的是你的本机或本地代理，而非节点出口。', snapA: 'Linux 节点，amd64', xSnapA: '沙箱 research 在这里工作。', snapB: 'Mac 节点，arm64', xSnapB: '新沙箱在这里打开同样的文件。', poolBlanks: '预热空机', xBlank: '没有用户和文件，也不能上网。', poolYours: '你的沙箱', xYours: '新身份、新密钥，还有存放你文件的 /workspace。',
     bTest: '运行测试', bTestAgain: '再跑一次测试',
     rForm: '{node}，{cpu} 个 vCPU，{memory} MiB，{disk} GiB。',
-    rCreated: '沙箱运行起来了，默认没有网络。', rCopied: '项目已放进 /workspace。', rFailed: '四个测试里有一个没通过。', rFixed: '智能体的补丁改了一个文件。', rPassed: '四个测试全部通过。',
+    rCreated: '沙箱运行起来了，默认禁止直连公网。', rCopied: '项目已放进 /workspace。', rFailed: '四个测试里有一个没通过。', rFixed: '智能体的补丁改了一个文件。', rPassed: '四个测试全部通过。',
     rOutside: '这个文件在可写层里，快照不会包含它。', rOutsideMac: '这个文件在系统盘上，快照不会包含它。',
     rSnapshot: '/workspace 的加密副本已存好。', rStopped: '磁盘都保留。机密数据只存在于内存，所以没有了。', rStarted: '又运行起来了，文件都在。',
     rResized: '下次启动使用 {cpu} 个 vCPU 和 {memory} MiB。', rDeleted: '机器已删除，工作盘仍留在节点上。',
     wCreate: '还没有沙箱。', wExists: '沙箱已经存在。', wStart: '请先启动它。', wRunning: '它已经在运行。', wStopped: '它已经停止。', wStopFirst: '请先停止它。', wSameSize: '先换一个 vCPU 或内存数值，再调整规格。',
     wProject: '请先拷入一个项目。', wFixed: '补丁已经应用过了。', wTest: '请先运行测试。', wCopied: '项目已经在里面了。',
 
-    archTouch: '最上层是你的工具，最下层是可迁移快照。轻触任意组件查看说明，或追踪一次请求如何穿过五层到达计算节点。',
+    archTouch: '最上层是你的工具，最下层是可迁移快照。轻触任意组件查看说明，或追踪一次请求，看看它如何从终端到达沙箱。',
     archGo_request: '追踪一次请求', archGo_network: '追踪出网流量', archGo_snapshot: '追踪一次快照', archNext: '下一步', archAgain: '从头再来',
     archR_request0: '共五步，从你的终端到沙箱。', archR_request1: 'hbx 把你的请求和登录身份发给控制面。', archR_request2: '控制面核对角色和配额，并记下这个请求。', archR_request3: '节点启动一台机器，或从预热池里领一台预热空机。', archR_request4: '控制面为这个沙箱签发授权，最长 5 分钟有效。', archR_request5: 'hbx 凭授权连上沙箱，直连或经过中继。',
     archR_network0: '共三步，适用于 Mac 节点上的沙箱。', archR_network1: 'HTTP/HTTPS 出网流量只能进入出口隧道。', archR_network2: '隧道的另一头是你本机上的 hbx daemon。', archR_network3: 'hbx daemon 用你的网络和代理把流量发出去。',
     archR_snapshot0: '共三步，从 Linux 到 Mac。', archR_snapshot1: '/workspace 里的文件被切成数据块，压缩并加密。', archR_snapshot2: '数据块和一份签名清单送进存储。', archR_snapshot3: 'Mac 上的一个新沙箱打开它们。',
 
-    netStop: '停掉 hbx daemon', netStart: '启动 hbx daemon', netR0: '出口隧道已开启：沙箱经由你的本机访问外网。', netR1: '控制面在等下一次心跳…', netR2: '已关闭。沙箱照常运行，只是没有出口。',
+    netStop: '停掉 hbx daemon', netStart: '启动 hbx daemon', netR0: '出口隧道已开启：沙箱经由你的本机访问外网。', netR1: '控制面在等下一次心跳…', netR2: '已关闭。沙箱照常运行，不会回落到节点代理。',
 
     snapB0: '做一份快照', snapB1: '在 Mac 上打开', snapB2: '改几个文件', snapB3: '再做一份快照', snapB4: '从头再来',
     snapR0: '存储还是空的。', snapR1: '加密副本已存好。', snapR2: 'Mac 上的新沙箱里是同样的文件。', snapR3: '改动涉及 16 个数据块里的 3 个。', snapR4: '用了 --parent，只存这 3 个数据块。',
