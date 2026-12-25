@@ -337,6 +337,7 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 		n.Address = req.Address
 		n.PeerKey = req.PeerKey
 	}
+	portUpdates := map[string]sandboxListeningPorts{}
 	e := s.tx(func(tx *storeTx) error {
 		if n.OwnerKind == "project" {
 			lease.ExpiresAt = s.now().Add(nodeLeaseTTL)
@@ -515,6 +516,9 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 				return e
 			}
 			appliedResults[b.ID] = true
+			if b.Observed != "running" || b.Desired != "running" || b.Readiness != "ready" || b.AccessRevoked || b.BootID == "" {
+				portUpdates[b.ID] = sandboxListeningPorts{}
+			}
 			if e = s.audit(tx, n.ID, "operation."+res.State, op.ID); e != nil {
 				return e
 			}
@@ -590,6 +594,7 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 				if e = put(tx, "sandbox", b.ID, b); e != nil {
 					return e
 				}
+				portUpdates[b.ID] = sandboxListeningPorts{}
 				continue
 			}
 			if (obs.Runtime.State == "stopped" || obs.Runtime.State == "absent" || obs.Runtime.State == "deleted") && (b.Observed == "running" || b.Desired != "running") && b.Observed != obs.Runtime.State {
@@ -623,11 +628,29 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 			if e = put(tx, "sandbox", b.ID, b); e != nil {
 				return e
 			}
+			if b.Observed == "running" && b.Desired == "running" && b.Readiness == "ready" && !b.AccessRevoked && b.BootID != "" && obs.Workload != nil && len(obs.Workload.ListeningPorts) > 0 {
+				portUpdates[b.ID] = sandboxListeningPorts{
+					bootID: b.BootID,
+					ports:  protocol.SanitizeListeningPorts(obs.Workload.ListeningPorts, b.NetworkPolicy),
+				}
+			} else {
+				portUpdates[b.ID] = sandboxListeningPorts{}
+			}
 		}
 		return nil
 	})
 	if e != nil {
 		return e
+	}
+	for id, update := range portUpdates {
+		if len(update.ports) == 0 || update.bootID == "" {
+			delete(s.listeningPorts, id)
+		} else {
+			if s.listeningPorts == nil {
+				s.listeningPorts = map[string]sandboxListeningPorts{}
+			}
+			s.listeningPorts[id] = update
+		}
 	}
 	write(w, 200, map[string]bool{"accepted": true})
 	return nil

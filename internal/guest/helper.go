@@ -51,6 +51,7 @@ type Reply struct {
 	HostKey        string                        `json:"host_key,omitempty"`
 	SandboxID      string                        `json:"sandbox_id,omitempty"`
 	ProcessUpdates []protocol.ProcessObservation `json:"process_updates,omitempty"`
+	ListeningPorts []protocol.ListeningPort      `json:"listening_ports,omitempty"`
 	Result         *protocol.ExecResult          `json:"result,omitempty"`
 	BootID         string                        `json:"boot_id,omitempty"`
 	Mounted        bool                          `json:"mounted,omitempty"`
@@ -94,6 +95,11 @@ func Handle(ctx context.Context, req Request) Reply {
 		}
 		r := RunLocal(ctx, *req.Exec)
 		return Reply{Result: &r}
+	case "list-ports":
+		if os.Geteuid() == 0 && os.Getenv("SUDO_UID") != "" {
+			return Reply{Error: "sudo helper only permits storage management"}
+		}
+		return Reply{ListeningPorts: ListListeningPorts()}
 	case "ready":
 		boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
 		if err != nil {

@@ -14,6 +14,12 @@ func main() {
 	defer cancel()
 	if len(os.Args) == 2 {
 		switch os.Args[1] {
+		case "list-ports":
+			if err := guest.WriteListeningPortsJSON(os.Stdout); err != nil {
+				fmt.Fprintln(os.Stderr, "listening ports inspection failed")
+				os.Exit(1)
+			}
+			return
 		case "install-juicefs":
 			if err := guest.InstallJuiceFSHelper(os.Stdin, os.Stdout); err != nil {
 				fmt.Fprintln(os.Stderr, "JuiceFS installation rejected")

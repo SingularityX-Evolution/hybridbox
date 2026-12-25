@@ -75,7 +75,25 @@ type Server struct {
 	onboardingRequests int
 	remote             RemoteProvider
 	remoteInFlight     map[string]bool
+	listeningPorts     map[string]sandboxListeningPorts
 }
+
+type sandboxListeningPorts struct {
+	bootID string
+	ports  []protocol.ListeningPort
+}
+
+func (s *Server) sandboxListeningPorts(b protocol.Sandbox) []protocol.ListeningPort {
+	if b.Observed != "running" || b.Desired != "running" || b.Readiness != "ready" || b.AccessRevoked || b.BootID == "" {
+		return nil
+	}
+	entry, ok := s.listeningPorts[b.ID]
+	if !ok || entry.bootID != b.BootID || len(entry.ports) == 0 {
+		return nil
+	}
+	return protocol.SanitizeListeningPorts(entry.ports, b.NetworkPolicy)
+}
+
 type actor struct {
 	project, orgID string
 	projects       map[string]bool
@@ -196,7 +214,7 @@ func newServer(parent context.Context, cfg Config, recovery bool) (*Server, erro
 		_ = st.close()
 		return nil, e
 	}
-	s := &Server{cfg: cfg, store: st, now: time.Now, remote: remote, remoteInFlight: map[string]bool{}}
+	s := &Server{cfg: cfg, store: st, now: time.Now, remote: remote, remoteInFlight: map[string]bool{}, listeningPorts: map[string]sandboxListeningPorts{}}
 	s.tenant = newTenantAuthorizer(s)
 	s.metering = newMeteringRecorder(s)
 	s.egress = newEgressPolicyHook(s)

@@ -111,6 +111,7 @@ type Sandbox struct {
 	Generation       int64             `json:"generation"`
 	BootID           string            `json:"boot_id,omitempty"`
 	WorkDiskID       string            `json:"work_disk_id"`
+	ListeningPorts   []ListeningPort   `json:"listening_ports,omitempty"`
 	UpdatedAt        time.Time         `json:"updated_at"`
 }
 
@@ -241,6 +242,7 @@ type Grant struct {
 	ProbeNonce       string    `json:"probe_nonce,omitempty"`
 	Action           string    `json:"action"`
 	ServiceID        string    `json:"service_id,omitempty"`
+	TargetPort       int       `json:"target_port,omitempty"`
 	LinkID           string    `json:"link_id,omitempty"`
 	PolicyRevision   int64     `json:"policy_revision"`
 	IssuedAt         time.Time `json:"issued_at"`
@@ -254,6 +256,7 @@ type ConnectionRequest struct {
 	SandboxID     string `json:"sandbox_id"`
 	Action        string `json:"action"`
 	ServiceID     string `json:"service_id,omitempty"`
+	TargetPort    int    `json:"target_port,omitempty"`
 	SourcePeerKey string `json:"source_peer_key"`
 	LinkID        string `json:"link_id,omitempty"`
 }
@@ -261,10 +264,15 @@ type Connection struct {
 	Address string      `json:"address"`
 	Grant   SignedGrant `json:"grant"`
 }
+type StreamRenewal struct {
+	StreamID string `json:"stream_id,omitempty"`
+}
 type ConnectHeader struct {
 	Grant    SignedGrant      `json:"grant"`
 	Exec     *ExecRequest     `json:"exec,omitempty"`
 	Terminal *TerminalRequest `json:"terminal,omitempty"`
+	StreamID string           `json:"stream_id,omitempty"`
+	Renew    *StreamRenewal   `json:"renew,omitempty"`
 }
 type StorageProfile struct {
 	ID        string `json:"id"`

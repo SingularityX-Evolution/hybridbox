@@ -232,7 +232,7 @@ func (s *Server) connection(w http.ResponseWriter, r *http.Request, a actor) err
 		return fail(404, "not_found", "sandbox not found")
 	}
 	now := s.now()
-	g := protocol.Grant{ID: protocol.NewID("grant"), Project: a.project, Actor: a.subject, SourcePeerKey: req.SourcePeerKey, TargetNodeID: dst.NodeID, TargetSandboxID: dst.ID, TargetGeneration: dst.Generation, Action: req.Action, ServiceID: req.ServiceID, IssuedAt: now, ExpiresAt: now.Add(5 * time.Minute)}
+	g := protocol.Grant{ID: protocol.NewID("grant"), Project: a.project, Actor: a.subject, SourcePeerKey: req.SourcePeerKey, TargetNodeID: dst.NodeID, TargetSandboxID: dst.ID, TargetGeneration: dst.Generation, Action: req.Action, ServiceID: req.ServiceID, TargetPort: req.TargetPort, IssuedAt: now, ExpiresAt: now.Add(5 * time.Minute)}
 	if a.node != nil {
 		if req.LinkID == "" || req.Action != "connect" || req.SourcePeerKey != a.node.PeerKey {
 			return fail(403, "forbidden", "device connections require matching link and peer")
@@ -283,10 +283,13 @@ func (s *Server) connection(w http.ResponseWriter, r *http.Request, a actor) err
 	}
 	switch req.Action {
 	case "exec":
-		if req.ServiceID != "" || a.node != nil {
-			return fail(400, "invalid_request", "exec cannot specify service or device identity")
+		if req.ServiceID != "" || req.TargetPort != 0 || a.node != nil {
+			return fail(400, "invalid_request", "exec cannot specify service, target port or device identity")
 		}
 	case "connect":
+		if req.TargetPort != 0 {
+			return fail(400, "invalid_request", "connect cannot specify target port")
+		}
 		v, e := get[protocol.Service](s.store.db, "service", req.ServiceID)
 		if e != nil && !errors.Is(e, sql.ErrNoRows) {
 			return databaseUnavailable()
@@ -294,8 +297,18 @@ func (s *Server) connection(w http.ResponseWriter, r *http.Request, a actor) err
 		if e != nil || !s.inProject(a, v.Project) || v.SandboxID != dst.ID {
 			return fail(403, "forbidden", "target service unavailable")
 		}
+	case "port-forward":
+		if req.ServiceID != "" || req.LinkID != "" || a.node != nil {
+			return fail(400, "invalid_request", "port-forward cannot specify service, link or device identity")
+		}
+		if req.TargetPort < 1 || req.TargetPort > 65535 {
+			return fail(400, "invalid_port", "target_port must be between 1 and 65535")
+		}
+		if protocol.IsBlockedGuestPort(req.TargetPort, dst.NetworkPolicy) {
+			return fail(403, "reserved_port", "target port is reserved and cannot be forwarded")
+		}
 	default:
-		return fail(400, "invalid_action", "connection action must be exec or connect")
+		return fail(400, "invalid_action", "connection action must be exec, connect or port-forward")
 	}
 	n, e := get[protocol.Node](s.store.db, "node", dst.NodeID)
 	if e != nil && !errors.Is(e, sql.ErrNoRows) {
@@ -378,6 +391,7 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 	if e != nil {
 		return e
 	}
+	var clearPorts []string
 	e = s.tx(func(tx *storeTx) error {
 		match := func(g protocol.Grant) bool { return false }
 		switch req.Kind {
@@ -413,6 +427,7 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 				if err := s.updateSandboxProcesses(tx, b.ID, "unknown", "NodeRevoked"); err != nil {
 					return err
 				}
+				clearPorts = append(clearPorts, b.ID)
 			}
 			if err := s.cancelActiveOperations(tx, "node revoked", func(op protocol.Operation) bool {
 				return op.NodeID == n.ID
@@ -465,6 +480,7 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 					return e
 				}
 				revokedSandboxes[b.ID] = true
+				clearPorts = append(clearPorts, b.ID)
 				if e = put(tx, "sandbox", b.ID, b); e != nil {
 					return e
 				}
@@ -543,6 +559,9 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 	})
 	if e != nil {
 		return e
+	}
+	for _, id := range clearPorts {
+		delete(s.listeningPorts, id)
 	}
 	write(w, 200, map[string]bool{"revoked": true})
 	return nil

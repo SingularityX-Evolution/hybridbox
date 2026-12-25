@@ -97,7 +97,7 @@ func (s *Server) relayAdmission(w http.ResponseWriter, r *http.Request) error {
 				}
 				return err
 			}
-		} else if g.Action != "node-probe" && g.Action != "exec" && g.Action != "connect" {
+		} else if g.Action != "node-probe" && g.Action != "exec" && g.Action != "connect" && g.Action != "port-forward" {
 			continue
 		}
 		write(w, 200, map[string]bool{"allow": true})

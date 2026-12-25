@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
@@ -96,7 +97,7 @@ func (s *SSH) Call(ctx context.Context, request Request) (Reply, error) {
 		return Reply{}, err
 	}
 	command := HelperPath
-	if request.Action != "exec" && request.Action != "ready" {
+	if request.Action != "exec" && request.Action != "ready" && request.Action != "list-ports" {
 		command = "sudo -n -- " + HelperPath
 	}
 	return s.invoke(ctx, command, bytes.NewReader(raw))
@@ -173,6 +174,13 @@ func (s *SSH) Ready(ctx context.Context) (string, error) {
 	}
 	return r.BootID, nil
 }
+func (s *SSH) ListPorts(ctx context.Context) ([]protocol.ListeningPort, error) {
+	r, err := s.Call(ctx, Request{Action: "list-ports"})
+	if err != nil {
+		return nil, err
+	}
+	return r.ListeningPorts, nil
+}
 func (s *SSH) DialGuest(ctx context.Context, port int) (net.Conn, error) {
 	if port < 1 || port > 65535 {
 		return nil, errors.New("invalid guest service port")
@@ -181,12 +189,52 @@ func (s *SSH) DialGuest(ctx context.Context, port int) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	conn, err := client.DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	conn, _, err := dialGuestLoopback(ctx, client, port)
 	if err != nil {
 		client.Close()
 		return nil, err
 	}
 	return &sshConn{Conn: conn, client: client}, nil
+}
+
+// dialGuestLoopback dials only the hardcoded guest loopback literals 127.0.0.1
+// and (on connection refused) [::1]. It never dials arbitrary hosts or IPs.
+// The returned bool reports whether the underlying SSH transport itself failed
+// (as opposed to the target guest port refusing the connection).
+func dialGuestLoopback(ctx context.Context, client *ssh.Client, port int) (net.Conn, bool, error) {
+	portStr := strconv.Itoa(port)
+	conn, err := client.DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", portStr))
+	if err == nil {
+		return conn, false, nil
+	}
+	if ctx.Err() != nil {
+		return nil, false, err
+	}
+	if !isGuestPortRefused(err) {
+		return nil, true, err
+	}
+	conn, err6 := client.DialContext(ctx, "tcp", net.JoinHostPort("::1", portStr))
+	if err6 == nil {
+		return conn, false, nil
+	}
+	if ctx.Err() != nil {
+		return nil, false, err6
+	}
+	if !isGuestPortRefused(err6) {
+		return nil, true, err6
+	}
+	return nil, false, err
+}
+
+func isGuestPortRefused(err error) bool {
+	if err == nil {
+		return false
+	}
+	var openErr *ssh.OpenChannelError
+	if errors.As(err, &openErr) {
+		return openErr.Reason == ssh.ConnectionFailed
+	}
+	return errors.Is(err, syscall.ECONNREFUSED)
 }
 
 type sshConn struct {

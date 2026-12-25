@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"path"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -95,7 +96,40 @@ func (g GPURequest) Validate() error {
 	return nil
 }
 
-const GuestEgressProxyPort = 3128
+const (
+	GuestSSHPort           = 22
+	GuestDNSPort           = 53
+	GuestEgressProxyPort   = 3128
+	MaxListeningPorts      = 32
+	MaxListeningProcessLen = 32
+)
+
+// IsReservedGuestPort reports whether port is an internal guest service port
+// that must never be forwarded or exposed through port discovery.
+func IsReservedGuestPort(port int) bool {
+	switch port {
+	case GuestSSHPort, GuestDNSPort, GuestEgressProxyPort:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsBlockedGuestPort reports whether port is out of range, reserved by the
+// platform, or assigned to a sandbox's NetworkPolicy.VsockForwards.
+func IsBlockedGuestPort(port int, policy *NetworkPolicy) bool {
+	if port < 1 || port > 65535 || IsReservedGuestPort(port) {
+		return true
+	}
+	if policy != nil {
+		for _, f := range policy.VsockForwards {
+			if f.GuestPort == port {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 type NetworkPolicy struct {
 	EgressMode          EgressMode     `json:"egress_mode,omitempty"`
@@ -345,9 +379,99 @@ type ProcessObservation struct {
 	Status       ProcessStatus `json:"status"`
 }
 
+// ListeningPort describes a guest TCP listener discovered from /proc/net/tcp*.
+// It is memory-only observation metadata and must never include command-line arguments.
+type ListeningPort struct {
+	Port    int    `json:"port"`
+	Address string `json:"address"`
+	Process string `json:"process,omitempty"`
+}
+
+func allowedListeningAddress(addr string) (int, bool) {
+	switch addr {
+	case "127.0.0.1":
+		return 1, true
+	case "0.0.0.0":
+		return 2, true
+	case "::1":
+		return 3, true
+	case "::":
+		return 4, true
+	default:
+		return 0, false
+	}
+}
+
+func sanitizeProcessName(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		if r >= 0x20 && r <= 0x7e {
+			b.WriteByte(byte(r))
+		}
+	}
+	clean := strings.TrimSpace(b.String())
+	if len(clean) > MaxListeningProcessLen {
+		clean = clean[:MaxListeningProcessLen]
+	}
+	return clean
+}
+
+// SanitizeListeningPorts filters blocked/non-loopback entries, strips unsafe
+// characters from process names, deduplicates by port, sorts ascending, and
+// caps the list at MaxListeningPorts.
+func SanitizeListeningPorts(ports []ListeningPort, policy *NetworkPolicy) []ListeningPort {
+	if len(ports) == 0 {
+		return nil
+	}
+	type ranked struct {
+		entry ListeningPort
+		rank  int
+	}
+	byPort := make(map[int]ranked, min(len(ports), MaxListeningPorts))
+	for _, p := range ports {
+		if IsBlockedGuestPort(p.Port, policy) {
+			continue
+		}
+		rank, ok := allowedListeningAddress(p.Address)
+		if !ok {
+			continue
+		}
+		clean := ListeningPort{
+			Port:    p.Port,
+			Address: p.Address,
+			Process: sanitizeProcessName(p.Process),
+		}
+		if prev, exists := byPort[p.Port]; exists {
+			preferNew := (prev.entry.Process == "" && clean.Process != "") ||
+				((prev.entry.Process == "") == (clean.Process == "") && rank < prev.rank)
+			if !preferNew {
+				if prev.entry.Process == "" && clean.Process != "" {
+					prev.entry.Process = clean.Process
+					byPort[p.Port] = prev
+				}
+				continue
+			}
+		}
+		byPort[p.Port] = ranked{entry: clean, rank: rank}
+	}
+	if len(byPort) == 0 {
+		return nil
+	}
+	out := make([]ListeningPort, 0, len(byPort))
+	for _, v := range byPort {
+		out = append(out, v.entry)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Port < out[j].Port })
+	if len(out) > MaxListeningPorts {
+		out = out[:MaxListeningPorts]
+	}
+	return out
+}
+
 // Observation details are indirect to keep lifecycle observations comparable
 // for acknowledgement after a concurrent synchronization.
 type WorkloadObservation struct {
 	Processes        []ProcessObservation `json:"processes,omitempty"`
 	CredentialSerial string               `json:"credential_serial,omitempty"`
+	ListeningPorts   []ListeningPort      `json:"listening_ports,omitempty"`
 }

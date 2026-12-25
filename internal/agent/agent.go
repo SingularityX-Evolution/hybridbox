@@ -43,6 +43,7 @@ type agent struct {
 	endpoints     map[string][]string
 	runtimes      map[string]protocol.Runtime
 	guest         func(protocol.GuestEndpoint) guestAPI
+	sshPool       *guest.SSHPool
 	storageByName StorageRegistry
 	public        ed25519.PublicKey
 	capabilities  []protocol.Capability
@@ -120,7 +121,8 @@ func Run(parent context.Context, c Config) (returnErr error) {
 	a := &agent{cfg: c, control: cc, recipes: recipes, endpoints: endpoints, public: ed25519.PublicKey(pub), journal: j, journalDir: jdir, runtimes: map[string]protocol.Runtime{
 		"mac-vz":            macvz.New(macvz.Config{StateDir: filepath.Join(c.RuntimeStateDir, "mac"), LimaBinary: c.LimaBinary, UnlimitedVMs: c.UnlimitedVMs, VMLimits: c.VMLimits, VsockEndpointKeys: keys, NodeLimits: c.Limits, AccountingRoot: c.StateDir, HostStorageFile: c.HostStorageFile}),
 		"linux-firecracker": firecracker.New(firecracker.Config{StateDir: filepath.Join(c.RuntimeStateDir, "firecracker"), HelperBinary: c.HostHelperPath, NodeLimits: c.Limits, VMLimits: c.VMLimits}),
-	}, guest: func(e protocol.GuestEndpoint) guestAPI { return guest.NewSSH(e) }, forwards: map[string]*storage.ForwardSet{}, forwardBoot: map[string]string{}, prepared: map[string]string{}, local: map[string]observed{}, pending: map[string]protocol.OperationResult{}, observations: map[string]protocol.Observation{}}
+	}, guest: func(e protocol.GuestEndpoint) guestAPI { return guest.NewSSH(e) }, sshPool: guest.NewSSHPool(), forwards: map[string]*storage.ForwardSet{}, forwardBoot: map[string]string{}, prepared: map[string]string{}, local: map[string]observed{}, pending: map[string]protocol.OperationResult{}, observations: map[string]protocol.Observation{}}
+	defer a.sshPool.Close()
 	if c.Limits != nil {
 		a.instanceID = protocol.NewID("agent")
 	}
@@ -397,6 +399,18 @@ func (a *agent) authorize(ctx context.Context, g protocol.Grant) error {
 			return errors.New("grant revoked")
 		}
 	}
+	if g.Action == "port-forward" {
+		if g.ServiceID != "" || g.LinkID != "" || g.TargetPort < 1 || g.TargetPort > 65535 || protocol.IsReservedGuestPort(g.TargetPort) {
+			return errors.New("port-forward target port denied")
+		}
+		sb, _, err := a.lookup(ctx, g.TargetSandboxID, "")
+		if err != nil {
+			return err
+		}
+		if protocol.IsBlockedGuestPort(g.TargetPort, sb.NetworkPolicy) {
+			return errors.New("port-forward target port is blocked by network policy")
+		}
+	}
 	if g.LinkID != "" {
 		found := false
 		for _, l := range d.Links {
@@ -441,9 +455,15 @@ func (a *agent) exec(ctx context.Context, b protocol.Sandbox, r protocol.ExecReq
 	return a.guest(ep).Run(ctx, r)
 }
 func (a *agent) dial(ctx context.Context, b protocol.Sandbox, s protocol.Service) (net.Conn, error) {
+	if protocol.IsBlockedGuestPort(s.Port, b.NetworkPolicy) {
+		return nil, errors.New("target port is reserved and cannot be forwarded")
+	}
 	ep, err := a.endpoint(ctx, b.ID)
 	if err != nil {
 		return nil, err
+	}
+	if a.sshPool != nil {
+		return a.sshPool.DialGuest(ctx, b.ID, b.BootID, ep, s.Port)
 	}
 	return a.guest(ep).DialGuest(ctx, s.Port)
 }

@@ -127,6 +127,8 @@ func run(ctx context.Context, args []string, in io.Reader, out, errout io.Writer
 		return a.resources(ctx, args[0], args[1:])
 	case "exec", "connect":
 		return a.connect(ctx, args[0], args[1:])
+	case "port-forward":
+		return a.portForward(ctx, args[1:])
 	case "terminal":
 		return a.terminal(ctx, args[1:])
 	case "revoke":
@@ -177,6 +179,7 @@ Developer / Sandbox
   exec NAME -- ARGV...      Foreground execution; disconnect is never auto-retried
   terminal NAME             Interactive guest PTY; NDJSON input/output protocol
   connect NAME SERVICE --listen 127.0.0.1:PORT   Forward a registered service
+  port-forward NAME [LOCAL:]REMOTE [...]         Forward guest loopback port(s) locally
   service add NAME SERVICE --port PORT | service list
   link create SOURCE TARGET SERVICE --port PORT | link list | link revoke ID
   storage add --file PROFILE.json | storage list

@@ -73,6 +73,7 @@ type Server struct {
 	listener        net.Listener
 	mu              sync.Mutex
 	active          map[net.Conn]protocol.Grant
+	portStreams     map[net.Conn]*portForwardStream
 	revoked         map[string]bool
 	closed          bool
 }
@@ -112,7 +113,7 @@ func NewServer(ctx context.Context, cfg Config) (*Server, error) {
 	if cfg.DisableSTUN {
 		obs.SetSTUNEnabled(false)
 	}
-	return &Server{cfg: cfg, tail: t, effectiveRegion: effectiveRegion, obs: obs, listener: listener, active: map[net.Conn]protocol.Grant{}, revoked: map[string]bool{}}, nil
+	return &Server{cfg: cfg, tail: t, effectiveRegion: effectiveRegion, obs: obs, listener: listener, active: map[net.Conn]protocol.Grant{}, portStreams: map[net.Conn]*portForwardStream{}, revoked: map[string]bool{}}, nil
 }
 func loadKey(path string) (*tailcat.PrivateKey, error) {
 	if path == "" {
@@ -231,12 +232,19 @@ func (s *Server) Revoke(id string) {
 	s.mu.Lock()
 	s.revoked[id] = true
 	var conns []net.Conn
+	var cancels []context.CancelFunc
 	for c, g := range s.active {
 		if g.ID == id || g.LinkID == id {
 			conns = append(conns, c)
+			if pf, ok := s.portStreams[c]; ok && pf.cancel != nil {
+				cancels = append(cancels, pf.cancel)
+			}
 		}
 	}
 	s.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 	for _, c := range conns {
 		_ = c.Close()
 	}
@@ -291,20 +299,30 @@ func (s *Server) validate(ctx context.Context, g protocol.Grant, peer string) (p
 	if g.Action == "connect" && (svc.ID != g.ServiceID || svc.SandboxID != sb.ID || svc.Project != g.Project || svc.Port < 1 || svc.Port > 65535) {
 		return zero, svc, errors.New("service is not registered for target")
 	}
+	if g.Action == "port-forward" {
+		if g.ServiceID != "" || g.LinkID != "" || g.TargetPort < 1 || g.TargetPort > 65535 || protocol.IsBlockedGuestPort(g.TargetPort, sb.NetworkPolicy) {
+			return zero, svc, errors.New("port-forward target port is not allowed")
+		}
+		svc = protocol.Service{SandboxID: sb.ID, Project: sb.Project, Port: g.TargetPort}
+	}
 	if err := s.cfg.Authorize(ctx, g); err != nil {
 		return zero, svc, err
 	}
 	return sb, svc, nil
 }
 func (s *Server) handle(parent context.Context, c net.Conn) {
-	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(15 * time.Second))
 	peer := ""
 	for _, v := range s.tail.PeerEnv(c.LocalAddr(), c.RemoteAddr()) {
 		if p, ok := strings.CutPrefix(v, "TAILCAT_PEER_KEY="); ok {
 			peer = p
 		}
 	}
+	s.handleWithPeer(parent, c, peer)
+}
+
+func (s *Server) handleWithPeer(parent context.Context, c net.Conn, peer string) {
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(15 * time.Second))
 	var h protocol.ConnectHeader
 	if err := readFrame(c, &h); err != nil {
 		return
@@ -323,9 +341,17 @@ func (s *Server) handle(parent context.Context, c net.Conn) {
 		_ = writeFrame(c, response{Error: "operation payload mismatch"})
 		return
 	}
+	if g.Action == "port-forward" && h.Renew != nil {
+		if err := s.renewPortForwardStreams(parent, peer, g, h.Renew.StreamID); err != nil {
+			_ = writeFrame(c, response{Error: "renewal denied"})
+			return
+		}
+		_ = writeFrame(c, response{OK: true, StreamRenewal: true})
+		return
+	}
 	var ctx context.Context
 	var cancel context.CancelFunc
-	if h.Terminal != nil {
+	if h.Terminal != nil || g.Action == "port-forward" {
 		ctx, cancel = context.WithCancel(parent)
 	} else {
 		ctx, cancel = context.WithDeadline(parent, g.ExpiresAt)
@@ -336,11 +362,37 @@ func (s *Server) handle(parent context.Context, c net.Conn) {
 		s.mu.Unlock()
 		return
 	}
+	if s.active == nil {
+		s.active = map[net.Conn]protocol.Grant{}
+	}
 	s.active[c] = g
+	var pfStream *portForwardStream
+	if g.Action == "port-forward" {
+		if s.portStreams == nil {
+			s.portStreams = map[net.Conn]*portForwardStream{}
+		}
+		pfStream = &portForwardStream{
+			id:      h.StreamID,
+			peer:    peer,
+			conn:    c,
+			cancel:  cancel,
+			changed: make(chan struct{}, 1),
+		}
+		s.portStreams[c] = pfStream
+	}
 	s.mu.Unlock()
-	defer func() { s.mu.Lock(); delete(s.active, c); s.mu.Unlock() }()
+	defer func() {
+		s.mu.Lock()
+		delete(s.active, c)
+		delete(s.portStreams, c)
+		s.mu.Unlock()
+	}()
 	if h.Terminal != nil {
 		s.serveAuthorizedTerminal(ctx, c, sb, *h.Terminal, g, peer, 5*time.Minute)
+		return
+	}
+	if g.Action == "port-forward" {
+		s.servePortForwardStream(ctx, cancel, c, sb, svc, g, peer, pfStream)
 		return
 	}
 	go func() {
@@ -407,6 +459,7 @@ func (s *Server) handle(parent context.Context, c net.Conn) {
 type response struct {
 	OK              bool                 `json:"ok,omitempty"`
 	TerminalRenewal bool                 `json:"terminal_renewal,omitempty"`
+	StreamRenewal   bool                 `json:"stream_renewal,omitempty"`
 	Error           string               `json:"error,omitempty"`
 	Result          *protocol.ExecResult `json:"result,omitempty"`
 }

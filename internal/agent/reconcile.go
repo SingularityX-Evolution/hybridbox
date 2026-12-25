@@ -583,8 +583,14 @@ func (a *agent) closeForwards(sandbox string) {
 	}
 	if sandbox == "" {
 		clear(a.prepared)
+		if a.sshPool != nil {
+			a.sshPool.EvictAll()
+		}
 	} else {
 		delete(a.prepared, sandbox)
+		if a.sshPool != nil {
+			a.sshPool.EvictSandbox(sandbox)
+		}
 	}
 }
 

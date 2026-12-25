@@ -151,6 +151,11 @@ func (s *Server) sandboxInventory(a actor, objects []storedObject) ([]protocol.S
 		visible[box.ID] = access.View
 		if access.View {
 			box.Access = &access
+			if access.Use {
+				box.ListeningPorts = s.sandboxListeningPorts(box)
+			} else {
+				box.ListeningPorts = nil
+			}
 			out = append(out, box)
 		}
 	}

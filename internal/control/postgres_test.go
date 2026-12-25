@@ -135,6 +135,8 @@ func TestPostgresLifecycle(t *testing.T) {
 		{"RestoreReservation", TestSnapshotRestoreTimeoutReleasesPendingRunQuotaOnly},
 		{"RestoreConfirmation", TestSnapshotLateRestoreSuccessHeartbeatRejectedBeforeGC},
 		{"RestoreExpiry", TestSnapshotRestoreTimeoutPollVsGCMatrix},
+		{"PortForwardLifecycle", TestPortForwardLifecycleAndRenewal},
+		{"CatalogListeningPorts", TestCatalogListeningPortsVisibilityAndCleanup},
 	} {
 		t.Run(tc.name, tc.run)
 	}

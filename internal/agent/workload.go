@@ -104,7 +104,22 @@ func (a *agent) workloadObservation(ctx context.Context, b protocol.Sandbox, sta
 			}
 		}
 	}
-	if w.CredentialSerial == "" && len(w.Processes) == 0 {
+	if rt := a.runtimes[b.Runtime]; rt != nil {
+		portCtx, portCancel := context.WithTimeout(ctx, time.Second)
+		ep, err := rt.Endpoint(portCtx, b.ID)
+		if err == nil {
+			if lister, ok := a.guest(ep).(interface {
+				ListPorts(context.Context) ([]protocol.ListeningPort, error)
+			}); ok {
+				ports, err := lister.ListPorts(portCtx)
+				if err == nil && len(ports) > 0 {
+					w.ListeningPorts = protocol.SanitizeListeningPorts(ports, b.NetworkPolicy)
+				}
+			}
+		}
+		portCancel()
+	}
+	if w.CredentialSerial == "" && len(w.Processes) == 0 && len(w.ListeningPorts) == 0 {
 		return nil
 	}
 	return w

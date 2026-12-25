@@ -119,3 +119,48 @@ func TestEgressGrantScope(t *testing.T) {
 		}
 	}
 }
+
+func TestPortForwardGrantScopeAndReservedPorts(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	now := time.Now().UTC()
+	g := validGrant(now)
+	g.Action = "port-forward"
+	g.TargetPort = 3000
+	signed, err := Sign(priv, g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Verify(pub, signed, now)
+	if err != nil || got != g {
+		t.Fatalf("verify port-forward grant: %+v %v", got, err)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*protocol.Grant)
+	}{
+		{"zero port", func(v *protocol.Grant) { v.TargetPort = 0 }},
+		{"negative port", func(v *protocol.Grant) { v.TargetPort = -1 }},
+		{"oversized port", func(v *protocol.Grant) { v.TargetPort = 65536 }},
+		{"reserved ssh 22", func(v *protocol.Grant) { v.TargetPort = 22 }},
+		{"reserved dns 53", func(v *protocol.Grant) { v.TargetPort = 53 }},
+		{"reserved egress proxy 3128", func(v *protocol.Grant) { v.TargetPort = 3128 }},
+		{"service id set", func(v *protocol.Grant) { v.ServiceID = "svc-a" }},
+		{"link id set", func(v *protocol.Grant) {
+			v.LinkID = "link-a"
+			v.SourceNodeID = "node-a"
+			v.SourceSandboxID = "sbx-a"
+			v.SourceGeneration = 1
+		}},
+		{"exec with target port", func(v *protocol.Grant) { v.Action = "exec"; v.TargetPort = 3000 }},
+		{"connect with target port", func(v *protocol.Grant) { v.Action = "connect"; v.ServiceID = "svc-a"; v.TargetPort = 3000 }},
+		{"oversized ttl", func(v *protocol.Grant) { v.ExpiresAt = now.Add(MaxGrantTTL + time.Second) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := g
+			tc.mutate(&bad)
+			if _, err := Sign(priv, bad); err == nil {
+				t.Fatalf("invalid grant accepted: %+v", bad)
+			}
+		})
+	}
+}
