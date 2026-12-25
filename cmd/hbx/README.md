@@ -2,14 +2,16 @@
 
 Run `hbx --help` to see the commands in your build. Every build supports sandbox operations, snapshots, sharing, remote compute, `usage`, `metering summary|ledger` and [creator egress](../../docs/m1-creator-egress.md). The full Linux and macOS builds also include `control`, `dev-idp`, `node`, `agent`, `doctor`, [`tenant` and `metering adjust`](../../docs/m1-multi-tenant-metering.md). Windows and `-tags hbx_client_only` builds omit these commands. See [build instructions](../../README.md#build).
 
+Login defaults to the `hybridbox-cli` PKCE client. Without `--config` or `HBX_CONFIG`, the CLI reads `.hbx/client.json` and falls back to an existing `.sbx/client.json` when the new file is absent. New logins write to `.hbx/client.json`.
+
 Global `--config` and `--json` flags precede the command. Command-specific flags may follow names. JSON command output never includes saved login tokens or transport addresses; `node enrollment create` intentionally returns the one-use token that was requested. `hbx --json exec` returns the protocol object, whose byte fields use JSON Base64 encoding.
 
 Use the full build to run local control and the development identity provider in separate processes.
 
 ```sh
-hbx dev-idp serve --listen 127.0.0.1:9000
-hbx control serve --state .sbx/control --issuer http://127.0.0.1:9000 --project poc --members alice=owner,bob=operator
-hbx --config .sbx/client.json login --url https://127.0.0.1:8443 --ca .sbx/control/ca.pem --issuer http://127.0.0.1:9000 --dev --subject alice
+hbx dev-idp serve --client-id hybridbox-cli --listen 127.0.0.1:9000
+hbx control serve --client-id hybridbox-cli --state .hbx/control --issuer http://127.0.0.1:9000 --project poc --members alice=owner,bob=operator
+hbx --config .hbx/client.json login --url https://127.0.0.1:8443 --ca .hbx/control/ca.pem --issuer http://127.0.0.1:9000 --dev --subject alice
 ```
 
 `--dev --subject` automates the actual authorization-code/PKCE fixture flow. It is only accepted for a loopback issuer. Ordinary login prints the authorization URL and verifies the callback state, nonce, issuer, audience and signature before saving the token in a mode-0600 configuration.
@@ -18,8 +20,8 @@ Enroll a new device using the explicitly issued token over stdin. Never put it i
 
 ```sh
 hbx --json node enrollment create --ttl 10m --project poc
-hbx node join --name studio --state .sbx/node --token-stdin
-hbx agent --config .sbx/node/node.json --helper /absolute/path/sbx-guest-helper-linux-arm64 --environments /absolute/path/environments.json --runtime-state /short/private/path --relay-json /absolute/path/relay-region.json
+hbx node join --name studio --state .hbx/node --token-stdin
+hbx agent --config .hbx/node/node.json --helper /absolute/path/sbx-guest-helper-linux-arm64 --environments /absolute/path/environments.json --runtime-state /short/private/path --relay-json /absolute/path/relay-region.json
 ```
 
 The join command writes `node.json`, `ca.pem`, `device.pem`, `device-key.pem` and `grant-public-key`. It does not copy the human login token into device state. Runtime helper binaries and environment allowlists must be supplied to the agent; an enrolled identity alone does not mean VM or transport readiness.
@@ -92,7 +94,7 @@ hbx create research-data --node studio --runtime mac-vz --environment /absolute/
 For an offline consistent backup, stop the control process first. The command refuses an active state lock and an existing backup destination. Backups include the private CA and signing keys and must remain protected:
 
 ```sh
-hbx control backup --state .sbx/control --output /absolute/private/new-backup
+hbx control backup --state .hbx/control --output /absolute/private/new-backup
 hbx doctor
 ```
 

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -29,11 +30,23 @@ func readUpstream(path string) (*egress.Upstream, error) {
 // Resolve only after client.Load has checked the original configuration
 // path. A bare filename must not pass "." to the Windows key directory check.
 func (a *app) daemonKeyPath(node string) (string, error) {
-	cfgPath, err := filepath.Abs(a.config)
+	name := "egress-" + node + ".json"
+	path := filepath.Join(filepath.Dir(a.readConfigPath()), name)
+	// Login can move the default config before the node's bound peer key.
+	// Never override an existing key or search outside an explicit config.
+	if a.implicitConfig {
+		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+			legacy := filepath.Join(".sbx", name)
+			if st, err := os.Lstat(legacy); err == nil && st.Mode().IsRegular() {
+				path = legacy
+			}
+		}
+	}
+	absolute, err := filepath.Abs(path)
 	if err != nil {
 		return "", errors.New("cannot resolve private configuration directory")
 	}
-	return filepath.Join(filepath.Dir(cfgPath), "egress-"+node+".json"), nil
+	return absolute, nil
 }
 
 func runDaemon(a *app, ctx context.Context, args []string) error {

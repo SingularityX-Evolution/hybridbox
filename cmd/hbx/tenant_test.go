@@ -86,14 +86,14 @@ func TestTenantCLIRejectsInvalidArgs(t *testing.T) {
 // login, project selection and membership enforcement together.
 func TestTenantClosedServerCLI(t *testing.T) {
 	idp := httptest.NewUnstartedServer(nil)
-	dev, err := devidp.New("http://"+idp.Listener.Addr().String(), "sbx")
+	dev, err := devidp.New("http://"+idp.Listener.Addr().String(), "hybridbox-cli")
 	if err != nil {
 		t.Fatal(err)
 	}
 	idp.Config.Handler = dev.Handler()
 	idp.Start()
 	defer idp.Close()
-	s, err := control.New(control.Config{StateDir: t.TempDir(), Issuer: idp.URL, ClientID: "sbx", Project: "poc", Members: map[string]string{"alice": "owner"}})
+	s, err := control.New(control.Config{StateDir: t.TempDir(), Issuer: idp.URL, ClientID: "hybridbox-cli", Project: "poc", Members: map[string]string{"alice": "owner"}})
 	if err != nil {
 		t.Fatal(err)
 	}

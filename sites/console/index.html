@@ -198,7 +198,7 @@
     <label for="vm-name" data-i18n="create.name">名称</label><input id="vm-name" name="name" required pattern="[a-z][a-z0-9\-]{0,62}" maxlength="63" placeholder="my-sandbox" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="vm-name-help"><p id="vm-name-help" class="help" data-i18n="create.nameHelp">小写字母开头，可用数字和连字符。</p>
     <label for="vm-node" data-i18n="create.computer">计算节点</label><select id="vm-node" name="node_id" required></select>
     <div class="pair"><div><label for="create-cpu">vCPU</label><input id="create-cpu" type="number" min="1" step="1" value="2" aria-describedby="create-sizing-help" required></div><div><label for="create-ram" data-i18n="create.memory">内存（MiB）</label><input id="create-ram" type="number" min="512" step="256" value="2048" aria-describedby="create-sizing-help" required></div></div>
-    <p id="create-sizing-help" class="help"></p><p class="help" data-i18n="create.note">工作盘 1 GiB，默认不挂载 JuiceFS。</p>
+    <p id="create-sizing-help" class="help"></p><p class="help" data-i18n="create.note">工作盘 1 GiB，默认不挂载外部 FUSE 存储插件（按需在数据源中配置）。</p>
     <p id="create-error" class="field-error" role="alert" hidden></p>
     <footer class="dialog-foot"><button id="create-cancel" type="button" class="button" data-i18n="common.cancel">取消</button><button id="create-submit" type="submit" class="button primary" data-i18n="create.submit">创建并启动</button></footer>
   </form></dialog>

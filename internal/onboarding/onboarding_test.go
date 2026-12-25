@@ -74,6 +74,8 @@ func TestReleaseRequiresSignedCompleteBoundedComponents(t *testing.T) {
 	for name, mutate := range map[string]func(*Release){
 		"duplicate":      func(r *Release) { r.Artifacts[1] = r.Artifacts[0] },
 		"http":           func(r *Release) { r.Artifacts[0].URL = "http://example.test/file" },
+		"unknown":        func(r *Release) { r.Artifacts[3].Name = "unexpected" },
+		"traversal-url":  func(r *Release) { r.Artifacts[3].URL = "https://example.test/downloads/%2e%2e/file" },
 		"traversal-name": func(r *Release) { r.Artifacts[0].Name = "../hbx" },
 		"unbounded":      func(r *Release) { r.Artifacts[1].UnpackedSize = 0 },
 		"image":          func(r *Release) { r.Environment.Image = "https://other.test/image" },
@@ -250,7 +252,7 @@ func TestDownloadDigestFailureNeverReplacesExistingFile(t *testing.T) {
 	}
 	hash := sha256.Sum256([]byte("good"))
 	a := Artifact{Name: "hbx", URL: srv.URL, SHA256: hex.EncodeToString(hash[:]), Size: 4, Format: "file"}
-	if e := download(context.Background(), srv.Client(), a, dest, 0); e == nil {
+	if e := download(context.Background(), srv.Client(), a, dest, 0, nil); e == nil {
 		t.Fatal("accepted bad digest")
 	}
 	b, _ := os.ReadFile(dest)
@@ -359,7 +361,7 @@ func TestConnectRecoversCommittedEnrollmentAndNeverAllocatesVM(t *testing.T) {
 			if strings.HasPrefix(r.URL.Path, "/v1/") {
 				t.Errorf("unexpected control action %s", r.URL.Path)
 			}
-			http.Error(w, "intentional component download failure", http.StatusServiceUnavailable)
+			http.Error(w, "intentional permanent component failure", http.StatusNotFound)
 		}
 	})
 	srv := httptest.NewUnstartedServer(handler)
@@ -475,7 +477,7 @@ func TestLinuxReleasesMatchHostAndService(t *testing.T) {
 			home, _ := os.UserHomeDir()
 			state := filepath.Join(home, "test %i $HOME")
 			dir := filepath.Join(state, "releases", "test-v1")
-			args := targetArguments(state, dir, "linux", arch)
+			args := targetArguments(state, dir, Release{OS: "linux", Arch: arch})
 			inst := Installation{Version: "test-v1", NodeID: "node-test", ReleaseDir: dir, Program: args[0], ServiceLabel: "sh.hybridbox.node-test", ServicePath: linuxUnitPath(home, "sh.hybridbox.node-test"), Arguments: args}
 			data, err := serviceUnit(inst, state)
 			if err != nil {
@@ -498,6 +500,124 @@ func TestLinuxReleasesMatchHostAndService(t *testing.T) {
 			inst.Arguments = append(inst.Arguments, "\nExecStart=bad")
 			if _, err := serviceUnit(inst, state); err == nil {
 				t.Fatal("accepted service directive injection")
+			}
+		})
+	}
+}
+
+func TestDefaultStateDirOnlyReusesInstalledLegacyNode(t *testing.T) {
+	for _, marker := range []string{"", "attempt.json", "installation.json", "node.json"} {
+		t.Run("legacy-"+marker, func(t *testing.T) {
+			h := t.TempDir()
+			t.Setenv("HOME", h)
+			current, legacy := filepath.Join(h, ".hbx-node"), filepath.Join(h, ".sbx-node")
+			check := func(want string) {
+				t.Helper()
+				if got, err := DefaultStateDir(); err != nil || got != want {
+					t.Fatalf("got %q, %v, want %q", got, err, want)
+				}
+			}
+			check(current)
+			if err := os.Mkdir(legacy, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if marker != "" {
+				if err := os.WriteFile(filepath.Join(legacy, marker), []byte("{}"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if marker == "installation.json" || marker == "node.json" {
+				check(legacy)
+			} else {
+				check(current)
+			}
+			if err := os.Mkdir(current, 0700); err != nil {
+				t.Fatal(err)
+			}
+			check(current)
+			if _, err := os.Lstat(legacy); err != nil {
+				t.Fatal("legacy directory changed")
+			}
+		})
+	}
+}
+
+func TestSignedReleasePreparesOnlyListedStoragePlugins(t *testing.T) {
+	archive := writeArchive(t, []*tar.Header{{Name: "bin/limactl", Typeflag: tar.TypeReg, Mode: 0755, Size: 4}}, []string{"test"})
+	lima, err := os.ReadFile(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, include := range []bool{false, true} {
+		t.Run(map[bool]string{false: "core", true: "legacy"}[include], func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/lima":
+					w.Write(lima)
+				case "/juicefs":
+					if !include {
+						t.Error("unexpected plugin download")
+					}
+					w.Write([]byte("test"))
+				default:
+					w.Write([]byte("test"))
+				}
+			}))
+			defer srv.Close()
+			_, r := signedFixture(t, srv.URL)
+			r.Artifacts[1].Size = int64(len(lima))
+			sum := sha256.Sum256(lima)
+			r.Artifacts[1].SHA256 = hex.EncodeToString(sum[:])
+			if !include {
+				r.Artifacts = append(r.Artifacts[:3], r.Artifacts[4:]...)
+			}
+			pub, key, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, _ := json.Marshal(r)
+			en := SignedRelease{Payload: base64.StdEncoding.EncodeToString(raw), Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(key, raw)), PublicKey: base64.StdEncoding.EncodeToString(pub)}
+			release, err := DecodeRelease(en)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state := privateTempDir(t)
+			t.Setenv("HOME", state)
+			dir := filepath.Join(state, "releases", r.Version)
+			if err := privateDir(dir); err != nil {
+				t.Fatal(err)
+			}
+			files := knownArtifactFiles(r.OS, r.Arch)
+			plugin := filepath.Join(dir, files["juicefs"])
+			if !include {
+				// A leftover matching archive must never opt a clean release in.
+				if err := os.WriteFile(plugin, []byte("test"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if strings.Contains(strings.Join(targetArguments(state, dir, release), " "), "--juicefs") {
+				t.Fatal("plugin enabled without manifest and file")
+			}
+			var out bytes.Buffer
+			opts := Options{StateDir: state, Progress: &out, HTTPClient: srv.Client()}
+			if err := prepareComponents(t.Context(), opts, release, dir, files, protocol.NodeLimits{}); err != nil {
+				t.Fatal(err)
+			}
+			want := "准备组件：guest-helper\n准备组件：hbx\n准备组件：image\n"
+			if include {
+				want += "准备组件：juicefs\n"
+			}
+			if out.String() != want+"准备组件：lima\n" {
+				t.Fatal(out.String())
+			}
+			args := targetArguments(state, dir, release)
+			if strings.Contains(strings.Join(args, " "), "--juicefs "+plugin) != include {
+				t.Fatalf("plugin argv: %v", args)
+			}
+			inst := Installation{Version: r.Version, NodeID: "node-test", Program: args[0], ReleaseDir: dir, Arguments: args, ServiceLabel: "sh.hybridbox.node-test", ServicePath: filepath.Join(state, "Library", "LaunchAgents", "sh.hybridbox.node-test.plist")}
+			plist, err := ServicePlist(inst, state)
+			if err != nil || bytes.Contains(plist, []byte("--juicefs")) != include {
+				t.Fatalf("service plist: %v", err)
 			}
 		})
 	}

@@ -13,12 +13,15 @@ fallback. `fetch.py kernel FILE.tar.xz` obtains the fixed laboratory kernel sour
 `fetch.py juicefs-arm64 FILE.tar.gz` (or `juicefs-amd64`) fetches the pinned
 JuiceFS archive. Supply that archive to Agent `--juicefs`; host and guest verify
 its pinned checksum before the narrow helper atomically installs the binary.
-`python3 scripts/prepare-mac.py` fetches these inputs and writes both CLI and
-node environment JSON recipes without creating a VM.
+`python3 scripts/prepare-mac.py` fetches the cloud image and writes both CLI and
+node environment JSON recipes without creating a VM. Add `--with-juicefs` to
+also fetch the pinned archive for use with the optional `--juicefs` flag.
 Use a native Linux builder with qemu-img, rsync, e2fsprogs, build-essential, flex,
 bison, libelf-dev and libssl-dev already installed. `build-firecracker.sh` converts
-the cloud image into a partitionless ext4 rootfs, validates/injects the matching
-guest helper, and installs the checksum-pinned JuiceFS binary.
+the cloud image into a partitionless ext4 rootfs and installs the matching
+guest helper. Pass `--with-juicefs` after the output directory only if a
+preinstalled JuiceFS binary is required. Nodes still need a configured archive
+to approve and verify JuiceFS mounts.
 It records installed guest package versions and output SHA256. `build-kernel.sh`
 enables built-in virtio, ext4, FUSE and kernel IP setup. Package resolution at image
 build time is recorded, not claimed bit-reproducible; release only the hashed output.

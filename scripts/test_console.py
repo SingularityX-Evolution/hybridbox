@@ -369,6 +369,15 @@ class ServiceFixture(Fixture):
         self.assertEqual(caught.exception.code, code)
 
 class ServiceTest(ServiceFixture):
+    def test_local_allocation_lock_uses_new_directory_and_preserves_old_labs(self):
+        with self.app.allocation_lock():
+            self.assertTrue((self.root / '.hbx/console-allocation.lock').is_file())
+        self.assertFalse((self.root / '.sbx').exists())
+        (self.root / '.sbx').mkdir()
+        (self.root / '.sbx/resource-roots.json').write_text('[]')
+        with self.app.allocation_lock():
+            self.assertTrue((self.root / '.sbx/console-allocation.lock').is_file())
+
     def test_snapshot_falls_back_only_when_environment_is_missing(self):
         path = self.state / 'environment.json'
         self.assertEqual(self.app.snapshot()['environment'], {'id': 'env-demo', 'arch': 'arm64'})

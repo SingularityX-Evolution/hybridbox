@@ -9,7 +9,9 @@
 
 ## 配对与服务
 
-在 Linux 或 macOS 上使用完整版 `hbx` 执行节点命令。打包 macOS 节点时，使用新的版本号重新生成签名清单和安装脚本。清单中的 CLI 组件名为 `hbx`，下载路径为 `/downloads/hbx-darwin-arm64`。服务配置中的程序路径须指向同一版本目录下的 `hbx`。升级时保留原有 `.sbx-node` 状态和设备密钥，不要混用旧版清单和新版安装程序。
+在 Linux 或 macOS 上使用完整版 `hbx` 执行节点命令。打包 macOS 节点时，使用新的版本号重新生成签名清单和安装脚本。清单中的 CLI 组件名为 `hbx`，下载路径为 `/downloads/hbx-darwin-arm64`。服务配置中的程序路径须指向同一版本目录下的 `hbx`。新装节点默认使用 `~/.hbx-node`。如果新目录不存在，安装脚本和节点命令会沿用含有 `installation.json` 或 `node.json` 的 `~/.sbx-node`，保留原设备密钥和运行中实例的路径。不要混用旧版清单和新版安装程序。
+
+基础发布包无需外部 FUSE 存储。需要 JuiceFS 挂载时，打包方可显式提供 `--juicefs`（macOS）或对应的 `--linux-amd64-juicefs`、`--linux-arm64-juicefs` 归档，打包工具会核对项目固定的 SHA-256。
 
 [配对协议](../internal/protocol/onboarding.go)将会话、尝试和挑战值绑定到签名。用户在可信会话中确认目标设备，节点完成登记后保存设备证书与信任根。[发布包处理](../internal/onboarding/release.go)负责组件验证和安装。配对链接、一次性令牌和私钥应仅在授权设备间传递。
 

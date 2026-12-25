@@ -304,3 +304,45 @@ func TestDependencyPurity(t *testing.T) {
 		})
 	}
 }
+
+func TestImplicitConfigReadsLegacyOnlyWhenCurrentIsAbsent(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("HBX_CONFIG", "")
+	nodes := func(args ...string) error {
+		var out bytes.Buffer
+		return run(t.Context(), append(args, "nodes"), strings.NewReader(""), &out, &out)
+	}
+	if err := nodes(); err == nil || !strings.Contains(filepath.ToSlash(err.Error()), ".hbx/client.json") {
+		t.Fatalf("new default: %v", err)
+	}
+	legacy := remoteCLIConfig(t, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("[]")) })
+	if err := os.Mkdir(".sbx", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(legacy, ".sbx/client.json"); err != nil {
+		t.Fatal(err)
+	}
+	if err := nodes(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(".hbx"); !os.IsNotExist(err) {
+		t.Fatal("read migrated legacy state")
+	}
+	if err := nodes("--config", ".hbx/client.json"); err == nil {
+		t.Fatal("explicit path fell back")
+	}
+	t.Setenv("HBX_CONFIG", ".hbx/client.json")
+	if err := nodes(); err == nil {
+		t.Fatal("explicit environment fell back")
+	}
+	t.Setenv("HBX_CONFIG", "")
+	if err := os.Mkdir(".hbx", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(defaultConfig, []byte("invalid"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := nodes(); err == nil {
+		t.Fatal("invalid new configuration was bypassed")
+	}
+}

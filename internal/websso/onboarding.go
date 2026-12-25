@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/onboarding"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
@@ -26,11 +27,17 @@ import (
 // not a filesystem handler: configuration, private keys and neighboring files
 // can never be addressed through a URL.
 type onboardingFiles struct {
-	bootstrap []byte
-	targets   map[string][]byte
-	manifests map[string][]byte
-	directory string
-	files     map[string]int64
+	writeIdleTimeout time.Duration
+	bootstrap        []byte
+	targets          map[string][]byte
+	manifests        map[string][]byte
+	directory        string
+	files            map[string]downloadSpec
+}
+
+type downloadSpec struct {
+	size   int64
+	sha256 string // Verified manifest digest. The installer has only a size limit.
 }
 
 func privateRegularRead(path string, limit int64) ([]byte, error) {
@@ -129,7 +136,12 @@ func loadOnboarding(c Config) (*onboardingFiles, error) {
 			return nil, errors.New("incomplete supported targets")
 		}
 	}
-	out := &onboardingFiles{directory: dir, files: map[string]int64{"install.sh": 1 << 20}, targets: map[string][]byte{}, manifests: map[string][]byte{}}
+	out := &onboardingFiles{
+		directory: dir,
+		files:     map[string]downloadSpec{"install.sh": {size: 1 << 20}},
+		targets:   map[string][]byte{},
+		manifests: map[string][]byte{},
+	}
 	for k, v := range all {
 		release := primary
 		if k != target {
@@ -195,7 +207,7 @@ func (out *onboardingFiles) registerDownloads(origin string, release onboarding.
 		if _, exists := out.files[name]; exists {
 			return errors.New("duplicate onboarding download")
 		}
-		out.files[name] = artifact.Size
+		out.files[name] = downloadSpec{size: artifact.Size, sha256: artifact.SHA256}
 	}
 	return nil
 }
@@ -269,14 +281,14 @@ func (s *Server) publicOnboarding(w http.ResponseWriter, r *http.Request) bool {
 
 func (s *Server) serveOnboardingDownload(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(r.URL.Path, "/downloads/")
-	limit, ok := s.onboarding.files[name]
+	spec, ok := s.onboarding.files[name]
 	if !ok || !downloadName(name) {
 		fail(w, 404, "release artifact not found")
 		return
 	}
 	path := filepath.Join(s.onboarding.directory, name)
 	st, err := os.Lstat(path)
-	if err != nil || !st.Mode().IsRegular() || st.Size() > limit || (name != "install.sh" && st.Size() != limit) {
+	if err != nil || !st.Mode().IsRegular() || st.Size() > spec.size || (name != "install.sh" && st.Size() != spec.size) {
 		fail(w, 503, "release artifact is not available")
 		return
 	}
@@ -295,5 +307,46 @@ func (s *Server) serveOnboardingDownload(w http.ResponseWriter, r *http.Request)
 	if name == "install.sh" {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	}
-	http.ServeContent(w, r, name, st.ModTime(), f)
+	idle := s.onboarding.writeIdleTimeout
+	if idle <= 0 {
+		idle = downloadWriteIdleTimeout
+	}
+	stream := &progressDeadlineWriter{ResponseWriter: w, rc: http.NewResponseController(w), idle: idle}
+	if err := stream.refresh(); err != nil {
+		fail(w, 503, "download stream unavailable")
+		return
+	}
+	if spec.sha256 != "" {
+		w.Header().Set("ETag", `"`+spec.sha256+`"`)
+	}
+	http.ServeContent(stream, r, name, st.ModTime(), f)
+}
+
+const downloadWriteIdleTimeout = 60 * time.Second
+
+// Embed only ResponseWriter. Exposing ReaderFrom would let ServeContent's
+// CopyN skip Write and leave the first deadline in force for the entire file.
+type progressDeadlineWriter struct {
+	http.ResponseWriter
+	rc   *http.ResponseController
+	idle time.Duration
+}
+
+func (w *progressDeadlineWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *progressDeadlineWriter) refresh() error {
+	err := w.rc.SetWriteDeadline(time.Now().Add(w.idle))
+	if errors.Is(err, http.ErrNotSupported) {
+		// Response recorders and transports without deadline support retain
+		// their existing behavior.
+		return nil
+	}
+	return err
+}
+
+func (w *progressDeadlineWriter) Write(p []byte) (int, error) {
+	if err := w.refresh(); err != nil {
+		return 0, err
+	}
+	return w.ResponseWriter.Write(p)
 }

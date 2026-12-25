@@ -230,8 +230,8 @@ func TestRecipeBoundaryAndStaleOperation(t *testing.T) {
 func TestRequiredMountFailureNeverReady(t *testing.T) {
 	a, _, g, c := fixture(t)
 	g.mountFails = true
-	a.cfg.JuiceFSPath = "unit-fixture-only"
-	a.ensureStorage = func(context.Context, protocol.GuestEndpoint, string) error { return nil }
+	driver := &testStorageDriver{name: "juicefs"}
+	a.storageByName = StorageRegistry{driver.Name(): driver}
 	c.Sandbox.Mounts = []protocol.Mount{{Dataset: "market", Target: "/data/market", Required: true}}
 	c.StorageProfiles = []protocol.StorageProfile{{ID: "market", Name: "market", Project: "poc", MetaURL: "sqlite3:///workspace/meta.db"}}
 	a.desired.Commands = []protocol.Command{c}
@@ -240,7 +240,7 @@ func TestRequiredMountFailureNeverReady(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := result(t, a, c.Operation.ID)
-	if r.State == "succeeded" || r.Runtime.Ready {
+	if r.State == "succeeded" || r.Runtime.Ready || driver.ready != 1 {
 		t.Fatal("required mount failure became ready")
 	}
 }
@@ -552,5 +552,75 @@ func TestReconnectDoesNotStartOrStopMismatchedComputeWithoutACommand(t *testing.
 				t.Fatal("inventory reconciliation mutated a VM without a command")
 			}
 		})
+	}
+}
+
+type testStorageDriver struct {
+	name          string
+	checks, ready int
+}
+
+func (d *testStorageDriver) Name() string    { return d.name }
+func (d *testStorageDriver) Installed() bool { d.checks++; return true }
+func (d *testStorageDriver) EnsureReady(context.Context, protocol.GuestEndpoint, string) error {
+	d.ready++
+	return nil
+}
+
+func TestReconcileWithoutStoragePlugin(t *testing.T) {
+	for _, mounted := range []bool{false, true} {
+		a, rt, g, c := fixture(t)
+		a.storageByName = storageDrivers(a.cfg)
+		if len(a.storageByName) != 0 {
+			t.Fatal("unexpected default storage driver")
+		}
+		if mounted {
+			c.Sandbox.Mounts = []protocol.Mount{{Dataset: "market", Target: "/data/market", Required: true}}
+			c.StorageProfiles = []protocol.StorageProfile{{ID: "market", Name: "market", Project: c.Sandbox.Project, MetaURL: "sqlite3:///workspace/meta.db"}}
+			a.desired.Commands = []protocol.Command{c}
+			a.desired.Sandboxes = []protocol.Sandbox{c.Sandbox}
+		}
+		if err := a.reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		r := result(t, a, c.Operation.ID)
+		if mounted {
+			if r.State != "failed" || r.Runtime.Ready || !strings.Contains(r.Error, `storage plugin "juicefs" is not installed`) || rt.creates != 0 {
+				t.Fatalf("missing plugin: %+v", r)
+			}
+		} else if r.State != "succeeded" || !r.Runtime.Ready || rt.creates != 1 || !a.observations[c.Sandbox.ID].Runtime.Ready {
+			t.Fatalf("pure sandbox: %+v", r)
+		}
+		if len(g.calls) != 0 {
+			t.Fatalf("unexpected guest storage calls: %v", g.calls)
+		}
+	}
+}
+
+func TestStorageRegistrySelectsEachRequestedDriverOnce(t *testing.T) {
+	a, _, _, _ := fixture(t)
+	legacy := &testStorageDriver{name: "juicefs"}
+	other := &testStorageDriver{name: "example"}
+	a.storageByName = StorageRegistry{legacy.Name(): legacy, other.Name(): other}
+	if err := a.reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if legacy.checks+legacy.ready+other.checks+other.ready != 0 {
+		t.Fatal("pure sandbox touched storage drivers")
+	}
+	drivers, err := a.storageByName.resolve([]protocol.Mount{{Dataset: "a"}, {Dataset: "b"}, {Dataset: "c"}}, []protocol.StorageProfile{{ID: "a", MetaURL: "redis://metadata/0"}, {ID: "b"}, {ID: "c", MetaURL: "example://volume"}})
+	if err != nil || len(drivers) != 2 || drivers[0] != legacy || drivers[1] != other || legacy.checks != 1 || other.checks != 1 {
+		t.Fatalf("drivers: %v, %v", drivers, err)
+	}
+	archive := filepath.Join(t.TempDir(), "plugin.tar.gz")
+	r := storageDrivers(Config{JuiceFSPath: archive})
+	if r["juicefs"].Installed() {
+		t.Fatal("missing archive reported installed")
+	}
+	if err := os.WriteFile(archive, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !r["juicefs"].Installed() {
+		t.Fatal("staged archive unavailable")
 	}
 }

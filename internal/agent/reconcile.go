@@ -189,6 +189,14 @@ func (a *agent) command(parent context.Context, c protocol.Command) error {
 			}
 			return a.finish(c, protocol.OperationResult{OperationID: op.ID, State: "failed", Error: "HostStoragePolicyRejected", Runtime: state})
 		}
+		// Fail before creating a VM if its requested guest plugin is absent.
+		// Host shares follow their own approval and cleanup path above.
+		if len(local.Mounts) > 0 && !hostProfiles(c.StorageProfiles) {
+			if _, err := a.storageByName.resolve(local.Mounts, c.StorageProfiles); err != nil {
+				state := protocol.RuntimeState{ID: b.ID, State: "unknown", Reason: "StoragePluginUnavailable"}
+				return a.finish(c, protocol.OperationResult{OperationID: op.ID, State: "failed", Error: err.Error(), Runtime: state})
+			}
+		}
 	}
 	if op.Action != "snapshot-create" {
 		a.journal.Sandboxes[b.ID] = savedSandbox{Sandbox: local, RestoredFrom: saved.RestoredFrom, Profiles: append([]protocol.StorageProfile(nil), c.StorageProfiles...)}
@@ -513,8 +521,14 @@ func (a *agent) ready(ctx context.Context, b protocol.Sandbox, state protocol.Ru
 	}}
 	if len(b.Mounts) > 0 {
 		if a.prepared[b.ID] != boot {
-			if err = a.installStorage(ctx, ep, b.Environment.Arch); err != nil {
+			drivers, err := a.storageByName.resolve(b.Mounts, profiles)
+			if err != nil {
 				return state, err
+			}
+			for _, driver := range drivers {
+				if err := driver.EnsureReady(ctx, ep, b.Environment.Arch); err != nil {
+					return state, err
+				}
 			}
 			results, e := manager.MountAll(ctx, ssh, b, profiles)
 			if e != nil {
@@ -548,15 +562,6 @@ func (a *agent) ready(ctx context.Context, b protocol.Sandbox, state protocol.Ru
 	}
 	state.Ready = true
 	return state, nil
-}
-func (a *agent) installStorage(ctx context.Context, e protocol.GuestEndpoint, arch string) error {
-	if a.cfg.JuiceFSPath == "" {
-		return errors.New("node-approved JuiceFS archive required for mounts")
-	}
-	if a.ensureStorage == nil {
-		return errors.New("verified storage installer unavailable")
-	}
-	return a.ensureStorage(ctx, e, arch)
 }
 
 // lifetime is a distinct agent-lifetime context; bounded operation contexts may

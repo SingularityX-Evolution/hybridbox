@@ -13,14 +13,14 @@ process lock prevents two agents from owning the same node state.
 Example:
 
 ```sh
-bin/hbx agent --config .sbx/node-a/node.json \
+bin/hbx agent --config .hbx/node-a/node.json \
   --helper bin/linux-arm64/sbx-guest-helper \
-  --environments .sbx/approved-environments.json \
-  --runtime-state /private/tmp/sbx-a \
+  --environments .hbx/approved-environments.json \
+  --runtime-state /private/tmp/hbx-a \
   --juicefs .cache/images/juicefs-1.3.1-linux-arm64.tar.gz \
-  --secrets .sbx/node-secrets \
-  --storage-endpoints .sbx/storage-endpoints.json \
-  --relay-json .sbx/relay-region.json
+  --secrets .hbx/node-secrets \
+  --storage-endpoints .hbx/storage-endpoints.json \
+  --relay-json .hbx/relay-region.json
 ```
 
 Use a short, dedicated runtime state path because Lima and SSH reverse forwards
@@ -37,7 +37,7 @@ sandbox fields must match this recipe exactly; the supplied helper path is ignor
 and replaced with the canonical local `--helper` path. Changing a recipe requires
 an explicit node configuration update and a new compatible sandbox definition.
 
-`--juicefs` is the official JuiceFS **1.3.1 archive**, not an arbitrary executable.
+Omit `--juicefs` for sandboxes without FUSE mounts. To enable the JuiceFS driver, pass the official JuiceFS **1.3.1 archive**.
 Host and guest verify compiled archive SHA256 and ELF architecture before the
 fixed helper installs it atomically. Installation and mount recovery happen once
 per guest boot, followed by real FUSE health checks. A required mount failure makes

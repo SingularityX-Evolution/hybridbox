@@ -167,7 +167,7 @@ const hbxWords = {
   'create.nameHelp': ['小写字母开头，可用数字和连字符。', 'Start with a lowercase letter. Digits and hyphens are fine.'],
   'create.computer': ['计算节点', 'Computer'],
   'create.memory': ['内存（MiB）', 'Memory (MiB)'],
-  'create.note': ['工作盘 1 GiB，默认不挂载 JuiceFS。', 'Comes with a 1 GiB work disk. JuiceFS is not mounted by default.'],
+  'create.note': ['工作盘 1 GiB，默认不挂载外部 FUSE 存储插件（按需在数据源中配置）。', 'Comes with a 1 GiB work disk. No external FUSE storage plugin is mounted by default. Set one up as a data source if you need it.'],
   'create.submit': ['创建并启动', 'Create and start'],
   'size.limits': ['最多 {cpu} vCPU / {ram} MiB。内存至少 512 MiB，按 256 MiB 递增。', 'Up to {cpu} vCPU and {ram} MiB. Memory starts at 512 MiB, in steps of 256.'],
   'size.limits.evenCpu': [' vCPU 只能是 1 或偶数。', ' vCPU must be 1 or an even number.'],

@@ -257,6 +257,7 @@ th { position: sticky; top: 0; z-index: 1; background: var(--ground); color: var
 .table :is(th, td):first-child { padding-left: 16px; }
 .table td:last-child { text-align: right; }
 .table td.empty { text-align: left; }
+.invites-table td.empty[colspan] { text-align: left; }
 td { border-bottom: 1px solid var(--line); vertical-align: middle; }
 .table tbody tr:hover, #file-list tbody tr:hover { background: var(--hover); }
 #file-list tr.selected { background: var(--selected); }

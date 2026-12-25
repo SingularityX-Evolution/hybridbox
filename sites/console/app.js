@@ -2120,15 +2120,16 @@ function renderInvites() {
 }
 function drawInvites(rows) {
   rows.replaceChildren();
-  if (invitesState.unsupported) {
-    const tr = el('tr'); const td = el('td', 'empty', t('invite.unsupported')); td.colSpan = 5; tr.append(td); rows.append(tr); return;
+  function emptyInviteRow(message) {
+    const tr = el('tr');
+    const td = el('td', 'empty', message);
+    td.colSpan = 5;
+    tr.append(td);
+    rows.append(tr);
   }
-  if (!invitesState.loaded) {
-    const tr = el('tr'); const td = el('td', 'empty', invitesState.error ? t('invite.loadFailed') : t('common.loading')); td.colSpan = 5; tr.append(td); rows.append(tr); return;
-  }
-  if (!invitesState.items.length) {
-    const tr = el('tr'); const td = el('td', 'empty', t('invite.empty')); td.colSpan = 5; tr.append(td); rows.append(tr); return;
-  }
+  if (invitesState.unsupported) return emptyInviteRow(t('invite.unsupported'));
+  if (!invitesState.loaded) return emptyInviteRow(invitesState.error ? t('invite.loadFailed') : t('common.loading'));
+  if (!invitesState.items.length) return emptyInviteRow(t('invite.empty'));
   for (const inv of invitesState.items) {
     const tr = el('tr');
     const busy = invitesState.busy.has(inv.invite_id);

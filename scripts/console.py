@@ -30,7 +30,7 @@ if __name__ == '__main__':
 from console_terminal import Terminals, TerminalError, dimensions
 from guest_files import FILES_SCRIPT
 
-from dev import Lab, ROOT, load, save, disk_guard
+from dev import Lab, ROOT, load, save, disk_guard, lab_state_dir
 
 STATIC = ROOT / 'sites/console'
 LANDING = ROOT / 'sites/landing/dist'
@@ -309,7 +309,7 @@ class Console:
         # Other registered test labs contribute read-only host capacity, not authority.
         if catalog is None:
             catalog = lab.cli('list') or []
-        registry = ROOT / '.sbx/resource-roots.json'
+        registry = lab_state_dir(ROOT) / 'resource-roots.json'
         roots = load(registry) if not getattr(self, 'isolated_project', False) and registry.exists() else []
         roots = {Path(root).resolve() for root in roots} | {lab.path.resolve()}
         homes = {home.resolve() for root in roots for home in root.glob('**/lima')}
@@ -585,7 +585,7 @@ class Console:
             return op
 
     def allocation_lock(self):
-        directory = ROOT / '.sbx'
+        directory = lab_state_dir(ROOT)
         directory.mkdir(exist_ok=True, mode=0o700)
         # Context-managed advisory lock shared by local console processes.
         class Lock:

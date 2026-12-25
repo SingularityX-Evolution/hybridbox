@@ -159,14 +159,16 @@ def render_installer(template, version, checksum, size, public_origin, pins=None
                 or manifest_sha and not re.fullmatch('[0-9a-f]{64}', manifest_sha)):
             raise ValueError('Invalid installer pin')
         suffix = target.replace('/', '-')
-        cases.append(f'    {target}) sbx_sha256={sha}; sbx_size={length}; '
-                     f'sbx_cli=/downloads/hbx-{suffix}; sbx_manifest={manifest_sha} ;;')
+        cases.append(f'    {target}) hbx_sha256={sha}; hbx_size={length}; '
+                     f'hbx_cli=/downloads/hbx-{suffix}; hbx_manifest={manifest_sha} ;;')
     if not ID.fullmatch(version):
         raise ValueError('Invalid release version')
-    values = {'__SBX_VERSION__': version, '# __SBX_TARGETS__': '\n'.join(cases),
+    values = {'__HBX_VERSION__': version, '# __HBX_TARGETS__': '\n'.join(cases),
               '__PUBLIC_ORIGIN__': origin(public_origin)}
     content = template.read_text()
     for key, value in values.items():
+        if content.count(key) != 1:
+            raise ValueError('Missing or repeated installer placeholder')
         content = content.replace(key, value)
     if any(key in content for key in values):
         raise ValueError('Installer placeholders were not fully replaced')
@@ -190,21 +192,25 @@ def components(args, target, relay, public_origin):
     unpacked = 0
     if system == 'darwin':
         sources = {'hbx': args.cli, 'lima': args.lima, 'guest-helper': args.helper,
-                   'juicefs': args.juicefs, 'image': args.image}
+                   'image': args.image}
+        plugin = getattr(args, 'juicefs', None)
         names = {'hbx': 'hbx-darwin-arm64', 'lima': LIMA_NAME, 'guest-helper': 'sbx-guest-helper-linux-arm64',
                  'juicefs': 'juicefs-1.3.1-linux-arm64.tar.gz', 'image': 'ubuntu-24.04-arm64.img'}
         environment_id = args.environment_id
     else:
         def path(kind):
             return getattr(args, f'linux_{arch}_{kind}')
-        sources = {'hbx': path('cli'), 'guest-helper': path('helper'), 'juicefs': path('juicefs'),
+        sources = {'hbx': path('cli'), 'guest-helper': path('helper'),
                    'image': path('rootfs'), 'kernel': path('kernel')}
+        plugin = getattr(args, f'linux_{arch}_juicefs', None)
         # Target-specific basenames keep the gateway allowlist unambiguous,
         # even if both ARM64 releases use the same source inode.
         names = {'hbx': f'hbx-{suffix}', 'guest-helper': f'guest-helper-{suffix}',
                  'juicefs': f'juicefs-{suffix}.tar.gz', 'image': f'rootfs-{suffix}.ext4',
                  'kernel': f'vmlinux-{suffix}'}
         environment_id = f'ubuntu-2404-{arch}'
+    if plugin is not None:
+        sources['juicefs'] = plugin
     sources = {k: regular(v) for k, v in sources.items()}
     check_binary(sources['hbx'], system, arch)
     check_binary(sources['guest-helper'], 'linux', arch)
@@ -220,7 +226,7 @@ def components(args, target, relay, public_origin):
         raise ValueError('Empty component or release exceeds the installer component budget')
     checksums = {name: digest(source) for name, source in sources.items()}
     pinned = json.loads((ROOT / 'images/manifest.json').read_text())
-    if (checksums['juicefs'] != pinned['juicefs'][arch]['sha256'] or
+    if ('juicefs' in checksums and checksums['juicefs'] != pinned['juicefs'][arch]['sha256'] or
             system == 'darwin' and checksums['image'] != pinned['images'][arch]['sha256']):
         raise ValueError('Guest image or JuiceFS archive does not match the project-pinned source')
     urls = {key: public_origin + '/downloads/' + name for key, name in names.items()}
@@ -355,7 +361,7 @@ def main():
         cache = ROOT / '.cache/images'
         parser.add_argument(prefix + 'cli', type=Path, default=bindir / 'hbx')
         parser.add_argument(prefix + 'helper', type=Path, default=bindir / 'sbx-guest-helper')
-        parser.add_argument(prefix + 'juicefs', type=Path, default=cache / f'juicefs-1.3.1-linux-{arch}.tar.gz')
+        parser.add_argument(prefix + 'juicefs', type=Path, help='optional pinned JuiceFS archive for this target')
         parser.add_argument(prefix + 'rootfs', type=Path, default=cache / f'rootfs-linux-{arch}.ext4',
                             help='administrator-approved Firecracker rootfs, not a cloud disk image')
         parser.add_argument(prefix + 'kernel', type=Path, default=cache / f'vmlinux-linux-{arch}',
@@ -364,18 +370,18 @@ def main():
     parser.add_argument('--helper', type=Path, default=ROOT / 'bin/linux-arm64/sbx-guest-helper')
     parser.add_argument('--lima', type=Path, default=ROOT / '.cache/node-downloads' / LIMA_NAME)
     parser.add_argument('--lima-checksums', type=Path, default=ROOT / '.cache/node-downloads/SHA256SUMS')
-    parser.add_argument('--juicefs', type=Path, default=ROOT / '.cache/images/juicefs-1.3.1-linux-arm64.tar.gz')
+    parser.add_argument('--juicefs', type=Path, help='optional pinned JuiceFS archive for macOS nodes')
     parser.add_argument('--image', type=Path, default=ROOT / '.cache/images/ubuntu-24.04-arm64.img')
     parser.add_argument('--environment-id', default='ubuntu-2404-arm64')
-    parser.add_argument('--output', type=Path, default=ROOT / '.sbx/node-release/current')
-    parser.add_argument('--bootstrap-output', type=Path, help='default .sbx/node-release/onboarding-bootstrap.json with --target, otherwise legacy bootstrap.json')
-    parser.add_argument('--private-dir', type=Path, default=ROOT / '.sbx/node-release-private')
+    parser.add_argument('--output', type=Path, default=ROOT / '.hbx/node-release/current')
+    parser.add_argument('--bootstrap-output', type=Path, help='default .hbx/node-release/onboarding-bootstrap.json with --target, otherwise legacy bootstrap.json')
+    parser.add_argument('--private-dir', type=Path, default=ROOT / '.hbx/node-release-private')
     parser.add_argument('--openssl')
     parser.add_argument('--replace', action='store_true', help='retain previous release directory and replace current after complete staging')
     args = parser.parse_args()
     if args.bootstrap_output is None:
         filename = 'onboarding-bootstrap.json' if args.target else 'bootstrap.json'
-        args.bootstrap_output = ROOT / '.sbx/node-release' / filename
+        args.bootstrap_output = ROOT / '.hbx/node-release' / filename
     try:
         result = package(args)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
