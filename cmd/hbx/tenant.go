@@ -169,7 +169,7 @@ func runTenant(a *app, ctx context.Context, args []string) error {
 			return usage
 		}
 	}
-	cfg, err := client.Load(a.config)
+	cfg, err := client.Load(a.readConfigPath())
 	if err != nil {
 		return err
 	}

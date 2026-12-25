@@ -12,6 +12,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -30,13 +32,23 @@ func SupportedTarget(platform, arch string) bool {
 	return platform == "darwin" && arch == "arm64" || platform == "linux" && (arch == "amd64" || arch == "arm64")
 }
 
-func artifactFiles(platform, arch string) map[string]string {
-	files := map[string]string{"hbx": "hbx", "guest-helper": "sbx-guest-helper-linux-" + arch, "juicefs": "juicefs-1.3.1-linux-" + arch + ".tar.gz", "image": "image.img"}
+func requiredArtifactFiles(platform, arch string) map[string]string {
+	files := map[string]string{"hbx": "hbx", "guest-helper": "sbx-guest-helper-linux-" + arch, "image": "image.img"}
 	if platform == "darwin" {
 		files["lima"] = "lima.tar.gz"
 	} else {
 		files["kernel"] = "vmlinux"
 	}
+	return files
+}
+
+func optionalArtifactFiles(platform, arch string) map[string]string {
+	return map[string]string{"juicefs": "juicefs-1.3.1-linux-" + arch + ".tar.gz"}
+}
+
+func knownArtifactFiles(platform, arch string) map[string]string {
+	files := requiredArtifactFiles(platform, arch)
+	maps.Copy(files, optionalArtifactFiles(platform, arch))
 	return files
 }
 
@@ -51,8 +63,27 @@ func validDownloadURL(raw string) bool {
 	u, e := url.Parse(raw)
 	return e == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil && u.Fragment == "" && !strings.ContainsAny(raw, " \\#")
 }
+func validArtifactURL(raw string) bool {
+	if !validDownloadURL(raw) {
+		return false
+	}
+	u, _ := url.Parse(raw)
+	return u.Path != "" && u.Path != "/" && path.Clean(u.Path) == u.Path &&
+		!strings.ContainsAny(u.Path, "\\\x00\r\n") && !strings.Contains(strings.ToLower(u.EscapedPath()), "%2f")
+}
+
 func PublicClient() *http.Client {
-	return &http.Client{Timeout: 15 * time.Minute, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+	tr := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     true,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
+	}
+	// Enrollment JSON calls have their own 30s contexts. Downloads have an
+	// idle read budget instead of a fixed end-to-end deadline.
+	return &http.Client{Transport: tr, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 || !validDownloadURL(req.URL.String()) {
 			return errors.New("unsafe download redirect")
 		}
@@ -88,7 +119,7 @@ func VerifyManifest(en SignedRelease) (Release, error) {
 	if !protocol.ValidID(r.Version) || !SupportedTarget(r.OS, r.Arch) || len(r.Artifacts) == 0 || len(r.Artifacts) > 16 {
 		return r, errors.New("invalid release version, target or component count")
 	}
-	files := artifactFiles(r.OS, r.Arch)
+	files := knownArtifactFiles(r.OS, r.Arch)
 	seen := map[string]bool{}
 	var total int64
 	for _, a := range r.Artifacts {
@@ -97,7 +128,7 @@ func VerifyManifest(en SignedRelease) (Release, error) {
 		}
 		seen[a.Name] = true
 		digest, e := hex.DecodeString(a.SHA256)
-		if e != nil || len(digest) != sha256.Size || a.SHA256 != strings.ToLower(a.SHA256) || !validDownloadURL(a.URL) || a.Size <= 0 || a.Size > maxReleaseBytes {
+		if e != nil || len(digest) != sha256.Size || a.SHA256 != strings.ToLower(a.SHA256) || !validArtifactURL(a.URL) || a.Size <= 0 || a.Size > maxReleaseBytes {
 			return r, errors.New("invalid component URL, digest or size")
 		}
 		if a.Name == "lima" {
@@ -120,16 +151,18 @@ func DecodeRelease(en SignedRelease) (Release, error) {
 	if e != nil {
 		return r, e
 	}
-	if len(r.Artifacts) != len(artifactFiles(r.OS, r.Arch)) {
-		return r, errors.New("release requires the full platform component set")
-	}
+	required := requiredArtifactFiles(r.OS, r.Arch)
 	for _, a := range r.Artifacts {
+		delete(required, a.Name)
 		if a.Name == "kernel" && (r.Environment.Kernel != a.URL || r.Environment.KernelSHA256 != a.SHA256) {
 			return r, errors.New("environment kernel must match the signed kernel component")
 		}
 		if a.Name == "image" && (r.Environment.Image != a.URL || r.Environment.ImageSHA256 != a.SHA256) {
 			return r, errors.New("environment image must match the signed image component")
 		}
+	}
+	if len(required) != 0 {
+		return r, errors.New("release requires the full platform component set")
 	}
 	if !protocol.ValidID(r.Environment.ID) || r.Environment.Arch != r.Arch || r.OS == "darwin" && (r.Environment.Kernel != "" || r.Environment.KernelSHA256 != "") || r.Environment.HelperPath != "" {
 		return r, errors.New("invalid release environment")
@@ -235,60 +268,6 @@ func matchesFile(path string, a Artifact) bool {
 		return false
 	}
 	return hex.EncodeToString(h.Sum(nil)) == a.SHA256
-}
-func download(ctx context.Context, c *http.Client, a Artifact, dest string, minFree int) error {
-	if matchesFile(dest, a) {
-		return nil
-	}
-	if st, e := os.Lstat(dest); e == nil && !st.Mode().IsRegular() {
-		return errors.New("component path is not a regular file")
-	}
-	if e := checkSpace(filepath.Dir(dest), a.Size, minFree); e != nil {
-		return e
-	}
-	req, e := http.NewRequestWithContext(ctx, "GET", a.URL, nil)
-	if e != nil {
-		return e
-	}
-	resp, e := c.Do(req)
-	if e != nil {
-		return fmt.Errorf("cannot download %s", a.Name)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("download %s failed (HTTP %d)", a.Name, resp.StatusCode)
-	}
-	if resp.ContentLength > 0 && resp.ContentLength != a.Size {
-		return fmt.Errorf("unexpected %s content length", a.Name)
-	}
-	f, e := os.CreateTemp(filepath.Dir(dest), ".download-*")
-	if e != nil {
-		return e
-	}
-	defer os.Remove(f.Name())
-	h := sha256.New()
-	n, e := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, a.Size+1))
-	if e == nil {
-		e = f.Sync()
-	}
-	closeErr := f.Close()
-	if e == nil {
-		e = closeErr
-	}
-	if e != nil {
-		return e
-	}
-	if n != a.Size || hex.EncodeToString(h.Sum(nil)) != a.SHA256 {
-		return fmt.Errorf("%s failed size or SHA256 verification", a.Name)
-	}
-	mode := os.FileMode(0600)
-	if a.Name == "hbx" || a.Name == "guest-helper" {
-		mode = 0700
-	}
-	if e = os.Chmod(f.Name(), mode); e != nil {
-		return e
-	}
-	return os.Rename(f.Name(), dest)
 }
 func safeTarPath(name string) (string, error) {
 	name = strings.TrimPrefix(name, "./")

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -392,63 +393,9 @@ func install(ctx context.Context, o Options, a Attempt, r Release, nodeID string
 	if e := privateDir(dir); e != nil {
 		return inst, e
 	}
-	files := artifactFiles(r.OS, r.Arch)
-	var required int64
-	for _, item := range r.Artifacts {
-		if r.OS == "linux" && (item.Name == "image" || item.Name == "kernel") {
-			// The privileged helper accepts only root-owned files under image_dir.
-			// Never write or elevate privileges to replace those files here.
-			if _, err := os.Lstat(linuxHostFile(item.Name)); errors.Is(err, os.ErrNotExist) {
-				if _, err := os.Lstat(linuxHelperPath); errors.Is(err, os.ErrNotExist) {
-					// Transport and device approval work without a privileged runtime.
-					// The Agent reports the unavailable helper as blocked, never ready.
-					progress(o.Progress, "缺少 Linux 宿主工具和 %s，节点仅可接入和探测。请管理员按签名清单预置文件后重新检查。", linuxHostFile(item.Name))
-					continue
-				}
-			}
-			if !matchesFile(linuxHostFile(item.Name), item) {
-				return inst, fmt.Errorf("ask the host administrator to stage the signed %s at %s with its matching SHA256, then resume node connect", item.Name, linuxHostFile(item.Name))
-			}
-			continue
-		}
-		if !matchesFile(filepath.Join(dir, files[item.Name]), item) {
-			required += item.Size
-		}
-		if item.Name == "lima" {
-			if _, e := os.Lstat(filepath.Join(dir, "lima")); errors.Is(e, os.ErrNotExist) {
-				required += item.UnpackedSize
-			}
-		}
-	}
-	if e := checkSpace(o.StateDir, required, limits.MinFreeDiskGiB); e != nil {
-		return inst, e
-	}
-	for _, item := range r.Artifacts {
-		if r.OS == "linux" && (item.Name == "image" || item.Name == "kernel") {
-			continue
-		}
-		progress(o.Progress, "准备组件：%s", item.Name)
-		if e := download(ctx, o.HTTPClient, item, filepath.Join(dir, files[item.Name]), limits.MinFreeDiskGiB); e != nil {
-			return inst, e
-		}
-		if item.Name == "lima" {
-			limaDir := filepath.Join(dir, "lima")
-			if _, e := os.Lstat(limaDir); errors.Is(e, os.ErrNotExist) {
-				if e = checkSpace(dir, item.UnpackedSize, limits.MinFreeDiskGiB); e != nil {
-					return inst, e
-				}
-				if e = extractLima(filepath.Join(dir, files[item.Name]), limaDir, item.UnpackedSize); e != nil {
-					return inst, e
-				}
-			} else if e != nil {
-				return inst, e
-			} else {
-				marker, e := os.ReadFile(filepath.Join(limaDir, ".verified-install"))
-				if e != nil || string(marker) != "hybridbox/lima/v1\n" {
-					return inst, errors.New("existing Lima installation is not verified")
-				}
-			}
-		}
+	files := knownArtifactFiles(r.OS, r.Arch)
+	if err := prepareComponents(ctx, o, r, dir, files, limits); err != nil {
+		return inst, err
 	}
 	if r.OS == "darwin" {
 		report("verify", "running", "正在验证 Lima、宿主隔离和本地配置")
@@ -487,7 +434,7 @@ func install(ctx context.Context, o Options, a Attempt, r Release, nodeID string
 		return inst, e
 	}
 	program := filepath.Join(dir, "hbx")
-	args := agentArguments(o.StateDir, dir)
+	args := targetArguments(o.StateDir, dir, r)
 	h, e := os.UserHomeDir()
 	if e != nil {
 		return inst, e
@@ -504,14 +451,82 @@ func install(ctx context.Context, o Options, a Attempt, r Release, nodeID string
 	return inst, nil
 }
 
-func agentArguments(state, dir string) []string {
-	return targetArguments(state, dir, runtime.GOOS, runtime.GOARCH)
+func prepareComponents(ctx context.Context, o Options, r Release, dir string, files map[string]string, limits protocol.NodeLimits) error {
+	artifacts := slices.Clone(r.Artifacts)
+	slices.SortFunc(artifacts, func(a, b Artifact) int { return strings.Compare(a.Name, b.Name) })
+	var required int64
+	for _, item := range artifacts {
+		if r.OS == "linux" && (item.Name == "image" || item.Name == "kernel") {
+			// The privileged helper accepts only root-owned files under image_dir.
+			// Never write or elevate privileges to replace those files here.
+			if _, err := os.Lstat(linuxHostFile(item.Name)); errors.Is(err, os.ErrNotExist) {
+				if _, err := os.Lstat(linuxHelperPath); errors.Is(err, os.ErrNotExist) {
+					// Transport and device approval work without a privileged runtime.
+					// The Agent reports the unavailable helper as blocked, never ready.
+					progress(o.Progress, "缺少 Linux 宿主工具和 %s，节点仅可接入和探测。请管理员按签名清单预置文件后重新检查。", linuxHostFile(item.Name))
+					continue
+				}
+			}
+			if !matchesFile(linuxHostFile(item.Name), item) {
+				return fmt.Errorf("ask the host administrator to stage the signed %s at %s with its matching SHA256, then resume node connect", item.Name, linuxHostFile(item.Name))
+			}
+			continue
+		}
+		if !matchesFile(filepath.Join(dir, files[item.Name]), item) {
+			required += item.Size
+		}
+		if item.Name == "lima" {
+			if _, e := os.Lstat(filepath.Join(dir, "lima")); errors.Is(e, os.ErrNotExist) {
+				required += item.UnpackedSize
+			}
+		}
+	}
+	if e := checkSpace(o.StateDir, required, limits.MinFreeDiskGiB); e != nil {
+		return e
+	}
+	for _, item := range artifacts {
+		if r.OS == "linux" && (item.Name == "image" || item.Name == "kernel") {
+			continue
+		}
+		progress(o.Progress, "准备组件：%s", item.Name)
+		if e := download(ctx, o.HTTPClient, item, filepath.Join(dir, files[item.Name]), limits.MinFreeDiskGiB, o.Progress); e != nil {
+			return e
+		}
+		if item.Name == "lima" {
+			limaDir := filepath.Join(dir, "lima")
+			if _, e := os.Lstat(limaDir); errors.Is(e, os.ErrNotExist) {
+				if e = checkSpace(dir, item.UnpackedSize, limits.MinFreeDiskGiB); e != nil {
+					return e
+				}
+				if e = extractLima(filepath.Join(dir, files[item.Name]), limaDir, item.UnpackedSize); e != nil {
+					return e
+				}
+			} else if e != nil {
+				return e
+			} else {
+				marker, e := os.ReadFile(filepath.Join(limaDir, ".verified-install"))
+				if e != nil || string(marker) != "hybridbox/lima/v1\n" {
+					return errors.New("existing Lima installation is not verified")
+				}
+			}
+		}
+	}
+	return nil
 }
-func targetArguments(state, dir, platform, arch string) []string {
-	files := artifactFiles(platform, arch)
+
+func targetArguments(state, dir string, r Release) []string {
+	files := knownArtifactFiles(r.OS, r.Arch)
 	program := filepath.Join(dir, "hbx")
-	args := []string{program, "agent", "--config", filepath.Join(state, "node.json"), "--helper", filepath.Join(dir, files["guest-helper"]), "--juicefs", filepath.Join(dir, files["juicefs"]), "--runtime-state", filepath.Join(state, "runtime"), "--secrets", filepath.Join(state, "secrets"), "--environments", filepath.Join(state, "environments.json"), "--source-environments", filepath.Join(state, "source-environments.json")}
-	if platform == "darwin" {
+	args := []string{program, "agent", "--config", filepath.Join(state, "node.json"), "--helper", filepath.Join(dir, files["guest-helper"]), "--runtime-state", filepath.Join(state, "runtime"), "--secrets", filepath.Join(state, "secrets"), "--environments", filepath.Join(state, "environments.json"), "--source-environments", filepath.Join(state, "source-environments.json")}
+	for _, item := range r.Artifacts {
+		if item.Name == "juicefs" {
+			archive := filepath.Join(dir, files[item.Name])
+			if matchesFile(archive, item) {
+				args = append(args, "--juicefs", archive)
+			}
+		}
+	}
+	if r.OS == "darwin" {
 		args = append(args, "--lima", filepath.Join(dir, "lima", "bin", "limactl"))
 	} else {
 		args = append(args, "--host-helper", linuxHelperPath)

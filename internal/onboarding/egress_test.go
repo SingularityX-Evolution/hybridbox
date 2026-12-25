@@ -72,8 +72,8 @@ func TestInstallationEgressPolicyPrivateResumableAndPreservesAdministratorEdits(
 }
 
 func TestInstallationAgentArgumentsUsePrivateEgressPolicy(t *testing.T) {
-	state := "/Users/test/.sbx-node"
-	args := agentArguments(state, filepath.Join(state, "releases", "test-v1"))
+	state := "/Users/test/.hbx-node"
+	args := targetArguments(state, filepath.Join(state, "releases", "test-v1"), Release{OS: "darwin", Arch: "arm64"})
 	for i, arg := range args {
 		if strings.Contains(arg, "allow-private") || strings.Contains(arg, "allow-host") {
 			t.Fatal("unsafe network bypass option")

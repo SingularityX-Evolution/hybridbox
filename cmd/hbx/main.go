@@ -26,7 +26,7 @@ import (
 var version = "dev"
 
 // Keep existing logins and private state usable across upgrades.
-const defaultConfig = ".sbx/client.json"
+const defaultConfig = ".hbx/client.json"
 
 type exitError struct {
 	code    int
@@ -36,10 +36,11 @@ type exitError struct {
 func (e *exitError) Error() string { return e.message }
 
 type app struct {
-	config      string
-	json        bool
-	in          io.Reader
-	out, errout io.Writer
+	config         string
+	implicitConfig bool
+	json           bool
+	in             io.Reader
+	out, errout    io.Writer
 }
 
 func main() {
@@ -78,6 +79,12 @@ func run(ctx context.Context, args []string, in io.Reader, out, errout io.Writer
 		}
 		return e
 	}
+	a.implicitConfig = os.Getenv("HBX_CONFIG") == ""
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "config" {
+			a.implicitConfig = false
+		}
+	})
 	args = fs.Args()
 	if *showVersion {
 		if len(args) != 0 {
@@ -131,8 +138,22 @@ func run(ctx context.Context, args []string, in io.Reader, out, errout io.Writer
 	}
 }
 
+// Use the old configuration for reads only. Login and project selection
+// save to the new default unless an explicit flag or environment says otherwise.
+func (a *app) readConfigPath() string {
+	if a.implicitConfig {
+		if _, err := os.Lstat(a.config); errors.Is(err, os.ErrNotExist) {
+			const legacy = ".sbx/client.json"
+			if st, err := os.Lstat(legacy); err == nil && st.Mode().IsRegular() {
+				return legacy
+			}
+		}
+	}
+	return a.config
+}
+
 func (a *app) usage() error {
-	_, e := fmt.Fprintln(a.out, `hbx [--config .sbx/client.json] [--json] COMMAND | hbx --version
+	_, e := fmt.Fprintln(a.out, `hbx [--config .hbx/client.json] [--json] COMMAND | hbx --version
 Global flags precede COMMAND. Command flags may follow positional names.
 
 Developer / Sandbox
@@ -252,7 +273,7 @@ func parse(fs *flag.FlagSet, args []string) error {
 }
 
 func (a *app) open() (*client.Client, client.Config, error) {
-	cfg, e := client.Load(a.config)
+	cfg, e := client.Load(a.readConfigPath())
 	if e != nil {
 		return nil, cfg, e
 	}

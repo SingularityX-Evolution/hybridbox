@@ -86,7 +86,7 @@ func (a *app) node(ctx context.Context, args []string) error {
 	fs := a.flags("node join")
 	stdin := fs.Bool("token-stdin", false, "read the one-use enrollment token from stdin")
 	name := fs.String("name", "", "node name")
-	state := fs.String("state", ".sbx/node", "new device state directory")
+	state := fs.String("state", ".hbx/node", "new device state directory")
 	server := fs.String("url", "", "control HTTPS origin; overrides client config")
 	ca := fs.String("ca", "", "pinned CA file; overrides client config")
 	if e := parse(fs, args[1:]); e != nil {
@@ -95,7 +95,7 @@ func (a *app) node(ctx context.Context, args []string) error {
 	if !*stdin || !protocol.ValidID(*name) {
 		return errors.New("node join requires --token-stdin and --name")
 	}
-	cfg, e := client.Load(a.config)
+	cfg, e := client.Load(a.readConfigPath())
 	if e != nil && (*server == "" || *ca == "") {
 		return e
 	}
@@ -178,7 +178,7 @@ func (a *app) agent(ctx context.Context, args []string) error {
 	cowMode := fs.String("cow-mode", "", "auto, overlay-ro, reflink or copy")
 	path := fs.String("config", a.config, "enrolled node.json")
 	helper := fs.String("helper", "", "verified guest helper binary")
-	juice := fs.String("juicefs", "", "staged official JuiceFS 1.3.1 archive (pinned SHA256)")
+	juice := fs.String("juicefs", "", "optional official JuiceFS 1.3.1 archive (pinned SHA256)")
 	runtimeState := fs.String("runtime-state", "", "short runtime state path")
 	secrets := fs.String("secrets", "", "node secret directory")
 	envs := fs.String("environments", "", "allowed environment manifests JSON array")

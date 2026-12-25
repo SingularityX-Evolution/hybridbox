@@ -1,9 +1,12 @@
 #!/bin/bash
 # Run only on a dedicated native Linux image builder. No host packages installed.
-# Usage: sudo images/build-firecracker.sh INPUT.qcow2 HELPER OUTPUT_DIRECTORY
+# Usage: sudo images/build-firecracker.sh INPUT.qcow2 HELPER OUTPUT_DIRECTORY [--with-juicefs]
 set -euo pipefail
 [ "$(uname -s)" = Linux ] && [ "$(id -u)" = 0 ] || { echo 'Linux root image builder required' >&2; exit 1; }
-[ "$#" = 3 ] || { echo 'usage: INPUT.qcow2 HELPER OUTPUT_DIRECTORY' >&2; exit 2; }
+if [[ $# != 3 && ( $# != 4 || ${4:-} != --with-juicefs ) ]]; then
+    echo 'usage: INPUT.qcow2 HELPER OUTPUT_DIRECTORY [--with-juicefs]' >&2
+    exit 2
+fi
 input=$(realpath "$1"); helper=$(realpath "$2"); out=$(realpath -m "$3")
 [ ! -e "$out" ] || { echo 'output must not exist' >&2; exit 1; }
 for tool in qemu-img losetup mount umount rsync chroot mkfs.ext4 python3; do command -v "$tool" >/dev/null; done
@@ -16,7 +19,11 @@ with open(sys.argv[4],'rb') as f: header=f.read(20)
 assert header[:4]==b'\x7fELF' and int.from_bytes(header[18:20],'little')=={'arm64':183,'amd64':62}[sys.argv[3]],'helper must be a native Linux ELF'
 PY
 mkdir -m 700 -p "$out"; stage=$(mktemp -d -p "$out"); loop=''
-python3 "$(dirname "$0")/fetch.py" "juicefs-$arch" "$out/juicefs.tar.gz"
+artifacts=("$out/rootfs.ext4" "$helper")
+if [[ ${4:-} == --with-juicefs ]]; then
+    python3 "$(dirname "$0")/fetch.py" "juicefs-$arch" "$out/juicefs.tar.gz"
+    artifacts+=("$out/juicefs.tar.gz")
+fi
 cleanup(){ mountpoint -q "$stage/root/proc" && umount "$stage/root/proc" || true; mountpoint -q "$stage/root/dev" && umount -R "$stage/root/dev" || true; mountpoint -q "$stage/root" && umount "$stage/root" || true; mountpoint -q "$stage/source" && umount "$stage/source" || true; [ -z "$loop" ] || losetup -d "$loop"; }
 trap cleanup EXIT
 mkdir "$stage/source" "$stage/root"
@@ -55,7 +62,8 @@ apt-get clean
 rm -f /usr/sbin/policy-rc.d
 GUEST
 install -m 755 "$helper" "$stage/root/usr/local/bin/sbx-guest-helper"
-python3 - "$out/juicefs.tar.gz" "$stage/root/usr/local/bin/juicefs" <<'PY'
+if [[ ${4:-} == --with-juicefs ]]; then
+    python3 - "$out/juicefs.tar.gz" "$stage/root/usr/local/bin/juicefs" <<'PY'
 import pathlib,shutil,sys,tarfile
 with tarfile.open(sys.argv[1]) as archive:
     member=next(m for m in archive.getmembers() if m.name in ('juicefs','./juicefs') and m.isfile())
@@ -63,6 +71,7 @@ with tarfile.open(sys.argv[1]) as archive:
     with archive.extractfile(member) as src,path.open('wb') as dst: shutil.copyfileobj(src,dst)
     path.chmod(0o755)
 PY
+fi
 cat > "$stage/root/etc/systemd/system/sbx-workspace.service" <<'GUEST'
 [Unit]
 Description=Assign workspace ownership after disk mount
@@ -79,5 +88,5 @@ chroot "$stage/root" systemctl enable sbx-workspace.service
 chroot "$stage/root" dpkg-query -W > "$out/packages.lock"
 cleanup; trap - EXIT
 rm -rf -- "$stage"
-sha256sum "$out/rootfs.ext4" "$helper" "$out/juicefs.tar.gz" > "$out/SHA256SUMS"
+sha256sum "${artifacts[@]}" > "$out/SHA256SUMS"
 echo 'Rootfs prepared. Build kernel separately, install root-owned image files, and use their output hashes.'

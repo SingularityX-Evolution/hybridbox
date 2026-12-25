@@ -48,8 +48,16 @@ def free_port():
         return s.getsockname()[1]
 
 
+def lab_state_dir(root):
+    # Keep existing labs on the same allocation lock and resource registry.
+    legacy = root / '.sbx'
+    if (legacy / 'resource-roots.json').exists() or (legacy / 'console-allocation.lock').exists():
+        return legacy
+    return root / '.hbx'
+
+
 def register_root(path):
-    registry = ROOT / '.sbx/resource-roots.json'
+    registry = lab_state_dir(ROOT) / 'resource-roots.json'
     roots = load(registry) if registry.exists() else []
     value = str(Path(path).resolve())
     if value not in roots:
@@ -70,7 +78,7 @@ def disk_guard(state, reserve_bytes=0):
             f'还需释放至少 {gap:.2f} GiB。清理后可重试，调整 VM 数量配额不会解除磁盘保护。')
     # Count every registered laboratory root, not just this invocation's state.
     paths = [ROOT / p for p in ('.tools', '.cache', 'bin')]
-    registry = ROOT / '.sbx/resource-roots.json'
+    registry = lab_state_dir(ROOT) / 'resource-roots.json'
     paths += [Path(p) for p in (load(registry) if registry.exists() else [])]
     paths += [Path(state)]
     paths = sorted(set(p.resolve() for p in paths if p.exists()), key=lambda p: len(p.parts))
@@ -196,7 +204,7 @@ class Lab:
         self.wait_url(origin + '/healthz', ca)
         for subject in ('alice', 'bob'):
             self.cli('login', '--url', origin, '--ca', str(ca), '--issuer', issuer,
-                     '--dev', '--subject', subject, subject=subject)
+                     '--client-id', 'sbx', '--dev', '--subject', subject, subject=subject)
         # Relay config is public but each rewrite belongs to this owned process.
         region = self.path / 'relay.json'
         if not self.alive('relay') and region.exists():

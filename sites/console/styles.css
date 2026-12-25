@@ -67,6 +67,7 @@ dialog{border:1px solid #bdc7b4;border-radius:3px;padding:26px;width:460px;max-w
 .section-actions{display:flex;align-items:center;gap:10px}
 .members-table th:last-child,.invites-table th:last-child{text-align:right}
 .members-table td:last-child,.invites-table td:last-child{text-align:right;white-space:nowrap}
+.invites-table td.empty[colspan]{text-align:left;white-space:normal}
 .member-identity{display:flex;flex-direction:column;gap:3px;min-width:0}
 .member-primary{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
 .member-primary strong{font-size:13px;font-weight:550;color:var(--ink);overflow-wrap:anywhere}
