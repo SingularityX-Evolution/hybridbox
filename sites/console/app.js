@@ -1311,8 +1311,14 @@ function changeView(view) {
   document.querySelectorAll('button[data-view]').forEach(button => { const active = button.dataset.view === view; button.classList.toggle('active', active); if (active) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current'); });
   $('main-content').dataset.view = view; text('breadcrumb', names[view]);
   renderAdminControls(); syncRoute();
-  if (view === 'sandboxes') { renderSandboxes(); fitTerminal(); }
-  if (view === 'nodes' && app.data) renderNodes();
+  if (view === 'sandboxes') {
+    renderSandboxes();
+    syncSplitLayout();
+    if ($('detail-dialog')?.open && !app.sidecarCollapsed && ($('workspace-split')?.getBoundingClientRect?.().width || 0) <= 0 && typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => { if (app.view === 'sandboxes' && $('detail-dialog')?.open) syncSplitLayout(); });
+    }
+  }
+  if (view === 'nodes') { if (!app.listCollapsed) applyListWidth(); if (app.data) renderNodes(); }
   if (view === 'members' && app.authorized && supportsWorkspaces()) {
     renderMembers(); renderInvites();
     if (!isProjectBlocked()) void loadMembersView();
@@ -1343,7 +1349,9 @@ function scheduleFitTerminal(terminal = app.terminal) {
   if (app.fitFrame) return;
   app.fitFrame = requestAnimationFrame(() => { app.fitFrame = 0; fitTerminal(app.terminal); });
 }
-function applyListWidth(value = app.preferredListWidth) {
+function applyListWidth(value = app.preferredListWidth, {allowHidden = false} = {}) {
+  const bounds = $('main-content')?.getBoundingClientRect?.();
+  if (!allowHidden && (!bounds || bounds.width <= 0)) return app.listWidth;
   app.listWidth = clampListWidth(value);
   $('main-content').style.setProperty('--list-width', `${app.listWidth}px`);
   const resizer = $('list-resizer');
@@ -1353,13 +1361,13 @@ function applyListWidth(value = app.preferredListWidth) {
     resizer.setAttribute('aria-valuenow', String(app.listWidth));
     attr(resizer, 'aria-valuetext', t('list.width', {width: app.listWidth}));
   }
-  if (!app.sidecarCollapsed && $('detail-dialog')?.open) applySidecarWidth();
+  if (!app.sidecarCollapsed && app.view === 'sandboxes' && $('detail-dialog')?.open) applySidecarWidth();
   return app.listWidth;
 }
-function setListWidth(value, persist = false) {
+function setListWidth(value, persist = false, options = {}) {
   const parsed = Number(value);
   app.preferredListWidth = Number.isFinite(parsed) ? Math.min(LIST_WIDTH_MAX, Math.max(LIST_WIDTH_MIN, Math.round(parsed))) : LIST_WIDTH_DEFAULT;
-  applyListWidth(app.preferredListWidth);
+  applyListWidth(app.preferredListWidth, options);
   if (persist) { try { localStorage.setItem('hbx.listWidth', String(app.preferredListWidth)); } catch { /* Layout still works when local storage is unavailable. */ } }
   scheduleFitTerminal();
   return app.listWidth;
@@ -1368,7 +1376,7 @@ function setListCollapsed(collapsed, {persist = false, focus = false} = {}) {
   app.listCollapsed = Boolean(collapsed);
   $('main-content').classList.toggle('list-collapsed', app.listCollapsed);
   if (!app.listCollapsed) applyListWidth();
-  else if (!app.sidecarCollapsed && $('detail-dialog')?.open) applySidecarWidth();
+  else if (!app.sidecarCollapsed && app.view === 'sandboxes' && $('detail-dialog')?.open) applySidecarWidth();
   const label = app.listCollapsed ? t('list.expand') : t('list.collapse');
   for (const id of ['list-toggle', 'computer-list-toggle']) {
     const button = $(id);
@@ -1400,38 +1408,60 @@ function resizeListByKey(event) {
 function initListLayout() {
   let storedWidth = null, storedCollapsed = null;
   try { storedWidth = localStorage.getItem('hbx.listWidth'); storedCollapsed = localStorage.getItem('hbx.listCollapsed'); } catch { /* Optional preference. */ }
-  setListWidth(storedWidth === null || storedWidth === undefined || storedWidth === '' ? LIST_WIDTH_DEFAULT : storedWidth);
+  setListWidth(storedWidth === null || storedWidth === undefined || storedWidth === '' ? LIST_WIDTH_DEFAULT : storedWidth, false, {allowHidden: true});
   setListCollapsed(storedCollapsed === '1');
   for (const id of ['list-toggle', 'computer-list-toggle']) $(id)?.addEventListener('click', () => toggleListCollapsed());
   const resizer = $('list-resizer');
   if (!resizer) return;
-  let dragging = null, snapCollapse = false;
+  let dragging = null, snapCollapse = false, hasMoved = false, startX = NaN, startPreferred = LIST_WIDTH_DEFAULT;
   resizer.addEventListener('pointerdown', event => {
     if (event.button !== 0 || app.listCollapsed) return;
     event.preventDefault();
-    dragging = event.pointerId; snapCollapse = false;
+    dragging = event.pointerId; snapCollapse = false; hasMoved = false; startX = event.clientX; startPreferred = app.preferredListWidth;
     resizer.setPointerCapture?.(event.pointerId);
     $('main-content').classList.add('is-resizing-list');
   });
   resizer.addEventListener('pointermove', event => {
     if (dragging !== event.pointerId) return;
+    const moved = Number.isFinite(startX) && Number.isFinite(event.clientX) ? Math.abs(event.clientX - startX) >= 1 : Number.isFinite(event.clientX);
+    if (!moved) return;
     const bounds = $('main-content').getBoundingClientRect();
     if (bounds.width <= 0) return;
+    hasMoved = true;
     const raw = event.clientX - bounds.left;
     snapCollapse = raw < LIST_COLLAPSE_THRESHOLD;
     $('main-content').classList.toggle('is-collapsing-list', snapCollapse);
     if (!snapCollapse) setListWidth(raw);
   });
-  const finish = event => {
+  const commit = event => {
     if (dragging !== event.pointerId) return;
     dragging = null;
     $('main-content').classList.remove('is-resizing-list', 'is-collapsing-list');
-    if (snapCollapse) { snapCollapse = false; setListCollapsed(true, {persist: true}); }
-    else setListWidth(app.listWidth, true);
+    if (!hasMoved) { snapCollapse = false; return; }
+    hasMoved = false;
+    if (snapCollapse) {
+      snapCollapse = false;
+      app.preferredListWidth = startPreferred;
+      setListCollapsed(true, {persist: true});
+    } else {
+      setListWidth(app.listWidth, true);
+    }
   };
-  resizer.addEventListener('pointerup', finish);
-  resizer.addEventListener('pointercancel', finish);
-  resizer.addEventListener('lostpointercapture', finish);
+  const cancel = event => {
+    if (dragging !== event.pointerId) return;
+    dragging = null;
+    const restore = hasMoved;
+    hasMoved = false; snapCollapse = false;
+    $('main-content').classList.remove('is-resizing-list', 'is-collapsing-list');
+    if (restore) {
+      app.preferredListWidth = startPreferred;
+      applyListWidth(startPreferred);
+      scheduleFitTerminal();
+    }
+  };
+  resizer.addEventListener('pointerup', commit);
+  resizer.addEventListener('pointercancel', cancel);
+  resizer.addEventListener('lostpointercapture', cancel);
   resizer.addEventListener('dblclick', () => setListWidth(LIST_WIDTH_DEFAULT, true));
   resizer.addEventListener('keydown', resizeListByKey);
 }
@@ -1439,7 +1469,7 @@ function initListLayout() {
 const SIDECAR_WIDTH_DEFAULT = 380, SIDECAR_WIDTH_MIN = 260, SIDECAR_WIDTH_MAX = 560, SIDECAR_COLLAPSE_THRESHOLD = 180;
 function sidecarWidthMax() {
   const bounds = $('workspace-split')?.getBoundingClientRect?.();
-  if (bounds && bounds.width > SIDECAR_WIDTH_MIN) return Math.min(SIDECAR_WIDTH_MAX, Math.max(SIDECAR_WIDTH_MIN, Math.floor(bounds.width * 0.5)));
+  if (bounds && bounds.width > 0) return Math.min(SIDECAR_WIDTH_MAX, Math.max(SIDECAR_WIDTH_MIN, Math.floor(bounds.width * 0.5)));
   return SIDECAR_WIDTH_MAX;
 }
 function clampSidecarWidth(value) {
@@ -1451,7 +1481,10 @@ function fitTerminal(terminal = app.terminal) {
   const bounds = $('terminal-host').getBoundingClientRect(); if (bounds.width < 80 || bounds.height < 40) return false;
   try { terminal.fit.fit(); return true; } catch { return false; }
 }
-function applySidecarWidth(value = app.preferredSidecarWidth) {
+function applySidecarWidth(value = app.preferredSidecarWidth, {allowHidden = false} = {}) {
+  const bounds = $('workspace-split')?.getBoundingClientRect?.();
+  const measurable = Boolean(bounds && bounds.width > 0);
+  if (!allowHidden && (!measurable || app.view !== 'sandboxes')) return app.sidecarWidth;
   app.sidecarWidth = clampSidecarWidth(value);
   $('workspace-split').style.setProperty('--sidecar-width', `${app.sidecarWidth}px`);
   const resizer = $('sidecar-resizer');
@@ -1463,10 +1496,15 @@ function applySidecarWidth(value = app.preferredSidecarWidth) {
   }
   return app.sidecarWidth;
 }
-function setSidecarWidth(value, persist = false) {
+function syncSplitLayout() {
+  if (!app.listCollapsed) applyListWidth();
+  if (!app.sidecarCollapsed && app.view === 'sandboxes' && $('detail-dialog')?.open) applySidecarWidth();
+  scheduleFitTerminal();
+}
+function setSidecarWidth(value, persist = false, options = {}) {
   const parsed = value === null || value === undefined || value === '' ? NaN : Number(value);
   app.preferredSidecarWidth = Number.isFinite(parsed) ? Math.min(SIDECAR_WIDTH_MAX, Math.max(SIDECAR_WIDTH_MIN, Math.round(parsed))) : SIDECAR_WIDTH_DEFAULT;
-  applySidecarWidth(app.preferredSidecarWidth);
+  applySidecarWidth(app.preferredSidecarWidth, options);
   if (persist) { try { localStorage.setItem('hbx.sidecarWidth', String(app.preferredSidecarWidth)); } catch { /* Layout still works when local storage is unavailable. */ } }
   scheduleFitTerminal();
   return app.sidecarWidth;
@@ -1503,43 +1541,66 @@ function resizeSidecarByKey(event) {
 function initSidecarLayout() {
   let storedWidth = null, storedCollapsed = null;
   try { storedWidth = localStorage.getItem('hbx.sidecarWidth'); storedCollapsed = localStorage.getItem('hbx.sidecarCollapsed'); } catch { /* Optional preference. */ }
-  setSidecarWidth(storedWidth === null || storedWidth === undefined || storedWidth === '' ? SIDECAR_WIDTH_DEFAULT : storedWidth);
+  setSidecarWidth(storedWidth === null || storedWidth === undefined || storedWidth === '' ? SIDECAR_WIDTH_DEFAULT : storedWidth, false, {allowHidden: true});
   setSidecarCollapsed(storedCollapsed === '1');
   $('sidecar-toggle')?.addEventListener('click', () => toggleSidecarCollapsed());
   const resizer = $('sidecar-resizer');
   if (!resizer) return;
-  let dragging = null, snapCollapse = false;
+  let dragging = null, snapCollapse = false, hasMoved = false, startX = NaN, startPreferred = SIDECAR_WIDTH_DEFAULT;
   resizer.addEventListener('pointerdown', event => {
     if (event.button !== 0 || app.sidecarCollapsed) return;
     event.preventDefault();
-    dragging = event.pointerId; snapCollapse = false;
+    dragging = event.pointerId; snapCollapse = false; hasMoved = false; startX = event.clientX; startPreferred = app.preferredSidecarWidth;
     resizer.setPointerCapture?.(event.pointerId);
     $('main-content').classList.add('is-resizing-sidecar');
   });
   resizer.addEventListener('pointermove', event => {
     if (dragging !== event.pointerId) return;
+    const moved = Number.isFinite(startX) && Number.isFinite(event.clientX) ? Math.abs(event.clientX - startX) >= 1 : Number.isFinite(event.clientX);
+    if (!moved) return;
     const bounds = $('workspace-split').getBoundingClientRect();
     if (bounds.width <= 0) return;
+    hasMoved = true;
     const right = Number.isFinite(bounds.right) ? bounds.right : bounds.left + bounds.width;
     const raw = right - event.clientX;
     snapCollapse = raw < SIDECAR_COLLAPSE_THRESHOLD;
     $('workspace-split').classList.toggle('is-collapsing-sidecar', snapCollapse);
     if (!snapCollapse) setSidecarWidth(raw);
   });
-  const finish = event => {
+  const commit = event => {
     if (dragging !== event.pointerId) return;
     dragging = null;
     $('main-content').classList.remove('is-resizing-sidecar');
     $('workspace-split').classList.remove('is-collapsing-sidecar');
-    if (snapCollapse) { snapCollapse = false; setSidecarCollapsed(true, {persist: true}); }
-    else setSidecarWidth(app.sidecarWidth, true);
+    if (!hasMoved) { snapCollapse = false; return; }
+    hasMoved = false;
+    if (snapCollapse) {
+      snapCollapse = false;
+      app.preferredSidecarWidth = startPreferred;
+      setSidecarCollapsed(true, {persist: true});
+    } else {
+      setSidecarWidth(app.sidecarWidth, true);
+    }
   };
-  resizer.addEventListener('pointerup', finish);
-  resizer.addEventListener('pointercancel', finish);
-  resizer.addEventListener('lostpointercapture', finish);
+  const cancel = event => {
+    if (dragging !== event.pointerId) return;
+    dragging = null;
+    const restore = hasMoved;
+    hasMoved = false; snapCollapse = false;
+    $('main-content').classList.remove('is-resizing-sidecar');
+    $('workspace-split').classList.remove('is-collapsing-sidecar');
+    if (restore) {
+      app.preferredSidecarWidth = startPreferred;
+      applySidecarWidth(startPreferred);
+      scheduleFitTerminal();
+    }
+  };
+  resizer.addEventListener('pointerup', commit);
+  resizer.addEventListener('pointercancel', cancel);
+  resizer.addEventListener('lostpointercapture', cancel);
   resizer.addEventListener('dblclick', () => setSidecarWidth(SIDECAR_WIDTH_DEFAULT, true));
   resizer.addEventListener('keydown', resizeSidecarByKey);
-  window.addEventListener('resize', () => { if (!app.listCollapsed) applyListWidth(); if (!app.sidecarCollapsed) applySidecarWidth(); scheduleFitTerminal(); });
+  window.addEventListener('resize', () => syncSplitLayout());
 }
 
 // The terminal is mounted once per detail workspace, never during state polling.
