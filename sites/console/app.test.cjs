@@ -45,7 +45,7 @@ function load(overrides = {}) {
   vm.runInContext(fs.readFileSync(__dirname + '/i18n.js', 'utf8'), context);
   vm.runInContext(fs.readFileSync(__dirname + '/work.js', 'utf8'), context);
   vm.runInContext(source + '\nglobalThis.testing={openCreate,openNodePair,retryNodePair,nodePair,nodePairCommand,activeNodePairCommand,parseSupportedTargets,selectNodePlatform,sessionPlatformLabel,nodeDisplayState,nodeOnline,nodeRuntimeReady,nodeAccessReady,usableNode,setNodePairSession,renderNodePair,renderNodePending,approveNodePair,cancelNodePair,closeNodePair,pollNodePair,app,sendInput,connectTerminal,disposeTerminal,stopTerminal,encodeBytes,decodeBytes,bytes,canWrite,isOwner,canManageLimits,quotaLabel,renderMetrics,renderAdminControls,openLimits,saveLimits,showSSO,safeAvatarURL,formatIdentityName,discoverLogin,clearPrivateState,renderSandboxes,filteredSandboxes,routeFromSearch,applyInitialRoute,loginLocation,redirectToLogin,refresh,clampSidecarWidth,sidecarWidthMax,applySidecarWidth,syncSplitLayout,setSidecarWidth,setSidecarCollapsed,toggleSidecarCollapsed,resizeSidecarByKey,initSidecarLayout,fitTerminal,closeFilePreview,filteredFileEntries,parentDirectory,renderFiles,renderDetail,browse,changeTab,node:document.getElementById,setAPI:fn=>{api=fn;}};', context);
-  vm.runInContext('Object.assign(testing, {renderNodes:(...args)=>renderNodes(...args),renderOperations:(...args)=>renderOperations(...args),checkMounts:(...args)=>checkMounts(...args),openShares:(...args)=>openShares(...args),closeShares:(...args)=>closeShares(...args),saveShare:(...args)=>saveShare(...args),revokeShare:(...args)=>revokeShare(...args),canAccess:(...args)=>canAccess(...args),lifecycle:(...args)=>lifecycle(...args),applySession:(...args)=>applySession(...args),switchWorkspace:(...args)=>switchWorkspace(...args),setWorkspaceMenuOpen:(...args)=>setWorkspaceMenuOpen(...args),openTeamDialog:(...args)=>openTeamDialog(...args),submitTeamCreate:(...args)=>submitTeamCreate(...args),slugifyWorkspaceName:(...args)=>slugifyWorkspaceName(...args),validWorkspaceSlug:(...args)=>validWorkspaceSlug(...args),changeView:(...args)=>changeView(...args),loadMembersView:(...args)=>loadMembersView(...args),loadMembersList:(...args)=>loadMembersList(...args),loadInvitesList:(...args)=>loadInvitesList(...args),updateMemberRole:(...args)=>updateMemberRole(...args),removeMember:(...args)=>removeMember(...args),createInvite:(...args)=>createInvite(...args),revokeInvite:(...args)=>revokeInvite(...args),clearLatestInvite:(...args)=>clearLatestInvite(...args),inviteFromSearch:(...args)=>inviteFromSearch(...args),hasInviteSearchParam:(...args)=>hasInviteSearchParam(...args),openInviteAccept:(...args)=>openInviteAccept(...args),acceptInvite:(...args)=>acceptInvite(...args),dismissInviteAccept:(...args)=>dismissInviteAccept(...args),refreshWorkspaceTelemetry:(...args)=>refreshWorkspaceTelemetry(...args),extractQuotaRows:(...args)=>extractQuotaRows(...args),extractMeteringSummary:(...args)=>extractMeteringSummary(...args),reconcileSessionFromServer:(...args)=>reconcileSessionFromServer(...args),isProjectScopedAPI:(...args)=>isProjectScopedAPI(...args),api:(...args)=>api(...args),clampListWidth:(...args)=>clampListWidth(...args),applyListWidth:(...args)=>applyListWidth(...args),setListWidth:(...args)=>setListWidth(...args),setListCollapsed:(...args)=>setListCollapsed(...args),toggleListCollapsed:(...args)=>toggleListCollapsed(...args),resizeListByKey:(...args)=>resizeListByKey(...args),initListLayout:(...args)=>initListLayout(...args),cancelFileRequest:(...args)=>cancelFileRequest(...args),observedProjectQuotaFloor:(...args)=>observedProjectQuotaFloor(...args),reconcileProjectQuotaUsage:(...args)=>reconcileProjectQuotaUsage(...args),renderControlPlaneQuotas:(...args)=>renderControlPlaneQuotas(...args),renderMembersTelemetry:(...args)=>renderMembersTelemetry(...args),renderInvites:(...args)=>renderInvites(...args),terminalScreenReaderEnabled:(...args)=>terminalScreenReaderEnabled(...args),setTerminalScreenReader:(...args)=>setTerminalScreenReader(...args),setupTerminal:(...args)=>setupTerminal(...args),select:(...args)=>select(...args),hbxWorkbench,openPreviewTab:(...args)=>openPreviewTab(...args),validatePreviewPort:(...args)=>validatePreviewPort(...args),normalizePreviewPath:(...args)=>normalizePreviewPath(...args),sandboxPorts:(...args)=>sandboxPorts(...args),renderPorts:(...args)=>renderPorts(...args),setCenterMenuOpen:(...args)=>setCenterMenuOpen(...args),membersState,invitesState,pendingInvite});', context);
+  vm.runInContext('Object.assign(testing, {renderNodes:(...args)=>renderNodes(...args),renderOperations:(...args)=>renderOperations(...args),checkMounts:(...args)=>checkMounts(...args),openShares:(...args)=>openShares(...args),closeShares:(...args)=>closeShares(...args),saveShare:(...args)=>saveShare(...args),revokeShare:(...args)=>revokeShare(...args),canAccess:(...args)=>canAccess(...args),lifecycle:(...args)=>lifecycle(...args),applySession:(...args)=>applySession(...args),switchWorkspace:(...args)=>switchWorkspace(...args),setWorkspaceMenuOpen:(...args)=>setWorkspaceMenuOpen(...args),openTeamDialog:(...args)=>openTeamDialog(...args),submitTeamCreate:(...args)=>submitTeamCreate(...args),slugifyWorkspaceName:(...args)=>slugifyWorkspaceName(...args),validWorkspaceSlug:(...args)=>validWorkspaceSlug(...args),changeView:(...args)=>changeView(...args),loadMembersView:(...args)=>loadMembersView(...args),loadMembersList:(...args)=>loadMembersList(...args),loadInvitesList:(...args)=>loadInvitesList(...args),updateMemberRole:(...args)=>updateMemberRole(...args),removeMember:(...args)=>removeMember(...args),createInvite:(...args)=>createInvite(...args),revokeInvite:(...args)=>revokeInvite(...args),clearLatestInvite:(...args)=>clearLatestInvite(...args),inviteFromSearch:(...args)=>inviteFromSearch(...args),hasInviteSearchParam:(...args)=>hasInviteSearchParam(...args),openInviteAccept:(...args)=>openInviteAccept(...args),acceptInvite:(...args)=>acceptInvite(...args),dismissInviteAccept:(...args)=>dismissInviteAccept(...args),refreshWorkspaceTelemetry:(...args)=>refreshWorkspaceTelemetry(...args),extractQuotaRows:(...args)=>extractQuotaRows(...args),extractMeteringSummary:(...args)=>extractMeteringSummary(...args),reconcileSessionFromServer:(...args)=>reconcileSessionFromServer(...args),isProjectScopedAPI:(...args)=>isProjectScopedAPI(...args),api:(...args)=>api(...args),clampListWidth:(...args)=>clampListWidth(...args),applyListWidth:(...args)=>applyListWidth(...args),setListWidth:(...args)=>setListWidth(...args),setListCollapsed:(...args)=>setListCollapsed(...args),toggleListCollapsed:(...args)=>toggleListCollapsed(...args),resizeListByKey:(...args)=>resizeListByKey(...args),initListLayout:(...args)=>initListLayout(...args),cancelFileRequest:(...args)=>cancelFileRequest(...args),observedProjectQuotaFloor:(...args)=>observedProjectQuotaFloor(...args),reconcileProjectQuotaUsage:(...args)=>reconcileProjectQuotaUsage(...args),renderControlPlaneQuotas:(...args)=>renderControlPlaneQuotas(...args),renderMembersTelemetry:(...args)=>renderMembersTelemetry(...args),renderInvites:(...args)=>renderInvites(...args),terminalScreenReaderEnabled:(...args)=>terminalScreenReaderEnabled(...args),setTerminalScreenReader:(...args)=>setTerminalScreenReader(...args),setupTerminal:(...args)=>setupTerminal(...args),select:(...args)=>select(...args),hbxWorkbench,openPreviewTab:(...args)=>openPreviewTab(...args),openPreviewNewWindow:(...args)=>openPreviewNewWindow(...args),safePreviewURL:(...args)=>safePreviewURL(...args),validatePreviewPort:(...args)=>validatePreviewPort(...args),normalizePreviewPath:(...args)=>normalizePreviewPath(...args),sandboxPorts:(...args)=>sandboxPorts(...args),renderPorts:(...args)=>renderPorts(...args),setCenterMenuOpen:(...args)=>setCenterMenuOpen(...args),membersState,invitesState,pendingInvite});', context);
   return Object.assign(context.testing, {document, stored});
 }
 function terminal() { return {id: 'test-session', closed: false, ready: true, pendingBytes: 0, sending: Promise.resolve(), abort: new AbortController(), term: {options: {}}, observer: {disconnect() {}}}; }
@@ -3915,4 +3915,83 @@ test('deep link &work=preview:3000 restores preview tab and rejects reserved por
   assert.equal(ui.hbxWorkbench.activeTab(), 'preview:3000');
   const openTab = ui.hbxWorkbench.listTabs()[0];
   assert.equal(openTab.port, 3000);
+});
+
+test('R1 P2-1: center-tabs supports ArrowLeft/ArrowRight/Home/End keyboard navigation across terminal and dynamic preview tabs', () => {
+  const ui = load();
+  ui.applySession({csrf: 'csrf-1', preview_enabled: false});
+  ui.app.authorized = ui.app.connected = true;
+  ui.app.data = {nodes: [{id: 'n1', name: 'n1', online: true}], sandboxes: [{id: 'sbx-kbd', name: 'kbd', node_id: 'n1', runtime: 'mac-vz', desired: 'running', observed: 'running', readiness: 'ready', generation: 1, access: {view: true, use: true}, listening_ports: []}], operations: [], storage: []};
+  ui.node('center-tab-terminal').dataset.workTab = 'terminal';
+  ui.select('sbx-kbd');
+  const t3000 = ui.openPreviewTab(3000);
+  const t5173 = ui.openPreviewTab(5173);
+  assert.equal(ui.hbxWorkbench.activeTab(), 'preview:5173');
+
+  const sendKey = (key, target) => {
+    let prevented = false;
+    ui.node('center-tabs').events.get('keydown')({key, target, preventDefault() { prevented = true; }});
+    assert.equal(prevented, true);
+  };
+
+  sendKey('Home', t5173.tabButton);
+  assert.equal(ui.hbxWorkbench.activeTab(), 'terminal');
+  assert.equal(ui.document.activeElement, ui.node('center-tab-terminal'));
+
+  sendKey('ArrowRight', ui.node('center-tab-terminal'));
+  assert.equal(ui.hbxWorkbench.activeTab(), 'preview:3000');
+  assert.equal(ui.document.activeElement, t3000.tabButton);
+
+  sendKey('End', t3000.tabButton);
+  assert.equal(ui.hbxWorkbench.activeTab(), 'preview:5173');
+  assert.equal(ui.document.activeElement, t5173.tabButton);
+
+  sendKey('ArrowLeft', t5173.tabButton);
+  assert.equal(ui.hbxWorkbench.activeTab(), 'preview:3000');
+  assert.equal(ui.document.activeElement, t3000.tabButton);
+});
+
+test('R1 P2-2: same-generation stop drops late preview-ticket & openWindow responses and safePreviewURL enforces previewBaseDomain', async () => {
+  const openedWindows = [];
+  const ui = load({
+    window: {addEventListener() {}, matchMedia: () => ({matches: false}), open: (...args) => { openedWindows.push(args); return {}; }},
+  });
+  ui.applySession({csrf: 'csrf-1', preview_enabled: true, preview_base_domain: 'preview.hybridbox.singularity-x.ai'});
+  ui.app.authorized = ui.app.connected = true;
+
+  // safePreviewURL domain verification when previewBaseDomain is configured.
+  assert.equal(ui.safePreviewURL('https://3000-sbx-race.preview.hybridbox.singularity-x.ai/_hbx_auth?ticket=ptk_1'), 'https://3000-sbx-race.preview.hybridbox.singularity-x.ai/_hbx_auth?ticket=ptk_1');
+  assert.equal(ui.safePreviewURL('https://evil.example/_hbx_auth?ticket=ptk_1'), '');
+  assert.equal(ui.safePreviewURL('https://preview.hybridbox.singularity-x.ai/_hbx_auth?ticket=ptk_1'), '');
+  assert.equal(ui.safePreviewURL('https://evilpreview.hybridbox.singularity-x.ai/_hbx_auth?ticket=ptk_1'), '');
+
+  const sbx = {id: 'sbx-race', name: 'race', node_id: 'n1', runtime: 'mac-vz', desired: 'running', observed: 'running', readiness: 'ready', generation: 5, boot_id: 'boot-5', access: {view: true, use: true}, listening_ports: [{port: 3000, address: '127.0.0.1', process: 'node'}]};
+  ui.app.data = {nodes: [{id: 'n1', name: 'n1', online: true}], sandboxes: [sbx], operations: [], storage: []};
+
+  const resolvers = [];
+  ui.setAPI(() => new Promise(resolve => { resolvers.push(resolve); }));
+  ui.select('sbx-race');
+  const tab = ui.openPreviewTab(3000);
+  const openWinPromise = ui.openPreviewNewWindow(tab);
+  assert.equal(resolvers.length, 2);
+
+  // Transition sandbox to stopping/notready with the SAME generation & boot_id while both tickets are in flight.
+  sbx.observed = 'stopping';
+  sbx.readiness = 'notready';
+  ui.renderDetail();
+  assert.equal(tab.mode, 'notReady');
+  assert.equal(tab.frame.hidden, true);
+  assert.equal(tab.frame.src, 'about:blank');
+
+  // Resolve both late ticket responses (simulating response.json() microtask completing after abort).
+  for (const resolve of resolvers) {
+    resolve({url: 'https://3000-sbx-race.preview.hybridbox.singularity-x.ai/_hbx_auth?ticket=ptk_late', origin: 'https://3000-sbx-race.preview.hybridbox.singularity-x.ai', port: 3000});
+  }
+  await openWinPromise;
+  await new Promise(r => setTimeout(r, 0));
+
+  assert.equal(tab.mode, 'notReady', 'late ticket response must not overwrite notReady state');
+  assert.equal(tab.frame.hidden, true);
+  assert.equal(tab.frame.src, 'about:blank');
+  assert.equal(openedWindows.length, 0, 'late openPreviewNewWindow response must not call window.open');
 });

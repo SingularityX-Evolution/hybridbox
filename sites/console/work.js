@@ -410,7 +410,7 @@ const work = (() => {
     if (event.ctrlKey || event.metaKey || event.altKey) { chord.at = 0; return; }
     if (modal()) { if (name === 'z' && note.undo && keysOn() && !inField(event.target)) { event.preventDefault(); void runUndo(); } return; }
     if (event.key === 'Escape' && menuOpen()) return; // the browser closes the menu
-    if (event.key === 'Escape') { if (event.target?.id === 'sandbox-search' && !event.target.value) { event.preventDefault(); move(1); } else if (!inField(event.target) && !app.workspaceMenuOpen && back()) event.preventDefault(); return; }
+    if (event.key === 'Escape') { if (event.target?.id === 'sandbox-search' && !event.target.value) { event.preventDefault(); move(1); } else if (!inField(event.target) && !app.workspaceMenuOpen && !app.centerMenuOpen && back()) event.preventDefault(); return; }
     if (inField(event.target) || !keysOn() || !app.authorized) return;
     const go = Date.now() - chord.at < 1500; chord.at = 0;
     let done = true;

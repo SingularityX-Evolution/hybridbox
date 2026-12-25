@@ -263,3 +263,12 @@ test('command palette exposes port preview commands for discovered listening por
   assert.ok(!cmds.some(c => c.id === 'preview:web:9222'), 'CDP port 9222 must not appear in palette');
   assert.ok(ui.work.search(cmds, '3000').some(c => c.id === 'preview:web:3000'));
 });
+
+test('R1 P2-1: Escape does not close detail dialog while center port menu is open', () => {
+  const ui = ready(load(), {sandboxes: [box('web')]});
+  ui.app.selected = 'web';
+  ui.node('detail-dialog').open = true;
+  ui.app.centerMenuOpen = true;
+  ui.work.onKey({key: 'Escape', target: ui.document.body, preventDefault() {}});
+  assert.equal(ui.node('detail-dialog').open, true);
+});

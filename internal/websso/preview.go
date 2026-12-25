@@ -167,21 +167,25 @@ func validPreviewPath(raw string) bool {
 		return false
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.IsAbs() || u.Scheme != "" || u.Host != "" || u.User != nil || u.Opaque != "" {
+	if err != nil || u.IsAbs() || u.Scheme != "" || u.Host != "" || u.User != nil || u.Opaque != "" || strings.HasPrefix(u.Path, "//") {
 		return false
 	}
 	decoded := raw
-	for i := 0; i < 3; i++ {
-		if strings.Contains(decoded, "\\") || strings.IndexFunc(decoded, unicode.IsControl) >= 0 {
+	for i := 0; i < 5; i++ {
+		if strings.HasPrefix(decoded, "//") || strings.HasPrefix(decoded, "/\\") ||
+			strings.Contains(decoded, "\\") || strings.IndexFunc(decoded, unicode.IsControl) >= 0 {
 			return false
 		}
 		next, err := url.PathUnescape(decoded)
-		if err != nil || next == decoded {
-			break
+		if err != nil {
+			return false
+		}
+		if next == decoded {
+			return true
 		}
 		decoded = next
 	}
-	return true
+	return false
 }
 
 func randomPreviewTicket() string {
@@ -240,12 +244,10 @@ type previewPool struct {
 	httpTr    *http.Transport
 	lastUsed  time.Time
 	closeOnce sync.Once
-	closed    bool
 }
 
 func (p *previewPool) close() {
 	p.closeOnce.Do(func() {
-		p.closed = true
 		if p.httpTr != nil {
 			p.httpTr.CloseIdleConnections()
 		}
@@ -755,7 +757,7 @@ func (s *Server) getPreviewPool(ctx context.Context, parent *session, token stri
 				return nil, existing.err
 			}
 			s.mu.Lock()
-			still := parent.previewPools[key] == existing && !existing.closed
+			still := parent.previewPools[key] == existing
 			if still {
 				existing.lastUsed = s.now()
 			}
@@ -766,11 +768,35 @@ func (s *Server) getPreviewPool(ctx context.Context, parent *session, token stri
 			continue
 		}
 		if len(parent.previewPools) >= maxPreviewPoolsPerSession {
-			s.mu.Unlock()
-			for _, old := range stalePools {
-				old.close()
+			activeWSKeys := map[previewPoolKey]bool{}
+			for _, ws := range parent.previewWS {
+				activeWSKeys[ws.key] = true
 			}
-			return nil, errPreviewPoolLimit
+			var evictKey previewPoolKey
+			var evictPool *previewPool
+			for k, p := range parent.previewPools {
+				if activeWSKeys[k] {
+					continue
+				}
+				select {
+				case <-p.ready:
+				default:
+					continue
+				}
+				if evictPool == nil || p.lastUsed.Before(evictPool.lastUsed) {
+					evictKey = k
+					evictPool = p
+				}
+			}
+			if evictPool == nil {
+				s.mu.Unlock()
+				for _, old := range stalePools {
+					old.close()
+				}
+				return nil, errPreviewPoolLimit
+			}
+			delete(parent.previewPools, evictKey)
+			stalePools = append(stalePools, evictPool)
 		}
 		pool := &previewPool{
 			key:      key,
@@ -790,7 +816,7 @@ func (s *Server) getPreviewPool(ctx context.Context, parent *session, token stri
 		cancel()
 
 		s.mu.Lock()
-		stillValid := err == nil && tr != nil && s.sessions[parent.id] == parent && parent.identity == ident && parent.previewPools[key] == pool && !pool.closed
+		stillValid := err == nil && tr != nil && s.sessions[parent.id] == parent && parent.identity == ident && parent.previewPools[key] == pool
 		if stillValid {
 			pool.transport = tr
 			pool.httpTr = &http.Transport{
@@ -840,10 +866,10 @@ func (s *Server) retirePreviewPool(parent *session, key previewPoolKey, pool *pr
 		}
 	}
 	s.mu.Unlock()
-	pool.close()
 	for _, c := range wsToClose {
 		_ = c.Close()
 	}
+	pool.close()
 }
 
 func (s *Server) openPreviewTransport(ctx context.Context, token string, identity Identity, sandboxID string, generation int64, port int, onClosed func()) (previewTransport, error) {
@@ -918,10 +944,13 @@ func (s *Server) openPreviewTransport(ctx context.Context, token string, identit
 		done:    make(chan struct{}),
 	}
 	go func() {
-		defer close(owned.done)
-		err := pfSession.Maintain(maintainCtx, func(checkCtx context.Context) (protocol.SignedGrant, error) {
-			return s.renewPortForwardGrant(checkCtx, token, grant)
-		})
+		var err error
+		func() {
+			defer close(owned.done)
+			err = pfSession.Maintain(maintainCtx, func(checkCtx context.Context) (protocol.SignedGrant, error) {
+				return s.renewPortForwardGrant(checkCtx, token, grant)
+			})
+		}()
 		if err != nil && maintainCtx.Err() == nil && onClosed != nil {
 			onClosed()
 		}
@@ -1035,6 +1064,14 @@ func (s *Server) sweepPreviews() {
 	}
 }
 
+func isGatewayCookieName(name string) bool {
+	return strings.EqualFold(name, previewCookieHTTPS) ||
+		strings.EqualFold(name, previewCookieLocal) ||
+		strings.EqualFold(name, sessionCookie) ||
+		strings.EqualFold(name, transactionCookie) ||
+		strings.EqualFold(name, "sbx_console")
+}
+
 func stripGatewayCookies(headers http.Header) string {
 	rawCookies := headers.Values("Cookie")
 	if len(rawCookies) == 0 {
@@ -1049,7 +1086,7 @@ func stripGatewayCookies(headers http.Header) string {
 			}
 			name, _, _ := strings.Cut(trimmed, "=")
 			name = strings.TrimSpace(name)
-			if name == previewCookieHTTPS || name == previewCookieLocal || name == sessionCookie || name == transactionCookie {
+			if isGatewayCookieName(name) {
 				continue
 			}
 			kept = append(kept, trimmed)
@@ -1087,8 +1124,7 @@ func stripSetCookieDomain(raw string) (string, bool) {
 	if !hasEq || name == "" {
 		return "", false
 	}
-	if strings.EqualFold(name, previewCookieHTTPS) || strings.EqualFold(name, previewCookieLocal) ||
-		strings.EqualFold(name, sessionCookie) || strings.EqualFold(name, transactionCookie) {
+	if isGatewayCookieName(name) {
 		return "", false
 	}
 	kept := make([]string, 0, len(parts))
@@ -1315,11 +1351,36 @@ func (s *Server) servePreviewWS(w http.ResponseWriter, r *http.Request, parent *
 	resp.Header.Set("X-Robots-Tag", "noindex, nofollow")
 
 	if resp.StatusCode != http.StatusSwitchingProtocols {
+		hopByHop := map[string]bool{
+			"connection":          true,
+			"keep-alive":          true,
+			"proxy-authenticate":  true,
+			"proxy-authorization": true,
+			"te":                  true,
+			"trailer":             true,
+			"transfer-encoding":   true,
+			"upgrade":             true,
+			"content-length":      true,
+		}
+		for _, v := range resp.Header.Values("Connection") {
+			for _, tok := range strings.Split(v, ",") {
+				if name := strings.ToLower(strings.TrimSpace(tok)); name != "" {
+					hopByHop[name] = true
+				}
+			}
+		}
 		for k, vals := range resp.Header {
+			if hopByHop[strings.ToLower(k)] {
+				continue
+			}
 			for _, val := range vals {
+				if strings.EqualFold(k, "Location") {
+					val = rewriteLocalhostLocation(val, s.previewScheme(), r.Host, port)
+				}
 				w.Header().Add(k, val)
 			}
 		}
+		addVaryToken(w.Header(), "Cookie")
 		w.WriteHeader(resp.StatusCode)
 		_, _ = io.Copy(w, io.LimitReader(resp.Body, 1<<20))
 		return

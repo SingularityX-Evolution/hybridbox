@@ -2,6 +2,7 @@ package websso
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -22,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/authz"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/coder/websocket"
 	"github.com/go-jose/go-jose/v4"
@@ -714,5 +716,395 @@ func TestPreviewProxySanitizationWSAndRevocation(t *testing.T) {
 	f.s.Handler().ServeHTTP(afterLogoutRec, afterLogout)
 	if afterLogoutRec.Code != 401 {
 		t.Fatalf("expected 401 for preview cookie after logout, got %d", afterLogoutRec.Code)
+	}
+}
+
+func TestOwnedPreviewTransportRenewalDenialNoDeadlockAndClosesWS(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var renewCalls atomic.Int32
+	var issuedPeerKey atomic.Value
+	control := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/connections":
+			var req protocol.ConnectionRequest
+			if json.NewDecoder(r.Body).Decode(&req) != nil {
+				w.WriteHeader(400)
+				return
+			}
+			issuedPeerKey.Store(req.SourcePeerKey)
+			now := time.Now().UTC()
+			grant := protocol.Grant{
+				ID:               "grant-preview-r1",
+				Actor:            "alice",
+				Project:          "prj-alpha",
+				SourcePeerKey:    req.SourcePeerKey,
+				TargetNodeID:     "node-one",
+				TargetSandboxID:  req.SandboxID,
+				TargetGeneration: 3,
+				Action:           "port-forward",
+				TargetPort:       req.TargetPort,
+				PolicyRevision:   1,
+				IssuedAt:         now,
+				ExpiresAt:        now.Add(180 * time.Millisecond),
+			}
+			signed, signErr := authz.Sign(priv, grant)
+			if signErr != nil {
+				w.WriteHeader(500)
+				return
+			}
+			respond(w, http.StatusCreated, protocol.Connection{Address: "127.0.0.1:1", Grant: signed})
+		case "/v1/connections/grant-preview-r1/renew":
+			renewCalls.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(control.Close)
+
+	s := &Server{
+		cfg:             Config{ControlURL: control.URL, PreviewBaseDomain: "preview.hybridbox.singularity-x.ai"},
+		controlClient:   control.Client(),
+		now:             time.Now,
+		sessions:        map[string]*session{},
+		previewTickets:  map[string]previewTicket{},
+		previewSessions: map[string]*previewSession{},
+	}
+	s.dialPreview = s.openPreviewTransport
+
+	ident := Identity{Subject: "alice", Role: "operator", Project: "prj-alpha"}
+	parent := &session{
+		id:       "sess-p0",
+		token:    "tok-p0",
+		identity: ident,
+		expires:  time.Now().Add(time.Hour),
+	}
+	s.sessions[parent.id] = parent
+
+	pool, err := s.getPreviewPool(context.Background(), parent, parent.token, ident, "sbx-one", 3, 3000)
+	if err != nil {
+		t.Fatalf("getPreviewPool with real openPreviewTransport failed: %v", err)
+	}
+	owned, ok := pool.transport.(*ownedPreviewTransport)
+	if !ok {
+		t.Fatalf("expected *ownedPreviewTransport, got %T", pool.transport)
+	}
+
+	// Register an active tracked preview WebSocket pipe bound to this pool.
+	wsServerSide, wsClientSide := net.Pipe()
+	defer wsClientSide.Close()
+	s.mu.Lock()
+	parent.previewWS = map[string]*trackedPreviewWS{
+		"ws-active": {key: pool.key, conns: []net.Conn{wsServerSide}},
+	}
+	s.mu.Unlock()
+
+	wsClosedCh := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 16)
+		_, readErr := wsClientSide.Read(buf)
+		wsClosedCh <- readErr
+	}()
+
+	// Wait for Maintain renewal denial (403 -> ErrPortForwardAuthorizationDenied) to
+	// retire the pool, close owned.done, close transport.Client, and disconnect WS
+	// without self-deadlocking.
+	select {
+	case readErr := <-wsClosedCh:
+		if readErr == nil {
+			t.Fatal("expected active WS to close on renewal denial")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("deadlock or timeout waiting for active WS to close after renewal denial")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		s.mu.Lock()
+		_, stillInMap := parent.previewPools[pool.key]
+		s.mu.Unlock()
+		if !stillInMap {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("pool was not removed from parent.previewPools after renewal denial")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if renewCalls.Load() < 1 {
+		t.Fatal("expected at least one renewal request to control plane")
+	}
+
+	// Verify owned.done is closed and subsequent pool.close() returns immediately (no deadlock).
+	closeDone := make(chan struct{})
+	go func() {
+		<-owned.done
+		pool.close()
+		_ = owned.Close()
+		close(closeDone)
+	}()
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ownedPreviewTransport.Close deadlocked after Maintain exit")
+	}
+	if issuedPeerKey.Load() == "" {
+		t.Fatal("expected non-empty peer key issued to control plane")
+	}
+}
+
+func TestSameSiteSubresourceDeniedButNavigationAndCallbackAllowed(t *testing.T) {
+	f := setupPreview(t, "preview.hybridbox.singularity-x.ai")
+	sess, _ := f.login("alice")
+
+	// Same-site subresource fetches from *.preview subdomain to /auth/login or /console/ must be 403.
+	for _, tc := range []struct {
+		path, mode, dest string
+	}{
+		{"/auth/login", "no-cors", "empty"},
+		{"/auth/login", "no-cors", "image"},
+		{"/console/", "no-cors", "empty"},
+		{"/console/", "cors", "empty"},
+	} {
+		w := f.mainReq("GET", tc.path, "", sess, map[string]string{
+			"Sec-Fetch-Site": "same-site",
+			"Sec-Fetch-Mode": tc.mode,
+			"Sec-Fetch-Dest": tc.dest,
+		})
+		if w.Code != 403 {
+			t.Fatalf("expected 403 for same-site subresource %+v, got %d", tc, w.Code)
+		}
+	}
+	f.s.mu.Lock()
+	txCount := len(f.s.transactions)
+	f.s.mu.Unlock()
+	if txCount != 0 {
+		t.Fatalf("same-site subresource leaked %d login transactions", txCount)
+	}
+
+	// Top-level same-site navigations to /console/ and /auth/login must still succeed.
+	navHeaders := map[string]string{
+		"Sec-Fetch-Site": "same-site",
+		"Sec-Fetch-Mode": "navigate",
+		"Sec-Fetch-Dest": "document",
+	}
+	if w := f.mainReq("GET", "/console/", "", sess, navHeaders); w.Code != 200 {
+		t.Fatalf("expected 200 for same-site top-level navigation to /console/, got %d", w.Code)
+	}
+	loginRec := f.mainReq("GET", "/auth/login", "", nil, navHeaders)
+	if loginRec.Code != 302 {
+		t.Fatalf("expected 302 for same-site top-level navigation to /auth/login, got %d", loginRec.Code)
+	}
+	u, _ := url.Parse(loginRec.Header().Get("Location"))
+	q := u.Query()
+	f.mu.Lock()
+	f.nonce = q.Get("nonce")
+	f.challenge = q.Get("code_challenge")
+	f.mu.Unlock()
+	txCookie := findCookie(loginRec, transactionCookie)
+
+	// OIDC /auth/callback from a same-site IdP must remain allowed.
+	cbRec := f.mainReq("GET", "/auth/callback?state="+q.Get("state")+"&code=alice", "", txCookie, map[string]string{
+		"Sec-Fetch-Site": "same-site",
+		"Sec-Fetch-Mode": "navigate",
+		"Sec-Fetch-Dest": "document",
+	})
+	if cbRec.Code != 303 {
+		t.Fatalf("expected 303 for same-site /auth/callback, got %d %s", cbRec.Code, cbRec.Body.String())
+	}
+}
+
+func TestValidPreviewPathFixedPointConvergence(t *testing.T) {
+	for _, valid := range []string{
+		"/",
+		"/dashboard",
+		"/app?a=1&b=hello%20world",
+		"/items/42?tab=info",
+	} {
+		if !validPreviewPath(valid) {
+			t.Fatalf("expected valid preview path %q", valid)
+		}
+	}
+	for _, invalid := range []string{
+		"",
+		"relative",
+		"//evil.com",
+		`/\evil.com`,
+		"/%2fevil.com",
+		"/%2f/evil.com",
+		"/%2Fevil.com",
+		"/app?a=%zz&b=%5c%0d%0a",
+		"/%25255cevil.com",
+		"/%25250d%25250a",
+		"/%25252525252fa",
+	} {
+		if validPreviewPath(invalid) {
+			t.Fatalf("expected invalid preview path %q to be rejected", invalid)
+		}
+	}
+}
+
+func TestPreviewPoolLRUEvictionAllowsNineSequentialPorts(t *testing.T) {
+	f := setupPreview(t, "preview.hybridbox.singularity-x.ai")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	t.Cleanup(upstream.Close)
+	f.mu.Lock()
+	f.upstreamAddr = strings.TrimPrefix(upstream.URL, "http://")
+	f.mu.Unlock()
+
+	sess, csrf := f.login("alice")
+	postHeaders := map[string]string{
+		"Origin": f.s.cfg.PublicOrigin, "X-CSRF-Token": csrf, "Sec-Fetch-Site": "same-origin",
+	}
+	baseNow := time.Now()
+	tick := 0
+	f.s.now = func() time.Time {
+		tick++
+		return baseNow.Add(time.Duration(tick) * time.Millisecond)
+	}
+
+	// Sequentially preview 9 distinct ports without active WS: LRU idle pool must be evicted, never 429.
+	for p := 3001; p <= 3009; p++ {
+		w := f.mainReq("POST", fmt.Sprintf("/api/sandboxes/sbx-one/ports/%d/preview-ticket", p), `{"path":"/"}`, sess, postHeaders)
+		if w.Code != 200 {
+			t.Fatalf("port %d ticket failed: %d %s", p, w.Code, w.Body.String())
+		}
+		var tr struct {
+			URL string `json:"url"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &tr)
+		authRec := httptest.NewRecorder()
+		f.s.Handler().ServeHTTP(authRec, httptest.NewRequest("GET", tr.URL, nil))
+		pc := findCookie(authRec, previewCookieHTTPS)
+		if pc == nil {
+			t.Fatalf("port %d missing preview cookie", p)
+		}
+		host := fmt.Sprintf("%d-sbx-one.preview.hybridbox.singularity-x.ai", p)
+		req := httptest.NewRequest("GET", "https://"+host+"/", nil)
+		req.AddCookie(pc)
+		rec := httptest.NewRecorder()
+		f.s.Handler().ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("port %d preview failed (expected 200 with LRU eviction): %d %s", p, rec.Code, rec.Body.String())
+		}
+	}
+	if f.closeCount.Load() < 1 {
+		t.Fatalf("expected evicted LRU idle pool to be closed, closeCount=%d", f.closeCount.Load())
+	}
+
+	// When all 8 pools have active WS connections, a 9th port must return 429.
+	f.s.mu.Lock()
+	parent := f.s.sessions[sess.Value]
+	parent.previewWS = make(map[string]*trackedPreviewWS)
+	idx := 0
+	for k := range parent.previewPools {
+		idx++
+		parent.previewWS[fmt.Sprintf("ws-%d", idx)] = &trackedPreviewWS{key: k}
+	}
+	f.s.mu.Unlock()
+
+	w := f.mainReq("POST", "/api/sandboxes/sbx-one/ports/3010/preview-ticket", `{"path":"/"}`, sess, postHeaders)
+	var tr struct {
+		URL string `json:"url"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &tr)
+	authRec := httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(authRec, httptest.NewRequest("GET", tr.URL, nil))
+	pc := findCookie(authRec, previewCookieHTTPS)
+	req := httptest.NewRequest("GET", "https://3010-sbx-one.preview.hybridbox.singularity-x.ai/", nil)
+	req.AddCookie(pc)
+	rec := httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(rec, req)
+	if rec.Code != 429 {
+		t.Fatalf("expected 429 when all 8 pools have active WS, got %d", rec.Code)
+	}
+}
+
+func TestPreviewBoundaryHardening(t *testing.T) {
+	// 1. PublicOrigin overlap check must ignore port & case.
+	f := setupPreview(t, "preview.hybridbox.singularity-x.ai")
+	ca := f.s.cfg.ControlCAFile
+	for _, badPreview := range []string{"example.com", "app.example.com", "sub.app.example.com"} {
+		cfg := Config{
+			PublicOrigin:      "https://App.Example.com:8443",
+			PreviewBaseDomain: badPreview,
+			Issuer:            f.issuer.URL,
+			ClientID:          "client",
+			ClientSecret:      "secret",
+			Upstream:          f.s.cfg.Upstream,
+			BridgeKey:         f.s.cfg.BridgeKey,
+			ControlURL:        f.s.cfg.ControlURL,
+			ControlCAFile:     ca,
+		}
+		if _, err := newServer(context.Background(), cfg, f.issuer.Client()); err == nil {
+			t.Fatalf("expected overlap rejection for PublicOrigin=%q PreviewBaseDomain=%q", cfg.PublicOrigin, badPreview)
+		}
+	}
+
+	// 2. stripGatewayCookies must be case-insensitive and strip sbx_console too.
+	hdr := http.Header{
+		"Cookie": []string{"__HOST-HBX-PREVIEW=secret1; Hbx-Preview=secret2; __host-sbx-session=secret3; SBX_CONSOLE=secret4; app_sid=keep"},
+	}
+	if got := stripGatewayCookies(hdr); got != "app_sid=keep" {
+		t.Fatalf("stripGatewayCookies leaked gateway cookie: %q", got)
+	}
+
+	// 3. servePreviewWS non-101 response must strip hop-by-hop + Content-Length, add Vary: Cookie, and rewrite localhost Location.
+	non101Upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Connection", "keep-alive, X-Custom-Hop")
+		w.Header().Set("X-Custom-Hop", "drop-me")
+		w.Header().Set("Location", "http://localhost:3000/login?next=/hmr")
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(http.StatusFound)
+		_, _ = io.WriteString(w, "redirecting")
+	}))
+	t.Cleanup(non101Upstream.Close)
+	f.mu.Lock()
+	f.upstreamAddr = strings.TrimPrefix(non101Upstream.URL, "http://")
+	f.mu.Unlock()
+
+	sess, csrf := f.login("alice")
+	postHeaders := map[string]string{
+		"Origin": f.s.cfg.PublicOrigin, "X-CSRF-Token": csrf, "Sec-Fetch-Site": "same-origin",
+	}
+	tw := f.mainReq("POST", "/api/sandboxes/sbx-one/ports/3000/preview-ticket", `{"path":"/"}`, sess, postHeaders)
+	var tr struct {
+		URL string `json:"url"`
+	}
+	_ = json.Unmarshal(tw.Body.Bytes(), &tr)
+	authRec := httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(authRec, httptest.NewRequest("GET", tr.URL, nil))
+	pc := findCookie(authRec, previewCookieHTTPS)
+
+	previewHost := "3000-sbx-one.preview.hybridbox.singularity-x.ai"
+	wsReq := httptest.NewRequest("GET", "https://"+previewHost+"/hmr", nil)
+	wsReq.AddCookie(pc)
+	wsReq.Header.Set("Connection", "Upgrade")
+	wsReq.Header.Set("Upgrade", "websocket")
+	wsReq.Header.Set("Origin", "https://"+previewHost)
+	wsReq.Header.Set("Sec-WebSocket-Version", "13")
+	wsReq.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	wsRec := httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(wsRec, wsReq)
+
+	if wsRec.Code != http.StatusFound {
+		t.Fatalf("expected 302 from non-101 WS upstream, got %d", wsRec.Code)
+	}
+	if wsRec.Header().Get("Location") != "https://"+previewHost+"/login?next=/hmr" {
+		t.Fatalf("expected rewritten Location, got %q", wsRec.Header().Get("Location"))
+	}
+	if !strings.Contains(wsRec.Header().Get("Vary"), "Cookie") {
+		t.Fatalf("expected Vary: Cookie on non-101 WS response, got %q", wsRec.Header().Get("Vary"))
+	}
+	for _, forbidden := range []string{"Connection", "Keep-Alive", "X-Custom-Hop", "Content-Length", "Transfer-Encoding"} {
+		if wsRec.Header().Get(forbidden) != "" {
+			t.Fatalf("expected hop-by-hop/length header %q stripped, got %q", forbidden, wsRec.Header().Get(forbidden))
+		}
 	}
 }

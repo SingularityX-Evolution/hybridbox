@@ -182,8 +182,17 @@ func newServer(ctx context.Context, c Config, oidcClient *http.Client) (*Server,
 	if e := validatePreviewBaseDomain(c.PreviewBaseDomain); e != nil {
 		return nil, fmt.Errorf("preview base domain: %w", e)
 	}
-	if c.PreviewBaseDomain != "" && (c.PreviewBaseDomain == origin.Host || strings.HasSuffix(origin.Host, "."+c.PreviewBaseDomain)) {
-		return nil, errors.New("preview_base_domain must not overlap public_origin")
+	if c.PreviewBaseDomain != "" {
+		originHost := strings.ToLower(origin.Hostname())
+		previewHostOnly := c.PreviewBaseDomain
+		if h, _, err := net.SplitHostPort(previewHostOnly); err == nil {
+			previewHostOnly = h
+		}
+		if previewHostOnly == originHost ||
+			strings.HasSuffix(originHost, "."+previewHostOnly) ||
+			strings.HasSuffix(previewHostOnly, "."+originHost) {
+			return nil, errors.New("preview_base_domain must not overlap public_origin")
+		}
 	}
 	// Only validated configuration may supply additional CSP source expressions.
 	var avatars []string
@@ -518,10 +527,12 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	// Company portals may link to the console. Only top-level document GETs
 	// enter anonymously across sites; API calls and embedded resources remain blocked.
+	// Preview subdomains are same-site to the main console origin, so block
+	// same-site subresource requests (e.g. no-cors /auth/login or /console/) too.
 	publicNavigation := r.Method == http.MethodGet &&
 		r.Header.Get("Sec-Fetch-Mode") == "navigate" && r.Header.Get("Sec-Fetch-Dest") == "document" &&
 		(publicPage(r.URL.Path) || consolePage(r.URL.Path) || r.URL.Path == "/auth/login")
-	if r.Header.Get("Sec-Fetch-Site") == "cross-site" && r.URL.Path != "/auth/callback" && !publicNavigation {
+	if sfs := r.Header.Get("Sec-Fetch-Site"); (sfs == "cross-site" || sfs == "same-site") && r.URL.Path != "/auth/callback" && !publicNavigation {
 		fail(w, 403, "cross-site request denied")
 		return
 	}

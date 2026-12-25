@@ -528,6 +528,7 @@ function safePreviewURL(raw) {
   try {
     const parsed = new URL(raw);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+    if (app.previewBaseDomain && !parsed.host.toLowerCase().endsWith('.' + app.previewBaseDomain.toLowerCase())) return '';
     return parsed.href;
   } catch { return ''; }
 }
@@ -723,6 +724,30 @@ const hbxWorkbench = (() => {
     return entry?.def.routeValue ? entry.def.routeValue(entry) : '';
   }
 
+  function tabButtons() {
+    return [$('center-tab-terminal'), ...[...tabs.values()].map(entry => entry.tabButton)].filter(Boolean);
+  }
+
+  function handleTabKeydown(event) {
+    if (!['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(event.key)) return;
+    const list = tabButtons();
+    if (list.length < 2) return;
+    const currentButton = event.target?.closest?.('[data-work-tab]') || (event.target?.dataset?.workTab ? event.target : null);
+    const index = currentButton ? list.indexOf(currentButton) : list.findIndex(button => button.dataset?.workTab === active || (button === $('center-tab-terminal') && active === 'terminal'));
+    if (index < 0) return;
+    let next;
+    if (event.key === 'ArrowRight') next = (index + 1) % list.length;
+    else if (event.key === 'ArrowLeft') next = (index + list.length - 1) % list.length;
+    else if (event.key === 'Home') next = 0;
+    else if (event.key === 'End') next = list.length - 1;
+    if (next === undefined) return;
+    event.preventDefault();
+    const targetButton = list[next];
+    const targetId = targetButton.dataset?.workTab || (targetButton === $('center-tab-terminal') ? 'terminal' : '');
+    if (targetId) activateTab(targetId, {focus: false});
+    targetButton.focus?.();
+  }
+
   const apiContext = {
     getSandbox: () => current(),
     setFooterMessage,
@@ -738,6 +763,8 @@ const hbxWorkbench = (() => {
     resetForSandbox,
     onSandboxUpdate,
     routeWorkValue,
+    tabButtons,
+    handleTabKeydown,
     activeTab: () => active,
     listTabs: () => [...tabs.values()].map(e => ({id: e.id, kind: e.kind, port: e.port, path: e.path})),
     get sandboxId() { return sandboxId; },
@@ -833,7 +860,7 @@ async function loadPreviewTab(tab, {path} = {}) {
   renderPreviewState(tab, 'loading');
   try {
     const res = await api(`/api/sandboxes/${encodeURIComponent(sandbox.id)}/ports/${tab.port}/preview-ticket`, {path: tab.path}, {signal: controller.signal});
-    if (tab.disposed || tab.reqSeq !== seq || epoch !== app.authEpoch || identity(current()) !== targetIdentity) return;
+    if (tab.disposed || controller.signal.aborted || tab.reqSeq !== seq || epoch !== app.authEpoch || !isReady(current()) || !canAccess(current(), 'use') || identity(current()) !== targetIdentity) return;
     const url = safePreviewURL(res?.url);
     if (!url) throw problem('error.unreadable', {status: 502});
     tab.origin = typeof res.origin === 'string' ? res.origin : '';
@@ -845,7 +872,7 @@ async function loadPreviewTab(tab, {path} = {}) {
       text('preview-footer-message', tab.origin ? t('preview.footer', {origin: tab.origin}) : t('preview.footerPort', {port: tab.port}));
     }
   } catch (error) {
-    if (error?.aborted || tab.disposed || tab.reqSeq !== seq || epoch !== app.authEpoch) return;
+    if (error?.aborted || controller.signal.aborted || tab.disposed || tab.reqSeq !== seq || epoch !== app.authEpoch || !isReady(current()) || !canAccess(current(), 'use') || identity(current()) !== targetIdentity) return;
     if (error?.code === 'preview_not_configured') {
       app.previewEnabled = false;
       renderPreviewState(tab, 'notConfigured');
@@ -866,15 +893,16 @@ async function openPreviewNewWindow(tab) {
   const controller = new AbortController();
   tab.openWindowAbort = controller;
   const epoch = app.authEpoch;
+  const targetIdentity = identity(sandbox);
   try {
     const res = await api(`/api/sandboxes/${encodeURIComponent(sandbox.id)}/ports/${tab.port}/preview-ticket`, {path: tab.path}, {signal: controller.signal});
-    if (tab.disposed || epoch !== app.authEpoch) return;
+    if (tab.disposed || controller.signal.aborted || epoch !== app.authEpoch || !isReady(current()) || !canAccess(current(), 'use') || identity(current()) !== targetIdentity) return;
     const url = safePreviewURL(res?.url);
     if (!url) return;
     const opened = typeof window !== 'undefined' ? window.open?.(url, '_blank', 'noopener,noreferrer') : null;
     if (!opened) toast(t('preview.popupBlocked'));
   } catch (error) {
-    if (!error?.aborted && epoch === app.authEpoch) toast(errorText(error));
+    if (!error?.aborted && !controller.signal.aborted && epoch === app.authEpoch) toast(errorText(error));
   }
 }
 
@@ -963,12 +991,20 @@ hbxWorkbench.registerTabKind('preview', {
   onSandboxUpdate(tab, sandbox) {
     updatePreviewPortTag(tab, sandbox);
     if (!sandbox || !app.authorized || !canAccess(sandbox, 'use')) {
+      tab.reqSeq++;
       tab.abort?.abort();
+      tab.abort = null;
+      tab.openWindowAbort?.abort();
+      tab.openWindowAbort = null;
       if (tab.mode !== 'needUse') renderPreviewState(tab, 'needUse');
       return;
     }
     if (!isReady(sandbox)) {
+      tab.reqSeq++;
       tab.abort?.abort();
+      tab.abort = null;
+      tab.openWindowAbort?.abort();
+      tab.openWindowAbort = null;
       const want = lower(sandbox.observed) === 'stopped' ? 'stopped' : 'notReady';
       if (tab.mode !== want) renderPreviewState(tab, want);
       return;
@@ -2544,6 +2580,7 @@ $('detail-dialog').addEventListener('close', () => {
 $('terminal-empty-connect').addEventListener('click', connectTerminal);
 $('terminal-connect').addEventListener('click', connectTerminal); $('terminal-disconnect').addEventListener('click', () => void stopTerminal());
 $('center-tab-terminal')?.addEventListener('click', () => hbxWorkbench.activateTab('terminal', {focus: true}));
+$('center-tabs')?.addEventListener('keydown', hbxWorkbench.handleTabKeydown);
 $('center-tab-add')?.addEventListener('click', event => { event.stopPropagation?.(); setCenterMenuOpen(!app.centerMenuOpen); });
 $('center-tab-custom-form')?.addEventListener('submit', event => {
   event.preventDefault();
