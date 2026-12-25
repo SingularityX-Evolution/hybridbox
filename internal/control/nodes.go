@@ -1,6 +1,8 @@
 package control
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -350,22 +352,35 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 		appliedResults := map[string]bool{}
 		var quotaBatch reportQuotaBatch
 		if batcher, ok := s.tenant.(reportQuotaBatcher); ok {
-			quotaBatch = batcher.BeginReportQuota(s.projectOf(n.Project))
+			runningIDs := make([]string, 0, len(req.Results)+len(req.Observations))
+			for _, res := range req.Results {
+				if res.Runtime.State == "running" && res.Runtime.ID != "" {
+					runningIDs = append(runningIDs, res.Runtime.ID)
+				}
+			}
+			for _, obs := range req.Observations {
+				if obs.Runtime.State == "running" && obs.SandboxID != "" {
+					runningIDs = append(runningIDs, obs.SandboxID)
+				}
+			}
+			quotaBatch = batcher.BeginReportQuota(s.projectOf(n.Project), runningIDs)
 		}
 		var pendingStartupLoaded bool
 		pendingStartup := map[string]int64{}
 		activeStartupRevision := func(sandboxID string) (int64, error) {
 			if !pendingStartupLoaded {
-				ops, err := list[queuedOperation](tx, "operation")
-				if err != nil {
-					return 0, err
-				}
-				for _, op := range ops {
-					if op.NodeID == n.ID && !op.Deferred && (op.State == "pending" || op.State == "running") && (op.Action == "create" || op.Action == "start") {
-						if op.ExpectedRevision > pendingStartup[op.SandboxID] {
-							pendingStartup[op.SandboxID] = op.ExpectedRevision
-						}
+				candidates := map[string]struct{}{}
+				for _, obs := range req.Observations {
+					if obs.SandboxID != "" && (obs.Runtime.State == "absent" || obs.Runtime.State == "stopped") {
+						candidates[obs.SandboxID] = struct{}{}
 					}
+				}
+				if len(candidates) > 0 {
+					loaded, err := loadActiveStartupRevisions(tx, n.ID, candidates)
+					if err != nil {
+						return 0, err
+					}
+					pendingStartup = loaded
 				}
 				pendingStartupLoaded = true
 			}
@@ -523,11 +538,11 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 			if b.Observed == "deleted" {
 				continue
 			}
-			// Once stop/delete has been confirmed at this revision, a late
-			// running observation for the same revision must not regress state
+			// Once stop/delete has been confirmed at this revision, a late or
+			// uncertain observation for the same revision must not regress state
 			// or resurrect a released quota reservation.
-			if (b.Desired == "stopped" && b.Observed == "stopped" && obs.Runtime.State == "running") ||
-				(b.Desired == "deleted" && b.Observed == "absent" && obs.Runtime.State == "running") {
+			if (b.Desired == "stopped" && b.Observed == "stopped" && (obs.Runtime.State == "running" || obs.Runtime.State == "unknown")) ||
+				(b.Desired == "deleted" && b.Observed == "absent" && (obs.Runtime.State == "running" || obs.Runtime.State == "unknown")) {
 				continue
 			}
 			if obs.Runtime.Ready && b.FromSnapshotID != "" {
@@ -624,6 +639,74 @@ func validRuntime(v protocol.RuntimeState) bool {
 	default:
 		return false
 	}
+}
+
+// loadActiveStartupRevisions scans persisted operations only when an
+// observation reports absent/stopped for a desired-running sandbox, pre-filtering
+// raw JSON bytes by node, action, active state (pending/running/unknown, matching
+// command redispatch) and report sandbox IDs before unmarshalling.
+func loadActiveStartupRevisions(q querier, nodeID string, sandboxIDs map[string]struct{}) (map[string]int64, error) {
+	out := map[string]int64{}
+	if len(sandboxIDs) == 0 {
+		return out, nil
+	}
+	nodeNeedle, err := json.Marshal(nodeID)
+	if err != nil {
+		return nil, err
+	}
+	candidateNeedles := make([][]byte, 0, len(sandboxIDs))
+	for id := range sandboxIDs {
+		quoted, err := json.Marshal(id)
+		if err != nil {
+			return nil, err
+		}
+		candidateNeedles = append(candidateNeedles, quoted)
+	}
+	rows, err := q.Query("SELECT data FROM objects WHERE kind='operation'")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		if !bytes.Contains(raw, nodeNeedle) {
+			continue
+		}
+		if !bytes.Contains(raw, []byte(`"create"`)) && !bytes.Contains(raw, []byte(`"start"`)) {
+			continue
+		}
+		if !bytes.Contains(raw, []byte(`"pending"`)) && !bytes.Contains(raw, []byte(`"running"`)) && !bytes.Contains(raw, []byte(`"unknown"`)) {
+			continue
+		}
+		matchedSandbox := false
+		for _, needle := range candidateNeedles {
+			if bytes.Contains(raw, needle) {
+				matchedSandbox = true
+				break
+			}
+		}
+		if !matchedSandbox {
+			continue
+		}
+		var op queuedOperation
+		if err := json.Unmarshal(raw, &op); err != nil {
+			continue
+		}
+		if _, ok := sandboxIDs[op.SandboxID]; !ok {
+			continue
+		}
+		if op.NodeID == nodeID && !op.Deferred &&
+			(op.State == "pending" || op.State == "running" || op.State == "unknown") &&
+			(op.Action == "create" || op.Action == "start") {
+			if op.ExpectedRevision > out[op.SandboxID] {
+				out[op.SandboxID] = op.ExpectedRevision
+			}
+		}
+	}
+	return out, rows.Err()
 }
 func matchesDesired(b protocol.Sandbox, v protocol.RuntimeState) bool {
 	switch b.Desired {

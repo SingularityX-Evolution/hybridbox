@@ -365,16 +365,75 @@ function observedProjectQuotaFloor() {
     committed_disk_gib: running.reduce((n, s) => n + (s.resources?.disk_gib || 0), 0),
   };
 }
-function reconcileQuotaDimension(rawActive, rawReserved, floorVal) {
-  const hasRawActive = Number.isFinite(rawActive) && rawActive >= 0;
-  const hasRawReserved = Number.isFinite(rawReserved) && rawReserved > 0;
-  const hasFloor = Number.isFinite(floorVal) && floorVal > 0;
-  if (!hasRawActive && !hasRawReserved && !hasFloor) return {active: rawActive, reserved: rawReserved};
-  const baseActive = hasRawActive ? rawActive : 0;
-  const baseReserved = hasRawReserved ? rawReserved : 0;
-  if (!hasFloor || floorVal <= baseActive) return {active: baseActive, reserved: baseReserved};
-  const deficit = floorVal - baseActive;
-  return {active: floorVal, reserved: Math.max(0, baseReserved - deficit)};
+function reconcileProjectQuotaUsage(usage, floor) {
+  const src = usage && typeof usage === 'object' ? usage : {};
+  const hasRaw = key => Number.isFinite(src[key]) && src[key] >= 0;
+  const rawActive = {
+    boxes: hasRaw('active_sandboxes') ? src.active_sandboxes : undefined,
+    vcpu: hasRaw('active_vcpu') ? src.active_vcpu : undefined,
+    memory: hasRaw('active_memory_mib') ? src.active_memory_mib : undefined,
+    disk: quotaDiskUsage(src),
+  };
+  const rawReserved = {
+    boxes: Number.isFinite(src.reserved_sandboxes) && src.reserved_sandboxes > 0 ? src.reserved_sandboxes : 0,
+    vcpu: Number.isFinite(src.reserved_vcpu) && src.reserved_vcpu > 0 ? src.reserved_vcpu : 0,
+    memory: Number.isFinite(src.reserved_memory_mib) && src.reserved_memory_mib > 0 ? src.reserved_memory_mib : 0,
+  };
+  const floorVal = key => (floor && Number.isFinite(floor[key]) && floor[key] > 0 ? floor[key] : null);
+  const floorBoxes = floorVal('active_sandboxes');
+  const floorVcpu = floorVal('active_vcpu');
+  const floorMem = floorVal('active_memory_mib');
+  const floorDisk = floorVal('committed_disk_gib');
+
+  const activeBoxes = floorBoxes !== null ? Math.max(rawActive.boxes ?? 0, floorBoxes) : rawActive.boxes;
+  const activeVcpu = floorVcpu !== null ? Math.max(rawActive.vcpu ?? 0, floorVcpu) : rawActive.vcpu;
+  const activeMem = floorMem !== null ? Math.max(rawActive.memory ?? 0, floorMem) : rawActive.memory;
+  const activeDisk = floorDisk !== null ? Math.max(rawActive.disk ?? 0, floorDisk) : rawActive.disk;
+
+  const defBoxes = floorBoxes !== null ? Math.max(0, floorBoxes - (rawActive.boxes ?? 0)) : 0;
+  const defVcpu = floorVcpu !== null ? Math.max(0, floorVcpu - (rawActive.vcpu ?? 0)) : 0;
+  const defMem = floorMem !== null ? Math.max(0, floorMem - (rawActive.memory ?? 0)) : 0;
+
+  let reservedBoxes = rawReserved.boxes, reservedVcpu = rawReserved.vcpu, reservedMem = rawReserved.memory;
+  const hasBoxesReserved = Number.isFinite(src.reserved_sandboxes);
+  const hasVcpuReserved = Number.isFinite(src.reserved_vcpu);
+  const hasMemReserved = Number.isFinite(src.reserved_memory_mib);
+  const anyDeficit = defBoxes > 0 || defVcpu > 0 || defMem > 0;
+  const anyReserved = rawReserved.boxes > 0 || rawReserved.vcpu > 0 || rawReserved.memory > 0;
+  if (anyDeficit && anyReserved) {
+    // Only deduct from server-reported reserved counts when every present
+    // dimension remains mutually consistent (never producing splits such as
+    // 0 reserved machines with >0 reserved vCPU, or >0 machines with 0 vCPU).
+    const remBoxes = hasBoxesReserved ? rawReserved.boxes - defBoxes : null;
+    const remVcpu = hasVcpuReserved ? rawReserved.vcpu - defVcpu : null;
+    const remMem = hasMemReserved ? rawReserved.memory - defMem : null;
+    const nonNegative = (remBoxes === null || remBoxes >= 0) && (remVcpu === null || remVcpu >= 0) && (remMem === null || remMem >= 0);
+    let consistent = nonNegative;
+    if (consistent && remBoxes !== null) {
+      if (remBoxes === 0) {
+        consistent = (remVcpu === null || remVcpu === 0) && (remMem === null || remMem === 0);
+      } else {
+        consistent = (remVcpu === null || rawReserved.vcpu === 0 || remVcpu > 0) && (remMem === null || rawReserved.memory === 0 || remMem > 0);
+      }
+    } else if (consistent) {
+      const present = [
+        remVcpu !== null && rawReserved.vcpu > 0 ? remVcpu : null,
+        remMem !== null && rawReserved.memory > 0 ? remMem : null,
+      ].filter(v => v !== null);
+      consistent = present.length > 0 && (present.every(v => v === 0) || present.every(v => v > 0));
+    }
+    if (consistent) {
+      if (remBoxes !== null) reservedBoxes = remBoxes;
+      if (remVcpu !== null) reservedVcpu = remVcpu;
+      if (remMem !== null) reservedMem = remMem;
+    }
+  }
+  return {
+    boxes: {active: activeBoxes, reserved: reservedBoxes},
+    vcpu: {active: activeVcpu, reserved: reservedVcpu},
+    memory: {active: activeMem, reserved: reservedMem},
+    disk: {active: activeDisk, reserved: 0},
+  };
 }
 function renderMetrics() {
   const data = app.data; if (!data) return; $('totals').hidden = false;
@@ -387,24 +446,20 @@ function renderMetrics() {
   const projectQuota = app.quotas?.project;
   if (projectQuota && (projectQuota.quota || projectQuota.limits || projectQuota.usage)) {
     const usage = projectQuota.usage || {};
-    const boxesDim = reconcileQuotaDimension(usage.active_sandboxes, usage.reserved_sandboxes, floor?.active_sandboxes);
-    const activeBoxes = Number.isFinite(boxesDim.active) ? boxesDim.active : 0;
-    const reservedBoxes = Number.isFinite(boxesDim.reserved) && boxesDim.reserved > 0 ? boxesDim.reserved : 0;
+    const reconciled = reconcileProjectQuotaUsage(usage, floor);
+    const activeBoxes = Number.isFinite(reconciled.boxes.active) ? reconciled.boxes.active : 0;
+    const reservedBoxes = reconciled.boxes.reserved;
     const rawMaxBoxes = effectiveQuotaLimit(projectQuota, 'max_active_sandboxes');
     const maxBoxes = Number.isFinite(rawMaxBoxes) && rawMaxBoxes > 0 ? rawMaxBoxes : null;
-    const vcpuDim = reconcileQuotaDimension(usage.active_vcpu, usage.reserved_vcpu, floor?.active_vcpu);
-    const activeVcpu = Number.isFinite(vcpuDim.active) ? vcpuDim.active : 0;
-    const reservedVcpu = Number.isFinite(vcpuDim.reserved) && vcpuDim.reserved > 0 ? vcpuDim.reserved : 0;
+    const activeVcpu = Number.isFinite(reconciled.vcpu.active) ? reconciled.vcpu.active : 0;
+    const reservedVcpu = reconciled.vcpu.reserved;
     const rawMaxVcpu = effectiveQuotaLimit(projectQuota, 'max_active_vcpu');
     const maxVcpu = Number.isFinite(rawMaxVcpu) && rawMaxVcpu > 0 ? rawMaxVcpu : null;
-    const memDim = reconcileQuotaDimension(usage.active_memory_mib, usage.reserved_memory_mib, floor?.active_memory_mib);
-    const activeMem = Number.isFinite(memDim.active) ? memDim.active : 0;
-    const reservedMem = Number.isFinite(memDim.reserved) && memDim.reserved > 0 ? memDim.reserved : 0;
+    const activeMem = Number.isFinite(reconciled.memory.active) ? reconciled.memory.active : 0;
+    const reservedMem = reconciled.memory.reserved;
     const rawMaxMem = effectiveQuotaLimit(projectQuota, 'max_active_memory_mib');
     const maxMem = Number.isFinite(rawMaxMem) && rawMaxMem > 0 ? rawMaxMem : null;
-    const rawDiskUsed = quotaDiskUsage(usage);
-    const diskDim = reconcileQuotaDimension(rawDiskUsed, 0, floor?.committed_disk_gib);
-    const diskUsed = Number.isFinite(rawDiskUsed) ? diskDim.active : (floor ? floor.committed_disk_gib : rawDiskUsed);
+    const diskUsed = reconciled.disk.active;
     const rawMaxDisk = effectiveQuotaLimit(projectQuota, 'max_disk_gib');
     const maxDisk = Number.isFinite(rawMaxDisk) && rawMaxDisk > 0 ? rawMaxDisk : null;
     text('metric-running', activeBoxes);
@@ -1190,7 +1245,8 @@ async function refresh({allowReconcile = true, allowMembersLoad = true, reconcil
     renderMetrics(); renderSandboxes(); renderNodes(); renderOperations();
     if (app.selected && !current()) {
       const removed = app.selected; closeShares(); void stopTerminal(t('terminal.accessRevoked')); disposeTerminal();
-      app.fileRequest++; app.files.delete(removed); app.mounts.delete(removed);
+      cancelFileRequest(removed);
+      app.fileRequest++; app.files.delete(removed); app.mounts.delete(removed); app.fileSignature = null;
       $('file-list').replaceChildren(); $('file-breadcrumbs').replaceChildren(); closeFilePreview(); app.selected = null; $('detail-dialog').close();
     }
     renderDetail(); if ($('share-dialog').open) renderShareControls();
@@ -1546,7 +1602,7 @@ function cancelFileRequest(sandboxId) {
   }
   app.busy.delete(`files:${sandboxId}`);
   app.fileBusy.delete(sandboxId);
-  if (app.selected === sandboxId) $('file-list').setAttribute('aria-busy', 'false');
+  if (!app.selected || app.selected === sandboxId) $('file-list').setAttribute('aria-busy', 'false');
 }
 async function browse(path, action = 'list') {
   const sandbox = current(); if (!sandbox || !isReady(sandbox) || !app.authorized || app.busy.has(`files:${sandbox.id}`)) return;
@@ -1580,7 +1636,7 @@ async function browse(path, action = 'list') {
   finally {
     clearTimeout(timer);
     if (app.fileAbort.get(sandbox.id)?.request === request) app.fileAbort.delete(sandbox.id);
-    if (app.fileBusy.get(sandbox.id) === request) { app.busy.delete(`files:${sandbox.id}`); app.fileBusy.delete(sandbox.id); if (app.selected === sandbox.id) $('file-list').setAttribute('aria-busy', 'false'); }
+    if (app.fileBusy.get(sandbox.id) === request) { app.busy.delete(`files:${sandbox.id}`); app.fileBusy.delete(sandbox.id); if (!app.selected || app.selected === sandbox.id) $('file-list').setAttribute('aria-busy', 'false'); }
     if (app.selected === sandbox.id) renderDetail();
   }
 }
@@ -1683,6 +1739,7 @@ $('detail-dialog').addEventListener('close', () => {
   closeShares();
   if (app.terminal && (!closedId || app.terminal.sandbox === closedId)) void stopTerminal();
   if (closedId) { cancelFileRequest(closedId); app.fileRequest++; }
+  else $('file-list').setAttribute('aria-busy', 'false');
   syncRoute(); renderSandboxes();
   const row = leftWithoutFocus($('detail-dialog')) && [...document.querySelectorAll('#sandbox-rows [data-open]')].find(button => button.dataset.open === closedId); if (row) row.focus({preventScroll: true});
 });
@@ -2912,11 +2969,8 @@ function validMeteringPayload(data) {
 function extractQuotaRows(section, floor = null) {
   if (!section || typeof section !== 'object') return [];
   const usage = section.usage || {};
-  const dim = (active, reserved, key) => reconcileQuotaDimension(active, reserved, floor && Number.isFinite(floor[key]) ? floor[key] : null);
-  const boxes = dim(usage.active_sandboxes, usage.reserved_sandboxes, 'active_sandboxes');
-  const vcpu = dim(usage.active_vcpu, usage.reserved_vcpu, 'active_vcpu');
-  const memory = dim(usage.active_memory_mib, usage.reserved_memory_mib, 'active_memory_mib');
-  const disk = dim(quotaDiskUsage(usage), 0, 'committed_disk_gib');
+  const reconciled = reconcileProjectQuotaUsage(usage, floor);
+  const {boxes, vcpu, memory, disk} = reconciled;
   const specs = [
     {label: t('quota.sandboxes'), active: boxes.active, reserved: boxes.reserved, max: effectiveQuotaLimit(section, 'max_active_sandboxes'), format: v => t('quota.machines', {n: Number(formatNumber(v, 0))})},
     {label: 'vCPU', active: vcpu.active, reserved: vcpu.reserved, max: effectiveQuotaLimit(section, 'max_active_vcpu'), format: v => `${formatNumber(v, 1)} vCPU`},

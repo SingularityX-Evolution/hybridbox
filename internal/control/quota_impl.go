@@ -4,8 +4,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
@@ -267,14 +269,27 @@ func canReconcileRunningQuota(b protocol.Sandbox, revokedNodes map[string]bool) 
 type reportQuotaCache struct {
 	d            *tenantDirectory
 	projectID    string
+	sandboxIDs   []string
+	prefetched   map[string]struct{}
 	loaded       bool
 	active       bool
 	orgID        string
 	reservations map[string]quotaReservationSnapshot
 }
 
-func (d *tenantDirectory) BeginReportQuota(projectID string) reportQuotaBatch {
-	return &reportQuotaCache{d: d, projectID: projectID}
+func (d *tenantDirectory) BeginReportQuota(projectID string, sandboxIDs []string) reportQuotaBatch {
+	prefetched := make(map[string]struct{}, len(sandboxIDs))
+	unique := make([]string, 0, len(sandboxIDs))
+	for _, id := range sandboxIDs {
+		if id == "" {
+			continue
+		}
+		if _, ok := prefetched[id]; !ok {
+			prefetched[id] = struct{}{}
+			unique = append(unique, id)
+		}
+	}
+	return &reportQuotaCache{d: d, projectID: projectID, sandboxIDs: unique, prefetched: prefetched}
 }
 
 func (c *reportQuotaCache) load(tx *storeTx) error {
@@ -291,24 +306,56 @@ func (c *reportQuotaCache) load(tx *storeTx) error {
 		return err
 	}
 	c.active = true
-	if c.d.quotaQueryHook != nil {
-		c.d.quotaQueryHook()
+	c.reservations = make(map[string]quotaReservationSnapshot, len(c.sandboxIDs))
+	if len(c.sandboxIDs) == 0 {
+		return nil
 	}
-	rows, err := tx.Query("SELECT sandbox_id,org_id,project_id,owner_subject,state,vcpu,memory_mib,disk_gib FROM quota_reservations WHERE project_id=$1", c.projectID)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	c.reservations = map[string]quotaReservationSnapshot{}
-	for rows.Next() {
-		var id string
-		var snap quotaReservationSnapshot
-		if err := rows.Scan(&id, &snap.orgID, &snap.projectID, &snap.owner, &snap.state, &snap.vcpu, &snap.memoryMiB, &snap.diskGiB); err != nil {
+	// Query only the sandboxes present in this report by primary key so large
+	// historical released rows in the project are never scanned.
+	const chunkSize = 250
+	for start := 0; start < len(c.sandboxIDs); start += chunkSize {
+		end := start + chunkSize
+		if end > len(c.sandboxIDs) {
+			end = len(c.sandboxIDs)
+		}
+		chunk := c.sandboxIDs[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			placeholders[i] = fmt.Sprintf("$%d", i+1)
+			args[i] = id
+		}
+		if c.d.quotaQueryHook != nil {
+			c.d.quotaQueryHook()
+		}
+		rows, err := tx.Query(
+			"SELECT sandbox_id,org_id,project_id,owner_subject,state,vcpu,memory_mib,disk_gib FROM quota_reservations WHERE sandbox_id IN ("+strings.Join(placeholders, ",")+")",
+			args...,
+		)
+		if err != nil {
 			return err
 		}
-		c.reservations[id] = snap
+		scanned := 0
+		for rows.Next() {
+			var id string
+			var snap quotaReservationSnapshot
+			if err := rows.Scan(&id, &snap.orgID, &snap.projectID, &snap.owner, &snap.state, &snap.vcpu, &snap.memoryMiB, &snap.diskGiB); err != nil {
+				rows.Close()
+				return err
+			}
+			c.reservations[id] = snap
+			scanned++
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		if c.d.quotaRowsHook != nil {
+			c.d.quotaRowsHook(scanned)
+		}
 	}
-	return rows.Err()
+	return nil
 }
 
 func (c *reportQuotaCache) MarkReleased(sandboxID string) {
@@ -326,6 +373,9 @@ func (c *reportQuotaCache) EnsureActiveQuota(tx *storeTx, b protocol.Sandbox) er
 		return nil
 	}
 	if c.d.s.projectOf(b.Project) != c.projectID {
+		return c.d.EnsureActiveQuota(tx, b)
+	}
+	if _, ok := c.prefetched[b.ID]; !ok {
 		return c.d.EnsureActiveQuota(tx, b)
 	}
 	if !c.loaded {

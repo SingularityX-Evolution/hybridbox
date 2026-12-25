@@ -47,8 +47,10 @@ type tenantDirectory struct {
 	s *Server
 	// The frozen factory cannot return an error. Never serve a partial seed.
 	startErr error
-	// Optional test hook counting SQL queries issued by batched heartbeat quota checks.
+	// Optional test hooks counting SQL queries and loaded reservation rows
+	// issued by batched heartbeat quota checks.
 	quotaQueryHook func()
+	quotaRowsHook  func(int)
 }
 
 func tenantDenied() error  { return fail(403, "forbidden", "project membership required") }

@@ -375,14 +375,25 @@ func TestTenantTransientAbsentPreservesPendingReservationAgainstDoubleSpend(t *t
 		t.Fatalf("expected 1 reserved 2 vCPU right after create, got %+v", u)
 	}
 
-	// A transient absent observation while create is still pending must keep
-	// the reservation intact instead of freeing quota early.
-	send(protocol.Report{Observations: []protocol.Observation{{
-		SandboxID: opA.SandboxID, Generation: 1, Revision: opA.ExpectedRevision,
+	// Report #1: create transitions to unknown with absent runtime (must retain reservation).
+	send(protocol.Report{Results: []protocol.OperationResult{{
+		OperationID: opA.ID, State: "unknown",
 		Runtime: protocol.RuntimeState{ID: opA.SandboxID, State: "absent"},
 	}}})
 	if u := view(f.alice, "poc", "org"); u.ReservedSandboxes != 1 || u.ReservedVCPU != 2 || u.ActiveSandboxes != 0 {
-		t.Fatalf("transient absent released pending reservation prematurely: %+v", u)
+		t.Fatalf("unknown result released pending reservation prematurely: %+v", u)
+	}
+
+	// Report #2 & #3: standalone absent and stopped observations at the same
+	// generation/revision while opA is unknown must keep the reservation intact.
+	for _, obsState := range []string{"absent", "stopped"} {
+		send(protocol.Report{Observations: []protocol.Observation{{
+			SandboxID: opA.SandboxID, Generation: 1, Revision: opA.ExpectedRevision,
+			Runtime: protocol.RuntimeState{ID: opA.SandboxID, State: obsState},
+		}}})
+		if u := view(f.alice, "poc", "org"); u.ReservedSandboxes != 1 || u.ReservedVCPU != 2 || u.ActiveSandboxes != 0 {
+			t.Fatalf("transient %s observation during unknown startup released pending reservation: %+v", obsState, u)
+		}
 	}
 
 	// Both same-user create in the same project and cross-project create in the
@@ -523,18 +534,23 @@ func TestTenantStoppedSameRevisionLateRunningObservationDoesNotResurrectQuota(t 
 		t.Fatalf("expected released quota after stop result, got %+v", u)
 	}
 
-	// Report #2 delivers a late running observation for the same generation,
-	// revision R, and boot_id. It must not regress observed or resurrect quota.
+	// Report #2 delivers an intervening unknown observation at revision R, and
+	// Report #3 delivers a late running observation for the same generation,
+	// revision R, and boot_id. Neither may regress observed or resurrect quota.
+	send(protocol.Report{Observations: []protocol.Observation{{
+		SandboxID: op.SandboxID, Generation: 1, Revision: stopOp.ExpectedRevision,
+		Runtime: protocol.RuntimeState{ID: op.SandboxID, State: "unknown"},
+	}}})
 	send(protocol.Report{Observations: []protocol.Observation{{
 		SandboxID: op.SandboxID, Generation: 1, Revision: stopOp.ExpectedRevision,
 		Runtime: protocol.RuntimeState{ID: op.SandboxID, State: "running", BootID: "boot-stop", Ready: true},
 	}}})
 	if u := view(); u != (protocol.QuotaUsage{}) {
-		t.Fatalf("late running observation resurrected quota: %+v", u)
+		t.Fatalf("late running observation after unknown resurrected quota: %+v", u)
 	}
 	stored, err := get[protocol.Sandbox](f.s.store.db, "sandbox", op.SandboxID)
 	if err != nil || stored.Observed != "stopped" || stored.Desired != "stopped" {
-		t.Fatalf("expected sandbox to remain stopped, got %+v err=%v", stored, err)
+		t.Fatalf("expected sandbox to remain stopped after unknown+late running, got %+v err=%v", stored, err)
 	}
 
 	// Also verify startup seeding ignores a non-root sandbox with missing
@@ -550,6 +566,14 @@ func TestTenantStoppedSameRevisionLateRunningObservationDoesNotResurrectQuota(t 
 		t.Fatalf("restart resurrected quota for stopped/desired-stopped sandbox: %+v", u)
 	}
 	tenantCount(t, f, "SELECT COUNT(*) FROM quota_reservations WHERE sandbox_id=$1", 0, ghost.ID)
+
+	// Because observed remained stopped, a subsequent start at revision R succeeds.
+	startOp := tenantJSON[protocol.Operation](t, tenantCall(t, f, f.alice, team.ID, "POST", "/v1/sandboxes/"+op.SandboxID+"/actions", protocol.ActionRequest{
+		Action: "start", ExpectedRevision: stopOp.ExpectedRevision,
+	}, 202))
+	if startOp.ExpectedRevision != stopOp.ExpectedRevision+1 {
+		t.Fatalf("unexpected restart revision: %+v", startOp)
+	}
 }
 
 func TestTenantHeartbeatQuotaBatchQueryCount(t *testing.T) {
@@ -557,9 +581,19 @@ func TestTenantHeartbeatQuotaBatchQueryCount(t *testing.T) {
 	n, device := f.readyNode()
 
 	const count = 100
+	const historicalReleased = 250
 	var obs []protocol.Observation
 	now := f.s.now()
 	if err := f.s.tx(func(tx *storeTx) error {
+		for i := range historicalReleased {
+			oldID := fmt.Sprintf("sbx-hist-%04d", i)
+			if _, err := tx.Exec(
+				"INSERT INTO quota_reservations(sandbox_id,org_id,project_id,owner_subject,state,vcpu,memory_mib,disk_gib,updated_at) VALUES($1,'poc','poc','alice','released',2,2048,4,$2)",
+				oldID, now.UnixMilli(),
+			); err != nil {
+				return err
+			}
+		}
 		for i := range count {
 			b := spec(n.ID, fmt.Sprintf("hb-%d", i))
 			b.ID = fmt.Sprintf("sbx-hb-%03d", i)
@@ -588,13 +622,26 @@ func TestTenantHeartbeatQuotaBatchQueryCount(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected *tenantDirectory, got %T", f.s.tenant)
 	}
-	queries := 0
+	queries, rowsLoaded := 0, 0
 	dir.quotaQueryHook = func() { queries++ }
-	defer func() { dir.quotaQueryHook = nil }()
+	dir.quotaRowsHook = func(n int) { rowsLoaded += n }
+	defer func() {
+		dir.quotaQueryHook = nil
+		dir.quotaRowsHook = nil
+	}()
 
-	status, body := f.request(device, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Observations: obs})
+	// A 1-sandbox report must fetch only that 1 row, ignoring all 250 historical released rows.
+	status, body := f.request(device, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Observations: obs[:1]})
 	decode[map[string]bool](t, status, body, 200)
-	if queries != 2 {
-		t.Fatalf("expected exactly 2 batched quota SQL queries for %d running sandboxes, got %d", count, queries)
+	if queries != 2 || rowsLoaded != 1 {
+		t.Fatalf("expected 2 queries and 1 row for 1-sandbox report (with %d historical rows), got queries=%d rows=%d", historicalReleased, queries, rowsLoaded)
+	}
+
+	// A 100-sandbox report must fetch only those 100 rows in 2 total quota queries.
+	queries, rowsLoaded = 0, 0
+	status, body = f.request(device, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Observations: obs})
+	decode[map[string]bool](t, status, body, 200)
+	if queries != 2 || rowsLoaded != count {
+		t.Fatalf("expected 2 queries and %d rows for %d-sandbox report, got queries=%d rows=%d", count, count, queries, rowsLoaded)
 	}
 }

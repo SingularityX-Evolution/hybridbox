@@ -45,7 +45,7 @@ function load(overrides = {}) {
   vm.runInContext(fs.readFileSync(__dirname + '/i18n.js', 'utf8'), context);
   vm.runInContext(fs.readFileSync(__dirname + '/work.js', 'utf8'), context);
   vm.runInContext(source + '\nglobalThis.testing={openCreate,openNodePair,retryNodePair,nodePair,nodePairCommand,activeNodePairCommand,parseSupportedTargets,selectNodePlatform,sessionPlatformLabel,nodeDisplayState,nodeOnline,nodeRuntimeReady,nodeAccessReady,usableNode,setNodePairSession,renderNodePair,renderNodePending,approveNodePair,cancelNodePair,closeNodePair,pollNodePair,app,sendInput,connectTerminal,disposeTerminal,stopTerminal,encodeBytes,decodeBytes,bytes,canWrite,isOwner,canManageLimits,quotaLabel,renderMetrics,renderAdminControls,openLimits,saveLimits,showSSO,safeAvatarURL,formatIdentityName,discoverLogin,clearPrivateState,renderSandboxes,filteredSandboxes,routeFromSearch,loginLocation,redirectToLogin,refresh,clampTerminalRatio,setTerminalRatio,setTerminalOpen,fitTerminal,resizeTerminalByKey,closeFilePreview,filteredFileEntries,parentDirectory,renderFiles,renderDetail,browse,changeTab,node:document.getElementById,setAPI:fn=>{api=fn;}};', context);
-  vm.runInContext('Object.assign(testing, {renderNodes:(...args)=>renderNodes(...args),renderOperations:(...args)=>renderOperations(...args),checkMounts:(...args)=>checkMounts(...args),openShares:(...args)=>openShares(...args),closeShares:(...args)=>closeShares(...args),saveShare:(...args)=>saveShare(...args),revokeShare:(...args)=>revokeShare(...args),canAccess:(...args)=>canAccess(...args),lifecycle:(...args)=>lifecycle(...args),applySession:(...args)=>applySession(...args),switchWorkspace:(...args)=>switchWorkspace(...args),setWorkspaceMenuOpen:(...args)=>setWorkspaceMenuOpen(...args),openTeamDialog:(...args)=>openTeamDialog(...args),submitTeamCreate:(...args)=>submitTeamCreate(...args),slugifyWorkspaceName:(...args)=>slugifyWorkspaceName(...args),validWorkspaceSlug:(...args)=>validWorkspaceSlug(...args),changeView:(...args)=>changeView(...args),loadMembersView:(...args)=>loadMembersView(...args),loadMembersList:(...args)=>loadMembersList(...args),loadInvitesList:(...args)=>loadInvitesList(...args),updateMemberRole:(...args)=>updateMemberRole(...args),removeMember:(...args)=>removeMember(...args),createInvite:(...args)=>createInvite(...args),revokeInvite:(...args)=>revokeInvite(...args),clearLatestInvite:(...args)=>clearLatestInvite(...args),inviteFromSearch:(...args)=>inviteFromSearch(...args),hasInviteSearchParam:(...args)=>hasInviteSearchParam(...args),openInviteAccept:(...args)=>openInviteAccept(...args),acceptInvite:(...args)=>acceptInvite(...args),dismissInviteAccept:(...args)=>dismissInviteAccept(...args),refreshWorkspaceTelemetry:(...args)=>refreshWorkspaceTelemetry(...args),extractQuotaRows:(...args)=>extractQuotaRows(...args),extractMeteringSummary:(...args)=>extractMeteringSummary(...args),reconcileSessionFromServer:(...args)=>reconcileSessionFromServer(...args),isProjectScopedAPI:(...args)=>isProjectScopedAPI(...args),api:(...args)=>api(...args),clampListWidth:(...args)=>clampListWidth(...args),applyListWidth:(...args)=>applyListWidth(...args),setListWidth:(...args)=>setListWidth(...args),setListCollapsed:(...args)=>setListCollapsed(...args),toggleListCollapsed:(...args)=>toggleListCollapsed(...args),resizeListByKey:(...args)=>resizeListByKey(...args),initListLayout:(...args)=>initListLayout(...args),cancelFileRequest:(...args)=>cancelFileRequest(...args),observedProjectQuotaFloor:(...args)=>observedProjectQuotaFloor(...args),reconcileQuotaDimension:(...args)=>reconcileQuotaDimension(...args),renderControlPlaneQuotas:(...args)=>renderControlPlaneQuotas(...args),renderMembersTelemetry:(...args)=>renderMembersTelemetry(...args),renderInvites:(...args)=>renderInvites(...args),terminalScreenReaderEnabled:(...args)=>terminalScreenReaderEnabled(...args),setTerminalScreenReader:(...args)=>setTerminalScreenReader(...args),setupTerminal:(...args)=>setupTerminal(...args),select:(...args)=>select(...args),membersState,invitesState,pendingInvite});', context);
+  vm.runInContext('Object.assign(testing, {renderNodes:(...args)=>renderNodes(...args),renderOperations:(...args)=>renderOperations(...args),checkMounts:(...args)=>checkMounts(...args),openShares:(...args)=>openShares(...args),closeShares:(...args)=>closeShares(...args),saveShare:(...args)=>saveShare(...args),revokeShare:(...args)=>revokeShare(...args),canAccess:(...args)=>canAccess(...args),lifecycle:(...args)=>lifecycle(...args),applySession:(...args)=>applySession(...args),switchWorkspace:(...args)=>switchWorkspace(...args),setWorkspaceMenuOpen:(...args)=>setWorkspaceMenuOpen(...args),openTeamDialog:(...args)=>openTeamDialog(...args),submitTeamCreate:(...args)=>submitTeamCreate(...args),slugifyWorkspaceName:(...args)=>slugifyWorkspaceName(...args),validWorkspaceSlug:(...args)=>validWorkspaceSlug(...args),changeView:(...args)=>changeView(...args),loadMembersView:(...args)=>loadMembersView(...args),loadMembersList:(...args)=>loadMembersList(...args),loadInvitesList:(...args)=>loadInvitesList(...args),updateMemberRole:(...args)=>updateMemberRole(...args),removeMember:(...args)=>removeMember(...args),createInvite:(...args)=>createInvite(...args),revokeInvite:(...args)=>revokeInvite(...args),clearLatestInvite:(...args)=>clearLatestInvite(...args),inviteFromSearch:(...args)=>inviteFromSearch(...args),hasInviteSearchParam:(...args)=>hasInviteSearchParam(...args),openInviteAccept:(...args)=>openInviteAccept(...args),acceptInvite:(...args)=>acceptInvite(...args),dismissInviteAccept:(...args)=>dismissInviteAccept(...args),refreshWorkspaceTelemetry:(...args)=>refreshWorkspaceTelemetry(...args),extractQuotaRows:(...args)=>extractQuotaRows(...args),extractMeteringSummary:(...args)=>extractMeteringSummary(...args),reconcileSessionFromServer:(...args)=>reconcileSessionFromServer(...args),isProjectScopedAPI:(...args)=>isProjectScopedAPI(...args),api:(...args)=>api(...args),clampListWidth:(...args)=>clampListWidth(...args),applyListWidth:(...args)=>applyListWidth(...args),setListWidth:(...args)=>setListWidth(...args),setListCollapsed:(...args)=>setListCollapsed(...args),toggleListCollapsed:(...args)=>toggleListCollapsed(...args),resizeListByKey:(...args)=>resizeListByKey(...args),initListLayout:(...args)=>initListLayout(...args),cancelFileRequest:(...args)=>cancelFileRequest(...args),observedProjectQuotaFloor:(...args)=>observedProjectQuotaFloor(...args),reconcileProjectQuotaUsage:(...args)=>reconcileProjectQuotaUsage(...args),renderControlPlaneQuotas:(...args)=>renderControlPlaneQuotas(...args),renderMembersTelemetry:(...args)=>renderMembersTelemetry(...args),renderInvites:(...args)=>renderInvites(...args),terminalScreenReaderEnabled:(...args)=>terminalScreenReaderEnabled(...args),setTerminalScreenReader:(...args)=>setTerminalScreenReader(...args),setupTerminal:(...args)=>setupTerminal(...args),select:(...args)=>select(...args),membersState,invitesState,pendingInvite});', context);
   return Object.assign(context.testing, {document, stored});
 }
 function terminal() { return {id: 'test-session', closed: false, ready: true, pendingBytes: 0, sending: Promise.resolve(), abort: new AbortController(), term: {options: {}}, observer: {disconnect() {}}}; }
@@ -3183,6 +3183,44 @@ test('queued detail-dialog close event after synchronous reopen does not cancel 
   assert.equal(ui.app.files.get('file-vm-2')?.path, '/workspace');
 });
 
+test('removing selected sandbox from /api/state aborts pending initial file read and clears aria-busy', async () => {
+  const ui = fileUI();
+  assert.equal(ui.app.files.has('file-vm'), false);
+  let aborted = false;
+  let settle;
+  ui.setAPI((path, body, options) => {
+    if (path === '/api/state') {
+      return Promise.resolve({project: 'poc', nodes: ui.app.data.nodes, sandboxes: [], operations: [], storage: []});
+    }
+    return new Promise((resolve, reject) => {
+      settle = () => resolve(ui.record);
+      options?.signal?.addEventListener?.('abort', () => {
+        aborted = true;
+        const err = new Error('aborted'); err.aborted = true; reject(err);
+      });
+    });
+  });
+  const pending = ui.browse('/workspace');
+  assert.equal(ui.app.busy.has('files:file-vm'), true);
+  assert.equal(ui.app.fileAbort.has('file-vm'), true);
+  assert.equal(ui.node('file-list').getAttribute('aria-busy'), 'true');
+
+  await ui.refresh();
+  ui.node('detail-dialog').events.get('close')();
+  assert.equal(ui.app.selected, null);
+  assert.equal(ui.node('detail-dialog').open, false);
+  assert.equal(aborted, true);
+  assert.equal(ui.app.fileAbort.size, 0);
+  assert.equal(ui.app.fileBusy.size, 0);
+  assert.equal(ui.app.busy.has('files:file-vm'), false);
+  assert.equal(ui.node('file-list').getAttribute('aria-busy'), 'false');
+
+  settle();
+  await pending;
+  assert.equal(ui.app.files.has('file-vm'), false);
+  assert.equal(ui.node('file-list').getAttribute('aria-busy'), 'false');
+});
+
 test('observed quota floor excludes revoked sandboxes and never double-counts reserved plus active', () => {
   const ui = load();
   ui.app.authorized = true; ui.app.connected = true; ui.app.authMode = 'sso';
@@ -3225,6 +3263,37 @@ test('observed quota floor excludes revoked sandboxes and never double-counts re
   assert.equal(ui.node('metric-running').textContent, '1');
   assert.equal(ui.node('metric-cpu').textContent, '2 / 4 vCPU');
   assert.doesNotMatch(ui.node('metric-limit').textContent, /预留/);
+
+  // Team stale snapshot with a DIFFERENT sized reservation (1 machine / 8 vCPU / 8 GiB)
+  // while another 2 vCPU / 2 GiB sandbox is visibly running must NOT deduct per-dimension
+  // into an impossible "0 reserved machines, 6 reserved vCPU" split.
+  ui.app.quotas = {
+    project: {
+      project_id: 'hybridbox',
+      quota: {max_active_sandboxes: 4, max_active_vcpu: 16, max_active_memory_mib: 16384, max_disk_gib: 64},
+      usage: {active_sandboxes: 0, reserved_sandboxes: 1, active_vcpu: 0, reserved_vcpu: 8, active_memory_mib: 0, reserved_memory_mib: 8192, committed_disk_gib: 16},
+    },
+  };
+  const teamRows = ui.extractQuotaRows(ui.app.quotas.project, floor);
+  assert.equal(teamRows[0].active, 1);
+  assert.equal(teamRows[0].reserved, 1);
+  assert.equal(teamRows[0].used, 2);
+  assert.equal(teamRows[1].active, 2);
+  assert.equal(teamRows[1].reserved, 8);
+  assert.equal(teamRows[1].used, 10);
+  assert.equal(teamRows[2].active, 2048);
+  assert.equal(teamRows[2].reserved, 8192);
+  assert.equal(teamRows[2].used, 10240);
+
+  // Reverse mismatch (reserved=2 machines / 4 vCPU, running floor=1 machine / 4 vCPU)
+  // must also avoid an impossible "1 reserved machine, 0 reserved vCPU" split.
+  const reverseRows = ui.extractQuotaRows({
+    quota: {max_active_sandboxes: 4, max_active_vcpu: 16, max_active_memory_mib: 16384},
+    usage: {active_sandboxes: 0, reserved_sandboxes: 2, active_vcpu: 0, reserved_vcpu: 4, active_memory_mib: 0, reserved_memory_mib: 4096},
+  }, {active_sandboxes: 1, active_vcpu: 4, active_memory_mib: 4096, committed_disk_gib: 8});
+  assert.equal(reverseRows[0].reserved, 2);
+  assert.equal(reverseRows[1].reserved, 4);
+  assert.equal(reverseRows[2].reserved, 4096);
 });
 
 test('expanding list after narrowing viewport while collapsed re-clamps width and restores preferred width on widen', () => {

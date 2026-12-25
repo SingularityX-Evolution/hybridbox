@@ -218,7 +218,7 @@ type reportQuotaBatch interface {
 }
 
 type reportQuotaBatcher interface {
-	BeginReportQuota(projectID string) reportQuotaBatch
+	BeginReportQuota(projectID string, sandboxIDs []string) reportQuotaBatch
 }
 
 func (s *Server) recordRuntime(tx *storeTx, b protocol.Sandbox, open bool, now time.Time) error {
