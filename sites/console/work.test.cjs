@@ -250,3 +250,25 @@ test('command palette exposes sidecar collapse/expand commands and auto-expands 
   assert.equal(ui.app.sidecarCollapsed, false);
   assert.equal(ui.app.tab, 'files');
 });
+
+test('command palette exposes port preview commands for discovered listening ports and opens preview tabs', () => {
+  const web = box('web', {access: {view: true, use: true}, listening_ports: [{port: 3000, address: '127.0.0.1', process: 'node'}, {port: 5173, address: '0.0.0.0', process: 'vite'}, {port: 9222, address: '127.0.0.1', process: 'chrome'}]});
+  const ui = ready(load(), {sandboxes: [web]});
+  ui.app.selected = 'web';
+  ui.node('detail-dialog').open = true;
+  const cmds = ui.work.commands();
+  assert.ok(cmds.some(c => c.id === 'ports:web'));
+  assert.ok(cmds.some(c => c.id === 'preview:web:3000' && /3000.*node/.test(String(c.label))));
+  assert.ok(cmds.some(c => c.id === 'preview:web:5173' && /5173.*vite/.test(String(c.label))));
+  assert.ok(!cmds.some(c => c.id === 'preview:web:9222'), 'CDP port 9222 must not appear in palette');
+  assert.ok(ui.work.search(cmds, '3000').some(c => c.id === 'preview:web:3000'));
+});
+
+test('R1 P2-1: Escape does not close detail dialog while center port menu is open', () => {
+  const ui = ready(load(), {sandboxes: [box('web')]});
+  ui.app.selected = 'web';
+  ui.node('detail-dialog').open = true;
+  ui.app.centerMenuOpen = true;
+  ui.work.onKey({key: 'Escape', target: ui.document.body, preventDefault() {}});
+  assert.equal(ui.node('detail-dialog').open, true);
+});

@@ -28,6 +28,15 @@ func (v *session) payload(view sessionView) map[string]any {
 	return map[string]any{"csrf": v.csrf, "expires_at": v.expires, "user": user, "workspaces": view.Workspaces, "can_create_team": view.CanCreateTeam}
 }
 
+func (s *Server) sessionPayload(v *session, view sessionView) map[string]any {
+	payload := v.payload(view)
+	payload["preview_enabled"] = s.cfg.PreviewBaseDomain != ""
+	if s.cfg.PreviewBaseDomain != "" {
+		payload["preview_base_domain"] = s.cfg.PreviewBaseDomain
+	}
+	return payload
+}
+
 // The browser may assert its expected workspace, never select it by header.
 func checkProjectHeader(w http.ResponseWriter, r *http.Request, project string) bool {
 	switch r.Method + " " + r.URL.Path {
@@ -90,12 +99,33 @@ func (s *Server) bindSession(v *session, previous *Identity, next sessionView) e
 		v.fileCancel()
 		v.fileCancel = nil
 	}
+	for k, tk := range s.previewTickets {
+		if tk.sessionID == v.id {
+			delete(s.previewTickets, k)
+		}
+	}
+	for k := range v.previewSessions {
+		delete(s.previewSessions, k)
+	}
+	v.previewSessions = nil
+	previewPools := v.previewPools
+	v.previewPools = nil
+	previewWS := v.previewWS
+	v.previewWS = nil
 	s.mu.Unlock()
 	for _, cancel := range terminals {
 		cancel()
 	}
 	for _, peer := range peers {
 		peer.close()
+	}
+	for _, ws := range previewWS {
+		for _, c := range ws.conns {
+			_ = c.Close()
+		}
+	}
+	for _, pool := range previewPools {
+		pool.close()
 	}
 	return nil
 }

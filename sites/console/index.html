@@ -38,6 +38,8 @@
     <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 11 7-11 7V5Z"/></symbol>
     <symbol id="i-stop" viewBox="0 0 24 24"><path d="M6.5 6.5h11v11h-11Z"/></symbol>
     <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H6.5a1.5 1.5 0 0 0-1.5 1.5v15A1.5 1.5 0 0 0 6.5 21h11a1.5 1.5 0 0 0 1.5-1.5V8l-5-5ZM14 3v5h5"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a13.5 13.5 0 0 1 0 18M12 3a13.5 13.5 0 0 0 0 18"/></symbol>
+    <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M10 14 20 4M18 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5"/></symbol>
     <symbol id="s-running" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6.5" fill="currentColor"/></symbol>
     <symbol id="s-stopped" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6"/></symbol>
     <symbol id="s-busy" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6.5"/><path d="M12 5.500a6.5 6.5 0 0 1 0 13Z" fill="currentColor"/></symbol>
@@ -160,14 +162,37 @@
       <div id="sandbox-reason" class="notice" hidden></div>
       <div id="detail-progress" class="detail-progress" hidden></div>
       <div id="workspace-split" class="workspace-split">
-        <section id="terminal-pane" class="terminal-pane" data-i18n-label="terminal.title" aria-label="终端">
-          <div class="terminal-bar"><span id="terminal-status" role="status" data-i18n="terminal.off">未连接</span><div class="terminal-tools"><button id="terminal-disconnect" class="text-button" type="button" data-i18n="terminal.disconnect" hidden>断开</button><button id="terminal-connect" class="text-button" type="button" data-i18n="terminal.connect" disabled>连接</button></div></div>
-          <div class="terminal-stage"><div id="terminal-host" hidden></div><div id="terminal-empty" class="empty"><button id="terminal-empty-connect" class="button primary" type="button"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg><span data-i18n="terminal.connectLong">连接终端</span></button><p id="terminal-hint"></p></div></div>
-          <p class="terminal-foot"><span id="terminal-message" role="status"></span><span id="terminal-exit-hint" class="exit-hint"><span data-i18n="keys.leave">离开终端</span> <kbd>Ctrl Shift Enter</kbd></span></p>
+        <section id="center-stage" class="center-stage terminal-pane" data-i18n-label="workbench.label" aria-label="工作区">
+          <div class="center-bar terminal-bar">
+            <div id="center-tabs" class="center-tabs" role="tablist" data-i18n-label="workbench.tabs" aria-label="工作区标签页">
+              <button id="center-tab-terminal" class="center-tab" type="button" role="tab" aria-selected="true" aria-controls="terminal-pane" data-work-tab="terminal"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg><span data-i18n="terminal.title">终端</span></button>
+            </div>
+            <div id="center-tab-add-wrap" class="center-tab-add-wrap">
+              <button id="center-tab-add" class="icon-button center-tab-add" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="center-tab-menu" data-i18n-label="preview.addTab" aria-label="新建预览标签页" data-i18n-title="preview.addTab" title="新建预览标签页"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></button>
+              <div id="center-tab-menu" class="menu center-tab-menu" role="menu" data-i18n-label="preview.menu" aria-label="打开端口预览" hidden>
+                <p class="menu-note" data-i18n="preview.discovered">自动发现的端口</p>
+                <div id="center-tab-menu-ports"></div>
+                <form id="center-tab-custom-form" class="menu-foot center-tab-custom">
+                  <label class="sr-only" for="center-tab-custom-port" data-i18n="preview.customPort">自定义端口</label>
+                  <input id="center-tab-custom-port" type="number" inputmode="numeric" min="1" max="65535" step="1" data-i18n-placeholder="preview.portPlaceholder" placeholder="端口，如 3000">
+                  <button id="center-tab-custom-open" class="button primary" type="submit" data-i18n="preview.open">打开</button>
+                </form>
+                <p id="center-tab-menu-error" class="field-error" role="alert" hidden></p>
+              </div>
+            </div>
+            <div id="terminal-bar-tools" class="terminal-tools"><span id="terminal-status" class="terminal-status-pill" role="status" data-i18n="terminal.off">未连接</span><button id="terminal-disconnect" class="text-button" type="button" data-i18n="terminal.disconnect" hidden>断开</button><button id="terminal-connect" class="text-button" type="button" data-i18n="terminal.connect" disabled>连接</button></div>
+          </div>
+          <div id="center-panels" class="center-panels">
+            <section id="terminal-pane" class="center-panel terminal-panel" role="tabpanel" aria-labelledby="center-tab-terminal" data-i18n-label="terminal.title" aria-label="终端">
+              <div class="terminal-stage"><div id="terminal-host" hidden></div><div id="terminal-empty" class="empty"><button id="terminal-empty-connect" class="button primary" type="button"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg><span data-i18n="terminal.connectLong">连接终端</span></button><p id="terminal-hint"></p></div></div>
+            </section>
+            <div id="center-dynamic-panels" class="center-dynamic-panels" hidden></div>
+          </div>
+          <p class="terminal-foot"><span id="terminal-message" role="status"></span><span id="preview-footer-message" class="preview-footer-message" role="status" hidden></span><span id="terminal-exit-hint" class="exit-hint"><span data-i18n="keys.leave">离开终端</span> <kbd>Ctrl Shift Enter</kbd></span></p>
         </section>
         <div id="sidecar-resizer" class="resizer sidecar-resizer" role="separator" data-i18n-label="sidecar.resize" aria-label="调整侧栏宽度" aria-orientation="vertical" aria-valuemin="260" aria-valuemax="560" aria-valuenow="380" tabindex="0"></div>
         <section id="detail-sidecar" class="inspector" data-i18n-label="detail.info" aria-label="实例信息">
-          <div class="tabs" role="tablist" data-i18n-label="detail.info" aria-label="实例信息"><button id="tab-overview" type="button" role="tab" aria-selected="true" aria-controls="panel-overview" data-tab="overview" data-i18n="detail.tab.overview">概览</button><button id="tab-files" type="button" role="tab" aria-selected="false" aria-controls="panel-files" data-tab="files" tabindex="-1" data-i18n="detail.tab.files">文件</button><button id="tab-storage" type="button" role="tab" aria-selected="false" aria-controls="panel-storage" data-tab="storage" tabindex="-1" data-i18n="detail.tab.storage">存储</button><button id="tab-operations" type="button" role="tab" aria-selected="false" aria-controls="panel-operations" data-tab="operations" tabindex="-1" data-i18n="detail.tab.operations">活动</button></div>
+          <div class="tabs" role="tablist" data-i18n-label="detail.info" aria-label="实例信息"><button id="tab-overview" type="button" role="tab" aria-selected="true" aria-controls="panel-overview" data-tab="overview" data-i18n="detail.tab.overview">概览</button><button id="tab-files" type="button" role="tab" aria-selected="false" aria-controls="panel-files" data-tab="files" tabindex="-1" data-i18n="detail.tab.files">文件</button><button id="tab-ports" type="button" role="tab" aria-selected="false" aria-controls="panel-ports" data-tab="ports" tabindex="-1"><span data-i18n="detail.tab.ports">端口</span><span id="ports-tab-count" class="tab-count" hidden></span></button><button id="tab-storage" type="button" role="tab" aria-selected="false" aria-controls="panel-storage" data-tab="storage" tabindex="-1" data-i18n="detail.tab.storage">存储</button><button id="tab-operations" type="button" role="tab" aria-selected="false" aria-controls="panel-operations" data-tab="operations" tabindex="-1" data-i18n="detail.tab.operations">活动</button></div>
           <div class="inspector-body">
             <section id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
               <dl id="detail-info" class="facts"></dl>
@@ -179,6 +204,18 @@
               <p id="files-status" class="file-status" role="status"></p>
               <div id="file-workspace" class="file-workspace"><div id="files-list-pane" class="files-list-pane"><div id="file-list"></div></div><section id="file-preview" class="file-preview" data-i18n-label="files.preview" aria-label="文件预览" hidden><header><button id="preview-back" class="icon-button" type="button" data-i18n-label="files.back" aria-label="返回目录"><svg class="icon" aria-hidden="true"><use href="#i-left"/></svg></button><strong id="preview-name"></strong><span id="preview-meta" class="quiet"></span><button id="preview-close" class="icon-button" type="button" data-i18n-label="files.closePreview" aria-label="关闭文件预览"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></header><pre id="preview-text" tabindex="0"></pre></section></div>
               <footer class="files-foot"><span id="file-selection-count"></span><span data-i18n="files.readOnly">只读，在终端里编辑</span></footer>
+            </section>
+            <section id="panel-ports" role="tabpanel" aria-labelledby="tab-ports" hidden>
+              <div id="ports-list" class="ports-list"></div>
+              <form id="ports-custom-form" class="ports-custom">
+                <label for="ports-custom-input" data-i18n="ports.customLabel">手动预览自定义端口</label>
+                <div class="ports-custom-row">
+                  <input id="ports-custom-input" type="number" inputmode="numeric" min="1" max="65535" step="1" data-i18n-placeholder="preview.portPlaceholder" placeholder="端口，如 3000">
+                  <button id="ports-custom-open" class="button primary" type="submit" data-i18n="ports.preview">预览</button>
+                </div>
+                <p id="ports-custom-error" class="field-error" role="alert" hidden></p>
+              </form>
+              <p id="ports-note" class="quiet"></p>
             </section>
             <section id="panel-storage" role="tabpanel" aria-labelledby="tab-storage" hidden><div id="mount-status"></div><button id="mount-refresh" class="button" type="button" disabled><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg><span data-i18n="storage.check">检查挂载</span></button><p id="storage-scope" class="quiet" data-i18n="storage.localNote" hidden>本地演示：JuiceFS 使用 SQLite 元数据与本地对象目录，未接入共享数据卷。</p></section>
             <section id="panel-operations" role="tabpanel" aria-labelledby="tab-operations" hidden><div id="detail-operations"></div></section>
