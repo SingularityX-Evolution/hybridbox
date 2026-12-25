@@ -55,7 +55,7 @@ func (a *app) doctor(ctx context.Context, args []string) error {
 			result["project_go"] = map[string]any{"available": false}
 		}
 	}
-	if cfg, e := client.Load(a.config); e == nil {
+	if cfg, e := client.Load(a.readConfigPath()); e == nil {
 		c, e := client.New(cfg)
 		if e != nil {
 			result["control"] = "configuration invalid"

@@ -99,7 +99,7 @@
             <div class="panel table-scroll">
               <table class="invites-table">
                 <thead><tr><th>角色 / 标识</th><th>使用次数</th><th>过期时间</th><th>创建者</th><th>操作</th></tr></thead>
-                <tbody id="invite-rows"><tr><td colspan="5" class="empty">暂无有效邀请链接。</td></tr></tbody>
+                <tbody id="invite-rows"><tr><td colspan="5" class="empty">暂无有效邀请链接。可在上方生成新的邀请链接。</td></tr></tbody>
               </table>
             </div>
           </section>
@@ -230,7 +230,7 @@
   <dialog id="create-dialog" aria-labelledby="create-title" aria-describedby="create-description"><form id="create-form"><div class="dialog-heading"><h2 id="create-title">创建实例</h2><button id="create-close" class="icon-button" type="button" aria-label="关闭创建窗口"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div><p id="create-description" class="dialog-description">在已纳管节点上，启动独立的 Linux 工作环境。</p><label for="vm-name">实例名称</label><input id="vm-name" name="name" required pattern="[a-z][a-z0-9-]{0,62}" maxlength="63" placeholder="my-sandbox" autocomplete="off"><p class="field-help">小写字母开头，可包含数字和连字符。</p><label for="vm-node">计算节点</label><select id="vm-node" name="node_id" required></select><div class="sizing-inputs">
     <div><label for="create-cpu">CPU 核数（vCPU）</label><input id="create-cpu" type="number" min="1" step="1" value="2" aria-describedby="create-sizing-help" required></div>
     <div><label for="create-ram">内存（MiB）</label><input id="create-ram" type="number" min="512" step="256" value="2048" aria-describedby="create-sizing-help" required></div>
-  </div><p id="create-sizing-help" class="field-help"></p><p class="field-help">工作盘 1 GiB。</p><div class="notice">使用所选节点已验证的运行时和匹配架构的镜像。新建实例默认不挂载 JuiceFS。已有挂载可在「存储」中检查。</div><p id="create-error" class="field-error" role="alert" hidden></p><div class="dialog-actions"><button id="create-cancel" type="button" class="button secondary">取消</button><button id="create-submit" type="submit" class="button primary">创建并启动</button></div></form></dialog>
+  </div><p id="create-sizing-help" class="field-help"></p><p class="field-help">工作盘 1 GiB。</p><div class="notice">使用所选节点已验证的运行时和匹配架构的镜像。新建实例默认不挂载外部 FUSE 存储插件（按需在数据源中配置）。已有挂载可在「存储」中检查。</div><p id="create-error" class="field-error" role="alert" hidden></p><div class="dialog-actions"><button id="create-cancel" type="button" class="button secondary">取消</button><button id="create-submit" type="submit" class="button primary">创建并启动</button></div></form></dialog>
   <dialog id="team-dialog" class="team-dialog" aria-labelledby="team-dialog-title" aria-describedby="team-dialog-description">
     <form id="team-form">
       <div class="dialog-heading"><div><span class="detail-kicker">团队协作</span><h2 id="team-dialog-title">新建团队工作空间</h2></div><button id="team-close" class="icon-button" type="button" aria-label="关闭新建团队工作空间"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>

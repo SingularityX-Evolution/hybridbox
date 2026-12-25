@@ -40,7 +40,7 @@ func (a *app) login(ctx context.Context, args []string) error {
 	server := fs.String("url", "", "control HTTPS origin")
 	ca := fs.String("ca", "", "pinned control CA PEM")
 	issuer := fs.String("issuer", "", "OIDC issuer")
-	clientID := fs.String("client-id", "sbx", "OIDC public client ID")
+	clientID := fs.String("client-id", "hybridbox-cli", "OIDC public client ID")
 	dev := fs.Bool("dev", false, "automate explicit loopback fixture identity selection")
 	subject := fs.String("subject", "", "alice or bob; requires --dev and loopback issuer")
 	if e := parse(fs, args); e != nil {

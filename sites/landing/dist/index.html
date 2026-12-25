@@ -914,8 +914,8 @@ hbx create demo-mac --node "$MAC_NODE" \
               <p data-zh="前两个进程保持运行。开发身份服务仅限本机。第三个终端登录，使用默认 SQLite 库。没有节点时列表为空。">Leave the first two processes running. Keep the development issuer on loopback. Sign in from the third terminal. SQLite is the default. Inventory is empty until enrollment.</p>
             </div>
             <div>
-              <pre><code>hbx dev-idp serve --listen 127.0.0.1:9000</code></pre>
-              <pre><code>hbx control serve --state ./control \
+              <pre><code>hbx dev-idp serve --client-id hybridbox-cli --listen 127.0.0.1:9000</code></pre>
+              <pre><code>hbx control serve --client-id hybridbox-cli --state ./control \
   --listen 127.0.0.1:8443 \
   --issuer http://127.0.0.1:9000 \
   --project demo --members alice=owner \

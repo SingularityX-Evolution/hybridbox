@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import tempfile
@@ -18,7 +19,7 @@ SPEC.loader.exec_module(package)
 
 class NodeReleaseTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix='sbx-package-test-')
+        self.temp = tempfile.TemporaryDirectory(prefix='hbx-package-test-')
         self.root = Path(self.temp.name)
         self.addCleanup(self.temp.cleanup)
 
@@ -27,6 +28,15 @@ class NodeReleaseTests(unittest.TestCase):
             with self.subTest(origin=origin), self.assertRaises(ValueError):
                 package.origin(origin)
         self.assertEqual(package.origin('https://sandbox.example.test:9443/'), 'https://sandbox.example.test:9443')
+
+    def test_mac_preparation_fetches_plugin_only_on_request(self):
+        script = Path(__file__).with_name('prepare-mac.py')
+        for flags, expected in [([], ['arm64']), (['--with-juicefs'], ['arm64', 'juicefs-arm64'])]:
+            with self.subTest(flags=flags), patch('sys.argv', [str(script), *flags]), \
+                    patch('platform.system', return_value='Darwin'), patch('platform.machine', return_value='arm64'), \
+                    patch('dev.disk_guard'), patch('dev.save'), patch('subprocess.run') as fetch, patch('builtins.print'):
+                runpy.run_path(str(script))
+                self.assertEqual([call.args[0][2] for call in fetch.call_args_list], expected)
 
     def test_private_key_is_separate_and_signature_verifies(self):
         openssl = shutil.which('openssl')
@@ -74,14 +84,21 @@ class NodeReleaseTests(unittest.TestCase):
     def test_rendered_installer_is_pinned_and_parses(self):
         template = Path(__file__).with_name('install-node.sh')
         script = package.render_installer(template, 'test-v1', 'a' * 64, 1234, 'https://sandbox.example.test:9443')
-        self.assertNotIn(b'__SBX_VERSION__', script)
+        self.assertNotIn(b'__HBX_VERSION__', script)
         self.assertNotIn(b'__PUBLIC_ORIGIN__', script)
+        self.assertNotIn(b'__HBX_TARGETS__', script)
+        self.assertNotIn(b'sbx_', script)
+        self.assertNotIn(b'__SBX_', script)
+        self.assertIn(b'/.hbx-node', script)
+        self.assertIn(b'-C -', script)
+        self.assertIn(b'--retry', script)
+        self.assertIn(b'hbx_clean_retry', script)
         path = self.root / 'install.sh'
         path.write_bytes(script)
         self.assertEqual(subprocess.run(['sh', '-n', str(path)], capture_output=True).returncode, 0)
-        self.assertIn(b'--max-filesize "$sbx_size"', script)
+        self.assertIn(b'--max-filesize "$hbx_size"', script)
         self.assertIn(b'/downloads/hbx-darwin-arm64', script)
-        self.assertIn(b'"$sbx_state/bin/hbx" node connect', script)
+        self.assertIn(b'"$hbx_state/bin/hbx" node connect', script)
         self.assertIn(('a' * 64).encode(), script)
 
     def test_multi_target_package_has_independent_signatures_and_unique_names(self):
@@ -115,11 +132,11 @@ class NodeReleaseTests(unittest.TestCase):
                                ca=source('ca', b'-----BEGIN CERTIFICATE-----\nY2E=\n-----END CERTIFICATE-----\n'),
                                grant_public_key=source('grant', base64.b64encode(os.urandom(32))),
                                cli=source('mac', bytes.fromhex('cffaedfe0c000001')),
-                               helper=source('helper', elf('arm64')), juicefs=juice, image=image,
+                               helper=source('helper', elf('arm64')), juicefs=None, image=image,
                                lima=source('lima', b'tar'), lima_checksums=source('sums', b'pins'))
         for arch in ('amd64', 'arm64'):
             for key, value in {'cli': source('cli-' + arch, elf(arch)), 'helper': source(arch, elf(arch)),
-                               'kernel': source('kernel-' + arch, b'kernel'), 'juicefs': juice,
+                               'kernel': source('kernel-' + arch, b'kernel'), 'juicefs': None,
                                'rootfs': source('root-' + arch, b'rootfs')}.items():
                 setattr(args, 'linux_' + arch + '_' + key, value)
         with patch.object(package, 'ROOT', self.root), patch.object(package.platform, 'system', return_value='fixture'), \
@@ -140,6 +157,10 @@ class NodeReleaseTests(unittest.TestCase):
                 manifest = json.loads(payload)
                 self.assertEqual(target, manifest['os'] + '/' + manifest['arch'])
                 self.assertEqual(manifest['arch'], manifest['environment']['arch'])
+                runtime = 'kernel' if target.startswith('linux/') else 'lima'
+                self.assertEqual({item['name'] for item in manifest['artifacts']},
+                                 {'hbx', 'image', 'guest-helper', runtime})
+                self.assertFalse(list(args.output.glob('juicefs*')))
                 for artifact in manifest['artifacts']:
                     name = artifact['url'].split('/')[-1]
                     self.assertNotIn(name, names)
@@ -157,6 +178,25 @@ class NodeReleaseTests(unittest.TestCase):
             legacy = json.loads(args.bootstrap_output.read_bytes())
             self.assertEqual(set(legacy), {'version', 'control_url', 'ca', 'grant_public_key', 'release'})
             self.assertEqual(legacy['release'], boot['release'])
+            args.output = self.root / 'with-plugin'
+            args.target = list(package.TARGETS)
+            args.juicefs = args.linux_amd64_juicefs = juice
+            package.package(args)
+            with_plugin = json.loads(args.bootstrap_output.read_bytes())
+            for target, release in with_plugin['releases'].items():
+                entries = json.loads(base64.b64decode(release['payload']))['artifacts']
+                plugins = [item for item in entries if item['name'] == 'juicefs']
+                if target == 'linux/arm64':
+                    self.assertEqual(plugins, [])
+                    continue
+                self.assertEqual(len(plugins), 1)
+                self.assertEqual(plugins[0]['sha256'], package.digest(juice))
+                self.assertTrue((args.output / plugins[0]['url'].split('/')[-1]).samefile(juice))
+            args.output = self.root / 'bad-plugin'
+            args.juicefs = source('wrong-archive', b'wrong')
+            with self.assertRaisesRegex(ValueError, 'pinned'):
+                package.package(args)
+            self.assertFalse(args.output.exists())
             args.target = ['linux/amd64']
             args.output = self.root / 'wrong'
             args.linux_amd64_cli = args.linux_arm64_cli
@@ -176,7 +216,37 @@ class NodeReleaseTests(unittest.TestCase):
         tool('uname', 'case "$1" in -s) echo "$OS_NAME" ;; -m) echo "$MACHINE" ;; esac\n')
         tool('stat', 'echo 700\n')
         tool('df', "printf 'volume\\nfs 0 0 99999999\\n'\n")
-        tool('curl', 'while [ "$1" != "-o" ]; do url=$1; shift; done\ncp "$FIXTURES/$(basename "$url")" "$2"\n')
+        tool('sleep', 'exit 0')
+        tool('curl', '''
+resume=no
+while [ "$1" != "-o" ]; do
+    if [ "$1" = "-C" ] && [ "$2" = "-" ]; then resume=yes; fi
+    url=$1
+    shift
+done
+src="$FIXTURES/$(basename "$url")"
+case "$(basename "$src")" in
+    hbx-*)
+        [ "$resume" = yes ] || exit 1
+        if [ -f "$FIXTURES/interrupt" ]; then
+            rm "$FIXTURES/interrupt"
+            head -c 10 "$src" > "$2"
+            exit 18
+        fi
+        if [ -f "$FIXTURES/corrupt" ]; then
+            rm "$FIXTURES/corrupt"
+            tr h x < "$src" > "$2"
+            exit 0
+        fi
+        if [ -s "$2" ]; then
+            [ "$(wc -c < "$2" | tr -d ' ')" = 10 ] || exit 33
+            tail -c +11 "$src" >> "$2"
+            touch "$FIXTURES/resumed"
+            exit 0
+        fi ;;
+esac
+cp "$src" "$2"
+''')
         pins = {}
         for target in package.TARGETS:
             suffix = target.replace('/', '-')
@@ -190,21 +260,45 @@ class NodeReleaseTests(unittest.TestCase):
                                                     None, None, origin, pins))
         called = self.root / 'called'
 
-        def run(os_name, machine, flag='--token'):
+        def run(os_name, machine, flag='--token', state=None):
             called.unlink(missing_ok=True)
             env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'], OS_NAME=os_name,
                        MACHINE=machine, HOME=str(self.root), FIXTURES=str(self.root))
-            return subprocess.run(['/bin/sh', str(script), '--connect', '--server', origin, flag, 'pair-id'],
-                                  env=env, capture_output=True, text=True)
+            args = ['/bin/sh', str(script), '--connect', '--server', origin, flag, 'pair-id']
+            if state is not None:
+                args.extend(['--state', str(state)])
+            return subprocess.run(args, env=env, capture_output=True, text=True)
 
         self.assertEqual(subprocess.run(['/bin/sh', str(script), '--help'], capture_output=True).returncode, 0)
+        legacy = self.root / '.sbx-node'
+        legacy.mkdir(mode=0o700)
+        for marker in ('installation.json', 'node.json'):
+            (legacy / marker).write_text('{}')
+            result = run('Darwin', 'arm64')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('--state ' + str(legacy), called.read_text())
+            self.assertFalse((self.root / '.hbx-node').exists())
+            custom = self.root / 'preferred'
+            self.assertEqual(run('Darwin', 'arm64', state=custom).returncode, 0)
+            self.assertIn('--state ' + str(custom), called.read_text())
+            (legacy / marker).unlink()
+        (self.root / 'interrupt').touch()
+        self.assertEqual(run('Linux', 'arm64').returncode, 0)
+        self.assertTrue((self.root / 'resumed').exists())
+        self.assertIn('--state ' + str(self.root / '.hbx-node'), called.read_text())
+        (legacy / 'node.json').write_text('{}')
+        (self.root / 'corrupt').touch()
+        recovered = run('Linux', 'arm64')
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertIn('CLI SHA256 mismatch', recovered.stderr)
+        self.assertIn('--state ' + str(self.root / '.hbx-node'), called.read_text())
         for os_name, machine, target in [('Darwin', 'arm64', 'darwin/arm64'), ('Linux', 'x86_64', 'linux/amd64'),
                                          ('Linux', 'aarch64', 'linux/arm64'), ('Linux', 'arm64', 'linux/arm64')]:
             result = run(os_name, machine, '--pair' if os_name == 'Darwin' else '--token')
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(target + ' node connect --server ' + origin + ' --token pair-id --state', called.read_text())
             self.assertIn('--release-sha256 ' + pins[target][2], called.read_text())
-            self.assertEqual((self.root / '.sbx-node/bin/hbx').stat().st_mode & 0o777, 0o700)
+            self.assertEqual((self.root / '.hbx-node/bin/hbx').stat().st_mode & 0o777, 0o700)
         self.assertNotEqual(run('Darwin', 'x86_64').returncode, 0)
         self.assertFalse(called.exists())
         cli = self.root / 'hbx-linux-arm64'

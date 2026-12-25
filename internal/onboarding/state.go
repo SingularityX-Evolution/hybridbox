@@ -51,7 +51,20 @@ func DefaultStateDir() (string, error) {
 	if e != nil {
 		return "", e
 	}
-	return filepath.Join(h, ".sbx-node"), nil
+	current := filepath.Join(h, ".hbx-node")
+	if _, err := os.Lstat(current); !errors.Is(err, os.ErrNotExist) {
+		return current, err
+	}
+	// Probe only. A running service and its VM sockets must keep their paths.
+	legacy := filepath.Join(h, ".sbx-node")
+	if st, err := os.Lstat(legacy); err == nil && st.IsDir() {
+		for _, name := range []string{"installation.json", "node.json"} {
+			if marker, err := os.Lstat(filepath.Join(legacy, name)); err == nil && marker.Mode().IsRegular() {
+				return legacy, nil
+			}
+		}
+	}
+	return current, nil
 }
 func privateDir(path string) error {
 	if e := os.MkdirAll(path, 0700); e != nil {

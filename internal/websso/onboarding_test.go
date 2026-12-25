@@ -3,6 +3,7 @@
 package websso
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -11,7 +12,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -399,5 +402,116 @@ func TestTargetedBootstrapAndDownloads(t *testing.T) {
 		if load() == nil {
 			t.Fatal("accepted invalid target")
 		}
+	}
+}
+
+func downloadServer(t *testing.T, body []byte, idle, absolute time.Duration) (*httptest.Server, <-chan time.Duration) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "image"), body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{onboarding: &onboardingFiles{directory: dir, files: map[string]int64{"image": int64(len(body))}, writeIdleTimeout: idle}}
+	done := make(chan time.Duration, 4)
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		w.Header().Set("ETag", `"fixture"`)
+		s.serveOnboardingDownload(w, r)
+		done <- time.Since(start)
+	}))
+	ts.Config.WriteTimeout = absolute
+	ts.Config.ConnState = func(c net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			if err := c.(*net.TCPConn).SetWriteBuffer(32 << 10); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	ts.Start()
+	t.Cleanup(ts.Close)
+	return ts, done
+}
+
+func TestDownloadProgressOutlivesServerWriteTimeout(t *testing.T) {
+	body := bytes.Repeat([]byte("abcdefgh"), 1<<20)
+	ts, done := downloadServer(t, body, 250*time.Millisecond, 120*time.Millisecond)
+	resp, err := ts.Client().Get(ts.URL + "/downloads/image")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 || resp.ContentLength != int64(len(body)) {
+		t.Fatal(resp.Status)
+	}
+	var got bytes.Buffer
+	for {
+		_, err := io.CopyN(&got, resp.Body, 64<<10)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(6 * time.Millisecond)
+	}
+	// Measure the handler itself so socket buffering cannot hide a regression.
+	if elapsed := <-done; elapsed <= 400*time.Millisecond || !bytes.Equal(got.Bytes(), body) {
+		t.Fatalf("server took %s, received %d/%d", elapsed, got.Len(), len(body))
+	}
+}
+
+func TestDownloadRangeAndValidators(t *testing.T) {
+	body := bytes.Repeat([]byte("abcdef"), 100)
+	ts, _ := downloadServer(t, body, downloadWriteIdleTimeout, 120*time.Millisecond)
+	for _, tc := range []struct{ offset, status int }{{100, 206}, {600, 416}} {
+		req, _ := http.NewRequest("GET", ts.URL+"/downloads/image", nil)
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", tc.offset))
+		req.Header.Set("If-Range", `"fixture"`)
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != tc.status {
+			t.Fatalf("%v %v", resp.Status, err)
+		}
+		if tc.status == 206 && (!bytes.Equal(data, body[100:]) || resp.ContentLength != 500 || resp.Header.Get("Content-Range") != "bytes 100-599/600" || resp.Header.Get("ETag") != `"fixture"`) {
+			t.Fatalf("incorrect partial response: %v", resp.Header)
+		}
+		if tc.status == 416 && resp.Header.Get("Content-Range") != "bytes */600" {
+			t.Fatal(resp.Header)
+		}
+	}
+}
+
+func TestDownloadStalledReaderTimesOut(t *testing.T) {
+	const idle = 80 * time.Millisecond
+	ts, done := downloadServer(t, make([]byte, 8<<20), idle, 5*time.Second)
+	conn, err := net.Dial("tcp", ts.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.(*net.TCPConn).SetReadBuffer(8 << 10); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = io.WriteString(conn, "GET /downloads/image HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case elapsed := <-done:
+		if elapsed < idle || elapsed > time.Second {
+			t.Fatalf("handler returned after %v", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stalled reader kept the handler alive")
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	n, err := io.Copy(io.Discard, conn)
+	if err != nil || n == 0 || n >= 8<<20 {
+		t.Fatalf("expected a closed, incomplete response: %d, %v", n, err)
 	}
 }

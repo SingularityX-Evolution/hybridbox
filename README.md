@@ -71,7 +71,7 @@ bin/hbx --help
 | All platforms | Login, sandbox lifecycle, snapshots, sharing, remote compute, connections, usage queries and `hbx daemon` |
 | Full Linux and macOS builds | All of the above plus `control`, `dev-idp`, `node`, `agent`, `doctor`, `tenant` and `metering adjust` |
 
-Windows always builds a pure Go client. On Linux or macOS, use `CGO_ENABLED=0 go build -tags hbx_client_only -o bin/client/hbx ./cmd/hbx` for the same command set without database drivers or server, guest and runtime packages. Existing logins still use `.sbx/client.json` by default.
+Windows always builds a pure Go client. On Linux or macOS, use `CGO_ENABLED=0 go build -tags hbx_client_only -o bin/client/hbx ./cmd/hbx` for the same command set without database drivers or server, guest and runtime packages. New logins default to `.hbx/client.json`. If it is absent, the CLI can still read `.sbx/client.json` without moving it.
 
 For all four release targets, run `./scripts/build.sh` in a Git checkout with Python 3.12 (defaults to requiring 20 GiB free; override via `SBX_BUILD_MIN_FREE_GB=4` in CI). The script builds 12 binaries, checks client-only dependencies on every target, and writes SHA-256 checksums to `bin/manifest.json`. Windows receives only `hbx.exe`. On Apple Silicon, `python3 scripts/bootstrap.py` optionally installs the pinned Go toolchain inside the checkout.
 
@@ -82,26 +82,26 @@ Use the full build on Linux or macOS and three terminals in the same directory. 
 **Terminal 1** starts a development OIDC issuer:
 
 ```sh
-bin/hbx dev-idp serve --listen 127.0.0.1:9000
+bin/hbx dev-idp serve --client-id hybridbox-cli --listen 127.0.0.1:9000
 ```
 
 **Terminal 2** starts a SQLite control plane (Schema v3):
 
 ```sh
-bin/hbx control serve --state .sbx/control --listen 127.0.0.1:8443 \
+bin/hbx control serve --client-id hybridbox-cli --state .hbx/control --listen 127.0.0.1:8443 \
   --issuer http://127.0.0.1:9000 --project demo --members alice=owner,bob=operator
 ```
 
 **Terminal 3** signs in with PKCE and inspects inventory:
 
 ```sh
-bin/hbx --config .sbx/client.json login --url https://127.0.0.1:8443 \
-  --issuer http://127.0.0.1:9000 --ca .sbx/control/ca.pem --dev --subject alice
-bin/hbx --config .sbx/client.json --json nodes
-bin/hbx --config .sbx/client.json --json list
+bin/hbx --config .hbx/client.json login --url https://127.0.0.1:8443 \
+  --issuer http://127.0.0.1:9000 --ca .hbx/control/ca.pem --dev --subject alice
+bin/hbx --config .hbx/client.json --json nodes
+bin/hbx --config .hbx/client.json --json list
 ```
 
-An empty inventory is expected until you [enroll a node](cmd/hbx/README.md) and configure an approved image and relay. Stop the development processes with Ctrl+C and treat `.sbx` as private state.
+An empty inventory is expected until you [enroll a node](cmd/hbx/README.md) and configure an approved image and relay. Stop the development processes with Ctrl+C and treat `.hbx` as private state.
 
 ## Practical Workflows (M1 & M2)
 
@@ -111,7 +111,7 @@ Store your private upstream specification (`direct`, `http://...`, `https://...`
 
 ```sh
 chmod 600 ~/.hybridbox/upstream.txt
-bin/hbx --config .sbx/client.json daemon \
+bin/hbx --config .hbx/client.json daemon \
   --node creator-laptop \
   --derp-map https://relay.example.com/derpmap.json \
   --upstream-file ~/.hybridbox/upstream.txt
@@ -122,19 +122,19 @@ bin/hbx --config .sbx/client.json daemon \
 `tenant orgs create` and `tenant projects create` return generated opaque `id` values; pass those returned IDs (not slugs) to subsequent commands:
 
 ```sh
-ORG_ID=$(bin/hbx --config .sbx/client.json --json tenant orgs create --slug acme --name "Acme Engineering" | jq -r .id)
-PROJ_ID=$(bin/hbx --config .sbx/client.json --json tenant projects create --org "$ORG_ID" --slug agents --name "Agent Pool" | jq -r .id)
-bin/hbx --config .sbx/client.json tenant projects use --project "$PROJ_ID"
-bin/hbx --config .sbx/client.json tenant members set --member bob --role operator
-bin/hbx --config .sbx/client.json tenant quotas set --scope project \
+ORG_ID=$(bin/hbx --config .hbx/client.json --json tenant orgs create --slug acme --name "Acme Engineering" | jq -r .id)
+PROJ_ID=$(bin/hbx --config .hbx/client.json --json tenant projects create --org "$ORG_ID" --slug agents --name "Agent Pool" | jq -r .id)
+bin/hbx --config .hbx/client.json tenant projects use --project "$PROJ_ID"
+bin/hbx --config .hbx/client.json tenant members set --member bob --role operator
+bin/hbx --config .hbx/client.json tenant quotas set --scope project \
   --max-sandboxes 8 --max-vcpu 16 --max-memory-mib 32768 --max-disk-gib 128
 ```
 
 ### 3. Resource Metering (`hbx metering`)
 
 ```sh
-bin/hbx --config .sbx/client.json metering summary --scope project
-bin/hbx --config .sbx/client.json metering ledger --metric vcpu_seconds --limit 50
+bin/hbx --config .hbx/client.json metering summary --scope project
+bin/hbx --config .hbx/client.json metering ledger --metric vcpu_seconds --limit 50
 ```
 
 ### 4. Cross-Platform Encrypted Workspace Snapshots
@@ -143,18 +143,18 @@ Configure `hbx control serve` with a local directory (`--snapshot-store-local-di
 
 ```sh
 # 1. Create and inspect a snapshot. Set SNAPSHOT_ID to the returned ID.
-bin/hbx --config .sbx/client.json snapshot create "$SANDBOX_ID" --name before-refactor --wait
-bin/hbx --config .sbx/client.json snapshot list --json
-bin/hbx --config .sbx/client.json snapshot get "$SNAPSHOT_ID"
+bin/hbx --config .hbx/client.json snapshot create "$SANDBOX_ID" --name before-refactor --wait
+bin/hbx --config .hbx/client.json snapshot list --json
+bin/hbx --config .hbx/client.json snapshot get "$SNAPSHOT_ID"
 
 # 2. Restore into a new sandbox.
-bin/hbx --config .sbx/client.json create dev-box-clone \
+bin/hbx --config .hbx/client.json create dev-box-clone \
   --node "$NODE_ID" --runtime linux-firecracker \
   --environment /path/to/env.json \
   --from-snapshot "$SNAPSHOT_ID" --wait
 
 # 3. Delete the snapshot after verifying the restored workspace.
-bin/hbx --config .sbx/client.json snapshot delete "$SNAPSHOT_ID"
+bin/hbx --config .hbx/client.json snapshot delete "$SNAPSHOT_ID"
 ```
 
 ## Security Model & Transparent Boundaries

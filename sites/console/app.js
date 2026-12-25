@@ -1936,15 +1936,16 @@ function renderInvites() {
     text('invite-created-meta', '');
   }
   const rows = $('invite-rows'); rows.replaceChildren();
-  if (invitesState.unsupported) {
-    const tr = el('tr'); const td = el('td', 'empty', '当前服务端尚未启用邀请链接功能。'); td.colSpan = 5; tr.append(td); rows.append(tr); return;
+  function emptyInviteRow(message) {
+    const tr = el('tr');
+    const td = el('td', 'empty', message);
+    td.colSpan = 5;
+    tr.append(td);
+    rows.append(tr);
   }
-  if (!invitesState.loaded) {
-    const tr = el('tr'); const td = el('td', 'empty', invitesState.error ? '暂未能读取邀请列表。' : invitesState.loading ? '正在读取活跃邀请…' : '等待工作空间就绪后读取活跃邀请…'); td.colSpan = 5; tr.append(td); rows.append(tr); return;
-  }
-  if (!invitesState.items.length) {
-    const tr = el('tr'); const td = el('td', 'empty', '暂无有效邀请链接。可在上方生成新的邀请链接。'); td.colSpan = 5; tr.append(td); rows.append(tr); return;
-  }
+  if (invitesState.unsupported) return emptyInviteRow('当前服务端尚未启用邀请链接功能。');
+  if (!invitesState.loaded) return emptyInviteRow(invitesState.error ? '暂未能读取邀请列表。' : invitesState.loading ? '正在读取活跃邀请…' : '等待工作空间就绪后读取活跃邀请…');
+  if (!invitesState.items.length) return emptyInviteRow('暂无有效邀请链接。可在上方生成新的邀请链接。');
   for (const inv of invitesState.items) {
     const tr = el('tr');
     const busy = invitesState.busy.has(inv.invite_id);
