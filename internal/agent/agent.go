@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -23,7 +24,10 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
 )
 
-const policyTTL = 30 * time.Second
+const (
+	policyTTL           = 30 * time.Second
+	maxAgentReportBytes = 768 << 10
+)
 
 // guestAPI is injected only by tests; Run always uses host-key-pinned SSH.
 type guestAPI interface {
@@ -37,37 +41,39 @@ type observed struct {
 	State                protocol.RuntimeState
 }
 type agent struct {
-	cfg           Config
-	control       *client.Client
-	recipes       map[string]protocol.Environment
-	endpoints     map[string][]string
-	runtimes      map[string]protocol.Runtime
-	guest         func(protocol.GuestEndpoint) guestAPI
-	sshPool       *guest.SSHPool
-	storageByName StorageRegistry
-	public        ed25519.PublicKey
-	capabilities  []protocol.Capability
-	journal       journal
-	journalDir    string
-	transport     *transport.Server
-	links         *LinkManager
-	forwards      map[string]*storage.ForwardSet
-	forwardBoot   map[string]string
-	prepared      map[string]string
-	egress        map[string]*egressSession
-	credentials   map[string]installedCredential
-	mu            sync.RWMutex
-	desired       protocol.Desired
-	refreshed     time.Time
-	local         map[string]observed
-	pending       map[string]protocol.OperationResult
-	observations  map[string]protocol.Observation
-	activeID      string
-	activeCancel  context.CancelFunc
-	runContext    context.Context
-	instanceID    string
-	lease         protocol.NodeLease
-	nextRenew     time.Time
+	cfg             Config
+	control         *client.Client
+	recipes         map[string]protocol.Environment
+	endpoints       map[string][]string
+	runtimes        map[string]protocol.Runtime
+	guest           func(protocol.GuestEndpoint) guestAPI
+	sshPool         *guest.SSHPool
+	storageByName   StorageRegistry
+	public          ed25519.PublicKey
+	capabilities    []protocol.Capability
+	journal         journal
+	journalDir      string
+	transport       *transport.Server
+	links           *LinkManager
+	forwards        map[string]*storage.ForwardSet
+	forwardBoot     map[string]string
+	prepared        map[string]string
+	egress          map[string]*egressSession
+	credentials     map[string]installedCredential
+	internalPortsMu sync.RWMutex
+	internalPorts   map[string]*sandboxInternalPorts
+	mu              sync.RWMutex
+	desired         protocol.Desired
+	refreshed       time.Time
+	local           map[string]observed
+	pending         map[string]protocol.OperationResult
+	observations    map[string]protocol.Observation
+	activeID        string
+	activeCancel    context.CancelFunc
+	runContext      context.Context
+	instanceID      string
+	lease           protocol.NodeLease
+	nextRenew       time.Time
 
 	activeResizeRecoveryOnly bool
 }
@@ -198,6 +204,10 @@ func Run(parent context.Context, c Config) (returnErr error) {
 			returnErr = cleanupErr
 		}
 	}()
+	syncNow := make(chan struct{}, 1)
+	if a.transport != nil {
+		go a.watchRevocationEvents(ctx, syncNow)
+	}
 	tick := time.NewTicker(c.PollInterval)
 	defer tick.Stop()
 	for {
@@ -222,37 +232,124 @@ func Run(parent context.Context, c Config) (returnErr error) {
 			return nil
 		case err = <-failures:
 			return err
+		case <-syncNow:
 		case <-tick.C:
 		}
 	}
 }
-func (a *agent) sync(ctx context.Context) error {
-	if a.cfg.Limits != nil {
-		if err := a.maintainIdentity(ctx); err != nil {
-			return err
-		}
-	}
+func (a *agent) buildReport(ctx context.Context) (protocol.Report, map[string]protocol.Observation) {
 	a.mu.RLock()
-	r := protocol.Report{Capabilities: a.capabilities}
-	r.InstanceID = a.instanceID
-	r.LeaseEpoch = a.lease.Epoch
-	for _, v := range a.pending {
+	supportsPorts := a.desired.SupportsListeningPorts
+	r := protocol.Report{
+		Capabilities: a.capabilities,
+		InstanceID:   a.instanceID,
+		LeaseEpoch:   a.lease.Epoch,
+	}
+	resIDs := make([]string, 0, len(a.pending))
+	for id := range a.pending {
+		resIDs = append(resIDs, id)
+	}
+	slices.Sort(resIDs)
+	for _, id := range resIDs {
 		if len(r.Results) < 100 {
-			r.Results = append(r.Results, v)
+			r.Results = append(r.Results, a.pending[id])
 		}
 	}
-	for _, v := range a.observations {
-		if len(r.Observations) < 1000 {
-			r.Observations = append(r.Observations, v)
+	obsIDs := make([]string, 0, len(a.observations))
+	for id := range a.observations {
+		obsIDs = append(obsIDs, id)
+	}
+	slices.Sort(obsIDs)
+	allObs := make(map[string]protocol.Observation, min(len(obsIDs), 1000))
+	for _, id := range obsIDs {
+		if len(allObs) < 1000 {
+			allObs[id] = a.observations[id]
 		}
 	}
 	a.mu.RUnlock()
+
 	r.Status = a.nodeStatus(ctx)
 	a.reportM2(ctx, r.Status)
 	if a.transport != nil {
 		r.Address = a.transport.Address()
 		r.PeerKey = a.transport.PeerKey()
 	}
+
+	stripPorts := func(obs protocol.Observation) protocol.Observation {
+		if obs.Workload == nil || len(obs.Workload.ListeningPorts) == 0 {
+			return obs
+		}
+		wlCopy := *obs.Workload
+		wlCopy.ListeningPorts = nil
+		if wlCopy.CredentialSerial == "" && len(wlCopy.Processes) == 0 {
+			obs.Workload = nil
+		} else {
+			obs.Workload = &wlCopy
+		}
+		return obs
+	}
+
+	sentObs := make(map[string]protocol.Observation, len(allObs))
+	r.Observations = make([]protocol.Observation, 0, len(allObs))
+	for _, id := range obsIDs {
+		orig, ok := allObs[id]
+		if !ok {
+			continue
+		}
+		item := orig
+		if !supportsPorts {
+			item = stripPorts(item)
+		}
+		r.Observations = append(r.Observations, item)
+		sentObs[id] = orig
+	}
+
+	if raw, err := json.Marshal(r); err == nil && len(raw) <= maxAgentReportBytes {
+		return r, sentObs
+	}
+
+	// Pass 1: drop optional ListeningPorts while preserving lifecycle, processes and credentials.
+	for i := range r.Observations {
+		r.Observations[i] = stripPorts(r.Observations[i])
+	}
+	if raw, err := json.Marshal(r); err == nil && len(raw) <= maxAgentReportBytes {
+		return r, sentObs
+	}
+
+	// Pass 2: greedily pack observations within maxAgentReportBytes so heartbeats never exceed 1 MiB.
+	base := r
+	base.Observations = nil
+	baseRaw, err := json.Marshal(base)
+	used := len(baseRaw) + 20 // overhead for ,"observations":[]
+	if err != nil {
+		used = 0
+	}
+	kept := make([]protocol.Observation, 0, len(r.Observations))
+	keptSent := make(map[string]protocol.Observation, len(r.Observations))
+	for _, obs := range r.Observations {
+		itemRaw, merr := json.Marshal(obs)
+		if merr != nil {
+			continue
+		}
+		delta := len(itemRaw) + 1
+		if used+delta > maxAgentReportBytes && len(kept) > 0 {
+			break
+		}
+		used += delta
+		kept = append(kept, obs)
+		keptSent[obs.SandboxID] = allObs[obs.SandboxID]
+	}
+	r.Observations = kept
+	return r, keptSent
+}
+
+func (a *agent) sync(ctx context.Context) error {
+	if a.cfg.Limits != nil {
+		if err := a.maintainIdentity(ctx); err != nil {
+			return err
+		}
+	}
+	r, sentObs := a.buildReport(ctx)
 	reportStarted := time.Now()
 	reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	err := a.control.Do(reqCtx, "POST", "/v1/nodes/self/reports", r, nil, "")
@@ -269,9 +366,9 @@ func (a *agent) sync(ctx context.Context) error {
 			delete(a.pending, v.OperationID)
 		}
 	}
-	for _, v := range r.Observations {
-		if a.observations[v.SandboxID] == v {
-			delete(a.observations, v.SandboxID)
+	for id, orig := range sentObs {
+		if a.observations[id] == orig {
+			delete(a.observations, id)
 		}
 	}
 	a.mu.Unlock()
@@ -407,8 +504,17 @@ func (a *agent) authorize(ctx context.Context, g protocol.Grant) error {
 		if err != nil {
 			return err
 		}
-		if protocol.IsBlockedGuestPort(g.TargetPort, sb.NetworkPolicy) {
+		if protocol.IsBlockedGuestPort(g.TargetPort, sb.NetworkPolicy) || a.isInternalGuestPort(sb.ID, sb.BootID, g.TargetPort) {
 			return errors.New("port-forward target port is blocked by network policy")
+		}
+	}
+	if g.Action == "connect" && g.ServiceID != "" {
+		sb, svc, err := a.lookup(ctx, g.TargetSandboxID, g.ServiceID)
+		if err != nil {
+			return err
+		}
+		if protocol.IsBlockedGuestPort(svc.Port, sb.NetworkPolicy) || a.isInternalGuestPort(sb.ID, sb.BootID, svc.Port) {
+			return errors.New("service target port is reserved or internal")
 		}
 	}
 	if g.LinkID != "" {
@@ -455,7 +561,7 @@ func (a *agent) exec(ctx context.Context, b protocol.Sandbox, r protocol.ExecReq
 	return a.guest(ep).Run(ctx, r)
 }
 func (a *agent) dial(ctx context.Context, b protocol.Sandbox, s protocol.Service) (net.Conn, error) {
-	if protocol.IsBlockedGuestPort(s.Port, b.NetworkPolicy) {
+	if protocol.IsBlockedGuestPort(s.Port, b.NetworkPolicy) || a.isInternalGuestPort(b.ID, b.BootID, s.Port) {
 		return nil, errors.New("target port is reserved and cannot be forwarded")
 	}
 	ep, err := a.endpoint(ctx, b.ID)

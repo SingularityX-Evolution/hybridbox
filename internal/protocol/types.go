@@ -308,16 +308,25 @@ type Observation struct {
 	Workload   *WorkloadObservation `json:"workload,omitempty"`
 }
 type Desired struct {
-	Processes      []ProcessCommand     `json:"processes,omitempty"`
-	Credentials    []CredentialDelivery `json:"credentials,omitempty"`
-	LeaseEpoch     int64                `json:"lease_epoch,omitempty"`
-	Commands       []Command            `json:"commands"`
-	Sandboxes      []Sandbox            `json:"sandboxes"`
-	Services       []Service            `json:"services"`
-	Links          []Link               `json:"links"`
-	RevokedGrants  []string             `json:"revoked_grants"`
-	PolicyRevision int64                `json:"policy_revision"`
-	GrantPublicKey string               `json:"grant_public_key"`
+	Processes              []ProcessCommand     `json:"processes,omitempty"`
+	Credentials            []CredentialDelivery `json:"credentials,omitempty"`
+	LeaseEpoch             int64                `json:"lease_epoch,omitempty"`
+	Commands               []Command            `json:"commands"`
+	Sandboxes              []Sandbox            `json:"sandboxes"`
+	Services               []Service            `json:"services"`
+	Links                  []Link               `json:"links"`
+	RevokedGrants          []string             `json:"revoked_grants"`
+	PolicyRevision         int64                `json:"policy_revision"`
+	GrantPublicKey         string               `json:"grant_public_key"`
+	SupportsListeningPorts bool                 `json:"supports_listening_ports,omitempty"`
+}
+
+// NodeEvents carries push-notified revocations returned by GET /v1/nodes/self/events.
+type NodeEvents struct {
+	Seq            uint64   `json:"seq"`
+	PolicyRevision int64    `json:"policy_revision,omitempty"`
+	RevokedGrants  []string `json:"revoked_grants,omitempty"`
+	RevokedLinks   []string `json:"revoked_links,omitempty"`
 }
 type EnrollmentRequest struct {
 	Name  string `json:"name"`

@@ -31,11 +31,18 @@ type SSHPoolKey struct {
 }
 
 type pooledSSH struct {
+	pool      *sandboxSSHPool
 	key       SSHPoolKey
 	client    *ssh.Client
 	active    int
 	broken    bool
 	idleTimer *time.Timer
+	idleSeq   uint64
+}
+
+type dialWave struct {
+	ch      chan struct{}
+	waiters int
 }
 
 type sandboxSSHPool struct {
@@ -43,8 +50,10 @@ type sandboxSSHPool struct {
 	clients     []*pooledSSH
 	activeTotal int
 	dialing     int
-	waiters     int
-	dialDone    chan struct{}
+	wave        *dialWave
+	evicted     bool
+	dialCtx     context.Context
+	dialCancel  context.CancelFunc
 }
 
 // SSHPool multiplexes direct-tcpip guest port-forward channels across a bounded
@@ -118,22 +127,34 @@ func (p *SSHPool) DialGuest(ctx context.Context, sandboxID, bootID string, ep pr
 }
 
 func (p *SSHPool) acquire(ctx context.Context, key SSHPoolKey, ep protocol.GuestEndpoint) (*pooledSSH, bool, error) {
+	var bound *sandboxSSHPool
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
 		var toClose []*ssh.Client
 		p.mu.Lock()
 		if p.closed {
 			p.mu.Unlock()
 			return nil, false, net.ErrClosed
 		}
-		sp := p.sandboxes[key.SandboxID]
-		if sp != nil && sp.key != key {
-			toClose = p.detachSandboxLocked(key.SandboxID)
-			sp = nil
+		if bound == nil {
+			sp := p.sandboxes[key.SandboxID]
+			if sp != nil && sp.key != key {
+				toClose = p.detachSandboxLocked(key.SandboxID)
+				sp = nil
+			}
+			if sp == nil {
+				dialCtx, dialCancel := context.WithCancel(context.Background())
+				sp = &sandboxSSHPool{key: key, dialCtx: dialCtx, dialCancel: dialCancel}
+				p.sandboxes[key.SandboxID] = sp
+			}
+			bound = sp
+		} else if bound.evicted || p.sandboxes[key.SandboxID] != bound {
+			p.mu.Unlock()
+			return nil, false, errors.New("sandbox SSH pool evicted or rotated")
 		}
-		if sp == nil {
-			sp = &sandboxSSHPool{key: key}
-			p.sandboxes[key.SandboxID] = sp
-		}
+		sp := bound
 		if sp.activeTotal >= p.maxStreams {
 			p.mu.Unlock()
 			closeSSHClients(toClose)
@@ -144,6 +165,7 @@ func (p *SSHPool) acquire(ctx context.Context, key SSHPoolKey, ep protocol.Guest
 				if c.idleTimer != nil {
 					c.idleTimer.Stop()
 					c.idleTimer = nil
+					c.idleSeq++
 				}
 				c.active++
 				sp.activeTotal++
@@ -152,23 +174,24 @@ func (p *SSHPool) acquire(ctx context.Context, key SSHPoolKey, ep protocol.Guest
 				return c, true, nil
 			}
 		}
-		// Coalesce concurrent cold dials: each in-flight dial will keep 1 slot
-		// for its own caller and expose (maxChannels - 1) slots for waiters.
+		// Coalesce concurrent cold dials: each in-flight dial keeps 1 slot for
+		// its own caller and exposes (maxChannels - 1) slots for waiters in the
+		// current wave.
 		pendingForWaiters := sp.dialing * max(0, p.maxChannels-1)
-		if sp.waiters < pendingForWaiters && sp.dialDone != nil {
-			waitCh := sp.dialDone
-			sp.waiters++
+		if sp.wave != nil && sp.wave.waiters < pendingForWaiters {
+			w := sp.wave
+			w.waiters++
 			p.mu.Unlock()
 			closeSSHClients(toClose)
 			select {
-			case <-waitCh:
+			case <-w.ch:
 				p.mu.Lock()
-				sp.waiters--
+				w.waiters--
 				p.mu.Unlock()
 				continue
 			case <-ctx.Done():
 				p.mu.Lock()
-				sp.waiters--
+				w.waiters--
 				p.mu.Unlock()
 				return nil, false, ctx.Err()
 			}
@@ -179,41 +202,53 @@ func (p *SSHPool) acquire(ctx context.Context, key SSHPoolKey, ep protocol.Guest
 			return nil, false, errors.New("sandbox port-forward concurrency limit reached")
 		}
 		sp.dialing++
-		if sp.dialDone == nil {
-			sp.dialDone = make(chan struct{})
+		if sp.wave == nil {
+			sp.wave = &dialWave{ch: make(chan struct{})}
 		}
+		poolDialCtx := sp.dialCtx
 		p.mu.Unlock()
 		closeSSHClients(toClose)
 
-		cli, err := p.dialFunc(ctx, ep)
+		dialCtx, dialCancel := context.WithCancel(ctx)
+		stopEvict := context.AfterFunc(poolDialCtx, dialCancel)
+		cli, err := p.dialFunc(dialCtx, ep)
+		stopEvict()
+		dialCancel()
 
 		p.mu.Lock()
 		sp.dialing--
-		if sp.dialDone != nil {
-			close(sp.dialDone)
-			sp.dialDone = nil
+		if sp.wave != nil {
+			close(sp.wave.ch)
+			if sp.dialing > 0 && !sp.evicted && !p.closed {
+				sp.wave = &dialWave{ch: make(chan struct{})}
+			} else {
+				sp.wave = nil
+			}
 		}
 		if err != nil {
-			if len(sp.clients) == 0 && sp.dialing == 0 && sp.waiters == 0 && p.sandboxes[key.SandboxID] == sp {
+			if !sp.evicted && len(sp.clients) == 0 && sp.dialing == 0 && (sp.wave == nil || sp.wave.waiters == 0) && p.sandboxes[key.SandboxID] == sp {
+				sp.dialCancel()
 				delete(p.sandboxes, key.SandboxID)
 			}
 			p.mu.Unlock()
 			return nil, false, err
 		}
-		// Ensure pool was not closed and sandbox key did not rotate while dialing.
-		cur := p.sandboxes[key.SandboxID]
-		if p.closed || cur != sp || sp.key != key || sp.activeTotal >= p.maxStreams {
+		closed := p.closed
+		evicted := sp.evicted || p.sandboxes[key.SandboxID] != sp
+		atLimit := sp.activeTotal >= p.maxStreams
+		if closed || evicted || atLimit {
 			p.mu.Unlock()
 			_ = cli.Close()
-			if p.closed {
+			if closed {
 				return nil, false, net.ErrClosed
 			}
-			if cur == sp && sp.activeTotal >= p.maxStreams {
-				return nil, false, errors.New("sandbox port-forward concurrency limit reached")
+			if evicted {
+				return nil, false, errors.New("sandbox SSH pool evicted or rotated")
 			}
-			continue
+			return nil, false, errors.New("sandbox port-forward concurrency limit reached")
 		}
 		entry := &pooledSSH{
+			pool:   sp,
 			key:    key,
 			client: cli,
 			active: 1,
@@ -228,24 +263,26 @@ func (p *SSHPool) acquire(ctx context.Context, key SSHPoolKey, ep protocol.Guest
 func (p *SSHPool) releaseSlot(entry *pooledSSH) {
 	var closeClient *ssh.Client
 	p.mu.Lock()
-	sp := p.sandboxes[entry.key.SandboxID]
+	sp := entry.pool
 	if entry.active > 0 {
 		entry.active--
 	}
-	if sp != nil && sp.key == entry.key && sp.activeTotal > 0 {
+	if sp != nil && sp.activeTotal > 0 {
 		sp.activeTotal--
 	}
 	if entry.broken {
 		if entry.active == 0 {
 			closeClient = entry.client
 		}
-	} else if entry.active == 0 && !p.closed && sp != nil && sp.key == entry.key {
+	} else if entry.active == 0 && !p.closed && sp != nil && !sp.evicted && p.sandboxes[entry.key.SandboxID] == sp {
 		timeout := p.idleTimeout
 		if timeout <= 0 {
 			timeout = DefaultIdleSSHTimeout
 		}
+		entry.idleSeq++
+		seq := entry.idleSeq
 		entry.idleTimer = time.AfterFunc(timeout, func() {
-			p.expireIdle(entry)
+			p.expireIdle(entry, seq)
 		})
 	}
 	p.mu.Unlock()
@@ -260,9 +297,10 @@ func (p *SSHPool) evictEntry(entry *pooledSSH, releaseCallerSlot bool) {
 	if entry.idleTimer != nil {
 		entry.idleTimer.Stop()
 		entry.idleTimer = nil
+		entry.idleSeq++
 	}
-	sp := p.sandboxes[entry.key.SandboxID]
-	if sp != nil && sp.key == entry.key {
+	sp := entry.pool
+	if sp != nil {
 		if releaseCallerSlot {
 			if entry.active > 0 {
 				entry.active--
@@ -277,7 +315,8 @@ func (p *SSHPool) evictEntry(entry *pooledSSH, releaseCallerSlot bool) {
 				break
 			}
 		}
-		if len(sp.clients) == 0 && sp.dialing == 0 && sp.waiters == 0 {
+		if !sp.evicted && len(sp.clients) == 0 && sp.dialing == 0 && (sp.wave == nil || sp.wave.waiters == 0) && p.sandboxes[entry.key.SandboxID] == sp {
+			sp.dialCancel()
 			delete(p.sandboxes, entry.key.SandboxID)
 		}
 	} else if releaseCallerSlot && entry.active > 0 {
@@ -293,23 +332,25 @@ func (p *SSHPool) evictEntry(entry *pooledSSH, releaseCallerSlot bool) {
 	}
 }
 
-func (p *SSHPool) expireIdle(entry *pooledSSH) {
+func (p *SSHPool) expireIdle(entry *pooledSSH, seq uint64) {
 	var closeClient *ssh.Client
 	p.mu.Lock()
-	if p.closed || entry.broken || entry.active > 0 || entry.idleTimer == nil {
+	if p.closed || entry.broken || entry.active > 0 || entry.idleTimer == nil || entry.idleSeq != seq {
 		p.mu.Unlock()
 		return
 	}
 	entry.idleTimer = nil
 	entry.broken = true
-	if sp := p.sandboxes[entry.key.SandboxID]; sp != nil && sp.key == entry.key {
+	sp := entry.pool
+	if sp != nil {
 		for i, c := range sp.clients {
 			if c == entry {
 				sp.clients = append(sp.clients[:i], sp.clients[i+1:]...)
 				break
 			}
 		}
-		if len(sp.clients) == 0 && sp.dialing == 0 && sp.waiters == 0 {
+		if !sp.evicted && len(sp.clients) == 0 && sp.dialing == 0 && (sp.wave == nil || sp.wave.waiters == 0) && p.sandboxes[entry.key.SandboxID] == sp {
+			sp.dialCancel()
 			delete(p.sandboxes, entry.key.SandboxID)
 		}
 	}
@@ -321,7 +362,8 @@ func (p *SSHPool) expireIdle(entry *pooledSSH) {
 }
 
 // EvictSandbox immediately closes and removes all pooled SSH connections for a
-// sandbox (called on stop, delete, revocation, or boot change).
+// sandbox and cancels any in-flight handshakes (called on stop, delete,
+// revocation, or boot change).
 func (p *SSHPool) EvictSandbox(sandboxID string) {
 	if p == nil || sandboxID == "" {
 		return
@@ -373,15 +415,20 @@ func (p *SSHPool) detachSandboxLocked(sandboxID string) []*ssh.Client {
 		return nil
 	}
 	delete(p.sandboxes, sandboxID)
-	if sp.dialDone != nil {
-		close(sp.dialDone)
-		sp.dialDone = nil
+	sp.evicted = true
+	if sp.dialCancel != nil {
+		sp.dialCancel()
+	}
+	if sp.wave != nil {
+		close(sp.wave.ch)
+		sp.wave = nil
 	}
 	var toClose []*ssh.Client
 	for _, c := range sp.clients {
 		if c.idleTimer != nil {
 			c.idleTimer.Stop()
 			c.idleTimer = nil
+			c.idleSeq++
 		}
 		if !c.broken {
 			c.broken = true
@@ -408,8 +455,9 @@ type pooledSSHConn struct {
 }
 
 func (c *pooledSSHConn) Close() error {
-	err := c.Conn.Close()
+	var err error
 	c.once.Do(func() {
+		err = c.Conn.Close()
 		c.pool.releaseSlot(c.entry)
 	})
 	return err

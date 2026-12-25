@@ -137,6 +137,9 @@ func TestPostgresLifecycle(t *testing.T) {
 		{"RestoreExpiry", TestSnapshotRestoreTimeoutPollVsGCMatrix},
 		{"PortForwardLifecycle", TestPortForwardLifecycleAndRenewal},
 		{"CatalogListeningPorts", TestCatalogListeningPortsVisibilityAndCleanup},
+		{"PortForwardLegacyConsistency", TestPortForwardLegacyServiceAndConnectReservedPortsConsistency},
+		{"PortForwardDERPMetering", TestPortForwardDERPMeteringAttributionAndRenewalRecovery},
+		{"NodeRevocationEvents", TestControlNodeEventsWakesImmediatelyOnRevocation},
 	} {
 		t.Run(tc.name, tc.run)
 	}

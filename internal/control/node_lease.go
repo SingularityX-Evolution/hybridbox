@@ -97,7 +97,7 @@ func (s *Server) acquireNodeLease(w http.ResponseWriter, r *http.Request, a acto
 		}
 		for _, g := range grants {
 			if (g.TargetNodeID == n.ID || g.SourceNodeID == n.ID) && s.now().Before(g.ExpiresAt) {
-				if err := put(tx, "revoked-grant", g.ID, g.ID); err != nil {
+				if err := s.revokeGrant(tx, g.ID); err != nil {
 					return err
 				}
 			}
@@ -108,6 +108,13 @@ func (s *Server) acquireNodeLease(w http.ResponseWriter, r *http.Request, a acto
 		return s.audit(tx, n.ID, "node.lease.acquire", n.ID)
 	}); err != nil {
 		return err
+	}
+	if changed {
+		for id, entry := range s.listeningPorts {
+			if entry.nodeID == n.ID {
+				delete(s.listeningPorts, id)
+			}
+		}
 	}
 	write(w, 200, l)
 	return nil

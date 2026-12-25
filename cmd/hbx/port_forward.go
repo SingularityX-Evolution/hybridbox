@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -211,53 +212,98 @@ func (a *app) portForward(parent context.Context, args []string) error {
 		}
 	}
 
-	runCtx, cancel := context.WithCancel(parent)
-	defer cancel()
-
-	var wg sync.WaitGroup
-	errCh := make(chan error, len(forwards)*2)
-	reportErr := func(err error) {
-		if err == nil || errors.Is(err, context.Canceled) {
-			return
-		}
-		select {
-		case errCh <- err:
-		default:
-		}
-		cancel()
-	}
-
+	runners := make([]portForwardRunner, 0, len(forwards))
 	for _, fwd := range forwards {
 		fwd := fwd
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			err := fwd.session.Maintain(runCtx, func(checkCtx context.Context) (protocol.SignedGrant, error) {
-				return renewPortForwardGrant(checkCtx, c, fwd.grant)
-			})
-			reportErr(err)
-		}()
-		go func() {
-			defer wg.Done()
-			err := transport.Forward(runCtx, fwd.listener, fwd.session.Dial)
-			reportErr(err)
-		}()
+		runners = append(runners, portForwardRunner{
+			remotePort: fwd.spec.RemotePort,
+			closeFn: func() {
+				_ = fwd.listener.Close()
+				_ = fwd.session.Close()
+			},
+			maintainFn: func(pctx context.Context) error {
+				return fwd.session.Maintain(pctx, func(checkCtx context.Context) (protocol.SignedGrant, error) {
+					return renewPortForwardGrant(checkCtx, c, fwd.grant)
+				})
+			},
+			forwardFn: func(pctx context.Context) error {
+				return transport.Forward(pctx, fwd.listener, fwd.session.Dial)
+			},
+		})
 	}
+	return runPortForwards(parent, a.errout, runners)
+}
 
-	<-runCtx.Done()
-	for _, f := range forwards {
-		_ = f.listener.Close()
-		_ = f.session.Close()
+type portForwardRunner struct {
+	remotePort int
+	closeFn    func()
+	maintainFn func(context.Context) error
+	forwardFn  func(context.Context) error
+}
+
+// runPortForwards isolates each forwarded port in its own child context so a
+// single-port failure closes only that listener and session without interrupting
+// healthy sibling ports. It waits for every listener and per-stream goroutine
+// before returning.
+func runPortForwards(parent context.Context, errout io.Writer, runners []portForwardRunner) error {
+	var wg sync.WaitGroup
+	var errMu sync.Mutex
+	var firstErr error
+	for _, runner := range runners {
+		runner := runner
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			portCtx, portCancel := context.WithCancel(parent)
+			defer portCancel()
+			defer runner.closeFn()
+
+			var portWG sync.WaitGroup
+			portErrCh := make(chan error, 2)
+			report := func(err error) {
+				if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, net.ErrClosed) {
+					return
+				}
+				select {
+				case portErrCh <- err:
+				default:
+				}
+				portCancel()
+			}
+			portWG.Add(2)
+			go func() {
+				defer portWG.Done()
+				report(runner.maintainFn(portCtx))
+			}()
+			go func() {
+				defer portWG.Done()
+				report(runner.forwardFn(portCtx))
+			}()
+			<-portCtx.Done()
+			runner.closeFn()
+			portWG.Wait()
+			close(portErrCh)
+			if parent.Err() != nil {
+				return
+			}
+			for err := range portErrCh {
+				if errout != nil {
+					fmt.Fprintf(errout, "port-forward :%d stopped: %v\n", runner.remotePort, err)
+				}
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				errMu.Unlock()
+				break
+			}
+		}()
 	}
 	wg.Wait()
-	close(errCh)
 	if parent.Err() != nil {
 		return nil
 	}
-	for err := range errCh {
-		return err
-	}
-	return nil
+	return firstErr
 }
 
 func initialPortForwardGrant(signed protocol.SignedGrant, sandbox, peer, project string, port int, now time.Time) (protocol.Grant, error) {

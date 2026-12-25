@@ -29,9 +29,10 @@ type testSSHServer struct {
 	mu          sync.Mutex
 	serverConns []*ssh.ServerConn
 	ln          net.Listener
-	// allowHosts controls which loopback hosts direct-tcpip dials.
-	// Defaults to both 127.0.0.1 and ::1.
+	// rejectIPv4 rejects 127.0.0.1 direct-tcpip dials with ConnectionFailed.
 	rejectIPv4 atomic.Bool
+	// rejectPorts maps port -> ssh.RejectionReason for testing channel rejections.
+	rejectPorts map[int]ssh.RejectionReason
 }
 
 func startTestSSHServer(t *testing.T) *testSSHServer {
@@ -105,6 +106,13 @@ func startTestSSHServer(t *testing.T) *testSSHServer {
 					}
 					if target.Host == "127.0.0.1" && srv.rejectIPv4.Load() {
 						_ = req.Reject(ssh.ConnectionFailed, "ipv4 refused")
+						continue
+					}
+					srv.mu.Lock()
+					reason, blocked := srv.rejectPorts[int(target.Port)]
+					srv.mu.Unlock()
+					if blocked {
+						_ = req.Reject(reason, "channel rejected by test policy")
 						continue
 					}
 					up, err := net.Dial("tcp", net.JoinHostPort(target.Host, strconv.Itoa(int(target.Port))))
@@ -374,5 +382,236 @@ func TestSSHPoolIsolatesBootIDChangeAndIdleExpiry(t *testing.T) {
 	_ = c4.Close()
 	if srv.handshakes.Load() != 3 {
 		t.Fatalf("idle SSH connection was not cleaned up: %d", srv.handshakes.Load())
+	}
+}
+
+func TestSSHPoolChannelRejectionPreservesHealthySiblingStreams(t *testing.T) {
+	for _, ipv6 := range []bool{false, true} {
+		name := "ipv4"
+		if ipv6 {
+			name = "ipv6"
+		}
+		t.Run(name, func(t *testing.T) {
+			var echoPort int
+			var err error
+			if ipv6 {
+				echoPort, err = startEchoServer(t, "tcp6", "[::1]:0")
+				if err != nil {
+					t.Skipf("IPv6 loopback unavailable: %v", err)
+				}
+			} else {
+				echoPort, err = startEchoServer(t, "tcp4", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			srv := startTestSSHServer(t)
+			srv.rejectIPv4.Store(ipv6)
+			srv.rejectPorts = map[int]ssh.RejectionReason{
+				19001: ssh.Prohibited,
+				19002: ssh.ResourceShortage,
+			}
+			pool := NewSSHPool()
+			defer pool.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			// Open healthy stream A on the shared SSH connection.
+			streamA, err := pool.DialGuest(ctx, "sbx-ch", "boot-1", srv.ep, echoPort)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer streamA.Close()
+
+			// Stream B hits Prohibited and ResourceShortage on the SAME SSH client.
+			for _, badPort := range []int{19001, 19002} {
+				if c, err := pool.DialGuest(ctx, "sbx-ch", "boot-1", srv.ep, badPort); err == nil {
+					c.Close()
+					t.Fatalf("rejected port %d unexpectedly succeeded", badPort)
+				}
+			}
+
+			// Stream A must remain alive with zero interruption and 1 SSH handshake total.
+			for i := 0; i < 4; i++ {
+				msg := fmt.Sprintf("alive-%d", i)
+				if _, err := streamA.Write([]byte(msg)); err != nil {
+					t.Fatalf("stream A broken after sibling channel rejection: %v", err)
+				}
+				buf := make([]byte, len(msg))
+				if _, err := io.ReadFull(streamA, buf); err != nil || string(buf) != msg {
+					t.Fatalf("stream A read failed: %q %v", buf, err)
+				}
+			}
+			if srv.handshakes.Load() != 1 {
+				t.Fatalf("channel rejection evicted healthy SSH client: handshakes=%d", srv.handshakes.Load())
+			}
+		})
+	}
+}
+
+func TestSSHPoolOutOfOrderBootChangeAndDelayedRelease(t *testing.T) {
+	srv := startTestSSHServer(t)
+	echoPort, err := startEchoServer(t, "tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := NewSSHPool()
+	defer pool.Close()
+
+	dialAEntered := make(chan struct{})
+	dialARelease := make(chan struct{})
+	var dialNum atomic.Int32
+	origDial := pool.dialFunc
+	pool.dialFunc = func(ctx context.Context, ep protocol.GuestEndpoint) (*ssh.Client, error) {
+		n := dialNum.Add(1)
+		if n == 1 {
+			close(dialAEntered)
+			select {
+			case <-dialARelease:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return origDial(ctx, ep)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Start stale dial A (boot-A), pause mid-handshake.
+	errA := make(chan error, 1)
+	go func() {
+		c, err := pool.DialGuest(ctx, "sbx-race", "boot-A", srv.ep, echoPort)
+		if c != nil {
+			_ = c.Close()
+		}
+		errA <- err
+	}()
+	<-dialAEntered
+
+	// While A is mid-handshake, B arrives with boot-B and establishes a new pool.
+	connB, err := pool.DialGuest(ctx, "sbx-race", "boot-B", srv.ep, echoPort)
+	if err != nil {
+		t.Fatalf("boot-B dial failed: %v", err)
+	}
+	defer connB.Close()
+
+	// Release A (if not already cancelled by detach); A must fail without evicting B!
+	close(dialARelease)
+	if err := <-errA; err == nil {
+		t.Fatal("stale boot-A dial unexpectedly succeeded after boot-B rotation")
+	}
+
+	// Verify B is still alive and its pool is intact.
+	if _, err := connB.Write([]byte("still-b")); err != nil {
+		t.Fatalf("boot-B connection killed by stale boot-A: %v", err)
+	}
+	buf := make([]byte, 7)
+	if _, err := io.ReadFull(connB, buf); err != nil || string(buf) != "still-b" {
+		t.Fatalf("boot-B echo failed: %q %v", buf, err)
+	}
+
+	// Same-key eviction + rebuild + delayed Close of old stream must not decrement new pool's activeTotal.
+	pool.dialFunc = origDial
+	oldConn, err := pool.DialGuest(ctx, "sbx-rekey", "boot-1", srv.ep, echoPort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.EvictSandbox("sbx-rekey")
+	newConn, err := pool.DialGuest(ctx, "sbx-rekey", "boot-1", srv.ep, echoPort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer newConn.Close()
+	// Delayed close of oldConn from evicted pool.
+	_ = oldConn.Close()
+
+	pool.mu.Lock()
+	sp := pool.sandboxes["sbx-rekey"]
+	activeTotal := 0
+	if sp != nil {
+		activeTotal = sp.activeTotal
+	}
+	pool.mu.Unlock()
+	if activeTotal != 1 {
+		t.Fatalf("delayed release corrupted rebuilt pool activeTotal=%d want 1", activeTotal)
+	}
+}
+
+func TestSSHPoolColdStart48SuccessAnd49thLimit(t *testing.T) {
+	srv := startTestSSHServer(t)
+	echoPort, err := startEchoServer(t, "tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := NewSSHPool()
+	defer pool.Close()
+
+	// Pause handshakes #2..#6 until handshake #1 finishes to prove wave re-arming
+	// never prematurely rejects waiters when remaining dials are still in flight.
+	firstDone := make(chan struct{})
+	releaseOthers := make(chan struct{})
+	var dialSeq atomic.Int32
+	origDial := pool.dialFunc
+	pool.dialFunc = func(ctx context.Context, ep protocol.GuestEndpoint) (*ssh.Client, error) {
+		n := dialSeq.Add(1)
+		if n > 1 && n <= 6 {
+			select {
+			case <-releaseOthers:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		cli, err := origDial(ctx, ep)
+		if n == 1 {
+			close(firstDone)
+		}
+		return cli, err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	const capTotal = DefaultMaxTotalStreamsPerSandbox // 48
+	conns := make([]net.Conn, capTotal)
+	errCh := make(chan error, capTotal)
+	var wg sync.WaitGroup
+	for i := 0; i < capTotal; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			c, err := pool.DialGuest(ctx, "sbx-48", "boot-1", srv.ep, echoPort)
+			if err != nil {
+				errCh <- fmt.Errorf("stream %d: %w", idx, err)
+				return
+			}
+			conns[idx] = c
+		}(i)
+	}
+	<-firstDone
+	// Let wave 1 wake up and settle into wave 2 before releasing handshakes #2..#6.
+	time.Sleep(40 * time.Millisecond)
+	close(releaseOthers)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	defer func() {
+		for _, c := range conns {
+			if c != nil {
+				_ = c.Close()
+			}
+		}
+	}()
+
+	// 49th concurrent stream must be rejected cleanly with concurrency limit.
+	if c, err := pool.DialGuest(ctx, "sbx-48", "boot-1", srv.ep, echoPort); err == nil {
+		_ = c.Close()
+		t.Fatal("49th concurrent stream bypassed 48-stream limit")
+	}
+	if hs := srv.handshakes.Load(); hs != DefaultMaxSSHPerSandbox {
+		t.Fatalf("expected %d SSH handshakes for 48 streams, got %d", DefaultMaxSSHPerSandbox, hs)
 	}
 }

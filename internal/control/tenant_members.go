@@ -349,7 +349,7 @@ func (d *tenantDirectory) revokeGrants(tx *storeTx, projects map[string]bool, su
 		if !projects[d.s.projectOf(g.Project)] || (subject != "" && g.Actor != subject) || !now.Before(g.ExpiresAt) {
 			continue
 		}
-		if err := put(tx, "revoked-grant", g.ID, g.ID); err != nil {
+		if err := d.s.revokeGrant(tx, g.ID); err != nil {
 			return err
 		}
 	}

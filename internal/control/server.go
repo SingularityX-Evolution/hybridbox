@@ -76,11 +76,15 @@ type Server struct {
 	remote             RemoteProvider
 	remoteInFlight     map[string]bool
 	listeningPorts     map[string]sandboxListeningPorts
+	revocations        revocationBroker
 }
 
 type sandboxListeningPorts struct {
-	bootID string
-	ports  []protocol.ListeningPort
+	bootID     string
+	nodeID     string
+	leaseEpoch int64
+	observedAt time.Time
+	ports      []protocol.ListeningPort
 }
 
 func (s *Server) sandboxListeningPorts(b protocol.Sandbox) []protocol.ListeningPort {
@@ -88,7 +92,10 @@ func (s *Server) sandboxListeningPorts(b protocol.Sandbox) []protocol.ListeningP
 		return nil
 	}
 	entry, ok := s.listeningPorts[b.ID]
-	if !ok || entry.bootID != b.BootID || len(entry.ports) == 0 {
+	if !ok || entry.bootID != b.BootID || entry.nodeID != b.NodeID || len(entry.ports) == 0 {
+		return nil
+	}
+	if entry.observedAt.IsZero() || s.now().Sub(entry.observedAt) > 30*time.Second {
 		return nil
 	}
 	return protocol.SanitizeListeningPorts(entry.ports, b.NetworkPolicy)
@@ -272,6 +279,7 @@ func newServer(parent context.Context, cfg Config, recovery bool) (*Server, erro
 }
 func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
+		s.revocations.Close()
 		s.identityPolicy.closed.Store(true)
 		s.identityPolicy.invalidate()
 		if s.cancelM2 != nil {
@@ -360,6 +368,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasPrefix(r.URL.Path, "/v1/remote/") {
 		s.serveRemote(w, r, a, requestedProject)
+		return
+	}
+	if a.node != nil && r.URL.Path == "/v1/nodes/self/events" && r.Method == http.MethodGet {
+		s.serveNodeEvents(w, r, a)
 		return
 	}
 	s.mu.Lock()
@@ -737,9 +749,16 @@ func (s *Server) tx(f func(*storeTx) error) error {
 	if e != nil {
 		return e
 	}
-	defer tx.Rollback()
+	defer func() {
+		s.revocations.ClearTx(tx)
+		_ = tx.Rollback()
+	}()
 	if e = f(tx); e != nil {
 		return e
 	}
-	return tx.Commit()
+	if e = tx.Commit(); e != nil {
+		return e
+	}
+	s.revocations.CommitTx(tx)
+	return nil
 }

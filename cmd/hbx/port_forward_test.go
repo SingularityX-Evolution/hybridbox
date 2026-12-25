@@ -153,3 +153,63 @@ func TestPortForwardInitialGrantAndRenewalClassification(t *testing.T) {
 		})
 	}
 }
+
+func TestPortForwardIsolatesSinglePortFailureFromHealthySiblings(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	siblingAliveAfterFail := make(chan struct{})
+	failDone := make(chan struct{})
+	var errout bytes.Buffer
+
+	runners := []portForwardRunner{
+		{
+			remotePort: 3000,
+			closeFn:    func() {},
+			maintainFn: func(pctx context.Context) error {
+				defer close(failDone)
+				return transport.ErrPortForwardAuthorizationDenied
+			},
+			forwardFn: func(pctx context.Context) error {
+				<-pctx.Done()
+				return nil
+			},
+		},
+		{
+			remotePort: 5173,
+			closeFn:    func() {},
+			maintainFn: func(pctx context.Context) error {
+				<-failDone
+				time.Sleep(50 * time.Millisecond)
+				if pctx.Err() != nil {
+					return errors.New("healthy sibling cancelled by failing port")
+				}
+				close(siblingAliveAfterFail)
+				<-pctx.Done()
+				return nil
+			},
+			forwardFn: func(pctx context.Context) error {
+				<-pctx.Done()
+				return nil
+			},
+		},
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- runPortForwards(ctx, &errout, runners)
+	}()
+
+	select {
+	case <-siblingAliveAfterFail:
+	case <-time.After(time.Second):
+		t.Fatal("healthy sibling port 5173 did not remain alive after port 3000 failed")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("unexpected error on parent signal shutdown: %v", err)
+	}
+	if !strings.Contains(errout.String(), "port-forward :3000 stopped") {
+		t.Fatalf("missing isolated failure log: %q", errout.String())
+	}
+}

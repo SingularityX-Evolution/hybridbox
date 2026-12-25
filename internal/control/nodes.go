@@ -47,7 +47,7 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 	if e != nil {
 		return e
 	}
-	out := protocol.Desired{Commands: []protocol.Command{}, Sandboxes: []protocol.Sandbox{}, Services: []protocol.Service{}, Links: []protocol.Link{}, RevokedGrants: revoked, PolicyRevision: revision, GrantPublicKey: s.publicKey()}
+	out := protocol.Desired{Commands: []protocol.Command{}, Sandboxes: []protocol.Sandbox{}, Services: []protocol.Service{}, Links: []protocol.Link{}, RevokedGrants: revoked, PolicyRevision: revision, GrantPublicKey: s.publicKey(), SupportsListeningPorts: true}
 	out.LeaseEpoch = lease.Epoch
 	byID := map[string]protocol.Sandbox{}
 	for _, b := range sandboxes {
@@ -394,7 +394,7 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 			}
 			for _, g := range grants {
 				if (g.SourceNodeID == n.ID || g.TargetNodeID == n.ID) && s.now().Before(g.ExpiresAt) {
-					if e = put(tx, "revoked-grant", g.ID, g.ID); e != nil {
+					if e = s.revokeGrant(tx, g.ID); e != nil {
 						return e
 					}
 				}
@@ -576,7 +576,7 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 					}
 					for _, g := range grants {
 						if (g.SourceSandboxID == b.ID || g.TargetSandboxID == b.ID) && s.now().Before(g.ExpiresAt) {
-							if e = put(tx, "revoked-grant", g.ID, g.ID); e != nil {
+							if e = s.revokeGrant(tx, g.ID); e != nil {
 								return e
 							}
 						}
@@ -630,8 +630,11 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 			}
 			if b.Observed == "running" && b.Desired == "running" && b.Readiness == "ready" && !b.AccessRevoked && b.BootID != "" && obs.Workload != nil && len(obs.Workload.ListeningPorts) > 0 {
 				portUpdates[b.ID] = sandboxListeningPorts{
-					bootID: b.BootID,
-					ports:  protocol.SanitizeListeningPorts(obs.Workload.ListeningPorts, b.NetworkPolicy),
+					bootID:     b.BootID,
+					nodeID:     n.ID,
+					leaseEpoch: lease.Epoch,
+					observedAt: s.now(),
+					ports:      protocol.SanitizeListeningPorts(obs.Workload.ListeningPorts, b.NetworkPolicy),
 				}
 			} else {
 				portUpdates[b.ID] = sandboxListeningPorts{}

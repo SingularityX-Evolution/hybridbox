@@ -100,6 +100,9 @@ func sendOOBRenewal(ctx context.Context, s *Server, signed protocol.SignedGrant,
 		return err
 	}
 	if !r.OK {
+		if r.Denied {
+			return fmt.Errorf("%w: %s", ErrPortForwardAuthorizationDenied, r.Error)
+		}
 		return errors.New("renewal denied: " + r.Error)
 	}
 	return nil
@@ -270,7 +273,7 @@ func TestPortForwardRenewalRejectsUnauthorizedAndInvalidGrants(t *testing.T) {
 		"wrong-port",
 		"wrong-generation",
 		"wrong-signature",
-		"replay",
+		"regressed-issue",
 		"same-expiry",
 		"policy-regression",
 		"revoked",
@@ -304,8 +307,8 @@ func TestPortForwardRenewalRejectsUnauthorizedAndInvalidGrants(t *testing.T) {
 				next.TargetPort = 8080
 			case "wrong-generation":
 				next.TargetGeneration++
-			case "replay":
-				next = g
+			case "regressed-issue":
+				next.IssuedAt = g.IssuedAt.Add(-time.Millisecond)
 			case "same-expiry":
 				next.ExpiresAt = g.ExpiresAt
 			case "policy-regression":
@@ -324,6 +327,312 @@ func TestPortForwardRenewalRejectsUnauthorizedAndInvalidGrants(t *testing.T) {
 				t.Fatalf("mode %s: unauthorized renewal was accepted", mode)
 			}
 		})
+	}
+}
+
+func TestPortForwardConcurrentDialWithBatchRenewal(t *testing.T) {
+	const ttl = 260 * time.Millisecond
+	s, g0, priv, openStream, renewStreams := portForwardTestFixture(t, ttl)
+
+	// Gate stream B's server-side Dial so B is already registered in s.portStreams
+	// when batch renewal G1 runs and ACKs, before B's handshake completes.
+	var dialCount atomic.Int32
+	bEnteredDial := make(chan struct{})
+	bReleaseDial := make(chan struct{})
+	origDial := s.cfg.Dial
+	s.cfg.Dial = func(ctx context.Context, sb protocol.Sandbox, svc protocol.Service) (net.Conn, error) {
+		if dialCount.Add(1) == 2 {
+			close(bEnteredDial)
+			select {
+			case <-bReleaseDial:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return origDial(ctx, sb, svc)
+	}
+
+	initial := signPortForwardGrant(t, priv, g0)
+	session, err := newPortForwardSession(initial, openStream, renewStreams, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Stream A opens normally under G0.
+	streamA, err := session.Dial(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer streamA.Close()
+
+	// Stream B starts dialing under G0 and pauses inside server Dial.
+	type dialRes struct {
+		c   net.Conn
+		err error
+	}
+	resB := make(chan dialRes, 1)
+	go func() {
+		c, err := session.Dial(ctx)
+		resB <- dialRes{c, err}
+	}()
+	<-bEnteredDial
+
+	// Issue G1 and apply batch renewal while B is registered on server but not yet returned to client.
+	time.Sleep(10 * time.Millisecond)
+	g1 := g0
+	g1.IssuedAt = time.Now().UTC()
+	g1.ExpiresAt = g1.IssuedAt.Add(1200 * time.Millisecond)
+	g1.PolicyRevision++
+	signedG1 := signPortForwardGrant(t, priv, g1)
+
+	session.mu.Lock()
+	session.signed = signedG1
+	session.grant = g1
+	session.mu.Unlock()
+	if err := session.propagateRenewal(ctx, signedG1, g1, g0.ExpiresAt); err != nil {
+		t.Fatalf("batch renewal failed: %v", err)
+	}
+
+	// Now release B: client Dial must idempotently confirm G1 on B and extend B's local deadline.
+	close(bReleaseDial)
+	rb := <-resB
+	if rb.err != nil {
+		t.Fatalf("stream B failed after concurrent batch renewal: %v", rb.err)
+	}
+	streamB := rb.c
+	defer streamB.Close()
+
+	// Wait past G0.ExpiresAt and verify BOTH A and B still transfer bidirectionally!
+	time.Sleep(time.Until(g0.ExpiresAt) + 120*time.Millisecond)
+	for name, c := range map[string]net.Conn{"A": streamA, "B": streamB} {
+		msg := []byte("post-g0-" + name)
+		if _, err := c.Write(msg); err != nil {
+			t.Fatalf("stream %s write failed past G0 expiry: %v", name, err)
+		}
+		got := make([]byte, len(msg))
+		if _, err := io.ReadFull(c, got); err != nil || !bytes.Equal(got, msg) {
+			t.Fatalf("stream %s read failed past G0 expiry: %q %v", name, got, err)
+		}
+	}
+}
+
+func TestPortForwardOOBRetryDoesNotRepeatControlRenewAndSkipsExpiredSibling(t *testing.T) {
+	const ttl = 900 * time.Millisecond
+	s, g0, priv, openStream, realRenew := portForwardTestFixture(t, ttl)
+
+	// Inject an already-expired sibling stream on the server to verify batch renewal skips it
+	// rather than vetoing healthy sibling streams.
+	expiredConn, expiredPeer := net.Pipe()
+	defer expiredConn.Close()
+	defer expiredPeer.Close()
+	expiredGrant := g0
+	expiredGrant.ExpiresAt = time.Now().Add(-time.Second)
+	s.mu.Lock()
+	s.active[expiredConn] = expiredGrant
+	s.portStreams[expiredConn] = &portForwardStream{
+		id:      "pf-expired-sibling",
+		peer:    g0.SourcePeerKey,
+		conn:    expiredConn,
+		changed: make(chan struct{}, 1),
+	}
+	s.mu.Unlock()
+
+	var oobAttempts atomic.Int64
+	flakyRenew := func(ctx context.Context, signed protocol.SignedGrant, streamID string) error {
+		n := oobAttempts.Add(1)
+		if n == 1 {
+			return errors.New("transient OOB transport blip")
+		}
+		if n == 2 {
+			// Simulate lost ACK: server actually applies G1, client sees error!
+			if err := realRenew(ctx, signed, streamID); err != nil {
+				return err
+			}
+			return errors.New("lost OOB ACK")
+		}
+		// 3rd attempt must succeed idempotently on server!
+		return realRenew(ctx, signed, streamID)
+	}
+
+	initial := signPortForwardGrant(t, priv, g0)
+	session, err := newPortForwardSession(initial, openStream, flakyRenew, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	stream, err := session.Dial(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+
+	var httpRenewCalls atomic.Int64
+	renewDone := make(chan struct{})
+	var mu sync.Mutex
+	cur := g0
+	go func() {
+		_ = session.Maintain(ctx, func(context.Context) (protocol.SignedGrant, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			calls := httpRenewCalls.Add(1)
+			now := time.Now().UTC()
+			if !now.After(cur.IssuedAt) {
+				now = cur.IssuedAt.Add(time.Millisecond)
+			}
+			cur.IssuedAt = now
+			cur.ExpiresAt = now.Add(2 * time.Second)
+			cur.PolicyRevision++
+			if calls == 1 {
+				defer func() {
+					go func() {
+						// Signal once OOB finishes retrying.
+						for oobAttempts.Load() < 3 {
+							time.Sleep(10 * time.Millisecond)
+						}
+						close(renewDone)
+					}()
+				}()
+			}
+			return authz.Sign(priv, cur)
+		})
+	}()
+
+	select {
+	case <-renewDone:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for flaky OOB renewal to converge")
+	}
+	// Wait past original G0 expiry and verify stream is still healthy and HTTP renew was only called ONCE.
+	time.Sleep(time.Until(g0.ExpiresAt) + 80*time.Millisecond)
+	if got := httpRenewCalls.Load(); got != 1 {
+		t.Fatalf("HTTP control renew called %d times during OOB retry, want strictly 1", got)
+	}
+	if _, err := stream.Write([]byte("healthy")); err != nil {
+		t.Fatalf("healthy stream failed after OOB retry: %v", err)
+	}
+	buf := make([]byte, 7)
+	if _, err := io.ReadFull(stream, buf); err != nil || string(buf) != "healthy" {
+		t.Fatalf("healthy stream echo failed: %q %v", buf, err)
+	}
+}
+
+type failingReadConn struct {
+	net.Conn
+	err error
+}
+
+func (f *failingReadConn) Read([]byte) (int, error) { return 0, f.err }
+
+func TestBridgeHardErrorCancelsSilentPeerAndCleanHalfCloseWorks(t *testing.T) {
+	t.Run("hard-error-cancels-silent-reverse", func(t *testing.T) {
+		a1, a2 := net.Pipe()
+		b1, b2 := net.Pipe()
+		defer a2.Close()
+		defer b2.Close()
+		// b2 never writes or closes (silent peer), while a1 hits a hard read error.
+		done := make(chan struct{})
+		go func() {
+			bridge(context.Background(), &failingReadConn{Conn: a1, err: errors.New("connection reset by peer")}, b1)
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("bridge hung waiting on silent peer after hard error")
+		}
+	})
+
+	t.Run("clean-eof-preserves-half-close", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		upstreamDone := make(chan error, 1)
+		go func() {
+			c, err := ln.Accept()
+			if err != nil {
+				upstreamDone <- err
+				return
+			}
+			defer c.Close()
+			got, err := io.ReadAll(c)
+			if err != nil || string(got) != "ping" {
+				upstreamDone <- fmt.Errorf("upstream got %q err=%v", got, err)
+				return
+			}
+			_, err = c.Write([]byte("pong"))
+			upstreamDone <- err
+		}()
+		lnClient, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lnClient.Close()
+		go func() {
+			a, err := lnClient.Accept()
+			if err != nil {
+				return
+			}
+			b, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				a.Close()
+				return
+			}
+			bridge(context.Background(), a, b)
+		}()
+		cli, err := net.Dial("tcp", lnClient.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cli.Close()
+		if _, err := cli.Write([]byte("ping")); err != nil {
+			t.Fatal(err)
+		}
+		if err := cli.(*net.TCPConn).CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := io.ReadAll(cli)
+		if err != nil || string(resp) != "pong" {
+			t.Fatalf("half-close response %q err=%v", resp, err)
+		}
+		if err := <-upstreamDone; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestPortForwardSessionCloseWakesMaintain(t *testing.T) {
+	_, g, priv, openStream, renewStreams := portForwardTestFixture(t, time.Minute)
+	session, err := newPortForwardSession(signPortForwardGrant(t, priv, g), openStream, renewStreams, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var renewCalls atomic.Int64
+	done := make(chan error, 1)
+	go func() {
+		done <- session.Maintain(context.Background(), func(context.Context) (protocol.SignedGrant, error) {
+			renewCalls.Add(1)
+			return protocol.SignedGrant{}, errors.New("should not be called")
+		})
+	}()
+	time.Sleep(20 * time.Millisecond)
+	_ = session.Close()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Session.Close did not wake Maintain promptly")
+	}
+	if renewCalls.Load() != 0 {
+		t.Fatalf("Maintain invoked renew after Session.Close: %d", renewCalls.Load())
 	}
 }
 

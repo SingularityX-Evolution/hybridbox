@@ -517,6 +517,7 @@ func (a *agent) ready(ctx context.Context, b protocol.Sandbox, state protocol.Ru
 		}
 		a.forwards[key] = f
 		a.forwardBoot[key] = boot
+		a.setStorageInternalPorts(s.ID, key, boot, f.Mappings)
 		return f.Mappings, nil
 	}}
 	if len(b.Mounts) > 0 {
@@ -583,11 +584,13 @@ func (a *agent) closeForwards(sandbox string) {
 	}
 	if sandbox == "" {
 		clear(a.prepared)
+		a.clearInternalPorts("")
 		if a.sshPool != nil {
 			a.sshPool.EvictAll()
 		}
 	} else {
 		delete(a.prepared, sandbox)
+		a.clearInternalPorts(sandbox)
 		if a.sshPool != nil {
 			a.sshPool.EvictSandbox(sandbox)
 		}

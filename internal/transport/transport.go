@@ -211,10 +211,17 @@ func (s *Server) Close() error {
 	}
 	s.closed = true
 	conns := make([]net.Conn, 0, len(s.active))
+	var cancels []context.CancelFunc
 	for c := range s.active {
 		conns = append(conns, c)
+		if pf, ok := s.portStreams[c]; ok && pf.cancel != nil {
+			cancels = append(cancels, pf.cancel)
+		}
 	}
 	s.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 	for _, c := range conns {
 		_ = c.Close()
 	}
@@ -343,7 +350,8 @@ func (s *Server) handleWithPeer(parent context.Context, c net.Conn, peer string)
 	}
 	if g.Action == "port-forward" && h.Renew != nil {
 		if err := s.renewPortForwardStreams(parent, peer, g, h.Renew.StreamID); err != nil {
-			_ = writeFrame(c, response{Error: "renewal denied"})
+			denied := errors.Is(err, ErrPortForwardAuthorizationDenied)
+			_ = writeFrame(c, response{Error: "renewal denied", Denied: denied})
 			return
 		}
 		_ = writeFrame(c, response{OK: true, StreamRenewal: true})
@@ -357,6 +365,13 @@ func (s *Server) handleWithPeer(parent context.Context, c net.Conn, peer string)
 		ctx, cancel = context.WithDeadline(parent, g.ExpiresAt)
 	}
 	defer cancel()
+	// Set the initial port-forward deadline BEFORE publishing into s.portStreams
+	// so a concurrent OOB renewal can never be overwritten by an older deadline.
+	if g.Action == "port-forward" {
+		if err := c.SetDeadline(g.ExpiresAt); err != nil {
+			return
+		}
+	}
 	s.mu.Lock()
 	if s.closed || s.revoked[g.ID] || s.revoked[g.LinkID] {
 		s.mu.Unlock()
@@ -460,6 +475,7 @@ type response struct {
 	OK              bool                 `json:"ok,omitempty"`
 	TerminalRenewal bool                 `json:"terminal_renewal,omitempty"`
 	StreamRenewal   bool                 `json:"stream_renewal,omitempty"`
+	Denied          bool                 `json:"denied,omitempty"`
 	Error           string               `json:"error,omitempty"`
 	Result          *protocol.ExecResult `json:"result,omitempty"`
 }
@@ -493,11 +509,21 @@ func readFrame(r io.Reader, v any) error {
 	return json.Unmarshal(raw, v)
 }
 func bridge(ctx context.Context, a, b net.Conn) {
+	bctx, bcancel := context.WithCancel(ctx)
+	defer bcancel()
 	done := make(chan struct{}, 2)
 	copyOne := func(dst, src net.Conn) {
-		_, _ = io.Copy(dst, src)
-		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
+		_, err := io.Copy(dst, src)
+		if err == nil {
+			if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+				_ = cw.CloseWrite()
+			}
+		} else {
+			// Hard I/O error (not clean EOF): cancel both directions so a silent
+			// reverse peer cannot stall cleanup indefinitely.
+			bcancel()
+			_ = a.Close()
+			_ = b.Close()
 		}
 		done <- struct{}{}
 	}
@@ -505,9 +531,12 @@ func bridge(ctx context.Context, a, b net.Conn) {
 	go copyOne(b, a)
 	for i := 0; i < 2; i++ {
 		select {
-		case <-ctx.Done():
+		case <-bctx.Done():
 			_ = a.Close()
 			_ = b.Close()
+			for j := i; j < 2; j++ {
+				<-done
+			}
 			return
 		case <-done:
 		}
@@ -768,6 +797,8 @@ func Forward(ctx context.Context, ln net.Listener, dial func(context.Context) (n
 		case <-done:
 		}
 	}()
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	for {
 		a, err := ln.Accept()
 		if err != nil {
@@ -776,7 +807,9 @@ func Forward(ctx context.Context, ln net.Listener, dial func(context.Context) (n
 			}
 			return err
 		}
+		wg.Add(1)
 		go func() {
+			defer wg.Done()
 			defer a.Close()
 			b, err := dial(ctx)
 			if err != nil {

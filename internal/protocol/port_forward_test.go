@@ -73,12 +73,15 @@ func TestSanitizeListeningPorts(t *testing.T) {
 		t.Fatalf("unexpected sanitized process: %+v", got[2])
 	}
 	var many []ListeningPort
-	for p := 10000; p < 10050; p++ {
-		many = append(many, ListeningPort{Port: p, Address: "127.0.0.1", Process: "app"})
+	for p := 20000; p >= 10000; p-- {
+		many = append(many, ListeningPort{Port: p, Address: "127.0.0.1", Process: "   " + strings.Repeat("x", 4096)})
 	}
 	capped := SanitizeListeningPorts(many, nil)
-	if len(capped) != MaxListeningPorts || capped[0].Port != 10000 || capped[len(capped)-1].Port != 10031 {
-		t.Fatalf("unexpected cap result len=%d", len(capped))
+	if len(capped) != MaxListeningPorts || cap(capped) != MaxListeningPorts || capped[0].Port != 10000 || capped[len(capped)-1].Port != 10031 {
+		t.Fatalf("unexpected streaming cap result len=%d cap=%d first=%d last=%d", len(capped), cap(capped), capped[0].Port, capped[len(capped)-1].Port)
+	}
+	if len(capped[0].Process) != MaxListeningProcessLen || strings.HasPrefix(capped[0].Process, " ") {
+		t.Fatalf("unexpected bounded process name: %q", capped[0].Process)
 	}
 }
 

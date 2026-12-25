@@ -387,38 +387,50 @@ type ListeningPort struct {
 	Process string `json:"process,omitempty"`
 }
 
-func allowedListeningAddress(addr string) (int, bool) {
+func allowedListeningAddress(addr string) (string, int, bool) {
 	switch addr {
 	case "127.0.0.1":
-		return 1, true
+		return "127.0.0.1", 1, true
 	case "0.0.0.0":
-		return 2, true
+		return "0.0.0.0", 2, true
 	case "::1":
-		return 3, true
+		return "::1", 3, true
 	case "::":
-		return 4, true
+		return "::", 4, true
 	default:
-		return 0, false
+		return "", 0, false
 	}
 }
 
 func sanitizeProcessName(name string) string {
-	var b strings.Builder
+	var buf [MaxListeningProcessLen]byte
+	n := 0
 	for _, r := range name {
-		if r >= 0x20 && r <= 0x7e {
-			b.WriteByte(byte(r))
+		if r < 0x20 || r > 0x7e {
+			continue
+		}
+		if n == 0 && r == ' ' {
+			continue
+		}
+		buf[n] = byte(r)
+		n++
+		if n == MaxListeningProcessLen {
+			break
 		}
 	}
-	clean := strings.TrimSpace(b.String())
-	if len(clean) > MaxListeningProcessLen {
-		clean = clean[:MaxListeningProcessLen]
+	for n > 0 && buf[n-1] == ' ' {
+		n--
 	}
-	return clean
+	if n == 0 {
+		return ""
+	}
+	return string(buf[:n])
 }
 
 // SanitizeListeningPorts filters blocked/non-loopback entries, strips unsafe
-// characters from process names, deduplicates by port, sorts ascending, and
-// caps the list at MaxListeningPorts.
+// characters from process names with bounded memory, streamingly retains at
+// most the lowest MaxListeningPorts unique ports, sorts ascending, and returns
+// a compact copy with no oversized backing storage.
 func SanitizeListeningPorts(ports []ListeningPort, policy *NetworkPolicy) []ListeningPort {
 	if len(ports) == 0 {
 		return nil
@@ -428,31 +440,51 @@ func SanitizeListeningPorts(ports []ListeningPort, policy *NetworkPolicy) []List
 		rank  int
 	}
 	byPort := make(map[int]ranked, min(len(ports), MaxListeningPorts))
+	maxPort := 0
+	recomputeMax := func() {
+		maxPort = 0
+		for port := range byPort {
+			if port > maxPort {
+				maxPort = port
+			}
+		}
+	}
 	for _, p := range ports {
 		if IsBlockedGuestPort(p.Port, policy) {
 			continue
 		}
-		rank, ok := allowedListeningAddress(p.Address)
+		addr, rank, ok := allowedListeningAddress(p.Address)
 		if !ok {
+			continue
+		}
+		prev, exists := byPort[p.Port]
+		if !exists && len(byPort) >= MaxListeningPorts && p.Port >= maxPort {
 			continue
 		}
 		clean := ListeningPort{
 			Port:    p.Port,
-			Address: p.Address,
-			Process: sanitizeProcessName(p.Process),
+			Address: addr,
+			Process: strings.Clone(sanitizeProcessName(p.Process)),
 		}
-		if prev, exists := byPort[p.Port]; exists {
+		if exists {
 			preferNew := (prev.entry.Process == "" && clean.Process != "") ||
 				((prev.entry.Process == "") == (clean.Process == "") && rank < prev.rank)
 			if !preferNew {
-				if prev.entry.Process == "" && clean.Process != "" {
-					prev.entry.Process = clean.Process
-					byPort[p.Port] = prev
-				}
 				continue
 			}
+			byPort[p.Port] = ranked{entry: clean, rank: rank}
+			continue
 		}
-		byPort[p.Port] = ranked{entry: clean, rank: rank}
+		if len(byPort) >= MaxListeningPorts {
+			delete(byPort, maxPort)
+			byPort[p.Port] = ranked{entry: clean, rank: rank}
+			recomputeMax()
+		} else {
+			byPort[p.Port] = ranked{entry: clean, rank: rank}
+			if p.Port > maxPort {
+				maxPort = p.Port
+			}
+		}
 	}
 	if len(byPort) == 0 {
 		return nil
@@ -462,9 +494,6 @@ func SanitizeListeningPorts(ports []ListeningPort, policy *NetworkPolicy) []List
 		out = append(out, v.entry)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Port < out[j].Port })
-	if len(out) > MaxListeningPorts {
-		out = out[:MaxListeningPorts]
-	}
 	return out
 }
 

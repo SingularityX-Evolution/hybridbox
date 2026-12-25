@@ -152,6 +152,7 @@ func (a *agent) ensureEgress(ctx context.Context, b protocol.Sandbox, ep protoco
 	if existing := a.egress[b.ID]; existing != nil && !reflect.DeepEqual(existing.policy, b.NetworkPolicy) {
 		existing.Close()
 		delete(a.egress, b.ID)
+		a.setEgressInternalPorts(b.ID, "", nil)
 	}
 	if creatorEgress(b) && (b.NetworkPolicy.Validate() != nil || b.TrustedLab ||
 		b.NodeID == b.NetworkPolicy.EgressNodeID ||
@@ -182,6 +183,7 @@ func (a *agent) ensureEgress(ctx context.Context, b protocol.Sandbox, ep protoco
 		}
 		s.Close()
 		delete(a.egress, b.ID)
+		a.setEgressInternalPorts(b.ID, "", nil)
 	}
 	lifetime, cancel := context.WithCancel(a.lifetime())
 	s := &egressSession{policy: b.NetworkPolicy, boot: boot, generation: b.Generation, cancel: cancel, done: make(chan struct{})}
@@ -193,6 +195,7 @@ func (a *agent) ensureEgress(ctx context.Context, b protocol.Sandbox, ep protoco
 			s.Close()
 		}
 	}()
+	var internalPorts []int
 	ssh := guest.NewSSH(ep)
 	for _, f := range forwards {
 		socket := a.cfg.VsockEndpoints[f.HostEndpointKey]
@@ -208,6 +211,10 @@ func (a *agent) ensureEgress(ctx context.Context, b protocol.Sandbox, ep protoco
 			return errors.New("approved vsock bridge unavailable")
 		}
 		s.endpoints = append(s.endpoints, t)
+		internalPorts = append(internalPorts, f.GuestPort)
+		if addr, ok := t.Addr().(*net.TCPAddr); ok && addr.Port > 0 {
+			internalPorts = append(internalPorts, addr.Port)
+		}
 		if port == 0 {
 			upstream, ok := t.Addr().(*net.TCPAddr)
 			if !ok {
@@ -222,11 +229,18 @@ func (a *agent) ensureEgress(ctx context.Context, b protocol.Sandbox, ep protoco
 		if err := a.startEgressProxy(ctx, lifetime, b, s, ssh); err != nil {
 			return err
 		}
+		internalPorts = append(internalPorts, guestProxyPort)
+		if s.tunnel != nil {
+			if addr, ok := s.tunnel.Addr().(*net.TCPAddr); ok && addr.Port > 0 {
+				internalPorts = append(internalPorts, addr.Port)
+			}
+		}
 	}
 	if lifetime.Err() != nil || ctx.Err() != nil || !a.egressAllowed(b.ID, b.Generation) {
 		return errors.New("controlled egress setup authorization expired")
 	}
 	a.egress[b.ID] = s
+	a.setEgressInternalPorts(b.ID, boot, internalPorts)
 	success = true
 	close(setupDone)
 	for _, t := range s.endpoints {

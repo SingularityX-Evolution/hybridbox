@@ -91,6 +91,12 @@ func (s *SSH) dial(ctx context.Context) (*ssh.Client, error) {
 	_ = conn.SetDeadline(time.Time{})
 	return ssh.NewClient(cc, ch, req), nil
 }
+
+const (
+	maxHelperReplyBytes    = 12 << 20
+	maxListPortsReplyBytes = 64 << 10
+)
+
 func (s *SSH) Call(ctx context.Context, request Request) (Reply, error) {
 	raw, err := json.Marshal(request)
 	if err != nil {
@@ -100,17 +106,25 @@ func (s *SSH) Call(ctx context.Context, request Request) (Reply, error) {
 	if request.Action != "exec" && request.Action != "ready" && request.Action != "list-ports" {
 		command = "sudo -n -- " + HelperPath
 	}
-	return s.invoke(ctx, command, bytes.NewReader(raw))
+	limit := maxHelperReplyBytes
+	if request.Action == "list-ports" {
+		limit = maxListPortsReplyBytes
+	}
+	return s.invokeWithLimit(ctx, command, bytes.NewReader(raw), limit)
 }
 
 func (s *SSH) InstallJuiceFS(ctx context.Context, archive []byte) (Reply, error) {
 	if len(archive) == 0 || len(archive) > MaxJuiceFSArchive {
 		return Reply{}, errors.New("invalid JuiceFS archive size")
 	}
-	return s.invoke(ctx, "sudo -n -- "+HelperPath+" install-juicefs", bytes.NewReader(archive))
+	return s.invokeWithLimit(ctx, "sudo -n -- "+HelperPath+" install-juicefs", bytes.NewReader(archive), maxHelperReplyBytes)
 }
 
 func (s *SSH) invoke(ctx context.Context, command string, input io.Reader) (Reply, error) {
+	return s.invokeWithLimit(ctx, command, input, maxHelperReplyBytes)
+}
+
+func (s *SSH) invokeWithLimit(ctx context.Context, command string, input io.Reader, limit int) (Reply, error) {
 	var reply Reply
 	client, err := s.dial(ctx)
 	if err != nil {
@@ -127,7 +141,7 @@ func (s *SSH) invoke(ctx context.Context, command string, input io.Reader) (Repl
 	}
 	defer session.Close()
 	session.Stdin = input
-	out := &limitedBuffer{limit: 12 << 20}
+	out := &limitedBuffer{limit: limit}
 	session.Stdout = out
 	session.Stderr = io.Discard
 	done := make(chan error, 1)
@@ -199,8 +213,9 @@ func (s *SSH) DialGuest(ctx context.Context, port int) (net.Conn, error) {
 
 // dialGuestLoopback dials only the hardcoded guest loopback literals 127.0.0.1
 // and (on connection refused) [::1]. It never dials arbitrary hosts or IPs.
-// The returned bool reports whether the underlying SSH transport itself failed
-// (as opposed to the target guest port refusing the connection).
+// The returned bool reports whether the underlying SSH transport itself failed;
+// channel-level rejections (e.g. ConnectionFailed, Prohibited, ResourceShortage)
+// leave the shared SSH client intact so healthy sibling streams stay open.
 func dialGuestLoopback(ctx context.Context, client *ssh.Client, port int) (net.Conn, bool, error) {
 	portStr := strconv.Itoa(port)
 	conn, err := client.DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", portStr))
@@ -211,6 +226,9 @@ func dialGuestLoopback(ctx context.Context, client *ssh.Client, port int) (net.C
 		return nil, false, err
 	}
 	if !isGuestPortRefused(err) {
+		if isSSHChannelRejection(err) {
+			return nil, false, err
+		}
 		return nil, true, err
 	}
 	conn, err6 := client.DialContext(ctx, "tcp", net.JoinHostPort("::1", portStr))
@@ -220,10 +238,10 @@ func dialGuestLoopback(ctx context.Context, client *ssh.Client, port int) (net.C
 	if ctx.Err() != nil {
 		return nil, false, err6
 	}
-	if !isGuestPortRefused(err6) {
-		return nil, true, err6
+	if isSSHChannelRejection(err6) {
+		return nil, false, err6
 	}
-	return nil, false, err
+	return nil, true, err6
 }
 
 func isGuestPortRefused(err error) bool {
@@ -233,6 +251,17 @@ func isGuestPortRefused(err error) bool {
 	var openErr *ssh.OpenChannelError
 	if errors.As(err, &openErr) {
 		return openErr.Reason == ssh.ConnectionFailed
+	}
+	return errors.Is(err, syscall.ECONNREFUSED)
+}
+
+func isSSHChannelRejection(err error) bool {
+	if err == nil {
+		return false
+	}
+	var openErr *ssh.OpenChannelError
+	if errors.As(err, &openErr) {
+		return true
 	}
 	return errors.Is(err, syscall.ECONNREFUSED)
 }

@@ -54,6 +54,9 @@ func (s *Server) services(w http.ResponseWriter, r *http.Request, a actor) error
 	if b.Desired == "deleted" || !protocol.ValidID(v.Name) || v.Port < 1 || v.Port > 65535 {
 		return fail(400, "invalid_request", "valid guest service required")
 	}
+	if protocol.IsBlockedGuestPort(v.Port, b.NetworkPolicy) {
+		return fail(403, "reserved_port", "target port is reserved and cannot be registered")
+	}
 	if v.ID != "" || v.Owner != "" || (v.Project != "" && v.Project != a.project) {
 		return fail(400, "invalid_request", "service identity is assigned by server")
 	}
@@ -297,6 +300,9 @@ func (s *Server) connection(w http.ResponseWriter, r *http.Request, a actor) err
 		if e != nil || !s.inProject(a, v.Project) || v.SandboxID != dst.ID {
 			return fail(403, "forbidden", "target service unavailable")
 		}
+		if protocol.IsBlockedGuestPort(v.Port, dst.NetworkPolicy) {
+			return fail(403, "reserved_port", "target port is reserved and cannot be forwarded")
+		}
 	case "port-forward":
 		if req.ServiceID != "" || req.LinkID != "" || a.node != nil {
 			return fail(400, "invalid_request", "port-forward cannot specify service, link or device identity")
@@ -535,6 +541,7 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 			if e = put(tx, "link", l.ID, l); e != nil {
 				return e
 			}
+			s.revocations.MarkTx(tx)
 			match = func(g protocol.Grant) bool { return g.LinkID == req.ID }
 		case "grant":
 			g, e := get[protocol.Grant](tx, "grant", req.ID)
@@ -547,7 +554,7 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 		}
 		for _, g := range grants {
 			if s.inProject(a, g.Project) && match(g) && s.now().Before(g.ExpiresAt) {
-				if e := put(tx, "revoked-grant", g.ID, g.ID); e != nil {
+				if e := s.revokeGrant(tx, g.ID); e != nil {
 					return e
 				}
 			}

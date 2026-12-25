@@ -626,7 +626,7 @@ func (m *ledgerMetering) relayPeerGrant(req protocol.RelayUsageReport) (relayBin
 			continue
 		}
 		issued := g.IssuedAt
-		if !revoked[g.ID] && g.Action == "exec" && g.SourceNodeID == "" && issued.UnixMilli() > start {
+		if !revoked[g.ID] && (g.Action == "exec" || g.Action == "port-forward") && g.SourceNodeID == "" && issued.UnixMilli() > start {
 			issued, err = relayIssuedAt(m.s.store.db, g)
 			if err != nil {
 				return relayBinding{}, err
@@ -636,7 +636,7 @@ func (m *ledgerMetering) relayPeerGrant(req protocol.RelayUsageReport) (relayBin
 			continue
 		}
 		bound := relayBinding{g.TargetSandboxID, m.s.projectOf(g.Project), g.TargetNodeID, g.TargetGeneration}
-		if (g.Action != "exec" && g.Action != "connect" && g.Action != "egress") ||
+		if (g.Action != "exec" && g.Action != "connect" && g.Action != "egress" && g.Action != "port-forward") ||
 			!protocol.ValidID(g.TargetSandboxID) || !protocol.ValidID(g.TargetNodeID) || g.TargetGeneration < 1 ||
 			(source && g.SourceNodeID != nodeID) || (nodeID != "" && bound.project != project) {
 			return relayBinding{}, conflict

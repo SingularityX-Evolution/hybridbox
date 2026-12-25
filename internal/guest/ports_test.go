@@ -44,8 +44,10 @@ func TestParseProcNetTCPAndTCP6(t *testing.T) {
 		"   2: 00000000000000000000000000000000:0016 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 3003 1",
 		// [::ffff:127.0.80.1]:9000 -> unmaps to 127.0.80.1, filtered
 		"   3: 0000000000000000FFFF00000150007F:2328 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 3004 1",
+		// [::ffff:127.0.0.1]:4200 -> unmaps to 127.0.0.1, allowed
+		"   4: 0000000000000000FFFF00000100007F:1068 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 3006 1",
 		// [fe80::1]:9001 -> non-loopback IPv6, filtered
-		"   4: 000080FE000000000000000001000000:2329 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 3005 1",
+		"   5: 000080FE000000000000000001000000:2329 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 3005 1",
 	}, "\n")
 
 	root := t.TempDir()
@@ -83,16 +85,19 @@ func TestParseProcNetTCPAndTCP6(t *testing.T) {
 	}
 
 	got := listListeningPortsFrom(root)
-	if len(got) != 3 {
-		t.Fatalf("got %d listening ports, want 3: %+v", len(got), got)
+	if len(got) != 4 {
+		t.Fatalf("got %d listening ports, want 4: %+v", len(got), got)
 	}
 	if got[0].Port != 3000 || got[0].Address != "127.0.0.1" || got[0].Process != "next-server" {
 		t.Fatalf("port 0 mismatch: %+v", got[0])
 	}
-	if got[1].Port != 5173 || got[1].Address != "::1" || got[1].Process != "vite" {
-		t.Fatalf("port 1 mismatch: %+v", got[1])
+	if got[1].Port != 4200 || got[1].Address != "127.0.0.1" {
+		t.Fatalf("port 1 (mapped v4-in-v6) mismatch: %+v", got[1])
 	}
-	if got[2].Port != 8000 || got[2].Address != "0.0.0.0" || got[2].Process != "" {
+	if got[2].Port != 5173 || got[2].Address != "::1" || got[2].Process != "vite" {
 		t.Fatalf("port 2 mismatch: %+v", got[2])
+	}
+	if got[3].Port != 8000 || got[3].Address != "0.0.0.0" || got[3].Process != "" {
+		t.Fatalf("port 3 mismatch: %+v", got[3])
 	}
 }

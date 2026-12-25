@@ -84,6 +84,19 @@ hbx link list
 hbx link revoke LINK_ID
 ```
 
+For ad-hoc developer access without pre-registering a persistent service, use `hbx port-forward` (available on Linux, macOS and Windows client-only builds):
+
+```sh
+hbx port-forward research 3000
+hbx port-forward research 8080:3000 5432
+hbx --json port-forward research --bind ::1 0:5173
+```
+
+- **Authorization & grant reuse**: requires `use` permission on the target sandbox (`owner`, project `owner`, or `use`/`manage` collaborator; `view`-only members are denied). `hbx port-forward` issues one 5-minute renewable Ed25519 grant per remote port and reuses it across all concurrent local connections, renewing active streams out-of-band without injecting control frames into the TCP byte stream.
+- **Loopback-only local binding**: `--bind` defaults to `127.0.0.1` and accepts only explicit loopback IP literals (never `0.0.0.0`, `::`, LAN IPs or hostnames). Single-port renewal or listener failures isolate only that port without interrupting healthy sibling forwards.
+- **Reserved & internal port protection**: guest ports `22` (`sshd`), `53` (`systemd-resolved`), `3128` (creator egress proxy), `NetworkPolicy.VsockForwards`, and runtime-allocated internal storage/egress reverse-forward ports are blocked consistently across `hbx port-forward`, guest port discovery, legacy `hbx service add` and `hbx connect`. Node agents pool up to 6 SSH connections (8 channels each, 48 concurrent streams per sandbox) and fall back from `127.0.0.1` to `[::1]` on connection refused.
+- **Revocation & rolling upgrade compatibility**: control-plane revocations (share/member/grant revocation, stop/delete, node lease rotation) notify connected nodes immediately via `/v1/nodes/self/events` so active forwarded streams close in `<1s`, falling back cleanly to bounded polling on older control planes. Guest listening-port reporting is negotiated via `Desired.supports_listening_ports`, so newer node agents safely omit `listening_ports` when connected to older control planes.
+
 Storage profiles contain metadata endpoints and secret references, never passwords. Mount declarations are required and read-only unless `create --writable` is explicit:
 
 ```sh

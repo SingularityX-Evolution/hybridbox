@@ -3,7 +3,9 @@ package transport
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,13 +33,18 @@ func (s *Server) servePortForwardStream(ctx context.Context, cancel context.Canc
 		_ = writeFrame(c, response{Error: "service unavailable"})
 		return
 	}
-	if err := c.SetDeadline(initial.ExpiresAt); err != nil {
-		return
-	}
+	// Initial deadline was already set before publishing c in s.portStreams;
+	// never overwrite it here so a concurrent OOB renewal is preserved.
 	go func() {
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
-		timer := time.NewTimer(time.Until(initial.ExpiresAt))
+		s.mu.Lock()
+		initExp := initial.ExpiresAt
+		if cur, ok := s.active[c]; ok && cur.ExpiresAt.After(initExp) {
+			initExp = cur.ExpiresAt
+		}
+		s.mu.Unlock()
+		timer := time.NewTimer(time.Until(initExp))
 		defer timer.Stop()
 		defer cancel()
 		defer c.Close()
@@ -95,7 +102,7 @@ func (s *Server) renewPortForwardStreams(ctx context.Context, peer string, next 
 		return ErrPortForwardAuthorizationDenied
 	}
 	if _, _, err := s.validate(ctx, next, peer); err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrPortForwardAuthorizationDenied, err)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -121,32 +128,64 @@ func (s *Server) renewPortForwardStreams(ctx context.Context, peer string, next 
 		return nil
 	}
 	var toRenew []*portForwardStream
+	alreadyConfirmed := 0
 	for _, pf := range matches {
 		cur := s.active[pf.conn]
-		if targetStreamID == "" && cur == next {
-			// A stream opened concurrently with the already-renewed grant is
-			// already at next; skip it while advancing older sibling streams.
+		if !now.Before(cur.ExpiresAt) {
+			if targetStreamID != "" {
+				return fmt.Errorf("%w: port-forward stream expired", ErrPortForwardAuthorizationDenied)
+			}
+			// Skip already-expired streams during batch renewal so a dying
+			// sibling stream never vetoes healthy active streams.
+			continue
+		}
+		if !samePortForwardScope(cur, next) {
+			return ErrPortForwardAuthorizationDenied
+		}
+		if cur == next {
+			// Idempotent confirmation: this verified grant version is already
+			// active on this stream (e.g. lost ACK retry or concurrent Dial).
+			alreadyConfirmed++
 			continue
 		}
 		if err := validatePortForwardRenewal(cur, next, now); err != nil {
-			return err
+			return fmt.Errorf("%w: %v", ErrPortForwardAuthorizationDenied, err)
 		}
 		toRenew = append(toRenew, pf)
 	}
 	if len(toRenew) == 0 {
-		return errors.New("port-forward renewal is already applied")
+		if alreadyConfirmed > 0 || targetStreamID == "" {
+			return nil
+		}
+		return fmt.Errorf("%w: no renewable stream matched", ErrPortForwardAuthorizationDenied)
 	}
+	applied := 0
+	var lastErr error
 	for _, pf := range toRenew {
 		if err := pf.conn.SetDeadline(next.ExpiresAt); err != nil {
+			lastErr = err
 			continue
 		}
 		s.active[pf.conn] = next
+		applied++
 		select {
 		case pf.changed <- struct{}{}:
 		default:
 		}
 	}
+	if applied == 0 && alreadyConfirmed == 0 {
+		if lastErr != nil {
+			return lastErr
+		}
+		return errors.New("failed to extend stream deadlines")
+	}
 	return nil
+}
+
+func samePortForwardScope(a, b protocol.Grant) bool {
+	a.IssuedAt, a.ExpiresAt, a.PolicyRevision = b.IssuedAt, b.ExpiresAt, b.PolicyRevision
+	return a == b && b.Action == "port-forward" && b.ServiceID == "" && b.LinkID == "" &&
+		b.TargetPort >= 1 && b.TargetPort <= 65535 && !protocol.IsReservedGuestPort(b.TargetPort)
 }
 
 // PortForwardConn is an authorized raw TCP stream whose deadline can be extended
@@ -177,8 +216,9 @@ func (p *PortForwardConn) ExtendDeadline(expiresAt time.Time) error {
 }
 
 func (p *PortForwardConn) Close() error {
-	err := p.Conn.Close()
+	var err error
 	p.once.Do(func() {
+		err = p.Conn.Close()
 		if p.done != nil {
 			close(p.done)
 		}
@@ -249,7 +289,10 @@ func (c *Client) RenewPortForward(ctx context.Context, signed protocol.SignedGra
 		return err
 	}
 	if !r.OK {
-		return errors.New("port-forward renewal denied: " + r.Error)
+		if r.Denied {
+			return fmt.Errorf("%w: %s", ErrPortForwardAuthorizationDenied, r.Error)
+		}
+		return errors.New("port-forward renewal failed: " + r.Error)
 	}
 	return nil
 }
@@ -263,6 +306,7 @@ type PortForwardSession struct {
 	grant          protocol.Grant
 	active         map[*PortForwardConn]struct{}
 	closed         bool
+	closeCh        chan struct{}
 	openStream     func(context.Context, protocol.SignedGrant) (*PortForwardConn, error)
 	renewStreams   func(context.Context, protocol.SignedGrant, string) error
 	requestTimeout time.Duration
@@ -291,6 +335,7 @@ func newPortForwardSession(
 		signed:         initial,
 		grant:          g,
 		active:         map[*PortForwardConn]struct{}{},
+		closeCh:        make(chan struct{}),
 		openStream:     openStream,
 		renewStreams:   renewStreams,
 		requestTimeout: requestTimeout,
@@ -330,17 +375,26 @@ func (s *PortForwardSession) Dial(ctx context.Context) (net.Conn, error) {
 	latestGrant := s.grant
 	s.mu.Unlock()
 
-	// If a grant renewal completed while openStream was in flight, bring this
-	// stream up to the latest deadline as well.
+	// If a grant renewal advanced while openStream was in flight, confirm or
+	// apply the latest grant to this stream before returning it. Server-side
+	// confirmation is idempotent if a batch renewal already reached this stream.
 	if latestGrant.ExpiresAt.After(used.ExpiresAt) && conn.Renewable() {
-		if err := s.renewStreams(ctx, latestSigned, conn.StreamID()); err == nil {
-			_ = conn.ExtendDeadline(latestGrant.ExpiresAt)
+		confirmCtx, cancel := context.WithDeadline(ctx, minTime(time.Now().Add(s.requestTimeout), used.ExpiresAt))
+		err := s.renewStreams(confirmCtx, latestSigned, conn.StreamID())
+		cancel()
+		if err != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("port-forward stream sync after concurrent renewal: %w", err)
+		}
+		if err := conn.ExtendDeadline(latestGrant.ExpiresAt); err != nil {
+			_ = conn.Close()
+			return nil, err
 		}
 	}
 	return conn, nil
 }
 
-// Close closes the session and all active forwarded streams.
+// Close closes the session, wakes Maintain immediately, and closes all active streams.
 func (s *PortForwardSession) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -348,6 +402,9 @@ func (s *PortForwardSession) Close() error {
 		return nil
 	}
 	s.closed = true
+	if s.closeCh != nil {
+		close(s.closeCh)
+	}
 	conns := make([]*PortForwardConn, 0, len(s.active))
 	for c := range s.active {
 		conns = append(conns, c)
@@ -360,28 +417,46 @@ func (s *PortForwardSession) Close() error {
 }
 
 // Maintain renews the cached grant before expiry and propagates the renewed
-// grant out-of-band to all active streams on the node.
+// grant out-of-band to all active streams on the node. Issuance and OOB
+// propagation are separated so transient OOB failures retry the same pending
+// signed grant without repeatedly writing to the control plane.
 func (s *PortForwardSession) Maintain(ctx context.Context, renew func(context.Context) (protocol.SignedGrant, error)) error {
 	defer s.Close()
 	if renew == nil {
 		return errors.New("port-forward renewal callback required")
 	}
+	mctx, mcancel := context.WithCancel(ctx)
+	defer mcancel()
+	doneWatch := make(chan struct{})
+	defer close(doneWatch)
+	go func() {
+		select {
+		case <-s.closeCh:
+			mcancel()
+		case <-doneWatch:
+		}
+	}()
 	wait := func(delay time.Duration) error {
 		if delay <= 0 {
-			return ctx.Err()
+			return mctx.Err()
 		}
 		timer := time.NewTimer(delay)
 		defer timer.Stop()
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-mctx.Done():
+			return mctx.Err()
+		case <-s.closeCh:
+			return net.ErrClosed
 		case <-timer.C:
 			return nil
 		}
 	}
+	s.mu.Lock()
+	current := s.grant
+	s.mu.Unlock()
+
 	for {
 		s.mu.Lock()
-		current := s.grant
 		closed := s.closed
 		s.mu.Unlock()
 		if closed {
@@ -391,60 +466,85 @@ func (s *PortForwardSession) Maintain(ctx context.Context, renew func(context.Co
 		if err := wait(time.Until(current.ExpiresAt.Add(-margin))); err != nil {
 			return err
 		}
+		var pendingSigned *protocol.SignedGrant
+		var pendingGrant protocol.Grant
+		backoff := 50 * time.Millisecond
 		for {
 			if !time.Now().Before(current.ExpiresAt) {
 				return errors.New("port-forward authorization expired")
 			}
-			reqCtx, cancel := context.WithDeadline(ctx, minTime(time.Now().Add(s.requestTimeout), current.ExpiresAt))
-			nextSigned, err := renew(reqCtx)
-			cancel()
-			if err != nil {
-				if errors.Is(err, ErrPortForwardAuthorizationDenied) || errors.Is(err, ErrTerminalAuthorizationDenied) {
+			// Phase 1: Issue a new grant from control plane at most once per cycle.
+			if pendingSigned == nil {
+				reqCtx, cancel := context.WithDeadline(mctx, minTime(time.Now().Add(s.requestTimeout), current.ExpiresAt))
+				nextSigned, err := renew(reqCtx)
+				cancel()
+				if err != nil {
+					if errors.Is(err, ErrPortForwardAuthorizationDenied) || errors.Is(err, ErrTerminalAuthorizationDenied) {
+						return err
+					}
+					if mctx.Err() != nil {
+						return mctx.Err()
+					}
+					remaining := time.Until(current.ExpiresAt)
+					if remaining <= 0 {
+						return fmt.Errorf("port-forward authorization expired: %w", err)
+					}
+					delay := jitteredBackoff(backoff, remaining)
+					backoff = min(time.Second, backoff*2)
+					if err := wait(delay); err != nil {
+						return err
+					}
+					continue
+				}
+				next, err := portForwardGrant(nextSigned, time.Now())
+				if err != nil {
 					return err
 				}
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				remaining := time.Until(current.ExpiresAt)
-				if remaining <= 0 {
-					return fmt.Errorf("port-forward authorization expired: %w", err)
-				}
-				delay := min(time.Second, max(10*time.Millisecond, remaining/4), remaining)
-				if err := wait(delay); err != nil {
+				if err := validatePortForwardRenewal(current, next, time.Now()); err != nil {
 					return err
 				}
-				continue
+				pendingSigned = &nextSigned
+				pendingGrant = next
+				// Publish newly issued grant for subsequent Dial calls immediately.
+				s.mu.Lock()
+				if s.closed {
+					s.mu.Unlock()
+					return net.ErrClosed
+				}
+				s.signed = nextSigned
+				s.grant = next
+				s.mu.Unlock()
+				backoff = 50 * time.Millisecond
 			}
-			next, err := portForwardGrant(nextSigned, time.Now())
-			if err != nil {
+
+			// Phase 2: Propagate the SAME pendingSigned grant OOB to active streams,
+			// bounded strictly by old current.ExpiresAt so lost ACKs retry idempotently
+			// without re-calling the control plane.
+			err := s.propagateRenewal(mctx, *pendingSigned, pendingGrant, current.ExpiresAt)
+			if err == nil {
+				current = pendingGrant
+				break
+			}
+			if errors.Is(err, ErrPortForwardAuthorizationDenied) || errors.Is(err, ErrTerminalAuthorizationDenied) {
 				return err
 			}
-			if err := validatePortForwardRenewal(current, next, time.Now()); err != nil {
+			if mctx.Err() != nil {
+				return mctx.Err()
+			}
+			remaining := time.Until(current.ExpiresAt)
+			if remaining <= 0 {
+				return fmt.Errorf("port-forward stream renewal expired: %w", err)
+			}
+			delay := jitteredBackoff(backoff, remaining)
+			backoff = min(time.Second, backoff*2)
+			if err := wait(delay); err != nil {
 				return err
 			}
-			if err := s.applyRenewal(ctx, nextSigned, next); err != nil {
-				if errors.Is(err, ErrPortForwardAuthorizationDenied) {
-					return err
-				}
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				remaining := time.Until(current.ExpiresAt)
-				if remaining <= 0 {
-					return fmt.Errorf("port-forward stream renewal expired: %w", err)
-				}
-				delay := min(time.Second, max(10*time.Millisecond, remaining/4), remaining)
-				if err := wait(delay); err != nil {
-					return err
-				}
-				continue
-			}
-			break
 		}
 	}
 }
 
-func (s *PortForwardSession) applyRenewal(ctx context.Context, nextSigned protocol.SignedGrant, next protocol.Grant) error {
+func (s *PortForwardSession) propagateRenewal(ctx context.Context, nextSigned protocol.SignedGrant, next protocol.Grant, oldExpiresAt time.Time) error {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -458,24 +558,43 @@ func (s *PortForwardSession) applyRenewal(ctx context.Context, nextSigned protoc
 			hasRenewable = true
 		}
 	}
-	s.signed = nextSigned
-	s.grant = next
 	s.mu.Unlock()
 
-	if hasRenewable {
-		renewCtx, cancel := context.WithDeadline(ctx, minTime(time.Now().Add(s.requestTimeout), next.ExpiresAt))
-		err := s.renewStreams(renewCtx, nextSigned, "")
-		cancel()
-		if err != nil {
-			return err
-		}
-		for _, c := range conns {
-			if c.Renewable() {
-				_ = c.ExtendDeadline(next.ExpiresAt)
-			}
+	if !hasRenewable {
+		return nil
+	}
+	renewCtx, cancel := context.WithDeadline(ctx, minTime(time.Now().Add(s.requestTimeout), oldExpiresAt))
+	err := s.renewStreams(renewCtx, nextSigned, "")
+	cancel()
+	if err != nil {
+		return err
+	}
+	for _, c := range conns {
+		if c.Renewable() {
+			_ = c.ExtendDeadline(next.ExpiresAt)
 		}
 	}
 	return nil
+}
+
+func jitteredBackoff(base, remaining time.Duration) time.Duration {
+	if remaining <= 0 {
+		return 0
+	}
+	d := min(base, time.Second, max(10*time.Millisecond, remaining/4))
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		// Apply +/-25% uniform jitter.
+		frac := float64(binary.LittleEndian.Uint64(b[:])%500) / 1000.0 // [0.0, 0.5)
+		d = time.Duration(float64(d) * (0.75 + frac))
+	}
+	if d < 10*time.Millisecond {
+		d = 10 * time.Millisecond
+	}
+	if d > remaining {
+		d = remaining
+	}
+	return d
 }
 
 // portForwardGrant checks the client-visible grant shape and canonical encoding.
@@ -509,8 +628,7 @@ func validatePortForwardRenewal(old, next protocol.Grant, now time.Time) error {
 	if !now.Before(old.ExpiresAt) || !next.IssuedAt.After(old.IssuedAt) || !next.ExpiresAt.After(old.ExpiresAt) || next.PolicyRevision < old.PolicyRevision {
 		return errors.New("port-forward renewal is expired or not monotonic")
 	}
-	old.IssuedAt, old.ExpiresAt, old.PolicyRevision = next.IssuedAt, next.ExpiresAt, next.PolicyRevision
-	if old != next || next.Action != "port-forward" || next.ServiceID != "" || next.LinkID != "" || next.TargetPort < 1 || next.TargetPort > 65535 || protocol.IsReservedGuestPort(next.TargetPort) {
+	if !samePortForwardScope(old, next) {
 		return errors.New("port-forward renewal changed authorization scope")
 	}
 	return nil
