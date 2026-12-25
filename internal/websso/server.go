@@ -389,13 +389,72 @@ func redirectLogin(w http.ResponseWriter, r *http.Request, next, reason string) 
 	http.Redirect(w, r, "/login?"+query.Encode(), http.StatusSeeOther)
 }
 
+// landingAssets names the files of sites/landing/dist that anyone may load, one
+// exact path each. scripts/console.py keeps the same list. Tests on both sides
+// compare it with the directory. The installers stay out on purpose.
+var landingAssets = map[string]bool{
+	"/app.js":                           true,
+	"/architecture.js":                  true,
+	"/arrow.svg":                        true,
+	"/brand.css":                        true,
+	"/explain.js":                       true,
+	"/favicon.svg":                      true,
+	"/fonts-license.txt":                true,
+	"/gl.js":                            true,
+	"/language.js":                      true,
+	"/mark.svg":                         true,
+	"/mono.woff2":                       true,
+	"/network.js":                       true,
+	"/pool.js":                          true,
+	"/sandbox.js":                       true,
+	"/sc-400.woff2":                     true,
+	"/sc-700.woff2":                     true,
+	"/scene.js":                         true,
+	"/shaders.js":                       true,
+	"/shapes.js":                        true,
+	"/snapshots.js":                     true,
+	"/still-architecture-closed.webp":   true,
+	"/still-architecture-open.webp":     true,
+	"/still-network-off.webp":           true,
+	"/still-network-on.webp":            true,
+	"/still-pool-taken.webp":            true,
+	"/still-pool-waiting.webp":          true,
+	"/still-sandbox-linux-copied.webp":  true,
+	"/still-sandbox-linux-created.webp": true,
+	"/still-sandbox-linux-deleted.webp": true,
+	"/still-sandbox-linux-none.webp":    true,
+	"/still-sandbox-linux-project.webp": true,
+	"/still-sandbox-linux-stopped.webp": true,
+	"/still-sandbox-mac-copied.webp":    true,
+	"/still-sandbox-mac-created.webp":   true,
+	"/still-sandbox-mac-deleted.webp":   true,
+	"/still-sandbox-mac-none.webp":      true,
+	"/still-sandbox-mac-project.webp":   true,
+	"/still-sandbox-mac-stopped.webp":   true,
+	"/still-snapshots-tall-0.webp":      true,
+	"/still-snapshots-tall-1.webp":      true,
+	"/still-snapshots-tall-2.webp":      true,
+	"/still-snapshots-tall-3.webp":      true,
+	"/still-snapshots-tall-4.webp":      true,
+	"/still-snapshots-wide-0.webp":      true,
+	"/still-snapshots-wide-1.webp":      true,
+	"/still-snapshots-wide-2.webp":      true,
+	"/still-snapshots-wide-3.webp":      true,
+	"/still-snapshots-wide-4.webp":      true,
+	"/styles.css":                       true,
+	"/teams.js":                         true,
+	"/text.woff2":                       true,
+	"/use.js":                           true,
+	"/wide.woff2":                       true,
+	"/words.js":                         true,
+}
+
 func publicAsset(path string) bool {
-	if publicPage(path) {
+	if publicPage(path) || landingAssets[path] {
 		return true
 	}
 	switch path {
-	case "/app.js", "/styles.css", "/brand.css", "/favicon.svg", "/hybrid-landscape.svg", "/hybrid-landscape-mobile.svg",
-		"/login/styles.css", "/login/app.js",
+	case "/login/styles.css", "/login/app.js",
 		"/console/app.js", "/console/styles.css", "/console/vendor/xterm/xterm.js",
 		"/console/vendor/xterm/xterm.css", "/console/vendor/xterm/addon-fit.js":
 		return true

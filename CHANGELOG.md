@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- New landing page. The gateway and the console bridge serve its files by exact name, with the right types for fonts and images. Tests compare both lists with `sites/landing/dist`.
 - PostgreSQL is the only production control database. SQLite remains available for local development and tests. Removed the MySQL driver and translation layer. Unsupported database configurations fail at startup.
 - CI runs schema upgrades, portable transfers and control-plane lifecycle tests on PostgreSQL 17 with the race detector.
 - The unified `hbx` CLI includes node and control-plane commands on Linux and macOS. Windows and `-tags hbx_client_only` builds keep only client and creator egress commands.

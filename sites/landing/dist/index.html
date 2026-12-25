@@ -1,987 +1,411 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; script-src 'self'; style-src 'self'; img-src 'self'">
-  <meta name="theme-color" content="#09090b">
-  <title>Hybridbox — Share one computer. Use a whole cluster.</title>
-  <meta name="description" content="Contribute idle Linux PCs and Apple silicon Macs to a self-hosted pool. Run your AI agents across the same machines in isolated microVMs with hbx.">
-  <meta property="og:title" content="Hybridbox — Share one computer. Use a whole cluster.">
-  <meta property="og:description" content="Contribute idle Linux PCs and Apple silicon Macs to a self-hosted pool. Run your AI agents across the same machines in isolated microVMs with hbx.">
-  <meta property="og:type" content="website">
-  <link rel="icon" href="favicon.svg" type="image/svg+xml">
-  <script src="app.js"></script>
-  <link rel="stylesheet" href="brand.css">
-  <link rel="stylesheet" href="styles.css">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hybridbox: Linux sandboxes for developers and AI coding agents</title>
+<meta name="description" content="Hybridbox starts small, isolated Linux virtual machines on the Macs and Linux boxes you own, for developers and AI coding agents.">
+<meta name="theme-color" content="#e9edf0">
+<link rel="icon" href="mark.svg" type="image/svg+xml">
+<link rel="preload" href="text.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="styles.css">
+<noscript><style>.needs-script { display: none !important; }</style></noscript>
+<script type="module" src="app.js"></script>
 </head>
-<body id="top">
-  <a class="skip" href="#main" data-zh="跳到正文">Skip to content</a>
-  <svg class="library" width="0" height="0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
-    <defs>
-      <symbol id="mark" viewBox="0 0 36 36">
-        <path d="m2 9.5 16-9 16 9-16 9Z M2 13l14.5 8.2v14L2 27Z M34 13l-14.5 8.2v14L34 27Z" fill="currentColor"/>
-        <path d="m12 9.5 6-3.4 6 3.4-6 3.4Z" class="base"/>
-      </symbol>
-      <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M3 12h17m-7-7 7 7-7 7"/></symbol>
-      <symbol id="i-away" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
-      <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.6"/><path d="M12 1v3m0 16v3M1 12h3m16 0h3M4.2 4.2l2.2 2.2m11.2 11.2 2.2 2.2m0-15.6-2.2 2.2M6.4 17.6l-2.2 2.2"/></symbol>
-      <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 15A9.2 9.2 0 0 1 9 3.5 9 9 0 1 0 20.5 15Z"/></symbol>
-      <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.4"/><ellipse cx="12" cy="12" rx="4.2" ry="9.4"/><path d="M3 9h18M3 15h18"/></symbol>
-      <symbol id="i-fan" viewBox="0 0 24 24"><rect x="1.5" y="9.5" width="5" height="5" rx=".75"/><path d="M7 12h10m-6 0V4h6m-6 8v8h6"/><rect x="17.5" y="1.5" width="5" height="5" rx=".75"/><rect x="17.5" y="9.5" width="5" height="5" rx=".75"/><rect x="17.5" y="17.5" width="5" height="5" rx=".75"/></symbol>
-      <symbol id="i-mac" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="1.5"/><path d="M8 21h8M12 17v4"/></symbol>
-      <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="1.5"/><path d="M5 16H3V3h13v2"/></symbol>
-      <symbol id="i-tick" viewBox="0 0 24 24"><path d="m3 12 6 6L21 6"/></symbol>
-      <symbol id="i-run" viewBox="0 0 24 24"><path d="m6 3 14 9-14 9Z"/></symbol>
-      <symbol id="i-back" viewBox="0 0 24 24"><path d="M4 4v6h6M4 10a8.5 8.5 0 1 1 1.5 7"/></symbol>
-      <symbol id="i-cut" viewBox="0 0 24 24"><path d="m1 23 4-4m14-14 4-4M3 17l5-5 4 4-5 5Zm9-9 5-5 4 4-5 5Zm-2 6 2-2m-1 3 2-2M3 5l3 3m-5 2h4m3-8v4m9 10 3 3m-6-1v4m4-8h4"/></symbol>
-      <symbol id="i-folder" viewBox="0 0 24 24"><path d="M2 5h7l3 3h10v12H2ZM2 10h20"/></symbol>
-      <symbol id="i-file" viewBox="0 0 24 24"><path d="M5 2h9l5 5v15H5ZM14 2v6h5M8 12h8M8 16h6"/></symbol>
-      <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="12" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3M12 15v2"/></symbol>
-      <symbol id="i-key" viewBox="0 0 32 32"><path d="M13.8 14.2a9 9 0 1 1 4 4L14 22h-3v3H8v3H3v-3Z"/><circle cx="24" cy="8" r="1.85"/></symbol>
-      <symbol id="i-cross" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
-      <symbol id="i-prompt" viewBox="0 0 24 24"><path d="m3 5 7 7-7 7M12 19h9"/></symbol>
-    </defs>
-  </svg>
+<body>
+<a class="skip" href="#main" data-t="skip">Skip to the content</a>
+<header class="top">
+  <a class="brand" href="#top"><img src="mark.svg" alt="" width="26" height="26">Hybridbox</a>
+  <button type="button" class="menu needs-script" aria-expanded="false" aria-controls="page-nav" data-t="menu">Menu</button>
+  <nav id="page-nav" aria-label="Page" data-ta="navLabel">
+    <a href="#use" data-t="nav1">Try it</a><a href="#request" data-t="nav2">Architecture</a><a href="#snapshots" data-t="nav3">Snapshots</a><a href="#teams" data-t="nav4">Teams</a><a href="#security" data-t="nav5">Security</a><a href="https://github.com/SingularityX-Evolution/hybridbox/tree/main/docs" data-t="docs">Docs</a><a class="nav-console" href="https://app.hybridbox.singularity-x.ai/console/" target="_blank" rel="noopener noreferrer" data-t="console">Console</a>
+  </nav>
+  <div class="top-end">
+    <div class="pick lang" role="group" aria-label="Language" data-ta="langLabel"><button type="button" data-lang="en" aria-pressed="true" lang="en">EN</button><button type="button" data-lang="zh" aria-pressed="false" lang="zh-CN">中文</button></div>
+    <a class="top-console" href="https://app.hybridbox.singularity-x.ai/console/" target="_blank" rel="noopener noreferrer" data-t="console">Console</a>
+  </div>
+</header>
+<main id="main">
 
-  <header class="site-header">
-    <div class="wrap header-line">
-      <a class="brand" href="#top" aria-label="Hybridbox home" data-zh-label="Hybridbox 首页"><svg aria-hidden="true"><use href="#mark"/></svg>Hybridbox</a>
-      <nav class="wide-nav" aria-label="Main" data-zh-label="主导航">
-        <a href="#pool" data-zh="共享算力">Shared compute</a>
-        <a href="#snapshots" data-zh="工作空间">Workspaces</a>
-        <a href="#security" data-zh="安全边界">Security</a>
-        <a href="#start" data-zh="快速上手">Quickstart</a>
-      </nav>
-      <div class="utilities">
-        <button id="language" aria-label="Switch to Chinese"><svg class="icon" aria-hidden="true"><use href="#i-globe"/></svg><span lang="zh-CN">中文</span></button>
-        <button id="theme" aria-label="Switch to light theme"><svg class="icon" aria-hidden="true"><use class="sun" href="#i-sun"/><use class="moon" href="#i-moon"/></svg></button>
-        <a class="repo" href="https://github.com/SingularityX-Evolution/hybridbox">GitHub <svg class="icon" aria-hidden="true"><use href="#i-away"/></svg></a>
-        <a class="nav-console" href="https://app.hybridbox.singularity-x.ai/console/" target="_blank" rel="noopener noreferrer"><span data-zh="控制台">Console</span><svg class="icon" aria-hidden="true"><use href="#i-away"/></svg></a>
-        <button id="menu" aria-label="Open navigation" data-zh-label="打开导航" aria-haspopup="dialog" aria-controls="drawer" aria-expanded="false"><span></span><span></span></button>
+<section class="hero" id="top">
+  <div class="hero-words">
+    <h1 data-t="h1">Linux sandboxes for developers and AI coding agents, on machines you own</h1>
+    <p data-t="lead">Small virtual machines on your own Mac or Linux box, where an agent can run code and tests. It sees only the files you give it, and has no network until you allow it.</p>
+    <div class="install">
+      <div class="pick os needs-script" role="group" aria-label="Operating system" data-ta="osLabel"><button type="button" data-os="sh" aria-pressed="true">macOS, Linux</button><button type="button" data-os="ps" aria-pressed="false">Windows</button></div>
+      <div class="command"><code tabindex="0" data-install>curl -fsSL https://<span>hybridbox.singularity-x.ai/install.sh | sh</span></code><button type="button" class="needs-script" data-copy><span data-t="copy">Copy</span></button></div>
+    </div>
+    <p class="links"><a href="https://app.hybridbox.singularity-x.ai/console/" target="_blank" rel="noopener noreferrer" data-t="openConsole">Open the console</a><a href="#use" data-t="heroTry">Try one</a><a href="https://github.com/SingularityX-Evolution/hybridbox/tree/main/docs" data-t="docs">Docs</a><a href="https://github.com/SingularityX-Evolution/hybridbox">GitHub</a></p>
+  </div>
+  <div class="hero-show">
+    <figure class="picture" id="hero-picture">
+      <canvas aria-hidden="true"></canvas><svg class="lines" aria-hidden="true"></svg>
+    <div class="states" aria-hidden="true">
+      <img class="state" data-still="linux-project" data-src="still-sandbox-linux-project.webp" data-at="12.836 159.05 -291 -324 709 652" alt="">
+    </div>
+    <noscript><img class="still" loading="lazy" src="still-sandbox-linux-project.webp" alt=""></noscript>
+      <div class="labels">
+        <button type="button" class="label" data-part="secrets" data-t="partSecrets">Secrets</button>
+        <button type="button" class="label" data-part="workspace">/workspace</button>
+        <button type="button" class="label" data-part="seed" data-t="partSeed">Seed disk</button>
+        <button type="button" class="label" data-part="writable" data-t="partWritable">Writable layer</button>
+        <button type="button" class="label" data-part="root" data-t="partRoot">Root image</button>
+        <button type="button" class="label" data-part="node" data-t="partNode">Your node</button>
+      </div>
+    </figure>
+  </div>
+</section>
+
+<section class="use" id="use" data-demo="use" data-state="none" aria-labelledby="use-h">
+  <div class="words">
+    <h2 id="use-h" data-t="useH">Use one, from create to delete</h2>
+    <p data-t="useP">Each step shows the command, its output and the part that changes.</p>
+  </div>
+  <figure class="picture use-picture" id="use-picture">
+    <canvas aria-hidden="true"></canvas><svg class="lines" aria-hidden="true"></svg>
+    <div class="states" aria-hidden="true">
+      <img class="state" data-still="linux-none" data-src="still-sandbox-linux-none.webp" data-at="12.836 159.05 -297 -119 650 313" alt="">
+      <img class="state" data-still="linux-created" data-src="still-sandbox-linux-created.webp" data-at="12.836 159.05 -291 -324 706 652" alt="">
+      <img class="state" data-still="linux-project" data-src="still-sandbox-linux-project.webp" data-at="12.836 159.05 -291 -324 709 652" alt="">
+      <img class="state" data-still="linux-copied" data-src="still-sandbox-linux-copied.webp" data-at="16.338 124.96 -295 -258 716 539" alt="">
+      <img class="state" data-still="linux-stopped" data-src="still-sandbox-linux-stopped.webp" data-at="12.836 159.05 -291 -254 704 582" alt="">
+      <img class="state" data-still="linux-deleted" data-src="still-sandbox-linux-deleted.webp" data-at="12.836 159.05 -297 -186 650 381" alt="">
+      <img class="state" data-still="mac-none" data-src="still-sandbox-mac-none.webp" data-at="12.836 159.05 -287 -113 627 301" alt="">
+      <img class="state" data-still="mac-created" data-src="still-sandbox-mac-created.webp" data-at="12.836 159.05 -282 -308 694 631" alt="">
+      <img class="state" data-still="mac-project" data-src="still-sandbox-mac-project.webp" data-at="12.836 159.05 -282 -308 698 631" alt="">
+      <img class="state" data-still="mac-copied" data-src="still-sandbox-mac-copied.webp" data-at="16.338 124.96 -295 -246 713 527" alt="">
+      <img class="state" data-still="mac-stopped" data-src="still-sandbox-mac-stopped.webp" data-at="12.836 159.05 -282 -238 688 561" alt="">
+      <img class="state" data-still="mac-deleted" data-src="still-sandbox-mac-deleted.webp" data-at="12.836 159.05 -287 -184 627 372" alt="">
+    </div>
+    <noscript><img class="still" loading="lazy" src="still-sandbox-linux-project.webp" alt=""></noscript>
+    <div class="labels">
+      <button type="button" class="label" data-part="secrets" data-status="secrets" data-t="partSecrets">Secrets</button>
+      <button type="button" class="label" data-part="workspace" data-status="workspace">/workspace</button>
+      <button type="button" class="label" data-part="seed" data-t="partSeed">Seed disk</button>
+      <button type="button" class="label" data-part="writable" data-status="writable" data-t="partWritable">Writable layer</button>
+      <button type="button" class="label" data-part="root" data-status="root" data-t="partRoot">Root image</button>
+      <button type="button" class="label" data-part="node" data-status="node" data-t="partNode">Your node</button>
+    </div>
+  </figure>
+  <div class="panel">
+    <div class="do needs-script" data-do><button type="button" class="key" data-act="create" data-t="bCreate">Create a sandbox</button></div>
+    <p class="result needs-script" data-result role="status" data-t="rNone">There is no sandbox yet.</p>
+    <div class="more needs-script" data-more role="group" aria-label="Other actions" data-ta="useMore">
+      <button type="button" class="key" data-act="copy-in" data-t="bCopyIn">Copy a project in</button>
+      <button type="button" class="key" data-act="test" data-t="bTest">Run its tests</button>
+      <button type="button" class="key" data-act="fix" data-t="bFix">Apply the agent’s fix</button>
+      <button type="button" class="key" data-act="snapshot" data-t="bSnapshot">Take a snapshot</button>
+      <button type="button" class="key" data-act="outside" data-t="bOutside">Write outside /workspace</button>
+      <button type="button" class="key" data-act="stop" data-t="bStop">Stop</button>
+      <button type="button" class="key" data-act="start" data-t="bStart">Start again</button>
+      <button type="button" class="key" data-act="resize" data-t="bResize">Resize</button>
+      <button type="button" class="key" data-act="delete" data-t="bDelete">Delete</button>
+      <button type="button" class="key" data-act="settings" aria-expanded="false" aria-controls="use-size" data-t="bSettings">Node and size</button>
+    </div>
+    <div class="fields needs-script" id="use-size" hidden>
+      <label><span data-t="fNode">Node</span><select data-act="node"><option value="studio" data-t="oStudio">studio (Linux)</option><option value="mac-mini" data-t="oMac">mac-mini (Mac)</option></select></label>
+      <label><span>vCPU</span><select data-act="cpu"><option>1</option><option selected>2</option><option>4</option></select></label>
+      <label><span data-t="fMemory">Memory, MiB</span><select data-act="memory"><option>1024</option><option selected>2048</option><option>4096</option></select></label>
+      <label><span data-t="fDisk">Disk, GiB</span><select data-act="disk"><option selected>4</option><option>8</option><option>16</option></select></label>
+    </div>
+    <div class="console">
+      <div class="console-bar"><span data-t="simulation">Simulation</span><button type="button" data-more-output hidden data-t="moreOutput">Show all</button></div>
+      <pre tabindex="0" data-console><code><span class="line cmd">$ hbx create research --node studio \
+    --runtime linux-firecracker --environment env.json \
+    --cpu 2 --memory 2048 --disk 4 --wait
+$ hbx exec research --stdin -- tar xf - -C /workspace &lt; shop.tar
+$ hbx exec research --cwd /workspace/shop -- python3 -m unittest
+$ hbx snapshot create research --name tests-pass --wait
+$ hbx stop research --wait
+$ hbx start research --wait
+$ hbx delete research --wait</span></code></pre>
+    </div>
+    <details class="info"><summary data-t="more">More</summary><p data-t="useMoreInfo">The picture shows a Linux node started with <code>hbx agent --cow-mode auto</code>: sandboxes share the root image, and each has a writable layer and a small seed disk with its SSH key. On a Mac, each has its own clone of the system disk instead. Input for <code>hbx exec</code> can be up to 4 MiB.</p></details>
+  </div>
+</section>
+
+<section class="arch" id="request" data-demo="request" data-state="ready" aria-labelledby="request-h">
+  <div class="words">
+    <h2 id="request-h" data-t="archH">The whole system in five layers</h2>
+    <p data-t="archP">Your tools are at the top, your snapshots at the bottom. Point at anything to see what it is, or follow a request down.</p>
+  </div>
+  <figure class="picture" id="arch-picture">
+    <div class="scene">
+      <canvas aria-hidden="true"></canvas><svg class="lines" aria-hidden="true"></svg><svg class="path" aria-hidden="true"><path class="past"/><path class="casing" pathLength="1"/><path class="line" pathLength="1"/><circle r="7"/></svg>
+    <div class="states" aria-hidden="true">
+      <img class="state" data-still="open" data-src="still-architecture-open.webp" data-at="27.966 90.31 -270 -387 567 767" alt="">
+      <img class="state" data-still="closed" data-src="still-architecture-closed.webp" data-at="24.321 103.84 -303 -285 748 634" alt="">
+    </div>
+    <noscript><img class="still" loading="lazy" src="still-architecture-open.webp" alt=""></noscript>
+    </div>
+    <ol class="layers">
+      <li class="layer clients" data-layer="clients"><button type="button" data-act="clients" data-t="arch_clients">Clients</button></li>
+      <li class="layer transport" data-layer="transport"><button type="button" data-act="transport" data-t="arch_transport">Transport</button></li>
+      <li class="layer control" data-layer="control"><button type="button" data-act="control" data-t="arch_control">Control plane</button></li>
+      <li class="layer compute" data-layer="compute"><button type="button" data-act="compute" data-t="arch_compute">Compute nodes</button></li>
+      <li class="layer snapshots" data-layer="snapshots"><button type="button" data-act="snapshots" data-t="arch_snapshots">Snapshots</button></li>
+    </ol>
+  </figure>
+  <div class="panel needs-script">
+    <div class="do"><button type="button" class="key" data-act="next" data-t="archGo_request">Follow a request</button></div>
+    <p class="result" data-result role="status" data-t="archR_request0">Five steps, from your terminal to the sandbox.</p>
+    <fieldset class="choice"><legend data-t="archWhat">What to follow</legend>
+      <label><input type="radio" name="route" value="request" data-act="route-request" checked><span data-t="archRoute1">A request</span></label>
+      <label><input type="radio" name="route" value="network" data-act="route-network"><span data-t="archRoute2">Network</span></label>
+      <label><input type="radio" name="route" value="snapshot" data-act="route-snapshot"><span data-t="archRoute3">A snapshot</span></label>
+    </fieldset>
+    <label class="slide apart"><span data-t="archApart">Pull apart</span><input type="range" min="0" max="100" step="5" value="100" data-act="open"></label>
+  </div>
+</section>
+
+<section class="network field-yellow" id="network" data-demo="network" data-state="open" aria-labelledby="network-h">
+  <div class="split">
+    <div class="words">
+      <h2 id="network-h" data-t="netH">Let a sandbox use your network</h2>
+      <p data-t="netP">Its web traffic leaves through your laptop and your proxy. Today this works for sandboxes on Mac nodes, and you set it through the API.</p>
+      <details class="info"><summary data-t="more">More</summary><p data-t="netMoreInfo">Create the sandbox with <code>egress_mode: "creator"</code>, your laptop as <code>egress_node_id</code>, and <code>allow_public_internet</code>. The proxy address and password stay on the laptop.</p></details>
+    </div>
+    <div class="panel">
+      <div class="do needs-script"><button type="button" class="key" data-act="stop" data-t="netStop">Stop hbx daemon</button></div>
+      <p class="result" data-result role="status" data-t="netR0">Open. The sandbox reaches the internet through your laptop.</p>
+      <div class="console">
+        <div class="console-bar"><span data-t="simulation">Simulation</span></div>
+        <pre tabindex="0" data-console><code><span class="line cmd">$ hbx exec research-mac -- \
+    curl -sS -o /dev/null -w '%{http_code}\n' https://example.com/</span>
+<span class="line out">200</span></code></pre>
       </div>
     </div>
-    <dialog id="drawer" aria-label="Navigation" data-zh-label="导航">
-      <div class="wrap drawer-top"><span class="brand"><svg aria-hidden="true"><use href="#mark"/></svg>Hybridbox</span>
-        <button id="close" aria-label="Close navigation" data-zh-label="关闭导航" autofocus><svg class="icon" aria-hidden="true"><use href="#i-cross"/></svg></button>
-      </div>
-      <nav class="wrap" aria-label="Page sections" data-zh-label="章节">
-        <a href="#pool" data-zh="共享算力">Shared compute</a>
-        <a href="#snapshots" data-zh="工作空间">Workspaces</a>
-        <a href="#security" data-zh="安全边界">Security</a>
-        <a href="#start" data-zh="快速上手">Quickstart</a>
-        <a href="https://github.com/SingularityX-Evolution/hybridbox">GitHub <svg class="icon" aria-hidden="true"><use href="#i-away"/></svg></a>
-        <a class="drawer-console" href="https://app.hybridbox.singularity-x.ai/console/" target="_blank" rel="noopener noreferrer"><span data-zh="控制台">Console</span><svg class="icon" aria-hidden="true"><use href="#i-away"/></svg></a>
-      </nav>
-    </dialog>
-  </header>
+  </div>
+  <figure class="picture wide" id="network-picture">
+    <canvas aria-hidden="true"></canvas>
+    <div class="states" aria-hidden="true">
+      <img class="state" data-still="on" data-src="still-network-on.webp" data-at="9.719 107.52 -551 -185.9 1501 391.7" alt="">
+      <img class="state" data-still="off" data-src="still-network-off.webp" data-at="9.719 107.52 -551 -185.9 1501 391.7" alt="">
+    </div>
+    <noscript><img class="still" loading="lazy" src="still-network-on.webp" alt=""></noscript>
+    <div class="tags">
+      <button type="button" class="tag" data-tag="box" data-t="netBox">Sandbox on a Mac node</button>
+      <button type="button" class="tag" data-tag="laptop" data-t="netLaptop">Your laptop</button>
+      <button type="button" class="tag" data-tag="web" data-t="netWeb">The internet</button>
+    </div>
+  </figure>
+  <div class="ruler">
+    <p class="ruler-head" data-t="netRuler">After the daemon stops, at one third of real speed</p>
+    <div class="ruler-line" aria-hidden="true"><i></i></div>
+    <ol>
+      <li data-t="net200">200 ms: a heartbeat is due</li>
+      <li data-t="net650">650 ms: the grant is dropped</li>
+      <li data-t="net1000">Under 1,000 ms: all closed</li>
+    </ol>
+  </div>
+</section>
 
-  <main id="main">
-    <section class="hero wrap" aria-labelledby="hero-title">
-      <div class="intro">
-        <h1 id="hero-title"><span data-zh="贡献一台电脑，">Share one computer.</span> <span data-zh="拥有一整个集群。">Use a whole cluster.</span></h1>
-        <p class="intro-wide"><span data-zh="用 hbx 把闲置的 Linux 主机或 Mac 借给团队跑任务。">Share your idle Linux PC or Apple silicon Mac with hbx.</span>
-          <span data-zh="自己要跑 AI Agent 时，再用 hbx 调动多台机器并行工作。">Use the same CLI to run AI agents in parallel, each in its own microVM.</span></p>
-        <p class="intro-narrow"><span data-zh="用 hbx 共享闲置的 Linux 主机或 Mac。">Share your Linux PC or Mac with hbx.</span>
-          <span data-zh="需要时，调动整个集群并行跑 AI Agent。">Run AI agents across the same pool.</span></p>
-        <div class="actions">
-          <a class="button primary" href="https://app.hybridbox.singularity-x.ai/console/" target="_blank" rel="noopener noreferrer"><span data-zh="进入控制台">Open Console</span><svg class="icon" aria-hidden="true"><use href="#i-away"/></svg></a>
-          <a class="button secondary" href="#start" data-start="use"><span data-zh="快速上手">Quickstart</span><svg class="icon down" aria-hidden="true"><use href="#i-arrow"/></svg></a>
-          <a class="text-link" href="#start" data-start="share"><span data-zh="贡献电脑">Add my machine</span><svg class="icon down" aria-hidden="true"><use href="#i-arrow"/></svg></a>
-        </div>
-      </div>
-      <div class="scene" id="scene" role="region" aria-label="Your Mac, two Linux hosts and another Mac in a shared cluster" data-zh-label="你的 Mac 和团队的两台 Linux 主机、一台 Mac 组成共享集群" data-scene="share">
-        <div class="drawing">
-          <svg class="landscape linework" viewBox="0 0 1200 324" fill="none" aria-hidden="true">
-            <defs>
-              <pattern id="mesh" width="56" height="28" patternUnits="userSpaceOnUse">
-                <path d="m0 0 56 28M56 0 0 28" class="etch" stroke-width=".65"/>
-                <path d="M26 14h4m-2-2v4" class="edge" stroke-width=".85"/>
-              </pattern>
-              <radialGradient id="fade"><stop offset=".2" stop-color="white"/><stop offset="1" stop-color="white" stop-opacity="0"/></radialGradient>
-              <mask id="floor"><ellipse cx="600" cy="178" rx="664" ry="169" fill="url(#fade)"/></mask>
-              <pattern id="hatch" width="4" height="4" patternUnits="userSpaceOnUse"><path d="M0 0v4" class="edge" opacity=".45"/></pattern>
-              <pattern id="keys" x="0" y="0" width="10" height="11" patternUnits="userSpaceOnUse">
-                <rect x="1" y="1.5" width="8" height="8" rx="1" class="keycap" stroke-width=".65"/>
-              </pattern>
-              <pattern id="vents" width="4" height="4" patternUnits="userSpaceOnUse">
-                <circle cx="1.5" cy="1.5" r=".75" class="fill-edge"/>
-              </pattern>
-              <path id="plus" d="M-5 0H5M0-5V5"/>
-              <g id="laptop">
-                <!-- Two projected planes share the hinge. -->
-                <path d="m85 210 190-68.4 114 65v6l-190 68.4-114-65Z" class="metal edge"/>
-                <path d="m199 275 190-68.4v6L199 281Z" class="shade rim"/>
-                <path d="M85 210v6l114 65v-6Z" class="shade rim"/>
-                <path d="m102 223 11 6.3m5 2.8 10 5.8m9 5 4 2.4" class="cut" stroke-width="2.3"/>
-                <path d="m277 247 1 1q1.6 1.5 4.7.3l24-8.5q2-.8 2-3.9" class="cut" stroke-width="1.5"/>
-                <g transform="matrix(1 -.36 1 .57 85 210)">
-                  <rect width="190" height="114" rx="4" class="metal bright"/>
-                  <path d="M12 4h166v5H12Z" class="shade edge"/>
-                  <rect x="16" y="13" width="158" height="64" rx="3" class="keybed edge"/>
-                  <rect x="20" y="15" width="150" height="55" fill="url(#keys)"/>
-                  <path d="M21 70h12m3 0h10m4 0h10m3 0h61m3 0h10m3 0h9m3 0h16" class="edge" stroke-width="6"/>
-                  <rect x="5" y="14" width="6" height="62" fill="url(#vents)"/>
-                  <rect x="179" y="14" width="6" height="62" fill="url(#vents)"/>
-                  <rect x="62" y="81" width="66" height="28" rx="2" class="edge"/>
-                  <path d="M22 17h6v6h-6Z" class="fill-signal"/>
-                </g>
-                <g transform="matrix(1 -.36 .15 1 66 84)">
-                  <rect x="-3" y="-1" width="190" height="127" rx="6" class="shade rim"/>
-                  <rect width="190" height="126" rx="6" class="frame bright"/>
-                  <rect x="6" y="6" width="178" height="111" rx="2" class="screen edge"/>
-                  <circle cx="95" cy="3.2" r=".85" class="fill-edge"/>
-                  <path d="M12 22v-9h10m146 0h10v9M12 101v9h10m146 0h10v-9M15 61h5m150 0h5" class="edge"/>
-                  <path d="M53 61.5h84M95 20v83" class="etch" stroke-dasharray="2 4"/>
-                  <circle cx="95" cy="61.5" r="38" class="etch"/>
-                  <circle cx="95" cy="61.5" r="33" class="edge" stroke-dasharray="1 5.48"/>
-                  <use href="#mark" x="71" y="38" width="48" height="48" class="screen-share"/>
-                  <use href="#i-prompt" x="72" y="38" width="46" height="46" class="signal screen-burst" stroke-width="2"/>
-                  <use href="#i-folder" x="71" y="37" width="48" height="48" class="signal screen-move" stroke-width="1.5"/>
-                  <path d="M15 121h46m68 0h46" class="edge"/>
-                </g>
-              </g>
-              <g id="blade">
-                <path d="m-136 0 136 68 136-68v16L0 84l-136-68Z" class="shade rim"/>
-                <path d="m-136 0 136 68v16l-136-68Z" fill="url(#hatch)" class="rim"/>
-                <path d="m-136 0 136-68L136 0 0 68Z" class="metal bright"/>
-                <path d="M-124 0 0-62 124 0 0 62Z" class="edge"/>
-                <path d="m0 68 0 16m12-14 16-8m69-34 21-10" class="rim"/>
-                <path d="m37 57 4-2m4-2 4-2m4-2 4-2" class="signal" stroke-width="2.3"/>
-              </g>
-              <!-- A vented workstation, a display with a compact computer and a rack. -->
-              <g id="fan" class="rim">
-                <circle r="20"/><circle r="17" class="edge"/><circle r="14" class="edge"/>
-                <path d="M-19 0h38M0-19v38M-13-13l26 26M-13 13l26-26" class="edge"/>
-                <circle r="6" class="metal"/><circle r="2" class="fill-edge"/>
-              </g>
-              <g id="workstation">
-                <path d="M-63 100 9 136l54-27v5L9 141l-72-36Z" class="screen rim"/>
-                <path d="M-64 0 8 36l56-28-72-36Z" class="metal bright"/>
-                <path d="M-54 0-8-23 51 7 5 30Z" fill="url(#vents)" class="edge"/>
-                <path d="M-64 0 8 36v103l-72-36Z" class="shade bright"/>
-                <g transform="matrix(1 .5 0 1 -64 0)">
-                  <rect x="5" y="6" width="62" height="91" class="metal rim" rx="2"/>
-                  <rect x="7" y="8" width="58" height="87" fill="url(#hatch)"/>
-                  <path d="M12 12h48v70M12 68v21h36" class="edge"/>
-                  <circle cx="11" cy="12" r="1"/><circle cx="61" cy="90" r="1"/>
-                </g>
-                <g transform="matrix(1 -.5 0 1 8 36)">
-                  <rect width="56" height="103" class="frame bright"/>
-                  <path d="M4 5h48v93H4Z" class="screen edge"/>
-                  <rect x="6" y="6" width="44" height="91" fill="url(#vents)" opacity=".6"/>
-                  <use href="#fan" x="28" y="29"/><use href="#fan" x="28" y="74"/>
-                  <path d="M10 6h10" class="signal" stroke-width="2"/>
-                </g>
-              </g>
-              <g id="desktop">
-                <path d="m-60 93 34-17 47 23v3l-34 17-47-23Z" class="shade rim"/>
-                <path d="m-60 93 34-17 47 23-34 17Z" class="metal rim"/>
-                <path d="m-37 59 24 12v32l-24-12Z" class="shade rim"/>
-                <path d="m-13 71 6-3v32l-6 3Z" class="metal edge"/>
-                <g transform="matrix(1 .39 0 1 -90 -32)">
-                  <rect x="4" y="-4" width="130" height="85" rx="4" class="shade rim"/>
-                  <rect width="130" height="85" rx="4" class="frame bright"/>
-                  <rect x="4" y="4" width="122" height="73" rx="2" class="screen edge"/>
-                  <path d="M9 10h112m-112 0v60m31-53v52M15 17h18m-18 6h13m-13 6h16M14 35h17m-17 6h6" class="edge"/>
-                  <g class="terminal-lines" stroke-width="2.2">
-                    <path d="M48 19h24m4 0h9m-30 7h18m6 0h29m-53 7h28M62 40h32m5 0h16M62 47h19m-26 7h35M48 61h23" class="rim"/>
-                    <path d="M48 19h11m-4 14h12m-5 7h13m-20 14h18" class="signal"/>
-                  </g>
-                </g>
-                <g transform="matrix(1 .5 -1 .5 -92 88)">
-                  <rect width="73" height="32" rx="3" class="metal rim"/>
-                  <rect width="66" height="24" x="4" y="3" fill="url(#keys)"/>
-                  <path d="M5 28h63" class="edge" stroke-width="2"/>
-                </g>
-                <path d="M7 93 43 75q5-2 10 0l38 19q6 3 6 7v16q0 4-6 7l-37 18q-6 3-12 0L6 124q-6-3-6-7v-16q0-5 7-8Z" class="shade bright"/>
-                <path d="M7 93 43 75q5-2 10 0l38 19q12 6 0 12l-37 18q-6 3-12 0L6 106Q-6 99 7 93Z" class="metal bright"/>
-                <path d="m5 109 37 18q6 3 12 0l38-19" class="edge"/>
-                <path d="m14 118 5 2.5m4 2 5 2.5" class="rim" stroke-width="2.6"/>
-                <circle cx="36" cy="131" r="1.7" class="fill-signal"/>
-              </g>
-              <g id="server">
-                <use href="#blade" y="112"/>
-                <use href="#blade" y="79"/>
-                <use href="#blade" y="46"/>
-                <use href="#blade" y="13"/>
-                <path d="M-104 13 0-39 104 13 0 65Z" class="frame edge"/>
-                <path d="M-92 13 0-33 92 13 0 59Z" fill="url(#vents)"/>
-                <path d="m-80 19 20 10m4 2 20 10m4 2 20 10" class="rim"/>
-              </g>
-              <!-- The four cells of the shared cluster use the same projection as the hosts. -->
-              <g id="socket">
-                <path d="M-134 16 0-51 134 16v12L0 95l-134-67Z" class="shade rim"/>
-                <path d="M-134 16 0 83v12l-134-67Z" fill="url(#hatch)"/>
-                <path d="M-134 16 0-51 134 16 0 83Z" class="metal rim"/>
-                <path d="m-127 4 127 63L127 4v12L0 79l-127-63Z" class="frame bright"/>
-                <path d="m-127 4 127 63v12l-127-63Z" fill="url(#hatch)"/>
-                <path d="m-127 4 127-63L127 4 0 67Z" class="metal bright"/>
-                <path d="M-108 4 0-50 108 4 0 58Z" class="shade edge"/>
-                <path d="M-99 4 0-45 99 4 0 53Z" fill="url(#vents)" class="rim"/>
-                <path d="M-92 4 0-42 92 4 0 50ZM-46-19l92 46M46-19l-92 46" class="signal" opacity=".72"/>
-                <path d="M-134 16 0 83l134-67M0 83v12M0 67v12" class="rim"/>
-                <path d="m12 67 5-2.5m5-2.5 5-2.5m5-2.5 5-2.5m5-2.5 5-2.5" class="signal" stroke-width="2.2"/>
-                <path d="m76 36 36-18M76 46l36-18" class="rim"/>
-                <g class="edge" stroke-width="2">
-                  <path id="pins" d="m15 51 9 4m0-8 9 4m0-8 9 4m0-8 9 4m0-8 9 4m0-8 9 4m0-8 9 4m0-8 9 4m0-8 9 4m0-8 9 4"/>
-                  <use href="#pins" transform="scale(-1 1)"/>
-                  <use href="#pins" transform="translate(0 8) scale(1 -1)"/>
-                  <use href="#pins" transform="translate(0 8) scale(-1 -1)"/>
-                </g>
-              </g>
-              <g id="cell">
-                <path d="M-42 0 0 21 42 0v39L0 60l-42-21Z" class="die-side signal"/>
-                <path d="M-42 0 0 21v39l-42-21Z" class="fill-signal" opacity=".35"/>
-                <path d="M-42 0 0 21v39l-42-21Z" fill="url(#fins)"/>
-                <path d="m0 21 42-21v39L0 60Z" fill="url(#vents)" opacity=".65"/>
-                <path d="M-42 0 0-21 42 0 0 21Z" class="fill-signal signal"/>
-                <path d="M0 21v39m6-9 8-4m4-2 3-1.5" class="signal" stroke-width="1.4"/>
-                <path d="M-35 0 0-17.5 35 0 0 17.5Z" class="die-ink" opacity=".28" stroke-width=".85"/>
-                <path d="M-20-2-7-8M7 8l13-6" class="die-ink" stroke-width="1.4" opacity=".7"/>
-              </g>
-              <pattern id="fins" width="3.5" height="4" patternUnits="userSpaceOnUse"><path d="M0 0v4" class="die-ink" opacity=".9" stroke-width="1.75"/></pattern>
-              <g id="fibers">
-                <path d="M0 0C57 0 91-80 165-11S256 0 330 0"/>
-                <path d="M0 0C57 0 91-64 165-9S256 0 330 0"/>
-                <path d="M0 0C57 0 91-48 165-7S256 0 330 0"/>
-                <path d="M0 0C57 0 91-32 165-5S256 0 330 0"/>
-                <path d="M0 0C57 0 91-16 165-3S256 0 330 0"/>
-              </g>
-              <g id="cable">
-                <use href="#fibers" class="cladding"/>
-                <use href="#fibers" transform="scale(1 -1)" class="cladding"/>
-                <path d="M0 0H330" class="filament"/>
-              </g>
-              <g id="traces">
-                <path d="M-87-45v43M87-45v43M0-89v42M0-1v44" stroke-dasharray="2 4"/>
-                <path d="M-87-45 0-89 87-45 0-1Z" stroke-dasharray="2 4"/>
-              </g>
-              <g id="package">
-                <path d="M-59-14 29-58 59-43v69l-88 44-30-15Z" class="frame bright"/>
-                <path d="M-59-14 29-58 59-43-29 1Z" class="metal bright"/>
-                <path d="M-59-14-29 1v69l-30-15Z" fill="url(#hatch)" class="rim"/>
-                <path d="M-22 2 53-35v56l-75 38Z" fill="url(#vents)" class="edge"/>
-                <path d="m-29 16 88-44V3l-88 44Z" class="fill-signal signal"/>
-                <g transform="matrix(1 -.5 0 1 15 9)">
-                  <path d="M-17-44v-12h34v12" class="rim" stroke-width="4"/>
-                  <use href="#i-lock" x="-12" y="-12" width="24" height="24" class="die-ink" stroke-width="1.8"/>
-                </g>
-              </g>
-            </defs>
-            <path fill="url(#mesh)" mask="url(#floor)" d="M0 5h1200v315H0Z"/>
-            <g class="edge" opacity=".7">
-              <use href="#plus" x="6" y="26"/><use href="#plus" x="1194" y="26"/>
-              <use href="#plus" x="6" y="295"/><use href="#plus" x="1194" y="295"/>
-              <path d="M6 140v44m1188-44v44M600 4v284" class="etch" stroke-dasharray="1 6"/>
-            </g>
-            <path class="backplane edge" d="m170 243 197-112 233-62 235 62 208 112-443 70Z" stroke-dasharray="2 6"/>
-            <g class="rear">
-              <g class="cable to-tower" transform="matrix(-.6 -.12 0 .43 565 172)">
-                <use href="#cable"/>
-                <path d="M0 0H330" pathLength="100" class="beam-packets"/>
-              </g>
-              <g class="cable to-mac" transform="matrix(.6 -.12 0 .43 635 172)">
-                <use href="#cable"/>
-                <path d="M0 0H330" pathLength="100" class="beam-packets"/>
-              </g>
-              <use href="#workstation" transform="translate(367 35) scale(.86)"/>
-              <use href="#desktop" transform="translate(820 43) scale(.84)"/>
-            </g>
-            <g class="cable to-laptop" transform="matrix(-.82 .08 0 .85 507 194)">
-              <use href="#cable"/>
-              <path d="M0 0H330" pathLength="100" class="beam-packets"/>
-            </g>
-            <g class="cable to-rack" transform="matrix(.82 .08 0 .85 693 194)">
-              <use href="#cable"/>
-              <path d="M0 0H330" pathLength="100" class="beam-packets"/>
-            </g>
-            <use href="#laptop" transform="translate(-15 67) scale(.84)"/>
-            <use href="#server" transform="translate(1043 126) scale(.87)"/>
-            <g transform="translate(600 191)">
-              <use href="#socket"/>
-              <use href="#traces" class="signal traces"/>
-              <g class="cells">
-                <g class="vm vm-tower"><use href="#cell"/></g>
-                <g class="vm vm-mac"><use href="#cell"/></g>
-                <g class="vm vm-laptop"><use href="#cell"/></g>
-                <g class="vm vm-rack"><use href="#cell"/></g>
-              </g>
-              <use href="#package" class="parcel"/>
-            </g>
-          </svg>
-          <svg class="portrait linework" viewBox="0 0 360 246" fill="none" aria-hidden="true">
-            <path d="M0 32h360v204H0Z" fill="url(#mesh)" opacity=".52"/>
-            <path d="m60 183 23-106 97-44 98 44 22 106-120 45Z" stroke-dasharray="1 5" class="edge backplane"/>
-            <g class="rear">
-              <g class="cable to-tower" transform="matrix(-.25 -.168 -.1 .28 166 126)">
-                <use href="#cable"/>
-                <path d="M0 0H330" pathLength="100" class="beam-packets"/>
-              </g>
-              <g class="cable to-mac" transform="matrix(.25 -.168 .1 .28 194 126)">
-                <use href="#cable"/>
-                <path d="M0 0H330" pathLength="100" class="beam-packets"/>
-              </g>
-              <use href="#workstation" transform="translate(83 20) scale(.48)" stroke-width="1.7"/>
-              <use href="#desktop" transform="translate(278 24) scale(.47)" stroke-width="1.7"/>
-            </g>
-            <g class="cable to-laptop" transform="matrix(-.19 .153 .13 .21 144 131)">
-              <use href="#cable"/>
-              <path d="M0 0H330" pathLength="100" class="beam-packets"/>
-            </g>
-            <g class="cable to-rack" transform="matrix(.19 .153 -.13 .21 216 131)">
-              <use href="#cable"/>
-              <path d="M0 0H330" pathLength="100" class="beam-packets"/>
-            </g>
-            <use href="#laptop" transform="translate(-18 116) scale(.39)" stroke-width="1.9"/>
-            <use href="#server" transform="translate(303 143) scale(.385)" stroke-width="1.9"/>
-            <g transform="translate(180 126) scale(.423)" stroke-width="1.6">
-              <use href="#socket"/>
-              <use href="#traces" class="signal traces"/>
-              <g class="cells">
-                <g class="vm vm-tower"><use href="#cell"/></g>
-                <g class="vm vm-mac"><use href="#cell"/></g>
-                <g class="vm vm-laptop"><use href="#cell"/></g>
-                <g class="vm vm-rack"><use href="#cell"/></g>
-              </g>
-              <use href="#package" class="parcel"/>
-            </g>
-          </svg>
-          <div class="scene-labels">
-            <div><strong id="local-name">Your Mac</strong><span id="local-state">Apple silicon</span></div>
-            <div><strong id="mesh-name">Shared cluster</strong><span id="mesh-state">4 machines</span></div>
-            <div><strong id="remote-name">Your team</strong><span id="remote-state">2 Linux · 1 Mac</span></div>
-          </div>
-        </div>
-        <div class="scene-strip">
-          <div class="tabs" role="group" aria-label="Explore the shared pool" data-zh-label="体验共享集群" data-switch="scene">
-            <button data-value="share" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="#i-mac"/></svg><span data-zh="贡献一台电脑">Contribute a machine</span></button>
-            <button data-value="burst" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-fan"/></svg><span data-zh="调动整个集群">Burst across the cluster</span></button>
-            <button data-value="move" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span data-zh="跨系统续跑">Move across OSes</span></button>
-          </div>
-          <p id="scene-note" aria-live="polite">Your Mac hosts a VM you can stop. No host files or direct internet by default.</p>
-        </div>
-      </div>
-      <div class="hero-foot">
-        <p data-zh="现在就能自建个人或团队集群。开放社区算力池正在规划中。">Self-host a personal or team pool today. Open community pools are planned.</p>
-        <details id="architecture">
-          <summary data-zh="查看完整架构">Explore the architecture</summary>
-          <div class="architecture">
-            <div class="architecture-intro">
-              <p data-zh="一个控制面管理所有节点。不管宿主机用的是 Linux 还是 macOS，虚拟机里跑的都是 Linux。">One control plane manages the fleet. Both kinds of host run Linux guests.</p>
-              <div class="map" aria-hidden="true">
-                <svg viewBox="0 0 360 252" preserveAspectRatio="none" fill="none">
-                  <path d="M60 126V42h240v84L180 42" class="edge"/>
-                  <path d="M60 126H300" class="bright" stroke-dasharray="4 4"/>
-                  <path d="M60 126v84h240v-84" class="signal"/>
-                  <path d="m120 38 4 4-4 4m119-8 4 4-4 4m-7 39-1-6 6-1" class="rim"/>
-                  <path d="m57 165 3-4 3 4m234 16 3 4 3-4" class="signal"/>
-                </svg>
-                <span><b data-zh="客户端">Clients</b>hbx · Web</span>
-                <span><b data-zh="授权传输">Transport</b>STUN · DERP</span>
-                <span><b data-zh="计算节点">Compute</b>hbx agent</span>
-                <span><b data-zh="控制面">Control</b>hbx control</span>
-                <span><b data-zh="存储">Storage</b>S3 · CAS</span>
-                <span><b data-zh="创建者出口">Creator egress</b>hbx daemon</span>
-              </div>
-              <a class="source" href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/hybridbox-architecture.md" data-zh="架构文档">Architecture guide</a>
-            </div>
-            <dl class="topology">
-              <div><dt data-zh="客户端">Clients</dt><dd data-zh="在网页控制台或 hbx 里选择机器。Linux 和 macOS 完整版还能接入节点、搭建集群。Windows 版只提供客户端功能。">Pick your machines in the web console or with hbx. Full Linux and macOS builds also run nodes and the control plane. Windows is client-only.</dd></div>
-              <div><dt data-zh="授权传输">Transport</dt><dd data-zh="短期授权限定沙箱和操作。可选 STUN 协助发现直连端点，也可经认证的 DERP 中继。">Short-lived grants bind actions to a sandbox. Optional STUN discovers direct peers. Authenticated DERP relays traffic when needed.</dd></div>
-              <div><dt data-zh="计算节点">Compute</dt><dd data-zh="hbx agent 通过双向 TLS 连接控制面，在 Linux 上调用 Firecracker/KVM，在 Apple 芯片的 Mac 上调用 Lima/VZ。启用创建者出口后，节点通过加密隧道连回本机的 hbx daemon。">hbx agent connects over mutual TLS and runs Firecracker/KVM on Linux or Lima/VZ on Apple silicon. Creator egress adds a tunnel back to hbx daemon on your laptop.</dd></div>
-              <div><dt data-zh="控制面">Control</dt><dd data-zh="hbx control serve 核验 OIDC 身份，在项目配额内将任务送到指定节点。生产库为 PostgreSQL，本地开发用 SQLite。">hbx control serve checks OIDC identity, reserves quota and sends work to the chosen nodes. PostgreSQL serves production. SQLite covers local use.</dd></div>
-              <div><dt data-zh="快照存储">Storage</dt><dd data-zh="节点凭短期票据，在项目内读写加密快照块。可使用兼容 S3 的对象存储或私有本地目录。">Nodes use short-lived tickets to transfer encrypted chunks within a project, via an S3-compatible store or a private local directory.</dd></div>
-            </dl>
-          </div>
-        </details>
-      </div>
-    </section>
+<section class="snapshots field-green" id="snapshots" data-demo="snapshots" data-state="ready" aria-labelledby="snapshots-h">
+  <div class="split">
+    <h2 id="snapshots-h" data-t="snapH">Move your work between Linux and a Mac</h2>
+    <div>
+      <p data-t="snapP">A snapshot is an encrypted copy of the files in <code>/workspace</code>. Open it in a new sandbox on the other system.</p>
+      <details class="info"><summary data-t="more">More</summary><p data-t="snapMoreInfo">Never in a snapshot: secrets, SSH keys, changes to the system, data mounted under <code>/data</code>, memory and running programs. The store is a folder or S3-compatible storage.</p></details>
+    </div>
+  </div>
+  <figure class="picture wide" id="snapshots-picture">
+    <canvas aria-hidden="true"></canvas>
+    <div class="states" aria-hidden="true">
+      <img class="state" data-still="wide-0" data-src="still-snapshots-wide-0.webp" data-at="14.178 112 -598.2 -136.8 1223.5 404.7" alt="">
+      <img class="state" data-still="wide-1" data-src="still-snapshots-wide-1.webp" data-at="14.178 112 -598.2 -136.8 1223.5 404.7" alt="">
+      <img class="state" data-still="wide-2" data-src="still-snapshots-wide-2.webp" data-at="14.178 112 -598.2 -136.8 1223.5 404.7" alt="">
+      <img class="state" data-still="wide-3" data-src="still-snapshots-wide-3.webp" data-at="14.178 112 -598.2 -226.2 1223.5 494.1" alt="">
+      <img class="state" data-still="wide-4" data-src="still-snapshots-wide-4.webp" data-at="14.178 112 -598.2 -136.8 1223.5 404.7" alt="">
+      <img class="state" data-still="tall-0" data-src="still-snapshots-tall-0.webp" data-at="28.269 48.15 -195 -132 370 367.3" alt="">
+      <img class="state" data-still="tall-1" data-src="still-snapshots-tall-1.webp" data-at="28.269 48.15 -195 -132 370 367.3" alt="">
+      <img class="state" data-still="tall-2" data-src="still-snapshots-tall-2.webp" data-at="28.269 48.15 -195 -188.7 370 424" alt="">
+      <img class="state" data-still="tall-3" data-src="still-snapshots-tall-3.webp" data-at="28.269 48.15 -195 -188.7 370 424" alt="">
+      <img class="state" data-still="tall-4" data-src="still-snapshots-tall-4.webp" data-at="28.269 48.15 -195 -188.7 370 424" alt="">
+    </div>
+    <noscript><img class="still" loading="lazy" src="still-snapshots-wide-2.webp" alt=""></noscript>
+    <div class="tags">
+      <button type="button" class="tag" data-tag="a" data-t="snapA">Linux node, amd64</button>
+      <button type="button" class="tag" data-tag="store" data-t="chipStore">Snapshot store</button>
+      <button type="button" class="tag" data-tag="b" data-t="snapB">Mac node, arm64</button>
+    </div>
+  </figure>
+  <div class="split needs-script">
+    <div class="panel">
+      <div class="do"><button type="button" class="key" data-act="next" data-t="snapB0">Take a snapshot</button></div>
+      <p class="result" data-result role="status" data-t="snapR0">The store is empty.</p>
+    </div>
+    <div class="console">
+      <div class="console-bar"><span data-t="simulation">Simulation</span></div>
+      <pre tabindex="0" data-console><code><span class="line cmd">$ hbx snapshot create research --name before-refactor --wait</span></code></pre>
+    </div>
+  </div>
+</section>
 
-    <section id="pool" class="chapter wrap" aria-labelledby="pool-title">
-      <div class="pool-intro">
-        <h2 id="pool-title" data-zh="提前开机，只用一次。">Already booted. Never reused.</h2>
-        <p class="lede"><span data-zh="上午，你把闲置的 Mac 借给同事的 Agent 跑测试。">This morning your Mac runs a teammate’s tests.</span> <span data-zh="下午，你让四个 Agent 在四台电脑上各试一种解法。">This afternoon, you pick four machines and let four agents try four fixes in parallel.</span></p>
-        <p class="lede"><span data-zh="开启预热后，节点提前离线启动空白微虚机。规格合适，几秒就能领用。">A warm pool boots blank microVMs offline. Claim a match and you can start in seconds with fresh keys.</span> <span data-zh="每台微虚机领用时换上新密钥，用完即销毁，内存不会留给下一个人。">After one run, the VM is destroyed. Nobody inherits its memory.</span></p>
-      </div>
-      <div class="lifecycle" role="region" aria-label="Single-use warm pool simulation" data-zh-label="一次性预热池模拟演示" data-phase="blank">
-        <svg class="library" width="0" height="0" fill="none" aria-hidden="true">
-          <defs>
-            <g id="dock">
-              <path d="M8 92 80 56l72 36-72 36Z" class="etch" stroke-dasharray="2 5"/>
-              <path d="M22 92 80 63l58 29-58 29Z" fill="url(#mesh)" class="etch"/>
-              <path d="M27 92 80 65.5 133 92v5L80 123.5 27 97Z" class="shade rim"/>
-              <path d="M27 92 80 65.5 133 92 80 118.5Z" class="metal rim"/>
-              <path d="M39 92 80 71.5 121 92 80 112.5Z" class="screen rim"/>
-            </g>
-            <g id="cube">
-              <path d="M37 39 80 17.5 123 39v47l-43 21.5L37 86Z" class="shade bright"/>
-              <path d="M37 39 80 60.5v47L37 86Z" fill="url(#hatch)" class="rim"/>
-              <path d="M37 39 80 17.5 123 39 80 60.5Z" class="lid"/>
-              <path d="M44 74 70 87m-26-7 26 13m-26-7 26 13" class="edge"/>
-              <path d="m113 85 4-2" class="signal" stroke-width="2.2"/>
-            </g>
-            <g id="dust">
-              <path d="M39 76 56 85v16L39 92Zm21-7 16 8v16l-16-8ZM28 43l15 8v15l-15-8Zm60 21 14-7v14l-14 7Zm15 10 13-6v13l-13 6Z" class="metal rim"/>
-              <path d="m76 52 10-5 11 5-10 5Z M47 32l10-5 11 5-10 5ZM87 95l9-4v9l-9 4Z" class="fill-signal"/>
-              <path d="m105 37 8-4v9l-8 4Zm-38 2 7-4v7l-7 4Zm54 22 6-3v6l-6 3Zm-41-42 7-3v6l-7 3ZM62 53l-9-5v10l9 5Z" class="shade bright"/>
-              <path d="m120 19 3-1.5v4l-3 1.5Zm17 22 4-2v4l-4 2Zm-48-6 5-2v4l-5 2Zm-47-17 4-2v4l-4 2Zm76 68 4-2v4l-4 2Z" class="fill-edge"/>
-            </g>
-          </defs>
-        </svg>
-        <div class="sequence">
-          <ol class="steps">
-            <li aria-current="step">
-              <svg class="linework" viewBox="0 0 160 136" fill="none" aria-hidden="true">
-                <use href="#dock"/>
-                <g class="unit"><use href="#cube"/><path d="m93 71 18-9" class="rim" stroke-width="2"/></g>
-              </svg>
-              <span data-zh="空白机离线待命">Offline blank VM</span>
-            </li>
-            <li>
-              <svg class="linework" viewBox="0 0 160 136" fill="none" aria-hidden="true">
-                <use href="#dock"/>
-                <g class="unit"><use href="#cube"/><use href="#i-key" width="29" height="29" transform="matrix(1 -.5 0 1 87 64)" stroke-width="2" class="bright"/></g>
-              </svg>
-              <span data-zh="领用并换新密钥">Claim &amp; fresh key</span>
-            </li>
-            <li>
-              <svg class="linework" viewBox="0 0 160 136" fill="none" aria-hidden="true">
-                <use href="#dock"/>
-                <g class="unit"><use href="#cube"/><use href="#i-prompt" width="27" height="27" transform="matrix(1 -.5 0 1 88 65)" stroke-width="2" class="bright"/></g>
-              </svg>
-              <span data-zh="运行任务">Run task</span>
-            </li>
-            <li>
-              <svg class="linework" viewBox="0 0 160 136" fill="none" aria-hidden="true">
-                <use href="#dock"/><use class="remains" href="#dust"/>
-              </svg>
-              <span data-zh="销毁，不回池">Destroy forever</span>
-            </li>
-          </ol>
-          <div class="traveller" aria-hidden="true">
-            <svg class="linework" viewBox="0 0 160 136" fill="none">
-              <use href="#cube"/>
-              <use class="claim-key bright" href="#i-key" width="29" height="29" transform="matrix(1 -.5 0 1 87 64)" stroke-width="2"/>
-              <use class="task-prompt bright" href="#i-prompt" width="27" height="27" transform="matrix(1 -.5 0 1 88 65)" stroke-width="2"/>
-            </svg>
-          </div>
-        </div>
-        <div class="return-path" aria-hidden="true"><span></span><svg class="icon"><use href="#i-lock"/></svg></div>
-        <div class="pool-controls">
-          <div class="actions">
-            <button class="button" id="run"><svg class="icon" aria-hidden="true"><use href="#i-run"/></svg><span data-zh="演示一次完整流程">Run one lifecycle</span></button>
-            <button class="text-link" id="reuse"><svg class="icon" aria-hidden="true"><use href="#i-back"/></svg><span data-zh="试着复用">Try to reuse?</span></button>
-          </div>
-          <p id="pool-note" aria-live="polite" aria-atomic="true">Simulation · An idle VM has no tenant data and no internet access.</p>
-        </div>
-      </div>
-      <details class="more">
-        <summary data-zh="怎么预热？为什么不能复用？">What gets prepared before a claim?</summary>
-        <div class="detail-prose">
-          <p data-zh="节点用 hbx agent --warm-pool-config FILE 开启预热。池里的机器没有租户密钥、数据挂载或出网授权。没有合适的就新开一台。领用时检查 BootID，轮换 SSH 密钥。领用失败或停机后，虚拟机直接销毁。">Enable prewarming with hbx agent --warm-pool-config FILE. Idle machines have no tenant keys, mounts or egress grants. If no VM matches, the node boots a new one. A claim verifies BootID and rotates SSH keys. A failed claim or a stop destroys that VM.</p>
-          <p data-zh="Firecracker 的 overlay-ro 模式用硬链接共享只读 RootFS，每台虚拟机预分配 1 GiB 增量盘。纯 Go 生成的 seed.img 写入启动配置，无需 debugfs。符合条件的 XFS 工作盘可用 FICLONE 克隆，Mac 使用 APFS clonefile。">In overlay-ro mode, Firecracker hardlinks a read-only base RootFS and gives each VM a 1 GiB preallocated delta disk. Pure Go writes seed.img without debugfs. Eligible XFS work disks can use FICLONE. Macs use APFS clonefile.</p>
-          <p data-zh="工作盘单独管理。销毁计算实例后，保留的工作盘仍可能存在。">Workspace disks are managed separately. A retained disk can outlive the compute instance.</p>
-          <a class="source" href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/internal/warmpool/pool.go" data-zh="查看预热池实现">Read the pool implementation</a>
-        </div>
-      </details>
-    </section>
+<section class="pool" id="pool" data-demo="pool" data-state="waiting" aria-labelledby="pool-h">
+  <figure class="picture" id="pool-picture">
+    <canvas aria-hidden="true"></canvas>
+    <div class="states" aria-hidden="true">
+      <img class="state" data-still="waiting" data-src="still-pool-waiting.webp" data-at="16.73 118.64 -335 -215 672 349" alt="">
+      <img class="state" data-still="taken" data-src="still-pool-taken.webp" data-at="16.73 118.64 -335 -215 672 448" alt="">
+    </div>
+    <noscript><img class="still" loading="lazy" src="still-pool-taken.webp" alt=""></noscript>
+    <div class="tags">
+      <button type="button" class="tag" data-tag="blanks" data-t="poolBlanks">Blank machines</button>
+      <button type="button" class="tag" data-tag="yours" data-t="poolYours">Your sandbox</button>
+    </div>
+  </figure>
+  <div class="panel">
+    <h2 id="pool-h" data-t="poolH">Keep a few blank machines ready</h2>
+    <p data-t="poolP">A node can start some machines before anyone asks. Each is used for one sandbox and destroyed with it. This is off by default.</p>
+    <div class="do needs-script"><button type="button" class="key" data-act="claim" data-t="poolClaim">Create a sandbox</button></div>
+    <p class="result needs-script" data-result role="status" data-t="poolR0">Four blank machines are waiting.</p>
+    <div class="console">
+      <div class="console-bar"><span data-t="simulation">Simulation</span></div>
+      <pre tabindex="0" data-console><code><span class="line cmd">$ hbx node warm-pool status --node node-3c9a51f07be2d4886a10c7de</span>
+<span class="line out">ENVIRONMENT               VCPU  MEMORY-MIB  DISK-GIB  TARGET  READY  WARMING
+dev-toolchain-ubuntu2404  2     2048        8         4       4      0</span></code></pre>
+    </div>
+  </div>
+</section>
 
-    <section id="snapshots" class="chapter wrap split" aria-labelledby="snapshot-title">
-      <div class="explanation">
-        <h2 id="snapshot-title"><span data-zh="换台机器，">Switch machines.</span> <span data-zh="接着写。">Keep your work.</span></h2>
-        <p data-zh="同事贡献的是 Linux 主机，你手边却只有一台 Mac？把 /workspace 做成加密快照，在 Mac 上的新 Linux 虚拟机里恢复。文件跟着你走，进程重新启动。">You started on a teammate’s Linux server. Now your Mac is free. Take an encrypted snapshot of /workspace and restore it in a new Linux VM on your Mac. Restart your processes there.</p>
-        <p data-zh="专用内存目录里的临时令牌不会进快照。打包前先检查工作目录里的 .env 文件，写在里面的密码也会跟着走。">Tokens in the memory-only secrets directory stay behind. Check your .env files first. Any password saved in the workspace travels with it.</p>
-        <details>
-          <summary data-zh="谁负责导出、加密和签名？">Who exports, encrypts and signs?</summary>
-          <p data-zh="来宾系统用 os.OpenRoot 把 Type A 快照的导出范围限定在 /workspace。/run/sbx-secrets 和 /run/sbx-mounts 只驻留在内存（tmpfs）中。">The guest confines Type A exports to /workspace with os.OpenRoot. Both /run/sbx-secrets and /run/sbx-mounts live on memory-only tmpfs.</p>
-          <p data-zh="节点 Agent 用 FastCDC 分块，再用 gzip 压缩、AES-256-GCM 加密。可用兼容 S3 的内容寻址存储（CAS），不同项目的对象隔离。">The node agent splits files with FastCDC, compresses chunks with gzip and encrypts them with AES-256-GCM. S3-compatible content-addressed storage (CAS) scopes objects by project.</p>
-          <p data-zh="控制面为每份快照生成独立的数据加密密钥（DEK），用带版本的 KEK 封装，并以 Ed25519 签署清单摘要。签名传输票据默认 10 分钟有效，最长 15 分钟。">The control plane wraps each snapshot’s data encryption key (DEK) with a versioned KEK and signs the manifest digest with Ed25519. Signed transfer tickets expire after 10m by default, 15m maximum.</p>
-          <a class="source" href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/internal/snapshot/engine.go" data-zh="查看快照引擎">Inspect the snapshot engine</a>
-        </details>
-      </div>
-      <div class="transfer" role="region" aria-label="Simulate a workspace snapshot from Linux to Mac" data-zh-label="模拟从 Linux 向 Mac 迁移工作目录" data-move="ready">
-        <div class="hosts">
-          <span>Linux <small>Firecracker</small></span>
-          <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg>
-          <span>macOS <small>Apple VZ</small></span>
-        </div>
-        <div class="manifest">
-          <div class="package" aria-hidden="true">
-            <svg class="linework source-vm" viewBox="0 0 160 136" fill="none">
-              <use href="#dock"/>
-              <use href="#cube"/>
-              <use href="#i-lock" width="28" height="28" transform="matrix(1 -.5 0 1 87 65)" stroke-width="1.7" class="signal"/>
-            </svg>
-            <svg class="linework case" viewBox="0 0 224 175" fill="none">
-              <path d="M3 123 116 66l105 53-113 56Z" fill="url(#mesh)"/>
-              <path d="m34 130 110-55 46 23-110 55Z" class="etch" stroke-dasharray="3 4"/>
-              <g id="suitcase">
-                <path d="M39 65q0-4 4-6l104-51q4-2 8 0l30 15q4 2 4 6v79q0 5-4 7L81 166q-4 2-8 0l-30-15q-4-2-4-6Z" class="shade bright"/>
-                <path d="M39 63 77 82l112-56m-112 56v85" class="rim"/>
-                <path d="m41 66 33 16v81l-33-16Z" fill="url(#hatch)"/>
-                <path d="M41 61 151 7l36 18L77 79Z" class="metal bright"/>
-                <path d="M80 82 187 29v82L80 164Z" class="metal rim"/>
-                <path d="M61 158V74l112-56m-117 138V71L168 15" class="rim"/>
-                <path d="m81 40 36 18v89l12-6V52L93 34M133 15l36 18v89l10-5V28L143 10" class="shade edge"/>
-                <path d="M110 46V30q0-4 4-6l25-12q4-2 4 2v15" class="bright" stroke-width="5"/>
-                <path d="M108 46V30q0-4 4-6l25-12q4-2 4 2v15" class="edge" stroke-width="2"/>
-                <path d="m96 77-1 68m5-70v68m-10-63-1 68m66-100v65m5-67v65m-11-60v65" class="edge"/>
-                <g transform="matrix(1 -.5 0 1 91 89)">
-                  <rect width="85" height="28" class="fill-signal"/>
-                  <path d="M4 5v18m77-18v18M20 3v22m45-22v22" stroke="#231512" stroke-width="1.5"/>
-                  <use href="#i-lock" x="30" y="2" width="24" height="24" stroke="#151515" stroke-width="2.2"/>
-                </g>
-                <path d="M45 93 68 105v20l-23-12Zm5 9 13 7m-13-2 13 7" class="rim"/>
-              </g>
-            </svg>
-            <span class="stamp" data-zh="加密快照">Encrypted snapshot</span>
-          </div>
-          <div class="file-tree">
-            <div class="file-row"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><code>/workspace/src</code></div>
-            <div class="file-row"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><code>/workspace/tests</code></div>
-            <div class="file-row"><svg class="icon" aria-hidden="true"><use href="#i-file"/></svg><code>/workspace/package.json</code></div>
-          </div>
-          <div class="exception">
-            <div class="file-row"><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg><code>/run/sbx-secrets/token</code></div>
-            <span data-zh="只存内存 · 不导出">Memory only · excluded</span>
-          </div>
-          <div class="filter" aria-hidden="true"><svg class="icon"><use href="#i-cross"/></svg></div>
-          <div class="receipt" aria-hidden="true"><svg class="icon"><use href="#i-tick"/></svg><span data-zh="已恢复 3 项">3 entries restored</span></div>
-        </div>
-        <div class="transfer-controls">
-          <button class="button" id="move"><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg><span>Snapshot &amp; move to Mac</span></button>
-          <p id="move-note" aria-live="polite" aria-atomic="true">Simulation · Three workspace entries. One temporary token.</p>
-        </div>
-      </div>
-    </section>
+<section class="teams field-paper" id="teams" aria-labelledby="teams-h">
+  <div class="split">
+    <h2 id="teams-h" data-t="teamH">Share a single sandbox with a colleague</h2>
+    <div>
+      <p data-t="teamP">Choose how much they may do, and take it back at any time.</p>
+      <details class="info"><summary data-t="more">More</summary><p data-t="teamMoreInfo">Every member of a project also has a role. An <b>owner</b> manages every sandbox and all members of the project. An <b>operator</b> creates sandboxes and uses their own. A <b>viewer</b> can look, and can only be given View.</p></details>
+    </div>
+  </div>
+  <div class="share" data-demo="teams" data-state="use">
+    <div class="scroll" tabindex="0" role="region" aria-label="What each permission allows" data-ta="teamTable">
+    <table class="matrix">
+      <thead><tr><th scope="col" data-t="teamAct">Action</th><th scope="col" data-col="view" data-t="teamView">View</th><th scope="col" data-col="use" class="on" data-t="teamUse">Use</th><th scope="col" data-col="manage" data-t="teamManage">Manage</th><th scope="col" data-t="teamOwner">Owner</th></tr></thead>
+      <tbody>
+        <tr><th scope="row" data-t="team1">See its status and past operations</th><td data-col="view" data-t="yes">Yes</td><td data-col="use" class="on" data-t="yes">Yes</td><td data-col="manage" data-t="yes">Yes</td><td data-t="yes">Yes</td></tr>
+        <tr><th scope="row" data-t="team2">Run commands, read and write files</th><td data-col="view" data-t="no">No</td><td data-col="use" class="on" data-t="yes">Yes</td><td data-col="manage" data-t="yes">Yes</td><td data-t="yes">Yes</td></tr>
+        <tr><th scope="row" data-t="team3">Open its services</th><td data-col="view" data-t="no">No</td><td data-col="use" class="on" data-t="yes">Yes</td><td data-col="manage" data-t="yes">Yes</td><td data-t="yes">Yes</td></tr>
+        <tr><th scope="row" data-t="team4">Start and stop it</th><td data-col="view" data-t="no">No</td><td data-col="use" class="on" data-t="no">No</td><td data-col="manage" data-t="yes">Yes</td><td data-t="yes">Yes</td></tr>
+        <tr><th scope="row" data-t="team5">Share, resize or delete it</th><td data-col="view" data-t="no">No</td><td data-col="use" class="on" data-t="no">No</td><td data-col="manage" data-t="no">No</td><td data-t="yes">Yes</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <div class="panel needs-script">
+      <fieldset class="choice"><legend data-t="teamPick">Bob may</legend>
+        <label><input type="radio" name="permission" value="view" data-act="view"><span data-t="teamView">View</span></label>
+        <label><input type="radio" name="permission" value="use" data-act="use" checked><span data-t="teamUse">Use</span></label>
+        <label><input type="radio" name="permission" value="manage" data-act="manage"><span data-t="teamManage">Manage</span></label>
+      </fieldset>
+      <p class="result" data-result role="status" data-t="teamRuse">Bob can work in it.</p>
+      <div class="console light"><div class="console-bar"><span data-t="simulation">Simulation</span><button type="button" data-act="revoke" data-t="teamRevoke">Take it back</button></div><pre tabindex="0" data-console><code><span class="line cmd">$ hbx share set research --member bob --permission use</span></code></pre></div>
+    </div>
+  </div>
 
-    <section id="security" class="chapter wrap split" aria-labelledby="egress-title">
-      <div class="explanation" id="egress">
-        <h2 id="egress-title"><span data-zh="借出电脑，">Do I share</span> <span data-zh="也会借出 IP 吗？">my IP too?</span></h2>
-        <p data-zh="默认不会。别人的 Agent 在独立的微虚机里运行，既看不到你的个人文件，也不能借家里或公司的公网 IP 上网。你能限制 CPU、内存和磁盘用量，随时在本机紧急停机。">By default, no. A teammate’s agent runs in its own microVM, without your personal files or direct access to the internet. You set CPU, memory and disk limits. You can stop it locally.</p>
-        <p data-zh="换你用别人的电脑跑任务，想下载依赖怎么办？开启「创建者出口」，HTTP 和 HTTPS 请求就走你自己的代理。试试断网或撤权，这条通道会在一秒内关闭，沙箱无法改走宿主机的公网。">Now it’s your turn. Need a package? Enable creator egress. HTTP and HTTPS requests go through your own proxy. Pull the plug or revoke access. That route closes in under a second, with no fallback to the host’s IP.</p>
-        <details id="policy">
-          <summary data-zh="断网后，谁来关闸？">How does the cutoff work?</summary>
-          <p data-zh="只有选择创建者出口的沙箱适用 &lt;1s 断流，终端会话有自己的授权时限。hbx daemon 注册一个仅提供出口的节点（compute_quota=0）。沙箱和出口节点必须属于同一个项目、同一位创建者。">The &lt;1s cutoff applies only to creator-egress policies. Terminal sessions have separate grants. The hbx daemon registers an egress-only node with compute_quota=0. The sandbox and egress node must share the same owner and project.</p>
-          <p data-zh="守护进程每 200ms 续租一次。出口节点超过 650ms 未续租就失效，授权复核的看门狗超时为 240ms。演示时钟仅说明这三个阈值，实际检查可并行发生。">The daemon renews its lease every 200ms. The node times out at 650ms. The grant-check watchdog has a 240ms timeout. These checks can overlap. The simulated clock illustrates the thresholds.</p>
-          <p data-zh="--upstream-file 指向权限为 0600 的私有文件（POSIX）。上游代理凭据不进入出口日志或控制面 API。可选 STUN 协助建立 P2P 直连，无法直连时走认证的 DERP 中继。">On POSIX, --upstream-file reads a private 0600 file. Upstream credentials stay out of egress logs and control APIs. Optional STUN helps establish a direct P2P connection. Authenticated DERP provides a relay.</p>
-          <p data-zh="若为 Firecracker 沙箱同时指定创建者出口和宿主机公网 NAT 或非空四层白名单，控制面会在创建前返回 400 unsafe_egress。">For Firecracker, combining creator egress with public host NAT or a nonempty L4 allowlist is rejected at admission with 400 unsafe_egress.</p>
-          <a class="source" href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/m1-creator-egress.md" data-zh="查看出口策略">Read the egress policy</a>
-        </details>
-      </div>
-      <div id="scope" class="instrument" role="region" aria-label="Simulate creator egress and disconnection" data-zh-label="模拟创建者出口断网或撤权" data-route="local" data-link="live">
-        <div class="panel-heading">
-          <div class="tabs" role="group" data-switch="route" aria-label="Where proxy credentials are kept" data-zh-label="比较代理凭据存放位置">
-            <button data-value="cloud" aria-pressed="false" data-zh="普通云沙箱">Typical cloud sandbox</button>
-            <button data-value="local" aria-pressed="true">Hybridbox</button>
-          </div>
-          <div class="scope-mode">
-            <span class="stamp" data-zh="[ 模拟演示 ]">[ Simulation ]</span>
-            <button id="packets" aria-label="Pause packet animation" aria-pressed="false">
-              <svg class="icon" aria-hidden="true"><path d="M8 5v14m8-14v14" stroke-width="2.6"/><use href="#i-run"/></svg>
-            </button>
-          </div>
-        </div>
-        <div class="scope-face">
-          <svg class="linework" viewBox="0 0 600 140" fill="none" aria-hidden="true">
-            <defs>
-              <pattern id="scope-grid" width="24" height="20" patternUnits="userSpaceOnUse">
-                <path d="M0 20V0H24" class="etch" stroke-width=".75"/><path d="M11 10h2m-1-1v2" class="edge"/>
-              </pattern>
-              <g id="data-pulse"><path d="M0 0h14l4-9 4 16 5-31 6 42 5-24 4 6h18" stroke-linejoin="round"/></g>
-              <path id="route" d="M281 70H127"/>
-            </defs>
-            <path d="M0 0h600v140H0Z" fill="url(#scope-grid)" opacity=".65"/>
-            <g class="shield" stroke-width="1.6">
-              <circle cx="76" cy="70" r="54" stroke-dasharray="3 6" class="signal"/>
-              <path d="M76 13v8m0 98v8M19 70h9m96 0h9" class="signal"/>
-            </g>
-            <g class="devices bright" stroke-width="1.6">
-              <path d="M39 93V42h74v51m-82 0h90l-5 6H36Z" class="screen"/>
-              <path d="M46 86V49h60v37Z" class="edge"/>
-              <path d="M284 43h86v54h-86Z" class="metal"/>
-              <path d="M293 50h68v39h-68Z" class="screen"/>
-              <path d="M303 39v-6m12 6v-6m12 6v-6m12 6v-6m12 6v-6M303 101v6m12-6v6m12-6v6m12-6v6m12-6v6" class="edge"/>
-              <path class="vm-prompt" d="m313 61 10 9-10 9m15 0h12" stroke-width="3"/>
-              <g class="nic">
-                <path d="M491 42h72v56h-72Z" class="metal"/>
-                <path d="M500 52h54v28h-14v9h-26v-9h-14Z" class="screen"/>
-                <path d="M508 52v10m8-10v10m8-10v10m8-10v10m8-10v10m8-10v10" class="rim"/>
-              </g>
-            </g>
-            <g class="moving-key">
-              <use href="#i-key" x="59" y="50" width="34" height="34" stroke-width="2.2" class="signal"/>
-            </g>
-            <g class="pulse">
-              <use href="#route" stroke-width="1" class="edge"/>
-              <g class="trace" stroke-width="1.6">
-                <use href="#data-pulse" x="147" y="70"/>
-                <use href="#data-pulse" x="207" y="70"/>
-              </g>
-              <use href="#route" class="packets" stroke-width="5"/>
-            </g>
-            <path d="M370 70h121" stroke-width="2" stroke-dasharray="4 7" class="edge"/>
-            <path d="M370 70h121" stroke-width="4" class="packets cloud-stream"/>
-            <g class="wall">
-              <path d="M426 25h10v90h-10Z" class="barrier"/>
-              <path d="M418 25h26m-26 90h26" class="bright" stroke-width="2"/>
-              <circle cx="431" cy="70" r="15" class="screen" stroke-width="2"/>
-              <use href="#i-cross" x="421" y="60" width="20" height="20" stroke-width="2.2"/>
-            </g>
-            <g class="gate">
-              <path d="M199 18h10v104h-10Z" class="barrier"/>
-              <circle cx="204" cy="70" r="21" class="screen" stroke-width="2"/>
-              <use href="#i-lock" x="192" y="57" width="24" height="24" stroke-width="2"/>
-            </g>
-          </svg>
-          <div class="scope-labels"><span data-zh="你的电脑">Your laptop</span><span data-zh="远端沙箱">Sandbox</span><span id="nic-label" data-zh="公网网卡已阻断">Public NIC blocked</span></div>
-          <p id="key-note" aria-live="polite">Your laptop holds the proxy key. Egress logs and the control API never get it.</p>
-        </div>
-        <div class="readout">
-          <div class="clock">
-            <span class="stamp" data-zh="模拟时钟 · &lt;1s">Simulated clock · &lt;1s</span>
-            <span class="reading"><span id="elapsed">000</span> <small>ms</small></span>
-            <span class="credential" data-zh="远端沙箱">Remote VM</span>
-          </div>
-          <button class="button" id="disconnect">
-            <svg class="icon" aria-hidden="true"><use href="#i-cut"/></svg><span>Simulate disconnect</span>
-          </button>
-        </div>
-        <ol id="thresholds" aria-label="Simulated cutoff sequence" data-zh-label="模拟断流过程" hidden>
-          <li><b>0ms</b><span data-zh="代理离线">Proxy offline</span></li>
-          <li><b>200ms</b><span data-zh="心跳缺失">Heartbeat missed</span></li>
-          <li><b>240ms</b><span data-zh="授权复核超时">Watchdog timeout</span></li>
-          <li><b>650ms</b><span data-zh="出口锁定">Gate locked</span></li>
-        </ol>
-        <div class="scope-log" role="status" aria-live="polite" aria-atomic="true">
-          <span class="led" aria-hidden="true"></span><samp id="log">HTTP 200 · via your local proxy</samp>
-        </div>
-      </div>
-    </section>
+  <div class="quota" data-demo="quota" data-state="allowed">
+    <div class="words">
+      <h3 data-t="quotaH">Limits for people, projects and the organization</h3>
+      <p data-t="quotaP">All three are checked in one step, for sandboxes, vCPU, memory and disk.</p>
+      <label class="slide needs-script"><span data-t="quotaAsk">vCPU to ask for</span><b data-out>2</b><input type="range" min="2" max="8" step="2" value="2" data-act="vcpu"></label>
+      <p class="result needs-script" data-result role="status" data-t="quotaROk">There is room for 2 more vCPU.</p>
+    </div>
+    <ul class="bars">
+      <li data-level="user" data-used="8" data-limit="12"><span>Alice</span><span class="bar"><i class="used" style="width:66.7%"></i><i class="ask" style="width:16.7%"></i></span><span class="count">8 + 2 / 12</span></li>
+      <li data-level="project" data-used="10" data-limit="16"><span data-t="quotaProject">Project</span><span class="bar"><i class="used" style="width:62.5%"></i><i class="ask" style="width:12.5%"></i></span><span class="count">10 + 2 / 16</span></li>
+      <li data-level="org" data-used="41" data-limit="64"><span data-t="quotaOrg">Organization</span><span class="bar"><i class="used" style="width:64%"></i><i class="ask" style="width:3.1%"></i></span><span class="count">41 + 2 / 64</span></li>
+      <li class="note" data-t="simulation">Simulation</li>
+    </ul>
+  </div>
 
-    <section class="reverse" id="boundaries" aria-labelledby="security-title">
-      <div class="wrap chapter">
-        <div class="security-stage" role="region" aria-label="Explore the host and sandbox trust boundary" data-zh-label="比较沙箱与宿主机之间的两种风险" data-view="guest">
-          <div class="security-copy">
-            <h2 id="security-title" data-zh="谁能看到什么？">Who can see what?</h2>
-            <p class="lede" data-zh="借出电脑时，虚拟机把别人的 Agent 隔开。借用电脑时，你也得信任机主。即便快照加了密，恶意宿主机仍能读取运行中的虚拟机内存。">A microVM protects your machine from a visiting agent. When you use someone else’s machine, its owner could still read live memory. Encrypted snapshots don’t change that.</p>
-            <div class="tabs" role="group" data-switch="view" aria-label="Security perspective" data-zh-label="选择防护方向">
-              <button data-value="guest" aria-pressed="true" aria-label="Protect the host from the agent. Sandbox → Host" data-zh-label="保护宿主机，防止 Agent 越界。沙箱 → 宿主机">
-                <span data-zh="保护宿主机">Protect the host</span><small data-zh="沙箱 → 宿主机">Sandbox → Host</small>
-              </button>
-              <button data-value="host" aria-pressed="false" aria-label="Protect my secrets from a curious host. Host → Sandbox" data-zh-label="保护我的密钥，防止宿主机窥探。宿主机 → 沙箱">
-                <span data-zh="保护我的密钥">Protect my secrets</span><small data-zh="宿主机 → 沙箱">Host → Sandbox</small>
-              </button>
-            </div>
-            <p id="view-note" aria-live="polite">Each microVM has a Linux kernel. The Jailer confines Firecracker. On a Mac, Seatbelt restricts the offline runtime. Hosts preallocate disk space.</p>
-          </div>
-          <figure class="cutaway">
-            <svg viewBox="0 0 640 306" class="linework" aria-hidden="true" fill="none">
-              <defs>
-                <pattern id="stripes" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(35)">
-                  <path d="M0 0v7" stroke="currentColor" stroke-width="1.5"/>
-                </pattern>
-                <pattern id="dots" width="14" height="14" patternUnits="userSpaceOnUse">
-                  <circle cx="1" cy="1" r="1" class="fill-edge"/>
-                </pattern>
-              </defs>
-              <path d="M0 35h640v227H0Z" fill="url(#dots)" opacity=".32"/>
-              <path d="M8 173H632M95 55V282M279 55V282M545 55V282" class="edge" stroke-dasharray="3 6"/>
-              <path d="M8 289h621M95 283v12m184-12v12m266-12v12" class="rim"/>
-              <g transform="translate(20 106) scale(.92)">
-                <use href="#dock" y="30"/>
-                <circle cx="80" cy="64" r="53" class="screen rim"/>
-                <circle cx="80" cy="64" r="45" class="edge" stroke-dasharray="1 5"/>
-                <use href="#i-key" width="56" height="56" x="52" y="35" class="signal" stroke-width="2.4"/>
-                <path d="M25 64h12m86 0h12" class="bright" stroke-width="2"/>
-              </g>
-              <g transform="translate(182 91) scale(1.2)">
-                <use href="#dock"/>
-                <use href="#cube"/>
-                <use href="#i-prompt" x="0" width="26" height="26" class="bright" stroke-width="2.2" transform="matrix(1 -.5 0 1 88 65)"/>
-                <g class="ram">
-                  <path d="m44 40 36-18 36 18-36 18Z" class="fill-signal"/>
-                  <path d="m54 39 24 12m-18-15 24 12m-18-15 24 12m-18-15 24 12m-18-15 24 12" stroke="#17171a" stroke-width="2.5"/>
-                </g>
-              </g>
-              <g transform="translate(545 14) scale(.68)">
-                <use href="#blade" y="245"/><use href="#blade" y="209"/><use href="#blade" y="173"/>
-              </g>
-              <g class="wall-solid">
-                <path d="M365 92 442 53l16 8v170l-77 39-16-8Z" class="metal bright" stroke-width="1.5"/>
-                <path d="M365 92 381 100v170l-16-8Z" fill="currentColor"/>
-                <path d="M381 100 458 61v170l-77 39Z" fill="url(#stripes)" stroke="currentColor"/>
-                <path d="M295 100 372 61l77-39 16 8v15M295 100v11" class="edge" stroke-dasharray="2 6"/>
-                <path d="M328 173h36m-10-10 10 10-10 10" class="signal" stroke-width="3"/>
-                <g transform="matrix(1 -.5 0 1 419 165)">
-                  <circle r="27" class="base" stroke="currentColor" stroke-width="1.5"/>
-                  <use href="#i-lock" x="-14" y="-15" width="28" height="28" stroke="currentColor" stroke-width="1.8"/>
-                </g>
-              </g>
-              <g class="sight">
-                <path d="M370 95 451 54v177l-81 41Z" class="rim" stroke-dasharray="4 6"/>
-                <path d="M545 95 238 139l41 24 41-14Z" class="fill-signal" opacity=".18"/>
-                <path d="m237 139 308-44-266 68" class="signal" stroke-width="1.7" stroke-dasharray="4 6"/>
-                <path d="M478 95Q545 18 612 95Q545 172 478 95Z" class="screen bright" stroke-width="2"/>
-                <circle cx="545" cy="95" r="25" class="fill-signal"/>
-                <circle cx="536" cy="99" r="10" fill="#131315"/>
-              </g>
-            </svg>
-            <figcaption><span data-zh="本机密钥">Local key</span><span id="memory">Guest kernel</span><span data-zh="宿主机">Host</span></figcaption>
-          </figure>
-        </div>
-        <div class="picker" data-tier="public">
-          <div>
-            <h3 data-zh="这份代码放哪儿跑？">Where should I run it?</h3>
-            <p id="guidance" aria-live="polite">Use shared nodes for public code. Check test fixtures for private data before you share. The same rule will apply to community pools.</p>
-          </div>
-          <div class="choices" role="group" aria-label="Choose your workload" data-zh-label="选择任务类型" data-switch="tier">
-            <button data-value="public" aria-pressed="true"><span data-zh="公开代码或已脱敏的任务">Public code or sanitized work</span><small>S0</small></button>
-            <button data-value="sensitive" aria-pressed="false"><span data-zh="私有源码或敏感数据">Proprietary code or sensitive data</span><small>S1 / S2</small></button>
-          </div>
-        </div>
-        <details class="more" id="limits">
-          <summary data-zh="查看主机防护和任务分级">Host protections and trust tiers</summary>
-          <div class="detail-prose">
-            <p data-zh="Linux 节点采用 Firecracker v1.17.0、Jailer、seccomp mode 2 和 cgroup v2。每台虚拟机独立使用网络命名空间，nftables 丢弃沙箱接口上的 IPv6 流量。Mac 上由 Lima 调用 Apple VZ，离线配置使用 Seatbelt。">Linux nodes use Firecracker v1.17.0, Jailer, seccomp mode 2 and cgroup v2. Each VM has a network namespace. nftables drops IPv6 on sandbox interfaces. Mac hosts use Lima with Apple VZ and offline Seatbelt profiles.</p>
-            <p data-zh="机主可以限制每台微虚机的 CPU、内存和磁盘，并预先分配磁盘空间。紧急情况下，可在本机用 hbx node panic-stop 加沙箱 ID 强制关停指定沙箱，未保存的进度会丢失。">Contributors cap CPU, RAM and disk per VM. Preallocation reserves disk space up front. In an emergency, hbx node panic-stop followed by the sandbox ID forces that guest off locally. Unsaved work can be lost.</p>
-            <p data-zh="常规虚拟化无法防止恶意宿主机读取来宾内存或已解密的文件。长期代理密钥保留在创建者电脑上。">Standard virtualization leaves live RAM and decrypted files visible to a compromised host. Long-lived proxy keys remain on the creator’s computer.</p>
-            <p data-zh="S0 指公开或已脱敏的任务。凡是涉及私有源码、受监管数据或敏感凭据（S1 / S2），只在自己或组织控制的机器上运行。">S0 covers public or sanitized tasks. Keep confidential source, regulated data and sensitive credentials (S1 / S2) exclusively on machines you or your organization control.</p>
-            <a class="source" href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/internal/runtime/firecracker/README.md" data-zh="查看主机限制">Firecracker host limits</a>
-          </div>
-        </details>
-      </div>
-    </section>
+  <div class="split metering">
+    <div class="words">
+      <h3 data-t="meterH">Use is counted in whole units</h3>
+      <p data-t="meterP">vCPU and memory count from the moment a sandbox is ready. Snapshot storage, GPU and relay bytes are counted too. There are no prices.</p>
+    </div>
+    <div class="console">
+      <div class="console-bar"><span data-t="simulation">Simulation</span></div>
+      <pre tabindex="0"><code><span class="line cmd">$ hbx metering summary --scope project</span>
+<span class="line out">FIELD                VALUE
+SCOPE                project
+SCOPE ID             demo
+VCPU SECONDS         86400
+CPU HOURS            24.0000
+MEMORY MIB SECONDS   88473600
+MEMORY GB HOURS      24.0000
+STORAGE MIB SECONDS  176947200
+GPU SECONDS          0
+GPU HOURS            0.0000
+RELAY BYTES          52428800
+NEGATIVE BALANCE     false</span></code></pre>
+    </div>
+  </div>
+</section>
 
-    <section id="start" class="chapter wrap" aria-labelledby="start-title">
-      <div id="quickstart" data-role="use" role="region" aria-label="Unified hbx quickstart" data-zh-label="用 hbx 快速上手">
-        <h2 id="start-title" data-zh="一套 hbx 就够了。">Run it all with hbx.</h2>
-        <div class="installer" data-platform="unix">
-          <div class="panel-heading">
-            <strong data-zh="一键安装">One-click install</strong>
-            <div class="tabs" role="group" data-switch="platform" aria-label="Install platform" data-zh-label="安装平台">
-              <button data-value="unix" aria-pressed="true">macOS / Linux</button>
-              <button data-value="windows" aria-pressed="false">Windows (PowerShell)</button>
-            </div>
-          </div>
-          <div class="install-line">
-            <code data-for="unix">curl -fsSL https://hybridbox.singularity-x.ai/install.sh | sh</code>
-            <code data-for="windows" hidden>irm https://hybridbox.singularity-x.ai/install.ps1 | iex</code>
-            <button class="copy" data-copy="install" aria-label="Copy install command" data-zh-label="复制安装命令"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg></button>
-          </div>
-          <p><span data-zh="从">From</span> <a class="source" href="https://github.com/SingularityX-Evolution/hybridbox/releases">GitHub Releases</a> <span data-zh="下载并自动核对 SHA256SUMS。macOS 和 Linux 安装完整版，Windows 安装纯 Go 客户端 hbx.exe。">with SHA256SUMS checks. Full hbx on macOS/Linux; client hbx.exe on Windows.</span></p>
-          <p class="hosted-hint"><span data-zh="或直接用 GitHub 登录官方托管控制台">Hosted console (GitHub):</span> <a class="source" href="https://app.hybridbox.singularity-x.ai/console/" target="_blank" rel="noopener noreferrer">app.hybridbox.singularity-x.ai</a></p>
-          <div id="install-status" role="status" aria-live="polite" aria-atomic="true"></div>
-        </div>
-        <p class="lede" id="prerequisite" aria-live="polite">Sign in to your cluster. Pick an available running sandbox. Replace demo with its name to check the guest’s CPU architecture.</p>
-        <div class="terminal">
-          <div class="panel-heading">
-            <div class="tabs" role="group" data-switch="role" aria-label="What do you want to do with hbx?" data-zh-label="选择 hbx 用法">
-              <button data-value="use" aria-pressed="true" data-zh="跑 Agent">Use the cluster</button>
-              <button data-value="share" aria-pressed="false" data-zh="贡献电脑">Contribute a machine</button>
-              <button data-value="host" aria-pressed="false" data-zh="搭团队池">Host a team pool</button>
-            </div>
-            <button class="copy" data-copy="commands" aria-label="Copy hbx commands" data-zh-label="复制 hbx 命令"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg></button>
-          </div>
-          <div id="commands">
-            <pre class="commands" data-for="use"><code>hbx nodes</code>
-<code>hbx list</code>
-<code>hbx exec demo -- uname -m</code></pre>
-            <pre class="commands" data-for="share" hidden><code>hbx node connect \
-  --server "${CONSOLE:?}" \
-  --pair "${PAIR_ID:?}"</code>
-<code>hbx node status</code>
-<code>hbx node doctor</code></pre>
-            <pre class="commands" data-for="host" hidden><code>hbx control serve \
-  --state ./control \
-  --issuer "${ISSUER:?}" \
-  --project "${PROJECT:?}" \
-  --members-file ./members.json \
-  --database-config ./pg.json \
-  --snapshot-kek-path ./snap.kek \
-  --snapshot-store-local-dir ./snap</code></pre>
-          </div>
-          <button class="text-link" data-copy="prompt"><svg class="icon" aria-hidden="true"><use href="#i-prompt"/></svg><span data-zh="复制提示词给 Agent">Copy prompt for your agent</span></button>
-        </div>
-        <div id="copy-status" role="status" aria-live="polite" aria-atomic="true"></div>
-        <div id="manual-copy" hidden>
-          <label for="copy-field" data-zh="请手动复制下方内容">Select and copy this text</label>
-          <textarea rows="6" readonly id="copy-field"></textarea>
-          <button class="text-link" id="dismiss" data-zh="关闭">Close</button>
-        </div>
-        <details class="more cli-guide" id="setup">
-          <summary data-zh="登录集群、创建与恢复沙箱">Sign in, create and restore a sandbox</summary>
-          <div class="guide-row">
-            <div>
-              <h3 data-zh="登录现有集群">Sign in to a cluster</h3>
-              <p data-zh="请管理员提供控制面的 HTTPS 地址、可信 CA 证书路径和 OIDC 签发方。按提示完成登录。hbx 会在本地保存私有配置。">Ask your operator for the control HTTPS URL, trusted CA file and OIDC issuer. Set the variables, then follow the login prompt. Keep your local hbx configuration private.</p>
-            </div>
-            <pre><code>hbx login --url "$CONTROL_URL" \
-  --ca "$CA_FILE" --issuer "$ISSUER"</code></pre>
-          </div>
-          <div class="guide-row">
-            <div>
-              <h3 data-zh="创建一台 Linux 虚拟机">Create a Linux VM</h3>
-              <p data-zh="先登记节点，配置中继和获准镜像。用节点 ID 和对应的单份环境 JSON 文件路径替换变量。请使用未占用的实例名。">Enroll a node and configure its relay and approved image first. Set the node ID and path to a single approved environment JSON file. Choose an unused name.</p>
-            </div>
-            <pre><code>hbx create demo --node "$LINUX_NODE" \
-  --runtime linux-firecracker \
-  --environment "$LINUX_ENV" --wait</code></pre>
-          </div>
-          <div class="guide-row">
-            <div>
-              <h3 data-zh="使用本机代理">Use a local proxy</h3>
-              <p data-zh="在另一终端运行守护进程。DERP_MAP 是 HTTPS 地址，代理配置为本机私有文件（POSIX 权限 0600）。自定义代理需要在 DNS 解析后限制访问目标为公网地址。">Keep the daemon running in another terminal. Use an HTTPS DERP map URL and a private proxy file (0600 on POSIX). Custom upstreams must restrict destinations to public addresses after DNS resolution.</p>
-              <p data-zh="启动守护进程后，还需在创建沙箱的 API 请求中单独设置 network_policy。上面的命令不会自动开通出网。">Select network_policy separately in the sandbox creation API request. The create command above does not enable creator egress.</p>
-            </div>
-            <div>
-              <pre><code>hbx daemon --node creator-laptop \
-  --derp-map "$DERP_MAP" \
-  --upstream-file "$HOME/.hybridbox/upstream.txt"</code></pre>
-              <pre><code>{"network_policy": {
-  "egress_mode": "creator",
-  "egress_node_id": "creator-laptop",
-  "allow_public_internet": false
-}}</code></pre>
-            </div>
-          </div>
-          <div class="guide-row">
-            <div>
-              <h3 data-zh="快照与恢复">Snapshot and restore</h3>
-              <p data-zh="先确认控制面已配置快照存储和私有 KEK，且你有创建权限。为沙箱创建快照。等状态变为 ready 后，将返回的 ID 赋给 SNAPSHOT_ID。">Confirm snapshot storage and a private KEK are configured on the controller and you have permission to create snapshots. Wait for a ready snapshot. Set SNAPSHOT_ID to the returned ID.</p>
-            </div>
-            <pre><code>hbx snapshot create demo --name checkpoint --wait
-hbx snapshot list</code></pre>
-          </div>
-          <div class="guide-row">
-            <p data-zh="选择同一项目中的 Mac 节点和获准的环境文件，确保工作盘够大。如果创建结果未知，请先查询原操作，不要直接重试。">Use a Mac node in the same project, its approved environment file and enough workspace capacity. If the outcome is unknown, check the original operation before retrying.</p>
-            <pre><code>hbx snapshot get "$SNAPSHOT_ID"
-hbx create demo-mac --node "$MAC_NODE" \
-  --runtime mac-vz --environment "$MAC_ENV" \
-  --from-snapshot "${SNAPSHOT_ID:?}" --wait</code></pre>
-          </div>
-        </details>
-        <details class="more cli-guide" id="enroll">
-          <summary data-zh="接入 Mac 或 Linux 主机">Connect a Mac or enroll a Linux host</summary>
-          <div class="guide-row">
-            <div>
-              <h3 data-zh="在 Mac 上配对">Pair a Mac</h3>
-              <p data-zh="在要加入集群的 Apple 芯片 Mac 上使用完整版 hbx。从控制台「添加节点」取得 HTTPS 地址和配对 ID，分别设为 CONSOLE 和 PAIR_ID。先核对确认码、设备指纹和资源上限，再批准安装后台服务。">Use a full hbx build on a new Apple silicon node. Set CONSOLE to the console’s HTTPS origin and PAIR_ID to the ID from Add Node. Check the code, fingerprint and resource limits before approving the background installation.</p>
-              <p data-zh="按需调整示例上限。已配对的 Mac 只需运行 hbx node status 和 hbx node doctor 查看状态。">Adjust these example limits before connecting. On a paired Mac, use hbx node status and hbx node doctor to inspect the installation.</p>
-            </div>
-            <pre><code>hbx node connect --server "${CONSOLE:?}" \
-  --pair "${PAIR_ID:?}" --max-vcpu 4 \
-  --max-memory-mib 8192 --max-disk-gib 64 \
-  --min-free-disk-gib 32 --max-vms 2</code></pre>
-          </div>
-          <div class="guide-row">
-            <div>
-              <h3 data-zh="手动登记 Linux 节点">Enroll Linux manually</h3>
-              <p data-zh="请管理员签发一次性登记令牌。把原始令牌保存在权限为 0600 的私有文件中，TOKEN_FILE 只填路径。准备控制面 HTTPS 地址、可信 CA 和全新的私有状态目录。保留已有的设备密钥。">Ask your project owner for a one-use enrollment token. Keep the raw token in a private 0600 file. Set TOKEN_FILE to its path. Use a pinned CA, the control HTTPS origin and a fresh private directory. Preserve any existing device keys.</p>
-            </div>
-            <pre><code>hbx node join --name linux-one --state ./node \
-  --url "${CONTROL_URL:?}" --ca "${CA_FILE:?}" \
-  --token-stdin &lt; "${TOKEN_FILE:?}"</code></pre>
-          </div>
-          <div class="guide-row">
-            <div>
-              <h3 data-zh="启动节点服务">Start the node agent</h3>
-              <p data-zh="登记只生成设备身份。在已配置 KVM 和 Firecracker 的机器上，指定已核验的来宾与宿主机辅助程序、获准的环境清单数组、私有资源上限文件和 DERP 地址。运行服务后，再用登录过的终端查看节点。">Enrollment only provisions identity. On a prepared KVM and Firecracker host, supply verified guest and host helpers, an approved environment array, private limits file and HTTPS DERP map URL. Use a signed-in terminal to check the node after starting the agent.</p>
-              <a class="source" href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/internal/runtime/firecracker/README.md" data-zh="Linux 节点要求">Linux host requirements</a>
-            </div>
-            <div>
-              <pre><code>hbx agent --config ./node/node.json \
-  --helper "${GUEST_HELPER:?}" \
-  --host-helper "${HOST_HELPER:?}" \
-  --environments "${ENVIRONMENTS:?}" \
-  --limits-file "${LIMITS:?}" \
-  --derp-map "${DERP_MAP:?}"</code></pre>
-              <pre><code>hbx nodes</code></pre>
-            </div>
-          </div>
-          <div class="guide-row">
-            <p data-zh="项目所有者或运维人员可以按节点 ID 查询最近上报的预热池容量。">An owner or operator can check the latest warm pool counts by node ID.</p>
-            <pre><code>hbx node warm-pool status --node "${NODE_ID:?}"</code></pre>
-          </div>
-        </details>
-        <details class="more cli-guide" id="control">
-          <summary data-zh="本地 SQLite 和生产 PostgreSQL 配置">Configure SQLite or PostgreSQL</summary>
-          <div class="guide-row">
-            <div>
-              <h3 data-zh="本地试用">Local quickstart</h3>
-              <p data-zh="在全新的私有目录里开三个终端。先准备私有 KEK 文件（32 字节随机密钥，以 64 位十六进制编码，权限 0600），将路径赋给 SNAPSHOT_KEK。不要覆盖现有密钥。">Open three terminals in a fresh private directory. Set SNAPSHOT_KEK to a private file containing a random 32-byte key encoded as 64 hex characters (0600). Preserve existing keys.</p>
-              <p data-zh="前两个进程保持运行。开发身份服务仅限本机。第三个终端登录，使用默认 SQLite 库。没有节点时列表为空。">Leave the first two processes running. Keep the development issuer on loopback. Sign in from the third terminal. SQLite is the default. Inventory is empty until enrollment.</p>
-            </div>
-            <div>
-              <pre><code>hbx dev-idp serve --listen 127.0.0.1:9000</code></pre>
-              <pre><code>hbx control serve --state ./control \
-  --listen 127.0.0.1:8443 \
-  --issuer http://127.0.0.1:9000 \
-  --project demo --members alice=owner \
-  --snapshot-store-local-dir ./snapshots \
-  --snapshot-kek-path "${SNAPSHOT_KEK:?}"</code></pre>
-              <pre><code>hbx login --url https://127.0.0.1:8443 \
-  --issuer http://127.0.0.1:9000 \
-  --ca ./control/ca.pem --dev --subject alice</code></pre>
-            </div>
-          </div>
-          <div class="guide-row">
-            <div>
-              <h3 data-zh="生产控制面">Production control</h3>
-              <p data-zh="只运行一个写入进程。配置真实的 HTTPS OIDC 签发方、私有成员映射和 PostgreSQL 连接文件（0600，sslmode=verify-full）。示例监听本机，用私有目录存放快照，KEK 单独备份。">Run one writer. Configure your HTTPS OIDC issuer, private membership map and PostgreSQL settings file (0600, sslmode=verify-full). This example listens on loopback and uses private local snapshot storage. Back up the KEK separately.</p>
-              <p data-zh="接入远程机器前，需要配置可访问的 TLS 监听地址和证书。首次初始化时用 --tls-names 指定对应的主机名。离线迁移先停控制面，再用 hbx control db-migrate 迁入空的 PostgreSQL 数据库，切换前用 hbx control db-verify 核验。">For remote nodes, configure a reachable TLS listener with matching --tls-names on first initialization. For offline migration, stop the controller. Use hbx control db-migrate with an empty PostgreSQL target and hbx control db-verify before switching.</p>
-              <a class="source" href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/README.md#control-database" data-zh="数据库配置要求">Database requirements</a>
-            </div>
-            <pre><code>hbx control serve --state /var/lib/hybridbox/control \
-  --listen 127.0.0.1:8443 \
-  --issuer "${ISSUER:?}" --project "${PROJECT:?}" \
-  --members-file /etc/hybridbox/members.json \
-  --database-config /etc/hybridbox/postgres.json \
-  --snapshot-store-local-dir /var/lib/hybridbox/snapshots \
-  --snapshot-kek-path /etc/hybridbox/snapshot.kek</code></pre>
-          </div>
-        </details>
-      </div>
+<section class="security field-ink" id="security" aria-labelledby="security-h">
+  <div class="split">
+    <h2 id="security-h" data-t="secH">What keeps sandboxes apart</h2>
+    <p data-t="secP">Each one is a virtual machine with its own Linux kernel, and there are more walls around it.</p>
+  </div>
+  <div class="scroll" tabindex="0" role="region" aria-label="Isolation on Linux and Mac nodes" data-ta="secTable">
+  <table class="walls">
+    <thead><tr><th scope="col" data-t="secWall">Wall</th><th scope="col" data-t="chipLinux">Linux node</th><th scope="col" data-t="chipMac">Mac node</th></tr></thead>
+    <tbody>
+      <tr><th scope="row" data-t="sec1">Machine</th><td data-t="sec1l">Firecracker v1.17.0 on KVM</td><td data-t="sec1m">Apple Virtualization, through Lima 2.2.1</td></tr>
+      <tr><th scope="row" data-t="sec2">Process</th><td data-t="sec2l">Jailer, seccomp on every thread</td><td data-t="sec2m">Seatbelt profile that blocks the network</td></tr>
+      <tr><th scope="row" data-t="sec3">Limits</th><td data-t="sec3l">cgroup v2: CPU, memory, processes, disk speed</td><td data-t="sec3m">Fixed vCPU, memory and disk size</td></tr>
+      <tr><th scope="row" data-t="sec4">Network</th><td data-t="sec4l">Own namespace, nftables blocks traffic by default</td><td data-t="sec4m">Only a proxy that you allow</td></tr>
+      <tr><th scope="row" data-t="sec6">Access</th><td colspan="2" data-t="sec6b">People sign in with your OIDC provider, nodes use mutual TLS, and each connection needs a signed grant that lasts up to 5 minutes</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <div class="limit">
+    <h3 data-t="secLimitH">What this does not protect you from</h3>
+    <p data-t="secLimitP">Whoever controls a node can read the memory and files of the sandboxes running on it. Run confidential work only on nodes that you control.</p>
+  </div>
+</section>
 
-      <div class="spec">
-        <div>
-          <h3 data-zh="自建集群">Hosting a pool</h3>
-          <p data-zh="自己部署控制面，邀请同事加入。谁贡献机器，谁就能限定拿出多少算力。每个人也都能在项目权限和配额内使用集群。">Run the control plane and invite your team. Everyone can contribute within their own limits and use the pool within their project permissions and quota.</p>
-        </div>
-        <dl class="spec-rows">
-          <div><dt data-zh="命令行">CLI</dt><dd data-zh="hbx 是静态编译的 Go 单文件程序。接入节点和托管集群需要 Linux 或 macOS 完整版。Windows 版是纯 Go 客户端，不含服务端依赖。">One static Go binary. Node and control commands require the full hbx build for Linux or macOS. Windows gets a pure Go client without server dependencies.</dd></div>
-          <div><dt data-zh="数据库">Database</dt><dd data-zh="生产环境只用 PostgreSQL，持续集成使用真实 PostgreSQL 17。本地开发和测试用 SQLite。">Production requires PostgreSQL. CI runs PostgreSQL 17. Use SQLite for local development and tests.</dd></div>
-          <div><dt data-zh="用量记录">Metering</dt><dd data-zh="按 int64 整数记录用量，包括虚拟 CPU 秒、内存 MiB 秒和中继字节数。">Exact int64 units including vCPU seconds, memory MiB seconds and relay bytes.</dd></div>
-          <div><dt data-zh="许可协议">License</dt><dd><a class="source" href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/LICENSE" data-zh="MIT 许可证">MIT License</a></dd></div>
-        </dl>
-      </div>
-      <div class="milestones">
-        <div class="history-line">
-          <h3 data-zh="项目进展">Project milestones</h3>
-          <a class="source" href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/CHANGELOG.md" data-zh="查看变更记录">Changelog</a>
-        </div>
-        <ol>
-          <li><b>M0</b><span data-zh="运行时隔离">Isolation</span></li>
-          <li><b>M1</b><span data-zh="网络出口">Egress</span></li>
-          <li><b>M2</b><span data-zh="工作盘快照">Snapshots</span></li>
-          <li class="open"><b>M3</b><span data-zh="开放社区池与调度">Community pools and scheduling</span></li>
-          <li class="open"><b>M4</b><span data-zh="内存快照与 GPU 运行时">Memory snapshots and GPU runtimes</span></li>
-        </ol>
-        <p data-zh="M0 至 M2 已支持自建 Linux 和 Mac 集群。M3、M4 仍在规划中。">M0–M2 are available for self-hosted Linux and Mac pools. M3 and M4 are planned.</p>
-      </div>
-    </section>
-  </main>
-  <footer class="wrap">
-    <a class="brand" href="#top" aria-label="Back to Hybridbox home" data-zh-label="回到 Hybridbox 首页"><svg aria-hidden="true"><use href="#mark"/></svg>Hybridbox</a>
-    <nav aria-label="Resources" data-zh-label="相关资料">
-      <a href="https://app.hybridbox.singularity-x.ai/console/" target="_blank" rel="noopener noreferrer" data-zh="控制台 ↗">Console ↗</a>
-      <a href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/README.md" data-zh="文档">Docs</a>
-      <a href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/cmd/hbx/main.go" data-zh="命令行源码">CLI source</a>
-      <a href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/SECURITY.md" data-zh="安全政策">Security policy</a>
-      <a href="https://github.com/SingularityX-Evolution/hybridbox">GitHub ↗</a>
-    </nav>
-    <a href="#top" data-zh="回到顶部 ↑">Back to top ↑</a>
-  </footer>
+<section class="platforms" id="platforms" aria-labelledby="platforms-h">
+  <div class="split">
+    <h2 id="platforms-h" data-t="platH">What runs where</h2>
+    <p data-t="platP">One control plane can use Linux and Mac nodes side by side. The Web console runs in a browser.</p>
+  </div>
+  <div class="scroll" tabindex="0" role="region" aria-label="Supported systems" data-ta="platTable">
+  <table class="systems">
+    <thead><tr><th scope="col" data-t="platPart">Part</th><th scope="col" data-t="platMac">macOS, Apple silicon</th><th scope="col">Linux, x86-64</th><th scope="col">Linux, arm64</th><th scope="col">Windows, x64</th></tr></thead>
+    <tbody>
+      <tr><th scope="row"><span data-t="plat1">hbx and hbx daemon</span></th><td data-t="yes">Yes</td><td data-t="yes">Yes</td><td data-t="yes">Yes</td><td data-t="yes">Yes</td></tr>
+      <tr><th scope="row" data-t="plat3">Node</th><td data-t="yes">Yes</td><td data-t="yes">Yes</td><td data-t="yes">Yes</td><td data-t="no">No</td></tr>
+      <tr><th scope="row" data-t="arch_control">Control plane</th><td data-t="yes">Yes</td><td data-t="yes">Yes</td><td data-t="yes">Yes</td><td data-t="no">No</td></tr>
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<section class="start field-orange" id="start" aria-labelledby="start-h">
+  <div class="words">
+    <h2 id="start-h" data-t="startH">Install it and start a sandbox</h2>
+    <p data-t="startP">The script checks the download against the published SHA-256 sums. No control plane yet? <a href="https://github.com/SingularityX-Evolution/hybridbox#quickstart-try-the-control-plane-without-a-vm">The Quickstart</a> runs one on your own computer.</p>
+    <div class="install">
+      <div class="pick os needs-script" role="group" aria-label="Operating system" data-ta="osLabel"><button type="button" data-os="sh" aria-pressed="true">macOS, Linux</button><button type="button" data-os="ps" aria-pressed="false">Windows</button></div>
+      <div class="command"><code tabindex="0" data-install>curl -fsSL https://<span>hybridbox.singularity-x.ai/install.sh | sh</span></code><button type="button" class="needs-script" data-copy><span data-t="copy">Copy</span></button></div>
+    </div>
+  </div>
+  <ol class="first">
+    <li><h3 data-t="start1">Sign in</h3><pre tabindex="0"><code>hbx login --url https://hybridbox.example.com \
+  --issuer https://id.example.com --ca ca.pem</code></pre></li>
+    <li><h3 data-t="start3">Create a sandbox</h3><pre tabindex="0"><code>hbx nodes
+hbx create research --node studio \
+  --runtime linux-firecracker --environment env.json --wait</code></pre></li>
+    <li><h3 data-t="start4">Run something in it</h3><pre tabindex="0"><code>hbx exec research --stdin -- tar xf - -C /workspace &lt; shop.tar
+hbx exec research --cwd /workspace/shop -- python3 -m unittest</code></pre></li>
+    <li><h3 data-t="start5">Stop it</h3><pre tabindex="0"><code>hbx stop research --wait</code></pre></li>
+  </ol>
+</section>
+</main>
+<footer class="foot">
+  <a class="brand" href="#top"><img src="mark.svg" alt="" width="26" height="26">Hybridbox</a>
+  <nav class="more-links" aria-label="Project links" data-ta="startLinks">
+    <a href="https://app.hybridbox.singularity-x.ai/console/" target="_blank" rel="noopener noreferrer" data-t="console">Console</a><a href="https://github.com/SingularityX-Evolution/hybridbox/tree/main/docs" data-t="docs">Docs</a><a href="https://github.com/SingularityX-Evolution/hybridbox">GitHub</a><a href="https://github.com/SingularityX-Evolution/hybridbox/releases" data-t="linkReleases">Releases</a><a href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/SECURITY.md" data-t="linkSecurity">Security policy</a><a href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/LICENSE" data-t="linkLicence">MIT License</a>
+  </nav>
+</footer>
 </body>
 </html>
