@@ -208,11 +208,48 @@ func (s *Server) closeRun(tx *storeTx, b protocol.Sandbox, reason string, now ti
 
 // Open is idempotent by sandbox, generation and boot ID. Repeated reports
 // also require idempotent close, release and tick.
+type activeQuotaEnsurer interface {
+	EnsureActiveQuota(tx *storeTx, b protocol.Sandbox) error
+}
+
+type reportQuotaBatch interface {
+	EnsureActiveQuota(tx *storeTx, b protocol.Sandbox) error
+	MarkReleased(sandboxID string)
+}
+
+type reportQuotaBatcher interface {
+	BeginReportQuota(projectID string, sandboxIDs []string) reportQuotaBatch
+}
+
 func (s *Server) recordRuntime(tx *storeTx, b protocol.Sandbox, open bool, now time.Time) error {
+	return s.recordRuntimeWithQuota(tx, b, open, now, nil, false)
+}
+
+func (s *Server) recordRuntimeWithQuota(tx *storeTx, b protocol.Sandbox, open bool, now time.Time, batch reportQuotaBatch, keepPendingQuota bool) error {
 	switch b.Observed {
 	case "stopped", "deleted", "absent", "failed":
-		return s.closeRun(tx, b, b.Observed, now)
+		if keepPendingQuota {
+			return s.metering.OnSandboxWindowClose(tx, b, b.Observed, now)
+		}
+		if err := s.closeRun(tx, b, b.Observed, now); err != nil {
+			return err
+		}
+		if batch != nil {
+			batch.MarkReleased(b.ID)
+		}
+		return nil
 	case "running":
+		if !b.AccessRevoked && b.Desired == "running" {
+			if batch != nil {
+				if err := batch.EnsureActiveQuota(tx, b); err != nil {
+					return err
+				}
+			} else if ensurer, ok := s.tenant.(activeQuotaEnsurer); ok {
+				if err := ensurer.EnsureActiveQuota(tx, b); err != nil {
+					return err
+				}
+			}
+		}
 		if open && b.Desired == "running" && b.Readiness == "ready" && b.BootID != "" {
 			return s.metering.OnSandboxWindowOpen(tx, b, now)
 		}

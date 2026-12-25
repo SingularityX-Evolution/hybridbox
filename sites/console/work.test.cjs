@@ -202,3 +202,27 @@ test('closing a window returns to the control, also when it was drawn again', ()
   fire('close', ui.node('create-dialog')); assert.equal(ui.document.activeElement, drawn);
   ui.node('sandbox-search').focus(); fire('close', ui.node('create-dialog')); assert.equal(ui.document.activeElement, ui.node('sandbox-search'), 'a focus that already went on stays');
 });
+test('command palette exposes collapse and expand list commands while a detail panel is open', () => {
+  const ui = ready(load(), {sandboxes: [box('web')]});
+  const ids = () => ui.work.commands().map(item => item.id);
+  assert.ok(!ids().includes('collapseList'));
+  ui.node('detail-dialog').open = true;
+  assert.ok(ids().includes('collapseList'));
+  ui.work.commands().find(item => item.id === 'collapseList').run();
+  assert.equal(ui.app.listCollapsed, true);
+  assert.ok(ids().includes('expandList'));
+  ui.work.commands().find(item => item.id === 'expandList').run();
+  assert.equal(ui.app.listCollapsed, false);
+});
+test('command palette toggles terminal screen reader mode and persists choice', () => {
+  const ui = ready(load(), {sandboxes: [box('web')]});
+  const ids = () => ui.work.commands().map(item => item.id);
+  assert.ok(ids().includes('enableScreenReader'));
+  assert.ok(!ids().includes('disableScreenReader'));
+  ui.work.commands().find(item => item.id === 'enableScreenReader').run();
+  assert.equal(ui.stored.get('hbx.termA11y'), 'on');
+  assert.ok(ids().includes('disableScreenReader'));
+  ui.work.commands().find(item => item.id === 'disableScreenReader').run();
+  assert.equal(ui.stored.get('hbx.termA11y'), 'off');
+  assert.ok(ids().includes('enableScreenReader'));
+});

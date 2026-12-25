@@ -147,8 +147,11 @@
       </section>
     </div>
 
+    <div id="list-resizer" class="resizer list-resizer" role="separator" data-i18n-label="list.resize" aria-label="调整实例列表宽度" aria-orientation="vertical" aria-valuemin="220" aria-valuemax="460" aria-valuenow="344" tabindex="0"></div>
+
     <dialog id="detail-dialog" class="detail" aria-labelledby="detail-title">
       <header class="detail-head">
+        <button id="list-toggle" class="icon-button list-toggle" type="button" aria-expanded="true" aria-controls="view-sandboxes" data-i18n-label="list.collapse" aria-label="收起列表" data-i18n-title="list.collapse" title="收起列表"><svg class="icon" aria-hidden="true"><use href="#i-panel"/></svg></button>
         <button id="detail-close" class="icon-button detail-close" type="button" data-i18n-label="detail.close" aria-label="返回列表" data-i18n-title="detail.close" title="返回列表"><svg class="icon" aria-hidden="true"><use href="#i-left"/></svg><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
         <div class="detail-name"><h2 id="detail-title"></h2><span id="detail-status"></span><span id="detail-node-label" class="quiet"></span></div>
         <div class="detail-actions"><div id="detail-lifecycle"></div><button id="share-open" class="button" type="button" data-i18n="share.open" hidden disabled>共享</button><button id="terminal-toggle" class="button" type="button" aria-expanded="false" aria-controls="terminal-pane"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg><span id="terminal-toggle-label" data-i18n="terminal.show">打开终端</span></button></div>
@@ -185,6 +188,7 @@
 
     <dialog id="computer-dialog" class="detail" aria-labelledby="computer-title">
       <header class="detail-head">
+        <button id="computer-list-toggle" class="icon-button list-toggle" type="button" aria-expanded="true" aria-controls="view-nodes" data-i18n-label="list.collapse" aria-label="收起列表" data-i18n-title="list.collapse" title="收起列表"><svg class="icon" aria-hidden="true"><use href="#i-panel"/></svg></button>
         <button id="computer-close" class="icon-button detail-close" type="button" data-i18n-label="detail.close" aria-label="返回列表" data-i18n-title="detail.close" title="返回列表"><svg class="icon" aria-hidden="true"><use href="#i-left"/></svg><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
         <div class="detail-name"><h2 id="computer-title"></h2><span id="computer-status"></span></div>
         <div id="computer-actions" class="detail-actions"></div>

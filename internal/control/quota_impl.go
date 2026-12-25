@@ -4,8 +4,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
@@ -245,43 +247,298 @@ func (d *tenantDirectory) ReleaseQuota(tx *storeTx, id, reason string) error {
 	return err
 }
 
-// On upgrade, account for legacy work already in flight, even if it exceeds
-// the new ceiling. A recorded release must never be undone by a restart.
-func (d *tenantDirectory) seedReservations(tx *storeTx) error {
-	active, err := d.ProjectActive(tx, d.s.cfg.Project)
-	if err != nil || !active {
+type quotaReservationSnapshot struct {
+	orgID, projectID, owner, state string
+	vcpu, memoryMiB, diskGiB       int
+}
+
+// Shared eligibility rule used by both heartbeat reconciliation and startup
+// seeding when restoring an active reservation for a running sandbox.
+func canReconcileRunningQuota(b protocol.Sandbox, revokedNodes map[string]bool) bool {
+	return !b.AccessRevoked &&
+		b.ID != "" &&
+		validTenantSubject(b.Owner) &&
+		b.Desired == "running" &&
+		b.Observed == "running" &&
+		!revokedNodes[b.NodeID] &&
+		b.Resources.VCPU >= 0 &&
+		b.Resources.MemoryMiB >= 0 &&
+		b.Resources.DiskGiB >= 0
+}
+
+type reportQuotaCache struct {
+	d            *tenantDirectory
+	projectID    string
+	sandboxIDs   []string
+	prefetched   map[string]struct{}
+	loaded       bool
+	active       bool
+	orgID        string
+	reservations map[string]quotaReservationSnapshot
+}
+
+func (d *tenantDirectory) BeginReportQuota(projectID string, sandboxIDs []string) reportQuotaBatch {
+	prefetched := make(map[string]struct{}, len(sandboxIDs))
+	unique := make([]string, 0, len(sandboxIDs))
+	for _, id := range sandboxIDs {
+		if id == "" {
+			continue
+		}
+		if _, ok := prefetched[id]; !ok {
+			prefetched[id] = struct{}{}
+			unique = append(unique, id)
+		}
+	}
+	return &reportQuotaCache{d: d, projectID: projectID, sandboxIDs: unique, prefetched: prefetched}
+}
+
+func (c *reportQuotaCache) load(tx *storeTx) error {
+	c.loaded = true
+	if c.d.quotaQueryHook != nil {
+		c.d.quotaQueryHook()
+	}
+	err := tx.QueryRow("SELECT p.org_id"+activeProjectsSQL+" AND p.project_id=$1", c.projectID).Scan(&c.orgID)
+	if errors.Is(err, sql.ErrNoRows) {
+		c.active = false
+		return nil
+	}
+	if err != nil {
 		return err
 	}
-	rows, err := tx.Query(`SELECT b.data FROM objects b LEFT JOIN quota_reservations r ON r.sandbox_id=b.id
- WHERE b.kind='sandbox' AND r.sandbox_id IS NULL`)
+	c.active = true
+	c.reservations = make(map[string]quotaReservationSnapshot, len(c.sandboxIDs))
+	if len(c.sandboxIDs) == 0 {
+		return nil
+	}
+	// Query only the sandboxes present in this report by primary key so large
+	// historical released rows in the project are never scanned.
+	const chunkSize = 250
+	for start := 0; start < len(c.sandboxIDs); start += chunkSize {
+		end := start + chunkSize
+		if end > len(c.sandboxIDs) {
+			end = len(c.sandboxIDs)
+		}
+		chunk := c.sandboxIDs[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			placeholders[i] = fmt.Sprintf("$%d", i+1)
+			args[i] = id
+		}
+		if c.d.quotaQueryHook != nil {
+			c.d.quotaQueryHook()
+		}
+		rows, err := tx.Query(
+			"SELECT sandbox_id,org_id,project_id,owner_subject,state,vcpu,memory_mib,disk_gib FROM quota_reservations WHERE sandbox_id IN ("+strings.Join(placeholders, ",")+")",
+			args...,
+		)
+		if err != nil {
+			return err
+		}
+		scanned := 0
+		for rows.Next() {
+			var id string
+			var snap quotaReservationSnapshot
+			if err := rows.Scan(&id, &snap.orgID, &snap.projectID, &snap.owner, &snap.state, &snap.vcpu, &snap.memoryMiB, &snap.diskGiB); err != nil {
+				rows.Close()
+				return err
+			}
+			c.reservations[id] = snap
+			scanned++
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		if c.d.quotaRowsHook != nil {
+			c.d.quotaRowsHook(scanned)
+		}
+	}
+	return nil
+}
+
+func (c *reportQuotaCache) MarkReleased(sandboxID string) {
+	if !c.loaded || c.reservations == nil {
+		return
+	}
+	if snap, ok := c.reservations[sandboxID]; ok {
+		snap.state = "released"
+		c.reservations[sandboxID] = snap
+	}
+}
+
+func (c *reportQuotaCache) EnsureActiveQuota(tx *storeTx, b protocol.Sandbox) error {
+	if c.d.startErr != nil || !canReconcileRunningQuota(b, nil) {
+		return nil
+	}
+	if c.d.s.projectOf(b.Project) != c.projectID {
+		return c.d.EnsureActiveQuota(tx, b)
+	}
+	if _, ok := c.prefetched[b.ID]; !ok {
+		return c.d.EnsureActiveQuota(tx, b)
+	}
+	if !c.loaded {
+		if err := c.load(tx); err != nil {
+			return err
+		}
+	}
+	if !c.active {
+		return nil
+	}
+	r := b.Resources
+	if snap, exists := c.reservations[b.ID]; exists {
+		if snap.orgID != c.orgID || snap.projectID != c.projectID || snap.owner != b.Owner {
+			return nil
+		}
+		if snap.state == "active" && snap.vcpu == r.VCPU && snap.memoryMiB == r.MemoryMiB && snap.diskGiB == r.DiskGiB {
+			return nil
+		}
+	}
+	if c.d.quotaQueryHook != nil {
+		c.d.quotaQueryHook()
+	}
+	if _, err := tx.Exec(reserveSQL, b.ID, c.orgID, c.projectID, b.Owner, r.VCPU, r.MemoryMiB, r.DiskGiB, c.d.s.now().UnixMilli()); err != nil {
+		return err
+	}
+	c.reservations[b.ID] = quotaReservationSnapshot{
+		orgID: c.orgID, projectID: c.projectID, owner: b.Owner, state: "active",
+		vcpu: r.VCPU, memoryMiB: r.MemoryMiB, diskGiB: r.DiskGiB,
+	}
+	return nil
+}
+
+// EnsureActiveQuota reconciles a running, non-revoked sandbox's active
+// reservation in an active project on a non-revoked node.
+func (d *tenantDirectory) EnsureActiveQuota(tx *storeTx, b protocol.Sandbox) error {
+	if d.startErr != nil || !canReconcileRunningQuota(b, nil) {
+		return nil
+	}
+	if b.NodeID != "" {
+		n, err := get[protocol.Node](tx, "node", b.NodeID)
+		if err == nil && n.Revoked {
+			return nil
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+	}
+	project := d.s.projectOf(b.Project)
+	var org string
+	err := tx.QueryRow("SELECT p.org_id"+activeProjectsSQL+" AND p.project_id=$1", project).Scan(&org)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	r := b.Resources
+	var oldOrg, oldProject, oldOwner, state string
+	var oldVCPU, oldMem, oldDisk int
+	err = tx.QueryRow("SELECT org_id,project_id,owner_subject,state,vcpu,memory_mib,disk_gib FROM quota_reservations WHERE sandbox_id=$1", b.ID).
+		Scan(&oldOrg, &oldProject, &oldOwner, &state, &oldVCPU, &oldMem, &oldDisk)
+	if err == nil {
+		if oldOrg != org || oldProject != project || oldOwner != b.Owner {
+			return nil
+		}
+		if state == "active" && oldVCPU == r.VCPU && oldMem == r.MemoryMiB && oldDisk == r.DiskGiB {
+			return nil
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	_, err = tx.Exec(reserveSQL, b.ID, org, project, b.Owner, r.VCPU, r.MemoryMiB, r.DiskGiB, d.s.now().UnixMilli())
+	return err
+}
+
+// On upgrade or restart, account for legacy root-project work already in flight
+// and running desired-running sandboxes in active projects whose reservation
+// was missing or prematurely released. Disabled projects, revoked sandboxes,
+// and sandboxes on revoked nodes remain strictly excluded.
+func (d *tenantDirectory) seedReservations(tx *storeTx) error {
+	activeOrgs := map[string]string{}
+	pRows, err := tx.Query("SELECT p.project_id,p.org_id" + activeProjectsSQL)
+	if err != nil {
+		return err
+	}
+	for pRows.Next() {
+		var projectID, orgID string
+		if err := pRows.Scan(&projectID, &orgID); err != nil {
+			pRows.Close()
+			return err
+		}
+		activeOrgs[projectID] = orgID
+	}
+	if err := pRows.Err(); err != nil {
+		pRows.Close()
+		return err
+	}
+	pRows.Close()
+	if len(activeOrgs) == 0 {
+		return nil
+	}
+	nodes, err := list[protocol.Node](tx, "node")
+	if err != nil {
+		return err
+	}
+	revokedNodes := map[string]bool{}
+	for _, n := range nodes {
+		if n.Revoked {
+			revokedNodes[n.ID] = true
+		}
+	}
+	rows, err := tx.Query(`SELECT b.data,COALESCE(r.state,''),COALESCE(r.org_id,''),COALESCE(r.project_id,''),COALESCE(r.owner_subject,'') FROM objects b LEFT JOIN quota_reservations r ON r.sandbox_id=b.id
+ WHERE b.kind='sandbox' AND (r.sandbox_id IS NULL OR r.state<>'active')`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	var pending []protocol.Sandbox
+	type seedEntry struct {
+		b       protocol.Sandbox
+		org     string
+		project string
+	}
+	var pending []seedEntry
 	for rows.Next() {
 		var data []byte
-		if err := rows.Scan(&data); err != nil {
+		var existingState, oldOrg, oldProject, oldOwner string
+		if err := rows.Scan(&data, &existingState, &oldOrg, &oldProject, &oldOwner); err != nil {
 			return err
 		}
 		var b protocol.Sandbox
 		if err := json.Unmarshal(data, &b); err != nil {
 			return err
 		}
-		if b.AccessRevoked || d.s.projectOf(b.Project) != d.s.cfg.Project {
+		if b.AccessRevoked || !validTenantSubject(b.Owner) || revokedNodes[b.NodeID] ||
+			b.Resources.VCPU < 0 || b.Resources.MemoryMiB < 0 || b.Resources.DiskGiB < 0 {
 			continue
 		}
-		switch b.Observed {
-		case "running", "provisioning", "starting", "unknown", "stopping", "deleting":
-			pending = append(pending, b)
+		project := d.s.projectOf(b.Project)
+		org, ok := activeOrgs[project]
+		if !ok {
+			continue
+		}
+		if existingState == "" {
+			if project == d.s.cfg.Project {
+				// Root-project legacy upgrade compatibility: account for in-flight
+				// pre-directory sandboxes that never had a reservation row.
+				switch b.Observed {
+				case "running", "provisioning", "starting", "unknown", "stopping", "deleting":
+					pending = append(pending, seedEntry{b: b, org: org, project: project})
+				}
+			} else if canReconcileRunningQuota(b, revokedNodes) {
+				pending = append(pending, seedEntry{b: b, org: org, project: project})
+			}
+		} else if canReconcileRunningQuota(b, revokedNodes) && oldOrg == org && oldProject == project && oldOwner == b.Owner {
+			pending = append(pending, seedEntry{b: b, org: org, project: project})
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	for _, b := range pending {
-		r := b.Resources
-		if _, err := tx.Exec(reserveSQL, b.ID, d.s.cfg.Project, d.s.cfg.Project, b.Owner, r.VCPU, r.MemoryMiB, r.DiskGiB, d.s.now().UnixMilli()); err != nil {
+	for _, entry := range pending {
+		r := entry.b.Resources
+		if _, err := tx.Exec(reserveSQL, entry.b.ID, entry.org, entry.project, entry.b.Owner, r.VCPU, r.MemoryMiB, r.DiskGiB, d.s.now().UnixMilli()); err != nil {
 			return err
 		}
 	}

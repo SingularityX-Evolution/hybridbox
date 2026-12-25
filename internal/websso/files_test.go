@@ -494,3 +494,40 @@ func TestFileResultRequiresCompleteActionSchema(t *testing.T) {
 		t.Fatal("binary text accepted")
 	}
 }
+
+func TestNativeFilesClientCancelDiscardsStalledPeerAndUnlocks(t *testing.T) {
+	f := setupFiles(t)
+	requireFileStatus(t, f.read("sbx-test"), 200)
+	c := <-f.clients
+	started := make(chan struct{})
+	c.run = func(ctx context.Context, _ protocol.ExecRequest) (protocol.ExecResult, error) {
+		close(started)
+		<-ctx.Done()
+		return protocol.ExecResult{}, ctx.Err()
+	}
+	reqCtx, cancel := context.WithCancel(context.Background())
+	r := httptest.NewRequest(http.MethodPost, f.s.cfg.PublicOrigin+"/api/sandboxes/sbx-test/files", strings.NewReader(`{"path":"/workspace","action":"list"}`)).WithContext(reqCtx)
+	r.AddCookie(f.cookie)
+	r.Header.Set("Origin", f.s.cfg.PublicOrigin)
+	r.Header.Set("X-CSRF-Token", f.csrf)
+	w := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		f.s.Handler().ServeHTTP(w, r)
+		close(done)
+	}()
+	<-started
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("cancelled file request did not exit promptly")
+	}
+	requireFileStatus(t, w, 503)
+	requireFileClosed(t, c)
+	// Next explicit request must not see 429 and must dial a fresh peer.
+	requireFileStatus(t, f.read("sbx-test"), 200)
+	if f.dials.Load() != 2 {
+		t.Fatalf("dials=%d want 2", f.dials.Load())
+	}
+}

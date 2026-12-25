@@ -155,6 +155,10 @@ const hbxWords = {
   'list.snapshots': ['快照', 'Snapshots'],
   'list.online': ['节点在线', {one: 'computer online', other: 'computers online'}],
   'list.sources': ['数据源', {one: 'data source', other: 'data sources'}],
+  'list.resize': ['调整实例列表宽度', 'Resize sandbox list'],
+  'list.width': ['列表宽度 {width} 像素', 'List width {width} px'],
+  'list.collapse': ['收起列表', 'Collapse list'],
+  'list.expand': ['展开列表', 'Expand list'],
   'metric.quota': ['/ 配额 {n} 台', '/ {n} allowed'],
   'metric.reserved': ['(+{n} 预留)', '(+{n} reserved)'],
   'metric.allocated': ['/ {size} GiB 已分配', '/ {size} GiB in use'],
@@ -257,6 +261,8 @@ const hbxWords = {
   'terminal.stateChanged': ['实例状态或权限已变化，终端已断开。请核对上一条命令的结果。', 'The sandbox or your access has changed, so the terminal was disconnected. Check the result of your last command.'],
   'terminal.accessRevoked': ['你不再能访问这台实例，终端已断开。', 'You no longer have access to this sandbox. The terminal was disconnected.'],
   'terminal.consoleLost': ['与控制台的连接中断，结果可能未知，不会自动重连。', 'The console lost its connection. Results may be unknown, and it will not reconnect by itself.'],
+  'terminal.srEnabled': ['已开启终端无障碍读屏。', 'Terminal screen reader mode enabled.'],
+  'terminal.srDisabled': ['已关闭终端无障碍读屏。', 'Terminal screen reader mode disabled.'],
 
   // files
   'files.place': ['文件位置', 'Location'],
@@ -294,6 +300,7 @@ const hbxWords = {
   'files.needUse': ['你只能查看这台实例。查看文件需要使用权限，请联系所有者。', 'You can only view this sandbox. Ask its owner for permission to see files.'],
   'files.waiting': ['实例就绪、节点在线后才能查看文件。', 'You can see the files once the sandbox is ready and its computer is online.'],
   'files.stateChanged': ['实例状态或权限已变化。就绪后请重新打开目录。', 'The sandbox or your access has changed. Open the folder again once it is ready.'],
+  'files.timeout': ['读取文件超时，请重试。', 'Reading files timed out. Try again.'],
 
   // storage
   'storage.check': ['检查挂载', 'Check mounts'],
@@ -875,6 +882,10 @@ const hbxWords = {
   'palette.theme': ['切换黑白主题', 'Switch between white and black'],
   'palette.language': ['Switch to English', '切换到中文'],
   'palette.keys': ['键盘快捷键', 'Keyboard shortcuts'],
+  'palette.collapseList': ['收起列表', 'Collapse list'],
+  'palette.expandList': ['展开列表', 'Expand list'],
+  'palette.enableScreenReader': ['开启终端无障碍读屏', 'Enable terminal screen reader'],
+  'palette.disableScreenReader': ['关闭终端无障碍读屏', 'Disable terminal screen reader'],
   'palette.logout': ['退出登录', 'Sign out'],
   'keys.title': ['键盘快捷键', 'Keyboard shortcuts'],
   'keys.move': ['在列表中移动', 'Move through the list'],
