@@ -3717,6 +3717,77 @@ test('R1 P2-1: resizer click without movement or pointercancel/lostpointercaptur
   assert.equal(ui.node('main-content').classList.contains('is-collapsing-list'), false);
 });
 
+test('R2 P2: dragging back to gesture origin clears snap preview and preserves preferred width for both resizers', () => {
+  const ui = load();
+  let mainLeft = 0, mainWidth = 1440, splitLeft = 398, splitWidth = 1042;
+  ui.node('main-content').getBoundingClientRect = () => ({left: mainLeft, right: mainLeft + mainWidth, top: 0, width: mainWidth, height: 800});
+  ui.node('workspace-split').getBoundingClientRect = () => ({left: splitLeft, right: splitLeft + splitWidth, top: 0, width: splitWidth, height: 800});
+  ui.initListLayout();
+  ui.initSidecarLayout();
+
+  const sidecarResizer = ui.node('sidecar-resizer');
+  sidecarResizer.setPointerCapture = () => {};
+  const listResizer = ui.node('list-resizer');
+  listResizer.setPointerCapture = () => {};
+
+  // 1. Right sidecar: right=1440, preferred=560, shown=521. Drag 919 -> 1350 (snap) -> 919 -> up(919)
+  ui.setSidecarWidth(560, true);
+  assert.equal(ui.app.sidecarWidth, 521);
+  sidecarResizer.events.get('pointerdown')({button: 0, pointerId: 31, clientX: 919, preventDefault() {}});
+  sidecarResizer.events.get('pointermove')({pointerId: 31, clientX: 1350});
+  assert.equal(ui.node('workspace-split').classList.contains('is-collapsing-sidecar'), true);
+  sidecarResizer.events.get('pointermove')({pointerId: 31, clientX: 919});
+  assert.equal(ui.node('workspace-split').classList.contains('is-collapsing-sidecar'), false);
+  sidecarResizer.events.get('pointerup')({pointerId: 31, clientX: 919});
+  assert.equal(ui.app.sidecarCollapsed, false);
+  assert.equal(ui.app.preferredSidecarWidth, 560);
+  assert.equal(ui.app.sidecarWidth, 521);
+  assert.equal(ui.stored.get('hbx.sidecarCollapsed'), undefined);
+  assert.equal(ui.stored.get('hbx.sidecarWidth'), '560');
+
+  // 2. Left list: left=0, shown=344. Drag 344 -> 90 (snap) -> 344 -> up(344)
+  ui.setListWidth(344, true);
+  listResizer.events.get('pointerdown')({button: 0, pointerId: 32, clientX: 344, preventDefault() {}});
+  listResizer.events.get('pointermove')({pointerId: 32, clientX: 90});
+  assert.equal(ui.node('main-content').classList.contains('is-collapsing-list'), true);
+  listResizer.events.get('pointermove')({pointerId: 32, clientX: 344});
+  assert.equal(ui.node('main-content').classList.contains('is-collapsing-list'), false);
+  listResizer.events.get('pointerup')({pointerId: 32, clientX: 344});
+  assert.equal(ui.app.listCollapsed, false);
+  assert.equal(ui.app.preferredListWidth, 344);
+  assert.equal(ui.app.listWidth, 344);
+  assert.equal(ui.stored.get('hbx.listCollapsed'), undefined);
+  assert.equal(ui.stored.get('hbx.listWidth'), '344');
+
+  // 3. Clamped sidecar slight jitter back to origin: right=861, split=463, preferred=560, shown=260. 601 -> 603 -> 601 -> up(601)
+  splitLeft = 398; splitWidth = 463;
+  ui.applySidecarWidth();
+  assert.equal(ui.app.sidecarWidth, 260);
+  assert.equal(ui.app.preferredSidecarWidth, 560);
+  sidecarResizer.events.get('pointerdown')({button: 0, pointerId: 33, clientX: 601, preventDefault() {}});
+  sidecarResizer.events.get('pointermove')({pointerId: 33, clientX: 603});
+  sidecarResizer.events.get('pointermove')({pointerId: 33, clientX: 601});
+  sidecarResizer.events.get('pointerup')({pointerId: 33, clientX: 601});
+  assert.equal(ui.app.sidecarCollapsed, false);
+  assert.equal(ui.app.preferredSidecarWidth, 560);
+  assert.equal(ui.app.sidecarWidth, 260);
+  assert.equal(ui.stored.get('hbx.sidecarWidth'), '560');
+
+  // 4. Clamped list slight jitter back to origin: main=600, preferred=460, shown=270. 270 -> 272 -> 270 -> up(270)
+  ui.setListWidth(460, true);
+  mainWidth = 600;
+  ui.applyListWidth();
+  assert.equal(ui.app.listWidth, 270);
+  listResizer.events.get('pointerdown')({button: 0, pointerId: 34, clientX: 270, preventDefault() {}});
+  listResizer.events.get('pointermove')({pointerId: 34, clientX: 272});
+  listResizer.events.get('pointermove')({pointerId: 34, clientX: 270});
+  listResizer.events.get('pointerup')({pointerId: 34, clientX: 270});
+  assert.equal(ui.app.listCollapsed, false);
+  assert.equal(ui.app.preferredListWidth, 460);
+  assert.equal(ui.app.listWidth, 270);
+  assert.equal(ui.stored.get('hbx.listWidth'), '460');
+});
+
 test('console assets share footer bar height token, expose sidecar controls without terminal-toggle, reserve short-screen file workspace height, and contain no innerHTML or inline handlers', () => {
   const css = fs.readFileSync(__dirname + '/styles.css', 'utf8');
   assert.match(css, /--footer-bar-height:\s*32px/);

@@ -1413,36 +1413,56 @@ function initListLayout() {
   for (const id of ['list-toggle', 'computer-list-toggle']) $(id)?.addEventListener('click', () => toggleListCollapsed());
   const resizer = $('list-resizer');
   if (!resizer) return;
-  let dragging = null, snapCollapse = false, hasMoved = false, startX = NaN, startPreferred = LIST_WIDTH_DEFAULT;
+  let dragging = null, snapCollapse = false, hasMoved = false, startX = NaN, lastX = NaN, startWidth = LIST_WIDTH_DEFAULT, startPreferred = LIST_WIDTH_DEFAULT;
   resizer.addEventListener('pointerdown', event => {
     if (event.button !== 0 || app.listCollapsed) return;
     event.preventDefault();
-    dragging = event.pointerId; snapCollapse = false; hasMoved = false; startX = event.clientX; startPreferred = app.preferredListWidth;
+    dragging = event.pointerId; snapCollapse = false; hasMoved = false;
+    startX = lastX = event.clientX; startWidth = app.listWidth; startPreferred = app.preferredListWidth;
     resizer.setPointerCapture?.(event.pointerId);
     $('main-content').classList.add('is-resizing-list');
   });
   resizer.addEventListener('pointermove', event => {
     if (dragging !== event.pointerId) return;
-    const moved = Number.isFinite(startX) && Number.isFinite(event.clientX) ? Math.abs(event.clientX - startX) >= 1 : Number.isFinite(event.clientX);
-    if (!moved) return;
+    const nearStart = Number.isFinite(startX) && Number.isFinite(event.clientX) && Math.abs(event.clientX - startX) < 1;
+    if (!hasMoved) {
+      if (nearStart || !Number.isFinite(event.clientX)) return;
+      hasMoved = true;
+    }
+    lastX = event.clientX;
     const bounds = $('main-content').getBoundingClientRect();
     if (bounds.width <= 0) return;
-    hasMoved = true;
     const raw = event.clientX - bounds.left;
-    snapCollapse = raw < LIST_COLLAPSE_THRESHOLD;
+    snapCollapse = !nearStart && raw < LIST_COLLAPSE_THRESHOLD;
     $('main-content').classList.toggle('is-collapsing-list', snapCollapse);
-    if (!snapCollapse) setListWidth(raw);
+    if (nearStart) {
+      app.preferredListWidth = startPreferred;
+      applyListWidth(startPreferred);
+      scheduleFitTerminal();
+    } else if (!snapCollapse) {
+      setListWidth(raw);
+    }
   });
   const commit = event => {
     if (dragging !== event.pointerId) return;
     dragging = null;
     $('main-content').classList.remove('is-resizing-list', 'is-collapsing-list');
-    if (!hasMoved) { snapCollapse = false; return; }
+    const endX = Number.isFinite(event.clientX) ? event.clientX : lastX;
+    const netMoved = Number.isFinite(startX) && Number.isFinite(endX) ? Math.abs(endX - startX) >= 1 : hasMoved;
+    if (!hasMoved || !netMoved) {
+      hasMoved = false; snapCollapse = false;
+      app.preferredListWidth = startPreferred;
+      applyListWidth(startPreferred);
+      scheduleFitTerminal();
+      return;
+    }
     hasMoved = false;
     if (snapCollapse) {
       snapCollapse = false;
       app.preferredListWidth = startPreferred;
       setListCollapsed(true, {persist: true});
+    } else if (app.listWidth === startWidth) {
+      app.preferredListWidth = startPreferred;
     } else {
       setListWidth(app.listWidth, true);
     }
@@ -1546,38 +1566,58 @@ function initSidecarLayout() {
   $('sidecar-toggle')?.addEventListener('click', () => toggleSidecarCollapsed());
   const resizer = $('sidecar-resizer');
   if (!resizer) return;
-  let dragging = null, snapCollapse = false, hasMoved = false, startX = NaN, startPreferred = SIDECAR_WIDTH_DEFAULT;
+  let dragging = null, snapCollapse = false, hasMoved = false, startX = NaN, lastX = NaN, startWidth = SIDECAR_WIDTH_DEFAULT, startPreferred = SIDECAR_WIDTH_DEFAULT;
   resizer.addEventListener('pointerdown', event => {
     if (event.button !== 0 || app.sidecarCollapsed) return;
     event.preventDefault();
-    dragging = event.pointerId; snapCollapse = false; hasMoved = false; startX = event.clientX; startPreferred = app.preferredSidecarWidth;
+    dragging = event.pointerId; snapCollapse = false; hasMoved = false;
+    startX = lastX = event.clientX; startWidth = app.sidecarWidth; startPreferred = app.preferredSidecarWidth;
     resizer.setPointerCapture?.(event.pointerId);
     $('main-content').classList.add('is-resizing-sidecar');
   });
   resizer.addEventListener('pointermove', event => {
     if (dragging !== event.pointerId) return;
-    const moved = Number.isFinite(startX) && Number.isFinite(event.clientX) ? Math.abs(event.clientX - startX) >= 1 : Number.isFinite(event.clientX);
-    if (!moved) return;
+    const nearStart = Number.isFinite(startX) && Number.isFinite(event.clientX) && Math.abs(event.clientX - startX) < 1;
+    if (!hasMoved) {
+      if (nearStart || !Number.isFinite(event.clientX)) return;
+      hasMoved = true;
+    }
+    lastX = event.clientX;
     const bounds = $('workspace-split').getBoundingClientRect();
     if (bounds.width <= 0) return;
-    hasMoved = true;
     const right = Number.isFinite(bounds.right) ? bounds.right : bounds.left + bounds.width;
     const raw = right - event.clientX;
-    snapCollapse = raw < SIDECAR_COLLAPSE_THRESHOLD;
+    snapCollapse = !nearStart && raw < SIDECAR_COLLAPSE_THRESHOLD;
     $('workspace-split').classList.toggle('is-collapsing-sidecar', snapCollapse);
-    if (!snapCollapse) setSidecarWidth(raw);
+    if (nearStart) {
+      app.preferredSidecarWidth = startPreferred;
+      applySidecarWidth(startPreferred);
+      scheduleFitTerminal();
+    } else if (!snapCollapse) {
+      setSidecarWidth(raw);
+    }
   });
   const commit = event => {
     if (dragging !== event.pointerId) return;
     dragging = null;
     $('main-content').classList.remove('is-resizing-sidecar');
     $('workspace-split').classList.remove('is-collapsing-sidecar');
-    if (!hasMoved) { snapCollapse = false; return; }
+    const endX = Number.isFinite(event.clientX) ? event.clientX : lastX;
+    const netMoved = Number.isFinite(startX) && Number.isFinite(endX) ? Math.abs(endX - startX) >= 1 : hasMoved;
+    if (!hasMoved || !netMoved) {
+      hasMoved = false; snapCollapse = false;
+      app.preferredSidecarWidth = startPreferred;
+      applySidecarWidth(startPreferred);
+      scheduleFitTerminal();
+      return;
+    }
     hasMoved = false;
     if (snapCollapse) {
       snapCollapse = false;
       app.preferredSidecarWidth = startPreferred;
       setSidecarCollapsed(true, {persist: true});
+    } else if (app.sidecarWidth === startWidth) {
+      app.preferredSidecarWidth = startPreferred;
     } else {
       setSidecarWidth(app.sidecarWidth, true);
     }
