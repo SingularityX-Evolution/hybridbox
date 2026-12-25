@@ -19,7 +19,7 @@ func (a *app) nodeConnect(ctx context.Context, args []string) error {
 	pair := fs.String("pair", "", "non-secret pairing ID from Add Node")
 	token := fs.String("token", "", "pairing ID from Add Node (alias for --pair)")
 	releaseSHA := fs.String("release-sha256", "", "expected SHA256 of the installer release envelope on first enrollment")
-	state := fs.String("state", "", "dedicated node state directory (default ~/.sbx-node)")
+	state := fs.String("state", "", "dedicated node state directory (default ~/.hbx-node)")
 	name := fs.String("name", "", "node name, defaults to normalized hostname")
 	foreground := fs.Bool("foreground", false, "run Agent in foreground instead of the user service")
 	timeout := fs.Duration("approval-timeout", 15*time.Minute, "maximum time to wait for administrator approval")

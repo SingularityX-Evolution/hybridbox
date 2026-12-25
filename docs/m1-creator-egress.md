@@ -72,7 +72,7 @@ chmod 600 ~/.hybridbox/upstream.txt
 2. 在创建者工作站启动 `hbx daemon`（支持 macOS、Linux 与 Windows）：
 
 ```sh
-hbx --config .sbx/client.json daemon \
+hbx --config .hbx/client.json daemon \
   --node creator-mac \
   --derp-map https://relay.example.com/derpmap.json \
   --upstream-file ~/.hybridbox/upstream.txt

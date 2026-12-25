@@ -160,6 +160,7 @@ async function verify(page, origin, session) {
       }
       if (block.includes('hbx node join')) assert.match(block, /--token-stdin < "\$\{TOKEN_FILE:\?\}"/);
       if (block.includes('hbx control serve')) {
+        assert.match(block, /--client-id hybridbox-cli\b/);
         for (const flag of ['--issuer', '--members', '--snapshot-store-local-dir', '--snapshot-kek-path']) assert.ok(block.includes(flag));
       }
     }

@@ -27,7 +27,7 @@ func (a *app) control(ctx context.Context, args []string) error {
 	if args[0] == "serve" {
 		m2 = applyM2ControlFlags(fs)
 	}
-	state := fs.String("state", ".sbx/control", "private state directory")
+	state := fs.String("state", ".hbx/control", "private state directory")
 	output := fs.String("output", "", "new backup directory")
 	input := fs.String("input", "", "completed private logical backup directory")
 	databaseConfig := fs.String("database-config", "", "private PostgreSQL JSON connection file; omitted means SQLite")

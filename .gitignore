@@ -5,6 +5,7 @@
 /.tools/
 /.cache/
 /.sbx/
+/.hbx/
 /artifacts/
 /bin/
 __pycache__/

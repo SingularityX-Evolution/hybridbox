@@ -43,7 +43,7 @@ type agent struct {
 	endpoints     map[string][]string
 	runtimes      map[string]protocol.Runtime
 	guest         func(protocol.GuestEndpoint) guestAPI
-	ensureStorage func(context.Context, protocol.GuestEndpoint, string) error
+	storageByName StorageRegistry
 	public        ed25519.PublicKey
 	capabilities  []protocol.Capability
 	journal       journal
@@ -129,9 +129,7 @@ func Run(parent context.Context, c Config) (returnErr error) {
 			a.pending[o.Result.OperationID] = *o.Result
 		}
 	}
-	a.ensureStorage = func(ctx context.Context, endpoint protocol.GuestEndpoint, arch string) error {
-		return storage.EnsureJuiceFS(ctx, endpoint, c.JuiceFSPath, arch)
-	}
+	a.storageByName = storageDrivers(c)
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	if err := a.configureM2(ctx); err != nil {

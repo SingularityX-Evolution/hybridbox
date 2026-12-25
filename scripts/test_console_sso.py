@@ -27,7 +27,11 @@ class SSOTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name)
+        # Keep dev.Lab's repository identity, but isolate the allocation lock.
         save(self.path / 'lab.json', {'repository': str(console.ROOT), 'sandboxes': ['sbx-owned'], 'create_intents': []})
+        root_patch = patch.object(console, 'ROOT', self.path)
+        root_patch.start()
+        self.addCleanup(root_patch.stop)
         save(self.path / 'environment.json', {'id': 'dev', 'arch': 'arm64'})
         cfg = dict(public_origin='https://dev.example.test:9443', bridge_key='k' * 40,
                    control_url='https://127.0.0.1:8444', control_ca_file='/unused-test-ca',

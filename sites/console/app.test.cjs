@@ -1244,6 +1244,10 @@ test('members view supports role updates, two-step removal, last-owner protectio
   });
   await ui.loadMembersView();
   assert.equal(ui.node('invites-section').hidden, false);
+  const emptyInvite = ui.node('invite-rows').children[0].children[0];
+  assert.equal(emptyInvite.colSpan, 5);
+  assert.equal(emptyInvite.className, 'empty');
+  assert.match(emptyInvite.textContent, /暂无有效邀请链接/);
   const rowsText = treeText(ui.node('member-rows'));
   assert.match(rowsText, /@aaron/);
   assert.match(rowsText, /@bob_dev/);
@@ -3020,4 +3024,12 @@ test('R5 P1-2: repeated polling refresh() during slow GET /api/session does not 
   assert.equal(ui.app.syncingIdentity, false);
   assert.equal(ui.app.user.role, 'viewer');
   assert.equal(ui.node('invites-section').hidden, true);
+});
+
+test('new instances describe optional FUSE storage and invite placeholders align left', () => {
+  const html = fs.readFileSync(__dirname + '/index.html', 'utf8');
+  assert.ok(html.includes('新建实例默认不挂载外部 FUSE 存储插件（按需在数据源中配置）'));
+  assert.ok(!html.includes('新建实例默认不挂载 JuiceFS'));
+  const css = fs.readFileSync(__dirname + '/styles.css', 'utf8');
+  assert.match(css, /\.invites-table td\.empty\[colspan\]\s*\{[^}]*text-align:\s*left/);
 });

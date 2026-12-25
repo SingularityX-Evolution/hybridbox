@@ -21,7 +21,7 @@ import (
 func TestLoginEnrollmentAndCatalogWithRealTLS(t *testing.T) {
 	ctx := context.Background()
 	idp := httptest.NewUnstartedServer(nil)
-	dev, e := devidp.New("http://"+idp.Listener.Addr().String(), "sbx")
+	dev, e := devidp.New("http://"+idp.Listener.Addr().String(), "hybridbox-cli")
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -29,7 +29,7 @@ func TestLoginEnrollmentAndCatalogWithRealTLS(t *testing.T) {
 	idp.Start()
 	defer idp.Close()
 	state := filepath.Join(t.TempDir(), "control")
-	srv, e := control.New(control.Config{StateDir: state, Issuer: idp.URL, ClientID: "sbx", Project: "poc", Members: map[string]string{"alice": "owner", "bob": "operator"}})
+	srv, e := control.New(control.Config{StateDir: state, Issuer: idp.URL, ClientID: "hybridbox-cli", Project: "poc", Members: map[string]string{"alice": "owner", "bob": "operator"}})
 	if e != nil {
 		t.Fatal(e)
 	}

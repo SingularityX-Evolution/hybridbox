@@ -53,7 +53,7 @@ func (a *app) nodeEmergency(ctx context.Context, command string, args []string) 
 		fs.BoolVar(&all, "all", false, "force-stop every owned sandbox")
 		fs.BoolVar(&destroy, "destroy-workdisk", false, "also delete each confirmed stopped sandbox's workspace")
 	}
-	state := fs.String("state", "", "Mac node state (default ~/.sbx-node)")
+	state := fs.String("state", "", "Mac node state (default ~/.hbx-node)")
 	root := fs.String("runtime-state", "", "Mac agent --runtime-state directory")
 	lima := fs.String("lima", "", "Mac agent Lima executable")
 	if err := parse(fs, args); err != nil {
