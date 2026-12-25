@@ -142,6 +142,7 @@ func TestPostgresLifecycle(t *testing.T) {
 		{"PortForwardDERPRevokedRenewedOverlap", TestPortForwardDERPRevokedRenewedGrantOverlapConflict},
 		{"NodeRevocationEvents", TestControlNodeEventsWakesImmediatelyOnRevocation},
 		{"NodeRevocationEventsIsolation", TestControlNodeEventsIsolationLeaseRotationAndExpiredPruning},
+		{"NodeRevokedGrantsTargetedLookup", TestControlNodeRevokedGrantsAvoidsFullGrantTableScan},
 	} {
 		t.Run(tc.name, tc.run)
 	}

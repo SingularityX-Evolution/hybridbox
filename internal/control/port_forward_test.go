@@ -2,10 +2,12 @@ package control
 
 import (
 	"crypto/ed25519"
+	"database/sql"
 	"fmt"
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -489,8 +491,9 @@ func TestPortForwardDERPRevokedRenewedGrantOverlapConflict(t *testing.T) {
 		WindowEnd:   t0.Add(3*time.Minute + 59*time.Second),
 	}
 	st, raw := f.request(f.client, f.s.cfg.RelayReportSecret, "POST", "/v1/metering/relay-reports", "", rep)
-	if st != http.StatusConflict {
-		t.Fatalf("expected 409 relay_attribution for revoked renewed overlap, got %d: %s", st, raw)
+	apiErr := decode[protocol.APIError](t, st, raw, http.StatusConflict)
+	if apiErr.Code != "relay_attribution" {
+		t.Fatalf("expected error code relay_attribution, got %+v", apiErr)
 	}
 	if _, found, err := getLedgerEntryByIdemKey(f.s.store.db, "relay:a5-late-revoked-renewed-overlap:total"); err != nil || found {
 		t.Fatalf("conflicting late report must write zero ledger entries: found=%v err=%v", found, err)
@@ -744,4 +747,101 @@ func TestControlNodeEventsIsolationLeaseRotationAndExpiredPruning(t *testing.T) 
 
 func sRevoke(s *Server, tx *storeTx, id string) error {
 	return s.revokeGrant(tx, id)
+}
+
+type querySpy struct {
+	inner   querier
+	queries []string
+}
+
+func (q *querySpy) Exec(sqlText string, args ...any) (sql.Result, error) {
+	return q.inner.Exec(sqlText, args...)
+}
+func (q *querySpy) Query(sqlText string, args ...any) (*sql.Rows, error) {
+	q.queries = append(q.queries, sqlText)
+	return q.inner.Query(sqlText, args...)
+}
+func (q *querySpy) QueryRow(sqlText string, args ...any) *sql.Row {
+	q.queries = append(q.queries, sqlText)
+	return q.inner.QueryRow(sqlText, args...)
+}
+
+func TestControlNodeRevokedGrantsAvoidsFullGrantTableScan(t *testing.T) {
+	f := newFixture(t, "operator")
+	node, dev := f.readyNode()
+	now := time.Now().UTC()
+	f.s.now = func() time.Time { return now }
+
+	// Seed 1000 historical unrevoked grants in the objects table.
+	if err := f.s.tx(func(tx *storeTx) error {
+		for i := 0; i < 1000; i++ {
+			g := protocol.Grant{
+				ID: fmt.Sprintf("grant-hist-%04d", i), Project: "poc", Actor: "alice", Action: "port-forward",
+				TargetPort: 3000, TargetNodeID: node.ID, TargetSandboxID: "sbx-hist", TargetGeneration: 1,
+				IssuedAt: now.Add(-time.Minute), ExpiresAt: now.Add(4 * time.Minute),
+			}
+			if err := put(tx, "grant", g.ID, g); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	nodeActor := actor{subject: node.ID, project: "poc", node: &node}
+
+	// 1. With zero revoked-grant records, nodeRevokedGrants must execute ZERO grant queries.
+	spy := &querySpy{inner: f.s.store.db}
+	got, err := f.s.nodeRevokedGrants(spy, nodeActor, nil, map[string]protocol.Sandbox{})
+	if err != nil || len(got) != 0 {
+		t.Fatalf("expected empty revoked grants, got %v err=%v", got, err)
+	}
+	if len(spy.queries) != 0 {
+		t.Fatalf("expected 0 grant queries when no revocations exist, got %d: %v", len(spy.queries), spy.queries)
+	}
+
+	// 2. Revoke only 2 grants (1 live on this node, 1 on another node):
+	//    nodeRevokedGrants must execute a single PK-indexed IN(...) query touching only those 2 IDs.
+	otherGrant := protocol.Grant{
+		ID: "grant-other-node", Project: "poc", Actor: "alice", Action: "port-forward",
+		TargetPort: 3000, TargetNodeID: "node-elsewhere", TargetSandboxID: "sbx-other", TargetGeneration: 1,
+		IssuedAt: now.Add(-time.Minute), ExpiresAt: now.Add(4 * time.Minute),
+	}
+	if err := f.s.tx(func(tx *storeTx) error {
+		if err := put(tx, "grant", otherGrant.ID, otherGrant); err != nil {
+			return err
+		}
+		if err := f.s.revokeGrant(tx, "grant-hist-0042"); err != nil {
+			return err
+		}
+		return f.s.revokeGrant(tx, otherGrant.ID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	objects, err := listKinds(f.s.store.db, "revoked-grant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spy2 := &querySpy{inner: f.s.store.db}
+	got2, err := f.s.nodeRevokedGrants(spy2, nodeActor, objects, map[string]protocol.Sandbox{})
+	if err != nil || !slices.Equal(got2, []string{"grant-hist-0042"}) {
+		t.Fatalf("unexpected scoped revoked grants: %v err=%v", got2, err)
+	}
+	if len(spy2.queries) != 1 || !strings.Contains(spy2.queries[0], "kind='grant' AND id IN (") {
+		t.Fatalf("expected 1 targeted IN(...) grant lookup, got %v", spy2.queries)
+	}
+
+	// Verify both HTTP endpoints (/commands and /events) agree with the targeted projection.
+	st, raw := f.request(dev, "", "GET", "/v1/nodes/self/commands", "", nil)
+	des := decode[protocol.Desired](t, st, raw, http.StatusOK)
+	if !slices.Equal(des.RevokedGrants, []string{"grant-hist-0042"}) {
+		t.Fatalf("commands revoked grants mismatch: %v", des.RevokedGrants)
+	}
+	st, raw = f.request(dev, "", "GET", "/v1/nodes/self/events?after=0&timeout_ms=60", "", nil)
+	ev := decode[protocol.NodeEvents](t, st, raw, http.StatusOK)
+	if !slices.Equal(ev.RevokedGrants, []string{"grant-hist-0042"}) {
+		t.Fatalf("events revoked grants mismatch: %v", ev.RevokedGrants)
+	}
 }

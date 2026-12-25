@@ -19,7 +19,7 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 	if err != nil {
 		return err
 	}
-	objects, e := listKinds(s.store.db, "sandbox", "operation", "service", "link", "grant", "revoked-grant", "managed-process", "workload-credential")
+	objects, e := listKinds(s.store.db, "sandbox", "operation", "service", "link", "revoked-grant", "managed-process", "workload-credential")
 	if e != nil {
 		return e
 	}
@@ -52,7 +52,7 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 			byID[b.ID] = b
 		}
 	}
-	out.RevokedGrants, e = s.nodeRevokedGrants(a, objects, byID)
+	out.RevokedGrants, e = s.nodeRevokedGrants(s.store.db, a, objects, byID)
 	if e != nil {
 		return e
 	}
@@ -255,11 +255,11 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 			}
 			// Include this dispatch's grant revocations and workload changes
 			// in the same response, never a mixture of two snapshots.
-			updated, err := listKinds(tx, "grant", "revoked-grant", "managed-process", "workload-credential")
+			updated, err := listKinds(tx, "revoked-grant", "managed-process", "workload-credential")
 			if err != nil {
 				return err
 			}
-			out.RevokedGrants, err = s.nodeRevokedGrants(a, updated, byID)
+			out.RevokedGrants, err = s.nodeRevokedGrants(tx, a, updated, byID)
 			if err != nil {
 				return err
 			}

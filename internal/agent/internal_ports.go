@@ -2,9 +2,11 @@ package agent
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/guest"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
 )
 
 type sandboxInternalPorts struct {
@@ -207,10 +209,10 @@ func (a *agent) beginGuestPortDial(sandboxID, bootID string, port int) (uint64, 
 		return epoch, nil
 	}
 	if entry.rebuilding > 0 {
-		return 0, errors.New("sandbox internal bridge rebuild in progress")
+		return 0, fmt.Errorf("%w: sandbox internal bridge rebuild in progress", transport.ErrPortForwardTemporaryUnavailable)
 	}
 	if bootID != "" && entry.bootID != "" && entry.bootID != bootID {
-		return epoch, nil
+		return 0, errors.New("sandbox internal bridge boot identity mismatch")
 	}
 	if _, blocked := entry.snapshot[port]; blocked {
 		return 0, errors.New("target port is reserved and cannot be forwarded")
@@ -229,10 +231,10 @@ func (a *agent) verifyGuestPortDial(sandboxID, bootID string, port int, startEpo
 		return nil
 	}
 	if entry.rebuilding > 0 {
-		return errors.New("sandbox internal bridge rebuild in progress")
+		return fmt.Errorf("%w: sandbox internal bridge rebuild in progress", transport.ErrPortForwardTemporaryUnavailable)
 	}
 	if bootID != "" && entry.bootID != "" && entry.bootID != bootID {
-		return nil
+		return errors.New("sandbox internal bridge boot identity mismatch")
 	}
 	if _, blocked := entry.snapshot[port]; blocked {
 		return errors.New("target port is reserved and cannot be forwarded")
@@ -251,8 +253,12 @@ func (a *agent) filterInternalPorts(sandboxID, bootID string, ports []protocol.L
 	}
 	a.internalPortsMu.RLock()
 	entry := a.internalPorts[sandboxID]
+	if entry != nil && bootID != "" && entry.bootID != "" && entry.bootID != bootID {
+		a.internalPortsMu.RUnlock()
+		return nil
+	}
 	var snap map[int]struct{}
-	if entry != nil && (bootID == "" || entry.bootID == "" || entry.bootID == bootID) {
+	if entry != nil {
 		snap = entry.snapshot
 	}
 	a.internalPortsMu.RUnlock()

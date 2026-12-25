@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -67,6 +68,7 @@ type agent struct {
 	mu                 sync.RWMutex
 	desired            protocol.Desired
 	refreshed          time.Time
+	invalidationEpoch  uint64
 	local              map[string]observed
 	pending            map[string]protocol.OperationResult
 	observations       map[string]protocol.Observation
@@ -74,6 +76,7 @@ type agent struct {
 	obsCursor          string
 	eventsWake         chan struct{}
 	eventsTimeoutMS    int
+	eventsMismatchBase time.Duration
 	activeID           string
 	activeCancel       context.CancelFunc
 	runContext         context.Context
@@ -300,6 +303,49 @@ func stripReportListeningPorts(r *protocol.Report) {
 	}
 }
 
+// isLegacyReportDecodeError matches only the strict DisallowUnknownFields JSON
+// decode failure from older control planes ("invalid JSON request" from
+// control/server.go readJSON, or a decoder error mentioning "unknown field"),
+// never semantic 400 invalid_request errors such as report size or transport
+// identity validation failures.
+func isLegacyReportDecodeError(api *client.Error) bool {
+	if api == nil || api.Status != http.StatusBadRequest || api.Code != "invalid_request" {
+		return false
+	}
+	msg := strings.ToLower(strings.TrimSpace(api.Message))
+	return msg == "invalid json request" || strings.Contains(msg, "unknown field")
+}
+
+func (a *agent) invalidateStaleLocalBoot(sandboxID, boot string) {
+	if sandboxID == "" || boot == "" {
+		return
+	}
+	a.mu.Lock()
+	if prev, ok := a.local[sandboxID]; ok && prev.State.BootID != "" && prev.State.BootID != boot {
+		prev.State.Ready = false
+		prev.State.Reason = "BootIdentityChanged"
+		a.local[sandboxID] = prev
+	}
+	a.mu.Unlock()
+}
+
+func (a *agent) applyStopStreams() {
+	a.mu.Lock()
+	a.invalidationEpoch++
+	a.refreshed = time.Time{}
+	a.desired.SupportsRevocationEvents = false
+	if a.activeCancel != nil {
+		a.activeCancel()
+	}
+	a.mu.Unlock()
+	if a.transport != nil {
+		a.transport.CloseActiveStreams()
+	}
+	if a.sshPool != nil {
+		a.sshPool.EvictAll()
+	}
+}
+
 func (a *agent) buildReport(ctx context.Context) (protocol.Report, map[string]protocol.Observation) {
 	rep, sent, _, _ := a.buildReportWithCursors(ctx)
 	return rep, sent
@@ -511,6 +557,9 @@ func (a *agent) buildReportWithCursors(ctx context.Context) (protocol.Report, ma
 }
 
 func (a *agent) sync(ctx context.Context) error {
+	a.mu.RLock()
+	startEpoch := a.invalidationEpoch
+	a.mu.RUnlock()
 	if a.cfg.Limits != nil {
 		if err := a.maintainIdentity(ctx); err != nil {
 			return err
@@ -524,10 +573,10 @@ func (a *agent) sync(ctx context.Context) error {
 	if err != nil {
 		// Rolling rollback / mixed-version control plane safety: if an older
 		// control plane with strict DisallowUnknownFields rejects ListeningPorts
-		// with 400 invalid_request, strip ListeningPorts and retry once without
-		// exiting the node agent. Preserve all 401/403/404/409 and non-port 4xx errors.
+		// with a JSON decode 400 error, strip ListeningPorts and retry once without
+		// exiting the node agent. Preserve all 401/403/404/409 and semantic 400 errors.
 		var api *client.Error
-		if errors.As(err, &api) && api.Status == http.StatusBadRequest && api.Code == "invalid_request" && reportHasListeningPorts(r) {
+		if errors.As(err, &api) && isLegacyReportDecodeError(api) && reportHasListeningPorts(r) {
 			a.mu.Lock()
 			a.desired.SupportsListeningPorts = false
 			a.mu.Unlock()
@@ -542,7 +591,7 @@ func (a *agent) sync(ctx context.Context) error {
 		}
 	}
 	a.mu.Lock()
-	if a.cfg.Limits != nil {
+	if a.cfg.Limits != nil && a.invalidationEpoch == startEpoch {
 		a.lease.ExpiresAt = reportStarted.Add(25 * time.Second)
 	}
 	for _, v := range r.Results {
@@ -577,6 +626,10 @@ func (a *agent) sync(ctx context.Context) error {
 		}
 	}
 	a.mu.Lock()
+	if a.invalidationEpoch != startEpoch {
+		a.mu.Unlock()
+		return errors.New("commands snapshot superseded by node invalidation")
+	}
 	a.desired = d
 	a.refreshed = time.Now()
 	if a.activeCancel != nil {
@@ -693,8 +746,11 @@ func (a *agent) authorize(ctx context.Context, g protocol.Grant) error {
 		if err != nil {
 			return err
 		}
-		if protocol.IsBlockedGuestPort(g.TargetPort, sb.NetworkPolicy) || a.isInternalGuestPort(sb.ID, sb.BootID, g.TargetPort) {
+		if protocol.IsBlockedGuestPort(g.TargetPort, sb.NetworkPolicy) {
 			return errors.New("port-forward target port is blocked by network policy")
+		}
+		if _, err := a.beginGuestPortDial(sb.ID, sb.BootID, g.TargetPort); err != nil {
+			return err
 		}
 	}
 	if g.Action == "connect" && g.ServiceID != "" {
@@ -702,8 +758,11 @@ func (a *agent) authorize(ctx context.Context, g protocol.Grant) error {
 		if err != nil {
 			return err
 		}
-		if protocol.IsBlockedGuestPort(svc.Port, sb.NetworkPolicy) || a.isInternalGuestPort(sb.ID, sb.BootID, svc.Port) {
+		if protocol.IsBlockedGuestPort(svc.Port, sb.NetworkPolicy) {
 			return errors.New("service target port is reserved or internal")
+		}
+		if _, err := a.beginGuestPortDial(sb.ID, sb.BootID, svc.Port); err != nil {
+			return err
 		}
 	}
 	if g.LinkID != "" {
@@ -750,6 +809,9 @@ func (a *agent) exec(ctx context.Context, b protocol.Sandbox, r protocol.ExecReq
 	return a.guest(ep).Run(ctx, r)
 }
 func (a *agent) dial(ctx context.Context, b protocol.Sandbox, s protocol.Service) (net.Conn, error) {
+	if _, fresh := a.snapshot(); !fresh {
+		return nil, errors.New("node authorization snapshot stale")
+	}
 	if protocol.IsBlockedGuestPort(s.Port, b.NetworkPolicy) {
 		return nil, errors.New("target port is reserved and cannot be forwarded")
 	}

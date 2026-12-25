@@ -856,6 +856,127 @@ func TestPortForwardRealServerPreValidationDenialStopsOOBRetry(t *testing.T) {
 	}
 }
 
+func TestPortForwardTransientRebuildRetriesOOBAndRecoversWhileRealRevocationStopsImmediately(t *testing.T) {
+	t.Run("transient-rebuild-recovers-within-ttl", func(t *testing.T) {
+		const ttl = 900 * time.Millisecond
+		s, g0, priv, openStream, realRenew := portForwardTestFixture(t, ttl)
+
+		// First 2 renewal validations return ErrPortForwardTemporaryUnavailable (simulating
+		// a brief same-BootID internal bridge rebuild), then authorization succeeds.
+		var transientRemaining atomic.Int32
+		transientRemaining.Store(0)
+		s.cfg.Authorize = func(context.Context, protocol.Grant) error {
+			if transientRemaining.Add(-1) >= 0 {
+				return fmt.Errorf("%w: bridge rebuilding", ErrPortForwardTemporaryUnavailable)
+			}
+			return nil
+		}
+
+		var oobCalls atomic.Int64
+		countedRenew := func(ctx context.Context, signed protocol.SignedGrant, streamID string) error {
+			oobCalls.Add(1)
+			return realRenew(ctx, signed, streamID)
+		}
+		session, err := newPortForwardSession(signPortForwardGrant(t, priv, g0), openStream, countedRenew, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer session.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		stream, err := session.Dial(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stream.Close()
+
+		// Arm 2 transient failures right before renewal begins.
+		transientRemaining.Store(2)
+
+		var controlRenews atomic.Int64
+		var mu sync.Mutex
+		cur := g0
+		go func() {
+			_ = session.Maintain(ctx, func(context.Context) (protocol.SignedGrant, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				controlRenews.Add(1)
+				now := time.Now().UTC()
+				if !now.After(cur.IssuedAt) {
+					now = cur.IssuedAt.Add(time.Millisecond)
+				}
+				cur.IssuedAt = now
+				cur.ExpiresAt = now.Add(2 * time.Second)
+				cur.PolicyRevision++
+				return authz.Sign(priv, cur)
+			})
+		}()
+
+		// Wait past original g0 expiry: transient rebuild must NOT abort Maintain,
+		// must retry the same signed grant without repeating control renewal, and
+		// keep the active stream alive.
+		time.Sleep(time.Until(g0.ExpiresAt) + 120*time.Millisecond)
+		if got := oobCalls.Load(); got < 3 {
+			t.Fatalf("expected >=3 OOB attempts across transient rebuild, got %d", got)
+		}
+		if got := controlRenews.Load(); got != 1 {
+			t.Fatalf("expected strictly 1 control renewal across transient OOB retries, got %d", got)
+		}
+		if _, err := stream.Write([]byte("survived")); err != nil {
+			t.Fatalf("stream failed after transient rebuild recovery: %v", err)
+		}
+		buf := make([]byte, 8)
+		if _, err := io.ReadFull(stream, buf); err != nil || string(buf) != "survived" {
+			t.Fatalf("stream echo after transient recovery: %q %v", buf, err)
+		}
+	})
+
+	t.Run("transient-never-extends-past-original-expiry", func(t *testing.T) {
+		const ttl = 500 * time.Millisecond
+		s, g0, priv, openStream, realRenew := portForwardTestFixture(t, ttl)
+
+		var blockAll atomic.Bool
+		s.cfg.Authorize = func(context.Context, protocol.Grant) error {
+			if blockAll.Load() {
+				return fmt.Errorf("%w: prolonged rebuild", ErrPortForwardTemporaryUnavailable)
+			}
+			return nil
+		}
+		session, err := newPortForwardSession(signPortForwardGrant(t, priv, g0), openStream, realRenew, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer session.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		stream, err := session.Dial(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stream.Close()
+
+		blockAll.Store(true)
+		err = session.Maintain(ctx, func(context.Context) (protocol.SignedGrant, error) {
+			next := g0
+			next.IssuedAt = time.Now().UTC()
+			if !next.IssuedAt.After(g0.IssuedAt) {
+				next.IssuedAt = g0.IssuedAt.Add(time.Millisecond)
+			}
+			next.ExpiresAt = next.IssuedAt.Add(2 * time.Second)
+			next.PolicyRevision++
+			return authz.Sign(priv, next)
+		})
+		if err == nil || errors.Is(err, ErrPortForwardAuthorizationDenied) {
+			t.Fatalf("expected expiry error (not nil or permanent denial) when transient rebuild outlasts TTL, got %v", err)
+		}
+		if time.Now().Before(g0.ExpiresAt.Add(-20 * time.Millisecond)) {
+			t.Fatalf("Maintain exited before original expiry window elapsed")
+		}
+	})
+}
+
 func TestForwardCancelsSilentLongLivedStreamsOnUnexpectedListenerError(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

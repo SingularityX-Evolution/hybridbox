@@ -60,12 +60,31 @@ func triggerSync(syncNow chan<- struct{}) {
 func (a *agent) watchRevocationEvents(ctx context.Context, syncNow chan<- struct{}) {
 	var seq uint64
 	backoff := 200 * time.Millisecond
+	mismatchBase := a.eventsMismatchBase
+	if mismatchBase <= 0 {
+		mismatchBase = time.Second
+	}
+	const maxMismatchBackoff = 30 * time.Second
+	var mismatchDelay time.Duration
 	disconnected := false
 	timeoutMS := a.eventsTimeoutMS
 	if timeoutMS < 50 || timeoutMS > 25000 {
 		timeoutMS = 20000
 	}
 	reqTimeout := time.Duration(timeoutMS)*time.Millisecond + 5*time.Second
+	sleepCtx := func(d time.Duration) bool {
+		if d <= 0 {
+			return ctx.Err() == nil
+		}
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+			return true
+		}
+	}
 	for {
 		if ctx.Err() != nil {
 			return
@@ -90,41 +109,57 @@ func (a *agent) watchRevocationEvents(ctx context.Context, syncNow chan<- struct
 				return
 			}
 			var api *client.Error
-			if errors.As(err, &api) && (api.Status == http.StatusNotFound || api.Status == http.StatusForbidden) {
-				// Either an older control plane (returns 403/404 for unknown node
-				// endpoints) or this node was revoked. Pause event polling until
-				// Desired confirms SupportsRevocationEvents again and wake syncNow
-				// so genuine revocations are enforced immediately.
-				a.setRevocationEventsSupported(false)
+			if errors.As(err, &api) && api.Status == http.StatusConflict {
+				// Explicit node lease conflict/expiry: fail closed immediately
+				// and wake syncNow, then throttle to avoid spinning if control
+				// keeps re-advertising before shutdown.
+				a.applyStopStreams()
 				disconnected = true
 				triggerSync(syncNow)
+				delay := mismatchBase
+				if mismatchDelay > 0 {
+					delay = mismatchDelay
+				}
+				mismatchDelay = min(maxMismatchBackoff, delay*2)
+				if !sleepCtx(delay) {
+					return
+				}
+				continue
+			}
+			if errors.As(err, &api) && (api.Status == http.StatusNotFound || api.Status == http.StatusForbidden) {
+				// Either an older/misconfigured control route (returns 403/404)
+				// or this node was revoked. Trigger an immediate sync only on
+				// the first occurrence so genuine revocations take effect right
+				// away, then exponentially throttle repeated capability/route
+				// mismatches so a stuck proxy cannot create an unbounded loop.
+				a.setRevocationEventsSupported(false)
+				disconnected = true
+				if mismatchDelay == 0 {
+					triggerSync(syncNow)
+					mismatchDelay = mismatchBase
+				} else {
+					wait := mismatchDelay
+					mismatchDelay = min(maxMismatchBackoff, mismatchDelay*2)
+					if !sleepCtx(wait) {
+						return
+					}
+				}
 				continue
 			}
 			disconnected = true
-			timer := time.NewTimer(backoff)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
+			if !sleepCtx(backoff) {
 				return
-			case <-timer.C:
 			}
 			backoff = min(time.Second, backoff*2)
 			continue
 		}
 		backoff = 200 * time.Millisecond
+		mismatchDelay = 0
 		if ev.StopStreams {
-			// Node revoked or lease rotated while waiting: fail closed immediately
-			// and wake syncNow to observe the authoritative 403/409 from control.
-			a.mu.Lock()
-			a.refreshed = time.Time{}
-			a.desired.SupportsRevocationEvents = false
-			a.mu.Unlock()
-			if a.transport != nil {
-				a.transport.CloseActiveStreams()
-			}
-			if a.sshPool != nil {
-				a.sshPool.EvictAll()
-			}
+			// Node revoked or lease rotated while waiting: increment invalidation
+			// epoch, fail closed immediately, and wake syncNow to observe the
+			// authoritative 403/409 from control.
+			a.applyStopStreams()
 			disconnected = true
 			triggerSync(syncNow)
 			continue

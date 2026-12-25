@@ -20,6 +20,11 @@ import (
 // ErrPortForwardAuthorizationDenied marks a permanent port-forward renewal denial.
 var ErrPortForwardAuthorizationDenied = errors.New("port-forward authorization denied")
 
+// ErrPortForwardTemporaryUnavailable marks a transient node-side unavailability
+// (such as an in-progress internal bridge rebuild) that should not permanently
+// terminate OOB renewal retries within the grant's existing validity window.
+var ErrPortForwardTemporaryUnavailable = errors.New("port-forward temporarily unavailable")
+
 type portForwardStream struct {
 	id      string
 	peer    string
@@ -68,6 +73,9 @@ func (s *Server) servePortForwardStream(ctx context.Context, cancel context.Canc
 					return
 				}
 				if _, _, err := s.validate(ctx, checked, peer); err != nil {
+					if errors.Is(err, ErrPortForwardTemporaryUnavailable) {
+						continue
+					}
 					s.mu.Lock()
 					cur, still := s.active[c]
 					s.mu.Unlock()

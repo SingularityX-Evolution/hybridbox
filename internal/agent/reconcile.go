@@ -484,6 +484,7 @@ func (a *agent) ready(ctx context.Context, b protocol.Sandbox, state protocol.Ru
 		return state, errors.New("guest boot identity changed during inspection")
 	}
 	state.BootID = boot
+	a.invalidateStaleLocalBoot(b.ID, boot)
 	if err := a.prepareCredential(ctx, b, boot, ssh); err != nil {
 		return state, err
 	}

@@ -362,7 +362,8 @@ func (s *Server) handleWithPeer(parent context.Context, c net.Conn, peer string)
 	}
 	sb, svc, err := s.validate(parent, g, peer)
 	if err != nil {
-		_ = writeFrame(c, response{Error: "authorization denied", Denied: true})
+		denied := !errors.Is(err, ErrPortForwardTemporaryUnavailable)
+		_ = writeFrame(c, response{Error: "authorization denied", Denied: denied})
 		return
 	}
 	if !validOperationPayload(g.Action, h) {

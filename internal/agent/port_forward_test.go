@@ -629,7 +629,7 @@ func TestAgentRollingRollbackStrict400FallbackAndAlternatingBackends(t *testing.
 	}
 
 	a, _, fg, c := fixture(t)
-	var backendMode atomic.Int32 // 0 = legacy strict DisallowUnknownFields, 1 = new, 2 = non-port 400, 3 = 403
+	var backendMode atomic.Int32 // 0 = legacy strict DisallowUnknownFields, 1 = new, 2 = non-port 400 (invalid_status), 3 = 403, 4 = semantic 400 invalid_request ("report too large")
 	var reportPosts atomic.Int64
 	var newAcceptedPorts atomic.Int64
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -664,6 +664,10 @@ func TestAgentRollingRollbackStrict400FallbackAndAlternatingBackends(t *testing.
 			case 3:
 				w.WriteHeader(http.StatusForbidden)
 				_ = json.NewEncoder(w).Encode(protocol.APIError{Code: "forbidden", Message: "device revoked"})
+				return
+			case 4:
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(protocol.APIError{Code: "invalid_request", Message: "report too large"})
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]bool{"accepted": true})
@@ -735,11 +739,12 @@ func TestAgentRollingRollbackStrict400FallbackAndAlternatingBackends(t *testing.
 		}
 	}
 
-	// Step 4: Non-port 400 (invalid_status) and 403 must NOT retry and MUST fail loudly.
+	// Step 4: Non-port 400 (invalid_status), semantic 400 invalid_request ("report too large"),
+	// and 403 must NOT retry, must NOT clear SupportsListeningPorts, and MUST fail loudly.
 	for _, tc := range []struct {
 		name string
 		mode int32
-	}{{"non-port-400", 2}, {"revoked-403", 3}} {
+	}{{"non-port-400", 2}, {"revoked-403", 3}, {"semantic-400-invalid-request", 4}} {
 		a.desired.SupportsListeningPorts = true
 		backendMode.Store(tc.mode)
 		before := reportPosts.Load()
@@ -751,6 +756,9 @@ func TestAgentRollingRollbackStrict400FallbackAndAlternatingBackends(t *testing.
 		}
 		if reportPosts.Load()-before != 1 {
 			t.Fatalf("%s retried %d times, want strictly 1", tc.name, reportPosts.Load()-before)
+		}
+		if !a.desired.SupportsListeningPorts {
+			t.Fatalf("%s falsely cleared SupportsListeningPorts capability", tc.name)
 		}
 	}
 }
@@ -962,7 +970,15 @@ func TestAgentEndToEndRealControlRevocationClosesActiveStreamUnder1s(t *testing.
 	}
 	defer srv.Close()
 
-	httpSrv := httptest.NewUnstartedServer(srv.Handler())
+	eventsPollEntered := make(chan struct{})
+	var eventsEnteredOnce sync.Once
+	wrappedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/nodes/self/events" {
+			eventsEnteredOnce.Do(func() { close(eventsPollEntered) })
+		}
+		srv.Handler().ServeHTTP(w, r)
+	})
+	httpSrv := httptest.NewUnstartedServer(wrappedHandler)
 	httpSrv.TLS, err = srv.TLSConfig()
 	if err != nil {
 		t.Fatal(err)
@@ -1137,9 +1153,10 @@ func TestAgentEndToEndRealControlRevocationClosesActiveStreamUnder1s(t *testing.
 		t.Fatalf("active stream echo failed: %q %v", echoBuf, err)
 	}
 
-	// 6. Start real watchRevocationEvents (NO periodic sync polling running!), wait briefly
-	// for it to enter long-poll, then revoke bob's share on the real control plane and
-	// measure actual active stream closure time: MUST be strictly < 1s!
+	// 6. Start real watchRevocationEvents (NO periodic sync polling running!), wait on
+	// deterministic barrier for /v1/nodes/self/events to enter the handler (plus a benign
+	// control read so serveNodeEvents has released Server.mu into its select), then revoke
+	// bob's share and verify explicit stream EOF/close (n==0 && err!=nil) in < 1s.
 	watchCtx, watchCancel := context.WithCancel(ctx)
 	defer watchCancel()
 	syncNow := make(chan struct{}, 4)
@@ -1148,14 +1165,27 @@ func TestAgentEndToEndRealControlRevocationClosesActiveStreamUnder1s(t *testing.
 		defer close(watchDone)
 		a.watchRevocationEvents(watchCtx, syncNow)
 	}()
-	time.Sleep(80 * time.Millisecond)
+	select {
+	case <-eventsPollEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("watchRevocationEvents did not reach /v1/nodes/self/events")
+	}
+	var nodesProbe []protocol.Node
+	if err := aliceClient.Do(ctx, "GET", "/v1/nodes", nil, &nodesProbe, ""); err != nil {
+		t.Fatal(err)
+	}
 
-	streamClosed := make(chan time.Duration, 1)
+	type readOutcome struct {
+		n   int
+		err error
+		dur time.Duration
+	}
+	streamClosed := make(chan readOutcome, 1)
 	revokeStart := time.Now()
 	go func() {
 		var b [1]byte
-		_, _ = pfConn.Read(b[:])
-		streamClosed <- time.Since(revokeStart)
+		n, err := pfConn.Read(b[:])
+		streamClosed <- readOutcome{n: n, err: err, dur: time.Since(revokeStart)}
 	}()
 
 	if err := aliceClient.Do(ctx, "POST", "/v1/sandboxes/"+op.SandboxID+"/shares/revoke", map[string]string{"subject": "bob"}, nil, ""); err != nil {
@@ -1163,11 +1193,14 @@ func TestAgentEndToEndRealControlRevocationClosesActiveStreamUnder1s(t *testing.
 	}
 
 	select {
-	case dur := <-streamClosed:
-		if dur >= time.Second {
-			t.Fatalf("active port-forward stream took %v to close after real control revocation (want <1s)", dur)
+	case res := <-streamClosed:
+		if res.n != 0 || res.err == nil {
+			t.Fatalf("expected zero-byte closed stream outcome after revocation, got n=%d err=%v", res.n, res.err)
 		}
-		t.Logf("E2E real control -> event push -> agent -> active tailcat stream closed in %v", dur)
+		if res.dur >= time.Second {
+			t.Fatalf("active port-forward stream took %v to close after real control revocation (want <1s)", res.dur)
+		}
+		t.Logf("E2E real control -> event push -> agent -> active tailcat stream closed in %v (err=%v)", res.dur, res.err)
 	case <-time.After(2 * time.Second):
 		t.Fatal("active port-forward stream did not close after real control plane revocation")
 	}
@@ -1260,4 +1293,340 @@ func TestAgentWatchRevocationEventsCursorResetAndTimeoutCommit(t *testing.T) {
 	if len(syncNow) < 3 {
 		t.Fatalf("expected >=3 syncNow wakes (revoke + restart reset + post-restart revoke), got %d", len(syncNow))
 	}
+}
+
+func TestAgentCrossBootIDBridgeSnapshotMismatchBlocksUntilConsistent(t *testing.T) {
+	a, _, fg, c := fixture(t)
+	a.sshPool = nil
+	b := c.Sandbox
+	b.Observed, b.Readiness, b.BootID = "running", "ready", "boot-A"
+	a.desired.Sandboxes = []protocol.Sandbox{b}
+	a.local[b.ID] = observed{
+		Revision:   b.Revision,
+		Generation: b.Generation,
+		State:      protocol.RuntimeState{ID: b.ID, State: "running", Ready: true, BootID: "boot-A"},
+	}
+
+	var guestDialCalls atomic.Int64
+	a.guest = func(protocol.GuestEndpoint) guestAPI {
+		return &barrierDialGuest{
+			fakeGuest: fg,
+			onDial: func(context.Context, int) (net.Conn, error) {
+				guestDialCalls.Add(1)
+				c1, c2 := net.Pipe()
+				_ = c2.Close()
+				return c1, nil
+			},
+		}
+	}
+
+	// Publish new bridge mapping for boot-B BEFORE local readiness / Desired observe boot-B.
+	a.beginBridgeRebuild(b.ID, "boot-B")
+	a.endBridgeRebuildStorage(b.ID, b.ID+"/data", "boot-B", []guest.EndpointMapping{
+		{Hostname: "meta.internal", LoopbackIP: "127.80.1.2", Port: 6379, ReversePort: 42099},
+	}, true)
+
+	g := protocol.Grant{
+		ID: "grant-pf", Actor: "alice", Project: b.Project, TargetNodeID: b.NodeID,
+		TargetSandboxID: b.ID, TargetGeneration: b.Generation, Action: "port-forward",
+		TargetPort: 3000, IssuedAt: time.Now().Add(-time.Second), ExpiresAt: time.Now().Add(time.Minute),
+	}
+	if err := a.authorize(context.Background(), g); err == nil {
+		t.Fatal("authorize allowed port-forward across mismatched BootID (local=boot-A, bridge=boot-B)")
+	}
+	if _, err := a.dial(context.Background(), b, protocol.Service{SandboxID: b.ID, Port: 3000}); err == nil {
+		t.Fatal("dial allowed port-forward across mismatched BootID")
+	}
+	if guestDialCalls.Load() != 0 {
+		t.Fatalf("guest DialGuest was invoked %d times despite BootID mismatch", guestDialCalls.Load())
+	}
+
+	// invalidateStaleLocalBoot must immediately mark old local readiness not-ready.
+	a.invalidateStaleLocalBoot(b.ID, "boot-B")
+	if _, _, err := a.lookup(context.Background(), b.ID, ""); err == nil {
+		t.Fatal("lookup still reported sandbox ready after invalidateStaleLocalBoot")
+	}
+
+	// Once Desired, local observation, and bridge snapshot all agree on boot-B,
+	// normal app port 3000 resumes while new internal bridge port 42099 remains blocked.
+	b.BootID = "boot-B"
+	a.desired.Sandboxes = []protocol.Sandbox{b}
+	a.local[b.ID] = observed{
+		Revision:   b.Revision,
+		Generation: b.Generation,
+		State:      protocol.RuntimeState{ID: b.ID, State: "running", Ready: true, BootID: "boot-B"},
+	}
+	if err := a.authorize(context.Background(), g); err != nil {
+		t.Fatalf("authorize denied normal port 3000 after BootID converged: %v", err)
+	}
+	conn, err := a.dial(context.Background(), b, protocol.Service{SandboxID: b.ID, Port: 3000})
+	if err != nil {
+		t.Fatalf("dial failed on normal port 3000 after BootID converged: %v", err)
+	}
+	_ = conn.Close()
+	if guestDialCalls.Load() != 1 {
+		t.Fatalf("expected 1 guest dial after BootID convergence, got %d", guestDialCalls.Load())
+	}
+	if _, err := a.dial(context.Background(), b, protocol.Service{SandboxID: b.ID, Port: 42099}); err == nil {
+		t.Fatal("internal bridge port 42099 allowed after BootID converged")
+	}
+}
+
+func TestAgentStopStreamsInvalidatesStaleInFlightCommandsUntilFreshSync(t *testing.T) {
+	a, _, _, c := fixture(t)
+	b := c.Sandbox
+	b.Observed, b.Readiness, b.BootID = "running", "ready", "boot-1"
+	a.desired.Sandboxes = []protocol.Sandbox{b}
+	a.local[b.ID] = observed{
+		Revision:   b.Revision,
+		Generation: b.Generation,
+		State:      protocol.RuntimeState{ID: b.ID, State: "running", Ready: true, BootID: b.BootID},
+	}
+
+	cmdEntered := make(chan struct{})
+	cmdRelease := make(chan struct{})
+	var cmdMode atomic.Int32 // 0 = first stale paused 200, 1 = transient 503, 2 = fresh 200
+	var cmdOnce sync.Once
+	baseDesired := a.desired
+	baseDesired.SupportsRevocationEvents = true
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/nodes/self/reports" {
+			if cmdMode.Load() == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]bool{"accepted": true})
+			return
+		}
+		if r.URL.Path == "/v1/nodes/self/commands" {
+			switch cmdMode.Load() {
+			case 0:
+				cmdOnce.Do(func() { close(cmdEntered) })
+				<-cmdRelease
+				_ = json.NewEncoder(w).Encode(baseDesired)
+			case 1:
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case 2:
+				_ = json.NewEncoder(w).Encode(baseDesired)
+			}
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctrl, err := client.New(client.Config{URL: srv.URL, CAFile: ca, Token: "test-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrl.Close()
+	a.control = ctrl
+
+	g := protocol.Grant{
+		ID: "grant-pf", Actor: "alice", Project: b.Project, TargetNodeID: b.NodeID,
+		TargetSandboxID: b.ID, TargetGeneration: b.Generation, Action: "port-forward",
+		TargetPort: 3000, IssuedAt: time.Now().Add(-time.Second), ExpiresAt: time.Now().Add(time.Minute),
+	}
+
+	// 1. Start an earlier sync whose GET /commands pauses after server builds a valid 200.
+	staleErrCh := make(chan error, 1)
+	go func() {
+		staleErrCh <- a.sync(context.Background())
+	}()
+	<-cmdEntered
+
+	// 2. While stale sync is in flight, StopStreams fires!
+	a.applyStopStreams()
+	if _, fresh := a.snapshot(); fresh {
+		t.Fatal("snapshot still fresh immediately after applyStopStreams")
+	}
+
+	// 3. Release the stale pre-stop commands response: MUST be discarded and NOT restore freshness!
+	close(cmdRelease)
+	if err := <-staleErrCh; err == nil {
+		t.Fatal("stale pre-stop sync unexpectedly succeeded after applyStopStreams")
+	}
+	if _, fresh := a.snapshot(); fresh {
+		t.Fatal("late stale commands response overwrote StopStreams invalidation")
+	}
+	if err := a.authorize(context.Background(), g); err == nil {
+		t.Fatal("authorize succeeded after stale commands arrived post-StopStreams")
+	}
+
+	// 4. Subsequent sync fails transiently (503): service must remain blocked.
+	cmdMode.Store(1)
+	if err := a.sync(context.Background()); err == nil {
+		t.Fatal("expected transient 503 sync failure")
+	}
+	if _, fresh := a.snapshot(); fresh {
+		t.Fatal("snapshot became fresh after failed post-stop sync")
+	}
+	if err := a.authorize(context.Background(), g); err == nil {
+		t.Fatal("authorize succeeded after failed post-stop sync")
+	}
+
+	// 5. Fresh post-stop sync succeeds with valid identity: service recovers cleanly.
+	cmdMode.Store(2)
+	if err := a.sync(context.Background()); err != nil {
+		t.Fatalf("fresh post-stop sync failed: %v", err)
+	}
+	if _, fresh := a.snapshot(); !fresh {
+		t.Fatal("snapshot not fresh after valid post-stop sync")
+	}
+	if err := a.authorize(context.Background(), g); err != nil {
+		t.Fatalf("authorize remained denied after valid post-stop sync: %v", err)
+	}
+}
+
+func TestAgentEventsCapabilityMismatchIsThrottledInFullLoop(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		eventError int
+	}{
+		{"403-mismatch", http.StatusForbidden},
+		{"404-mismatch", http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _, _, _ := fixture(t)
+			a.eventsWake = make(chan struct{}, 1)
+			a.eventsTimeoutMS = 500
+			a.eventsMismatchBase = 60 * time.Millisecond
+
+			var eventsOK atomic.Bool
+			var eventHits atomic.Int64
+			var commandHits atomic.Int64
+			recovered := make(chan struct{})
+			var recOnce sync.Once
+			baseDesired := a.desired
+			baseDesired.SupportsRevocationEvents = true
+
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/v1/nodes/self/reports":
+					_ = json.NewEncoder(w).Encode(map[string]bool{"accepted": true})
+				case "/v1/nodes/self/commands":
+					commandHits.Add(1)
+					_ = json.NewEncoder(w).Encode(baseDesired)
+				case "/v1/nodes/self/events":
+					eventHits.Add(1)
+					if !eventsOK.Load() {
+						w.WriteHeader(tc.eventError)
+						_ = json.NewEncoder(w).Encode(protocol.APIError{Code: "mismatch", Message: "route mismatch"})
+						return
+					}
+					recOnce.Do(func() { close(recovered) })
+					_ = json.NewEncoder(w).Encode(protocol.NodeEvents{Seq: 1, RevokedGrants: []string{"grant-recovered"}})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			ca := filepath.Join(t.TempDir(), "ca.pem")
+			if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0600); err != nil {
+				t.Fatal(err)
+			}
+			ctrl, err := client.New(client.Config{URL: srv.URL, CAFile: ca, Token: "test-token"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ctrl.Close()
+			a.control = ctrl
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			syncNow := make(chan struct{}, 1)
+
+			// Full sync loop consuming syncNow + periodic 40ms poll tick.
+			syncDone := make(chan struct{})
+			go func() {
+				defer close(syncDone)
+				tick := time.NewTicker(40 * time.Millisecond)
+				defer tick.Stop()
+				for {
+					_ = a.sync(ctx)
+					select {
+					case <-ctx.Done():
+						return
+					case <-syncNow:
+					case <-tick.C:
+					}
+				}
+			}()
+			watchDone := make(chan struct{})
+			go func() {
+				defer close(watchDone)
+				a.watchRevocationEvents(ctx, syncNow)
+			}()
+
+			// Run 300ms under sustained commands=true vs events=403/404 mismatch.
+			// Without throttling, RTT loop would hit hundreds of times; with exponential
+			// 60ms -> 120ms -> 240ms backoff, hits stay strictly bounded (<= 5).
+			time.Sleep(300 * time.Millisecond)
+			hitsDuringMismatch := eventHits.Load()
+			if hitsDuringMismatch == 0 || hitsDuringMismatch > 5 {
+				t.Fatalf("%s: expected throttled /events hits in [1,5], got %d (commands=%d)", tc.name, hitsDuringMismatch, commandHits.Load())
+			}
+
+			// Fix /events route -> watcher recovers automatically once backoff elapses.
+			eventsOK.Store(true)
+			select {
+			case <-recovered:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s: watcher did not recover after /events became healthy", tc.name)
+			}
+			cancel()
+			<-watchDone
+			<-syncDone
+		})
+	}
+
+	t.Run("409-lease-conflict-stops-streams-immediately", func(t *testing.T) {
+		a, _, _, _ := fixture(t)
+		a.desired.SupportsRevocationEvents = true
+		a.eventsWake = make(chan struct{}, 1)
+		a.eventsMismatchBase = 50 * time.Millisecond
+
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(protocol.APIError{Code: "lease_conflict", Message: "lease lost"})
+		}))
+		defer srv.Close()
+
+		ca := filepath.Join(t.TempDir(), "ca.pem")
+		if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0600); err != nil {
+			t.Fatal(err)
+		}
+		ctrl, err := client.New(client.Config{URL: srv.URL, CAFile: ca, Token: "test-token"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ctrl.Close()
+		a.control = ctrl
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		syncNow := make(chan struct{}, 2)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			a.watchRevocationEvents(ctx, syncNow)
+		}()
+		select {
+		case <-syncNow:
+		case <-time.After(time.Second):
+			t.Fatal("409 lease conflict did not wake syncNow")
+		}
+		if _, fresh := a.snapshot(); fresh {
+			t.Fatal("409 lease conflict did not invalidate local policy snapshot")
+		}
+		cancel()
+		<-done
+	})
 }

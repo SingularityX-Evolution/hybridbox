@@ -1,9 +1,12 @@
 package control
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -98,22 +101,65 @@ func (s *Server) revokeGrant(tx *storeTx, id string) error {
 	return nil
 }
 
+// loadGrantsByID fetches only the specific grant records referenced by
+// revoked-grant IDs via the (kind, id) primary key, avoiding full-table grant
+// scans and decoding of historical non-revoked grants.
+func loadGrantsByID(q querier, ids []string) (map[string]protocol.Grant, error) {
+	grantsByID := make(map[string]protocol.Grant, len(ids))
+	const batchSize = 200
+	for start := 0; start < len(ids); start += batchSize {
+		end := min(start+batchSize, len(ids))
+		batch := ids[start:end]
+		placeholders := make([]string, len(batch))
+		args := make([]any, len(batch))
+		for i, id := range batch {
+			placeholders[i] = fmt.Sprintf("$%d", i+1)
+			args[i] = id
+		}
+		rows, err := q.Query("SELECT id, data FROM objects WHERE kind='grant' AND id IN ("+strings.Join(placeholders, ",")+")", args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id string
+			var raw []byte
+			if err := rows.Scan(&id, &raw); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			var g protocol.Grant
+			if err := json.Unmarshal(raw, &g); err != nil {
+				_ = rows.Close()
+				return nil, fmt.Errorf("invalid persisted grant %s: %w", id, err)
+			}
+			grantsByID[g.ID] = g
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+	}
+	return grantsByID, nil
+}
+
 // nodeRevokedGrants filters persisted revocation IDs strictly to active
-// (non-expired) grants belonging to the calling node and project. Both
-// /v1/nodes/self/commands and /v1/nodes/self/events use this projection so
-// nodes never observe cross-project or expired historical grant IDs.
-func (s *Server) nodeRevokedGrants(a actor, objects []storedObject, nodeSandboxes map[string]protocol.Sandbox) ([]string, error) {
+// (non-expired) grants belonging to the calling node and project. When there
+// are no revoked-grant entries, it returns immediately with zero grant reads;
+// otherwise it loads only the referenced grant IDs by primary key.
+func (s *Server) nodeRevokedGrants(q querier, a actor, objects []storedObject, nodeSandboxes map[string]protocol.Sandbox) ([]string, error) {
 	revokedIDs, err := decodeKind[string](objects, "revoked-grant")
 	if err != nil {
 		return nil, err
 	}
-	grants, err := decodeKind[protocol.Grant](objects, "grant")
+	if len(revokedIDs) == 0 {
+		return []string{}, nil
+	}
+	grantsByID, err := loadGrantsByID(q, revokedIDs)
 	if err != nil {
 		return nil, err
-	}
-	grantsByID := make(map[string]protocol.Grant, len(grants))
-	for _, g := range grants {
-		grantsByID[g.ID] = g
 	}
 	now := s.now()
 	out := make([]string, 0, len(revokedIDs))
@@ -175,7 +221,7 @@ func (s *Server) serveNodeEvents(w http.ResponseWriter, r *http.Request, a actor
 	}
 
 	buildEventsLocked := func(nodeActor actor, seq uint64) (protocol.NodeEvents, error) {
-		objects, err := listKinds(s.store.db, "sandbox", "grant", "revoked-grant", "link")
+		objects, err := listKinds(s.store.db, "sandbox", "revoked-grant", "link")
 		if err != nil {
 			return protocol.NodeEvents{}, databaseUnavailable()
 		}
@@ -189,7 +235,7 @@ func (s *Server) serveNodeEvents(w http.ResponseWriter, r *http.Request, a actor
 				nodeSandboxes[b.ID] = b
 			}
 		}
-		revokedGrants, err := s.nodeRevokedGrants(nodeActor, objects, nodeSandboxes)
+		revokedGrants, err := s.nodeRevokedGrants(s.store.db, nodeActor, objects, nodeSandboxes)
 		if err != nil {
 			return protocol.NodeEvents{}, databaseUnavailable()
 		}
