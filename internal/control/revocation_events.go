@@ -1,6 +1,7 @@
 package control
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"sync"
@@ -97,9 +98,62 @@ func (s *Server) revokeGrant(tx *storeTx, id string) error {
 	return nil
 }
 
+// nodeRevokedGrants filters persisted revocation IDs strictly to active
+// (non-expired) grants belonging to the calling node and project. Both
+// /v1/nodes/self/commands and /v1/nodes/self/events use this projection so
+// nodes never observe cross-project or expired historical grant IDs.
+func (s *Server) nodeRevokedGrants(a actor, objects []storedObject, nodeSandboxes map[string]protocol.Sandbox) ([]string, error) {
+	revokedIDs, err := decodeKind[string](objects, "revoked-grant")
+	if err != nil {
+		return nil, err
+	}
+	grants, err := decodeKind[protocol.Grant](objects, "grant")
+	if err != nil {
+		return nil, err
+	}
+	grantsByID := make(map[string]protocol.Grant, len(grants))
+	for _, g := range grants {
+		grantsByID[g.ID] = g
+	}
+	now := s.now()
+	out := make([]string, 0, len(revokedIDs))
+	for _, id := range revokedIDs {
+		g, ok := grantsByID[id]
+		if !ok {
+			continue
+		}
+		if !g.ExpiresAt.IsZero() && !now.Before(g.ExpiresAt) {
+			continue
+		}
+		project := g.Project
+		if project == "" && g.TargetSandboxID != "" {
+			if sb, ok := nodeSandboxes[g.TargetSandboxID]; ok {
+				project = sb.Project
+			}
+		}
+		if !s.inProject(a, project) {
+			continue
+		}
+		belongsToNode := g.TargetNodeID == a.node.ID || g.SourceNodeID == a.node.ID
+		if !belongsToNode && g.TargetNodeID == "" && g.SourceNodeID == "" && g.TargetSandboxID != "" {
+			_, belongsToNode = nodeSandboxes[g.TargetSandboxID]
+		}
+		if !belongsToNode {
+			continue
+		}
+		out = append(out, id)
+	}
+	return out, nil
+}
+
+func isNodeAuthOrLeaseError(err error) bool {
+	var ae *apiError
+	return errors.As(err, &ae) && ae.status >= 400 && ae.status < 500
+}
+
 // serveNodeEvents implements GET /v1/nodes/self/events?after=SEQ&timeout_ms=MS
 // without holding Server.mu while waiting. On any revocation commit, waiting
-// nodes wake immediately and receive current revoked grant/link IDs.
+// nodes wake immediately and receive node/project-scoped live revocations.
 func (s *Server) serveNodeEvents(w http.ResponseWriter, r *http.Request, a actor) {
 	var after uint64
 	if raw := r.URL.Query().Get("after"); raw != "" {
@@ -120,62 +174,116 @@ func (s *Server) serveNodeEvents(w http.ResponseWriter, r *http.Request, a actor
 		timeout = time.Duration(ms) * time.Millisecond
 	}
 
-	readEvents := func(checkAuth bool) (protocol.NodeEvents, uint64, <-chan struct{}, bool, error) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if checkAuth {
-			if err := s.authorizeIdentity(r, &a, ""); err != nil {
-				return protocol.NodeEvents{}, 0, nil, false, err
-			}
-			instance, epoch := leaseRequestProof(r)
-			if _, err := s.checkNodeLease(*a.node, instance, epoch); err != nil {
-				return protocol.NodeEvents{}, 0, nil, false, err
-			}
-		}
-		seq, waitCh, closed := s.revocations.Snapshot()
-		if closed {
-			return protocol.NodeEvents{Seq: seq}, seq, waitCh, true, nil
-		}
-		if seq <= after && checkAuth {
-			// Nothing new yet; caller will wait without holding s.mu.
-			return protocol.NodeEvents{Seq: seq}, seq, waitCh, false, nil
-		}
-		objects, err := listKinds(s.store.db, "revoked-grant", "link")
+	buildEventsLocked := func(nodeActor actor, seq uint64) (protocol.NodeEvents, error) {
+		objects, err := listKinds(s.store.db, "sandbox", "grant", "revoked-grant", "link")
 		if err != nil {
-			return protocol.NodeEvents{}, 0, nil, false, databaseUnavailable()
+			return protocol.NodeEvents{}, databaseUnavailable()
 		}
-		revokedGrants, err := decodeKind[string](objects, "revoked-grant")
+		sandboxes, err := decodeKind[protocol.Sandbox](objects, "sandbox")
 		if err != nil {
-			return protocol.NodeEvents{}, 0, nil, false, databaseUnavailable()
+			return protocol.NodeEvents{}, databaseUnavailable()
+		}
+		nodeSandboxes := make(map[string]protocol.Sandbox)
+		for _, b := range sandboxes {
+			if s.inProject(nodeActor, b.Project) && b.NodeID == nodeActor.node.ID {
+				nodeSandboxes[b.ID] = b
+			}
+		}
+		revokedGrants, err := s.nodeRevokedGrants(nodeActor, objects, nodeSandboxes)
+		if err != nil {
+			return protocol.NodeEvents{}, databaseUnavailable()
 		}
 		links, err := decodeKind[protocol.Link](objects, "link")
 		if err != nil {
-			return protocol.NodeEvents{}, 0, nil, false, databaseUnavailable()
+			return protocol.NodeEvents{}, databaseUnavailable()
 		}
 		var revokedLinks []string
 		for _, l := range links {
-			if l.Revoked && s.inProject(a, l.Project) {
+			if !l.Revoked || !s.inProject(nodeActor, l.Project) {
+				continue
+			}
+			if _, ok := nodeSandboxes[l.SourceSandboxID]; ok {
+				revokedLinks = append(revokedLinks, l.ID)
+			} else if _, ok := nodeSandboxes[l.TargetSandboxID]; ok {
 				revokedLinks = append(revokedLinks, l.ID)
 			}
 		}
 		rev, err := policyRevision(s.store.db)
 		if err != nil {
-			return protocol.NodeEvents{}, 0, nil, false, databaseUnavailable()
+			return protocol.NodeEvents{}, databaseUnavailable()
 		}
 		return protocol.NodeEvents{
 			Seq:            seq,
 			PolicyRevision: rev,
 			RevokedGrants:  revokedGrants,
 			RevokedLinks:   revokedLinks,
-		}, seq, waitCh, false, nil
+		}, nil
 	}
 
-	ev, seq, waitCh, closed, err := readEvents(true)
+	readInitial := func() (protocol.NodeEvents, uint64, <-chan struct{}, bool, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		cur := a
+		if err := s.authorizeIdentity(r, &cur, ""); err != nil {
+			return protocol.NodeEvents{}, 0, nil, false, err
+		}
+		instance, epoch := leaseRequestProof(r)
+		if _, err := s.checkNodeLease(*cur.node, instance, epoch); err != nil {
+			return protocol.NodeEvents{}, 0, nil, false, err
+		}
+		seq, waitCh, closed := s.revocations.Snapshot()
+		if closed {
+			return protocol.NodeEvents{Seq: seq}, seq, waitCh, true, nil
+		}
+		// Only wait when client is already caught up (seq == after). Both
+		// seq > after (missed events) and seq < after (control plane restart)
+		// return immediately so the agent never stalls or skips revocations.
+		if seq == after {
+			return protocol.NodeEvents{Seq: after}, seq, waitCh, false, nil
+		}
+		ev, err := buildEventsLocked(cur, seq)
+		if err != nil {
+			return protocol.NodeEvents{}, 0, nil, false, err
+		}
+		return ev, seq, waitCh, false, nil
+	}
+
+	readAfterWait := func() (protocol.NodeEvents, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		cur := a
+		if err := s.authorizeIdentity(r, &cur, ""); err != nil {
+			if isNodeAuthOrLeaseError(err) {
+				// Node was revoked or project disabled while waiting: emit
+				// minimal stop-streams signal with zero cross-tenant data.
+				return protocol.NodeEvents{Seq: after, StopStreams: true}, nil
+			}
+			return protocol.NodeEvents{}, err
+		}
+		instance, epoch := leaseRequestProof(r)
+		if _, err := s.checkNodeLease(*cur.node, instance, epoch); err != nil {
+			if isNodeAuthOrLeaseError(err) {
+				// Lease expired or rotated while waiting: immediately stop streams.
+				return protocol.NodeEvents{Seq: after, StopStreams: true}, nil
+			}
+			return protocol.NodeEvents{}, err
+		}
+		// Re-check sequence under Server.mu so a commit racing with timer.C
+		// always delivers the full revocation payload instead of advancing seq
+		// with an empty timeout response.
+		seq, _, closed := s.revocations.Snapshot()
+		if closed || seq == after {
+			return protocol.NodeEvents{Seq: after}, nil
+		}
+		return buildEventsLocked(cur, seq)
+	}
+
+	ev, seq, waitCh, closed, err := readInitial()
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	if closed || seq > after {
+	if closed || seq != after {
 		write(w, http.StatusOK, ev)
 		return
 	}
@@ -184,15 +292,19 @@ func (s *Server) serveNodeEvents(w http.ResponseWriter, r *http.Request, a actor
 	defer timer.Stop()
 	select {
 	case <-waitCh:
-		ev, _, _, _, err = readEvents(false)
+		ev, err = readAfterWait()
 		if err != nil {
 			writeError(w, err)
 			return
 		}
 		write(w, http.StatusOK, ev)
 	case <-timer.C:
-		curSeq, _, _ := s.revocations.Snapshot()
-		write(w, http.StatusOK, protocol.NodeEvents{Seq: curSeq})
+		ev, err = readAfterWait()
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		write(w, http.StatusOK, ev)
 	case <-r.Context().Done():
 	}
 }

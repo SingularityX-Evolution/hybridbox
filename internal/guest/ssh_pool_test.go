@@ -32,7 +32,8 @@ type testSSHServer struct {
 	// rejectIPv4 rejects 127.0.0.1 direct-tcpip dials with ConnectionFailed.
 	rejectIPv4 atomic.Bool
 	// rejectPorts maps port -> ssh.RejectionReason for testing channel rejections.
-	rejectPorts map[int]ssh.RejectionReason
+	rejectPorts   map[int]ssh.RejectionReason
+	onChannelOpen func(host string, port uint32)
 }
 
 func startTestSSHServer(t *testing.T) *testSSHServer {
@@ -109,8 +110,12 @@ func startTestSSHServer(t *testing.T) *testSSHServer {
 						continue
 					}
 					srv.mu.Lock()
+					hook := srv.onChannelOpen
 					reason, blocked := srv.rejectPorts[int(target.Port)]
 					srv.mu.Unlock()
+					if hook != nil {
+						hook(target.Host, target.Port)
+					}
 					if blocked {
 						_ = req.Reject(reason, "channel rejected by test policy")
 						continue
@@ -614,4 +619,144 @@ func TestSSHPoolColdStart48SuccessAnd49thLimit(t *testing.T) {
 	if hs := srv.handshakes.Load(); hs != DefaultMaxSSHPerSandbox {
 		t.Fatalf("expected %d SSH handshakes for 48 streams, got %d", DefaultMaxSSHPerSandbox, hs)
 	}
+}
+
+func TestSSHPoolReusedChannelRetryNeverEvictsRotatedPool(t *testing.T) {
+	t.Run("boot-rotation-during-reused-channel-open", func(t *testing.T) {
+		srv := startTestSSHServer(t)
+		echoPort, err := startEchoServer(t, "tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool := NewSSHPool()
+		defer pool.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		// Prime pool A (boot-A) with an idle SSH connection.
+		c0, err := pool.DialGuest(ctx, "sbx-rot", "boot-A", srv.ep, echoPort)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c0.Close()
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		srv.mu.Lock()
+		srv.onChannelOpen = func(host string, port uint32) {
+			if int(port) == echoPort {
+				once.Do(func() {
+					close(entered)
+					<-release
+				})
+			}
+		}
+		srv.mu.Unlock()
+
+		// Goroutine A reuses idle SSH client from pool A and blocks inside channel open.
+		errA := make(chan error, 1)
+		go func() {
+			c, err := pool.DialGuest(ctx, "sbx-rot", "boot-A", srv.ep, echoPort)
+			if c != nil {
+				_ = c.Close()
+			}
+			errA <- err
+		}()
+		<-entered
+
+		// Clear hook and rotate sandbox to boot-B, evicting pool A while A is mid-channel-open.
+		srv.mu.Lock()
+		srv.onChannelOpen = nil
+		srv.mu.Unlock()
+
+		connB, err := pool.DialGuest(ctx, "sbx-rot", "boot-B", srv.ep, echoPort)
+		if err != nil {
+			close(release)
+			t.Fatalf("boot-B dial failed: %v", err)
+		}
+		defer connB.Close()
+
+		close(release)
+		if err := <-errA; err == nil {
+			t.Fatal("stale boot-A reused channel retry unexpectedly succeeded after boot-B rotation")
+		}
+
+		// Pool B's connection, stream, and counters must remain 100% intact.
+		if _, err := connB.Write([]byte("b-still-ok")); err != nil {
+			t.Fatalf("boot-B stream killed by boot-A retry: %v", err)
+		}
+		buf := make([]byte, 10)
+		if _, err := io.ReadFull(connB, buf); err != nil || string(buf) != "b-still-ok" {
+			t.Fatalf("boot-B echo failed: %q %v", buf, err)
+		}
+		pool.mu.Lock()
+		sp := pool.sandboxes["sbx-rot"]
+		var bootID string
+		var activeTotal int
+		if sp != nil {
+			bootID = sp.key.BootID
+			activeTotal = sp.activeTotal
+		}
+		pool.mu.Unlock()
+		if bootID != "boot-B" || activeTotal != 1 {
+			t.Fatalf("rotated pool corrupted: bootID=%q activeTotal=%d want boot-B/1", bootID, activeTotal)
+		}
+	})
+
+	t.Run("standalone-evict-during-reused-channel-open", func(t *testing.T) {
+		srv := startTestSSHServer(t)
+		echoPort, err := startEchoServer(t, "tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool := NewSSHPool()
+		defer pool.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		c0, err := pool.DialGuest(ctx, "sbx-evict", "boot-A", srv.ep, echoPort)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c0.Close()
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		srv.mu.Lock()
+		srv.onChannelOpen = func(host string, port uint32) {
+			if int(port) == echoPort {
+				once.Do(func() {
+					close(entered)
+					<-release
+				})
+			}
+		}
+		srv.mu.Unlock()
+
+		errA := make(chan error, 1)
+		go func() {
+			c, err := pool.DialGuest(ctx, "sbx-evict", "boot-A", srv.ep, echoPort)
+			if c != nil {
+				_ = c.Close()
+			}
+			errA <- err
+		}()
+		<-entered
+
+		pool.EvictSandbox("sbx-evict")
+		close(release)
+		if err := <-errA; err == nil {
+			t.Fatal("reused channel retry succeeded after standalone EvictSandbox")
+		}
+		pool.mu.Lock()
+		recreated := pool.sandboxes["sbx-evict"] != nil
+		pool.mu.Unlock()
+		if recreated {
+			t.Fatal("evicted sandbox pool was recreated by stale channel retry")
+		}
+	})
 }

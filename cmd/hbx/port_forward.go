@@ -261,7 +261,10 @@ func runPortForwards(parent context.Context, errout io.Writer, runners []portFor
 			var portWG sync.WaitGroup
 			portErrCh := make(chan error, 2)
 			report := func(err error) {
-				if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, net.ErrClosed) {
+				if err == nil || errors.Is(err, context.Canceled) {
+					return
+				}
+				if errors.Is(err, net.ErrClosed) && (portCtx.Err() != nil || parent.Err() != nil) {
 					return
 				}
 				select {

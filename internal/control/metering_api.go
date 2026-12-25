@@ -626,7 +626,7 @@ func (m *ledgerMetering) relayPeerGrant(req protocol.RelayUsageReport) (relayBin
 			continue
 		}
 		issued := g.IssuedAt
-		if !revoked[g.ID] && (g.Action == "exec" || g.Action == "port-forward") && g.SourceNodeID == "" && issued.UnixMilli() > start {
+		if (g.Action == "exec" || g.Action == "port-forward") && g.SourceNodeID == "" && issued.UnixMilli() > start {
 			issued, err = relayIssuedAt(m.s.store.db, g)
 			if err != nil {
 				return relayBinding{}, err

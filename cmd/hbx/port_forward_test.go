@@ -8,6 +8,8 @@ import (
 	"encoding/pem"
 	"errors"
 	"flag"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -211,5 +213,144 @@ func TestPortForwardIsolatesSinglePortFailureFromHealthySiblings(t *testing.T) {
 	}
 	if !strings.Contains(errout.String(), "port-forward :3000 stopped") {
 		t.Fatalf("missing isolated failure log: %q", errout.String())
+	}
+}
+
+func TestPortForwardUnexpectedListenerCloseWithSilentStreamIsolatesPort(t *testing.T) {
+	lnFail, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lnFail.Close()
+	lnHealthy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lnHealthy.Close()
+
+	silentDialed := make(chan struct{})
+	failStopped := make(chan struct{})
+	var errout bytes.Buffer
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	runners := []portForwardRunner{
+		{
+			remotePort: 3000,
+			closeFn:    func() { _ = lnFail.Close() },
+			maintainFn: func(pctx context.Context) error {
+				<-pctx.Done()
+				close(failStopped)
+				return nil
+			},
+			forwardFn: func(pctx context.Context) error {
+				return transport.Forward(pctx, lnFail, func(dctx context.Context) (net.Conn, error) {
+					a, b := net.Pipe()
+					close(silentDialed)
+					go func() {
+						defer b.Close()
+						<-dctx.Done()
+					}()
+					return a, nil
+				})
+			},
+		},
+		{
+			remotePort: 5173,
+			closeFn:    func() { _ = lnHealthy.Close() },
+			maintainFn: func(pctx context.Context) error {
+				<-pctx.Done()
+				return nil
+			},
+			forwardFn: func(pctx context.Context) error {
+				return transport.Forward(pctx, lnHealthy, func(dctx context.Context) (net.Conn, error) {
+					a, b := net.Pipe()
+					go func() {
+						defer b.Close()
+						_, _ = io.Copy(b, b)
+					}()
+					return a, nil
+				})
+			},
+		},
+	}
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- runPortForwards(ctx, &errout, runners)
+	}()
+
+	// Establish a completely silent TCP stream on port 3000.
+	silentCli, err := net.Dial("tcp", lnFail.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silentCli.Close()
+	<-silentDialed
+
+	// Unexpectedly close lnFail while parent ctx is still active.
+	_ = lnFail.Close()
+	select {
+	case <-failStopped:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("port 3000 did not stop promptly on unexpected listener close with silent stream")
+	}
+
+	// Healthy sibling port 5173 must continue forwarding traffic undisturbed.
+	okCli, err := net.Dial("tcp", lnHealthy.Addr().String())
+	if err != nil {
+		t.Fatalf("healthy sibling port 5173 unreachable after port 3000 listener closed: %v", err)
+	}
+	defer okCli.Close()
+	_ = okCli.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := okCli.Write([]byte("ping-5173")); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 9)
+	if _, err := io.ReadFull(okCli, got); err != nil || string(got) != "ping-5173" {
+		t.Fatalf("healthy sibling echo failed: %q %v", got, err)
+	}
+
+	cancel()
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("unexpected shutdown error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("runPortForwards did not exit on cancel")
+	}
+	if !strings.Contains(errout.String(), "port-forward :3000 stopped") {
+		t.Fatalf("unexpected listener close on :3000 was silently swallowed: %q", errout.String())
+	}
+
+	// Single-port unexpected listener close with uncancelled parent must return non-nil error.
+	lnSingle, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	singleErr := make(chan error, 1)
+	go func() {
+		singleErr <- runPortForwards(context.Background(), &errout, []portForwardRunner{{
+			remotePort: 4000,
+			closeFn:    func() { _ = lnSingle.Close() },
+			maintainFn: func(pctx context.Context) error { <-pctx.Done(); return nil },
+			forwardFn: func(pctx context.Context) error {
+				return transport.Forward(pctx, lnSingle, func(context.Context) (net.Conn, error) {
+					return nil, errors.New("unused")
+				})
+			},
+		}})
+	}()
+	time.Sleep(20 * time.Millisecond)
+	_ = lnSingle.Close()
+	select {
+	case err := <-singleErr:
+		if err == nil {
+			t.Fatal("unexpected listener close returned nil error when parent context was active")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("single-port unexpected listener close hung")
 	}
 }

@@ -697,3 +697,211 @@ func TestPortForward100ConcurrentConnectionsUseSingleGrant(t *testing.T) {
 		t.Fatalf("expected exactly 1 grant for 100 concurrent connections, got %d", grantRequests.Load())
 	}
 }
+
+type failingDeadlineConn struct {
+	net.Conn
+	fail   bool
+	closed atomic.Bool
+}
+
+func (f *failingDeadlineConn) SetDeadline(t time.Time) error {
+	if f.fail {
+		return errors.New("set deadline failed")
+	}
+	return f.Conn.SetDeadline(t)
+}
+
+func (f *failingDeadlineConn) Close() error {
+	f.closed.Store(true)
+	return f.Conn.Close()
+}
+
+func TestPortForwardBatchRenewalClosesOnlyDeadlineFailedStream(t *testing.T) {
+	s, g0, _, _, _ := portForwardTestFixture(t, time.Minute)
+	g1 := g0
+	g1.IssuedAt = g0.IssuedAt.Add(time.Second)
+	g1.ExpiresAt = g0.ExpiresAt.Add(time.Minute)
+	g1.PolicyRevision++
+
+	ok1, ok2 := net.Pipe()
+	defer ok1.Close()
+	defer ok2.Close()
+	failRaw1, failRaw2 := net.Pipe()
+	defer failRaw2.Close()
+	failConn := &failingDeadlineConn{Conn: failRaw1, fail: true}
+	idem1, idem2 := net.Pipe()
+	defer idem1.Close()
+	defer idem2.Close()
+
+	var okCanceled, failCanceled, idemCanceled atomic.Bool
+	s.mu.Lock()
+	s.active[ok1] = g0
+	s.portStreams[ok1] = &portForwardStream{
+		id: "pf-ok", peer: g0.SourcePeerKey, conn: ok1,
+		cancel: func() { okCanceled.Store(true) }, changed: make(chan struct{}, 1),
+	}
+	s.active[failConn] = g0
+	s.portStreams[failConn] = &portForwardStream{
+		id: "pf-fail", peer: g0.SourcePeerKey, conn: failConn,
+		cancel: func() { failCanceled.Store(true) }, changed: make(chan struct{}, 1),
+	}
+	s.active[idem1] = g1
+	s.portStreams[idem1] = &portForwardStream{
+		id: "pf-idem", peer: g0.SourcePeerKey, conn: idem1,
+		cancel: func() { idemCanceled.Store(true) }, changed: make(chan struct{}, 1),
+	}
+	s.mu.Unlock()
+
+	if err := s.renewPortForwardStreams(context.Background(), g0.SourcePeerKey, g1, ""); err != nil {
+		t.Fatalf("batch renewal with 1 ok + 1 fail + 1 idempotent failed: %v", err)
+	}
+	if !failConn.closed.Load() || !failCanceled.Load() {
+		t.Fatalf("SetDeadline-failed stream was not immediately closed/cancelled: closed=%v canceled=%v", failConn.closed.Load(), failCanceled.Load())
+	}
+	if okCanceled.Load() || idemCanceled.Load() {
+		t.Fatalf("healthy/idempotent sibling streams were unexpectedly cancelled")
+	}
+	s.mu.Lock()
+	gotOK := s.active[ok1]
+	gotIdem := s.active[idem1]
+	s.mu.Unlock()
+	if gotOK != g1 || gotIdem != g1 {
+		t.Fatalf("healthy streams not at g1: ok=%+v idem=%+v", gotOK, gotIdem)
+	}
+
+	// Client-side propagateRenewal must also close only the single local conn whose ExtendDeadline fails.
+	goodLocalRaw, goodPeer := net.Pipe()
+	defer goodLocalRaw.Close()
+	defer goodPeer.Close()
+	badLocalRaw, badPeer := net.Pipe()
+	defer badPeer.Close()
+	badLocal := &failingDeadlineConn{Conn: badLocalRaw, fail: true}
+
+	_, gInit, priv, _, _ := portForwardTestFixture(t, time.Minute)
+	gNext := gInit
+	gNext.IssuedAt = gInit.IssuedAt.Add(time.Second)
+	gNext.ExpiresAt = gInit.ExpiresAt.Add(time.Minute)
+	gNext.PolicyRevision++
+	sess, err := newPortForwardSession(
+		signPortForwardGrant(t, priv, gInit),
+		func(context.Context, protocol.SignedGrant) (*PortForwardConn, error) { return nil, nil },
+		func(context.Context, protocol.SignedGrant, string) error { return nil },
+		time.Second,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goodPF := &PortForwardConn{Conn: goodLocalRaw, streamID: "pf-c-ok", renewable: true, done: make(chan struct{})}
+	badPF := &PortForwardConn{Conn: badLocal, streamID: "pf-c-bad", renewable: true, done: make(chan struct{})}
+	sess.mu.Lock()
+	sess.active[goodPF] = struct{}{}
+	sess.active[badPF] = struct{}{}
+	sess.mu.Unlock()
+
+	if err := sess.propagateRenewal(context.Background(), signPortForwardGrant(t, priv, gNext), gNext, gInit.ExpiresAt); err != nil {
+		t.Fatalf("client propagateRenewal failed: %v", err)
+	}
+	if !badLocal.closed.Load() {
+		t.Fatal("client local conn with ExtendDeadline error was not closed")
+	}
+	select {
+	case <-goodPF.Done():
+		t.Fatal("healthy client local conn was unexpectedly closed")
+	default:
+	}
+}
+
+func TestPortForwardRealServerPreValidationDenialStopsOOBRetry(t *testing.T) {
+	const ttl = 900 * time.Millisecond
+	s, g0, priv, openStream, realRenew := portForwardTestFixture(t, ttl)
+
+	var oobCalls atomic.Int64
+	countedRenew := func(ctx context.Context, signed protocol.SignedGrant, streamID string) error {
+		oobCalls.Add(1)
+		return realRenew(ctx, signed, streamID)
+	}
+	session, err := newPortForwardSession(signPortForwardGrant(t, priv, g0), openStream, countedRenew, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	stream, err := session.Dial(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+
+	// Revoke the grant on the real Server so handleWithPeer -> s.validate rejects
+	// BEFORE renewPortForwardStreams, exercising the Denied: true wire field (B3).
+	s.Revoke(g0.ID)
+
+	err = session.Maintain(ctx, func(context.Context) (protocol.SignedGrant, error) {
+		next := g0
+		next.IssuedAt = time.Now().UTC()
+		if !next.IssuedAt.After(g0.IssuedAt) {
+			next.IssuedAt = g0.IssuedAt.Add(time.Millisecond)
+		}
+		next.ExpiresAt = next.IssuedAt.Add(2 * time.Second)
+		next.PolicyRevision++
+		return authz.Sign(priv, next)
+	})
+	if !errors.Is(err, ErrPortForwardAuthorizationDenied) {
+		t.Fatalf("expected ErrPortForwardAuthorizationDenied from real server pre-validation denial, got %v", err)
+	}
+	if got := oobCalls.Load(); got != 1 {
+		t.Fatalf("expected Maintain to stop immediately on 1st pre-validation denial, got %d OOB attempts", got)
+	}
+}
+
+func TestForwardCancelsSilentLongLivedStreamsOnUnexpectedListenerError(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	backendPeerClosed := make(chan struct{})
+	dialed := make(chan struct{})
+	var dialOnce sync.Once
+
+	forwardDone := make(chan error, 1)
+	go func() {
+		forwardDone <- Forward(context.Background(), ln, func(ctx context.Context) (net.Conn, error) {
+			a, b := net.Pipe()
+			dialOnce.Do(func() { close(dialed) })
+			// Silent long-lived remote peer that never writes or closes on its own.
+			go func() {
+				defer b.Close()
+				var buf [1]byte
+				_, _ = b.Read(buf[:])
+				close(backendPeerClosed)
+			}()
+			return a, nil
+		})
+	}()
+
+	cli, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	<-dialed
+
+	// Unexpectedly close the listener while parent context is still alive and a
+	// completely silent stream is active. Forward must cancel the stream and return promptly.
+	_ = ln.Close()
+	select {
+	case err := <-forwardDone:
+		if err == nil {
+			t.Fatal("expected non-nil error on unexpected listener close")
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Forward hung waiting on silent long-lived stream after unexpected listener close")
+	}
+	select {
+	case <-backendPeerClosed:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("silent stream backend was not closed on Forward exit")
+	}
+}

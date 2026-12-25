@@ -19,7 +19,7 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 	if err != nil {
 		return err
 	}
-	objects, e := listKinds(s.store.db, "sandbox", "operation", "service", "link", "revoked-grant", "managed-process", "workload-credential")
+	objects, e := listKinds(s.store.db, "sandbox", "operation", "service", "link", "grant", "revoked-grant", "managed-process", "workload-credential")
 	if e != nil {
 		return e
 	}
@@ -39,15 +39,11 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 	if e != nil {
 		return e
 	}
-	revoked, e := decodeKind[string](objects, "revoked-grant")
-	if e != nil {
-		return e
-	}
 	revision, e := policyRevision(s.store.db)
 	if e != nil {
 		return e
 	}
-	out := protocol.Desired{Commands: []protocol.Command{}, Sandboxes: []protocol.Sandbox{}, Services: []protocol.Service{}, Links: []protocol.Link{}, RevokedGrants: revoked, PolicyRevision: revision, GrantPublicKey: s.publicKey(), SupportsListeningPorts: true}
+	out := protocol.Desired{Commands: []protocol.Command{}, Sandboxes: []protocol.Sandbox{}, Services: []protocol.Service{}, Links: []protocol.Link{}, RevokedGrants: []string{}, PolicyRevision: revision, GrantPublicKey: s.publicKey(), SupportsListeningPorts: true, SupportsRevocationEvents: true}
 	out.LeaseEpoch = lease.Epoch
 	byID := map[string]protocol.Sandbox{}
 	for _, b := range sandboxes {
@@ -55,6 +51,10 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 			out.Sandboxes = append(out.Sandboxes, b)
 			byID[b.ID] = b
 		}
+	}
+	out.RevokedGrants, e = s.nodeRevokedGrants(a, objects, byID)
+	if e != nil {
+		return e
 	}
 	for _, v := range services {
 		if !s.inProject(a, v.Project) {
@@ -93,8 +93,10 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 		write(w, 200, out)
 		return nil
 	}
+	var clearPorts []string
 	e = s.tx(func(tx *storeTx) error {
 		changed := false
+		clearPorts = nil
 		for _, queued := range pending {
 			op := queued.Operation
 			b := byID[op.SandboxID]
@@ -219,6 +221,7 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 					return e
 				}
 				byID[b.ID] = b
+				clearPorts = append(clearPorts, b.ID)
 				changed = true
 			}
 			c := protocol.Command{Operation: op, Sandbox: b}
@@ -252,11 +255,11 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 			}
 			// Include this dispatch's grant revocations and workload changes
 			// in the same response, never a mixture of two snapshots.
-			updated, err := listKinds(tx, "revoked-grant", "managed-process", "workload-credential")
+			updated, err := listKinds(tx, "grant", "revoked-grant", "managed-process", "workload-credential")
 			if err != nil {
 				return err
 			}
-			out.RevokedGrants, err = decodeKind[string](updated, "revoked-grant")
+			out.RevokedGrants, err = s.nodeRevokedGrants(a, updated, byID)
 			if err != nil {
 				return err
 			}
@@ -270,6 +273,9 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 	})
 	if e != nil {
 		return e
+	}
+	for _, id := range clearPorts {
+		delete(s.listeningPorts, id)
 	}
 	bindAgentKernels(*a.node, &out)
 	write(w, 200, out)
@@ -645,6 +651,9 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 	if e != nil {
 		return e
 	}
+	if n.OwnerKind == "project" {
+		s.setNodeLease(n.ID, lease)
+	}
 	for id, update := range portUpdates {
 		if len(update.ports) == 0 || update.bootID == "" {
 			delete(s.listeningPorts, id)
@@ -655,6 +664,7 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 			s.listeningPorts[id] = update
 		}
 	}
+	s.sweepExpiredListeningPorts()
 	write(w, 200, map[string]bool{"accepted": true})
 	return nil
 }

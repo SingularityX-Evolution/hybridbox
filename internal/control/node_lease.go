@@ -20,6 +20,9 @@ func (s *Server) currentNodeLease(id string) (protocol.NodeLease, error) {
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return l, databaseUnavailable()
 	}
+	if err == nil && l.Epoch >= 1 {
+		s.setNodeLease(id, l)
+	}
 	if err != nil || l.Epoch < 1 || !s.now().Before(l.ExpiresAt) {
 		return l, fail(409, "lease_required", "node must acquire a current execution lease")
 	}
@@ -105,10 +108,12 @@ func (s *Server) acquireNodeLease(w http.ResponseWriter, r *http.Request, a acto
 		if err := bumpPolicy(tx); err != nil {
 			return err
 		}
+		s.revocations.MarkTx(tx)
 		return s.audit(tx, n.ID, "node.lease.acquire", n.ID)
 	}); err != nil {
 		return err
 	}
+	s.setNodeLease(n.ID, l)
 	if changed {
 		for id, entry := range s.listeningPorts {
 			if entry.nodeID == n.ID {

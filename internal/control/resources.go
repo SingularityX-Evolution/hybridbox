@@ -413,6 +413,7 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 			if e = put(tx, "node", n.ID, n); e != nil {
 				return e
 			}
+			s.revocations.MarkTx(tx)
 			sandboxes, err := list[protocol.Sandbox](tx, "sandbox")
 			if err != nil {
 				return err
@@ -445,6 +446,7 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 			if e := s.tenant.RevokeMember(tx, a, req.ID); e != nil {
 				return e
 			}
+			s.revocations.MarkTx(tx)
 			match = func(g protocol.Grant) bool { return g.Actor == req.ID }
 			nodes, e := list[protocol.Node](tx, "node")
 			if e != nil {

@@ -104,82 +104,103 @@ func (s *Server) renewPortForwardStreams(ctx context.Context, peer string, next 
 	if _, _, err := s.validate(ctx, next, peer); err != nil {
 		return fmt.Errorf("%w: %v", ErrPortForwardAuthorizationDenied, err)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := time.Now()
-	if ctx.Err() != nil || s.closed || s.revoked[next.ID] || s.revoked[next.LinkID] || !now.Before(next.ExpiresAt) {
-		return ErrPortForwardAuthorizationDenied
-	}
-	var matches []*portForwardStream
-	for conn, pf := range s.portStreams {
-		cur, active := s.active[conn]
-		if !active || pf.peer != peer || cur.ID != next.ID {
-			continue
+	var failedConns []net.Conn
+	var failedCancels []context.CancelFunc
+	var retErr error
+	func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		now := time.Now()
+		if ctx.Err() != nil || s.closed || s.revoked[next.ID] || s.revoked[next.LinkID] || !now.Before(next.ExpiresAt) {
+			retErr = ErrPortForwardAuthorizationDenied
+			return
 		}
-		if targetStreamID != "" && pf.id != targetStreamID {
-			continue
-		}
-		matches = append(matches, pf)
-	}
-	if len(matches) == 0 {
-		if targetStreamID != "" {
-			return errors.New("port-forward stream not found")
-		}
-		return nil
-	}
-	var toRenew []*portForwardStream
-	alreadyConfirmed := 0
-	for _, pf := range matches {
-		cur := s.active[pf.conn]
-		if !now.Before(cur.ExpiresAt) {
-			if targetStreamID != "" {
-				return fmt.Errorf("%w: port-forward stream expired", ErrPortForwardAuthorizationDenied)
+		var matches []*portForwardStream
+		for conn, pf := range s.portStreams {
+			cur, active := s.active[conn]
+			if !active || pf.peer != peer || cur.ID != next.ID {
+				continue
 			}
-			// Skip already-expired streams during batch renewal so a dying
-			// sibling stream never vetoes healthy active streams.
-			continue
+			if targetStreamID != "" && pf.id != targetStreamID {
+				continue
+			}
+			matches = append(matches, pf)
 		}
-		if !samePortForwardScope(cur, next) {
-			return ErrPortForwardAuthorizationDenied
+		if len(matches) == 0 {
+			if targetStreamID != "" {
+				retErr = errors.New("port-forward stream not found")
+			}
+			return
 		}
-		if cur == next {
-			// Idempotent confirmation: this verified grant version is already
-			// active on this stream (e.g. lost ACK retry or concurrent Dial).
-			alreadyConfirmed++
-			continue
+		var toRenew []*portForwardStream
+		alreadyConfirmed := 0
+		for _, pf := range matches {
+			cur := s.active[pf.conn]
+			if !now.Before(cur.ExpiresAt) {
+				if targetStreamID != "" {
+					retErr = fmt.Errorf("%w: port-forward stream expired", ErrPortForwardAuthorizationDenied)
+					return
+				}
+				// Skip already-expired streams during batch renewal so a dying
+				// sibling stream never vetoes healthy active streams.
+				continue
+			}
+			if !samePortForwardScope(cur, next) {
+				retErr = ErrPortForwardAuthorizationDenied
+				return
+			}
+			if cur == next {
+				// Idempotent confirmation: this verified grant version is already
+				// active on this stream (e.g. lost ACK retry or concurrent Dial).
+				alreadyConfirmed++
+				continue
+			}
+			if err := validatePortForwardRenewal(cur, next, now); err != nil {
+				retErr = fmt.Errorf("%w: %v", ErrPortForwardAuthorizationDenied, err)
+				return
+			}
+			toRenew = append(toRenew, pf)
 		}
-		if err := validatePortForwardRenewal(cur, next, now); err != nil {
-			return fmt.Errorf("%w: %v", ErrPortForwardAuthorizationDenied, err)
+		if len(toRenew) == 0 {
+			if alreadyConfirmed > 0 || targetStreamID == "" {
+				return
+			}
+			retErr = fmt.Errorf("%w: no renewable stream matched", ErrPortForwardAuthorizationDenied)
+			return
 		}
-		toRenew = append(toRenew, pf)
+		applied := 0
+		var lastErr error
+		for _, pf := range toRenew {
+			if err := pf.conn.SetDeadline(next.ExpiresAt); err != nil {
+				lastErr = err
+				failedConns = append(failedConns, pf.conn)
+				if pf.cancel != nil {
+					failedCancels = append(failedCancels, pf.cancel)
+				}
+				continue
+			}
+			s.active[pf.conn] = next
+			applied++
+			select {
+			case pf.changed <- struct{}{}:
+			default:
+			}
+		}
+		if applied == 0 && alreadyConfirmed == 0 {
+			if lastErr != nil {
+				retErr = lastErr
+				return
+			}
+			retErr = errors.New("failed to extend stream deadlines")
+		}
+	}()
+	for _, cancel := range failedCancels {
+		cancel()
 	}
-	if len(toRenew) == 0 {
-		if alreadyConfirmed > 0 || targetStreamID == "" {
-			return nil
-		}
-		return fmt.Errorf("%w: no renewable stream matched", ErrPortForwardAuthorizationDenied)
+	for _, conn := range failedConns {
+		_ = conn.Close()
 	}
-	applied := 0
-	var lastErr error
-	for _, pf := range toRenew {
-		if err := pf.conn.SetDeadline(next.ExpiresAt); err != nil {
-			lastErr = err
-			continue
-		}
-		s.active[pf.conn] = next
-		applied++
-		select {
-		case pf.changed <- struct{}{}:
-		default:
-		}
-	}
-	if applied == 0 && alreadyConfirmed == 0 {
-		if lastErr != nil {
-			return lastErr
-		}
-		return errors.New("failed to extend stream deadlines")
-	}
-	return nil
+	return retErr
 }
 
 func samePortForwardScope(a, b protocol.Grant) bool {
@@ -571,7 +592,9 @@ func (s *PortForwardSession) propagateRenewal(ctx context.Context, nextSigned pr
 	}
 	for _, c := range conns {
 		if c.Renewable() {
-			_ = c.ExtendDeadline(next.ExpiresAt)
+			if err := c.ExtendDeadline(next.ExpiresAt); err != nil && !errors.Is(err, net.ErrClosed) {
+				_ = c.Close()
+			}
 		}
 	}
 	return nil

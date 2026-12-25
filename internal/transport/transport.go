@@ -256,6 +256,27 @@ func (s *Server) Revoke(id string) {
 		_ = c.Close()
 	}
 }
+
+// CloseActiveStreams terminates all currently active streams without closing
+// the transport listener (used when the node's own lease or identity is revoked).
+func (s *Server) CloseActiveStreams() {
+	s.mu.Lock()
+	conns := make([]net.Conn, 0, len(s.active))
+	var cancels []context.CancelFunc
+	for c := range s.active {
+		conns = append(conns, c)
+		if pf, ok := s.portStreams[c]; ok && pf.cancel != nil {
+			cancels = append(cancels, pf.cancel)
+		}
+	}
+	s.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
 func (s *Server) Active() int { s.mu.Lock(); defer s.mu.Unlock(); return len(s.active) }
 
 func (s *Server) validate(ctx context.Context, g protocol.Grant, peer string) (protocol.Sandbox, protocol.Service, error) {
@@ -336,16 +357,16 @@ func (s *Server) handleWithPeer(parent context.Context, c net.Conn, peer string)
 	}
 	g, err := authz.Verify(s.cfg.GrantPublicKey, h.Grant, time.Now())
 	if err != nil {
-		_ = writeFrame(c, response{Error: "authorization denied"})
+		_ = writeFrame(c, response{Error: "authorization denied", Denied: true})
 		return
 	}
 	sb, svc, err := s.validate(parent, g, peer)
 	if err != nil {
-		_ = writeFrame(c, response{Error: "authorization denied"})
+		_ = writeFrame(c, response{Error: "authorization denied", Denied: true})
 		return
 	}
 	if !validOperationPayload(g.Action, h) {
-		_ = writeFrame(c, response{Error: "operation payload mismatch"})
+		_ = writeFrame(c, response{Error: "operation payload mismatch", Denied: true})
 		return
 	}
 	if g.Action == "port-forward" && h.Renew != nil {
@@ -788,17 +809,21 @@ func (c *Client) Connect(ctx context.Context, g protocol.SignedGrant) (net.Conn,
 // Forward serves a local listener using independently authorized connections.
 // The caller owns the listener address and must bind user-facing ports to loopback.
 func Forward(ctx context.Context, ln net.Listener, dial func(context.Context) (net.Conn, error)) error {
+	runCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
-	defer close(done)
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		close(done)
+		wg.Wait()
+	}()
 	go func() {
 		select {
-		case <-ctx.Done():
+		case <-runCtx.Done():
 			_ = ln.Close()
 		case <-done:
 		}
 	}()
-	var wg sync.WaitGroup
-	defer wg.Wait()
 	for {
 		a, err := ln.Accept()
 		if err != nil {
@@ -811,12 +836,12 @@ func Forward(ctx context.Context, ln net.Listener, dial func(context.Context) (n
 		go func() {
 			defer wg.Done()
 			defer a.Close()
-			b, err := dial(ctx)
+			b, err := dial(runCtx)
 			if err != nil {
 				return
 			}
 			defer b.Close()
-			bridge(ctx, a, b)
+			bridge(runCtx, a, b)
 		}()
 	}
 }

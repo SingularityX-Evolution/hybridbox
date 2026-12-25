@@ -50,6 +50,7 @@ type sandboxSSHPool struct {
 	clients     []*pooledSSH
 	activeTotal int
 	dialing     int
+	retrying    int
 	wave        *dialWave
 	evicted     bool
 	dialCtx     context.Context
@@ -102,20 +103,29 @@ func (p *SSHPool) DialGuest(ctx context.Context, sandboxID, bootID string, ep pr
 		return nil, errors.New("invalid guest dial parameters")
 	}
 	key := poolKey(sandboxID, bootID, ep)
+	var bound *sandboxSSHPool
+	retrying := false
 	for attempt := 0; attempt < 2; attempt++ {
-		entry, reused, err := p.acquire(ctx, key, ep)
+		entry, sp, reused, err := p.acquire(ctx, key, ep, bound, retrying)
+		retrying = false
 		if err != nil {
 			return nil, err
 		}
-		conn, broken, dialErr := dialGuestLoopback(ctx, entry.client, port)
+		bound = sp
+		dialCtx, dialCancel := context.WithCancel(ctx)
+		stopEvict := context.AfterFunc(sp.dialCtx, dialCancel)
+		conn, broken, dialErr := dialGuestLoopback(dialCtx, entry.client, port)
+		stopEvict()
+		dialCancel()
 		if dialErr == nil {
 			return &pooledSSHConn{Conn: conn, pool: p, entry: entry}, nil
 		}
 		if broken {
-			p.evictEntry(entry, true)
-			if reused && ctx.Err() == nil && attempt == 0 {
-				// Retry once on a fresh SSH connection when an idle pooled
-				// transport died before this channel opened.
+			wantRetry := reused && ctx.Err() == nil && attempt == 0
+			if p.evictEntryForRetry(entry, wantRetry) {
+				// Retry once within the SAME bound sandbox pool when a stale
+				// idle pooled transport died before this channel opened.
+				retrying = true
 				continue
 			}
 			return nil, dialErr
@@ -126,17 +136,27 @@ func (p *SSHPool) DialGuest(ctx context.Context, sandboxID, bootID string, ep pr
 	return nil, errors.New("guest SSH dial exhausted retries")
 }
 
-func (p *SSHPool) acquire(ctx context.Context, key SSHPoolKey, ep protocol.GuestEndpoint) (*pooledSSH, bool, error) {
-	var bound *sandboxSSHPool
+func (p *SSHPool) acquire(ctx context.Context, key SSHPoolKey, ep protocol.GuestEndpoint, bound *sandboxSSHPool, fromRetry bool) (*pooledSSH, *sandboxSSHPool, bool, error) {
+	firstIter := true
 	for {
-		if err := ctx.Err(); err != nil {
-			return nil, false, err
-		}
 		var toClose []*ssh.Client
 		p.mu.Lock()
+		if firstIter && fromRetry && bound != nil {
+			if bound.retrying > 0 {
+				bound.retrying--
+			}
+		}
+		firstIter = false
+		if err := ctx.Err(); err != nil {
+			if bound != nil {
+				p.cleanupEmptyPoolLocked(bound)
+			}
+			p.mu.Unlock()
+			return nil, nil, false, err
+		}
 		if p.closed {
 			p.mu.Unlock()
-			return nil, false, net.ErrClosed
+			return nil, nil, false, net.ErrClosed
 		}
 		if bound == nil {
 			sp := p.sandboxes[key.SandboxID]
@@ -152,13 +172,14 @@ func (p *SSHPool) acquire(ctx context.Context, key SSHPoolKey, ep protocol.Guest
 			bound = sp
 		} else if bound.evicted || p.sandboxes[key.SandboxID] != bound {
 			p.mu.Unlock()
-			return nil, false, errors.New("sandbox SSH pool evicted or rotated")
+			return nil, nil, false, errors.New("sandbox SSH pool evicted or rotated")
 		}
 		sp := bound
 		if sp.activeTotal >= p.maxStreams {
+			p.cleanupEmptyPoolLocked(sp)
 			p.mu.Unlock()
 			closeSSHClients(toClose)
-			return nil, false, errors.New("sandbox port-forward concurrency limit reached")
+			return nil, nil, false, errors.New("sandbox port-forward concurrency limit reached")
 		}
 		for _, c := range sp.clients {
 			if !c.broken && c.active < p.maxChannels {
@@ -171,7 +192,7 @@ func (p *SSHPool) acquire(ctx context.Context, key SSHPoolKey, ep protocol.Guest
 				sp.activeTotal++
 				p.mu.Unlock()
 				closeSSHClients(toClose)
-				return c, true, nil
+				return c, sp, true, nil
 			}
 		}
 		// Coalesce concurrent cold dials: each in-flight dial keeps 1 slot for
@@ -192,14 +213,16 @@ func (p *SSHPool) acquire(ctx context.Context, key SSHPoolKey, ep protocol.Guest
 			case <-ctx.Done():
 				p.mu.Lock()
 				w.waiters--
+				p.cleanupEmptyPoolLocked(sp)
 				p.mu.Unlock()
-				return nil, false, ctx.Err()
+				return nil, nil, false, ctx.Err()
 			}
 		}
 		if len(sp.clients)+sp.dialing >= p.maxClients {
+			p.cleanupEmptyPoolLocked(sp)
 			p.mu.Unlock()
 			closeSSHClients(toClose)
-			return nil, false, errors.New("sandbox port-forward concurrency limit reached")
+			return nil, nil, false, errors.New("sandbox port-forward concurrency limit reached")
 		}
 		sp.dialing++
 		if sp.wave == nil {
@@ -226,26 +249,24 @@ func (p *SSHPool) acquire(ctx context.Context, key SSHPoolKey, ep protocol.Guest
 			}
 		}
 		if err != nil {
-			if !sp.evicted && len(sp.clients) == 0 && sp.dialing == 0 && (sp.wave == nil || sp.wave.waiters == 0) && p.sandboxes[key.SandboxID] == sp {
-				sp.dialCancel()
-				delete(p.sandboxes, key.SandboxID)
-			}
+			p.cleanupEmptyPoolLocked(sp)
 			p.mu.Unlock()
-			return nil, false, err
+			return nil, nil, false, err
 		}
 		closed := p.closed
 		evicted := sp.evicted || p.sandboxes[key.SandboxID] != sp
 		atLimit := sp.activeTotal >= p.maxStreams
 		if closed || evicted || atLimit {
+			p.cleanupEmptyPoolLocked(sp)
 			p.mu.Unlock()
 			_ = cli.Close()
 			if closed {
-				return nil, false, net.ErrClosed
+				return nil, nil, false, net.ErrClosed
 			}
 			if evicted {
-				return nil, false, errors.New("sandbox SSH pool evicted or rotated")
+				return nil, nil, false, errors.New("sandbox SSH pool evicted or rotated")
 			}
-			return nil, false, errors.New("sandbox port-forward concurrency limit reached")
+			return nil, nil, false, errors.New("sandbox port-forward concurrency limit reached")
 		}
 		entry := &pooledSSH{
 			pool:   sp,
@@ -256,7 +277,17 @@ func (p *SSHPool) acquire(ctx context.Context, key SSHPoolKey, ep protocol.Guest
 		sp.clients = append(sp.clients, entry)
 		sp.activeTotal++
 		p.mu.Unlock()
-		return entry, false, nil
+		return entry, sp, false, nil
+	}
+}
+
+func (p *SSHPool) cleanupEmptyPoolLocked(sp *sandboxSSHPool) {
+	if sp == nil || sp.evicted {
+		return
+	}
+	if len(sp.clients) == 0 && sp.dialing == 0 && sp.retrying == 0 && (sp.wave == nil || sp.wave.waiters == 0) && p.sandboxes[sp.key.SandboxID] == sp {
+		sp.dialCancel()
+		delete(p.sandboxes, sp.key.SandboxID)
 	}
 }
 
@@ -291,8 +322,9 @@ func (p *SSHPool) releaseSlot(entry *pooledSSH) {
 	}
 }
 
-func (p *SSHPool) evictEntry(entry *pooledSSH, releaseCallerSlot bool) {
+func (p *SSHPool) evictEntryForRetry(entry *pooledSSH, wantRetry bool) bool {
 	var closeClient *ssh.Client
+	canRetry := false
 	p.mu.Lock()
 	if entry.idleTimer != nil {
 		entry.idleTimer.Stop()
@@ -301,13 +333,11 @@ func (p *SSHPool) evictEntry(entry *pooledSSH, releaseCallerSlot bool) {
 	}
 	sp := entry.pool
 	if sp != nil {
-		if releaseCallerSlot {
-			if entry.active > 0 {
-				entry.active--
-			}
-			if sp.activeTotal > 0 {
-				sp.activeTotal--
-			}
+		if entry.active > 0 {
+			entry.active--
+		}
+		if sp.activeTotal > 0 {
+			sp.activeTotal--
 		}
 		for i, c := range sp.clients {
 			if c == entry {
@@ -315,11 +345,13 @@ func (p *SSHPool) evictEntry(entry *pooledSSH, releaseCallerSlot bool) {
 				break
 			}
 		}
-		if !sp.evicted && len(sp.clients) == 0 && sp.dialing == 0 && (sp.wave == nil || sp.wave.waiters == 0) && p.sandboxes[entry.key.SandboxID] == sp {
-			sp.dialCancel()
-			delete(p.sandboxes, entry.key.SandboxID)
+		if wantRetry && !p.closed && !sp.evicted && p.sandboxes[entry.key.SandboxID] == sp {
+			sp.retrying++
+			canRetry = true
+		} else {
+			p.cleanupEmptyPoolLocked(sp)
 		}
-	} else if releaseCallerSlot && entry.active > 0 {
+	} else if entry.active > 0 {
 		entry.active--
 	}
 	if !entry.broken {
@@ -330,6 +362,7 @@ func (p *SSHPool) evictEntry(entry *pooledSSH, releaseCallerSlot bool) {
 	if closeClient != nil {
 		_ = closeClient.Close()
 	}
+	return canRetry
 }
 
 func (p *SSHPool) expireIdle(entry *pooledSSH, seq uint64) {
@@ -349,10 +382,7 @@ func (p *SSHPool) expireIdle(entry *pooledSSH, seq uint64) {
 				break
 			}
 		}
-		if !sp.evicted && len(sp.clients) == 0 && sp.dialing == 0 && (sp.wave == nil || sp.wave.waiters == 0) && p.sandboxes[entry.key.SandboxID] == sp {
-			sp.dialCancel()
-			delete(p.sandboxes, entry.key.SandboxID)
-		}
+		p.cleanupEmptyPoolLocked(sp)
 	}
 	closeClient = entry.client
 	p.mu.Unlock()

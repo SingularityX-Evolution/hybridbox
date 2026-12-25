@@ -3,22 +3,37 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
+	"github.com/SingularityX-Evolution/hybridbox/internal/control"
+	"github.com/SingularityX-Evolution/hybridbox/internal/devidp"
 	"github.com/SingularityX-Evolution/hybridbox/internal/guest"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
+	"tailscale.com/envknob"
+	"tailscale.com/net/netcheck"
+	"tailscale.com/syncs"
+	"tailscale.com/tailcfg"
 )
 
 type portListerGuest struct {
@@ -303,6 +318,8 @@ func TestAgentListeningPortsCapabilityNegotiationWithLegacyControlPlane(t *testi
 func TestAgentWatchRevocationEventsImmediateAnd404Fallback(t *testing.T) {
 	t.Run("immediate-push-and-reconnect", func(t *testing.T) {
 		a, _, _, _ := fixture(t)
+		a.desired.SupportsRevocationEvents = true
+		a.eventsWake = make(chan struct{}, 1)
 		var mu sync.Mutex
 		var attempts int
 		waitCh := make(chan struct{})
@@ -387,6 +404,7 @@ func TestAgentWatchRevocationEventsImmediateAnd404Fallback(t *testing.T) {
 
 	t.Run("legacy-404-exits-cleanly", func(t *testing.T) {
 		a, _, _, _ := fixture(t)
+		a.desired.SupportsRevocationEvents = true
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotFound)
 			_ = json.NewEncoder(w).Encode(protocol.APIError{Code: "not_found", Message: "endpoint not found"})
@@ -456,5 +474,790 @@ func TestAgentReportByteBudgetTrimsOptionalPortsUnder1MiB(t *testing.T) {
 	}
 	if bytes.Contains(raw, []byte("listening_ports")) {
 		t.Fatal("expected optional listening_ports to be trimmed first when over budget")
+	}
+}
+
+type barrierDialGuest struct {
+	*fakeGuest
+	onDial func(ctx context.Context, port int) (net.Conn, error)
+}
+
+func (b *barrierDialGuest) DialGuest(ctx context.Context, port int) (net.Conn, error) {
+	if b.onDial != nil {
+		return b.onDial(ctx, port)
+	}
+	return b.fakeGuest.DialGuest(ctx, port)
+}
+
+type trackingCloseConn struct {
+	net.Conn
+	closed atomic.Bool
+}
+
+func (c *trackingCloseConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+func TestAgentDynamicBridgeRebuildBlocksConcurrentAndInFlightDials(t *testing.T) {
+	t.Run("rebuild-in-progress-blocks-new-dials", func(t *testing.T) {
+		a, _, fg, c := fixture(t)
+		a.sshPool = nil
+		b := c.Sandbox
+		b.Observed, b.Readiness, b.BootID = "running", "ready", "boot-same"
+		a.desired.Sandboxes = []protocol.Sandbox{b}
+		a.local[b.ID] = observed{
+			Revision:   b.Revision,
+			Generation: b.Generation,
+			State:      protocol.RuntimeState{ID: b.ID, State: "running", Ready: true, BootID: b.BootID},
+		}
+		a.guest = func(protocol.GuestEndpoint) guestAPI {
+			return &barrierDialGuest{
+				fakeGuest: fg,
+				onDial: func(context.Context, int) (net.Conn, error) {
+					c1, c2 := net.Pipe()
+					_ = c2.Close()
+					return c1, nil
+				},
+			}
+		}
+
+		// During same-BootID rebuild, even a normal application port (3000) is blocked.
+		a.beginBridgeRebuild(b.ID, b.BootID)
+		g := protocol.Grant{
+			ID: "grant-pf", Actor: "alice", Project: b.Project, TargetNodeID: b.NodeID,
+			TargetSandboxID: b.ID, TargetGeneration: b.Generation, Action: "port-forward",
+			TargetPort: 3000, IssuedAt: time.Now().Add(-time.Second), ExpiresAt: time.Now().Add(time.Minute),
+		}
+		if err := a.authorize(context.Background(), g); err == nil {
+			t.Fatal("authorize allowed port-forward while bridge rebuild was in progress")
+		}
+		if _, err := a.dial(context.Background(), b, protocol.Service{SandboxID: b.ID, Port: 3000}); err == nil {
+			t.Fatal("dial allowed port-forward while bridge rebuild was in progress")
+		}
+
+		// Finish rebuild publishing dynamic internal port 42001: 3000 resumes, 42001 blocked.
+		a.endBridgeRebuildEgress(b.ID, b.BootID, []int{42001}, true)
+		conn, err := a.dial(context.Background(), b, protocol.Service{SandboxID: b.ID, Port: 3000})
+		if err != nil {
+			t.Fatalf("normal port 3000 failed after rebuild completed: %v", err)
+		}
+		_ = conn.Close()
+		if _, err := a.dial(context.Background(), b, protocol.Service{SandboxID: b.ID, Port: 42001}); err == nil {
+			t.Fatal("newly published internal bridge port 42001 allowed after rebuild")
+		}
+	})
+
+	t.Run("in-flight-dial-rejected-after-same-boot-rebuild-switches-port", func(t *testing.T) {
+		a, _, fg, c := fixture(t)
+		a.sshPool = nil
+		b := c.Sandbox
+		b.Observed, b.Readiness, b.BootID = "running", "ready", "boot-same"
+		a.desired.Sandboxes = []protocol.Sandbox{b}
+		a.local[b.ID] = observed{
+			Revision:   b.Revision,
+			Generation: b.Generation,
+			State:      protocol.RuntimeState{ID: b.ID, State: "running", Ready: true, BootID: b.BootID},
+		}
+
+		dialEntered := make(chan struct{})
+		dialRelease := make(chan struct{})
+		c1, c2 := net.Pipe()
+		defer c2.Close()
+		tracked := &trackingCloseConn{Conn: c1}
+
+		a.guest = func(protocol.GuestEndpoint) guestAPI {
+			return &barrierDialGuest{
+				fakeGuest: fg,
+				onDial: func(context.Context, int) (net.Conn, error) {
+					close(dialEntered)
+					<-dialRelease
+					return tracked, nil
+				},
+			}
+		}
+
+		// Start dialing port 42002 BEFORE bridge rebuild allocates 42002.
+		dialErrCh := make(chan error, 1)
+		go func() {
+			conn, err := a.dial(context.Background(), b, protocol.Service{SandboxID: b.ID, Port: 42002})
+			if conn != nil {
+				_ = conn.Close()
+			}
+			dialErrCh <- err
+		}()
+		<-dialEntered
+
+		// Same-BootID bridge rebuild starts and atomically claims port 42002, bumping bridgeEpoch.
+		a.beginBridgeRebuild(b.ID, b.BootID)
+		a.endBridgeRebuildStorage(b.ID, b.ID+"/data", b.BootID, []guest.EndpointMapping{
+			{Hostname: "meta.internal", LoopbackIP: "127.80.1.2", Port: 6379, ReversePort: 42002},
+		}, true)
+
+		// Release the pre-rebuild dial: post-dial verification MUST reject and close tracked conn.
+		close(dialRelease)
+		if err := <-dialErrCh; err == nil {
+			t.Fatal("in-flight dial started before bridge rebuild was not rejected after port switch")
+		}
+		if !tracked.closed.Load() {
+			t.Fatal("rejected in-flight dial leaked guest net.Conn without closing it")
+		}
+	})
+}
+
+func TestAgentRollingRollbackStrict400FallbackAndAlternatingBackends(t *testing.T) {
+	type legacyWorkload struct {
+		Processes        []protocol.ProcessObservation `json:"processes,omitempty"`
+		CredentialSerial string                        `json:"credential_serial,omitempty"`
+	}
+	type legacyObservation struct {
+		Revision   int64                 `json:"revision"`
+		SandboxID  string                `json:"sandbox_id"`
+		Generation int64                 `json:"generation"`
+		Runtime    protocol.RuntimeState `json:"runtime"`
+		Workload   *legacyWorkload       `json:"workload,omitempty"`
+	}
+	type legacyReport struct {
+		Status       *protocol.NodeStatus       `json:"status,omitempty"`
+		LeaseEpoch   int64                      `json:"lease_epoch,omitempty"`
+		InstanceID   string                     `json:"instance_id,omitempty"`
+		Capabilities []protocol.Capability      `json:"capabilities,omitempty"`
+		Address      string                     `json:"address,omitempty"`
+		PeerKey      string                     `json:"peer_key,omitempty"`
+		Results      []protocol.OperationResult `json:"results,omitempty"`
+		Observations []legacyObservation        `json:"observations,omitempty"`
+	}
+
+	a, _, fg, c := fixture(t)
+	var backendMode atomic.Int32 // 0 = legacy strict DisallowUnknownFields, 1 = new, 2 = non-port 400, 3 = 403
+	var reportPosts atomic.Int64
+	var newAcceptedPorts atomic.Int64
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == "POST" && r.URL.Path == "/v1/nodes/self/reports" {
+			reportPosts.Add(1)
+			switch backendMode.Load() {
+			case 0:
+				var lr legacyReport
+				dec := json.NewDecoder(r.Body)
+				dec.DisallowUnknownFields()
+				if err := dec.Decode(&lr); err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					_ = json.NewEncoder(w).Encode(protocol.APIError{Code: "invalid_request", Message: "invalid JSON request"})
+					return
+				}
+			case 1:
+				var rep protocol.Report
+				if err := json.NewDecoder(r.Body).Decode(&rep); err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				for _, obs := range rep.Observations {
+					if obs.Workload != nil && len(obs.Workload.ListeningPorts) > 0 {
+						newAcceptedPorts.Add(int64(len(obs.Workload.ListeningPorts)))
+					}
+				}
+			case 2:
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(protocol.APIError{Code: "invalid_status", Message: "bad status"})
+				return
+			case 3:
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(protocol.APIError{Code: "forbidden", Message: "device revoked"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]bool{"accepted": true})
+			return
+		}
+		d := a.desired
+		d.SupportsListeningPorts = backendMode.Load() == 1
+		_ = json.NewEncoder(w).Encode(d)
+	}))
+	defer srv.Close()
+
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctrl, err := client.New(client.Config{URL: srv.URL, CAFile: ca, Token: "test-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrl.Close()
+	a.control = ctrl
+
+	b := c.Sandbox
+	b.Observed, b.Readiness, b.BootID = "running", "ready", "boot-1"
+	state := protocol.RuntimeState{ID: b.ID, State: "running", Ready: true, BootID: b.BootID}
+	a.guest = func(protocol.GuestEndpoint) guestAPI {
+		return &portListerGuest{fakeGuest: fg, ports: []protocol.ListeningPort{{Port: 3000, Address: "127.0.0.1", Process: "node"}}}
+	}
+
+	// Step 1: Agent already negotiated SupportsListeningPorts=true, then control plane rolls back to old strict 400!
+	a.desired.SupportsListeningPorts = true
+	backendMode.Store(0)
+	a.observeWorkload(b, state, &protocol.WorkloadObservation{
+		ListeningPorts: []protocol.ListeningPort{{Port: 3000, Address: "127.0.0.1", Process: "node"}},
+	})
+	if err := a.sync(context.Background()); err != nil {
+		t.Fatalf("rolling rollback to legacy strict 400 failed instead of degrading: %v", err)
+	}
+	if a.desired.SupportsListeningPorts {
+		t.Fatal("SupportsListeningPorts was not cleared after rolling rollback")
+	}
+
+	// Step 2: Upgrade back to new control plane -> resumes port reporting.
+	backendMode.Store(1)
+	if err := a.sync(context.Background()); err != nil {
+		t.Fatalf("upgrade sync failed: %v", err)
+	}
+	if !a.desired.SupportsListeningPorts {
+		t.Fatal("SupportsListeningPorts did not re-enable on upgraded control plane")
+	}
+	a.observeWorkload(b, state, &protocol.WorkloadObservation{
+		ListeningPorts: []protocol.ListeningPort{{Port: 3000, Address: "127.0.0.1", Process: "node"}},
+	})
+	if err := a.sync(context.Background()); err != nil {
+		t.Fatalf("sync with listening ports on upgraded control failed: %v", err)
+	}
+	if newAcceptedPorts.Load() != 1 {
+		t.Fatalf("expected 1 accepted port on new backend, got %d", newAcceptedPorts.Load())
+	}
+
+	// Step 3: Alternating old/new backends across 4 syncs must never return fatal error.
+	for i := 0; i < 4; i++ {
+		backendMode.Store(int32(i % 2))
+		a.observeWorkload(b, state, &protocol.WorkloadObservation{
+			ListeningPorts: []protocol.ListeningPort{{Port: 3000 + i, Address: "127.0.0.1", Process: "node"}},
+		})
+		if err := a.sync(context.Background()); err != nil {
+			t.Fatalf("alternating backend sync %d (mode=%d) failed: %v", i, i%2, err)
+		}
+	}
+
+	// Step 4: Non-port 400 (invalid_status) and 403 must NOT retry and MUST fail loudly.
+	for _, tc := range []struct {
+		name string
+		mode int32
+	}{{"non-port-400", 2}, {"revoked-403", 3}} {
+		a.desired.SupportsListeningPorts = true
+		backendMode.Store(tc.mode)
+		before := reportPosts.Load()
+		a.observeWorkload(b, state, &protocol.WorkloadObservation{
+			ListeningPorts: []protocol.ListeningPort{{Port: 3000, Address: "127.0.0.1", Process: "node"}},
+		})
+		if err := a.sync(context.Background()); err == nil {
+			t.Fatalf("%s unexpectedly succeeded", tc.name)
+		}
+		if reportPosts.Load()-before != 1 {
+			t.Fatalf("%s retried %d times, want strictly 1", tc.name, reportPosts.Load()-before)
+		}
+	}
+}
+
+func TestAgentRevocationEventsCapabilityNegotiationAndHotUpgrade(t *testing.T) {
+	a, _, _, _ := fixture(t)
+	a.eventsWake = make(chan struct{}, 1)
+	a.eventsTimeoutMS = 2000
+
+	var upgraded atomic.Bool
+	var eventHits atomic.Int64
+	eventReady := make(chan struct{})
+	var eventOnce sync.Once
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/nodes/self/reports":
+			_ = json.NewEncoder(w).Encode(map[string]bool{"accepted": true})
+		case "/v1/nodes/self/commands":
+			d := a.desired
+			d.SupportsRevocationEvents = upgraded.Load()
+			_ = json.NewEncoder(w).Encode(d)
+		case "/v1/nodes/self/events":
+			eventHits.Add(1)
+			if !upgraded.Load() {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(protocol.APIError{Code: "forbidden", Message: "endpoint requires user identity"})
+				return
+			}
+			eventOnce.Do(func() { close(eventReady) })
+			_ = json.NewEncoder(w).Encode(protocol.NodeEvents{Seq: 1, RevokedGrants: []string{"grant-hot-upgrade"}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctrl, err := client.New(client.Config{URL: srv.URL, CAFile: ca, Token: "test-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrl.Close()
+	a.control = ctrl
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	syncNow := make(chan struct{}, 4)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.watchRevocationEvents(ctx, syncNow)
+	}()
+
+	// Phase 1: Legacy control plane (SupportsRevocationEvents == false): zero /events requests!
+	if err := a.sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if hits := eventHits.Load(); hits != 0 {
+		t.Fatalf("legacy control plane without capability received %d /events requests, want 0", hits)
+	}
+
+	// Phase 2: In-process upgrade to new control plane -> sync wakes watcher automatically!
+	upgraded.Store(true)
+	if err := a.sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-eventReady:
+	case <-time.After(time.Second):
+		t.Fatal("upgraded control plane did not activate event watcher in-process")
+	}
+	select {
+	case <-syncNow:
+	case <-time.After(time.Second):
+		t.Fatal("event watcher did not apply revocation after in-process upgrade")
+	}
+
+	// Phase 3: Rollback to legacy 403 pauses watcher without 403 storm and wakes syncNow.
+	upgraded.Store(false)
+	time.Sleep(100 * time.Millisecond)
+	hitsAfterRollback := eventHits.Load()
+	time.Sleep(120 * time.Millisecond)
+	if delta := eventHits.Load() - hitsAfterRollback; delta > 1 {
+		t.Fatalf("watcher looped against 403 legacy control plane (%d extra hits)", delta)
+	}
+	cancel()
+	<-done
+}
+
+func TestAgentReportHardCapAndMultiCycleFairRotation(t *testing.T) {
+	t.Run("oversized-single-observation-never-breaches-768KiB", func(t *testing.T) {
+		a, _, _, _ := fixture(t)
+		a.desired.SupportsListeningPorts = true
+		hugeProcs := make([]protocol.ProcessObservation, 0, 5000)
+		for i := 0; i < 5000; i++ {
+			hugeProcs = append(hugeProcs, protocol.ProcessObservation{
+				ID:     fmt.Sprintf("proc-%05d", i),
+				Status: protocol.ProcessStatus{State: "running", Reason: strings.Repeat("x", 180)},
+			})
+		}
+		a.observations["sbx-0000-huge"] = protocol.Observation{
+			SandboxID:  "sbx-0000-huge",
+			Revision:   1,
+			Generation: 1,
+			Runtime:    protocol.RuntimeState{ID: "sbx-0000-huge", State: "running", Ready: true, BootID: "boot-1"},
+			Workload:   &protocol.WorkloadObservation{Processes: hugeProcs, CredentialSerial: "cred-1"},
+		}
+		a.observations["sbx-0001-normal"] = protocol.Observation{
+			SandboxID:  "sbx-0001-normal",
+			Revision:   1,
+			Generation: 1,
+			Runtime:    protocol.RuntimeState{ID: "sbx-0001-normal", State: "running", Ready: true, BootID: "boot-1"},
+		}
+		rep, _, _, _ := a.buildReportWithCursors(context.Background())
+		raw, err := json.Marshal(rep)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(raw) > maxAgentReportBytes {
+			t.Fatalf("oversized single observation breached hard cap: %d > %d", len(raw), maxAgentReportBytes)
+		}
+		if len(rep.Observations) == 0 {
+			t.Fatal("expected trimmed lifecycle observation to fit under hard cap")
+		}
+	})
+
+	t.Run("multi-cycle-sustained-backlog-no-tail-starvation", func(t *testing.T) {
+		a, _, _, _ := fixture(t)
+		a.desired.SupportsListeningPorts = true
+		// 240 sandboxes each ~6 KiB (~1.4 MiB total) so only ~120 fit per 768 KiB report.
+		// Re-queue EVERY sandbox before each cycle to simulate sustained high load.
+		const total = 240
+		procs := make([]protocol.ProcessObservation, 0, 24)
+		for i := 0; i < 24; i++ {
+			procs = append(procs, protocol.ProcessObservation{
+				ID:     fmt.Sprintf("p-%02d", i),
+				Status: protocol.ProcessStatus{State: "running", Reason: strings.Repeat("a", 180)},
+			})
+		}
+		seen := make(map[string]int, total)
+		for cycle := 0; cycle < 5; cycle++ {
+			for i := 0; i < total; i++ {
+				id := fmt.Sprintf("sbx-%04d", i)
+				a.observations[id] = protocol.Observation{
+					SandboxID:  id,
+					Revision:   int64(cycle + 1),
+					Generation: 1,
+					Runtime:    protocol.RuntimeState{ID: id, State: "running", Ready: true, BootID: "boot-1"},
+					Workload:   &protocol.WorkloadObservation{Processes: procs},
+				}
+			}
+			rep, sent, nextRes, nextObs := a.buildReportWithCursors(context.Background())
+			raw, err := json.Marshal(rep)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(raw) > maxAgentReportBytes {
+				t.Fatalf("cycle %d exceeded hard cap: %d > %d", cycle, len(raw), maxAgentReportBytes)
+			}
+			for id := range sent {
+				seen[id]++
+			}
+			a.resCursor = nextRes
+			a.obsCursor = nextObs
+		}
+		for i := 0; i < total; i++ {
+			id := fmt.Sprintf("sbx-%04d", i)
+			if seen[id] == 0 {
+				t.Fatalf("tail sandbox %s starved across 5 high-load cycles (delivered %d/%d)", id, len(seen), total)
+			}
+		}
+	})
+}
+
+func TestAgentEndToEndRealControlRevocationClosesActiveStreamUnder1s(t *testing.T) {
+	envknob.Setenv("IN_TS_TEST", "true")
+	netcheck.HookStartCaptivePortalDetection.SetForTest(func(context.Context, *netcheck.Client, *tailcfg.DERPMap, tailcfg.DERPRegionID, func(bool)) (<-chan struct{}, func()) {
+		return syncs.ClosedChan(), func() {}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// 1. Real devidp + real control.Server over mTLS HTTPS.
+	idpSrv := httptest.NewUnstartedServer(nil)
+	idp, err := devidp.New("http://"+idpSrv.Listener.Addr().String(), "sbx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idpSrv.Config.Handler = idp.Handler()
+	idpSrv.Start()
+	defer idpSrv.Close()
+
+	ctrlState := t.TempDir()
+	srv, err := control.New(control.Config{
+		StateDir: ctrlState,
+		Issuer:   idpSrv.URL,
+		ClientID: "sbx",
+		Project:  "poc",
+		Members:  map[string]string{"alice": "owner", "bob": "operator"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	httpSrv := httptest.NewUnstartedServer(srv.Handler())
+	httpSrv.TLS, err = srv.TLSConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpSrv.StartTLS()
+	defer httpSrv.Close()
+
+	_, _, serverCAPath, err := srv.TLSFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceToken := issueDevToken(t, idpSrv.URL, "alice")
+	bobToken := issueDevToken(t, idpSrv.URL, "bob")
+	aliceClient, err := client.New(client.Config{URL: httpSrv.URL, CAFile: serverCAPath, Token: aliceToken, Project: "poc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer aliceClient.Close()
+	bobClient, err := client.New(client.Config{URL: httpSrv.URL, CAFile: serverCAPath, Token: bobToken, Project: "poc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bobClient.Close()
+
+	// 2. Enroll real node via /v1/enrollments + /v1/nodes/enroll.
+	var enrResp struct {
+		Token string `json:"token"`
+	}
+	if err := aliceClient.Do(ctx, "POST", "/v1/enrollments", map[string]any{"project": "poc", "ttl_seconds": 300}, &enrResp, ""); err != nil {
+		t.Fatal(err)
+	}
+	_, nodePriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: "node-e2e"}}, nodePriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var enrolled protocol.EnrollmentResponse
+	if err := aliceClient.Do(ctx, "POST", "/v1/nodes/enroll", protocol.EnrollmentRequest{
+		Name: "node-e2e", Token: enrResp.Token,
+		CSR: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})),
+	}, &enrolled, ""); err != nil {
+		t.Fatal(err)
+	}
+	nodeDir := t.TempDir()
+	certPath := filepath.Join(nodeDir, "device.pem")
+	keyPath := filepath.Join(nodeDir, "device-key.pem")
+	if err := os.WriteFile(certPath, []byte(enrolled.Certificate), 0600); err != nil {
+		t.Fatal(err)
+	}
+	privDER, err := x509.MarshalPKCS8PrivateKey(nodePriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privDER}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	nodeClient, err := client.New(client.Config{
+		URL: httpSrv.URL, CAFile: serverCAPath, CertFile: certPath, KeyFile: keyPath,
+		NodeID: enrolled.Node.ID, Project: "poc",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nodeClient.Close()
+	grantPubBytes, err := base64.StdEncoding.DecodeString(enrolled.GrantPublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Start local in-process DERP relay + real transport.Server wired to agent callbacks.
+	relay, err := transport.NewLocalRelay(ctx, "127.0.0.1:0", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+
+	a, _, fg, _ := fixture(t)
+	a.cfg.Client = client.Config{NodeID: enrolled.Node.ID, Project: "poc"}
+	a.control = nodeClient
+	a.public = ed25519.PublicKey(grantPubBytes)
+	a.sshPool = nil
+	a.eventsWake = make(chan struct{}, 1)
+	a.eventsTimeoutMS = 5000
+	a.capabilities = []protocol.Capability{{Runtime: "mac-vz", Arch: "arm64", Available: true, NetworkIsolation: true}}
+	a.guest = func(protocol.GuestEndpoint) guestAPI {
+		return &barrierDialGuest{
+			fakeGuest: fg,
+			onDial: func(context.Context, int) (net.Conn, error) {
+				c1, c2 := net.Pipe()
+				go func() {
+					defer c2.Close()
+					_, _ = io.Copy(c2, c2)
+				}()
+				return c1, nil
+			},
+		}
+	}
+
+	tsrv, err := transport.NewServer(ctx, transport.Config{
+		NodeID:         enrolled.Node.ID,
+		KeyPath:        filepath.Join(t.TempDir(), "tailcat-key.json"),
+		Region:         relay.Region,
+		GrantPublicKey: a.public,
+		Lookup:         a.lookup,
+		Authorize:      a.authorize,
+		Dial:           a.dial,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tsrv.Close()
+	a.transport = tsrv
+	go func() { _ = tsrv.Run(ctx) }()
+
+	// Initial sync publishes transport Address + PeerKey + Capabilities and negotiates SupportsRevocationEvents.
+	if err := a.sync(ctx); err != nil {
+		t.Fatalf("initial agent sync failed: %v", err)
+	}
+	if !a.desired.SupportsRevocationEvents {
+		t.Fatal("real control server did not advertise SupportsRevocationEvents")
+	}
+
+	// 4. Create sandbox, mark it running+ready via real report, share with bob ("use").
+	var op protocol.Operation
+	if err := aliceClient.Do(ctx, "POST", "/v1/sandboxes", protocol.Sandbox{
+		Name: "e2e-pf-vm", NodeID: enrolled.Node.ID, Runtime: "mac-vz",
+		Environment: protocol.Environment{ID: "dev", Arch: "arm64", Image: "img", ImageSHA256: strings.Repeat("a", 64)},
+		Resources:   protocol.Resources{VCPU: 2, MemoryMiB: 2048, DiskGiB: 4},
+	}, &op, "e2e-create"); err != nil {
+		t.Fatal(err)
+	}
+	a.pending[op.ID] = protocol.OperationResult{
+		OperationID: op.ID, State: "succeeded",
+		Runtime: protocol.RuntimeState{ID: op.SandboxID, State: "running", Ready: true, BootID: "boot-e2e"},
+	}
+	a.local[op.SandboxID] = observed{
+		Revision: 1, Generation: 1,
+		State: protocol.RuntimeState{ID: op.SandboxID, State: "running", Ready: true, BootID: "boot-e2e"},
+	}
+	if err := a.sync(ctx); err != nil {
+		t.Fatalf("sandbox ready sync failed: %v", err)
+	}
+	if err := aliceClient.Do(ctx, "POST", "/v1/sandboxes/"+op.SandboxID+"/shares", protocol.SandboxShare{
+		Subject: "bob", Permission: "use",
+	}, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Issue real port-forward grant for bob and establish a live encrypted tailcat stream.
+	tc := transport.NewClient("")
+	defer tc.Close()
+	var connResp protocol.Connection
+	if err := bobClient.Do(ctx, "POST", "/v1/connections", protocol.ConnectionRequest{
+		SandboxID: op.SandboxID, Action: "port-forward", TargetPort: 3000, SourcePeerKey: tc.PeerKey(),
+	}, &connResp, ""); err != nil {
+		t.Fatal(err)
+	}
+	tc.SetAddress(connResp.Address)
+	pfConn, err := tc.PortForward(ctx, connResp.Grant)
+	if err != nil {
+		t.Fatalf("real tailcat PortForward failed: %v", err)
+	}
+	defer pfConn.Close()
+	if _, err := pfConn.Write([]byte("live")); err != nil {
+		t.Fatal(err)
+	}
+	echoBuf := make([]byte, 4)
+	if _, err := io.ReadFull(pfConn, echoBuf); err != nil || string(echoBuf) != "live" {
+		t.Fatalf("active stream echo failed: %q %v", echoBuf, err)
+	}
+
+	// 6. Start real watchRevocationEvents (NO periodic sync polling running!), wait briefly
+	// for it to enter long-poll, then revoke bob's share on the real control plane and
+	// measure actual active stream closure time: MUST be strictly < 1s!
+	watchCtx, watchCancel := context.WithCancel(ctx)
+	defer watchCancel()
+	syncNow := make(chan struct{}, 4)
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		a.watchRevocationEvents(watchCtx, syncNow)
+	}()
+	time.Sleep(80 * time.Millisecond)
+
+	streamClosed := make(chan time.Duration, 1)
+	revokeStart := time.Now()
+	go func() {
+		var b [1]byte
+		_, _ = pfConn.Read(b[:])
+		streamClosed <- time.Since(revokeStart)
+	}()
+
+	if err := aliceClient.Do(ctx, "POST", "/v1/sandboxes/"+op.SandboxID+"/shares/revoke", map[string]string{"subject": "bob"}, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case dur := <-streamClosed:
+		if dur >= time.Second {
+			t.Fatalf("active port-forward stream took %v to close after real control revocation (want <1s)", dur)
+		}
+		t.Logf("E2E real control -> event push -> agent -> active tailcat stream closed in %v", dur)
+	case <-time.After(2 * time.Second):
+		t.Fatal("active port-forward stream did not close after real control plane revocation")
+	}
+
+	watchCancel()
+	<-watchDone
+}
+
+func TestAgentWatchRevocationEventsCursorResetAndTimeoutCommit(t *testing.T) {
+	a, _, _, _ := fixture(t)
+	a.desired.SupportsRevocationEvents = true
+	a.eventsWake = make(chan struct{}, 1)
+	a.eventsTimeoutMS = 100
+
+	var calls atomic.Int32
+	var seenAfter []string
+	var mu sync.Mutex
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenAfter = append(seenAfter, r.URL.Query().Get("after"))
+		mu.Unlock()
+		n := calls.Add(1)
+		switch n {
+		case 1:
+			// Initial delivery advances agent cursor to seq=5.
+			_ = json.NewEncoder(w).Encode(protocol.NodeEvents{Seq: 5, RevokedGrants: []string{"grant-init"}})
+		case 2:
+			// Empty timeout returns client's own cursor seq=5 (must NOT advance cursor).
+			_ = json.NewEncoder(w).Encode(protocol.NodeEvents{Seq: 5})
+		case 3:
+			// Control plane restarted -> server seq=1 < agent cursor 5!
+			// Agent must reset cursor to 1 and wake syncNow.
+			_ = json.NewEncoder(w).Encode(protocol.NodeEvents{Seq: 1})
+		case 4:
+			// Next poll must send after=1 (proving cursor reset from 5 -> 1).
+			_ = json.NewEncoder(w).Encode(protocol.NodeEvents{Seq: 2, RevokedGrants: []string{"grant-after-restart"}})
+		default:
+			<-r.Context().Done()
+		}
+	}))
+	defer srv.Close()
+
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctrl, err := client.New(client.Config{URL: srv.URL, CAFile: ca, Token: "test-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrl.Close()
+	a.control = ctrl
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	syncNow := make(chan struct{}, 8)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.watchRevocationEvents(ctx, syncNow)
+	}()
+
+	// Wait until call #4 completes and grant-after-restart is applied.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		a.mu.RLock()
+		has := false
+		for _, id := range a.desired.RevokedGrants {
+			if id == "grant-after-restart" {
+				has = true
+				break
+			}
+		}
+		a.mu.RUnlock()
+		if has {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	mu.Lock()
+	gotAfter := append([]string(nil), seenAfter...)
+	mu.Unlock()
+	if len(gotAfter) < 4 || gotAfter[0] != "0" || gotAfter[1] != "5" || gotAfter[2] != "5" || gotAfter[3] != "1" {
+		t.Fatalf("unexpected after cursor sequence across timeout and control restart: %v", gotAfter)
+	}
+	// At least 3 syncNow signals: initial revoke, restart reset (5->1), and post-restart revoke.
+	if len(syncNow) < 3 {
+		t.Fatalf("expected >=3 syncNow wakes (revoke + restart reset + post-restart revoke), got %d", len(syncNow))
 	}
 }
