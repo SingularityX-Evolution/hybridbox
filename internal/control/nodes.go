@@ -348,6 +348,29 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 			}
 		}
 		appliedResults := map[string]bool{}
+		var quotaBatch reportQuotaBatch
+		if batcher, ok := s.tenant.(reportQuotaBatcher); ok {
+			quotaBatch = batcher.BeginReportQuota(s.projectOf(n.Project))
+		}
+		var pendingStartupLoaded bool
+		pendingStartup := map[string]int64{}
+		activeStartupRevision := func(sandboxID string) (int64, error) {
+			if !pendingStartupLoaded {
+				ops, err := list[queuedOperation](tx, "operation")
+				if err != nil {
+					return 0, err
+				}
+				for _, op := range ops {
+					if op.NodeID == n.ID && !op.Deferred && (op.State == "pending" || op.State == "running") && (op.Action == "create" || op.Action == "start") {
+						if op.ExpectedRevision > pendingStartup[op.SandboxID] {
+							pendingStartup[op.SandboxID] = op.ExpectedRevision
+						}
+					}
+				}
+				pendingStartupLoaded = true
+			}
+			return pendingStartup[sandboxID], nil
+		}
 		if a.node.PeerKey != "" && a.node.PeerKey != n.PeerKey {
 			grants, e := list[protocol.Grant](tx, "grant")
 			if e != nil {
@@ -459,8 +482,16 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 				if err := s.closeRun(tx, b, "failed", b.UpdatedAt); err != nil {
 					return err
 				}
-			} else if err := s.recordRuntime(tx, b, res.State == "succeeded", b.UpdatedAt); err != nil {
-				return err
+				if quotaBatch != nil {
+					quotaBatch.MarkReleased(b.ID)
+				}
+			} else {
+				keepPendingQuota := (op.Action == "create" || op.Action == "start") &&
+					(res.State == "running" || res.State == "unknown") &&
+					b.Desired == "running" && (b.Observed == "absent" || b.Observed == "stopped")
+				if err := s.recordRuntimeWithQuota(tx, b, res.State == "succeeded", b.UpdatedAt, quotaBatch, keepPendingQuota); err != nil {
+					return err
+				}
 			}
 			if e = put(tx, "operation", op.ID, op); e != nil {
 				return e
@@ -490,6 +521,13 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 				return fail(400, "invalid_request", "invalid runtime observation")
 			}
 			if b.Observed == "deleted" {
+				continue
+			}
+			// Once stop/delete has been confirmed at this revision, a late
+			// running observation for the same revision must not regress state
+			// or resurrect a released quota reservation.
+			if (b.Desired == "stopped" && b.Observed == "stopped" && obs.Runtime.State == "running") ||
+				(b.Desired == "deleted" && b.Observed == "absent" && obs.Runtime.State == "running") {
 				continue
 			}
 			if obs.Runtime.Ready && b.FromSnapshotID != "" {
@@ -556,7 +594,15 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 				b.Readiness = "notready"
 			}
 			b.UpdatedAt = s.now()
-			if err := s.recordRuntime(tx, b, !wasReady, b.UpdatedAt); err != nil {
+			keepPendingQuota := false
+			if b.Desired == "running" && (b.Observed == "absent" || b.Observed == "stopped") {
+				rev, err := activeStartupRevision(b.ID)
+				if err != nil {
+					return err
+				}
+				keepPendingQuota = rev == b.Revision
+			}
+			if err := s.recordRuntimeWithQuota(tx, b, !wasReady, b.UpdatedAt, quotaBatch, keepPendingQuota); err != nil {
 				return err
 			}
 			if e = put(tx, "sandbox", b.ID, b); e != nil {

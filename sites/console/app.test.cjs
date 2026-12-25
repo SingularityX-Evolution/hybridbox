@@ -45,7 +45,7 @@ function load(overrides = {}) {
   vm.runInContext(fs.readFileSync(__dirname + '/i18n.js', 'utf8'), context);
   vm.runInContext(fs.readFileSync(__dirname + '/work.js', 'utf8'), context);
   vm.runInContext(source + '\nglobalThis.testing={openCreate,openNodePair,retryNodePair,nodePair,nodePairCommand,activeNodePairCommand,parseSupportedTargets,selectNodePlatform,sessionPlatformLabel,nodeDisplayState,nodeOnline,nodeRuntimeReady,nodeAccessReady,usableNode,setNodePairSession,renderNodePair,renderNodePending,approveNodePair,cancelNodePair,closeNodePair,pollNodePair,app,sendInput,connectTerminal,disposeTerminal,stopTerminal,encodeBytes,decodeBytes,bytes,canWrite,isOwner,canManageLimits,quotaLabel,renderMetrics,renderAdminControls,openLimits,saveLimits,showSSO,safeAvatarURL,formatIdentityName,discoverLogin,clearPrivateState,renderSandboxes,filteredSandboxes,routeFromSearch,loginLocation,redirectToLogin,refresh,clampTerminalRatio,setTerminalRatio,setTerminalOpen,fitTerminal,resizeTerminalByKey,closeFilePreview,filteredFileEntries,parentDirectory,renderFiles,renderDetail,browse,changeTab,node:document.getElementById,setAPI:fn=>{api=fn;}};', context);
-  vm.runInContext('Object.assign(testing, {renderNodes:(...args)=>renderNodes(...args),renderOperations:(...args)=>renderOperations(...args),checkMounts:(...args)=>checkMounts(...args),openShares:(...args)=>openShares(...args),closeShares:(...args)=>closeShares(...args),saveShare:(...args)=>saveShare(...args),revokeShare:(...args)=>revokeShare(...args),canAccess:(...args)=>canAccess(...args),lifecycle:(...args)=>lifecycle(...args),applySession:(...args)=>applySession(...args),switchWorkspace:(...args)=>switchWorkspace(...args),setWorkspaceMenuOpen:(...args)=>setWorkspaceMenuOpen(...args),openTeamDialog:(...args)=>openTeamDialog(...args),submitTeamCreate:(...args)=>submitTeamCreate(...args),slugifyWorkspaceName:(...args)=>slugifyWorkspaceName(...args),validWorkspaceSlug:(...args)=>validWorkspaceSlug(...args),changeView:(...args)=>changeView(...args),loadMembersView:(...args)=>loadMembersView(...args),loadMembersList:(...args)=>loadMembersList(...args),loadInvitesList:(...args)=>loadInvitesList(...args),updateMemberRole:(...args)=>updateMemberRole(...args),removeMember:(...args)=>removeMember(...args),createInvite:(...args)=>createInvite(...args),revokeInvite:(...args)=>revokeInvite(...args),clearLatestInvite:(...args)=>clearLatestInvite(...args),inviteFromSearch:(...args)=>inviteFromSearch(...args),hasInviteSearchParam:(...args)=>hasInviteSearchParam(...args),openInviteAccept:(...args)=>openInviteAccept(...args),acceptInvite:(...args)=>acceptInvite(...args),dismissInviteAccept:(...args)=>dismissInviteAccept(...args),refreshWorkspaceTelemetry:(...args)=>refreshWorkspaceTelemetry(...args),extractQuotaRows:(...args)=>extractQuotaRows(...args),extractMeteringSummary:(...args)=>extractMeteringSummary(...args),reconcileSessionFromServer:(...args)=>reconcileSessionFromServer(...args),isProjectScopedAPI:(...args)=>isProjectScopedAPI(...args),api:(...args)=>api(...args),clampListWidth:(...args)=>clampListWidth(...args),setListWidth:(...args)=>setListWidth(...args),setListCollapsed:(...args)=>setListCollapsed(...args),toggleListCollapsed:(...args)=>toggleListCollapsed(...args),resizeListByKey:(...args)=>resizeListByKey(...args),initListLayout:(...args)=>initListLayout(...args),cancelFileRequest:(...args)=>cancelFileRequest(...args),observedProjectQuotaFloor:(...args)=>observedProjectQuotaFloor(...args),renderControlPlaneQuotas:(...args)=>renderControlPlaneQuotas(...args),renderMembersTelemetry:(...args)=>renderMembersTelemetry(...args),select:(...args)=>select(...args),membersState,invitesState,pendingInvite});', context);
+  vm.runInContext('Object.assign(testing, {renderNodes:(...args)=>renderNodes(...args),renderOperations:(...args)=>renderOperations(...args),checkMounts:(...args)=>checkMounts(...args),openShares:(...args)=>openShares(...args),closeShares:(...args)=>closeShares(...args),saveShare:(...args)=>saveShare(...args),revokeShare:(...args)=>revokeShare(...args),canAccess:(...args)=>canAccess(...args),lifecycle:(...args)=>lifecycle(...args),applySession:(...args)=>applySession(...args),switchWorkspace:(...args)=>switchWorkspace(...args),setWorkspaceMenuOpen:(...args)=>setWorkspaceMenuOpen(...args),openTeamDialog:(...args)=>openTeamDialog(...args),submitTeamCreate:(...args)=>submitTeamCreate(...args),slugifyWorkspaceName:(...args)=>slugifyWorkspaceName(...args),validWorkspaceSlug:(...args)=>validWorkspaceSlug(...args),changeView:(...args)=>changeView(...args),loadMembersView:(...args)=>loadMembersView(...args),loadMembersList:(...args)=>loadMembersList(...args),loadInvitesList:(...args)=>loadInvitesList(...args),updateMemberRole:(...args)=>updateMemberRole(...args),removeMember:(...args)=>removeMember(...args),createInvite:(...args)=>createInvite(...args),revokeInvite:(...args)=>revokeInvite(...args),clearLatestInvite:(...args)=>clearLatestInvite(...args),inviteFromSearch:(...args)=>inviteFromSearch(...args),hasInviteSearchParam:(...args)=>hasInviteSearchParam(...args),openInviteAccept:(...args)=>openInviteAccept(...args),acceptInvite:(...args)=>acceptInvite(...args),dismissInviteAccept:(...args)=>dismissInviteAccept(...args),refreshWorkspaceTelemetry:(...args)=>refreshWorkspaceTelemetry(...args),extractQuotaRows:(...args)=>extractQuotaRows(...args),extractMeteringSummary:(...args)=>extractMeteringSummary(...args),reconcileSessionFromServer:(...args)=>reconcileSessionFromServer(...args),isProjectScopedAPI:(...args)=>isProjectScopedAPI(...args),api:(...args)=>api(...args),clampListWidth:(...args)=>clampListWidth(...args),applyListWidth:(...args)=>applyListWidth(...args),setListWidth:(...args)=>setListWidth(...args),setListCollapsed:(...args)=>setListCollapsed(...args),toggleListCollapsed:(...args)=>toggleListCollapsed(...args),resizeListByKey:(...args)=>resizeListByKey(...args),initListLayout:(...args)=>initListLayout(...args),cancelFileRequest:(...args)=>cancelFileRequest(...args),observedProjectQuotaFloor:(...args)=>observedProjectQuotaFloor(...args),reconcileQuotaDimension:(...args)=>reconcileQuotaDimension(...args),renderControlPlaneQuotas:(...args)=>renderControlPlaneQuotas(...args),renderMembersTelemetry:(...args)=>renderMembersTelemetry(...args),renderInvites:(...args)=>renderInvites(...args),terminalScreenReaderEnabled:(...args)=>terminalScreenReaderEnabled(...args),setTerminalScreenReader:(...args)=>setTerminalScreenReader(...args),setupTerminal:(...args)=>setupTerminal(...args),select:(...args)=>select(...args),membersState,invitesState,pendingInvite});', context);
   return Object.assign(context.testing, {document, stored});
 }
 function terminal() { return {id: 'test-session', closed: false, ready: true, pendingBytes: 0, sending: Promise.resolve(), abort: new AbortController(), term: {options: {}}, observer: {disconnect() {}}}; }
@@ -3114,13 +3114,230 @@ test('closing detail dialog aborts in-flight file request and unlocks immediate 
   });
   const first = ui.browse('/workspace');
   assert.equal(ui.app.busy.has('files:file-vm'), true);
+  ui.node('detail-dialog').close();
   ui.node('detail-dialog').events.get('close')();
   await first;
   assert.equal(aborted, true);
   assert.equal(ui.app.busy.has('files:file-vm'), false);
+  ui.node('detail-dialog').show();
   await ui.browse('/workspace/project');
   assert.equal(calls, 2);
   assert.equal(ui.app.files.get('file-vm').path, '/workspace/project');
+});
+
+test('initial file read aborts and unlocks when sandbox generation changes before cache exists', async () => {
+  const ui = fileUI();
+  assert.equal(ui.app.files.has('file-vm'), false);
+  let aborted = false;
+  let resolveLate;
+  ui.setAPI((path, body, options) => new Promise((resolve, reject) => {
+    resolveLate = () => resolve({root: '/workspace', path: '/workspace', entries: [{name: 'stale.txt', path: '/workspace/stale.txt', type: 'file', size: 1, modified: '2026-01-01T00:00:00Z'}]});
+    options?.signal?.addEventListener?.('abort', () => {
+      aborted = true;
+      const err = new Error('aborted'); err.aborted = true; reject(err);
+    });
+  }));
+  const pending = ui.browse('/workspace');
+  assert.equal(ui.app.busy.has('files:file-vm'), true);
+  assert.equal(ui.node('files-refresh').disabled, true);
+  // Generation bumps in /api/state while initial read is still hanging with no cache.
+  ui.app.data.sandboxes[0] = {...ui.app.data.sandboxes[0], generation: 2};
+  ui.renderDetail();
+  assert.equal(aborted, true);
+  assert.equal(ui.app.busy.has('files:file-vm'), false);
+  assert.equal(ui.node('files-refresh').disabled, false);
+  assert.match(ui.node('files-status').textContent, /实例状态或权限已变化/);
+  resolveLate();
+  await pending;
+  assert.equal(ui.app.files.has('file-vm'), false);
+  // A fresh read for generation 2 succeeds immediately.
+  ui.setAPI(() => Promise.resolve({...ui.record, entries: [{name: 'fresh.txt', path: '/workspace/fresh.txt', type: 'file', size: 5, modified: '2026-01-01T00:00:00Z'}]}));
+  await ui.browse('/workspace');
+  assert.equal(ui.app.files.get('file-vm').entries[0].name, 'fresh.txt');
+});
+
+test('queued detail-dialog close event after synchronous reopen does not cancel new sandbox file request', async () => {
+  const ui = fileUI();
+  const second = {...ui.app.data.sandboxes[0], id: 'file-vm-2', name: 'second-vm', boot_id: 'boot-2'};
+  ui.app.data.sandboxes.push(second);
+  const abortedPaths = [];
+  let finishSecond;
+  ui.setAPI((path, body, options) => new Promise((resolve, reject) => {
+    options?.signal?.addEventListener?.('abort', () => {
+      abortedPaths.push(path);
+      const err = new Error('aborted'); err.aborted = true; reject(err);
+    });
+    finishSecond = () => resolve({...ui.record, path: '/workspace'});
+  }));
+  // Simulate closing sandbox 1, synchronously selecting sandbox 2 (which reopens detail-dialog)
+  // and starting sandbox 2's file request before the browser dispatches the queued close event.
+  ui.node('detail-dialog').close();
+  ui.select('file-vm-2');
+  assert.equal(ui.node('detail-dialog').open, true);
+  const req2 = ui.browse('/workspace');
+  ui.node('detail-dialog').events.get('close')();
+  assert.deepEqual(abortedPaths, []);
+  assert.equal(ui.app.busy.has('files:file-vm-2'), true);
+  finishSecond();
+  await req2;
+  assert.equal(ui.app.files.get('file-vm-2')?.path, '/workspace');
+});
+
+test('observed quota floor excludes revoked sandboxes and never double-counts reserved plus active', () => {
+  const ui = load();
+  ui.app.authorized = true; ui.app.connected = true; ui.app.authMode = 'sso';
+  ui.app.user = {subject: 'u-aaron', role: 'owner', project: 'hybridbox'};
+  ui.app.data = {
+    project: 'hybridbox',
+    nodes: [
+      {id: 'node-1', name: 'mac-studio', online: true, revoked: false},
+      {id: 'node-rev', name: 'revoked-host', online: false, revoked: true},
+    ],
+    sandboxes: [
+      {id: 'sbx-live', name: 'live', node_id: 'node-1', observed: 'running', desired: 'running', readiness: 'ready', access_revoked: false, resources: {vcpu: 2, memory_mib: 2048, disk_gib: 8}},
+      {id: 'sbx-rev', name: 'revoked', node_id: 'node-1', observed: 'running', desired: 'running', readiness: 'ready', access_revoked: true, resources: {vcpu: 4, memory_mib: 4096, disk_gib: 16}},
+      {id: 'sbx-revnode', name: 'on-rev-node', node_id: 'node-rev', observed: 'running', desired: 'running', readiness: 'ready', access_revoked: false, resources: {vcpu: 4, memory_mib: 4096, disk_gib: 16}},
+      {id: 'sbx-stopping', name: 'stopping', node_id: 'node-1', observed: 'running', desired: 'stopped', readiness: 'notready', access_revoked: false, resources: {vcpu: 2, memory_mib: 2048, disk_gib: 8}},
+    ],
+    operations: [], storage: [], limits: {max_vms: 4, can_manage: true},
+  };
+  const floor = ui.observedProjectQuotaFloor();
+  assert.deepEqual({...floor}, {active_sandboxes: 1, active_vcpu: 2, active_memory_mib: 2048, committed_disk_gib: 8});
+
+  // Stale quota snapshot still shows the newly-started sandbox in reserved (active=0, reserved=1).
+  // Reconciling with floor must transfer from reserved to active so used stays 1, not 2.
+  ui.app.quotasStatus = 'loaded';
+  ui.app.quotas = {
+    project: {
+      project_id: 'hybridbox',
+      quota: {max_active_sandboxes: 2, max_active_vcpu: 4, max_active_memory_mib: 4096, max_disk_gib: 32},
+      usage: {active_sandboxes: 0, reserved_sandboxes: 1, active_vcpu: 0, reserved_vcpu: 2, active_memory_mib: 0, reserved_memory_mib: 2048, committed_disk_gib: 8},
+    },
+  };
+  const rows = ui.extractQuotaRows(ui.app.quotas.project, floor);
+  assert.equal(rows[0].active, 1);
+  assert.equal(rows[0].reserved, 0);
+  assert.equal(rows[0].used, 1);
+  assert.equal(rows[1].active, 2);
+  assert.equal(rows[1].reserved, 0);
+  assert.equal(rows[1].used, 2);
+  ui.renderMetrics();
+  assert.equal(ui.node('metric-running').textContent, '1');
+  assert.equal(ui.node('metric-cpu').textContent, '2 / 4 vCPU');
+  assert.doesNotMatch(ui.node('metric-limit').textContent, /预留/);
+});
+
+test('expanding list after narrowing viewport while collapsed re-clamps width and restores preferred width on widen', () => {
+  const ui = load();
+  let viewportWidth = 1200;
+  ui.node('main-content').getBoundingClientRect = () => ({left: 0, top: 0, width: viewportWidth, height: 800});
+  ui.initListLayout();
+  ui.setListWidth(440, true);
+  assert.equal(ui.app.listWidth, 440);
+  assert.equal(ui.app.preferredListWidth, 440);
+
+  ui.setListCollapsed(true, {persist: true});
+  viewportWidth = 600; // listWidthMax() = floor(600 * 0.45) = 270
+  ui.setListCollapsed(false, {persist: true});
+  assert.equal(ui.app.listWidth, 270);
+  assert.equal(ui.app.preferredListWidth, 440);
+  assert.equal(ui.node('main-content').style.getPropertyValue('--list-width'), '270px');
+  assert.equal(ui.node('list-resizer').getAttribute('aria-valuemax'), '270');
+  assert.equal(ui.node('list-resizer').getAttribute('aria-valuenow'), '270');
+
+  viewportWidth = 1200;
+  ui.applyListWidth();
+  assert.equal(ui.app.listWidth, 440);
+  assert.equal(ui.node('main-content').style.getPropertyValue('--list-width'), '440px');
+});
+
+test('identical telemetry polls preserve quota and metering DOM node references without redundant rebuilds', async () => {
+  const ui = load();
+  ui.app.authorized = true; ui.app.connected = true; ui.app.authMode = 'sso';
+  ui.app.hasWorkspacesFeature = true; ui.app.telemetryEnabled = true;
+  ui.app.user = {subject: 'u-1', role: 'owner', project: 'proj-1'};
+  ui.app.data = {project: 'proj-1', nodes: [], sandboxes: [], operations: [], storage: [], limits: {max_vms: 2, can_manage: true}};
+  const quotasPayload = {
+    project: {project_id: 'proj-1', quota: {max_active_sandboxes: 4, max_active_vcpu: 8}, usage: {active_sandboxes: 1, active_vcpu: 2}},
+    user: {project_id: 'proj-1', quota: {max_active_vcpu: 8}, usage: {active_vcpu: 2}},
+  };
+  const meteringPayload = {scope: 'project', scope_id: 'proj-1', totals: {vcpu_hours: 1.5, memory_gib_hours: 2.0, relay_bytes: 1024}};
+  ui.setAPI(path => {
+    if (path === '/api/workspaces/quotas') return Promise.resolve(JSON.parse(JSON.stringify(quotasPayload)));
+    if (path === '/api/workspaces/metering') return Promise.resolve(JSON.parse(JSON.stringify(meteringPayload)));
+    return Promise.resolve({});
+  });
+  await ui.refreshWorkspaceTelemetry();
+  const cpFirstQuota = ui.node('limits-cp-grid').children[0];
+  const cpFirstMetering = ui.node('limits-cp-metering').children[0];
+  const memFirstQuota = ui.node('members-quotas-body').children[0];
+  const memFirstMetering = ui.node('members-metering-body').children[0];
+  assert.ok(cpFirstQuota && cpFirstMetering && memFirstQuota && memFirstMetering);
+
+  // Advance timestamps and poll again with identical payloads.
+  await new Promise(resolve => setTimeout(resolve, 5));
+  await ui.refreshWorkspaceTelemetry();
+  assert.equal(ui.node('limits-cp-grid').children[0], cpFirstQuota);
+  assert.equal(ui.node('limits-cp-metering').children[0], cpFirstMetering);
+  assert.equal(ui.node('members-quotas-body').children[0], memFirstQuota);
+  assert.equal(ui.node('members-metering-body').children[0], memFirstMetering);
+});
+
+test('renderInvites updates creator display name when member profile changes without member count changing', () => {
+  const ui = load();
+  ui.app.authorized = true; ui.app.connected = true; ui.app.authMode = 'sso';
+  ui.app.hasWorkspacesFeature = true;
+  ui.app.user = {subject: 'u-owner', role: 'owner', project: 'proj-1'};
+  ui.membersState.loaded = true;
+  ui.membersState.items = [{subject: 'u-owner', role: 'owner', name: 'Alice Old'}];
+  ui.invitesState.loaded = true;
+  ui.invitesState.items = [{invite_id: 'inv-1', project_id: 'proj-1', role: 'operator', uses: 0, max_uses: 5, created_by: 'u-owner', expires_at: '2026-12-31T00:00:00Z'}];
+  ui.renderInvites();
+  assert.equal(ui.node('invite-rows').children[0].children[3].textContent, 'Alice Old');
+
+  // Same member count (1), only display name changed.
+  ui.membersState.items = [{subject: 'u-owner', role: 'owner', name: 'Alice Renamed'}];
+  ui.renderInvites();
+  assert.equal(ui.node('invite-rows').children[0].children[3].textContent, 'Alice Renamed');
+});
+
+test('terminal screen reader mode defaults off, persists toggle, and updates live and reopened terminals', () => {
+  const createdOpts = [];
+  class FakeTerminal {
+    constructor(opts) { createdOpts.push(opts); this.options = {...opts}; this.cols = 80; this.rows = 24; }
+    loadAddon() {}
+    open() {}
+    onData() {}
+    onBinary() {}
+    onResize() {}
+    resize() {}
+    dispose() {}
+    attachCustomKeyEventHandler() {}
+  }
+  const fitAddon = {FitAddon: class { fit() {} }};
+  const ui = load({
+    Terminal: FakeTerminal,
+    FitAddon: fitAddon,
+    window: {addEventListener() {}, matchMedia: () => ({matches: false}), FitAddon: fitAddon},
+    ResizeObserver: class { observe() {} disconnect() {} },
+  });
+  ui.app.authorized = true; ui.app.connected = true; ui.app.selected = 'vm-1';
+  ui.app.data = {nodes: [{id: 'n1', online: true}], sandboxes: [{id: 'vm-1', node_id: 'n1', generation: 1, boot_id: 'b1'}]};
+  assert.equal(ui.terminalScreenReaderEnabled(), false);
+  const term = ui.setupTerminal();
+  assert.equal(createdOpts[0].screenReaderMode, false);
+
+  assert.equal(ui.setTerminalScreenReader(true), true);
+  assert.equal(ui.stored.get('hbx.termA11y'), 'on');
+  assert.equal(term.term.options.screenReaderMode, true);
+
+  ui.disposeTerminal();
+  ui.setupTerminal();
+  assert.equal(createdOpts[1].screenReaderMode, true);
+
+  assert.equal(ui.setTerminalScreenReader(false), false);
+  assert.equal(ui.stored.get('hbx.termA11y'), 'off');
+  assert.equal(ui.app.terminal.term.options.screenReaderMode, false);
 });
 
 test('running quota floor reconciles stale zero quota usage against live running sandboxes', () => {

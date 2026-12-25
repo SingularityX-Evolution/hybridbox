@@ -261,6 +261,8 @@ const hbxWords = {
   'terminal.stateChanged': ['实例状态或权限已变化，终端已断开。请核对上一条命令的结果。', 'The sandbox or your access has changed, so the terminal was disconnected. Check the result of your last command.'],
   'terminal.accessRevoked': ['你不再能访问这台实例，终端已断开。', 'You no longer have access to this sandbox. The terminal was disconnected.'],
   'terminal.consoleLost': ['与控制台的连接中断，结果可能未知，不会自动重连。', 'The console lost its connection. Results may be unknown, and it will not reconnect by itself.'],
+  'terminal.srEnabled': ['已开启终端无障碍读屏。', 'Terminal screen reader mode enabled.'],
+  'terminal.srDisabled': ['已关闭终端无障碍读屏。', 'Terminal screen reader mode disabled.'],
 
   // files
   'files.place': ['文件位置', 'Location'],
@@ -882,6 +884,8 @@ const hbxWords = {
   'palette.keys': ['键盘快捷键', 'Keyboard shortcuts'],
   'palette.collapseList': ['收起列表', 'Collapse list'],
   'palette.expandList': ['展开列表', 'Expand list'],
+  'palette.enableScreenReader': ['开启终端无障碍读屏', 'Enable terminal screen reader'],
+  'palette.disableScreenReader': ['关闭终端无障碍读屏', 'Disable terminal screen reader'],
   'palette.logout': ['退出登录', 'Sign out'],
   'keys.title': ['键盘快捷键', 'Keyboard shortcuts'],
   'keys.move': ['在列表中移动', 'Move through the list'],

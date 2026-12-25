@@ -330,3 +330,84 @@ class RemoteNodeConsoleTest(ServiceFixture):
         self.remote['owner'] = 'bob'
         remote = next(n for n in self.app.snapshot()['nodes'] if n['id'] == 'node-remote')
         self.assertIsNone(remote['creation'])
+
+    def test_legacy_linux_node_keeps_local_approval_even_when_status_environments_nonempty(self):
+        linux_recipe = {
+            'id': 'approved-linux', 'arch': 'amd64',
+            'image': '/var/lib/hybridbox/images/rootfs.ext4', 'image_sha256': '11' * 32,
+            'kernel': '/var/lib/hybridbox/images/vmlinux', 'kernel_sha256': '22' * 32,
+            'helper_path': '/opt/hybridbox/current/sbx-guest-helper',
+        }
+        console.save(self.state / 'node-environments.json', {
+            'node-linux-legacy': {
+                'project': 'enterprise', 'owner': 'admin',
+                'runtime': 'linux-firecracker', 'environment': linux_recipe,
+            },
+        })
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        linux_node = {
+            'id': 'node-linux-legacy', 'name': 'linux-legacy',
+            'project': 'enterprise', 'owner': 'admin',
+            'last_seen': now, 'access_verified_at': '0001-01-01T00:00:00Z',
+            'capabilities': [{'runtime': 'linux-firecracker', 'arch': 'amd64',
+                              'available': True, 'network_isolation': True}],
+            'status': {
+                'phase': 'ready',
+                'environments': [{
+                    'id': 'advertised-https', 'arch': 'amd64',
+                    'image': 'https://images.example/rootfs.ext4', 'image_sha256': 'aa' * 32,
+                    'kernel': 'https://images.example/vmlinux', 'kernel_sha256': 'bb' * 32,
+                }],
+            },
+        }
+        self.lab.nodes.append(linux_node)
+        snapshot = self.app.snapshot()
+        listed = next(n for n in snapshot['nodes'] if n['id'] == 'node-linux-legacy')
+        self.assertEqual(listed['creation'], {
+            'runtime': 'linux-firecracker', 'arch': 'amd64', 'environment_id': 'approved-linux',
+        })
+        result = self.app.create({'name': 'linux-vm', 'node_id': 'node-linux-legacy', 'request_id': 'linux-legacy-123'})
+        self.assertEqual(result['sandbox_id'], 'sbx-new')
+        command = self.calls('create')[0]
+        env_path = Path(command[command.index('--environment') + 1])
+        self.assertEqual(json.loads(env_path.read_text()), linux_recipe)
+
+    def test_legacy_linux_node_with_scrubbed_status_environments_keeps_valid_creation_choice(self):
+        linux_recipe = {
+            'id': 'approved-linux-scrubbed', 'arch': 'amd64',
+            'image': '/var/lib/hybridbox/images/rootfs.ext4', 'image_sha256': '33' * 32,
+            'kernel': '/var/lib/hybridbox/images/vmlinux', 'kernel_sha256': '44' * 32,
+            'helper_path': '/opt/hybridbox/current/sbx-guest-helper',
+        }
+        console.save(self.state / 'node-environments.json', {
+            'node-linux-scrubbed': {
+                'project': 'enterprise', 'owner': 'admin',
+                'runtime': 'linux-firecracker', 'environment': linux_recipe,
+            },
+        })
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        linux_node = {
+            'id': 'node-linux-scrubbed', 'name': 'linux-scrubbed',
+            'project': 'enterprise', 'owner': 'admin',
+            'last_seen': now, 'access_verified_at': '0001-01-01T00:00:00Z',
+            'capabilities': [{'runtime': 'linux-firecracker', 'arch': 'amd64',
+                              'available': True, 'network_isolation': True}],
+            # Mirrors internal/control/onboarding.go publicNode() scrubbing local paths to "".
+            'status': {
+                'phase': 'preparing',
+                'environments': [{
+                    'id': 'local-scrubbed', 'arch': 'amd64',
+                    'image': '', 'image_sha256': 'aa' * 32,
+                    'kernel': '', 'kernel_sha256': 'bb' * 32,
+                }],
+            },
+        }
+        self.lab.nodes.append(linux_node)
+        listed = next(n for n in self.app.snapshot()['nodes'] if n['id'] == 'node-linux-scrubbed')
+        self.assertEqual(listed['creation'], {
+            'runtime': 'linux-firecracker', 'arch': 'amd64', 'environment_id': 'approved-linux-scrubbed',
+        })
+        self.app.create({'name': 'linux-vm-2', 'node_id': 'node-linux-scrubbed', 'request_id': 'linux-scrubbed-123'})
+        command = self.calls('create')[0]
+        env_path = Path(command[command.index('--environment') + 1])
+        self.assertEqual(json.loads(env_path.read_text()), linux_recipe)

@@ -49,7 +49,7 @@ const composed = {
   'work.step.': ['submitted', 'taken', 'started', 'ready', 'stopped', 'resized'], 'work.stepNow.': ['taken', 'started', 'ready', 'stopped', 'resized'],
   'work.stepState.': ['done', 'now', 'failed', 'check'],
   'work.event.': ['create', 'start', 'stop', 'resize'].flatMap(action => outcomes.map(outcome => action + '.' + outcome)),
-  'palette.': ['terminal', 'start', 'stop', 'files', 'resize', 'share', 'retry', 'open', 'openNamed', 'create', 'addComputer', 'quotas', 'invite', 'newTeam', 'refresh', 'collapseList', 'expandList', 'logout', 'go.sandboxes', 'go.nodes', 'go.operations', 'go.members', 'keys', 'language', 'theme'],
+  'palette.': ['terminal', 'start', 'stop', 'files', 'resize', 'share', 'retry', 'open', 'openNamed', 'create', 'addComputer', 'quotas', 'invite', 'newTeam', 'refresh', 'collapseList', 'expandList', 'enableScreenReader', 'disableScreenReader', 'logout', 'go.sandboxes', 'go.nodes', 'go.operations', 'go.members', 'keys', 'language', 'theme'],
   'palette.group.': ['open', 'do', 'go', 'computers', 'workspaces'],
   'keys.': ['move', 'open', 'back', 'filter', 'terminal', 'leave', 'create', 'sandboxes', 'computers', 'activity', 'team', 'undo', 'palette', 'help'],
 };

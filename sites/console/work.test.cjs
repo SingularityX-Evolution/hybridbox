@@ -214,3 +214,15 @@ test('command palette exposes collapse and expand list commands while a detail p
   ui.work.commands().find(item => item.id === 'expandList').run();
   assert.equal(ui.app.listCollapsed, false);
 });
+test('command palette toggles terminal screen reader mode and persists choice', () => {
+  const ui = ready(load(), {sandboxes: [box('web')]});
+  const ids = () => ui.work.commands().map(item => item.id);
+  assert.ok(ids().includes('enableScreenReader'));
+  assert.ok(!ids().includes('disableScreenReader'));
+  ui.work.commands().find(item => item.id === 'enableScreenReader').run();
+  assert.equal(ui.stored.get('hbx.termA11y'), 'on');
+  assert.ok(ids().includes('disableScreenReader'));
+  ui.work.commands().find(item => item.id === 'disableScreenReader').run();
+  assert.equal(ui.stored.get('hbx.termA11y'), 'off');
+  assert.ok(ids().includes('enableScreenReader'));
+});

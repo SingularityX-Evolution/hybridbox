@@ -212,13 +212,39 @@ type activeQuotaEnsurer interface {
 	EnsureActiveQuota(tx *storeTx, b protocol.Sandbox) error
 }
 
+type reportQuotaBatch interface {
+	EnsureActiveQuota(tx *storeTx, b protocol.Sandbox) error
+	MarkReleased(sandboxID string)
+}
+
+type reportQuotaBatcher interface {
+	BeginReportQuota(projectID string) reportQuotaBatch
+}
+
 func (s *Server) recordRuntime(tx *storeTx, b protocol.Sandbox, open bool, now time.Time) error {
+	return s.recordRuntimeWithQuota(tx, b, open, now, nil, false)
+}
+
+func (s *Server) recordRuntimeWithQuota(tx *storeTx, b protocol.Sandbox, open bool, now time.Time, batch reportQuotaBatch, keepPendingQuota bool) error {
 	switch b.Observed {
 	case "stopped", "deleted", "absent", "failed":
-		return s.closeRun(tx, b, b.Observed, now)
+		if keepPendingQuota {
+			return s.metering.OnSandboxWindowClose(tx, b, b.Observed, now)
+		}
+		if err := s.closeRun(tx, b, b.Observed, now); err != nil {
+			return err
+		}
+		if batch != nil {
+			batch.MarkReleased(b.ID)
+		}
+		return nil
 	case "running":
-		if !b.AccessRevoked {
-			if ensurer, ok := s.tenant.(activeQuotaEnsurer); ok {
+		if !b.AccessRevoked && b.Desired == "running" {
+			if batch != nil {
+				if err := batch.EnsureActiveQuota(tx, b); err != nil {
+					return err
+				}
+			} else if ensurer, ok := s.tenant.(activeQuotaEnsurer); ok {
 				if err := ensurer.EnsureActiveQuota(tx, b); err != nil {
 					return err
 				}
