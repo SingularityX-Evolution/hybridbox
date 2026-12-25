@@ -44,7 +44,7 @@ function load(overrides = {}) {
   const source = fs.readFileSync(__dirname + '/app.js', 'utf8').replace(/\nboot\(\);\s*$/, '\n');
   vm.runInContext(fs.readFileSync(__dirname + '/i18n.js', 'utf8'), context);
   vm.runInContext(fs.readFileSync(__dirname + '/work.js', 'utf8'), context);
-  vm.runInContext(source + '\nglobalThis.testing={openCreate,openNodePair,retryNodePair,nodePair,nodePairCommand,activeNodePairCommand,parseSupportedTargets,selectNodePlatform,sessionPlatformLabel,nodeDisplayState,nodeOnline,nodeRuntimeReady,nodeAccessReady,usableNode,setNodePairSession,renderNodePair,renderNodePending,approveNodePair,cancelNodePair,closeNodePair,pollNodePair,app,sendInput,connectTerminal,disposeTerminal,stopTerminal,encodeBytes,decodeBytes,bytes,canWrite,isOwner,canManageLimits,quotaLabel,renderMetrics,renderAdminControls,openLimits,saveLimits,showSSO,safeAvatarURL,formatIdentityName,discoverLogin,clearPrivateState,renderSandboxes,filteredSandboxes,routeFromSearch,loginLocation,redirectToLogin,refresh,clampTerminalRatio,setTerminalRatio,setTerminalOpen,fitTerminal,resizeTerminalByKey,closeFilePreview,filteredFileEntries,parentDirectory,renderFiles,renderDetail,browse,changeTab,node:document.getElementById,setAPI:fn=>{api=fn;}};', context);
+  vm.runInContext(source + '\nglobalThis.testing={openCreate,openNodePair,retryNodePair,nodePair,nodePairCommand,activeNodePairCommand,parseSupportedTargets,selectNodePlatform,sessionPlatformLabel,nodeDisplayState,nodeOnline,nodeRuntimeReady,nodeAccessReady,usableNode,setNodePairSession,renderNodePair,renderNodePending,approveNodePair,cancelNodePair,closeNodePair,pollNodePair,app,sendInput,connectTerminal,disposeTerminal,stopTerminal,encodeBytes,decodeBytes,bytes,canWrite,isOwner,canManageLimits,quotaLabel,renderMetrics,renderAdminControls,openLimits,saveLimits,showSSO,safeAvatarURL,formatIdentityName,discoverLogin,clearPrivateState,renderSandboxes,filteredSandboxes,routeFromSearch,applyInitialRoute,loginLocation,redirectToLogin,refresh,clampSidecarWidth,sidecarWidthMax,applySidecarWidth,setSidecarWidth,setSidecarCollapsed,toggleSidecarCollapsed,resizeSidecarByKey,initSidecarLayout,fitTerminal,closeFilePreview,filteredFileEntries,parentDirectory,renderFiles,renderDetail,browse,changeTab,node:document.getElementById,setAPI:fn=>{api=fn;}};', context);
   vm.runInContext('Object.assign(testing, {renderNodes:(...args)=>renderNodes(...args),renderOperations:(...args)=>renderOperations(...args),checkMounts:(...args)=>checkMounts(...args),openShares:(...args)=>openShares(...args),closeShares:(...args)=>closeShares(...args),saveShare:(...args)=>saveShare(...args),revokeShare:(...args)=>revokeShare(...args),canAccess:(...args)=>canAccess(...args),lifecycle:(...args)=>lifecycle(...args),applySession:(...args)=>applySession(...args),switchWorkspace:(...args)=>switchWorkspace(...args),setWorkspaceMenuOpen:(...args)=>setWorkspaceMenuOpen(...args),openTeamDialog:(...args)=>openTeamDialog(...args),submitTeamCreate:(...args)=>submitTeamCreate(...args),slugifyWorkspaceName:(...args)=>slugifyWorkspaceName(...args),validWorkspaceSlug:(...args)=>validWorkspaceSlug(...args),changeView:(...args)=>changeView(...args),loadMembersView:(...args)=>loadMembersView(...args),loadMembersList:(...args)=>loadMembersList(...args),loadInvitesList:(...args)=>loadInvitesList(...args),updateMemberRole:(...args)=>updateMemberRole(...args),removeMember:(...args)=>removeMember(...args),createInvite:(...args)=>createInvite(...args),revokeInvite:(...args)=>revokeInvite(...args),clearLatestInvite:(...args)=>clearLatestInvite(...args),inviteFromSearch:(...args)=>inviteFromSearch(...args),hasInviteSearchParam:(...args)=>hasInviteSearchParam(...args),openInviteAccept:(...args)=>openInviteAccept(...args),acceptInvite:(...args)=>acceptInvite(...args),dismissInviteAccept:(...args)=>dismissInviteAccept(...args),refreshWorkspaceTelemetry:(...args)=>refreshWorkspaceTelemetry(...args),extractQuotaRows:(...args)=>extractQuotaRows(...args),extractMeteringSummary:(...args)=>extractMeteringSummary(...args),reconcileSessionFromServer:(...args)=>reconcileSessionFromServer(...args),isProjectScopedAPI:(...args)=>isProjectScopedAPI(...args),api:(...args)=>api(...args),clampListWidth:(...args)=>clampListWidth(...args),applyListWidth:(...args)=>applyListWidth(...args),setListWidth:(...args)=>setListWidth(...args),setListCollapsed:(...args)=>setListCollapsed(...args),toggleListCollapsed:(...args)=>toggleListCollapsed(...args),resizeListByKey:(...args)=>resizeListByKey(...args),initListLayout:(...args)=>initListLayout(...args),cancelFileRequest:(...args)=>cancelFileRequest(...args),observedProjectQuotaFloor:(...args)=>observedProjectQuotaFloor(...args),reconcileProjectQuotaUsage:(...args)=>reconcileProjectQuotaUsage(...args),renderControlPlaneQuotas:(...args)=>renderControlPlaneQuotas(...args),renderMembersTelemetry:(...args)=>renderMembersTelemetry(...args),renderInvites:(...args)=>renderInvites(...args),terminalScreenReaderEnabled:(...args)=>terminalScreenReaderEnabled(...args),setTerminalScreenReader:(...args)=>setTerminalScreenReader(...args),setupTerminal:(...args)=>setupTerminal(...args),select:(...args)=>select(...args),membersState,invitesState,pendingInvite});', context);
   return Object.assign(context.testing, {document, stored});
 }
@@ -406,14 +406,15 @@ test('ending a session clears private files, VM data and terminal scrollback', (
   const ui = load(); let disposed = false; const t = terminal(); t.term.dispose = () => { disposed = true; };
   ui.app.terminal = t; ui.app.authorized = true; ui.app.csrf = 'secret'; ui.app.data = {sandboxes: [{id: 'private'}]};
   ui.app.files.set('private', {text: 'private'}); ui.app.mounts.set('private', {}); ui.node('preview-text').textContent = 'private';
-  ui.app.fileSelection = {sandbox: 'private', path: '/workspace/private.txt'}; ui.app.terminalOpen = true;
+  ui.app.fileSelection = {sandbox: 'private', path: '/workspace/private.txt'};
+  ui.node('terminal-host').hidden = false; ui.node('terminal-empty').hidden = true;
   ui.node('detail-technical').textContent = 'private-generation'; ui.node('preview-name').title = '/workspace/private.txt';
   ui.node('file-search').value = 'private';
   ui.clearPrivateState();
   assert.equal(ui.app.data, null); assert.equal(ui.app.files.size, 0); assert.equal(ui.app.mounts.size, 0);
   assert.equal(ui.app.terminal, null); assert.equal(disposed, true); assert.equal(ui.node('preview-text').textContent, '');
   assert.equal(ui.app.authorized, false); assert.equal(ui.app.csrf, ''); assert.equal(ui.app.authEpoch, 1);
-  assert.equal(ui.app.fileSelection, null); assert.equal(ui.app.terminalOpen, false);
+  assert.equal(ui.app.fileSelection, null); assert.equal(ui.node('terminal-host').hidden, true); assert.equal(ui.node('terminal-empty').hidden, false);
   assert.equal(ui.node('detail-technical').textContent, ''); assert.equal(ui.node('preview-name').title, '');
   assert.equal(ui.node('file-search').value, '');
 });
@@ -454,54 +455,64 @@ test('refresh failure preserves data but disables changes and reports staleness'
   assert.equal(ui.node('create-open').disabled, true); assert.equal(ui.node('refresh').disabled, false);
 });
 
-test('terminal width stays usable and rejects malformed saved preferences', () => {
+test('sidecar width stays usable and rejects malformed saved preferences', () => {
   const ui = load();
-  assert.equal(ui.clampTerminalRatio(-100), 30);
-  assert.equal(ui.clampTerminalRatio(100), 65);
-  assert.equal(ui.clampTerminalRatio(52), 52);
-  assert.equal(ui.clampTerminalRatio(NaN), 45);
-  assert.equal(ui.clampTerminalRatio(Infinity), 45);
-  ui.setTerminalRatio(100);
-  assert.equal(ui.app.terminalRatio, 65);
-  assert.equal(ui.node('workspace-resizer').getAttribute('aria-valuenow'), '65');
-  assert.match(ui.node('workspace-split').style.getPropertyValue('--terminal-width'), /^65%$/);
+  assert.equal(ui.clampSidecarWidth(-100), 260);
+  assert.equal(ui.clampSidecarWidth(900), 560);
+  assert.equal(ui.clampSidecarWidth(420), 420);
+  assert.equal(ui.clampSidecarWidth(NaN), 380);
+  assert.equal(ui.clampSidecarWidth(Infinity), 380);
+  assert.equal(ui.clampSidecarWidth(''), 380);
+  assert.equal(ui.clampSidecarWidth(null), 380);
+  ui.setSidecarWidth(900, true);
+  assert.equal(ui.app.sidecarWidth, 560);
+  assert.equal(ui.app.preferredSidecarWidth, 560);
+  assert.equal(ui.stored.get('hbx.sidecarWidth'), '560');
+  assert.equal(ui.node('sidecar-resizer').getAttribute('aria-valuenow'), '560');
+  assert.equal(ui.node('sidecar-resizer').getAttribute('aria-valuemax'), '560');
+  assert.match(ui.node('workspace-split').style.getPropertyValue('--sidecar-width'), /^560px$/);
 });
 
-test('folding preserves the live PTY and expanding refits the same terminal', async () => {
+test('collapsing and expanding sidecar preserves live PTY and refits the same terminal', async () => {
   const ui = load(); const t = terminal(); let fits = 0, disposed = 0; const calls = [];
   t.fit = {fit() { fits++; }}; t.term.focus = () => {}; t.term.dispose = () => { disposed++; };
-  ui.app.terminal = t; ui.app.terminalOpen = true; ui.setAPI(async path => calls.push(path));
-  ui.setTerminalOpen(false);
+  ui.app.terminal = t; ui.node('terminal-host').hidden = false; ui.setAPI(async path => calls.push(path));
+  ui.setSidecarCollapsed(true, {persist: true});
   assert.equal(ui.app.terminal, t); assert.equal(t.id, 'test-session'); assert.equal(t.closed, false);
   assert.equal(t.ready, true); assert.equal(t.abort.signal.aborted, false); assert.equal(disposed, 0);
-  assert.equal(ui.node('workspace-split').classList.contains('terminal-open'), false);
-  assert.equal(ui.node('terminal-toggle').getAttribute('aria-expanded'), 'false');
-  assert.equal(fits, 0);
-  ui.setTerminalOpen(true);
+  assert.equal(ui.node('workspace-split').classList.contains('sidecar-collapsed'), true);
+  assert.equal(ui.node('sidecar-toggle').getAttribute('aria-expanded'), 'false');
+  assert.equal(ui.stored.get('hbx.sidecarCollapsed'), '1');
+  assert.equal(fits, 1);
+  ui.setSidecarCollapsed(false, {persist: true});
   await new Promise(resolve => setTimeout(resolve, 0));
-  assert.equal(ui.app.terminal, t); assert.equal(t.closed, false); assert.ok(fits > 0);
-  assert.equal(ui.node('workspace-split').classList.contains('terminal-open'), true);
-  assert.equal(ui.node('terminal-toggle').getAttribute('aria-expanded'), 'true');
+  assert.equal(ui.app.terminal, t); assert.equal(t.closed, false); assert.equal(fits, 2);
+  assert.equal(ui.node('workspace-split').classList.contains('sidecar-collapsed'), false);
+  assert.equal(ui.node('sidecar-toggle').getAttribute('aria-expanded'), 'true');
+  assert.equal(ui.stored.get('hbx.sidecarCollapsed'), '0');
   assert.deepEqual(calls, []); assert.equal(disposed, 0);
 });
 
 test('hidden or zero-sized terminal never sends a meaningless fit', () => {
   const ui = load(); const t = terminal(); let fits = 0; t.fit = {fit() { fits++; }}; ui.app.terminal = t;
-  ui.app.terminalOpen = false; ui.fitTerminal(t); assert.equal(fits, 0);
-  ui.app.terminalOpen = true; ui.node('terminal-host').getBoundingClientRect = () => ({width: 0, height: 0});
+  ui.node('terminal-host').hidden = true; ui.fitTerminal(t); assert.equal(fits, 0);
+  ui.node('terminal-host').hidden = false; ui.node('terminal-host').getBoundingClientRect = () => ({width: 0, height: 0});
   ui.fitTerminal(t); assert.equal(fits, 0);
 });
 
-test('keyboard separator changes width within bounds without hijacking other keys', () => {
+test('sidecar keyboard separator changes width within bounds, toggles collapse and ignores other keys', () => {
   const ui = load(); let prevented = 0;
-  const press = key => ui.resizeTerminalByKey({key, preventDefault() { prevented++; }});
-  press('Home'); assert.equal(ui.app.terminalRatio, 30);
-  press('ArrowLeft'); assert.equal(ui.app.terminalRatio, 30);
-  press('End'); assert.equal(ui.app.terminalRatio, 65);
-  press('ArrowRight'); assert.equal(ui.app.terminalRatio, 65);
-  press('ArrowLeft'); assert.ok(ui.app.terminalRatio < 65);
-  const previous = ui.app.terminalRatio, handled = prevented;
-  press('Tab'); assert.equal(ui.app.terminalRatio, previous); assert.equal(prevented, handled);
+  const press = (key, extra = {}) => ui.resizeSidecarByKey({key, shiftKey: false, preventDefault() { prevented++; }, ...extra});
+  press('Home'); assert.equal(ui.app.sidecarWidth, 260);
+  press('ArrowRight'); assert.equal(ui.app.sidecarWidth, 260);
+  press('End'); assert.equal(ui.app.sidecarWidth, 560);
+  press('ArrowLeft'); assert.equal(ui.app.sidecarWidth, 560);
+  press('ArrowRight', {shiftKey: true}); assert.equal(ui.app.sidecarWidth, 520);
+  press('ArrowLeft'); assert.equal(ui.app.sidecarWidth, 536);
+  const previous = ui.app.sidecarWidth, handled = prevented;
+  press('Tab'); assert.equal(ui.app.sidecarWidth, previous); assert.equal(prevented, handled);
+  press('Enter'); assert.equal(ui.app.sidecarCollapsed, true); assert.equal(ui.document.activeElement, ui.node('sidecar-toggle'));
+  press(' '); assert.equal(ui.app.sidecarCollapsed, false);
 });
 
 test('file directory navigation stays inside the permitted root', () => {
@@ -877,7 +888,7 @@ test('WebSocket output overload closes the terminal instead of growing an unboun
 
 test('WebSocket folding keeps the same stream and resize bursts coalesce without blocking keyboard input', async () => {
   const ui = socketUI(); const socket = await readySocket(ui); const term = ui.terms[0];
-  ui.setTerminalOpen(false); ui.setTerminalOpen(true); assert.equal(socket.closes, 0); assert.equal(ui.sockets.length, 1);
+  ui.setSidecarCollapsed(true); ui.setSidecarCollapsed(false); assert.equal(socket.closes, 0); assert.equal(ui.sockets.length, 1);
   term.resize(110,35); term.resize(120,40); term.resize(130,45); term.data('\x03');
   assert.equal(socket.frames.at(-1).type, 'input');
   await new Promise(resolve => setTimeout(resolve, 120));
@@ -1030,7 +1041,8 @@ test('downgrading a shared user to view closes terminal output and clears privat
   assert.equal(socket.closes, 1); assert.equal(term.disposed, true);
   assert.equal(ui.app.terminal, null); assert.equal(ui.app.files.size, 0); assert.equal(ui.app.mounts.size, 0);
   assert.equal(ui.node('file-breadcrumbs').children.length, 0);
-  assert.equal(ui.node('terminal-toggle').disabled, true);
+  assert.equal(ui.node('terminal-connect').disabled, true);
+  assert.equal(ui.node('terminal-empty-connect').disabled, true);
 });
 
 test('a delayed share update cannot overwrite a reopened sharing dialog', async () => {
@@ -3050,7 +3062,7 @@ test('new instances describe optional FUSE storage and invite placeholders align
 test('list divider resizes within bounds, collapses via button or drag snap, persists and refits terminal', () => {
   const ui = load();
   let fits = 0;
-  ui.app.terminalOpen = true;
+  ui.node('terminal-host').hidden = false;
   ui.app.terminal = {closed: false, fit: {fit() { fits++; }}};
   ui.initListLayout();
   assert.equal(ui.app.listWidth, 344);
@@ -3440,7 +3452,132 @@ test('running quota floor reconciles stale zero quota usage against live running
   assert.equal(rows[3].used, 8);
 });
 
-test('console assets share footer bar height token and contain no innerHTML or inline handlers', () => {
+test('sidecar divider resizes via pointer drag, snaps to collapse, resets on dblclick, re-clamps on viewport change and tolerates storage errors', () => {
+  const ui = load();
+  let fits = 0;
+  let splitWidth = 1040;
+  ui.node('workspace-split').getBoundingClientRect = () => ({left: 400, right: 400 + splitWidth, top: 0, width: splitWidth, height: 800});
+  ui.node('terminal-host').hidden = false;
+  ui.app.terminal = {closed: false, fit: {fit() { fits++; }}};
+  ui.initSidecarLayout();
+  assert.equal(ui.app.sidecarWidth, 380);
+  assert.equal(ui.app.sidecarCollapsed, false);
+  assert.equal(ui.node('workspace-split').style.getPropertyValue('--sidecar-width'), '380px');
+  assert.equal(ui.node('sidecar-resizer').getAttribute('aria-valuemax'), '520');
+
+  const resizer = ui.node('sidecar-resizer');
+  resizer.setPointerCapture = () => {};
+  // Dragging left widens sidecar (right = 1440, clientX = 980 -> raw = 460)
+  resizer.events.get('pointerdown')({button: 0, pointerId: 7, preventDefault() {}});
+  assert.equal(ui.node('main-content').classList.contains('is-resizing-sidecar'), true);
+  resizer.events.get('pointermove')({pointerId: 7, clientX: 980});
+  assert.equal(ui.app.sidecarWidth, 460);
+  resizer.events.get('pointerup')({pointerId: 7});
+  assert.equal(ui.node('main-content').classList.contains('is-resizing-sidecar'), false);
+  assert.equal(ui.stored.get('hbx.sidecarWidth'), '460');
+  assert.ok(fits >= 2);
+
+  // Dragging right past threshold (< 180px from right edge) snaps to collapse
+  resizer.events.get('pointerdown')({button: 0, pointerId: 8, preventDefault() {}});
+  resizer.events.get('pointermove')({pointerId: 8, clientX: 1300}); // raw = 140 < 180
+  assert.equal(ui.node('workspace-split').classList.contains('is-collapsing-sidecar'), true);
+  resizer.events.get('pointerup')({pointerId: 8});
+  assert.equal(ui.app.sidecarCollapsed, true);
+  assert.equal(ui.stored.get('hbx.sidecarCollapsed'), '1');
+  assert.equal(ui.node('workspace-split').classList.contains('sidecar-collapsed'), true);
+  assert.equal(ui.node('sidecar-toggle').getAttribute('aria-expanded'), 'false');
+
+  // Narrow viewport while collapsed -> expand re-clamps width & syncs aria-valuemax, preserves preferredSidecarWidth
+  splitWidth = 640; // sidecarWidthMax() = floor(640 * 0.5) = 320
+  ui.node('sidecar-toggle').events.get('click')();
+  assert.equal(ui.app.sidecarCollapsed, false);
+  assert.equal(ui.app.sidecarWidth, 320);
+  assert.equal(ui.app.preferredSidecarWidth, 460);
+  assert.equal(ui.node('sidecar-resizer').getAttribute('aria-valuemax'), '320');
+  assert.equal(ui.node('sidecar-resizer').getAttribute('aria-valuenow'), '320');
+
+  // Widen viewport -> restores preferred width; double-click resets to default 380
+  splitWidth = 1040;
+  ui.applySidecarWidth();
+  assert.equal(ui.app.sidecarWidth, 460);
+  resizer.events.get('dblclick')();
+  assert.equal(ui.app.sidecarWidth, 380);
+  assert.equal(ui.stored.get('hbx.sidecarWidth'), '380');
+
+  // Storage failure tolerance (private browsing mode)
+  const refuse = () => { throw new Error('quota denied'); };
+  const privateUI = load({localStorage: {getItem: refuse, setItem: refuse, removeItem: refuse}});
+  assert.doesNotThrow(() => {
+    privateUI.initSidecarLayout();
+    privateUI.setSidecarWidth(410, true);
+    privateUI.setSidecarCollapsed(true, {persist: true});
+  });
+  assert.equal(privateUI.app.sidecarWidth, 410);
+  assert.equal(privateUI.app.sidecarCollapsed, true);
+});
+
+test('both list and sidecar collapse cleanly while middle workspace stays permanent for running, stopped and viewer sandboxes', () => {
+  const ui = load();
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.app.data = {
+    nodes: [{id: 'node-1', name: 'studio', online: true, revoked: false}],
+    sandboxes: [
+      {id: 'sbx-run', name: 'run-box', node_id: 'node-1', runtime: 'mac-vz', observed: 'running', desired: 'running', readiness: 'ready', generation: 1, boot_id: 'b1', resources: {vcpu: 2, memory_mib: 2048, disk_gib: 1}},
+      {id: 'sbx-stop', name: 'stop-box', node_id: 'node-1', runtime: 'mac-vz', observed: 'stopped', desired: 'stopped', readiness: 'notready', generation: 1, boot_id: '', resources: {vcpu: 2, memory_mib: 2048, disk_gib: 1}},
+    ],
+    operations: [], storage: [],
+  };
+  ui.initListLayout();
+  ui.initSidecarLayout();
+  ui.select('sbx-run');
+  ui.setListCollapsed(true, {persist: true});
+  ui.setSidecarCollapsed(true, {persist: true});
+  assert.equal(ui.node('main-content').classList.contains('list-collapsed'), true);
+  assert.equal(ui.node('workspace-split').classList.contains('sidecar-collapsed'), true);
+  assert.equal(ui.node('terminal-pane').hidden, false);
+
+  // Stopped sandbox keeps middle workspace visible with clear hint and disabled connect
+  ui.select('sbx-stop');
+  assert.equal(ui.node('detail-dialog').open, true);
+  assert.equal(ui.node('terminal-pane').hidden, false);
+  assert.equal(ui.node('terminal-connect').disabled, true);
+  assert.match(ui.node('terminal-hint').textContent, /启动实例后才能连接/);
+  // Selecting another sandbox without explicit tab preserves collapsed sidecar preference
+  assert.equal(ui.app.sidecarCollapsed, true);
+
+  // Viewer role keeps middle workspace visible with read-only hint and disabled connect
+  ui.app.authMode = 'sso';
+  ui.app.user = {subject: 'u-view', role: 'viewer', project: 'p1'};
+  ui.select('sbx-run');
+  assert.equal(ui.node('terminal-pane').hidden, false);
+  assert.equal(ui.node('terminal-connect').disabled, true);
+  assert.match(ui.node('terminal-hint').textContent, /只能查看这台实例/);
+});
+
+test('deep link tab parameters auto-expand collapsed sidecar while plain instance link respects collapsed state', () => {
+  const ui = load();
+  ui.app.authorized = true; ui.app.connected = true;
+  ui.app.data = {
+    nodes: [{id: 'node-1', name: 'studio', online: true, revoked: false}],
+    sandboxes: [{id: 'sbx-1', name: 'box-1', node_id: 'node-1', runtime: 'mac-vz', observed: 'running', desired: 'running', readiness: 'ready', generation: 1, boot_id: 'b1', resources: {vcpu: 2, memory_mib: 2048, disk_gib: 1}}],
+    operations: [], storage: [],
+  };
+  ui.setAPI(async () => ({root: '/workspace', path: '/workspace', entries: []}));
+  ui.setSidecarCollapsed(true, {persist: true});
+  ui.applyInitialRoute('?instance=sbx-1');
+  assert.equal(ui.app.selected, 'sbx-1');
+  assert.equal(ui.app.sidecarCollapsed, true);
+
+  for (const [query, expectedTab] of [['?instance=sbx-1&tab=files', 'files'], ['?instance=sbx-1&tab=storage', 'storage'], ['?instance=sbx-1&tab=activity', 'operations'], ['?instance=sbx-1&tab=operations', 'operations']]) {
+    ui.setSidecarCollapsed(true, {persist: true});
+    ui.applyInitialRoute(query);
+    assert.equal(ui.app.sidecarCollapsed, false, query);
+    assert.equal(ui.app.tab, expectedTab, query);
+    assert.equal(ui.node('workspace-split').classList.contains('sidecar-collapsed'), false, query);
+  }
+});
+
+test('console assets share footer bar height token, expose sidecar controls without terminal-toggle, and contain no innerHTML or inline handlers', () => {
   const css = fs.readFileSync(__dirname + '/styles.css', 'utf8');
   assert.match(css, /--footer-bar-height:\s*32px/);
   for (const sel of [/\.totals\s*\{[^}]*height:\s*var\(--footer-bar-height\)/, /\.terminal-foot\s*\{[^}]*height:\s*var\(--footer-bar-height\)/, /\.files-foot\s*\{[^}]*height:\s*var\(--footer-bar-height\)/]) {
@@ -3448,6 +3585,12 @@ test('console assets share footer bar height token and contain no innerHTML or i
   }
   const html = fs.readFileSync(__dirname + '/index.html', 'utf8');
   assert.doesNotMatch(html, /\s(?:style|onclick|onchange|oninput)=/i);
+  assert.match(html, /id="sidecar-toggle"/);
+  assert.match(html, /id="sidecar-resizer"/);
+  assert.match(html, /id="detail-sidecar"/);
+  assert.doesNotMatch(html, /id="terminal-toggle"/);
+  assert.doesNotMatch(html, /id="terminal-collapse"/);
+  assert.doesNotMatch(html, /id="workspace-resizer"/);
   for (const file of ['app.js', 'work.js', 'i18n.js', 'prefs.js']) {
     const src = fs.readFileSync(__dirname + '/' + file, 'utf8');
     assert.doesNotMatch(src, /\.innerHTML\b/);

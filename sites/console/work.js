@@ -235,7 +235,7 @@ const work = (() => {
   function ready(id) { const node = $(id); return node && !node.hidden && !node.disabled; }
   const press = id => () => $(id).click();
   function subject() { const id = document.activeElement?.closest?.('[data-id]')?.dataset.id; return (app.data?.sandboxes || []).find(box => box.id === id) || ($('detail-dialog').open ? current() : null) || null; }
-  async function openTerminal(box) { if (app.selected !== box.id || !$('detail-dialog').open) select(box.id); if (isReady(current())) return connectTerminal(); setTerminalOpen(true, {focus: true}); return undefined; }
+  async function openTerminal(box) { if (app.selected !== box.id || !$('detail-dialog').open) select(box.id); if (isReady(current())) return connectTerminal(); $('terminal-connect')?.focus?.(); return undefined; }
   function boxCommands(box) {
     const list = [], node = nodeFor(box.node_id)?.name || '', words = [box.id, node, (isOwner() ? box.owner || '' : '') + ' ' + shownOwner(box)].join(' ');
     const add = (code, run, hint) => list.push({id: code + ':' + box.id, group: 'sandbox', label: t('palette.' + code, {name: box.name}), also: words + ' ' + alias('palette.' + code, {name: box.name}), run, hint});
@@ -266,6 +266,7 @@ const work = (() => {
       if (supportsWorkspaces() && app.canCreateTeam && !isProjectBlocked()) add('do', 'newTeam', openTeamDialog);
       if (ready('refresh')) add('do', 'refresh', press('refresh'));
       if ((app.view === 'sandboxes' && $('detail-dialog').open || app.view === 'nodes' && $('computer-dialog').open) && typeof toggleListCollapsed === 'function') add('do', app.listCollapsed ? 'expandList' : 'collapseList', () => toggleListCollapsed());
+      if (app.view === 'sandboxes' && $('detail-dialog').open && typeof toggleSidecarCollapsed === 'function') add('do', app.sidecarCollapsed ? 'expandSidecar' : 'collapseSidecar', () => toggleSidecarCollapsed());
       if (typeof terminalScreenReaderEnabled === 'function' && typeof setTerminalScreenReader === 'function') add('do', terminalScreenReaderEnabled() ? 'disableScreenReader' : 'enableScreenReader', () => setTerminalScreenReader(!terminalScreenReaderEnabled()));
       for (const [view, hint] of [['sandboxes', 'g s'], ['nodes', 'g c'], ['operations', 'g a'], ['members', 'g t']]) if (view !== 'members' || supportsWorkspaces()) add('go', 'go.' + view, () => changeView(view), {hint});
       for (const node of app.data?.nodes || []) {
@@ -386,7 +387,7 @@ const work = (() => {
   }
   function back() {
     const list = LISTS[app.view]; if (!list || !$(list.dialog).open) return false;
-    if (list === LISTS.sandboxes && !$('file-preview').hidden && app.tab === 'files') { closeFilePreview({focus: true}); return true; }
+    if (list === LISTS.sandboxes && !app.sidecarCollapsed && !$('file-preview').hidden && app.tab === 'files') { closeFilePreview({focus: true}); return true; }
     const id = list.opened(), find = () => rowsOf(list).find(node => list.id(node) === id), row = find();
     // Closing ends a terminal session. With one connected, only go back to the list.
     if (list === LISTS.sandboxes && app.terminal?.ready && !app.terminal.closed) { if (!row?.getClientRects().length || row === document.activeElement) return false; row.focus(); return true; }
