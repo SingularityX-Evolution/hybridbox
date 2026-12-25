@@ -42,4 +42,4 @@ hbx share revoke research --member bob
 
 ## 回归检查
 
-运行 `go test -race ./internal/control ./internal/agent ./cmd/hbx` 和 `node --test sites/console/app.test.cjs`。在隔离实例上使用两个不同账号，逐级验证查看、执行和启停权限。撤回共享后，检查已有连接关闭、未领取的指令取消以及实例所有者仍可访问。
+运行 `go test -race ./internal/control ./internal/agent ./cmd/hbx` 和 `node --test sites/console/*.test.cjs`。在隔离实例上使用两个不同账号，逐级验证查看、执行和启停权限。撤回共享后，检查已有连接关闭、未领取的指令取消以及实例所有者仍可访问。

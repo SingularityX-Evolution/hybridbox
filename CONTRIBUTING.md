@@ -32,7 +32,7 @@ go vet -mod=readonly ./...
 go test -mod=readonly -race -count=1 ./...
 go test -mod=readonly -tags integration -count=1 ./internal/guest ./internal/transport ./internal/websso
 python3 -m unittest discover -s scripts -p 'test_*.py'
-node --test sites/console/app.test.cjs sites/login/app.test.cjs
+node --test sites/console/*.test.cjs sites/login/*.test.cjs
 (cd sites/docs && npm run check:content)
 ```
 
