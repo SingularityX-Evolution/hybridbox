@@ -178,7 +178,7 @@ go test -tags hbx_client_only ./cmd/hbx
 go test -mod=readonly -race -count=1 ./...
 go test -mod=readonly -tags integration -count=1 ./internal/guest ./internal/transport ./internal/websso
 python3 -m unittest discover -s scripts -p 'test_*.py'
-node --test sites/console/app.test.cjs sites/login/app.test.cjs
+node --test sites/console/*.test.cjs sites/login/*.test.cjs
 ```
 
 [CI](.github/workflows/ci.yml) runs on pull requests and pushes to `main`. [Release workflow](.github/workflows/release.yml) publishes all 12 release binaries, `manifest.json`, and `SHA256SUMS` for SHA-256 verification on semantic `v*` tags. [Hardware acceptance & M2 benchmarks](docs/hybridbox-verification.md) require dedicated KVM / Apple Silicon hosts.

@@ -59,7 +59,7 @@ if ! command -v node >/dev/null 2>&1; then
   echo "node is required for web console/login tests" >&2
   exit 1
 fi
-node --test sites/console/app.test.cjs sites/login/app.test.cjs
+node --test sites/console/*.test.cjs sites/login/*.test.cjs
 "$go_bin" vet -mod=readonly ./...
 GOOS=windows GOARCH=amd64 "$go_bin" vet -mod=readonly ./cmd/hbx
 "$go_bin" test -mod=readonly -tags hbx_client_only -count=1 ./cmd/hbx

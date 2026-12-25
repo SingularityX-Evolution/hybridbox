@@ -1,45 +1,41 @@
 'use strict';
 
 const $ = (id) => document.getElementById(id);
-const app = {authEpoch: 0, authMode: 'local-demo', user: null, csrf: '', workspaces: [], hasWorkspacesFeature: false, canCreateTeam: false, workspaceMenuOpen: false, workspaceSwitching: false, workspaceTransitioning: false, workspaceTransitionSeq: 0, reconcilingSession: false, syncingIdentity: false, selfMutationInFlight: 0, identitySyncRequiredVersion: 0, bindingDriftSeq: 0, identityPendingSync: false, identityPendingSyncError: '', identityPendingRemoved: false, identityPendingOldProject: '', identityPendingPriorWorkspaces: [], teamSubmitting: false, quotas: null, metering: null, quotasStatus: 'idle', meteringStatus: 'idle', quotasError: '', meteringError: '', quotasStale: false, meteringStale: false, quotasUpdatedAt: null, meteringUpdatedAt: null, telemetryEnabled: false, telemetryRequest: 0, telemetryInFlight: {quotas: null, metering: null}, quotasUnsupported: false, meteringUnsupported: false, data: null, selected: null, tab: 'overview', view: 'sandboxes', loading: false, refreshSeq: 0, lastUpdated: null, authorized: false, connected: false, createSubmitting: false, busy: new Set(), mounts: new Map(), files: new Map(), fileBusy: new Map(), createRequest: null, sandboxSignature: null, terminal: null, terminalOpen: false, terminalRatio: 45, fileSelection: null, fileSignature: null, fileRequest: 0, limitsRequest: 0, limitsLoading: false, limitsSubmitting: false, limitsRevision: 0};
-const roleLabels = {owner: '所有者', operator: '操作员', viewer: '只读成员'};
+const app = {authEpoch: 0, authMode: 'local-demo', user: null, csrf: '', workspaces: [], hasWorkspacesFeature: false, canCreateTeam: false, workspaceMenuOpen: false, workspaceSwitching: false, workspaceTransitioning: false, workspaceTransitionSeq: 0, reconcilingSession: false, syncingIdentity: false, selfMutationInFlight: 0, identitySyncRequiredVersion: 0, bindingDriftSeq: 0, identityPendingSync: false, identityPendingSyncError: '', identityPendingRemoved: false, identityPendingOldProject: '', identityPendingPriorWorkspaces: [], teamSubmitting: false, quotas: null, metering: null, quotasStatus: 'idle', meteringStatus: 'idle', quotasError: '', meteringError: '', quotasStale: false, meteringStale: false, quotasUpdatedAt: null, meteringUpdatedAt: null, telemetryEnabled: false, telemetryRequest: 0, telemetryInFlight: {quotas: null, metering: null}, quotasUnsupported: false, meteringUnsupported: false, data: null, selected: null, tab: 'overview', view: 'sandboxes', loading: false, refreshSeq: 0, lastUpdated: null, authorized: false, connected: false, createSubmitting: false, busy: new Set(), mounts: new Map(), files: new Map(), fileBusy: new Map(), createRequest: null, sandboxSignature: null, terminal: null, terminalOpen: false, terminalRatio: 45, fileSelection: null, fileSignature: null, fileRequest: 0, limitsRequest: 0, limitsLoading: false, limitsSubmitting: false, limitsRevision: 0, grouping: 'status'};
+const roleLabels = {owner: t('role.owner'), operator: t('role.operator'), viewer: t('role.viewer')};
 const teamDialog = {slugEdited: false};
 const membersState = {loading: false, loaded: false, unsupported: false, busy: new Set(), items: [], error: '', feedback: '', confirmRemove: null, request: 0};
 const invitesState = {loading: false, loaded: false, unsupported: false, creating: false, createVersion: 0, busy: new Set(), items: [], latest: null, error: '', request: 0};
 const pendingInvite = {token: '', submitting: false, error: '', terminalError: false};
-const labels = {running: '运行中', stopped: '已停止', creating: '创建中', starting: '启动中', stopping: '停止中', deleted: '已删除', deleting: '删除中', unknown: '状态未知', pending: '等待处理', queued: '排队中', dispatched: '已下发', succeeded: '成功', failed: '失败', cancelled: '已取消', ready: '已就绪', notready: '未就绪', create: '创建', start: '启动', stop: '停止', resize: '停机改配', delete: '删除'};
+const labels = Object.fromEntries(['running', 'stopped', 'creating', 'provisioning', 'starting', 'stopping', 'absent', 'deleted', 'deleting', 'unknown', 'pending', 'failed', 'ready', 'notready', 'degraded'].map(name => [name, t('state.' + name)]));
+function camel(name) { return name.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase()); }
+const actionLabels = Object.fromEntries(['create', 'start', 'stop', 'resize', 'delete', 'suspend', 'resume', 'force-stop', 'delete-compute', 'snapshot-create'].map(name => [name, t('action.' + camel(name))]));
+function runtimeLabel(runtime) { return runtime === 'mac-vz' ? t('detail.runtime.mac') : runtime; }
+const operationLabels = Object.fromEntries(['pending', 'queued', 'dispatched', 'running', 'succeeded', 'failed', 'cancelled', 'unknown'].map(name => [name, t('operation.' + name)]));
 const finalOperations = new Set(['succeeded', 'failed', 'cancelled']);
 const resizing = {sandbox: null, fingerprint: null, request: null, submitting: false};
-function el(tag, className, value) { const node = document.createElement(tag); if (className) node.className = className; if (value !== undefined) node.textContent = String(value); return node; }
-const iconPaths = {
-  box: ['M21 8l-9 5-9-5', 'M3 8l9-5 9 5v9l-9 5-9-5V8Z', 'M12 13v9'],
-  search: ['M21 21l-5-5', 'M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0Z'],
-  folder: ['M3 7V5a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z'],
-  file: ['M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8l-6-6Z', 'M14 2v6h6', 'M8 13h8', 'M8 17h6'],
-  link: ['M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-2 2', 'M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l2-2'],
-  refresh: ['M20 7v5h-5', 'M4 17v-5h5', 'M6 6a8 8 0 0 1 13 3l1 3', 'M18 18a8 8 0 0 1-13-3l-1-3'],
-  terminal: ['M4 6l6 6-6 6', 'M13 18h7'],
-  play: ['M8 5l11 7-11 7V5Z'], stop: ['M6 6h12v12H6Z'],
-  drive: ['M4 4h16l2 12v4H2v-4L4 4Z', 'M2 16h20', 'M6 18h.01', 'M10 18h.01'],
-  arrow: ['M5 12h14', 'M13 6l6 6-6 6'],
-  check: ['M5 13l4 4L19 7'],
-  users: ['M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2', 'M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8Z']
-};
+function el(tag, className, value) { const node = document.createElement(tag); if (className) node.className = className; if (value !== undefined) bindText(node, value); return node; }
 function icon(name, className = '') {
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('fill', 'none'); svg.setAttribute('stroke', 'currentColor'); svg.setAttribute('stroke-width', '1.7'); svg.setAttribute('stroke-linecap', 'round'); svg.setAttribute('stroke-linejoin', 'round'); svg.setAttribute('aria-hidden', 'true'); svg.setAttribute('focusable', 'false'); svg.setAttribute('class', `icon ${className}`.trim());
-  for (const path of iconPaths[name] || iconPaths.file) { const part = document.createElementNS('http://www.w3.org/2000/svg', 'path'); part.setAttribute('d', path); svg.append(part); }
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'), use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+  svg.setAttribute('class', `icon ${className}`.trim()); svg.setAttribute('aria-hidden', 'true'); use.setAttribute('href', name.includes('-') ? '#' + name : '#i-' + name); svg.append(use);
   return svg;
 }
 function setButtonContent(button, iconName, label) { button.replaceChildren(icon(iconName), el('span', '', label)); }
-function text(id, value) { const next = value === undefined || value === null ? '' : String(value); if ($(id).textContent !== next) $(id).textContent = next; }
+function text(id, value) { bindText($(id), value); }
 function lower(value) { return String(value || '').toLowerCase(); }
 function short(value) { return value ? String(value).slice(0, 18) : '—'; }
-function time(value) { if (!value) return '—'; const date = new Date(value); return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString('zh-CN', {hour12: false}); }
 function bytes(value) { if (!Number.isFinite(value) || value < 0) return '—'; const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB']; let unit = 0; while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit++; } return `${unit ? value.toFixed(1) : value} ${units[unit]}`; }
 function identity(sandbox) { return JSON.stringify([sandbox?.id, sandbox?.generation, sandbox?.boot_id]); }
-function badge(value, label) { const state = lower(value); const cls = ['running', 'ready', 'succeeded', 'online', 'mounted'].includes(state) ? 'good' : ['failed', 'revoked', 'error'].includes(state) ? 'bad' : ['pending', 'queued', 'creating', 'starting', 'stopping', 'unknown', 'notready', 'dispatched'].includes(state) ? 'warn' : ''; return el('span', `badge ${cls}`, label || labels[state] || value || '未知'); }
-function toast(message) { const id = $('detail-dialog').open ? 'detail-toast' : 'toast'; text(id, message); $(id).hidden = false; clearTimeout(toast.timer); toast.timer = setTimeout(() => { $(id).hidden = true; }, 4500); }
+// A state is always a shape and a word; colour carries nothing.
+const stateShapes = {running: 's-running', ready: 's-running', online: 's-running', mounted: 's-running', succeeded: 's-done', stopped: 's-stopped', absent: 's-stopped', cancelled: 's-stopped', failed: 's-failed', error: 's-failed', revoked: 's-failed', offline: 's-offline', unknown: 's-unknown', notready: 's-unknown', degraded: 's-unknown'};
+const busyStates = new Set(['pending', 'queued', 'dispatched', 'creating', 'provisioning', 'starting', 'stopping', 'deleting']);
+function badge(value, label) {
+  const state = lower(value); const node = el('span', 'badge'); node.dataset.state = state;
+  node.append(icon(busyStates.has(state) ? 's-busy' : stateShapes[state] || 's-unknown'), el('span', '', label || labels[state] || value || labels.unknown));
+  return node;
+}
+function operationBadge(op) { const state = lower(op.state); return badge(state === 'running' ? 'pending' : state, operationLabels[state] || op.state); }
+function toast(message, options) { work.notify(message, options); }
 function showError(message) { text('global-error', message); $('global-error').hidden = !message; }
 function isProjectScopedAPI(path, method = 'GET') {
   if (typeof path !== 'string' || !path.startsWith('/api/')) return false;
@@ -67,21 +63,22 @@ async function api(path, body, options = {}) {
   const config = {method: body === undefined ? 'GET' : 'POST', credentials: 'same-origin', cache: 'no-store', headers: {}, ...fetchOptions};
   const method = String(config.method || 'GET').toUpperCase();
   config.method = method;
+  const reading = ['GET', 'HEAD'].includes(method);
   const projectScoped = isProjectScopedAPI(path, method);
   if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && app.csrf) config.headers['X-CSRF-Token'] = app.csrf;
   if (projectScoped && app.user?.project) config.headers['X-HBX-Project'] = app.user.project;
   if (body !== undefined) { config.headers['Content-Type'] = 'application/json'; config.body = JSON.stringify(body); }
   let response;
-  try { response = await fetch(path, config); } catch { const err = new Error('连接中断。已提交操作的结果可能未知，请核对后再操作。'); err.network = true; throw err; }
+  try { response = await fetch(path, config); } catch { const err = problem(reading ? 'error.network.read' : 'error.network'); err.network = true; throw err; }
   let result = null;
   let parsed = false;
   try { result = await response.json(); parsed = true; } catch { /* non-JSON body */ }
-  if (epoch !== app.authEpoch) throw new Error('会话已结束。');
+  if (epoch !== app.authEpoch) throw problem('error.sessionEnded');
   if (!response.ok) {
-    if (response.status === 401) { clearPrivateState(); showError(app.authMode === 'sso' ? '登录会话已失效，请重新登录。' : '本机会话已失效。请重新打开启动命令输出的授权链接。'); if (app.authMode === 'sso') redirectToLogin('expired'); disableActions(); }
+    if (response.status === 401) { clearPrivateState(); showError(app.authMode === 'sso' ? t('error.signedOut') : t('error.localSessionEnded')); if (app.authMode === 'sso') redirectToLogin('expired'); disableActions(); }
     const message = parsed && result && typeof result === 'object' ? (result.error && typeof result.error === 'object' ? result.error.message : result.error) : '';
     const code = parsed && result && typeof result === 'object' ? (result.error && typeof result.error === 'object' ? result.error.code : result.code) : '';
-    const error = new Error(message || `请求失败（${response.status}）`); error.status = response.status; if (typeof code === 'string' && code) error.code = code;
+    const error = new Error(message || String(t('error.http', {status: response.status}))); error.status = response.status; error.withoutDetail = !message; error.reading = reading; if (typeof code === 'string' && code) error.code = code;
     if (response.status === 409 && projectScoped && app.authorized && app.authMode === 'sso' && /workspace[_\s-]*changed/i.test(`${code || ''} ${message || ''}`)) {
       error.workspaceChanged = true;
       app.bindingDriftSeq++;
@@ -91,13 +88,13 @@ async function api(path, body, options = {}) {
           void syncSessionAfterMembershipChange({reconcileBudget: budget});
         }
       } else if (!app.reconcilingSession && !app.workspaceTransitioning && consumeReconcileBudget(budget)) {
-        void reconcileSessionFromServer('检测到工作空间已在其他标签页切换，正在同步最新工作空间…', {reconcileBudget: budget});
+        void reconcileSessionFromServer(t('workspace.changedElsewhere'), {reconcileBudget: budget});
       }
     }
     throw error;
   }
   if (!parsed) {
-    const error = new Error(`响应无法读取（${response.status}）。请核对实际结果。`); error.status = response.status; error.parseError = true; throw error;
+    const error = problem('error.unreadable', {status: response.status}); error.status = response.status; error.parseError = true; throw error;
   }
   return result;
 }
@@ -135,11 +132,11 @@ function canAccess(sandbox, permission) {
   return app.authMode !== 'sso' || isOwner() || Boolean(sandbox.owner && sandbox.owner === app.user?.subject);
 }
 function accessLabel(sandbox) {
-  if (sandbox.owner === app.user?.subject) return '我的实例';
-  if (isOwner()) return '项目管理';
-  return canAccess(sandbox, 'manage') ? '可管理' : canAccess(sandbox, 'use') ? '可使用' : '仅查看';
+  if (sandbox.owner === app.user?.subject) return t('access.mine');
+  if (isOwner()) return t('access.owner');
+  return canAccess(sandbox, 'manage') ? t('access.manage') : canAccess(sandbox, 'use') ? t('access.use') : t('access.view');
 }
-const sharePermissions = {view: ['查看', '查看实例状态和活动，不可进入终端或读取文件。'], use: ['使用', '可进入终端、读取和修改文件，不可启停实例。'], manage: ['管理', '可使用实例并启停，不可删除实例或继续分享。']};
+const sharePermissions = {view: [t('share.view'), t('share.view.help')], use: [t('share.use'), t('share.use.help')], manage: [t('share.manage'), t('share.manage.help')]};
 const sharing = {request: 0, sandbox: null, members: [], shares: [], loading: false, submitting: false, loaded: false};
 function sharingActive(epoch, request, id) {
   return epoch === app.authEpoch && request === sharing.request && sharing.sandbox === id && app.selected === id && $('share-dialog').open && canAccess(current(), 'share');
@@ -155,7 +152,7 @@ function shareError(message) { text('share-error', message); $('share-error').hi
 function shareRecipient(member) { return Boolean(member && member.role !== 'owner' && member.subject !== current()?.owner && member.subject !== app.user?.subject); }
 function permissionOptions(select, member, selected = 'view') {
   select.replaceChildren();
-  if (member?.role === 'owner') { const option = el('option', '', '管理员'); option.value = 'owner'; select.append(option); select.value = 'owner'; return; }
+  if (member?.role === 'owner') { const option = el('option', '', t('role.owner')); option.value = 'owner'; select.append(option); select.value = 'owner'; return; }
   for (const [value, [label]] of Object.entries(sharePermissions)) { const option = el('option', '', label); option.value = value; option.disabled = member?.role === 'viewer' && value !== 'view'; select.append(option); }
   select.value = member?.role === 'viewer' ? 'view' : selected;
 }
@@ -167,24 +164,26 @@ function renderShareControls() {
   for (const option of $('share-permission').children) option.disabled = member?.role === 'viewer' && option.value !== 'view';
   if (member?.role === 'viewer') $('share-permission').value = 'view';
   $('share-save').disabled = disabled || !shareRecipient(member);
-  text('share-save', sharing.submitting ? '保存中…' : '分享');
-  text('share-permission-help', member?.role === 'owner' ? '项目管理员已拥有完整访问权限，无需单独分享。' : member?.role === 'viewer' ? '该成员的项目角色为只读，只能授予查看权限。' : sharePermissions[$('share-permission').value]?.[1] || '选择成员与权限。');
+  text('share-save', sharing.submitting ? t('common.saving') : t('share.save'));
+  text('share-permission-help', member?.role === 'owner' ? t('share.ownerHasAccess') : member?.role === 'viewer' ? t('share.viewerOnly') : sharePermissions[$('share-permission').value]?.[1] || t('share.choose'));
   $('share-list').setAttribute('aria-busy', String(sharing.loading || sharing.submitting));
   for (const control of $('share-list').querySelectorAll('button, select')) control.disabled = disabled || control.dataset.unavailable === 'true';
 }
+// The name helps, the subject decides: two people may use the same name.
+function shareName(subject) { const member = sharing.members.find(value => value.subject === subject); return member ? formatMemberPrimary(member) : subject; }
 function renderShares() {
   const list = $('share-list'); list.replaceChildren();
-  if (sharing.loading) list.append(el('p', 'muted', '正在读取共享成员…'));
-  else if (!sharing.loaded) list.append(el('p', 'muted', '尚未读取共享成员，请关闭后重新打开。'));
-  else if (!sharing.shares.length) list.append(el('p', 'share-empty', '尚未分享给其他成员。'));
+  if (sharing.loading) list.append(el('p', 'muted', t('share.loading')));
+  else if (!sharing.loaded) list.append(el('p', 'muted', t('share.notLoaded')));
+  else if (!sharing.shares.length) list.append(el('p', 'share-empty', t('share.empty')));
   const disabled = sharing.loading || sharing.submitting || !app.connected || !canAccess(current(), 'share');
   for (const share of sharing.shares) {
-    const row = el('div', 'share-row'); const person = el('div', 'share-person'); person.append(el('strong', '', share.subject));
-    const member = sharing.members.find(value => value.subject === share.subject);
-    person.append(el('small', 'muted', member?.role === 'owner' ? '项目管理员 · 已继承完整访问权限' : member ? '项目成员' : '成员已不可用，可撤销共享'));
-    const controls = el('div', 'share-row-controls'); const select = el('select'); permissionOptions(select, member, share.permission); select.setAttribute('aria-label', `${share.subject} 的权限`); select.disabled = disabled || !shareRecipient(member); select.dataset.unavailable = String(!shareRecipient(member));
-    const save = el('button', 'button secondary compact', '保存'); save.type = 'button'; save.setAttribute('aria-label', `保存 ${share.subject} 的权限`); save.disabled = disabled || !shareRecipient(member); save.dataset.unavailable = String(!shareRecipient(member)); save.addEventListener('click', () => saveShare(share.subject, select.value));
-    const revoke = el('button', 'text-button share-revoke', '撤销'); revoke.type = 'button'; revoke.setAttribute('aria-label', `撤销 ${share.subject} 的共享`); revoke.disabled = disabled; revoke.addEventListener('click', () => revokeShare(share.subject));
+    const member = sharing.members.find(value => value.subject === share.subject), name = shareName(share.subject);
+    const row = el('div', 'share-row'); const person = el('div', 'share-person'); person.append(el('strong', '', name));
+    const place = member?.role === 'owner' ? t('share.row.owner') : member ? t('share.row.member') : t('share.row.gone'); person.append(el('small', 'muted', name === share.subject ? place : live`${share.subject} · ${place}`));
+    const controls = el('div', 'share-row-controls'); const select = el('select'); permissionOptions(select, member, share.permission); attr(select, 'aria-label', t('share.row.permission', {name})); select.disabled = disabled || !shareRecipient(member); select.dataset.unavailable = String(!shareRecipient(member));
+    const save = el('button', 'button', t('common.save')); save.type = 'button'; attr(save, 'aria-label', t('share.row.save', {name})); save.disabled = disabled || !shareRecipient(member); save.dataset.unavailable = String(!shareRecipient(member)); save.dataset.key = 'share-save:' + share.subject; save.addEventListener('click', () => saveShare(share.subject, select.value));
+    const revoke = el('button', 'text-button share-revoke', t('share.revoke')); revoke.type = 'button'; attr(revoke, 'aria-label', t('share.row.revoke', {name})); revoke.disabled = disabled; revoke.dataset.key = 'share-revoke:' + share.subject; revoke.addEventListener('click', () => revokeShare(share.subject));
     controls.append(select, save, revoke); row.append(person, controls); list.append(row);
   }
   renderShareControls();
@@ -199,46 +198,49 @@ async function openShares() {
   try {
     const [members, result] = await Promise.all([api('/api/members'), api(`/api/sandboxes/${encodeURIComponent(sandbox.id)}/shares`)]);
     if (!sharingActive(epoch, request, sandbox.id)) return;
-    if (!Array.isArray(members) || !members.every(member => member && typeof member.subject === 'string' && member.subject && ['owner', 'operator', 'viewer'].includes(member.role)) || !validShares(result)) throw new Error('共享信息响应无效，请重新读取。');
+    if (!Array.isArray(members) || !members.every(member => member && typeof member.subject === 'string' && member.subject && ['owner', 'operator', 'viewer'].includes(member.role)) || !validShares(result)) throw problem('share.invalid');
     sharing.members = members; sharing.shares = result.shares; sharing.loaded = true;
     const recipients = members.filter(shareRecipient);
-    const select = $('share-member'); select.replaceChildren(); const placeholder = el('option', '', recipients.length ? '选择项目成员' : '暂无可分享的成员'); placeholder.value = ''; select.append(placeholder);
-    for (const member of recipients) { const option = el('option', '', member.subject + (member.role === 'viewer' ? ' · 只读成员' : '')); option.value = member.subject; select.append(option); }
+    const select = $('share-member'); select.replaceChildren(); const placeholder = el('option', '', recipients.length ? t('share.pickMember') : t('share.nobody')); placeholder.value = ''; select.append(placeholder);
+    for (const member of recipients) { const name = shareName(member.subject), label = name === member.subject ? name : `${name} · ${member.subject}`; const option = el('option', '', member.role === 'viewer' ? live`${label} · ${roleLabels.viewer}` : label); option.value = member.subject; select.append(option); }
     select.value = ''; permissionOptions($('share-permission'), null);
-  } catch (error) { if (sharingActive(epoch, request, sandbox.id)) shareError(error.message); }
+  } catch (error) { if (sharingActive(epoch, request, sandbox.id)) shareError(errorText(error)); }
   finally { if (sharingActive(epoch, request, sandbox.id)) { sharing.loading = false; renderShares(); } }
 }
 async function mutateShare(subject, permission, revoke = false) {
   const sandbox = current(); if (!app.connected || !canAccess(sandbox, 'share') || !sharing.loaded || sharing.loading || sharing.submitting || !$('share-dialog').open || sharing.sandbox !== sandbox.id) return;
   const member = sharing.members.find(value => value.subject === subject);
-  if (!revoke && (!shareRecipient(member) || !Object.hasOwn(sharePermissions, permission) || (member.role === 'viewer' && permission !== 'view'))) { shareError(member?.role === 'owner' ? '项目管理员已拥有完整访问权限，无需单独分享。' : member?.role === 'viewer' ? '只读成员只能获得查看权限。' : '请选择有效的项目成员与权限。'); return; }
+  if (!revoke && (!shareRecipient(member) || !Object.hasOwn(sharePermissions, permission) || (member.role === 'viewer' && permission !== 'view'))) { shareError(member?.role === 'owner' ? t('share.ownerHasAccess') : member?.role === 'viewer' ? t('share.viewerOnly') : t('share.invalidChoice')); return; }
   if (revoke && !sharing.shares.some(share => share.subject === subject)) return;
-  const epoch = app.authEpoch; const request = ++sharing.request; sharing.submitting = true; shareError(''); $('share-feedback').hidden = true; renderShares();
+  const before = sharing.shares.find(share => share.subject === subject)?.permission || '';
+  const epoch = app.authEpoch; const request = ++sharing.request, place = work.remember(); sharing.submitting = true; shareError(''); $('share-feedback').hidden = true; renderShares();
   try {
     const result = await api(`/api/sandboxes/${encodeURIComponent(sandbox.id)}/shares${revoke ? '/revoke' : ''}`, revoke ? {subject} : {subject, permission});
     if (!sharingActive(epoch, request, sandbox.id)) return;
-    if (!validShares(result)) throw new Error('未能确认共享结果，请关闭后重新读取。');
-    sharing.shares = result.shares; text('share-feedback', revoke ? member?.role === 'owner' ? `已移除 ${subject} 的显式共享记录，项目管理员访问权限仍保留。` : `已撤销 ${subject} 的共享。现有连接将在授权更新后关闭。` : `已将 ${subject} 的权限设为${sharePermissions[permission][0]}。`); $('share-feedback').hidden = false;
-  } catch (error) { if (sharingActive(epoch, request, sandbox.id)) shareError(error.message); }
-  finally { if (sharingActive(epoch, request, sandbox.id)) { sharing.submitting = false; renderShares(); } }
+    if (!validShares(result)) throw problem('share.unconfirmed');
+    sharing.shares = result.shares; const done = revoke ? member?.role === 'owner' ? t('share.removedOwner', {name: shareName(subject)}) : t('share.revoked', {name: shareName(subject)}) : t('share.saved', {name: shareName(subject), permission: sharePermissions[permission][0]}); text('share-feedback', done); $('share-feedback').hidden = false;
+    const undo = work.undoShare(subject, before, revoke ? '' : permission); if (undo) toast(done, {undo});
+  } catch (error) { if (sharingActive(epoch, request, sandbox.id)) shareError(errorText(error)); }
+  finally { if (sharingActive(epoch, request, sandbox.id)) { sharing.submitting = false; renderShares(); if (!$('share-dialog').contains(document.activeElement) && !work.giveBack(place)) $('share-done').focus(); } }
 }
 function saveShare(subject, permission) { return mutateShare(subject, permission); }
 function revokeShare(subject) { return mutateShare(subject, undefined, true); }
 function canManageLimits() { return isOwner() && app.data?.limits?.can_manage === true; }
-function quotaLabel(value) { return value === null ? '不限制数量' : Number.isInteger(value) && value > 0 ? `最多 ${value} 台` : '配额待同步'; }
+function quotaLabel(value) { return value === null ? t('limit.none') : Number.isInteger(value) && value > 0 ? t('limit.max', {n: value}) : t('limit.unknown'); }
 function renderAdminControls() {
   const owner = isOwner(); const manageable = canManageLimits(); const inventory = owner ? app.data?.inventory : null;
   $('node-add-open').hidden = !owner; $('node-add-open').disabled = !owner || !app.connected;
   if (!owner && $('node-dialog').open) closeNodePair();
   renderNodePending();
+  $('create-open').hidden = app.authMode === 'sso' && app.user?.role === 'viewer';
   $('limits-open').hidden = !owner; $('limits-open').disabled = !manageable || !app.connected;
-  $('limits-open').title = owner && !manageable ? '当前服务尚未提供配额管理，请联系部署管理员。' : '';
+  attr($('limits-open'), 'title', owner && !manageable ? t('limit.unavailable') : '');
   $('inventory-summary').hidden = !inventory || inventory.scope !== 'project' || app.view === 'members';
-  text('inventory-counts', inventory ? `运行 ${inventory.running ?? '—'} · 已停止 ${inventory.stopped ?? '—'} · 处理中 ${inventory.pending ?? '—'}` : '');
-  text('inventory-status', inventory ? inventory.status !== 'known' ? '宿主清单待核对' : inventory.unresolved ? `${inventory.unresolved} 个请求待核对` : inventory.untracked_running ? `${inventory.untracked_running} 台宿主 VM 未关联当前项目` : '' : '');
-  $('sandbox-search').placeholder = owner ? '搜索名称、ID、节点或所有者…' : '搜索名称、ID 或节点…';
-  $('sandbox-search').setAttribute('aria-label', owner ? '搜索实例名称、ID、节点或所有者' : '搜索实例名称、ID 或节点');
-  if (app.view === 'sandboxes') text('page-subtitle', owner ? '当前项目全部实例，统一查看与管理。' : '打开环境，继续工作。');
+  text('inventory-counts', inventory ? t('inventory.counts', {running: inventory.running ?? '—', stopped: inventory.stopped ?? '—', pending: inventory.pending ?? '—'}) : '');
+  text('inventory-status', inventory ? inventory.status !== 'known' ? t('inventory.unchecked') : inventory.unresolved ? t('inventory.unresolved', {n: inventory.unresolved}) : inventory.untracked_running ? t('inventory.untracked', {n: inventory.untracked_running}) : '' : '');
+  const others = owner || (app.data?.sandboxes || []).some(shownOwner);
+  attr($('sandbox-search'), 'placeholder', others ? t('list.search.owner') : t('list.search'));
+  attr($('sandbox-search'), 'aria-label', others ? t('list.search.owner.label') : t('list.search.label'));
   if (!manageable && $('limits-dialog').open) { app.limitsRequest++; $('limits-dialog').close(); clearQuotaForm(); }
   if (manageable && $('limits-dialog').open) renderQuotaInventory();
   renderControlPlaneQuotas();
@@ -250,7 +252,7 @@ function renderQuotaControls() {
   $('limits-mode').disabled = disabled; $('limits-max').disabled = disabled || $('limits-mode').value === 'unlimited';
   $('limits-number-field').hidden = $('limits-mode').value === 'unlimited';
   $('limits-save').disabled = disabled; $('limits-close').disabled = app.limitsSubmitting; $('limits-cancel').disabled = app.limitsSubmitting;
-  text('limits-save', app.limitsSubmitting ? '保存中…' : app.limitsLoading ? '读取中…' : '保存配额');
+  text('limits-save', app.limitsSubmitting ? t('common.saving') : app.limitsLoading ? t('common.loading') : t('quota.save'));
 }
 function clearQuotaForm() {
   app.limitsLoading = false; app.limitsSubmitting = false;
@@ -260,15 +262,15 @@ function clearQuotaForm() {
 }
 function renderQuotaInventory() {
   const inventory = app.data?.inventory;
-  text('limits-allocated', inventory?.allocated === undefined ? '—' : `${inventory.allocated} 台`);
-  text('limits-usage-note', inventory ? `宿主实际运行 ${inventory.actual_running ?? '—'} 台 · 处理中 ${inventory.pending ?? '—'} · 结果待核对 ${inventory.unresolved ?? '—'}${inventory.status !== 'known' ? '。宿主清单尚未核对完成。' : ''}` : '尚未取得宿主清单。');
+  text('limits-allocated', inventory?.allocated === undefined ? '—' : t('quota.machines', {n: inventory.allocated}));
+  text('limits-usage-note', inventory ? live`${t('inventory.usage', {running: inventory.actual_running ?? '—', pending: inventory.pending ?? '—', unresolved: inventory.unresolved ?? '—'})}${inventory.status !== 'known' ? t('inventory.usage.unchecked') : ''}` : t('inventory.none'));
   const sources = $('limits-sources'); sources.replaceChildren();
   for (const source of inventory?.sources || []) {
-    const group = el('section', 'quota-source-group'); const row = el('div', 'quota-source'); row.append(el('span', '', source.name), el('span', '', `运行 ${source.running ?? '—'} · 停止 ${source.stopped ?? '—'} · 未知 ${source.unknown ?? '—'}`)); group.append(row);
-    for (const instance of source.instances || []) { const entry = el('div', 'quota-instance'); entry.append(el('span', 'mono', instance.name), badge(instance.state), el('small', '', instance.managed ? '当前项目' : '未关联项目')); group.append(entry); }
+    const group = el('section', 'quota-source-group'); const row = el('div', 'quota-source'); row.append(el('span', '', source.name), el('span', '', t('inventory.source', {running: source.running ?? '—', stopped: source.stopped ?? '—', unknown: source.unknown ?? '—'}))); group.append(row);
+    for (const instance of source.instances || []) { const entry = el('div', 'quota-instance'); entry.append(el('span', 'mono', instance.name), badge(instance.state), el('small', '', instance.managed ? t('inventory.managed') : t('inventory.unmanaged'))); group.append(entry); }
     sources.append(group);
   }
-  if (!sources.children.length) sources.append(el('p', '', '暂无可核对的运行环境。'));
+  if (!sources.children.length) sources.append(el('p', '', t('inventory.empty')));
 }
 async function openLimits() {
   if (!canManageLimits() || !app.connected) return;
@@ -278,35 +280,36 @@ async function openLimits() {
   try {
     const result = await api('/api/admin/limits');
     if (epoch !== app.authEpoch || request !== app.limitsRequest || !canManageLimits() || !$('limits-dialog').open) return;
-    if (result.limits?.can_manage !== true || (result.limits.max_vms !== null && (!Number.isInteger(result.limits.max_vms) || result.limits.max_vms < 1 || result.limits.max_vms > 10000))) throw new Error('配额响应无效，请刷新后重试。');
+    if (result.limits?.can_manage !== true || (result.limits.max_vms !== null && (!Number.isInteger(result.limits.max_vms) || result.limits.max_vms < 1 || result.limits.max_vms > 10000))) throw problem('limit.invalid');
     app.data.limits = result.limits; app.limitsRevision++; renderMetrics();
     $('limits-mode').value = result.limits.max_vms === null ? 'unlimited' : 'limited'; $('limits-max').value = result.limits.max_vms === null ? '' : String(result.limits.max_vms);
-  } catch (error) { if (epoch === app.authEpoch && request === app.limitsRequest && canManageLimits()) { text('limits-error', error.message); $('limits-error').hidden = false; } }
+  } catch (error) { if (epoch === app.authEpoch && request === app.limitsRequest && canManageLimits()) { text('limits-error', errorText(error)); $('limits-error').hidden = false; } }
   finally { if (epoch === app.authEpoch && request === app.limitsRequest) { app.limitsLoading = false; renderQuotaControls(); } }
 }
 async function saveLimits(event) {
   event.preventDefault(); if (!canManageLimits() || !app.connected || app.limitsLoading || app.limitsSubmitting || !$('limits-dialog').open) return;
   const max = $('limits-mode').value === 'unlimited' ? null : Number($('limits-max').value);
-  if (max !== null && (!Number.isInteger(max) || max < 1 || max > 10000)) { text('limits-error', '请输入 1–10000 之间的整数，或选择不限制数量。'); $('limits-error').hidden = false; return; }
+  if (max !== null && (!Number.isInteger(max) || max < 1 || max > 10000)) { text('limits-error', t('limit.range')); $('limits-error').hidden = false; return; }
   const epoch = app.authEpoch; const request = ++app.limitsRequest; app.limitsSubmitting = true; $('limits-error').hidden = true; renderQuotaControls();
   try {
     const result = await api('/api/admin/limits', {max_vms: max});
     if (epoch !== app.authEpoch || request !== app.limitsRequest || !canManageLimits()) return;
-    if (result.limits?.can_manage !== true || result.limits.max_vms !== max) throw new Error('未能确认配额保存结果，请关闭后重新读取。');
-    app.data.limits = result.limits; app.limitsRevision++; $('limits-dialog').close(); renderMetrics(); toast(`运行配额已更新：${quotaLabel(max)}。`);
-  } catch (error) { if (epoch === app.authEpoch && request === app.limitsRequest && canManageLimits()) { text('limits-error', error.message); $('limits-error').hidden = false; } }
+    if (result.limits?.can_manage !== true || result.limits.max_vms !== max) throw problem('limit.unconfirmed');
+    app.data.limits = result.limits; app.limitsRevision++; $('limits-dialog').close(); renderMetrics(); toast(t('limit.saved', {limit: quotaLabel(max)}));
+  } catch (error) { if (epoch === app.authEpoch && request === app.limitsRequest && canManageLimits()) { text('limits-error', errorText(error)); $('limits-error').hidden = false; } }
   finally { if (epoch === app.authEpoch && request === app.limitsRequest) { app.limitsSubmitting = false; renderQuotaControls(); } }
 }
 function isReady(sandbox) { const node = nodeFor(sandbox?.node_id); return Boolean(canAccess(sandbox, 'use') && app.connected && sandbox && node?.online && !node.revoked && !sandbox.access_revoked && lower(sandbox.observed) === 'running' && lower(sandbox.readiness) === 'ready' && lower(sandbox.desired) === 'running' && !pending(sandbox)); }
-function actionButton(sandbox, action) {
-  const button = el('button', 'button secondary compact'); button.type = 'button';
+function actionButton(sandbox, action, {compact = false} = {}) {
+  const button = el('button', compact ? 'icon-button' : 'button'); button.type = 'button'; button.dataset.key = `${action}:${sandbox.id}`;
   const inProgress = pending(sandbox);
-  setButtonContent(button, action === 'start' ? 'play' : 'stop', inProgress ? '处理中…' : labels[action]);
+  setButtonContent(button, action === 'start' ? 'play' : 'stop', inProgress ? t('common.working') : actionLabels[action]);
+  if (compact) { const label = t('list.' + action, {name: sandbox.name}); attr(button, 'aria-label', label); attr(button, 'title', label); }
   const observed = lower(sandbox.observed); const node = nodeFor(sandbox.node_id);
   button.disabled = !canAccess(sandbox, 'manage') || !app.connected || !node?.online || node.revoked || sandbox.access_revoked || pending(sandbox) || (action === 'start' ? observed !== 'stopped' : observed !== 'running');
   button.addEventListener('click', () => lifecycle(sandbox, action)); return button;
 }
-function disableActions() { app.sandboxSignature = null; ['create-submit', 'create-open', 'terminal-connect', 'terminal-empty-connect', 'overview-connect', 'mount-refresh', 'files-refresh', 'files-up', 'file-search', 'limits-open', 'limits-save', 'limits-mode', 'limits-max', 'node-add-open', 'node-approve', 'node-pair-create', 'share-open', 'share-save', 'share-member', 'share-permission', 'invite-create-submit', 'invite-role', 'invite-ttl', 'invite-max-uses', 'members-refresh', 'team-submit', 'invite-accept-confirm'].forEach(id => { $(id).disabled = true; }); document.querySelectorAll('.row-actions button, #detail-lifecycle button, [data-root], #share-list button, #share-list select, #member-rows button, #member-rows select, #invite-rows button').forEach(button => { button.disabled = true; }); }
+function disableActions() { app.sandboxSignature = app.nodeSignature = app.memberSignature = null; ['create-submit', 'create-open', 'terminal-connect', 'terminal-empty-connect', 'mount-refresh', 'files-refresh', 'files-up', 'file-search', 'limits-open', 'limits-save', 'limits-mode', 'limits-max', 'node-add-open', 'node-approve', 'node-pair-create', 'share-open', 'share-save', 'share-member', 'share-permission', 'invite-create-submit', 'invite-role', 'invite-ttl', 'invite-max-uses', 'members-refresh', 'team-submit', 'invite-accept-confirm'].forEach(id => { $(id).disabled = true; }); document.querySelectorAll('.row-actions button, #computer-actions button, #detail-lifecycle button, [data-root], #share-list button, #share-list select, #member-rows button, #member-rows select, #invite-rows button').forEach(button => { button.disabled = true; }); }
 function formatGiB(mib) {
   if (!Number.isFinite(mib) || mib < 0) return '—';
   const gib = mib / 1024;
@@ -346,11 +349,11 @@ function quotaDiskUsage(usage) {
   if (Number.isFinite(usage.disk_gib)) return usage.disk_gib;
   return undefined;
 }
-function roleLabel(role) { return Object.hasOwn(roleLabels, role) ? roleLabels[role] : (role || '成员'); }
+function roleLabel(role) { return Object.hasOwn(roleLabels, role) ? roleLabels[role] : (role || t('role.member')); }
 function renderMetrics() {
-  const data = app.data; if (!data) return;
+  const data = app.data; if (!data) return; $('totals').hidden = false;
   const boxes = data.sandboxes.filter(s => lower(s.observed) !== 'deleted'); const running = boxes.filter(s => lower(s.observed) === 'running');
-  text('metric-nodes', data.nodes.filter(n => n.online && !n.revoked).length);
+  const online = data.nodes.filter(n => n.online && !n.revoked).length; text('metric-nodes', online); text('metric-nodes-label', t('list.online', {n: online}));
   const projectQuota = app.quotas?.project;
   if (projectQuota && (projectQuota.quota || projectQuota.limits || projectQuota.usage)) {
     const usage = projectQuota.usage || {};
@@ -370,47 +373,48 @@ function renderMetrics() {
     const rawMaxDisk = effectiveQuotaLimit(projectQuota, 'max_disk_gib');
     const maxDisk = Number.isFinite(rawMaxDisk) && rawMaxDisk > 0 ? rawMaxDisk : null;
     text('metric-running', activeBoxes);
-    const limitSuffix = maxBoxes !== null ? `/ 配额 ${maxBoxes} 台` : `/ ${quotaLabel(data.limits?.max_vms)}`;
-    text('metric-limit', reservedBoxes > 0 ? `(+${reservedBoxes} 预留) ${limitSuffix}` : limitSuffix);
-    const vcpuPart = reservedVcpu > 0 ? `${activeVcpu}+${reservedVcpu}` : `${activeVcpu}`;
-    text('metric-cpu', maxVcpu !== null ? `${vcpuPart} / ${maxVcpu} vCPU` : `${vcpuPart} vCPU`);
-    const memPart = reservedMem > 0 ? `${formatGiB(activeMem)}+${formatGiB(reservedMem)}` : formatGiB(activeMem);
-    text('metric-memory', maxMem !== null ? `· ${memPart} / ${formatGiB(maxMem)} GiB` : `/ ${memPart} GiB 已分配`);
+    const limitSuffix = maxBoxes !== null ? t('metric.quota', {n: maxBoxes}) : live`/ ${quotaLabel(data.limits?.max_vms)}`;
+    text('metric-limit', reservedBoxes > 0 ? live`${t('metric.reserved', {n: reservedBoxes})} ${limitSuffix}` : limitSuffix);
+    const vcpu = maxVcpu !== null ? `${activeVcpu} / ${maxVcpu} vCPU` : `${activeVcpu} vCPU`;
+    text('metric-cpu', reservedVcpu > 0 ? live`${vcpu} ${t('metric.reserved', {n: reservedVcpu})}` : vcpu);
+    const memory = maxMem !== null ? `· ${formatGiB(activeMem)} / ${formatGiB(maxMem)} GiB` : t('metric.allocated', {size: formatGiB(activeMem)});
+    text('metric-memory', reservedMem > 0 ? live`${memory} ${t('metric.reserved', {n: formatGiB(reservedMem)})}` : memory);
     const hasDisk = Number.isFinite(diskUsed) || Number.isFinite(rawMaxDisk);
     $('metric-disk-wrap').hidden = !hasDisk;
-    if (hasDisk) text('metric-disk', `${formatNumber(diskUsed ?? 0)} / ${maxDisk !== null ? formatNumber(maxDisk) : '不限'} GiB`);
+    if (hasDisk) text('metric-disk', maxDisk !== null ? `${formatNumber(diskUsed ?? 0)} / ${formatNumber(maxDisk)} GiB` : live`${formatNumber(diskUsed ?? 0)} GiB / ${t('common.unlimited')}`);
     const rawMaxSnap = effectiveQuotaLimit(projectQuota, 'max_snapshots');
     const hasSnap = Number.isFinite(usage.snapshots) || Number.isFinite(rawMaxSnap);
     $('metric-snapshot-wrap').hidden = !hasSnap;
-    if (hasSnap) text('metric-snapshots', `${usage.snapshots ?? 0} / ${Number.isFinite(rawMaxSnap) && rawMaxSnap > 0 ? rawMaxSnap : '不限'}`);
+    if (hasSnap) text('metric-snapshots', live`${usage.snapshots ?? 0} / ${Number.isFinite(rawMaxSnap) && rawMaxSnap > 0 ? rawMaxSnap : t('common.unlimited')}`);
   } else {
     text('metric-running', running.length);
     text('metric-cpu', `${running.reduce((n, s) => n + (s.resources?.vcpu || 0), 0)} vCPU`);
-    text('metric-memory', `/ ${(running.reduce((n, s) => n + (s.resources?.memory_mib || 0), 0) / 1024).toFixed(0)} GiB 已分配`);
-    text('metric-limit', `/ ${quotaLabel(data.limits?.max_vms)}`);
+    text('metric-memory', t('metric.allocated', {size: (running.reduce((n, s) => n + (s.resources?.memory_mib || 0), 0) / 1024).toFixed(0)}));
+    text('metric-limit', live`/ ${quotaLabel(data.limits?.max_vms)}`);
     $('metric-disk-wrap').hidden = true;
     $('metric-snapshot-wrap').hidden = true;
   }
-  text('metric-storage', data.storage.length);
-  if (!currentWorkspace() && !app.workspaces.length) text('project-label', `${data.project || 'default'} · ${app.authMode === 'sso' ? '个人与团队算力池' : '本地工作空间'}`);
-  text('nav-count', boxes.length);
+  text('metric-storage', data.storage.length); text('metric-storage-label', t('list.sources', {n: data.storage.length}));
+  if (!currentWorkspace() && !app.workspaces.length) text('project-label', live`${data.project || 'default'} · ${app.authMode === 'sso' ? t('workspace.shared') : t('workspace.local')}`);
   $('create-open').disabled = !canWrite() || !app.connected || !data.nodes.some(usableNode); $('create-submit').disabled = app.createSubmitting || $('create-open').disabled; renderAdminControls();
 }
+// The name that the row shows. An id is searched by owners only.
+function shownOwner(sandbox) { const name = sandbox.owner ? personName(sandbox.owner) : ''; return name === sandbox.owner ? '' : name; }
 function filteredSandboxes(sandboxes, query = '', status = 'all') {
   const needle = query.trim().toLowerCase();
   return sandboxes.filter(sandbox => {
     const observed = lower(sandbox.observed);
     if (observed === 'deleted') return false;
-    const matchesText = [sandbox.name, sandbox.id, nodeFor(sandbox.node_id)?.name, sandbox.node_id, ...(isOwner() ? [sandbox.owner] : [])].some(value => lower(value).includes(needle));
+    const matchesText = [sandbox.name, sandbox.id, nodeFor(sandbox.node_id)?.name, sandbox.node_id, ...(isOwner() ? [sandbox.owner] : []), shownOwner(sandbox)].some(value => lower(value).includes(needle));
     const inProgress = pending(sandbox) || ['creating', 'starting', 'stopping', 'deleting'].includes(observed);
-    const attention = sandbox.access_revoked || !nodeFor(sandbox.node_id)?.online || ['failed', 'unknown'].includes(observed) || (observed === 'running' && lower(sandbox.readiness) !== 'ready');
+    const attention = sandbox.access_revoked || !nodeFor(sandbox.node_id)?.online || ['failed', 'unknown'].includes(observed) || (observed === 'running' && lower(sandbox.readiness) !== 'ready') || work.statusKey(sandbox) === 'need';
     return matchesText && (status === 'all' || (status === 'pending' ? inProgress : status === 'attention' ? attention : observed === status));
   });
 }
 async function copyText(value, label) {
   if (!value) return;
-  try { await navigator.clipboard.writeText(value); toast(`${label}已复制`); }
-  catch { toast('浏览器未允许复制，请选中文本后手动复制。'); }
+  try { await navigator.clipboard.writeText(value); toast(t('toast.copied', {what: label})); }
+  catch { toast(t('toast.copyBlocked')); }
 }
 function routeFromSearch(search) {
   const params = new URLSearchParams(search);
@@ -438,57 +442,164 @@ function clearInviteFromURL() {
 function syncRoute() {
   if (typeof location === 'undefined' || typeof history === 'undefined') return;
   const url = new URL(location.href);
-  url.searchParams.delete('view'); url.searchParams.delete('instance'); url.searchParams.delete('tab'); url.hash = '';
+  url.searchParams.delete('view'); url.searchParams.delete('instance'); url.searchParams.delete('tab'); url.searchParams.delete('computer'); url.hash = '';
   if (app.view !== 'sandboxes') url.searchParams.set('view', app.view);
-  if ($('detail-dialog').open && app.selected) { url.searchParams.set('instance', app.selected); if (app.tab !== 'overview') url.searchParams.set('tab', app.tab); }
+  if (app.view === 'sandboxes' && $('detail-dialog').open && app.selected) { url.searchParams.set('instance', app.selected); if (app.tab !== 'overview') url.searchParams.set('tab', app.tab); }
+  if (app.view === 'nodes' && $('computer-dialog').open && app.computer) url.searchParams.set('computer', app.computer);
   history.replaceState(null, '', url.pathname + url.search);
 }
+function emptyState(title, help, label, run, disabled = false) {
+  const box = el('div', 'empty'); box.append(el('h2', '', title), el('p', '', help));
+  if (label) { const button = el('button', 'button', label); button.type = 'button'; button.disabled = disabled; button.addEventListener('click', run); box.append(button); }
+  return box;
+}
+function openedSandbox() { return $('detail-dialog').open ? app.selected : null; }
 function renderSandboxes() {
   if (!app.data) return;
   const query = $('sandbox-search').value.trim().toLowerCase(); const status = $('sandbox-status').value || 'all'; const boxes = filteredSandboxes(app.data.sandboxes, query, status);
-  const total = app.data.sandboxes.filter(s => lower(s.observed) !== 'deleted').length;
-  text('result-count', query || status !== 'all' ? `${boxes.length} / ${total} 个实例` : `${total} 个实例`); $('filter-clear').hidden = !query && status === 'all';
-  const signature = JSON.stringify([query, status, app.selected, app.authorized, app.connected, isOwner(), boxes.map(sandbox => { const node = nodeFor(sandbox.node_id); return [sandbox.id, sandbox.name, sandbox.owner, sandbox.access, sandbox.observed, sandbox.readiness, sandbox.node_id, sandbox.runtime, sandbox.environment?.arch, sandbox.resources, sandbox.access_revoked, pending(sandbox), node?.name, node?.online, node?.revoked]; })]);
+  const total = app.data.sandboxes.filter(s => lower(s.observed) !== 'deleted').length; const opened = openedSandbox();
+  text('result-count', query || status !== 'all' ? t('list.countFiltered', {shown: boxes.length, n: total}) : t('list.count', {n: total})); $('filter-clear').hidden = !query && status === 'all';
+  renderRail();
+  const signature = JSON.stringify([query, status, app.grouping, opened, app.authorized, app.connected, isOwner(), app.data.nodes.length, $('create-open').disabled, boxes.map(sandbox => { const node = nodeFor(sandbox.node_id); const op = operationsFor(sandbox.id)[0]; return [sandbox.id, sandbox.name, sandbox.owner, sandbox.owner ? personName(sandbox.owner) : '', sandbox.access, sandbox.observed, sandbox.readiness, sandbox.reason, sandbox.node_id, sandbox.runtime, sandbox.environment?.arch, sandbox.resources, sandbox.access_revoked, pending(sandbox), work.statusKey(sandbox), op?.id, op?.state, op?.updated_at, node?.name, node?.online, node?.revoked, app.grouping === 'computer' ? node?.status : 0]; })]);
   if (signature === app.sandboxSignature) return; app.sandboxSignature = signature;
-  const container = $('sandbox-rows'); container.replaceChildren();
-  if (!boxes.length) {
-    const row = el('tr'); const cell = el('td', 'empty'); cell.colSpan = 5;
-    const filtered = query || status !== 'all';
-    cell.append(icon(filtered ? 'search' : 'box', 'empty-icon'), el('h3', '', filtered ? '没有匹配的实例' : '从一个工作环境开始'), el('p', '', filtered ? '调整关键词或状态筛选，查看其他实例。' : canWrite() ? '创建实例，代码、终端和工作盘集中在同一个环境。' : '当前项目还没有可查看的实例。'));
-    const action = el('button', 'button secondary', filtered ? '清除筛选' : '创建实例');
-    if (filtered) action.addEventListener('click', clearFilters);
-    else { action.disabled = $('create-open').disabled; action.addEventListener('click', () => $('create-open').click()); }
-    if (filtered || canWrite()) cell.append(action); row.append(cell); container.append(row);
-  }
-  for (const sandbox of boxes) {
-    const row = el('tr', sandbox.id === app.selected ? 'selected' : ''); const nameCell = el('td'); const nameButton = el('button', 'name-button'); nameButton.type = 'button'; nameButton.setAttribute('aria-label', `打开 ${sandbox.name}`);
-    const nameText = el('span', '', sandbox.name); nameText.append(el('small', '', short(sandbox.id))); nameButton.append(icon('box', 'vm-icon'), nameText); nameButton.addEventListener('click', () => select(sandbox.id)); nameCell.append(nameButton); if (sandbox.owner) { const owner = el('span', 'row-sub instance-owner', `${accessLabel(sandbox)} · ${sandbox.owner}`); owner.title = sandbox.owner || ''; nameCell.append(owner); }
-    const statusCell = el('td'); statusCell.append(badge(sandbox.observed), el('span', 'row-sub', labels[lower(sandbox.readiness)] || sandbox.readiness || '等待就绪检查'));
-    const nodeCell = el('td'); nodeCell.append(el('span', 'node-name', nodeFor(sandbox.node_id)?.name || short(sandbox.node_id)), el('span', 'row-sub', `${sandbox.runtime} · ${sandbox.environment?.arch || '—'}`));
-    const configCell = el('td', 'resource-text', `${sandbox.resources?.vcpu || 0} vCPU · ${(sandbox.resources?.memory_mib || 0) / 1024} GiB`);
-    const actionCell = el('td'); const actions = el('div', 'row-actions'); const open = el('button', 'text-button', '打开'); open.addEventListener('click', () => select(sandbox.id)); actions.append(open); actions.append(actionButton(sandbox, lower(sandbox.observed) === 'stopped' ? 'start' : 'stop')); actionCell.append(actions);
-    row.append(nameCell, statusCell, nodeCell, configCell, actionCell); container.append(row);
+  const container = $('sandbox-rows');
+  work.keepFocus(container, () => {
+    container.replaceChildren();
+    if (!boxes.length) {
+      if (query || status !== 'all') container.append(emptyState(t('list.noMatch'), t('list.noMatch.help'), t('list.clear'), clearFilters));
+      else if (!app.data.nodes.length && isOwner()) container.append(emptyState(t('list.empty'), t('list.empty.noComputer'), t('node.add'), () => { changeView('nodes'); void openNodePair(); }, $('node-add-open').disabled));
+      else container.append(emptyState(t('list.empty'), canWrite() ? t('list.empty.help') : t('list.empty.viewer'), canWrite() ? t('create.open') : null, () => openCreate(), $('create-open').disabled));
+      return;
+    }
+    work.groups(boxes, app.grouping).forEach((group, index) => {
+      const section = el('section', 'group'); section.dataset.group = group.id; const title = el('h2', 'group-title'); title.id = 'sandbox-group-' + index; section.setAttribute('aria-labelledby', title.id);
+      title.append(el('span', '', group.title), el('span', 'count', group.items.length)); if (group.node) title.append(...computerLoad(group.node));
+      const rows = el('ul', 'rows'); for (const item of group.items) rows.append(sandboxRow(item, opened)); section.append(title, rows); container.append(section);
+    });
+  });
+}
+function computerLoad(node) {
+  const limits = node.status?.limits || node.limits || {}, capacity = node.status?.capacity; const parts = [];
+  if (work.nodeNeed(node)) { const state = nodeDisplayState(node); parts.push(badge(state.state, state.label)); }
+  if (capacity) parts.push(el('span', 'load', `${capacity.allocated_vcpu ?? 0} / ${limits.max_vcpu ?? '—'} vCPU · ${formatGiB(capacity.allocated_memory_mib || 0)} / ${formatGiB(limits.max_memory_mib)} GiB`));
+  return parts;
+}
+function sandboxRow({sandbox, need}, opened) {
+  const row = el('li', ['row', need ? 'need' : '', sandbox.id === opened ? 'selected' : ''].filter(Boolean).join(' ')); row.dataset.id = sandbox.id;
+  const open = el('button', 'row-open'); open.type = 'button'; open.dataset.open = sandbox.id; open.dataset.key = 'open:' + sandbox.id; if (sandbox.id === opened) open.setAttribute('aria-current', 'true');
+  open.append(el('strong', '', sandbox.name)); if (sandbox.owner && sandbox.owner !== app.user?.subject) { const name = el('small', '', personName(sandbox.owner)); name.title = sandbox.owner; open.append(name); } open.title = sandbox.id;
+  open.addEventListener('click', () => select(sandbox.id));
+  const state = el('span', 'row-state'); state.append(need ? badge(need.state, need.text) : badge(sandbox.observed));
+  const note = el('span', 'row-note'); const said = work.rowNote(sandbox); note.append(said?.nodeType ? said : el('span', '', said));
+  const actions = el('div', 'row-actions'); if (isReady(sandbox)) { const enter = el('button', 'icon-button'), label = t('list.terminal', {name: sandbox.name}); enter.type = 'button'; enter.dataset.key = 'terminal:' + sandbox.id; enter.append(icon('terminal')); attr(enter, 'aria-label', label); attr(enter, 'title', label); enter.addEventListener('click', () => work.openTerminal(sandbox)); actions.append(enter); }
+  const action = actionButton(sandbox, lower(sandbox.observed) === 'stopped' ? 'start' : 'stop', {compact: true}); if (!action.disabled) actions.append(action);
+  const line = el('span', 'row-line'); line.append(state, note);
+  row.append(open, line, el('span', 'row-node', nodeFor(sandbox.node_id)?.name || short(sandbox.node_id)), el('span', 'row-size', `${sandbox.resources?.vcpu || 0} vCPU · ${formatGiB(sandbox.resources?.memory_mib || 0)} GiB`), actions);
+  return row;
+}
+function renderRail() {
+  const counts = work.counts();
+  for (const [view, label, need, quiet] of [['sandboxes', 'nav.sandboxes', counts.needSandboxes, 0], ['nodes', 'nav.computers', counts.needNodes, 0], ['operations', 'nav.activity', 0, counts.activeOperations]]) {
+    const badgeNode = $('rail-count-' + view); badgeNode.classList.toggle('need', need > 0); text('rail-count-' + view, need || quiet || '');
+    const button = document.querySelector?.(`.rail-item[data-view=${view}]`); if (button) attr(button, 'aria-label', need ? live`${t(label)}, ${t('nav.need', {n: need})}` : quiet ? live`${t(label)}, ${t('nav.active', {n: quiet})}` : t(label));
   }
 }
+function usageBar(label, value, used, max) {
+  const row = el('div', 'bar'); row.append(el('span', '', label), el('span', '', value));
+  if (max > 0) { const meter = el('meter'); meter.min = 0; meter.max = max; meter.value = Math.min(max, used); attr(meter, 'aria-label', live`${label} ${value}`); row.append(meter); }
+  return row;
+}
+function currentComputer() { return $('computer-dialog').open ? app.data?.nodes.find(node => node.id === app.computer) || null : null; }
 function renderNodes() {
-  const container = $('node-cards'); const signature = JSON.stringify([app.data.nodes, isOwner(), canWrite(), app.connected, [...app.busy].filter(key => key.startsWith('probe:'))]); if (app.nodeSignature === signature) return; app.nodeSignature = signature; const focused = container.contains(document.activeElement) ? document.activeElement?.id : null; container.replaceChildren();
-  if (!app.data.nodes.length) { const empty = el('div', 'panel empty node-empty'); empty.append(icon('box', 'empty-icon'), el('h3', '', '接入你的第一台计算节点'), el('p', '', isOwner() ? '在你的 Mac 或 Linux 机器上运行一条命令，即可接入当前工作空间。' : '工作空间管理员接入计算节点后，你就可以在这里创建工作环境。')); if (isOwner()) { const button = el('button', 'button primary', '添加节点'); button.addEventListener('click', openNodePair); empty.append(button); } container.append(empty); return; }
-  for (const node of app.data.nodes) {
-    const state = nodeDisplayState(node); const card = el('article', 'panel node-card'); const header = el('div', 'node-card-head'); header.append(el('h3', '', node.name), badge(state.state, state.label));
-    const list = el('dl'); for (const [label, value] of [['节点 ID', node.id], ['归属项目', node.project], ['最近心跳', time(node.last_seen)], ['归属', node.owner_kind === 'project' ? '项目共享节点' : node.owner || '—']]) list.append(el('dt', '', label), el('dd', '', value)); card.append(header, list);
-    if (node.status) { const status = node.status, limits = status.limits || node.limits || {}, capacity = status.capacity || {}; const resources = el('div', 'node-capacity'); resources.append(el('span', '', `${capacity.allocated_vcpu ?? 0} / ${limits.max_vcpu ?? '—'} vCPU 已分配`), el('span', '', `${((capacity.allocated_memory_mib || 0) / 1024).toFixed(1)} / ${(limits.max_memory_mib || 0) / 1024} GiB 内存`), el('span', '', `宿主磁盘可用 ${bytes(capacity.disk_free_bytes)} · 最少保留 ${limits.min_free_disk_gib ?? '—'} GiB`)); if (capacity.reserved_vcpu || capacity.reserved_memory_mib) resources.append(el('span', '', `处理中预留 ${capacity.reserved_vcpu || 0} vCPU · ${((capacity.reserved_memory_mib || 0) / 1024).toFixed(1)} GiB`)); card.append(resources); if (status.reason) card.append(el('p', 'field-help', status.reason)); }
-    for (const cap of node.capabilities || []) card.append(el('div', 'capability', `${cap.runtime} / ${cap.arch} · ${cap.available ? '可用' : '不可用'} · ${cap.network_isolation ? '已报告网络隔离' : '隔离未验证'}${cap.reason ? ` · ${cap.reason}` : ''}`)); container.append(card);
-    const actions = el('div', 'node-card-actions'); const create = el('button', 'button secondary compact', '创建 VM'); create.id = `node-create-${node.id}`; create.disabled = !canWrite() || !app.connected || !usableNode(node); create.addEventListener('click', () => openCreate(node.id)); actions.append(create); if (isOwner() && node.owner_kind === 'project' && nodeRuntimeReady(node)) { const check = el('button', 'text-button', app.busy.has(`probe:${node.id}`) ? '检查中…' : '检查连接'); check.id = `node-probe-${node.id}`; check.disabled = app.busy.has(`probe:${node.id}`); check.addEventListener('click', () => checkNodeAccess(node.id, check)); actions.append(check); } card.append(actions);
-  }
-  if (focused) document.getElementById(focused)?.focus();
+  const container = $('node-cards'), opened = currentComputer(); if (app.computer && $('computer-dialog').open && !opened) return closeComputer();
+  if (opened && $('computer-seen')) text('computer-seen', time(opened.last_seen));
+  // Times that move at every sync do not redraw: a selection, the focus and a reader's place would be lost.
+  const signature = JSON.stringify([app.data.nodes.map(computerShown), opened?.id, app.data.sandboxes.map(box => [box.id, box.name, box.node_id, box.observed, box.readiness, box.resources, pending(box), work.need(box)?.code]), isOwner(), canWrite(), app.connected, [...app.busy].filter(key => key.startsWith('probe:'))]); if (app.nodeSignature === signature) return; app.nodeSignature = signature;
+  work.keepFocus(container, () => {
+    container.replaceChildren();
+    if (!app.data.nodes.length) { container.append(emptyState(t('node.empty'), isOwner() ? t('node.empty.owner') : t('node.empty.member'), isOwner() ? t('node.add') : null, openNodePair)); return; }
+    const calm = node => Number(!work.nodeNeed(node)), rows = el('ul', 'rows');
+    for (const node of [...app.data.nodes].sort((a, b) => calm(a) - calm(b) || String(a.name).localeCompare(String(b.name)))) rows.append(computerRow(node, opened));
+    container.append(rows);
+  });
+  if (opened) renderComputer(opened);
 }
+function computerParts(node) {
+  const limits = node.status?.limits || node.limits || {}, capacity = node.status?.capacity || {}, recipe = nodeCreation(node) || node.capabilities?.[0];
+  return {limits, capacity, state: nodeDisplayState(node), runtime: recipe ? live`${runtimeLabel(recipe.runtime)} · ${recipe.arch}` : '',
+    cpu: [`${capacity.allocated_vcpu ?? 0} / ${limits.max_vcpu ?? '—'}`, capacity.allocated_vcpu || 0, limits.max_vcpu],
+    memory: [`${formatGiB(capacity.allocated_memory_mib || 0)} / ${formatGiB(limits.max_memory_mib)} GiB`, capacity.allocated_memory_mib || 0, limits.max_memory_mib]};
+}
+// Everything that is shown of a computer, as it is shown: free disk moves by bytes at every report, "148 GiB" does not.
+function computerShown(node) {
+  const {limits, capacity, state, runtime, cpu, memory} = computerParts(node);
+  return [node.id, node.name, node.project, node.owner_kind, node.owner, node.owner ? personName(node.owner) : '', state, runtime, cpu, memory, bytes(capacity.disk_free_bytes), limits.min_free_disk_gib, capacity.reserved_vcpu, capacity.reserved_memory_mib, computerProblem(node), Boolean(node.status), node.status?.reason, node.setup?.message, node.access_verified_at, node.capabilities?.map(cap => [cap.runtime, cap.arch, cap.available, cap.network_isolation, cap.reason]), usableNode(node), nodeRuntimeReady(node)];
+}
+function computerProblem(node) { return !nodeOnline(node) ? t('node.seen', {time: ago(node.last_seen)}) : node.setup?.state === 'failed' && node.setup.message ? briefReason(node.setup.message) : node.status?.reason && !nodeRuntimeReady(node) ? briefReason(node.status.reason) : ''; }
+function computerRow(node, opened) {
+  const {state, runtime, cpu, memory} = computerParts(node), selected = node.id === opened?.id;
+  const row = el('li', ['row', 'computer', work.nodeNeed(node) ? 'need' : '', selected ? 'selected' : ''].filter(Boolean).join(' ')); row.dataset.id = node.id;
+  const open = el('button', 'row-open'); open.type = 'button'; open.dataset.computer = node.id; open.dataset.key = 'computer:' + node.id; if (selected) open.setAttribute('aria-current', 'true');
+  open.append(el('strong', '', node.name)); open.title = node.id; open.addEventListener('click', () => selectComputer(node.id));
+  const status = el('span', 'row-state'); status.append(badge(state.state, state.label));
+  const load = el('span', 'row-load'); if (node.status) load.append(usageBar('vCPU', ...cpu), usageBar(t('detail.memory'), ...memory));
+  const actions = el('div', 'row-actions');
+  if (canWrite() && app.connected && usableNode(node)) { const create = el('button', 'icon-button'), label = t('node.createOn', {name: node.name}); create.type = 'button'; create.dataset.key = 'create:' + node.id; create.append(icon('plus')); attr(create, 'aria-label', label); attr(create, 'title', label); create.addEventListener('click', () => openCreate(node.id)); actions.append(create); }
+  const line = el('span', 'row-line'); line.append(status, el('span', 'row-note', computerProblem(node)));
+  row.append(open, line, el('span', 'row-node', runtime), load, actions);
+  return row;
+}
+function renderComputer(node) {
+  const {limits, capacity, state, runtime, cpu, memory} = computerParts(node);
+  text('computer-title', node.name); $('computer-status').replaceChildren(badge(state.state, state.label));
+  const actions = $('computer-actions'), body = $('computer-body');
+  work.keepFocus(actions, () => {
+    actions.replaceChildren();
+    if (canWrite()) { const create = el('button', 'button', t('create.open')); create.type = 'button'; create.id = `node-create-${node.id}`; create.dataset.key = create.id; create.disabled = !app.connected || !usableNode(node); create.addEventListener('click', () => openCreate(node.id)); actions.append(create); }
+    if (isOwner() && node.owner_kind === 'project' && nodeRuntimeReady(node)) { const busy = app.busy.has(`probe:${node.id}`); const check = el('button', 'button', busy ? t('common.checking') : t('node.check')); check.type = 'button'; check.id = `node-probe-${node.id}`; check.dataset.key = check.id; check.disabled = busy; check.addEventListener('click', () => checkNodeAccess(node.id, check)); actions.append(check); }
+  });
+  const expanded = Boolean(body.querySelector('details[open]'));
+  work.keepFocus(body, () => {
+    body.replaceChildren();
+    const part = title => { const section = el('section', 'part'); section.append(el('h3', '', title)); body.append(section); return section; };
+    const problem = computerProblem(node); if (problem) body.append(el('p', 'notice', problem));
+    if (node.status) {
+      const use = part(t('node.use')), bars = el('div', 'bars'); bars.append(usageBar('vCPU', ...cpu), usageBar(t('detail.memory'), ...memory)); use.append(bars, el('p', 'quiet', t('node.disk', {free: bytes(capacity.disk_free_bytes), keep: limits.min_free_disk_gib ?? '—'})));
+      if (capacity.reserved_vcpu || capacity.reserved_memory_mib) use.append(el('p', 'quiet', t('node.reserved', {cpu: capacity.reserved_vcpu || 0, memory: formatGiB(capacity.reserved_memory_mib || 0)})));
+    }
+    const boxes = app.data.sandboxes.filter(box => box.node_id === node.id && lower(box.observed) !== 'deleted').sort((a, b) => String(a.name).localeCompare(String(b.name))), here = part(t('node.sandboxes'));
+    if (!boxes.length) here.append(el('p', 'quiet', t('node.sandboxes.none')));
+    else { const rows = el('ul', 'rows'); for (const box of boxes) rows.append(computerBox(box)); here.append(rows); }
+    const checks = part(t('node.checks')), facts = el('dl', 'facts');
+    const verified = Date.parse(node.access_verified_at) > 0;
+    for (const [label, value, id] of [[t('detail.runtime'), runtime || '—'], [t('node.lastSeen'), time(node.last_seen), 'computer-seen'], ...(node.owner_kind === 'project' ? [[t('node.accessChecked'), verified ? time(node.access_verified_at) : t('node.accessNever')]] : []), [t('node.owner'), node.owner_kind === 'project' ? t('node.sharedByWorkspace') : node.owner ? personName(node.owner) : '—']]) { const cell = el('dd', '', value); if (id) cell.id = id; facts.append(el('dt', '', label), cell); }
+    checks.append(facts);
+    const more = el('details', 'more'); more.open = expanded; const summary = el('summary', '', t('detail.technical')); summary.dataset.key = 'more:' + node.id; const technical = el('dl', 'facts');
+    for (const [label, value] of [[t('node.id'), node.id], [t('node.workspace'), node.project], [t('detail.ownerId'), node.owner || '—']]) technical.append(el('dt', '', label), el('dd', 'mono', value));
+    for (const cap of node.capabilities || []) technical.append(el('dt', '', `${cap.runtime} / ${cap.arch}`), el('dd', '', live`${cap.available ? t('node.runtime.available') : t('node.runtime.unavailable')} · ${cap.network_isolation ? t('node.runtime.isolated') : t('node.runtime.notIsolated')}${cap.reason ? live` · ${codeText(cap.reason)}` : ''}`));
+    for (const raw of new Set([node.status?.reason, node.setup?.message].map(rawReason).filter(Boolean))) technical.append(el('dt', '', t('node.reported')), el('dd', 'mono', raw));
+    more.append(summary, technical); checks.append(more);
+  });
+}
+function computerBox(sandbox) {
+  const row = el('li', 'row'); const open = el('button', 'row-open'); open.type = 'button'; open.dataset.key = 'box:' + sandbox.id; open.append(el('strong', '', sandbox.name)); open.addEventListener('click', () => select(sandbox.id));
+  const state = el('span', 'row-state'); const need = work.need(sandbox); state.append(need ? badge(need.state, need.text) : badge(sandbox.observed));
+  row.append(open, state, el('span', 'row-size', `${sandbox.resources?.vcpu || 0} vCPU · ${formatGiB(sandbox.resources?.memory_mib || 0)} GiB`)); return row;
+}
+function selectComputer(id) {
+  if (app.view !== 'nodes') changeView('nodes');
+  app.computer = id; if (!$('computer-dialog').open) $('computer-dialog').show();
+  renderNodes(); syncRoute(); $('computer-body').scrollTop = 0;
+  if (window.matchMedia('(max-width: 860px)').matches) $('computer-close').focus();
+}
+function closeComputer() { if ($('computer-dialog').open) $('computer-dialog').close(); }
 
 // Pairing state is scoped to the current person and project. Only the public
 // session ID is persisted; CSRs, tokens and device keys stay out of the browser.
 const nodePlatforms = [
-  {target: 'darwin/arm64', os: 'darwin', arch: 'arm64', buttonId: 'node-platform-darwin-arm64', statusId: 'node-platform-status-darwin-arm64', label: 'macOS · Apple Silicon', help: '安装固定版本 hbx 与专属轻量隔离环境（Apple Virtualization）；不接管已有 VM，关闭终端后后台守护进程继续运行。'},
-  {target: 'linux/amd64', os: 'linux', arch: 'amd64', buttonId: 'node-platform-linux-amd64', statusId: 'node-platform-status-linux-amd64', label: 'Linux · x86_64 (KVM)', help: '安装固定版本 hbx 并建立节点连接；运行 VM 需宿主管理员预置 /dev/kvm、Firecracker 宿主 helper 及签名匹配的内核与镜像（未预置时仅可连通探针）。紧急停机可在宿主机执行 hbx node panic-stop <sandbox-id>（需相应宿主权限）。'},
-  {target: 'linux/arm64', os: 'linux', arch: 'arm64', buttonId: 'node-platform-linux-arm64', statusId: 'node-platform-status-linux-arm64', label: 'Linux · ARM64 (KVM)', help: '安装固定版本 hbx 并建立节点连接；运行 VM 需宿主管理员预置 /dev/kvm、Firecracker 宿主 helper 及签名匹配的内核与镜像（未预置时仅可连通探针）。紧急停机可在宿主机执行 hbx node panic-stop <sandbox-id>（需相应宿主权限）。'},
+  {target: 'darwin/arm64', os: 'darwin', arch: 'arm64', buttonId: 'node-platform-darwin-arm64', statusId: 'node-platform-status-darwin-arm64', label: 'macOS · Apple Silicon', help: t('pair.help.mac')},
+  {target: 'linux/amd64', os: 'linux', arch: 'amd64', buttonId: 'node-platform-linux-amd64', statusId: 'node-platform-status-linux-amd64', label: 'Linux · x86_64 (KVM)', help: t('pair.help.linux')},
+  {target: 'linux/arm64', os: 'linux', arch: 'arm64', buttonId: 'node-platform-linux-arm64', statusId: 'node-platform-status-linux-arm64', label: 'Linux · ARM64 (KVM)', help: t('pair.help.linux')},
 ];
 const nodePair = {session: null, busy: false, polling: false, timer: null, installedCLI: false, selected: null, claimsSignature: '', origin: '', request: 0, probeAttempt: null, probeError: '', missingSession: false, platform: 'darwin/arm64', supportedTargets: ['darwin/arm64'], bootstrapUnavailable: false, sessionUnavailable: false};
 function parseSupportedTargets(bootstrap) {
@@ -563,13 +674,13 @@ function renderNodePlatforms(approved, finished) {
     const supported = supportedSet.has(item.target);
     button.setAttribute('aria-pressed', String(item.target === active.target));
     button.classList.toggle('is-supported', supported);
-    text(item.statusId, nodePair.bootstrapUnavailable ? '服务暂不可用' : supported ? '已发布 · 可接入' : '未发布 · 暂不可用');
+    text(item.statusId, nodePair.bootstrapUnavailable ? t('pair.platform.offline') : supported ? t('pair.platform.available') : t('pair.platform.missing'));
   }
   const activeSupported = supportedSet.has(active.target);
   if (nodePair.bootstrapUnavailable) {
-    text('node-platform-help', '节点安装服务尚未配置或暂不可用，请待部署管理员配置后点击「重新检查」。');
+    text('node-platform-help', t('pair.help.offline'));
   } else if (!activeSupported) {
-    text('node-platform-help', `当前服务端尚未发布 ${active.label} 安装包，暂不可通过本弹窗生成或复制该平台接入命令；请切换至已发布平台，或联系部署管理员发布对应目标构建。`);
+    text('node-platform-help', t('pair.help.missing', {platform: active.label}));
   } else {
     text('node-platform-help', active.help);
   }
@@ -585,12 +696,13 @@ function rememberNodePair(id) {
   } catch { /* Session progress remains usable without browser storage. */ }
 }
 function nodeDisplayState(node) {
-  if (node.revoked) return {state: 'revoked', label: '身份已撤销'};
-  if (!nodeOnline(node)) return {state: 'offline', label: '离线'};
-  if (usableNode(node)) return {state: 'ready', label: '可创建 VM'};
-  if (node.setup?.state === 'failed') return {state: 'failed', label: '安装需要处理'};
-  if (nodeRuntimeReady(node) && !nodeAccessReady(node)) return {state: 'notready', label: '待验证访问连接'};
-  return {state: 'notready', label: '已连接，待准备'};
+  if (node.revoked) return {state: 'revoked', label: t('node.state.revoked')};
+  if (!nodeOnline(node)) return {state: 'offline', label: t('node.state.offline')};
+  if (usableNode(node)) return {state: 'ready', label: t('node.state.ready')};
+  if (node.setup?.state === 'failed') return {state: 'failed', label: t('node.state.setupFailed')};
+  if (nodeRuntimeReady(node) && !nodeAccessReady(node)) return {state: 'notready', label: t('node.state.checkAccess')};
+  if (node.status?.phase === 'blocked') return {state: 'failed', label: t('node.state.blocked')};
+  return {state: 'notready', label: t('node.state.preparing')};
 }
 function nodePairCommand(origin, id, installed = false) {
   let url; try { url = new URL(origin); } catch { return ''; }
@@ -601,7 +713,7 @@ function nodePairCommand(origin, id, installed = false) {
 }
 function renderNodePending() {
   const visible = isOwner() && Boolean(savedNodePair()); $('node-pending').hidden = !visible;
-  if (visible) text('node-pending-note', nodePair.session?.node_id ? '机器身份已建立，继续查看安装与连接检查。' : '关闭面板不会取消接入，可以随时继续查看。');
+  if (visible) text('node-pending-note', nodePair.session?.node_id ? t('pair.pending.known') : t('pair.pending'));
 }
 function pairError(message) { text('node-pair-error', message || ''); $('node-pair-error').hidden = !message; }
 function pairFeedback(message) { text('node-pair-feedback', message || ''); $('node-pair-feedback').hidden = !message; }
@@ -643,7 +755,7 @@ async function openNodePair() {
       nodePair.bootstrapUnavailable = true;
       nodePair.supportedTargets = [];
       nodePair.session = null;
-      pairError(error.status === 503 ? '节点安装服务尚未配置或暂不可用，请联系部署管理员。' : error.message);
+      pairError(error.status === 503 ? t('pair.offline') : errorText(error));
       return;
     }
     if (request !== nodePair.request) return;
@@ -662,10 +774,10 @@ async function openNodePair() {
       if ([404, 410].includes(error.status) && savedNodePair()) {
         nodePair.missingSession = true;
         rememberNodePair('');
-        pairError(error.message || '之前的配对会话已失效，请重新生成命令。');
+        pairError(t('pair.sessionGone'));
       } else {
         nodePair.sessionUnavailable = true;
-        pairError(error.status === 503 ? '配对服务暂时不可用，请稍后重试。' : error.message);
+        pairError(error.status === 503 ? t('pair.serviceDown') : errorText(error));
       }
     }
   }
@@ -692,10 +804,10 @@ async function pollNodePair() {
     if (node && nodeRuntimeReady(node) && !nodeAccessReady(node) && nodePair.probeAttempt !== node.id && !nodePair.busy) {
       nodePair.probeAttempt = node.id; nodePair.busy = true; renderNodePair();
       try { await api(`/api/nodes/${node.id}/probe`, {}); if (request === nodePair.request) { setNodePairSession(await api(`/api/enrollment-sessions/${id}`)); await refresh(); } }
-      catch (error) { if (request === nodePair.request) { nodePair.probeError = `访问连接尚未通过：${error.message}`; pairError(nodePair.probeError); } }
+      catch (error) { if (request === nodePair.request) { nodePair.probeError = t('pair.accessFailed', {error: errorText(error)}); pairError(nodePair.probeError); } }
       finally { if (request === nodePair.request) { nodePair.busy = false; renderNodePair(); } }
     }
-  } catch (error) { if (request === nodePair.request) pairError(error.message); }
+  } catch (error) { if (request === nodePair.request) pairError(errorText(error)); }
   finally { nodePair.polling = false; scheduleNodePair(); }
 }
 function renderNodeClaims(session) {
@@ -708,8 +820,8 @@ function renderNodeClaims(session) {
     const card = el('label', 'node-claim'); const radio = el('input'); radio.type = 'radio'; radio.name = 'node-claim'; radio.value = claim.attempt_id; radio.checked = claim.attempt_id === nodePair.selected;
     radio.addEventListener('change', () => { nodePair.selected = claim.attempt_id; $('node-key-confirm').checked = false; renderNodePair(); });
     const detail = el('span', 'node-claim-detail'); detail.append(el('strong', '', claim.hostname || claim.name), el('span', 'muted', `${claim.os === 'darwin' ? 'macOS' : claim.os === 'linux' ? 'Linux' : claim.os} · ${claim.arch} · ${claim.name}`));
-    const code = el('span', 'node-verification'); code.append(el('small', '', '核对终端验证码'), el('code', '', claim.verification_code));
-    const fingerprint = el('span', 'node-fingerprint'); fingerprint.append(el('small', '', '设备密钥 SHA-256'), el('code', '', claim.fingerprint));
+    const code = el('span', 'node-verification'); code.append(el('small', '', t('pair.claim.code')), el('code', '', claim.verification_code));
+    const fingerprint = el('span', 'node-fingerprint'); fingerprint.append(el('small', '', t('pair.claim.key')), el('code', '', claim.fingerprint));
     detail.append(fingerprint); card.append(radio, detail, code); list.append(card);
   }
 }
@@ -717,7 +829,7 @@ function renderNodePair() {
   const session = nodePair.session, state = session?.state, approved = ['approved', 'enrolled'].includes(state), finished = ['cancelled', 'expired'].includes(state), node = session?.node;
   const ready = Boolean(node && usableNode(node));
   const unavailable = nodePair.bootstrapUnavailable || nodePair.sessionUnavailable || nodePair.missingSession;
-  text('node-pair-project', `${app.user?.project || '当前工作空间'} · 共享算力池`);
+  text('node-pair-project', live`${app.user?.project || t('workspace.current')} · ${t('workspace.shared')}`);
   renderNodePlatforms(approved, finished);
   $('node-command-section').hidden = approved || finished || unavailable;
   $('node-claims-section').hidden = approved || finished || unavailable || !session?.claims?.length;
@@ -728,38 +840,38 @@ function renderNodePair() {
   for (const [id, active] of [['node-step-command', !unavailable && !approved && !session?.claims?.length], ['node-step-confirm', !unavailable && !approved && Boolean(session?.claims?.length)], ['node-step-ready', !unavailable && approved]]) { $(id).classList.toggle('active', active && !finished); if (active && !finished) $(id).setAttribute('aria-current', 'step'); else $(id).removeAttribute('aria-current'); }
   const platformSupported = !unavailable && isNodePlatformSupported();
   const command = activeNodePairCommand();
-  text('node-install-command', unavailable ? '' : (command || (nodePair.busy ? '正在准备接入命令…' : !platformSupported ? '当前平台尚未发布安装包，暂不可用' : '接入命令尚未生成')));
-  text('node-command-mode', nodePair.installedCLI ? '需要安装 CLI？' : '已安装 CLI？');
+  text('node-install-command', unavailable ? '' : (command || (nodePair.busy ? t('pair.command.preparing') : !platformSupported ? t('pair.command.missing') : t('pair.command.none'))));
+  text('node-command-mode', nodePair.installedCLI ? t('pair.cli.install') : t('node.hasCli'));
   $('node-command-mode').disabled = !platformSupported || nodePair.busy || !session;
   $('node-command-copy').disabled = !command;
   const remaining = session ? Math.max(0, Math.ceil((Date.parse(session.expires_at) - Date.now()) / 1000)) : 0;
-  text('node-pair-expiry', remaining ? `${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, '0')} 后过期` : session ? '等待更新有效期' : '');
-  text('node-waiting-title', session?.claims?.length ? '已发现机器，请核对下方信息' : nodePair.busy && !session ? '正在准备接入' : !platformSupported ? '当前平台暂不可接入' : '等待机器连接');
-  text('node-waiting-description', session?.claims?.length ? '复制命令本身不会授权，确认后才会接入。' : !platformSupported ? '请切换到上方已发布的目标平台后运行接入命令。' : '在目标机器终端运行命令后，这里会自动更新。');
+  text('node-pair-expiry', remaining ? t('pair.expires', {time: `${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, '0')}`}) : session ? t('pair.expiring') : '');
+  text('node-waiting-title', session?.claims?.length ? t('pair.wait.found') : nodePair.busy && !session ? t('pair.wait.preparing') : !platformSupported ? t('pair.wait.missing') : t('pair.wait'));
+  text('node-waiting-description', session?.claims?.length ? t('pair.wait.found.help') : !platformSupported ? t('pair.wait.missing.help') : t('pair.wait.help'));
   if (session && !approved && !unavailable) renderNodeClaims(session);
   const locked = nodePair.busy || !isOwner() || finished || approved || unavailable;
   for (const id of ['node-limit-cpu', 'node-limit-memory', 'node-limit-vms', 'node-limit-disk', 'node-limit-free', 'node-key-confirm']) $(id).disabled = locked;
-  $('node-approve').disabled = locked || !nodePair.selected || !$('node-key-confirm').checked; text('node-approve', nodePair.busy ? '正在确认…' : '确认并接入');
+  $('node-approve').disabled = locked || !nodePair.selected || !$('node-key-confirm').checked; text('node-approve', nodePair.busy ? t('pair.approving') : t('node.approve'));
   $('node-pair-cancel').hidden = !session || approved || finished || unavailable; $('node-pair-cancel').disabled = nodePair.busy;
   const showRetry = (approved && !ready) || nodePair.bootstrapUnavailable || nodePair.sessionUnavailable || (!session && !nodePair.missingSession && !nodePair.busy);
   $('node-pair-retry').hidden = !showRetry; $('node-pair-retry').disabled = nodePair.busy;
   $('node-pair-new').hidden = !finished && !nodePair.missingSession; $('node-pair-new').disabled = nodePair.busy;
   $('node-pair-create').hidden = !ready; $('node-pair-create').disabled = !ready || nodePair.busy || !app.connected;
-  text('node-pair-done', ready || finished || unavailable ? '关闭' : '稍后继续');
-  if (finished) { text('node-result-title', state === 'expired' ? '这次接入已过期' : '这次接入已取消'); text('node-result-description', '现有节点和 VM 不受影响。需要接入时，重新生成命令。'); $('node-install-progress').replaceChildren(); text('node-result-detail', ''); }
+  text('node-pair-done', ready || finished || unavailable ? t('common.close') : t('node.later'));
+  if (finished) { text('node-result-title', state === 'expired' ? t('pair.expired') : t('pair.cancelled')); text('node-result-description', t('pair.finished.help')); $('node-install-progress').replaceChildren(); text('node-result-detail', ''); }
   else if (approved) {
-    text('node-result-title', ready ? `${node.name} 已准备好` : node?.setup?.state === 'failed' ? '安装需要处理' : '正在准备计算节点');
-    text('node-result-description', ready ? '可以在这台计算节点上创建 VM，进入终端并保存工作文件。' : '设备身份已经确认。安装与能力检查可能需要几分钟，可关闭面板稍后继续。');
+    text('node-result-title', ready ? t('pair.ready', {name: node.name}) : node?.setup?.state === 'failed' ? t('node.state.setupFailed') : t('pair.preparing'));
+    text('node-result-description', ready ? t('pair.ready.help') : t('pair.preparing.help'));
     const stage = node?.setup?.stage, status = node?.status;
     const phases = [
-      ['机器身份已确认', true, false],
-      ['安装组件与后台服务', Boolean(status) || stage === 'runtime_check', !status && ['download', 'verify', 'install_service'].includes(stage)],
-      ['检查 VM 运行环境与资源', Boolean(node && nodeRuntimeReady(node)), Boolean(status) && !nodeRuntimeReady(node)],
-      ['验证终端与文件访问连接', ready, Boolean(node && nodeRuntimeReady(node)) && !ready],
+      [t('pair.step.identity'), true, false],
+      [t('pair.step.install'), Boolean(status) || stage === 'runtime_check', !status && ['download', 'verify', 'install_service'].includes(stage)],
+      [t('pair.step.runtime'), Boolean(node && nodeRuntimeReady(node)), Boolean(status) && !nodeRuntimeReady(node)],
+      [t('pair.step.access'), ready, Boolean(node && nodeRuntimeReady(node)) && !ready],
     ];
     const progress = $('node-install-progress'); progress.replaceChildren();
-    for (const [label, done, active] of phases) { const item = el('li', done ? 'complete' : active ? 'active' : ''); item.append(el('span', 'node-check-mark', done ? '✓' : active ? '•' : '○'), el('span', '', label), el('small', '', done ? '已完成' : active ? '检查中' : '等待')); progress.append(item); }
-    text('node-result-detail', node?.setup?.state === 'failed' ? node.setup.message || '请查看目标机器的安装输出，修复后重新运行同一命令。' : status?.reason || node?.setup?.message || (node ? `最后联系：${time(node.last_seen)}` : '等待目标机器领取设备身份并继续安装。'));
+    for (const [label, done, active] of phases) { const item = el('li', done ? 'complete' : active ? 'active' : ''); item.append(el('span', 'node-check-mark', done ? '✓' : active ? '•' : '○'), el('span', '', label), el('small', '', done ? t('step.done') : active ? t('step.active') : t('step.waiting'))); progress.append(item); }
+    text('node-result-detail', node?.setup?.state === 'failed' ? codeText(node.setup.message) || t('pair.setupFailed.help') : codeText(status?.reason) || codeText(node?.setup?.message) || (node ? t('pair.lastSeen', {time: time(node.last_seen)}) : t('pair.waitIdentity')));
     if (ready) rememberNodePair('');
   }
 }
@@ -768,21 +880,21 @@ async function approveNodePair(event) {
   const claim = session?.claims?.find(value => value.attempt_id === nodePair.selected);
   if (!isOwner() || nodePair.busy || !claim || !$('node-key-confirm').checked || !['waiting', 'claimed'].includes(session.state)) return;
   const limits = {max_vcpu: Number($('node-limit-cpu').value), max_memory_mib: Number($('node-limit-memory').value) * 1024, max_vms: Number($('node-limit-vms').value), max_disk_gib: Number($('node-limit-disk').value), min_free_disk_gib: Number($('node-limit-free').value)};
-  if (Object.values(limits).some(value => !Number.isSafeInteger(value) || value <= 0)) { pairError('请输入有效的整数资源上限。'); return; }
+  if (Object.values(limits).some(value => !Number.isSafeInteger(value) || value <= 0)) { pairError(t('pair.limits.invalid')); return; }
   nodePair.busy = true; pairError(''); renderNodePair(); const request = nodePair.request;
   try { const value = await api(`/api/enrollment-sessions/${session.id}/approve`, {attempt_id: claim.attempt_id, fingerprint: claim.fingerprint, limits}); if (request === nodePair.request) setNodePairSession(value); }
-  catch (error) { if (request === nodePair.request) pairError(error.message); }
+  catch (error) { if (request === nodePair.request) pairError(errorText(error)); }
   finally { if (request === nodePair.request) { nodePair.busy = false; renderNodePair(); scheduleNodePair(); } }
 }
 async function cancelNodePair() {
   if (!isOwner() || nodePair.busy || !nodePair.session || !['waiting', 'claimed'].includes(nodePair.session.state)) return;
   nodePair.busy = true; const request = nodePair.request; pairError(''); renderNodePair();
   try { const value = await api(`/api/enrollment-sessions/${nodePair.session.id}/cancel`, {}); if (request === nodePair.request) setNodePairSession(value); }
-  catch (error) { if (request === nodePair.request) pairError(error.message); }
+  catch (error) { if (request === nodePair.request) pairError(errorText(error)); }
   finally { if (request === nodePair.request) { nodePair.busy = false; renderNodePair(); } }
 }
 async function retryNodePair() { pairError(''); nodePair.probeAttempt = null; nodePair.probeError = ''; if (nodePair.session) { await pollNodePair(); } else await openNodePair(); }
-async function checkNodeAccess(id, button) { const key = `probe:${id}`; if (!isOwner() || !app.connected || app.busy.has(key)) return; app.busy.add(key); button.disabled = true; renderNodes(); try { await api(`/api/nodes/${id}/probe`, {}); toast('节点访问连接已通过。'); await refresh(); } catch (error) { showError(error.message); } finally { app.busy.delete(key); if (app.data) renderNodes(); } }
+async function checkNodeAccess(id, button) { const epoch = app.authEpoch, key = `probe:${id}`; if (!isOwner() || !app.connected || app.busy.has(key)) return; app.busy.add(key); if (button) button.disabled = true; renderNodes(); try { await api(`/api/nodes/${id}/probe`, {}); toast(t('node.accessOk')); await refresh(); } catch (error) { if (epoch === app.authEpoch) showError(errorText(error)); } finally { app.busy.delete(key); if (app.data) renderNodes(); } }
 
 function sizingLimits(node, recipe) {
   const capability = node?.capabilities?.find(c => c.runtime === recipe?.runtime && c.arch === recipe?.arch &&
@@ -797,17 +909,17 @@ function showSizing(prefix, limits) {
   const cpu = $(prefix + '-cpu'), ram = $(prefix + '-ram');
   cpu.max = limits?.cpu ?? ''; ram.max = limits?.ram ?? '';
   text(prefix + '-sizing-help', limits ?
-    `单台上限 ${limits.cpu} vCPU / ${limits.ram} MiB。内存以 256 MiB 递增，至少 512 MiB。${limits.firecracker ? ' CPU 支持 1 核或偶数核。' : ''} 提交时检查节点余量。` :
-    '节点未上报自定义规格能力。创建仅支持默认 2 vCPU / 2048 MiB。');
+    live`${t('size.limits', {cpu: limits.cpu, ram: limits.ram})}${limits.firecracker ? t('size.limits.evenCpu') : ''}` :
+    t('size.defaultOnly'));
 }
 function readSizing(prefix, limits) {
   const cpu = Number($(prefix + '-cpu').value), ram = Number($(prefix + '-ram').value);
   if (!Number.isInteger(cpu) || cpu < 1 || !Number.isInteger(ram) || ram < 512 || ram % 256) {
-    throw new Error('请输入整数 vCPU，内存至少 512 MiB 并按 256 MiB 递增。');
+    throw problem('size.invalid');
   }
-  if (!limits && (cpu !== 2 || ram !== 2048)) throw new Error('该节点仅支持默认 2 vCPU / 2048 MiB。');
-  if (limits && (cpu > limits.cpu || ram > limits.ram)) throw new Error('规格超出节点单台上限。');
-  if (limits?.firecracker && cpu !== 1 && cpu % 2) throw new Error('Firecracker 支持 1 vCPU 或偶数 vCPU。');
+  if (!limits && (cpu !== 2 || ram !== 2048)) throw problem('size.defaultOnly');
+  if (limits && (cpu > limits.cpu || ram > limits.ram)) throw problem('size.tooBig');
+  if (limits?.firecracker && cpu !== 1 && cpu % 2) throw problem('size.evenCpu');
   return {vcpu: cpu, memory_mib: ram};
 }
 function creationSizing() {
@@ -818,10 +930,10 @@ function sandboxSizing(sandbox) {
   return sizingLimits(nodeFor(sandbox.node_id), {runtime: sandbox.runtime, arch: sandbox.environment?.arch});
 }
 function resizeBlocker(sandbox) {
-  if (!app.connected || !nodeOnline(nodeFor(sandbox.node_id))) return '节点当前离线。';
-  if (sandbox.desired !== 'stopped' || lower(sandbox.observed) !== 'stopped') return '请先正常停止实例。';
-  if (pending(sandbox)) return '请等待当前操作完成。';
-  if (!sandboxSizing(sandbox)) return '节点需要上报改配支持。请升级 Agent，Linux 节点还需升级 Host Helper。';
+  if (!app.connected || !nodeOnline(nodeFor(sandbox.node_id))) return t('resize.blocked.offline');
+  if (sandbox.desired !== 'stopped' || lower(sandbox.observed) !== 'stopped') return t('resize.blocked.running');
+  if (pending(sandbox)) return t('resize.blocked.busy');
+  if (!sandboxSizing(sandbox)) return t('resize.blocked.unsupported');
   return '';
 }
 function openResize(sandbox) {
@@ -841,60 +953,78 @@ function openCreate(nodeID) {
 }
 
 function operationsFor(id) { return [...(app.data?.operations || [])].filter(op => !id || op.sandbox_id === id).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at))).slice(0, 100); }
+function operationTime(op) { const start = Date.parse(op.created_at), end = Date.parse(op.updated_at); return finalOperations.has(lower(op.state)) && start > 0 && end >= start ? duration(end - start) : '—'; }
 function renderOperations() {
-  const container = $('operation-rows'); const operations = operationsFor(); const signature = JSON.stringify(operations);
-  if (app.operationSignature === signature) return; app.operationSignature = signature; container.replaceChildren();
-  if (!operations.length) { const row = el('tr'); const cell = el('td', 'empty', '暂无操作记录。'); cell.colSpan = 4; row.append(cell); container.append(row); }
-  for (const op of operations) { const row = el('tr'); const name = app.data.sandboxes.find(s => s.id === op.sandbox_id)?.name; const title = el('td'); title.append(el('strong', '', `${labels[op.action] || op.action} · ${name || short(op.sandbox_id)}`), el('small', 'row-sub mono', short(op.id))); const state = el('td'); state.append(badge(op.state)); row.append(title, state, el('td', 'resource-text', time(op.created_at)), el('td', 'operation-detail', op.error || '—')); container.append(row); }
+  const container = $('operation-rows'); const operations = operationsFor(); const signature = JSON.stringify([operations, app.connected, canWrite(), app.data.sandboxes.map(box => [box.id, box.name, box.observed, pending(box)])]);
+  if (app.operationSignature === signature) return; app.operationSignature = signature;
+  work.keepFocus(container, () => {
+    container.replaceChildren();
+    if (!operations.length) { const row = el('tr'); const cell = el('td', 'empty', t('activity.empty')); cell.colSpan = 5; row.append(cell); container.append(row); }
+    for (const op of operations) {
+      const row = el('tr'); const sandbox = app.data.sandboxes.find(s => s.id === op.sandbox_id); const known = sandbox && lower(sandbox.observed) !== 'deleted';
+      const name = el(known ? 'button' : 'span', 'op-title', live`${actionLabels[op.action] || op.action} ${sandbox?.name || short(op.sandbox_id)}`); if (known) { name.type = 'button'; name.dataset.key = 'op:' + op.id; name.addEventListener('click', () => select(sandbox.id)); }
+      const title = el('td'); title.append(name, el('span', 'row-sub mono', op.id)); const result = el('td'); result.append(operationBadge(op)); if (op.error) result.append(el('span', 'op-error', codeText(op.error)));
+      const actions = el('td'); const box = el('div', 'cell-actions'); const again = work.retryButton(op); if (again) box.append(again); actions.append(box);
+      row.append(title, result, el('td', 'resource-text', time(op.created_at)), el('td', 'resource-text', operationTime(op)), actions); container.append(row);
+    }
+  });
 }
 function renderDetail() {
   const sandbox = current(); if (!sandbox || !$('detail-dialog').open) return;
-  text('detail-title', sandbox.name); $('detail-status').replaceChildren(badge(sandbox.observed)); $('sandbox-reason').hidden = !sandbox.reason; text('sandbox-reason', sandbox.reason || '');
+  text('detail-title', sandbox.name); const need = work.need(sandbox); $('detail-status').replaceChildren(need ? badge(need.state, need.text) : badge(sandbox.observed)); $('sandbox-reason').hidden = !sandbox.reason; text('sandbox-reason', codeText(sandbox.reason));
+  const steps = work.steps(sandbox); $('detail-progress').hidden = !steps; $('detail-progress').replaceChildren(...(steps ? [steps] : []));
+  $('storage-scope').hidden = app.authMode === 'sso';
   const blocker = resizeBlocker(sandbox);
   const lifecycleSig = JSON.stringify([sandbox.id, sandbox.revision, sandbox.observed, sandbox.access, app.authorized, app.connected, nodeFor(sandbox.node_id)?.online, sandbox.access_revoked, pending(sandbox), blocker]);
   if (app.lifecycleSignature !== lifecycleSig) {
     app.lifecycleSignature = lifecycleSig;
-    const controls = $('detail-lifecycle');
+    const controls = $('detail-lifecycle'), focused = controls.contains(document.activeElement);
     controls.replaceChildren(actionButton(sandbox, lower(sandbox.observed) === 'stopped' ? 'start' : 'stop'));
     if (canAccess(sandbox, 'delete') && lower(sandbox.observed) === 'stopped') {
-      const resize = el('button', 'button secondary', '调整规格');
+      const resize = el('button', 'button', t('resize.open'));
       resize.type = 'button';
       if (blocker) {
         resize.setAttribute('aria-disabled', 'true');
-        resize.title = blocker;
-        resize.setAttribute('aria-label', '调整规格。' + blocker);
+        attr(resize, 'title', blocker);
+        attr(resize, 'aria-label', live`${t('resize.open')}. ${blocker}`);
       }
       resize.addEventListener('click', () => { if (blocker) toast(blocker); else openResize(sandbox); });
       controls.append(resize);
     }
+    if (focused && !controls.contains(document.activeElement)) (controls.querySelector('button:not(:disabled)') || $('detail-close')).focus();
   }
-  const info = $('detail-info'); const node = nodeFor(sandbox.node_id); const detailSignature = JSON.stringify([sandbox, node?.name, node?.online]);
+  const info = $('detail-info'); const node = nodeFor(sandbox.node_id); const detailSignature = JSON.stringify([sandbox, node?.name, node?.online, sandbox.owner ? personName(sandbox.owner) : '']);
   if (app.detailSignature !== detailSignature) { app.detailSignature = detailSignature; info.replaceChildren();
-  for (const [key, value] of [['开发环境', sandbox.environment?.id || '默认环境'], ['计算节点', node?.name || short(sandbox.node_id)], ['节点连接', node?.revoked ? '已撤销' : node?.online ? '在线' : '离线'], ['运行环境', `${sandbox.runtime === 'mac-vz' ? 'Mac 原生 VM' : sandbox.runtime} · ${sandbox.environment?.arch || '—'}`], ['工作状态', labels[lower(sandbox.readiness)] || sandbox.readiness || '等待检查'], ['所有者', sandbox.owner || '未记录'], ['我的权限', accessLabel(sandbox)]]) info.append(el('dt', '', key), el('dd', '', value));
-  text('detail-node-label', `${node?.name || short(sandbox.node_id)} · ${sandbox.runtime === 'mac-vz' ? 'Mac 原生 VM' : sandbox.runtime}`);
-  const technical = $('detail-technical'); technical.replaceChildren(); for (const [key, value] of [['实例 ID', sandbox.id], ['节点 ID', sandbox.node_id], ['期望状态', labels[lower(sandbox.desired)] || sandbox.desired], ['Generation', sandbox.generation], ['启动标识', sandbox.boot_id || '—']]) technical.append(el('dt', '', key), el('dd', 'mono', value));
-  $('detail-resources').replaceChildren(); for (const [value, label] of [[sandbox.resources?.vcpu || 0, 'vCPU'], [(sandbox.resources?.memory_mib || 0) / 1024 + ' GiB', '内存'], [(sandbox.resources?.disk_gib ?? '—') + ' GiB', '工作盘']]) { const item = el('div'); item.append(el('strong', '', value), el('span', '', label)); $('detail-resources').append(item); }
+  for (const [key, value] of [['vCPU', sandbox.resources?.vcpu || 0], [t('detail.memory'), (sandbox.resources?.memory_mib || 0) / 1024 + ' GiB'], [t('detail.disk'), (sandbox.resources?.disk_gib ?? '—') + ' GiB'], [t('detail.environment'), sandbox.environment?.id || t('detail.environment.default')], [t('detail.node'), node?.name || short(sandbox.node_id)], [t('detail.connection'), node?.revoked ? t('node.state.revoked') : node?.online ? t('node.state.online') : t('node.state.offline')], [t('detail.runtime'), live`${runtimeLabel(sandbox.runtime)} · ${sandbox.environment?.arch || '—'}`], [t('detail.readiness'), labels[lower(sandbox.readiness)] || sandbox.readiness || t('state.unchecked')], [t('detail.owner'), sandbox.owner ? personName(sandbox.owner) : t('detail.owner.none')], [t('detail.access'), accessLabel(sandbox)]]) info.append(el('dt', '', key), el('dd', '', value));
+  text('detail-node-label', live`${node?.name || short(sandbox.node_id)} · ${runtimeLabel(sandbox.runtime)}`);
+  const technical = $('detail-technical'); technical.replaceChildren(); for (const [key, value] of [[t('detail.id'), sandbox.id], [t('node.id'), sandbox.node_id], [t('detail.ownerId'), sandbox.owner || '—'], [t('detail.desired'), labels[lower(sandbox.desired)] || sandbox.desired], [t('detail.generation'), sandbox.generation], [t('detail.bootId'), sandbox.boot_id || '—']]) technical.append(el('dt', '', key), el('dd', 'mono', value));
   }
   const shareAllowed = canAccess(sandbox, 'share') && !sandbox.access_revoked;
   $('share-open').hidden = !shareAllowed; $('share-open').disabled = !shareAllowed || !app.connected;
   if ($('share-dialog').open && (!shareAllowed || sharing.sandbox !== sandbox.id)) closeShares();
   const ready = app.authorized && isReady(sandbox);
-  $('mount-refresh').disabled = !ready || app.busy.has(`mounts:${sandbox.id}`); setButtonContent($('mount-refresh'), 'refresh', app.busy.has(`mounts:${sandbox.id}`) ? '检查中…' : '检查挂载');
+  $('mount-refresh').disabled = !ready || app.busy.has(`mounts:${sandbox.id}`); setButtonContent($('mount-refresh'), 'refresh', app.busy.has(`mounts:${sandbox.id}`) ? t('common.checking') : t('storage.check'));
   const terminal = app.terminal;
-  if (terminal && !terminal.closed && (terminal.identity !== identity(sandbox) || !ready)) void stopTerminal('环境状态或授权已变化，终端已断开。请核对之前的命令结果。');
+  if (terminal && !terminal.closed && (terminal.identity !== identity(sandbox) || !ready)) void stopTerminal(t('terminal.stateChanged'));
   $('terminal-toggle').disabled = !canAccess(sandbox, 'use');
-  if (!canAccess(sandbox, 'use')) { disposeTerminal(); setTerminalOpen(false); app.mounts.delete(sandbox.id); app.files.delete(sandbox.id); app.fileRequest++; app.fileSignature = null; $('file-list').replaceChildren(); $('file-breadcrumbs').replaceChildren(); closeFilePreview(); text('files-status', '查看权限不包含文件内容，请联系所有者获取使用权限。'); }
-  $('terminal-connect').disabled = !ready || Boolean(app.terminal && !app.terminal.closed); $('terminal-empty-connect').disabled = !ready; $('overview-connect').disabled = !ready; $('terminal-connect').hidden = Boolean(app.terminal && !app.terminal.closed); $('terminal-disconnect').hidden = !app.terminal || app.terminal.closed; renderTerminalAction();
-  text('terminal-hint', !canAccess(sandbox, 'use') ? '你目前仅可查看此实例，请联系所有者获取使用权限。' : ready ? '连接此实例，开始命令行工作。' : lower(sandbox.observed) === 'stopped' ? '启动实例后，即可连接终端。' : '实例就绪且节点在线后，即可连接终端。');
+  if (!canAccess(sandbox, 'use')) { disposeTerminal(); setTerminalOpen(false); app.mounts.delete(sandbox.id); app.files.delete(sandbox.id); app.fileRequest++; app.fileSignature = null; $('file-list').replaceChildren(); $('file-breadcrumbs').replaceChildren(); closeFilePreview(); text('files-status', t('files.needUse')); }
+  $('terminal-connect').disabled = !ready || Boolean(app.terminal && !app.terminal.closed); $('terminal-empty-connect').disabled = !ready; $('terminal-connect').hidden = Boolean(app.terminal && !app.terminal.closed); $('terminal-disconnect').hidden = !app.terminal || app.terminal.closed;
+  text('terminal-hint', !canAccess(sandbox, 'use') ? t('terminal.needUse') : ready ? t('terminal.hint') : lower(sandbox.observed) === 'stopped' ? t('terminal.hint.stopped') : t('terminal.hint.waiting'));
   $('copy-sandbox-id').disabled = !app.authorized;
-  let files = app.files.get(sandbox.id); if (files && (files.identity !== identity(sandbox) || !ready)) { app.fileRequest++; app.files.delete(sandbox.id); files = null; app.fileSignature = null; $('file-list').replaceChildren(); $('file-breadcrumbs').replaceChildren(); closeFilePreview(); text('files-status', '环境状态或使用权限已变化，请重新获取使用权限并在实例就绪后读取目录。'); }
+  let files = app.files.get(sandbox.id); if (files && (files.identity !== identity(sandbox) || !ready)) { app.fileRequest++; app.files.delete(sandbox.id); files = null; app.fileSignature = null; $('file-list').replaceChildren(); $('file-breadcrumbs').replaceChildren(); closeFilePreview(); text('files-status', t('files.stateChanged')); }
   renderFileControls(files);
   renderMounts(sandbox); renderDetailOperations(sandbox);
 }
 function renderDetailOperations(sandbox) {
-  const root = $('detail-operations'); const operations = operationsFor(sandbox.id); const signature = JSON.stringify(operations); if (app.detailOperationSignature === signature) return; app.detailOperationSignature = signature; root.replaceChildren();
-  if (!operations.length) root.append(el('p', 'muted', '暂无操作记录。'));
-  for (const op of operations) { const item = el('article', 'operation-card'); const head = el('div', 'section-title'); head.append(el('strong', '', labels[op.action] || op.action), badge(op.state)); item.append(head, el('small', 'muted', time(op.created_at)), el('p', 'mono muted', short(op.id))); if (op.error) item.append(el('p', 'field-error', op.error)); root.append(item); }
+  const root = $('detail-operations'); const operations = operationsFor(sandbox.id); const signature = JSON.stringify([operations, app.connected, canAccess(sandbox, 'manage'), sandbox.observed, pending(sandbox)]); if (app.detailOperationSignature === signature) return; app.detailOperationSignature = signature;
+  work.keepFocus(root, () => {
+    root.replaceChildren(); if (!operations.length) root.append(el('p', 'quiet', t('activity.empty')));
+    for (const op of operations) {
+      const item = el('article', 'operation-card'); const head = el('header'); head.append(el('strong', '', actionLabels[op.action] || op.action), operationBadge(op));
+      item.append(head, el('p', 'quiet', live`${time(op.created_at)} · ${operationTime(op)}`)); if (op.error) item.append(el('p', '', codeText(op.error)));
+      const again = work.retryButton(op); if (again) item.append(again); root.append(item);
+    }
+  });
 }
 function renderMounts(sandbox) {
   const root = $('mount-status'); const record = app.mounts.get(sandbox.id); const filesBusy = app.busy.has(`files:${sandbox.id}`); const signature = JSON.stringify([identity(sandbox), isReady(sandbox), filesBusy, record, sandbox.mounts]); if (app.mountSignature === signature) return; app.mountSignature = signature; root.replaceChildren();
@@ -903,43 +1033,49 @@ function renderMounts(sandbox) {
   const mounts = valid && !record.error ? record.mounts || [] : sandbox.mounts || [];
   for (const mount of mounts) {
     const measured = valid && !record.error; const historical = measured && !isReady(sandbox); const juicefs = /juicefs/i.test(mount.filesystem || '') || Boolean(mount.dataset); const healthy = mount.mounted && mount.accessible !== false;
-    const item = el('article', 'mount-item'); const head = el('div', 'section-title'); const title = el('div', 'mount-title'); title.append(icon('drive'), el('strong', '', juicefs ? 'JuiceFS' : mount.target === '/workspace' ? '工作盘' : '文件系统'));
-    head.append(title, badge(!measured || historical ? 'unknown' : healthy ? 'mounted' : 'notready', !measured ? '待检查' : historical ? '历史状态' : !mount.mounted ? '未挂载' : mount.accessible === false ? '无法访问' : '已挂载')); item.append(head, el('p', 'mount-path mono', mount.target));
-    const meta = el('p', 'mount-kind', measured ? `${mount.filesystem || '未知格式'} · ${mount.read_only ? '只读' : '可读写'}${mount.required ? ' · 必需挂载' : ''}` : `${mount.dataset || '已配置'} · 尚未验证${mount.required ? ' · 必需挂载' : ''}`); item.append(meta);
+    const item = el('article', 'mount-item'); const head = el('header'); const title = el('div'); title.append(el('strong', '', juicefs ? 'JuiceFS' : mount.target === '/workspace' ? t('detail.disk') : t('storage.filesystem')));
+    head.append(title, badge(!measured || historical ? 'unknown' : healthy ? 'mounted' : 'notready', !measured ? t('storage.unchecked') : historical ? t('storage.old') : !mount.mounted ? t('storage.notMounted') : mount.accessible === false ? t('storage.noAccess') : t('storage.mounted'))); item.append(head, el('p', 'mono', mount.target));
+    const meta = el('p', 'mount-kind', measured ? live`${mount.filesystem || t('storage.unknownFormat')} · ${mount.read_only ? t('storage.readOnly') : t('storage.readWrite')}${mount.required ? t('storage.required') : ''}` : live`${mount.dataset || t('storage.configured')} · ${t('storage.notVerified')}${mount.required ? t('storage.required') : ''}`); item.append(meta);
     if (measured && !juicefs && Number.isFinite(mount.available_bytes) && Number.isFinite(mount.total_bytes)) {
-      const used = Math.max(0, Math.min(mount.total_bytes, mount.total_bytes - mount.available_bytes)); const percentage = mount.total_bytes > 0 ? Math.round(used / mount.total_bytes * 100) : 0; const capacity = el('div', 'mount-capacity'); capacity.append(el('span', '', `已用 ${bytes(used)} · ${percentage}%`), el('span', 'muted', `可用 ${bytes(mount.available_bytes)} / 总计 ${bytes(mount.total_bytes)}`)); item.append(capacity);
-      if (mount.total_bytes > 0) { const meter = el('meter', 'storage-meter'); meter.min = 0; meter.max = mount.total_bytes; meter.value = used; meter.setAttribute('aria-label', `工作盘已用 ${bytes(used)}，占 ${percentage}%`); item.append(meter); }
+      const used = Math.max(0, Math.min(mount.total_bytes, mount.total_bytes - mount.available_bytes)); const percentage = mount.total_bytes > 0 ? Math.round(used / mount.total_bytes * 100) : 0; const capacity = el('div', 'mount-size'); capacity.append(el('span', '', t('storage.used', {size: bytes(used), percent: percentage})), el('span', 'muted', t('storage.free', {free: bytes(mount.available_bytes), total: bytes(mount.total_bytes)}))); item.append(capacity);
+      if (mount.total_bytes > 0) { const meter = el('meter', 'storage-meter'); meter.min = 0; meter.max = mount.total_bytes; meter.value = used; attr(meter, 'aria-label', t('storage.meter', {size: bytes(used), percent: percentage})); item.append(meter); }
     }
-    if (mount.error) item.append(el('p', 'field-error', mount.error));
-    if (mount.dataset) item.append(el('p', 'muted', `数据源：${mount.dataset}`));
-    if (measured && (juicefs || mount.source)) { const details = el('details', 'mount-diagnostics'); details.append(el('summary', '', '挂载诊断')); if (mount.source) details.append(el('p', 'mono muted', mount.source)); if (juicefs && Number.isFinite(mount.available_bytes)) details.append(el('p', 'muted', `文件系统报告：可用 ${bytes(mount.available_bytes)} / 总计 ${bytes(mount.total_bytes)}。这是 JuiceFS 的逻辑容量，不代表实际磁盘余量。`)); item.append(details); }
-    const browseButton = el('button', 'button secondary compact'); browseButton.type = 'button'; setButtonContent(browseButton, 'folder', '浏览文件'); browseButton.disabled = !isReady(sandbox) || filesBusy || !measured || !healthy;
+    if (mount.error) item.append(el('p', 'field-error', codeText(mount.error)));
+    if (mount.dataset) item.append(el('p', 'muted', t('storage.dataset', {name: mount.dataset})));
+    if (measured && (juicefs || mount.source)) { const details = el('details', 'more'); details.append(el('summary', '', t('storage.diagnostics'))); if (mount.source) details.append(el('p', 'mono muted', mount.source)); if (juicefs && Number.isFinite(mount.available_bytes)) details.append(el('p', 'muted', t('storage.juicefsSize', {free: bytes(mount.available_bytes), total: bytes(mount.total_bytes)}))); item.append(details); }
+    const browseButton = el('button', 'button'); browseButton.type = 'button'; setButtonContent(browseButton, 'folder', t('storage.browse')); browseButton.disabled = !isReady(sandbox) || filesBusy || !measured || !healthy;
     browseButton.addEventListener('click', () => { changeTab('files', {load: false}); void browse(mount.target); }); item.append(browseButton); root.append(item);
   }
-  if (!mounts.length) root.append(el('div', 'storage-empty', measuredEmpty(record, valid)));
-  root.append(el('p', 'mount-check-time', valid && !record.error ? `检查于 ${time(record.at)}${!isReady(sandbox) ? ' · 当前不可用，结果仅供参考' : ''}` : record && !valid ? '实例已重启，请重新检查挂载。' : '检查挂载后，显示实例内的真实读写状态。'));
+  if (!mounts.length) root.append(el('div', 'quiet', measuredEmpty(record, valid)));
+  root.append(el('p', 'quiet', valid && !record.error ? live`${t('storage.checkedAt', {time: time(record.at)})}${!isReady(sandbox) ? t('storage.checkedAt.old') : ''}` : record && !valid ? t('storage.restarted') : t('storage.checkHelp')));
 }
-function measuredEmpty(record, valid) { return valid && !record.error ? '未发现工作盘或 JuiceFS 挂载。' : '还没有挂载检查结果。'; }
+function measuredEmpty(record, valid) { return valid && !record.error ? t('storage.none') : t('storage.notChecked'); }
 
+// Wide windows have room for the terminal and the details, so both open at once.
+function sideBySide() { return window.matchMedia('(min-width: 1101px)').matches; }
 function select(id) {
-  if (app.selected !== id) { closeShares(); void stopTerminal(); disposeTerminal(); app.fileRequest++; app.mountSignature = null; app.detailOperationSignature = null; app.lifecycleSignature = null; app.detailSignature = null; app.fileSignature = null; $('file-search').value = ''; $('file-list').replaceChildren(); $('file-breadcrumbs').replaceChildren(); closeFilePreview(); setTerminalOpen(false); text('files-status', '选择目录，读取实例内的真实文件。'); }
-  app.selected = id; if (!$('detail-dialog').open) { setTerminalOpen(false); $('detail-dialog').showModal(); } renderSandboxes(); renderDetail(); changeTab('overview'); syncRoute(); $('detail-close').focus();
+  if (app.view !== 'sandboxes') changeView('sandboxes');
+  const fresh = app.selected !== id || !$('detail-dialog').open;
+  if (app.selected !== id) { closeShares(); void stopTerminal(); disposeTerminal(); app.fileRequest++; app.mountSignature = null; app.detailOperationSignature = null; app.lifecycleSignature = null; app.detailSignature = null; app.fileSignature = null; $('file-search').value = ''; $('file-list').replaceChildren(); $('file-breadcrumbs').replaceChildren(); closeFilePreview(); text('files-status', isReady((app.data?.sandboxes || []).find(box => box.id === id)) ? t('files.start') : t('files.waiting')); }
+  app.selected = id; if (!$('detail-dialog').open) $('detail-dialog').show();
+  if (fresh) setTerminalOpen(sideBySide() && canAccess(current(), 'use'));
+  renderSandboxes(); renderDetail(); changeTab('overview'); syncRoute();
+  // The list keeps the focus while it is visible, so the next row is one key away.
+  if (window.matchMedia('(max-width: 860px)').matches) $('detail-close').focus();
 }
-function renderWorkspaceLoadingPlaceholders(message = '正在同步当前工作空间数据…') {
-  const sRow = el('tr'); const sCell = el('td', 'empty', message); sCell.colSpan = 5; sRow.append(sCell); $('sandbox-rows').replaceChildren(sRow);
-  const nCard = el('div', 'panel empty node-empty'); nCard.append(el('p', 'muted', message)); $('node-cards').replaceChildren(nCard);
-  const oRow = el('tr'); const oCell = el('td', 'empty', message); oCell.colSpan = 4; oRow.append(oCell); $('operation-rows').replaceChildren(oRow);
+function renderWorkspaceLoadingPlaceholders(message = t('workspace.loading')) {
+  for (const id of ['sandbox-rows', 'node-cards']) $(id).replaceChildren(el('p', 'empty', message));
+  const row = el('tr'); const cell = el('td', 'empty', message); cell.colSpan = 5; row.append(cell); $('operation-rows').replaceChildren(row);
 }
 function renderWorkspaceErrorPlaceholders(message) {
   const makeRetry = () => {
-    const btn = el('button', 'button secondary compact', '重试读取');
+    const btn = el('button', 'button', t('common.retry'));
     btn.type = 'button';
     btn.addEventListener('click', () => { void refresh(); });
     return btn;
   };
-  const sRow = el('tr'); const sCell = el('td', 'empty'); sCell.colSpan = 5; sCell.append(el('p', 'field-error', message), makeRetry()); sRow.append(sCell); $('sandbox-rows').replaceChildren(sRow);
-  const nCard = el('div', 'panel empty node-empty'); nCard.append(el('p', 'field-error', message), makeRetry()); $('node-cards').replaceChildren(nCard);
-  const oRow = el('tr'); const oCell = el('td', 'empty'); oCell.colSpan = 4; oCell.append(el('p', 'field-error', message), makeRetry()); oRow.append(oCell); $('operation-rows').replaceChildren(oRow);
+  for (const id of ['sandbox-rows', 'node-cards']) { const box = el('div', 'empty'); box.append(el('p', 'field-error', message), makeRetry()); $(id).replaceChildren(box); }
+  const row = el('tr'); const cell = el('td', 'empty'); cell.colSpan = 5; cell.append(el('p', 'field-error', message), makeRetry()); row.append(cell); $('operation-rows').replaceChildren(row);
 }
 function syncConnectionControls() {
   renderWorkspaceSwitcher();
@@ -963,12 +1099,12 @@ async function refresh({allowReconcile = true, allowMembersLoad = true, reconcil
     });
   }
   const epoch = app.authEpoch; const seq = ++app.refreshSeq; const limitsRevision = app.limitsRevision;
-  app.loading = true; $('refresh').disabled = true; setButtonContent($('refresh'), 'refresh', '同步中'); $('view-sandboxes').setAttribute('aria-busy', 'true');
+  app.loading = true; $('refresh').disabled = true; setButtonContent($('refresh'), 'refresh', t('common.refreshing')); $('view-sandboxes').setAttribute('aria-busy', 'true');
   try {
     const data = await api('/api/state', undefined, {reconcileBudget: budget});
     if (epoch !== app.authEpoch || seq !== app.refreshSeq || app.workspaceTransitioning || app.workspaceSwitching || app.reconcilingSession || app.selfMutationInFlight > 0 || !app.authorized) return false;
     if (app.identityPendingSync) {
-      app.loading = false; $('refresh').disabled = !app.authorized; setButtonContent($('refresh'), 'refresh', '刷新'); $('view-sandboxes').setAttribute('aria-busy', 'false');
+      app.loading = false; $('refresh').disabled = !app.authorized; setButtonContent($('refresh'), 'refresh', t('common.refresh')); $('view-sandboxes').setAttribute('aria-busy', 'false');
       if (app.syncingIdentity) return false;
       budget.used = true;
       return await syncSessionAfterMembershipChange({
@@ -981,17 +1117,17 @@ async function refresh({allowReconcile = true, allowMembersLoad = true, reconcil
     const stateProject = typeof data?.project === 'string' ? data.project.trim() : '';
     const userProject = typeof app.user?.project === 'string' ? app.user.project.trim() : '';
     if (app.authMode === 'sso' && stateProject && userProject && stateProject !== userProject) {
-      app.loading = false; $('refresh').disabled = !app.authorized; setButtonContent($('refresh'), 'refresh', '刷新'); $('view-sandboxes').setAttribute('aria-busy', 'false');
+      app.loading = false; $('refresh').disabled = !app.authorized; setButtonContent($('refresh'), 'refresh', t('common.refresh')); $('view-sandboxes').setAttribute('aria-busy', 'false');
       if (!consumeReconcileBudget(budget)) {
         app.connected = false;
-        const driftMsg = `工作空间会话与状态持续不一致（会话：${userProject}，状态：${stateProject}），请点击重试核对。`;
+        const driftMsg = t('workspace.mismatch', {session: userProject, state: stateProject});
         showError(driftMsg);
-        $('connection').classList.add('stale'); text('connection', '工作空间状态待核对');
+        $('connection').classList.add('stale'); text('connection', t('connection.unchecked'));
         if (!app.data) renderWorkspaceErrorPlaceholders(driftMsg);
         disableActions();
         return false;
       }
-      return await reconcileSessionFromServer('检测到工作空间会话已在其他页面切换，正在同步最新工作空间…', {reconcileBudget: budget});
+      return await reconcileSessionFromServer(t('workspace.changedElsewhere'), {reconcileBudget: budget});
     }
     if (limitsRevision !== app.limitsRevision && app.data) data.limits = app.data.limits;
     data.nodes ||= []; data.sandboxes ||= []; data.operations ||= []; data.storage ||= [];
@@ -1000,15 +1136,15 @@ async function refresh({allowReconcile = true, allowMembersLoad = true, reconcil
     app.connected = true; app.lastUpdated = new Date();
     renderMetrics(); renderSandboxes(); renderNodes(); renderOperations();
     if (app.selected && !current()) {
-      const removed = app.selected; closeShares(); void stopTerminal('实例访问已撤销，终端已断开。'); disposeTerminal();
+      const removed = app.selected; closeShares(); void stopTerminal(t('terminal.accessRevoked')); disposeTerminal();
       app.fileRequest++; app.files.delete(removed); app.mounts.delete(removed);
       $('file-list').replaceChildren(); $('file-breadcrumbs').replaceChildren(); closeFilePreview(); app.selected = null; $('detail-dialog').close();
     }
     renderDetail(); if ($('share-dialog').open) renderShareControls();
     syncConnectionControls();
-    $('connection').replaceChildren(el('span', 'live-dot'), document.createTextNode(`已连接 · ${new Date().toLocaleTimeString('zh-CN', {hour12: false})}`));
+    $('connection').replaceChildren(icon('s-running'), el('span', '', t('connection.ok', {time: clock(new Date())})));
     $('connection').classList.remove('stale');
-    text('refresh-note', '每 3 秒同步一次 · 状态来自节点上报');
+    text('refresh-note', t('list.refreshNote'));
     showError('');
     if (allowMembersLoad && app.view === 'members' && supportsWorkspaces() && !isProjectBlocked()) {
       const needMembers = !membersState.loaded && !membersState.loading && !membersState.unsupported;
@@ -1016,32 +1152,33 @@ async function refresh({allowReconcile = true, allowMembersLoad = true, reconcil
       if (needMembers || needInvites) void loadMembersView({reconcileBudget: budget});
     }
     if (app.authMode === 'sso' && app.telemetryEnabled) void refreshWorkspaceTelemetry({reconcileBudget: budget});
+    void loadPeople({reconcileBudget: budget});
     return true;
   } catch (error) {
     if (epoch !== app.authEpoch || seq !== app.refreshSeq || app.workspaceTransitioning || app.reconcilingSession) return false;
-    app.connected = false; showError(error.message);
+    app.connected = false; showError(errorText(error));
     $('connection').classList.add('stale');
-    text('connection', app.authorized ? '连接中断 · 状态可能已过期' : '需要重新登录');
-    text('refresh-note', app.lastUpdated ? `最近成功同步 ${time(app.lastUpdated)} · 请刷新重试` : '尚未取得当前工作空间状态，请重试');
+    text('connection', app.authorized ? t('connection.lost') : t('connection.signIn'));
+    text('refresh-note', app.lastUpdated ? t('connection.lastSync', {time: time(app.lastUpdated)}) : t('connection.never'));
     if (!app.data) {
-      text('result-count', '状态读取失败');
-      renderWorkspaceErrorPlaceholders(`当前工作空间状态读取失败：${error.message}`);
+      text('result-count', t('list.failed'));
+      renderWorkspaceErrorPlaceholders(t('workspace.loadFailed', {error: errorText(error)}));
     }
     disableActions();
-    if (app.terminal && !app.terminal.closed) void stopTerminal('控制面连接中断，结果可能未知；不会自动重连。');
+    if (app.terminal && !app.terminal.closed) void stopTerminal(t('terminal.consoleLost'));
     return false;
   } finally {
     if (epoch === app.authEpoch && seq === app.refreshSeq) {
-      app.loading = false; $('refresh').disabled = !app.authorized; setButtonContent($('refresh'), 'refresh', '刷新'); $('view-sandboxes').setAttribute('aria-busy', 'false');
+      app.loading = false; $('refresh').disabled = !app.authorized; setButtonContent($('refresh'), 'refresh', t('common.refresh')); $('view-sandboxes').setAttribute('aria-busy', 'false');
     }
   }
 }
 async function lifecycle(sandbox, action) {
-  const target = app.data?.sandboxes.find(value => value.id === sandbox?.id);
+  const target = app.data?.sandboxes.find(value => value.id === sandbox?.id), epoch = app.authEpoch;
   if (!target || !canAccess(target, 'manage') || !app.connected || pending(target)) return;
   app.busy.add(sandbox.id); renderSandboxes(); renderDetail();
-  try { const operation = await api(`/api/sandboxes/${encodeURIComponent(sandbox.id)}/${action}`, {request_id: crypto.randomUUID()}); toast(`${sandbox.name}：${labels[action]}请求已提交。`); if (operation.id && app.data) app.data.operations.unshift(operation); await refresh(); }
-  catch (error) { showError(error.message); toast(error.message); }
+  try { const operation = await api(`/api/sandboxes/${encodeURIComponent(sandbox.id)}/${action}`, {request_id: crypto.randomUUID()}); toast(action === 'start' ? t('toast.starting', {name: sandbox.name}) : t('toast.stopping', {name: sandbox.name})); if (operation.id && app.data) app.data.operations.unshift(operation); await refresh(); }
+  catch (error) { if (epoch === app.authEpoch) { const message = errorText(error); showError(message); toast(message); } }
   finally { app.busy.delete(sandbox.id); renderSandboxes(); renderDetail(); }
 }
 function changeView(view) {
@@ -1050,17 +1187,13 @@ function changeView(view) {
   const previousView = app.view;
   if (previousView === 'members' && view !== 'members') clearLatestInvite();
   app.view = view;
-  const names = {
-    sandboxes: ['实例', '打开环境，继续工作。'],
-    nodes: ['计算节点', '统一管理节点身份、运行时能力与连接状态。'],
-    operations: ['操作记录', '跟踪提交到节点的每一次操作。'],
-    members: ['成员与邀请', '管理当前工作空间的成员角色、邀请链接与资源用量。']
-  };
+  const names = {sandboxes: t('nav.sandboxes'), nodes: t('nav.computers'), operations: t('nav.activity'), members: t('nav.team')};
   for (const name of Object.keys(names)) $('view-' + name).hidden = name !== view;
-  document.querySelectorAll('[data-view]').forEach(button => { const active = button.dataset.view === view; button.classList.toggle('active', active); if (active) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current'); });
-  text('page-title', names[view][0]); text('breadcrumb', names[view][0]); text('page-subtitle', names[view][1]);
-  $('create-open').hidden = view === 'operations' || view === 'members';
+  document.querySelectorAll('button[data-view]').forEach(button => { const active = button.dataset.view === view; button.classList.toggle('active', active); if (active) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current'); });
+  $('main-content').dataset.view = view; text('breadcrumb', names[view]);
   renderAdminControls(); syncRoute();
+  if (view === 'sandboxes') { renderSandboxes(); fitTerminal(); }
+  if (view === 'nodes' && app.data) renderNodes();
   if (view === 'members' && app.authorized && supportsWorkspaces()) {
     renderMembers(); renderInvites();
     if (!isProjectBlocked()) void loadMembersView();
@@ -1070,7 +1203,7 @@ function changeTab(tab, {load = true} = {}) { app.tab = tab; document.querySelec
 
 function clampTerminalRatio(value) { const ratio = Number(value); return Number.isFinite(ratio) ? Math.min(65, Math.max(30, ratio)) : 45; }
 function setTerminalRatio(value, persist = false) {
-  app.terminalRatio = clampTerminalRatio(value); $('workspace-split').style.setProperty('--terminal-width', `${app.terminalRatio}%`); $('workspace-resizer').setAttribute('aria-valuenow', String(Math.round(app.terminalRatio))); $('workspace-resizer').setAttribute('aria-valuetext', `终端占 ${Math.round(app.terminalRatio)}%`);
+  app.terminalRatio = clampTerminalRatio(value); $('workspace-split').style.setProperty('--terminal-width', `${app.terminalRatio}%`); $('workspace-resizer').setAttribute('aria-valuenow', String(Math.round(app.terminalRatio))); attr($('workspace-resizer'), 'aria-valuetext', t('terminal.width', {percent: Math.round(app.terminalRatio)}));
   if (persist) { try { localStorage.setItem('hybrid-terminal-width', String(app.terminalRatio)); } catch { /* Layout still works when local storage is unavailable. */ } }
   fitTerminal(); return app.terminalRatio;
 }
@@ -1079,13 +1212,8 @@ function fitTerminal(terminal = app.terminal) {
   const bounds = $('terminal-host').getBoundingClientRect(); if (bounds.width < 80 || bounds.height < 40) return false;
   try { terminal.fit.fit(); return true; } catch { return false; }
 }
-function renderTerminalAction() {
-  const connected = Boolean(app.terminal?.ready && !app.terminal.closed); const button = $('overview-connect');
-  button.classList.toggle('primary', !connected); button.classList.toggle('secondary', connected);
-  setButtonContent(button, 'terminal', connected ? app.terminalOpen ? '聚焦终端' : '返回终端' : '进入终端');
-}
 function setTerminalOpen(open, {focus = false} = {}) {
-  app.terminalOpen = Boolean(open); $('workspace-split').classList.toggle('terminal-open', app.terminalOpen); $('terminal-toggle').setAttribute('aria-expanded', String(app.terminalOpen)); text('terminal-toggle-label', app.terminalOpen ? '收起终端' : '打开终端'); renderTerminalAction();
+  app.terminalOpen = Boolean(open); $('workspace-split').classList.toggle('terminal-open', app.terminalOpen); $('terminal-toggle').setAttribute('aria-expanded', String(app.terminalOpen)); text('terminal-toggle-label', app.terminalOpen ? t('terminal.hide') : t('terminal.show'));
   if (app.terminalOpen) { fitTerminal(); if (focus) { if (app.terminal?.ready) app.terminal.term.focus(); else $('terminal-connect').focus(); } }
   else if (focus) $('terminal-toggle').focus();
 }
@@ -1095,7 +1223,7 @@ function resizeTerminalByKey(event) {
 }
 function initTerminalLayout() {
   let stored; try { stored = localStorage.getItem('hybrid-terminal-width'); } catch { /* Optional preference. */ }
-  setTerminalRatio(stored === null || stored === undefined ? 45 : stored); setTerminalOpen(false);
+  setTerminalRatio(stored === null || stored === undefined ? 60 : stored); setTerminalOpen(false);
   const resizer = $('workspace-resizer'); let dragging = null;
   resizer.addEventListener('pointerdown', event => { if (event.button !== 0 || !app.terminalOpen) return; event.preventDefault(); dragging = event.pointerId; resizer.setPointerCapture(event.pointerId); $('workspace-split').classList.add('is-resizing'); });
   resizer.addEventListener('pointermove', event => { if (dragging !== event.pointerId) return; const bounds = $('workspace-split').getBoundingClientRect(); if (bounds.width > 0) setTerminalRatio((event.clientX - bounds.left) / bounds.width * 100); });
@@ -1107,34 +1235,42 @@ function initTerminalLayout() {
 // The terminal is mounted once per detail workspace, never during state polling.
 function encodeBytes(bytes) { let value = ''; for (const byte of bytes) value += String.fromCharCode(byte); return btoa(value); }
 function decodeBytes(value) { return Uint8Array.from(atob(value), char => char.charCodeAt(0)); }
+// The terminal draws what the program prints. Only the 16 named colours come from
+// here, dark enough for the white ground and light enough for the black one.
+const terminalThemes = {
+  light: {background: '#ffffff', foreground: '#0a0a0a', cursor: '#0a0a0a', cursorAccent: '#ffffff', selectionBackground: '#cfcfcf', selectionInactiveBackground: '#e2e2e2', black: '#000000', red: '#b3201a', green: '#146c2e', yellow: '#7a5600', blue: '#0b4fc4', magenta: '#8a1fa0', cyan: '#00626e', white: '#5c5c5c', brightBlack: '#6a6a6a', brightRed: '#c62a22', brightGreen: '#1a7f37', brightYellow: '#8a6200', brightBlue: '#1a63dd', brightMagenta: '#a02fb8', brightCyan: '#007582', brightWhite: '#3a3a3a'},
+  dark: {background: '#000000', foreground: '#f2f2f2', cursor: '#f2f2f2', cursorAccent: '#000000', selectionBackground: '#4a4a4a', selectionInactiveBackground: '#333333', black: '#7a7a7a', red: '#ff8a80', green: '#78d18f', yellow: '#e6bd5c', blue: '#82b4ff', magenta: '#dda2f0', cyan: '#6fd0da', white: '#d0d0d0', brightBlack: '#949494', brightRed: '#ffaaa3', brightGreen: '#a0e5b1', brightYellow: '#f5d68a', brightBlue: '#abccff', brightMagenta: '#ecc4f8', brightCyan: '#9ee6ed', brightWhite: '#ffffff'}
+};
+function terminalTheme() { return terminalThemes[document.documentElement?.dataset?.theme === 'dark' ? 'dark' : 'light']; }
 function setupTerminal() {
-  if (typeof Terminal !== 'function' || !window.FitAddon) throw new Error('本地终端组件未加载，请检查服务静态资源。');
+  if (typeof Terminal !== 'function' || !window.FitAddon) throw problem('terminal.notLoaded');
   $('terminal-empty').hidden = true; $('terminal-host').hidden = false;
-  const term = new Terminal({cursorBlink: true, fontSize: 13, fontFamily: '"SFMono-Regular", Menlo, Consolas, monospace', scrollback: 3000, theme: {background: '#1d2a22', foreground: '#f0f0e1', cursor: '#ef966f', selectionBackground: '#50624f'}, allowProposedApi: false, screenReaderMode: true});
+  const term = new Terminal({cursorBlink: !window.matchMedia('(prefers-reduced-motion: reduce)').matches, fontSize: 13, fontFamily: 'ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace', scrollback: 3000, theme: terminalTheme(), allowProposedApi: false, screenReaderMode: true});
+  work.terminalKeys(term);
   const fit = new FitAddon.FitAddon(); term.loadAddon(fit); term.open($('terminal-host')); term.options.disableStdin = true;
-  if (term.textarea) term.textarea.setAttribute('aria-label', '实例交互终端输入');
+  if (term.textarea) attr(term.textarea, 'aria-label', t('terminal.input'));
   const terminal = {term, fit, transport: app.authMode === 'sso' ? 'websocket' : 'http', id: null, sandbox: app.selected, identity: identity(current()), cursor: 0, closed: false, ready: false, sending: Promise.resolve(), receiving: Promise.resolve(), pendingBytes: 0, pendingOutputBytes: 0, pendingOutputFrames: 0, pollTimer: null, resizeTimer: null, abort: new AbortController()};
   term.onData(data => sendInput(terminal, new TextEncoder().encode(data)));
   term.onBinary(data => sendInput(terminal, Uint8Array.from(data, char => char.charCodeAt(0))));
   term.onResize(({cols, rows}) => { if ((!terminal.id && terminal.transport !== 'websocket') || terminal.closed || !terminal.ready) return; clearTimeout(terminal.resizeTimer); terminal.resizeTimer = setTimeout(() => { queueTerminal(terminal, 'resize', {cols: Math.min(500, Math.max(20, cols)), rows: Math.min(200, Math.max(5, rows))}); }, 100); });
   terminal.observer = new ResizeObserver(() => fitTerminal(terminal)); terminal.observer.observe($('terminal-host')); app.terminal = terminal; fitTerminal(terminal); term.resize(Math.min(500, Math.max(20, term.cols)), Math.min(200, Math.max(5, term.rows))); return terminal;
 }
-function disposeTerminal() { const terminal = app.terminal; if (!terminal) return; terminal.closed = true; terminal.abort.abort(); clearTimeout(terminal.pollTimer); clearTimeout(terminal.resizeTimer); closeTerminalSocket(terminal); terminal.observer?.disconnect(); terminal.term.dispose(); app.terminal = null; $('terminal-host').replaceChildren(); $('terminal-host').hidden = true; $('terminal-empty').hidden = false; text('terminal-status', '未连接'); renderTerminalAction(); }
+function disposeTerminal() { const terminal = app.terminal; if (!terminal) return; terminal.closed = true; terminal.abort.abort(); clearTimeout(terminal.pollTimer); clearTimeout(terminal.resizeTimer); closeTerminalSocket(terminal); terminal.observer?.disconnect(); terminal.term.dispose(); app.terminal = null; $('terminal-host').replaceChildren(); $('terminal-host').hidden = true; $('terminal-empty').hidden = false; text('terminal-status', t('terminal.off')); }
 async function connectTerminal() {
   setTerminalOpen(true, {focus: true});
   if (!isReady(current()) || !app.authorized || app.terminal && !app.terminal.closed) return;
   disposeTerminal(); let terminal;
   try {
-    terminal = setupTerminal(); renderDetail(); text('terminal-status', '正在连接…'); text('terminal-message', '正在建立到 Guest 的授权 PTY 会话…');
+    terminal = setupTerminal(); renderDetail(); text('terminal-status', t('terminal.connecting')); text('terminal-message', '');
     if (terminal.transport === 'websocket') { connectTerminalSocket(terminal); return; }
-    const result = await api(`/api/sandboxes/${encodeURIComponent(terminal.sandbox)}/terminal`, {cols: terminal.term.cols, rows: terminal.term.rows}); terminal.id = result.session_id; terminal.cursor = result.cursor || 0; if (!terminal.id) throw new Error('服务未返回终端会话 ID。'); if (terminal.closed || app.terminal !== terminal) { await api(`/api/terminals/${encodeURIComponent(terminal.id)}/close`, {}); return; } void pollTerminal(terminal);
+    const result = await api(`/api/sandboxes/${encodeURIComponent(terminal.sandbox)}/terminal`, {cols: terminal.term.cols, rows: terminal.term.rows}); terminal.id = result.session_id; terminal.cursor = result.cursor || 0; if (!terminal.id) throw problem('terminal.noSession'); if (terminal.closed || app.terminal !== terminal) { await api(`/api/terminals/${encodeURIComponent(terminal.id)}/close`, {}); return; } void pollTerminal(terminal);
   }
-  catch (error) { if (terminal) await stopTerminal(`连接未完成：${error.message}`, terminal); else { text('terminal-status', '连接失败'); text('terminal-message', error.message); } }
+  catch (error) { if (terminal) await stopTerminal(t('terminal.connectFailed', {error: errorText(error)}), terminal); else { text('terminal-status', t('terminal.failed')); text('terminal-message', errorText(error)); } }
 }
 function sendSocketFrame(terminal, event) {
   const socket = terminal.socket; const frame = JSON.stringify(event);
-  if (terminal.closed || !socket || socket.readyState !== 1) throw new Error('连接不可写，输入结果 Unknown。');
-  if (socket.bufferedAmount + new TextEncoder().encode(frame).length > 65536) throw new Error('输入缓冲超过限制，结果 Unknown；不会重发。');
+  if (terminal.closed || !socket || socket.readyState !== 1) throw problem('terminal.notWritable');
+  if (socket.bufferedAmount + new TextEncoder().encode(frame).length > 65536) throw problem('terminal.inputOverflow');
   socket.send(frame);
 }
 function closeTerminalSocket(terminal) {
@@ -1145,58 +1281,60 @@ function closeTerminalSocket(terminal) {
   socket.close();
 }
 function connectTerminalSocket(terminal) {
-  if (typeof WebSocket !== 'function') throw new Error('浏览器不支持交互终端连接。');
+  if (typeof WebSocket !== 'function') throw problem('terminal.unsupported');
   const url = new URL(location.href); url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
   url.pathname = `/api/sandboxes/${encodeURIComponent(terminal.sandbox)}/terminal-stream`; url.search = ''; url.hash = '';
   const socket = new WebSocket(url.href); terminal.socket = socket;
   const epoch = app.authEpoch; const csrf = app.csrf; const active = () => !terminal.closed && app.terminal === terminal && epoch === app.authEpoch;
-  const failed = message => { if (active()) void stopTerminal(`终端连接中断，结果 Unknown；不会自动重连或重发。${message}`, terminal); };
-  socket.onopen = () => { if (!active()) return; try { sendSocketFrame(terminal, {type: 'open', csrf, cols: terminal.term.cols, rows: terminal.term.rows}); } catch (error) { failed(error.message); } };
+  const failed = message => { if (active()) void stopTerminal(t('terminal.lost', {detail: message}), terminal); };
+  socket.onopen = () => { if (!active()) return; try { sendSocketFrame(terminal, {type: 'open', csrf, cols: terminal.term.cols, rows: terminal.term.rows}); } catch (error) { failed(errorText(error)); } };
   socket.onmessage = message => {
     if (!active()) return;
     let event; let size;
     try {
-      if (typeof message.data !== 'string' || message.data.length > 128 * 1024) throw new Error('终端帧无效。');
+      if (typeof message.data !== 'string' || message.data.length > 128 * 1024) throw problem('terminal.badData');
       size = new TextEncoder().encode(message.data).length;
-      if (size > 128 * 1024 || terminal.pendingOutputBytes + size > 1024 * 1024 || terminal.pendingOutputFrames >= 128) throw new Error('终端输出超过缓冲限制。');
+      if (size > 128 * 1024 || terminal.pendingOutputBytes + size > 1024 * 1024 || terminal.pendingOutputFrames >= 128) throw problem('terminal.outputOverflow');
       event = JSON.parse(message.data);
-      if (!event || !['ready', 'output', 'exit'].includes(event.type)) throw new Error('终端事件无效。');
-      if (event.type === 'output' && (typeof event.data !== 'string' || event.data.length > 87384 || decodeBytes(event.data).length > 65536)) throw new Error('终端输出帧无效。');
-      if (event.type === 'exit' && (!['completed', 'unknown'].includes(event.state) || !Number.isInteger(event.exit_code))) throw new Error('终端退出结果无效。');
-    } catch (error) { failed(error.message); return; }
+      if (!event || !['ready', 'output', 'exit'].includes(event.type)) throw problem('terminal.badData');
+      if (event.type === 'output' && (typeof event.data !== 'string' || event.data.length > 87384 || decodeBytes(event.data).length > 65536)) throw problem('terminal.badData');
+      if (event.type === 'exit' && (!['completed', 'unknown'].includes(event.state) || !Number.isInteger(event.exit_code))) throw problem('terminal.badData');
+    } catch (error) { failed(errorText(error)); return; }
     terminal.pendingOutputBytes += size; terminal.pendingOutputFrames++;
-    terminal.receiving = terminal.receiving.then(async () => { if (active()) await applyTerminalEvent(terminal, event); }).catch(error => failed(error.message)).finally(() => { terminal.pendingOutputBytes -= size; terminal.pendingOutputFrames--; });
+    terminal.receiving = terminal.receiving.then(async () => { if (active()) await applyTerminalEvent(terminal, event); }).catch(error => failed(errorText(error))).finally(() => { terminal.pendingOutputBytes -= size; terminal.pendingOutputFrames--; });
   };
-  socket.onerror = () => failed('网络连接未完成或已失效。');
+  socket.onerror = () => failed(t('terminal.noNetwork'));
   socket.onclose = () => {
     if (!active()) return;
     terminal.ready = false; terminal.term.options.disableStdin = true;
     // An exit frame may be waiting behind an xterm write callback. Drain it
     // before classifying a transport close as an unknown guest outcome.
-    void terminal.receiving.then(() => { if (active()) failed('未收到完整退出结果。'); });
+    void terminal.receiving.then(() => { if (active()) failed(t('terminal.noExit')); });
   };
 }
 function queueTerminal(terminal, action, body) {
   if (terminal.transport === 'websocket') {
-    if (!terminal.closed && terminal.ready) { try { sendSocketFrame(terminal, {type: action, ...body}); } catch (error) { void stopTerminal(`输入或窗口同步失败，结果 Unknown；不会重发。${error.message}`, terminal); } }
+    if (!terminal.closed && terminal.ready) { try { sendSocketFrame(terminal, {type: action, ...body}); } catch (error) { void stopTerminal(t('terminal.inputLost', {detail: errorText(error)}), terminal); } }
     return Promise.resolve();
   }
-  terminal.sending = terminal.sending.then(async () => { if (terminal.closed || !terminal.id || !terminal.ready) return; await api(`/api/terminals/${encodeURIComponent(terminal.id)}/${action}`, body); }).catch(error => stopTerminal(`输入或窗口同步失败，结果 Unknown；不会重发。${error.message}`, terminal));
+  terminal.sending = terminal.sending.then(async () => { if (terminal.closed || !terminal.id || !terminal.ready) return; await api(`/api/terminals/${encodeURIComponent(terminal.id)}/${action}`, body); }).catch(error => stopTerminal(t('terminal.inputLost', {detail: errorText(error)}), terminal));
   return terminal.sending;
 }
 function sendInput(terminal, data) {
   if (terminal.closed || !terminal.ready || (!terminal.id && terminal.transport !== 'websocket')) return;
-  if (terminal.pendingBytes + data.length > 65536) { void stopTerminal('输入队列超过限制，终端已断开；未自动重发输入。', terminal); return; }
+  if (terminal.pendingBytes + data.length > 65536) { void stopTerminal(t('terminal.inputOverflow'), terminal); return; }
   if (terminal.transport === 'websocket') { for (let offset = 0; offset < data.length && !terminal.closed; offset += 1536) queueTerminal(terminal, 'input', {data: encodeBytes(data.slice(offset, offset + 1536))}); return; }
   for (let offset = 0; offset < data.length; offset += 1536) { const chunk = data.slice(offset, offset + 1536); terminal.pendingBytes += chunk.length; queueTerminal(terminal, 'input', {data: encodeBytes(chunk)}).finally(() => { terminal.pendingBytes -= chunk.length; }); }
 }
+// Connecting takes a moment. Someone who has gone on to type elsewhere must not end up in the shell.
+function terminalMayFocus() { const active = document.activeElement; return app.view === 'sandboxes' && (!active || active === document.body || active === $('terminal-connect') || active === $('terminal-empty-connect') || $('terminal-pane').contains(active)); }
 async function applyTerminalEvent(terminal, event) {
   if (terminal.closed) return;
   if (event.type === 'output') await new Promise(resolve => terminal.term.write(decodeBytes(event.data), resolve));
-  else if (event.type === 'ready') { terminal.ready = true; terminal.term.options.disableStdin = false; renderTerminalAction(); text('terminal-status', '已连接'); text('terminal-message', '实时 SSH PTY · 闲置 5 分钟自动断开 · Ctrl-C 中断'); fitTerminal(terminal); if (app.terminalOpen) terminal.term.focus(); }
+  else if (event.type === 'ready') { terminal.ready = true; terminal.term.options.disableStdin = false; text('terminal-status', t('terminal.on')); text('terminal-message', t('terminal.idle')); fitTerminal(terminal); if (app.terminalOpen && terminalMayFocus()) terminal.term.focus(); }
   else if (event.type === 'exit') {
     terminal.closed = true; terminal.ready = false; terminal.term.options.disableStdin = true; clearTimeout(terminal.pollTimer); clearTimeout(terminal.resizeTimer); terminal.observer?.disconnect(); closeTerminalSocket(terminal);
-    text('terminal-status', event.state === 'completed' ? `已退出 · ${event.exit_code}` : '连接结束 · Unknown'); text('terminal-message', event.error || (event.state === 'completed' ? 'Shell 会话已结束。可以手动连接新的会话。' : '会话结果未知，请核对实例中的进程和文件。')); renderDetail();
+    text('terminal-status', event.state === 'completed' ? t('terminal.exited', {code: event.exit_code}) : t('terminal.unknown')); text('terminal-message', serverText(event.error) || (event.state === 'completed' ? t('terminal.exited.help') : t('terminal.unknown.help'))); renderDetail();
   }
 }
 async function pollTerminal(terminal) {
@@ -1210,30 +1348,30 @@ async function pollTerminal(terminal) {
       terminal.cursor = event.seq;
     }
     if (Number.isInteger(result.cursor)) terminal.cursor = Math.max(terminal.cursor, result.cursor);
-    if (result.closed && !terminal.closed) { terminal.closed = true; terminal.ready = false; terminal.term.options.disableStdin = true; text('terminal-status', '连接已关闭'); text('terminal-message', '未取得完整退出结果。请核对实际状态，不会自动重连。'); }
+    if (result.closed && !terminal.closed) { terminal.closed = true; terminal.ready = false; terminal.term.options.disableStdin = true; text('terminal-status', t('terminal.closed')); text('terminal-message', t('terminal.unknown.help')); }
     if (!terminal.closed) terminal.pollTimer = setTimeout(() => void pollTerminal(terminal), result.events?.length ? 20 : 150);
     else { terminal.observer?.disconnect(); renderDetail(); }
-  } catch (error) { if (!terminal.closed) await stopTerminal(`终端连接中断，结果 Unknown。${error.message}`, terminal); }
+  } catch (error) { if (!terminal.closed) await stopTerminal(t('terminal.lost', {detail: errorText(error)}), terminal); }
 }
-async function stopTerminal(message = '已断开终端。不会自动重连或重跑命令。', terminal = app.terminal) {
+async function stopTerminal(message = t('terminal.disconnected.help'), terminal = app.terminal) {
   if (!terminal || terminal.closed) return; terminal.closed = true; terminal.ready = false; terminal.abort.abort(); clearTimeout(terminal.pollTimer); clearTimeout(terminal.resizeTimer); terminal.observer?.disconnect(); terminal.term.options.disableStdin = true;
-  if (app.terminal === terminal) { text('terminal-status', '已断开'); text('terminal-message', message); renderDetail(); }
+  if (app.terminal === terminal) { text('terminal-status', t('terminal.disconnected')); text('terminal-message', message); renderDetail(); }
   if (terminal.transport === 'websocket') { closeTerminalSocket(terminal); return; }
-  if (terminal.id) { try { await api(`/api/terminals/${encodeURIComponent(terminal.id)}/close`, {}, {keepalive: true}); } catch { if (app.terminal === terminal) text('terminal-message', message + ' 关闭确认未返回，服务端将按会话超时清理。'); } }
+  if (terminal.id) { try { await api(`/api/terminals/${encodeURIComponent(terminal.id)}/close`, {}, {keepalive: true}); } catch { if (app.terminal === terminal) text('terminal-message', live`${message} ${t('terminal.closeUnconfirmed')}`); } }
 }
 async function browse(path, action = 'list') {
-  const sandbox = current(); if (!sandbox || !isReady(sandbox) || !app.authorized || app.busy.has(`files:${sandbox.id}`)) return; const request = ++app.fileRequest; const targetIdentity = identity(sandbox); app.busy.add(`files:${sandbox.id}`); app.fileBusy.set(sandbox.id, request); text('files-status', '正在读取…'); $('files-status').className = 'file-status'; $('file-list').setAttribute('aria-busy', 'true'); renderDetail();
+  const sandbox = current(); if (!sandbox || !isReady(sandbox) || !app.authorized || app.busy.has(`files:${sandbox.id}`)) return; const request = ++app.fileRequest; const targetIdentity = identity(sandbox); app.busy.add(`files:${sandbox.id}`); app.fileBusy.set(sandbox.id, request); text('files-status', t('common.loading')); $('files-status').className = 'file-status'; $('file-list').setAttribute('aria-busy', 'true'); renderDetail();
   try {
     const result = await api(`/api/sandboxes/${encodeURIComponent(sandbox.id)}/files`, {path, action});
     if (request !== app.fileRequest || app.selected !== sandbox.id || identity(current()) !== targetIdentity || !isReady(current())) return;
     if (action === 'read') {
-      app.fileSelection = {sandbox: sandbox.id, identity: targetIdentity, path: result.path || path}; $('file-preview').hidden = false; $('file-workspace').classList.add('has-preview'); text('preview-name', (result.path || path).split('/').pop()); $('preview-name').title = result.path || path; text('preview-meta', `${bytes(result.size)}${result.truncated ? ' · 内容已截断' : ''}${result.binary ? ' · 二进制文件不预览' : ' · 只读预览'}`); text('preview-text', result.binary ? '该文件不是可预览的文本。' : result.text || ''); text('files-status', ''); updateFileSelection(); ($('preview-back').getClientRects().length ? $('preview-back') : $('preview-close')).focus();
+      app.fileSelection = {sandbox: sandbox.id, identity: targetIdentity, path: result.path || path}; $('file-preview').hidden = false; $('file-workspace').classList.add('has-preview'); text('preview-name', (result.path || path).split('/').pop()); $('preview-name').title = result.path || path; text('preview-meta', live`${bytes(result.size)}${result.truncated ? t('files.cut') : ''}${result.binary ? '' : t('files.previewOnly')}`); text('preview-text', result.binary ? t('files.binary') : result.text || ''); text('files-status', ''); updateFileSelection(); ($('preview-back').getClientRects().length ? $('preview-back') : $('preview-close')).focus();
     } else {
       const prior = app.files.get(sandbox.id); const changedDirectory = prior?.path !== result.path || prior?.identity !== targetIdentity;
       if (changedDirectory) { $('file-search').value = ''; closeFilePreview(); }
       app.files.set(sandbox.id, {...result, identity: targetIdentity}); renderFiles(app.files.get(sandbox.id)); text('files-status', '');
     }
-  } catch (error) { if (request === app.fileRequest) { text('files-status', error.message); $('files-status').className = 'file-status field-error'; } }
+  } catch (error) { if (request === app.fileRequest) { text('files-status', errorText(error)); $('files-status').className = 'file-status field-error'; } }
   finally { if (app.fileBusy.get(sandbox.id) === request) { app.busy.delete(`files:${sandbox.id}`); app.fileBusy.delete(sandbox.id); if (app.selected === sandbox.id) $('file-list').setAttribute('aria-busy', 'false'); } if (app.selected === sandbox.id) renderDetail(); }
 }
 function parentDirectory(record) {
@@ -1247,8 +1385,8 @@ function filteredFileEntries(record, query = '') {
 function updateFileSelection(record = app.files.get(app.selected)) {
   const selected = app.fileSelection?.sandbox === app.selected ? app.fileSelection.path : null;
   document.querySelectorAll('#file-list tr[data-path]').forEach(row => { row.classList.toggle('selected', row.dataset.path === selected); row.setAttribute('aria-selected', String(row.dataset.path === selected)); });
-  const count = record ? filteredFileEntries(record, $('file-search').value || '').length : 0; const total = record?.entries?.length || 0; const summary = record ? `${count}${count !== total ? ' / ' + total : ''} 项${record.truncated ? ' · 目录已截断' : ''}` : '';
-  text('file-selection-count', [summary, selected ? '已选择 1 个文件' : ''].filter(Boolean).join(' · '));
+  const count = record ? filteredFileEntries(record, $('file-search').value || '').length : 0; const total = record?.entries?.length || 0; const summary = record ? live`${count !== total ? t('files.countFiltered', {shown: count, n: total}) : t('files.count', {n: total})}${record.truncated ? t('files.listCut') : ''}` : '';
+  text('file-selection-count', summary && selected ? live`${summary} · ${t('files.selected')}` : summary || (selected ? t('files.selected') : ''));
 }
 function closeFilePreview({focus = false} = {}) {
   const prior = app.fileSelection?.path; app.fileSelection = null; $('file-preview').hidden = true; $('file-workspace').classList.remove('has-preview');
@@ -1269,21 +1407,22 @@ function renderFiles(record) {
   parts.forEach((part, index) => { if (index) crumbs.append(el('span', 'breadcrumb-divider', '/')); const button = el('button', 'text-button mono', index === 0 ? '/' + part : part); button.type = 'button'; button.disabled = disabled; if (index === parts.length - 1) button.setAttribute('aria-current', 'location'); button.addEventListener('click', () => browse('/' + parts.slice(0, index + 1).join('/'))); crumbs.append(button); });
   document.querySelectorAll('[data-root]').forEach(button => { button.classList.toggle('selected', record.root === button.dataset.root); button.setAttribute('aria-pressed', String(record.root === button.dataset.root)); });
   const list = $('file-list'); list.replaceChildren();
-  if (!entries.length) { const empty = el('div', 'empty file-empty'); empty.append(icon(query ? 'search' : 'folder'), el('h3', '', query ? '没有匹配的文件' : '这个目录是空的'), el('p', 'muted', query ? '换个关键词，或清除搜索。' : '从终端创建文件，再刷新这里。')); if (query) { const clear = el('button', 'button secondary compact', '清除搜索'); clear.disabled = disabled; clear.addEventListener('click', () => { $('file-search').value = ''; renderFiles(record); $('file-search').focus(); }); empty.append(clear); } list.append(empty); updateFileSelection(record); return; }
-  const table = el('table'); table.setAttribute('aria-label', `目录 ${record.path}`); const head = el('thead'); const heading = el('tr'); for (const value of ['名称', '大小', '修改时间']) heading.append(el('th', '', value)); head.append(heading); const body = el('tbody');
-  for (const entry of entries) { const row = el('tr'); row.dataset.path = entry.path; const name = el('td'); const directory = ['directory', 'dir'].includes(entry.type); const link = ['symlink', 'link'].includes(entry.type); const button = el('button', 'file-name'); button.type = 'button'; button.dataset.symlink = String(link); button.disabled = link || disabled; if (link) button.title = '不跟随符号链接'; button.append(icon(directory ? 'folder' : link ? 'link' : 'file', `file-icon${directory ? ' folder-icon' : ''}`), el('span', '', entry.name)); button.addEventListener('click', () => browse(entry.path, directory ? 'list' : 'read')); name.append(button); row.append(name, el('td', 'mono muted', directory ? '—' : bytes(entry.size)), el('td', 'muted file-modified', time(entry.modified))); body.append(row); }
+  if (!entries.length) { const empty = el('div', 'empty file-empty'); empty.append(el('h2', '', query ? t('files.noMatch') : t('files.empty')), el('p', 'muted', query ? t('files.noMatch.help') : t('files.empty.help'))); if (query) { const clear = el('button', 'button', t('files.clear')); clear.disabled = disabled; clear.addEventListener('click', () => { $('file-search').value = ''; renderFiles(record); $('file-search').focus(); }); empty.append(clear); } list.append(empty); updateFileSelection(record); return; }
+  const table = el('table'); attr(table, 'aria-label', t('files.table', {path: record.path})); const head = el('thead'); const heading = el('tr'); for (const value of [t('files.name'), t('files.size'), t('files.modified')]) heading.append(el('th', '', value)); head.append(heading); const body = el('tbody');
+  for (const entry of entries) { const row = el('tr'); row.dataset.path = entry.path; const name = el('td'); const directory = ['directory', 'dir'].includes(entry.type); const link = ['symlink', 'link'].includes(entry.type); const button = el('button', 'file-name'); button.type = 'button'; button.dataset.symlink = String(link); button.disabled = link || disabled; if (link) attr(button, 'title', t('files.link')); button.append(icon(directory ? 'folder' : link ? 'link' : 'file', `file-icon${directory ? ' folder-icon' : ''}`), el('span', '', entry.name)); button.addEventListener('click', () => browse(entry.path, directory ? 'list' : 'read')); name.append(button); row.append(name, el('td', 'mono muted', directory ? '—' : bytes(entry.size)), el('td', 'muted file-modified', time(entry.modified))); body.append(row); }
   table.append(head, body); list.append(table); updateFileSelection(record);
 }
 
 async function checkMounts() {
   const sandbox = current(); if (!sandbox || !app.authorized || !isReady(sandbox) || app.busy.has(`mounts:${sandbox.id}`)) return; app.busy.add(`mounts:${sandbox.id}`); renderDetail(); const epoch = app.authEpoch; const targetIdentity = identity(sandbox); const record = {identity: targetIdentity, at: new Date().toISOString()};
-  try { const result = await api(`/api/sandboxes/${encodeURIComponent(sandbox.id)}/mounts`, {}); record.mounts = result.mounts; record.at = result.sampled_at || record.at; if (result.generation !== undefined) record.identity = identity({id: sandbox.id, generation: result.generation, boot_id: result.boot_id}); if (result.error || result.exit_code !== 0 || lower(result.state) !== 'completed') record.error = result.error || '挂载检查未成功完成，请重试读取。'; }
-  catch (error) { record.error = error.message; }
+  try { const result = await api(`/api/sandboxes/${encodeURIComponent(sandbox.id)}/mounts`, {}); record.mounts = result.mounts; record.at = result.sampled_at || record.at; if (result.generation !== undefined) record.identity = identity({id: sandbox.id, generation: result.generation, boot_id: result.boot_id}); if (result.error || result.exit_code !== 0 || lower(result.state) !== 'completed') record.error = serverText(result.error) || t('storage.checkFailed'); }
+  catch (error) { record.error = errorText(error); }
   finally { const live = app.data?.sandboxes.find(box => box.id === sandbox.id); if (epoch === app.authEpoch && canAccess(live, 'use') && identity(live) === targetIdentity) app.mounts.set(sandbox.id, record); app.busy.delete(`mounts:${sandbox.id}`); if (app.selected === sandbox.id) renderDetail(); }
 }
 
-document.querySelectorAll('[data-view]').forEach(button => button.addEventListener('click', () => changeView(button.dataset.view)));
+document.querySelectorAll('button[data-view]').forEach(button => button.addEventListener('click', () => changeView(button.dataset.view)));
 document.querySelectorAll('[data-tab]').forEach(button => { button.addEventListener('click', () => changeTab(button.dataset.tab)); button.addEventListener('keydown', event => { const tabs = [...document.querySelectorAll('[data-tab]')]; const index = tabs.indexOf(button); let next; if (event.key === 'ArrowRight') next = (index + 1) % tabs.length; if (event.key === 'ArrowLeft') next = (index + tabs.length - 1) % tabs.length; if (event.key === 'Home') next = 0; if (event.key === 'End') next = tabs.length - 1; if (next !== undefined) { event.preventDefault(); changeTab(tabs[next].dataset.tab); tabs[next].focus(); } }); });
+$('sandbox-grouping').addEventListener('change', () => { app.grouping = $('sandbox-grouping').value; try { localStorage.setItem('hbx.grouping', app.grouping); } catch { /* The choice lasts for this page. */ } renderSandboxes(); });
 function clearFilters() { $('sandbox-search').value = ''; $('sandbox-status').value = 'all'; renderSandboxes(); $('sandbox-search').focus(); }
 $('node-add-open').addEventListener('click', openNodePair); $('node-pending-open').addEventListener('click', openNodePair);
 for (const id of ['node-dialog-close', 'node-pair-done']) $(id).addEventListener('click', closeNodePair);
@@ -1298,12 +1437,12 @@ $('node-command-mode').addEventListener('click', () => {
 $('node-command-copy').addEventListener('click', async () => {
   const value = activeNodePairCommand();
   if (!value) return;
-  try { await navigator.clipboard.writeText(value); pairFeedback('接入命令已复制。请在目标机器的终端运行。'); }
-  catch { pairFeedback('浏览器未允许复制，请选中命令手动复制。'); }
+  try { await navigator.clipboard.writeText(value); pairFeedback(t('pair.copied')); }
+  catch { pairFeedback(t('toast.copyBlocked')); }
 });
 $('node-key-confirm').addEventListener('change', renderNodePair); $('node-approve-form').addEventListener('submit', approveNodePair);
 $('node-pair-cancel').addEventListener('click', cancelNodePair); $('node-pair-retry').addEventListener('click', retryNodePair); $('node-pair-new').addEventListener('click', newNodePair);
-$('node-pair-create').addEventListener('click', async () => { const id = nodePair.session?.node_id; closeNodePair(); await refresh(); if (id && usableNode(nodeFor(id) || {})) { changeView('sandboxes'); openCreate(id); } else showError('节点状态已变化，请检查运行时与访问连接。'); });
+$('node-pair-create').addEventListener('click', async () => { const id = nodePair.session?.node_id; closeNodePair(); await refresh(); if (id && usableNode(nodeFor(id) || {})) { changeView('sandboxes'); openCreate(id); } else showError(t('node.changed')); });
 $('share-open').addEventListener('click', openShares);
 $('share-close').addEventListener('click', closeShares);
 $('share-done').addEventListener('click', closeShares);
@@ -1316,23 +1455,33 @@ $('limits-open').addEventListener('click', openLimits); $('limits-form').addEven
 for (const id of ['limits-close', 'limits-cancel']) $(id).addEventListener('click', () => { if (!app.limitsSubmitting) { app.limitsRequest++; app.limitsLoading = false; $('limits-dialog').close(); } });
 $('limits-dialog').addEventListener('cancel', event => { if (app.limitsSubmitting) event.preventDefault(); else { app.limitsRequest++; app.limitsLoading = false; } });
 $('filter-clear').addEventListener('click', clearFilters); $('sandbox-status').addEventListener('change', renderSandboxes);
-$('copy-sandbox-id').addEventListener('click', () => copyText(current()?.id, '实例 ID'));
-$('copy-file-path').addEventListener('click', () => copyText(app.files.get(app.selected)?.path, '目录路径'));
+$('copy-sandbox-id').addEventListener('click', () => copyText(current()?.id, t('detail.id')));
+$('copy-file-path').addEventListener('click', () => copyText(app.files.get(app.selected)?.path, t('files.folderPath')));
 $('refresh').addEventListener('click', refresh); $('sandbox-search').addEventListener('input', () => { if (app.data) renderSandboxes(); });
 $('detail-close').addEventListener('click', () => $('detail-dialog').close());
-$('detail-dialog').addEventListener('cancel', event => { if (app.terminal?.ready && $('terminal-host').contains(document.activeElement)) event.preventDefault(); });
-$('detail-dialog').addEventListener('close', () => { closeShares(); void stopTerminal(); app.fileRequest++; syncRoute(); });
-$('terminal-toggle').addEventListener('click', () => setTerminalOpen(!app.terminalOpen, {focus: true})); $('terminal-collapse').addEventListener('click', () => setTerminalOpen(false, {focus: true})); $('terminal-empty-connect').addEventListener('click', connectTerminal); $('overview-connect').addEventListener('click', connectTerminal);
+// After closing, the focus belongs on the row that was open.
+function leftWithoutFocus(dialog) { const active = document.activeElement; return !active || active === document.body || active === $('main-content') || dialog.contains(active); }
+$('computer-close').addEventListener('click', closeComputer);
+$('computer-dialog').addEventListener('close', () => {
+  if ($('computer-dialog').open) return;
+  const id = app.computer; app.computer = null; syncRoute(); if (app.data) renderNodes();
+  if (leftWithoutFocus($('computer-dialog'))) [...document.querySelectorAll('#node-cards [data-computer]')].find(button => button.dataset.computer === id)?.focus({preventScroll: true});
+});
+$('detail-dialog').addEventListener('close', () => {
+  closeShares(); void stopTerminal(); app.fileRequest++; syncRoute(); renderSandboxes();
+  const row = leftWithoutFocus($('detail-dialog')) && [...document.querySelectorAll('#sandbox-rows [data-open]')].find(button => button.dataset.open === app.selected); if (row) row.focus({preventScroll: true});
+});
+$('terminal-toggle').addEventListener('click', () => setTerminalOpen(!app.terminalOpen, {focus: true})); $('terminal-collapse').addEventListener('click', () => setTerminalOpen(false, {focus: true})); $('terminal-empty-connect').addEventListener('click', connectTerminal);
 $('terminal-connect').addEventListener('click', connectTerminal); $('terminal-disconnect').addEventListener('click', () => void stopTerminal());
 $('mount-refresh').addEventListener('click', checkMounts); $('files-refresh').addEventListener('click', () => browse(app.files.get(app.selected)?.path || '/workspace')); document.querySelectorAll('[data-root]').forEach(button => button.addEventListener('click', () => browse(button.dataset.root))); $('preview-close').addEventListener('click', () => closeFilePreview({focus: true})); $('preview-back').addEventListener('click', () => closeFilePreview({focus: true})); $('files-up').addEventListener('click', () => { const path = parentDirectory(app.files.get(app.selected)); if (path) void browse(path); }); $('file-search').addEventListener('input', () => { const record = app.files.get(app.selected); if (record) renderFiles(record); });
 $('create-open').addEventListener('click', () => openCreate());
 $('vm-node').addEventListener('change', () => showSizing('create', creationSizing()));
 $('create-close').addEventListener('click', () => $('create-dialog').close()); $('create-cancel').addEventListener('click', () => $('create-dialog').close()); $('create-dialog').addEventListener('cancel', event => { if (app.createSubmitting) event.preventDefault(); });
 $('create-form').addEventListener('submit', async event => {
-  event.preventDefault(); const button = $('create-submit'); if (button.disabled || !canWrite() || !app.connected) return; button.disabled = true; app.createSubmitting = true; $('create-close').disabled = true; $('create-cancel').disabled = true; text('create-submit', '提交中…'); $('create-error').hidden = true;
-  try { const name = $('vm-name').value.trim(); const nodeID = $('vm-node').value; const sizing = readSizing('create', creationSizing()); const fingerprint = JSON.stringify([name, nodeID, sizing]); if (app.createFingerprint && app.createFingerprint !== fingerprint) app.createRequest = crypto.randomUUID(); app.createFingerprint = fingerprint; const operation = await api('/api/sandboxes', {name, node_id: nodeID, ...sizing, request_id: app.createRequest}); $('create-dialog').close(); $('vm-name').value = ''; changeView('sandboxes'); toast('创建请求已提交，状态会自动更新。'); await refresh(); if (operation.sandbox_id && app.data.sandboxes.some(s => s.id === operation.sandbox_id)) select(operation.sandbox_id); }
-  catch (error) { text('create-error', error.message); $('create-error').hidden = false; }
-  finally { app.createSubmitting = false; $('create-close').disabled = false; $('create-cancel').disabled = false; button.disabled = !canWrite() || !app.connected; text('create-submit', '创建并启动'); }
+  event.preventDefault(); const button = $('create-submit'); if (button.disabled || !canWrite() || !app.connected) return; button.disabled = true; app.createSubmitting = true; $('create-close').disabled = true; $('create-cancel').disabled = true; text('create-submit', t('common.sending')); $('create-error').hidden = true;
+  try { const name = $('vm-name').value.trim(); const nodeID = $('vm-node').value; const sizing = readSizing('create', creationSizing()); const fingerprint = JSON.stringify([name, nodeID, sizing]); if (app.createFingerprint && app.createFingerprint !== fingerprint) app.createRequest = crypto.randomUUID(); app.createFingerprint = fingerprint; const operation = await api('/api/sandboxes', {name, node_id: nodeID, ...sizing, request_id: app.createRequest}); $('create-dialog').close(); $('vm-name').value = ''; changeView('sandboxes'); toast(t('toast.creating', {name})); await refresh(); if (operation.sandbox_id && app.data.sandboxes.some(s => s.id === operation.sandbox_id)) select(operation.sandbox_id); }
+  catch (error) { text('create-error', errorText(error)); $('create-error').hidden = false; }
+  finally { app.createSubmitting = false; $('create-close').disabled = false; $('create-cancel').disabled = false; button.disabled = !canWrite() || !app.connected; text('create-submit', t('create.submit')); }
 });
 $('resize-cancel').addEventListener('click', () => $('resize-dialog').close());
 $('resize-dialog').addEventListener('cancel', event => { if (resizing.submitting) event.preventDefault(); });
@@ -1344,8 +1493,8 @@ $('resize-form').addEventListener('submit', async event => {
   error.hidden = true;
   try {
     const blocker = resizeBlocker(sandbox);
-    if (blocker) throw new Error(blocker);
-    if (sandbox.revision !== requested.revision) throw new Error('实例状态已变化，请关闭表单并重新打开。');
+    if (blocker) throw problem(blocker);
+    if (sandbox.revision !== requested.revision) throw problem('resize.changed');
     const sizing = readSizing('resize', sandboxSizing(sandbox));
     const fingerprint = JSON.stringify(sizing);
     if (resizing.fingerprint && fingerprint !== resizing.fingerprint) resizing.request = crypto.randomUUID();
@@ -1356,10 +1505,10 @@ $('resize-form').addEventListener('submit', async event => {
     $('resize-dialog').close();
     if (op.id && app.data) app.data.operations.unshift(op);
     renderDetail(); renderSandboxes(); renderOperations();
-    toast('改配请求已提交。请等待操作记录确认成功后启动实例。');
+    toast(t('toast.resizing', {name: sandbox.name}));
     await refresh();
   } catch (failure) {
-    text('resize-error', failure.message); error.hidden = false;
+    text('resize-error', errorText(failure)); error.hidden = false;
   } finally {
     resizing.submitting = submit.disabled = cancel.disabled = false;
   }
@@ -1406,32 +1555,34 @@ function renderWorkspaceSwitcher() {
     const label = ws.name || ws.slug || ws.project_id;
     text('workspace-avatar', label.trim().slice(0, 1).toUpperCase() || 'W');
     text('workspace-name', label);
-    text('topbar-workspace', label);
     $('workspace-kind').hidden = false;
-    text('workspace-kind', ws.personal ? '个人' : '团队');
+    text('workspace-kind', ws.personal ? t('workspace.personal') : t('workspace.team'));
     $('workspace-kind').classList.toggle('is-team', !ws.personal);
-    text('project-label', app.workspaceTransitioning || app.reconcilingSession ? '正在切换工作空间…' : `${ws.slug || ws.project_id} · ${roleLabel(ws.role || app.user?.role)}`);
+    text('project-label', app.workspaceTransitioning || app.reconcilingSession ? t('workspace.switching') : live`${ws.slug || ws.project_id} · ${roleLabel(ws.role || app.user?.role)}`);
   } else if (supportsWorkspaces() && app.user?.project) {
     const fallbackName = app.user.project;
     text('workspace-avatar', fallbackName.trim().slice(0, 1).toUpperCase() || 'W');
     text('workspace-name', fallbackName);
-    text('topbar-workspace', fallbackName);
     $('workspace-kind').hidden = true;
     $('workspace-kind').classList.remove('is-team');
-    text('project-label', app.workspaceTransitioning || app.reconcilingSession ? '正在同步工作空间…' : '当前工作空间不在列表中 · 请重新选择');
+    text('project-label', app.workspaceTransitioning || app.reconcilingSession ? t('workspace.switching') : t('workspace.notListed'));
   } else {
     text('workspace-avatar', 'W');
-    text('workspace-name', '工作空间');
-    text('topbar-workspace', '工作空间');
+    text('workspace-name', t('workspace.title'));
     $('workspace-kind').hidden = true;
     $('workspace-kind').classList.remove('is-team');
-    if (app.data) text('project-label', `${app.data.project || 'default'} · ${app.authMode === 'sso' ? '个人与团队算力池' : '本地工作空间'}`);
+    if (app.data) text('project-label', live`${app.data.project || 'default'} · ${app.authMode === 'sso' ? t('workspace.shared') : t('workspace.local')}`);
   }
-  const list = $('workspace-list'); list.replaceChildren();
-  const activeProject = ws?.project_id || '';
+  const list = $('workspace-list'), activeProject = ws?.project_id || '';
+  $('workspace-menu-footer').hidden = !app.canCreateTeam;
+  $('team-create-open').disabled = !app.canCreateTeam || !app.authorized || isProjectBlocked();
+  // Unchanged entries stay, so the focus in the open menu survives the sync.
+  const signature = JSON.stringify([app.workspaces, activeProject, app.workspaceTransitioning || app.reconcilingSession]);
+  if (signature === app.workspaceSignature) return; app.workspaceSignature = signature;
+  list.replaceChildren();
   const groups = [
-    ['个人工作空间', app.workspaces.filter(item => item.personal)],
-    ['团队工作空间', app.workspaces.filter(item => !item.personal)],
+    [t('workspace.personalGroup'), app.workspaces.filter(item => item.personal)],
+    [t('workspace.teamGroup'), app.workspaces.filter(item => !item.personal)],
   ];
   for (const [heading, items] of groups) {
     if (!items.length) continue;
@@ -1448,7 +1599,7 @@ function renderWorkspaceSwitcher() {
       const body = el('span', 'workspace-option-text');
       body.append(
         el('span', 'workspace-option-name', name),
-        el('span', 'workspace-option-sub', `${item.personal ? '个人' : '团队'} · ${roleLabel(item.role)}`)
+        el('span', 'workspace-option-sub', roleLabel(item.role))
       );
       option.append(avatar, body);
       if (selected) option.append(icon('check', 'workspace-check'));
@@ -1456,8 +1607,6 @@ function renderWorkspaceSwitcher() {
       list.append(option);
     }
   }
-  $('workspace-menu-footer').hidden = !app.canCreateTeam;
-  $('team-create-open').disabled = !app.canCreateTeam || !app.authorized || isProjectBlocked();
 }
 function applySession(session) {
   if (!session || typeof session !== 'object') return;
@@ -1487,10 +1636,11 @@ function clearLatestInvite() {
   $('invite-created-box').hidden = true;
 }
 function clearMembersAndInvitesState() {
+  forgetPeople();
   clearLatestInvite();
   membersState.request++; membersState.loading = false; membersState.loaded = false; membersState.unsupported = false; membersState.busy.clear(); membersState.items = []; membersState.error = ''; membersState.feedback = ''; membersState.confirmRemove = null;
   invitesState.request++; invitesState.loading = false; invitesState.loaded = false; invitesState.unsupported = false; invitesState.creating = false; invitesState.busy.clear(); invitesState.items = []; invitesState.error = '';
-  $('member-rows').replaceChildren(); $('invite-rows').replaceChildren();
+  app.memberSignature = null; $('member-rows').replaceChildren(); $('invite-rows').replaceChildren();
   for (const id of ['members-count', 'members-error', 'members-feedback', 'invites-count', 'invites-error', 'telemetry-period']) text(id, '');
   $('members-error').hidden = $('members-feedback').hidden = $('invites-error').hidden = true;
   $('members-quotas-body').replaceChildren(); $('members-user-quotas').replaceChildren(); $('members-user-quotas').hidden = true;
@@ -1570,19 +1720,19 @@ function resetWorkspaceScopedState() {
   if (terminal) { terminal.closed = true; terminal.ready = false; terminal.abort.abort(); clearTimeout(terminal.pollTimer); clearTimeout(terminal.resizeTimer); closeTerminalSocket(terminal); terminal.observer?.disconnect(); terminal.term.dispose?.(); }
   nodePair.request++; clearTimeout(nodePair.timer); nodePair.timer = null; nodePair.session = null; nodePair.busy = nodePair.polling = false; nodePair.claimsSignature = ''; nodePair.selected = null; nodePair.probeAttempt = null; nodePair.probeError = ''; nodePair.missingSession = false;
   resizing.sandbox = null; resizing.request = null; resizing.fingerprint = null;
-  for (const id of ['detail-dialog', 'create-dialog', 'resize-dialog', 'limits-dialog', 'node-dialog']) if ($(id).open) $(id).close();
-  for (const id of ['detail-info', 'detail-technical', 'detail-resources', 'detail-operations', 'detail-lifecycle', 'file-list', 'file-breadcrumbs', 'mount-status', 'terminal-host', 'node-claims', 'node-install-progress']) $(id).replaceChildren();
-  for (const id of ['preview-text', 'preview-name', 'preview-meta', 'detail-title', 'detail-node-label', 'sandbox-reason', 'terminal-message', 'files-status', 'toast', 'detail-toast', 'create-error', 'node-install-command', 'node-pair-error', 'node-pair-feedback', 'node-result-title', 'node-result-description', 'node-result-detail']) text(id, '');
-  $('toast').hidden = $('detail-toast').hidden = true;
-  for (const id of ['metric-nodes', 'metric-running', 'metric-cpu', 'metric-memory', 'metric-storage', 'nav-count', 'metric-limit', 'metric-disk', 'metric-snapshots']) text(id, '—');
-  $('metric-disk-wrap').hidden = $('metric-snapshot-wrap').hidden = $('inventory-summary').hidden = true;
+  for (const id of ['detail-dialog', 'computer-dialog', 'create-dialog', 'resize-dialog', 'limits-dialog', 'node-dialog']) if ($(id).open) $(id).close();
+  for (const id of ['computer-status', 'computer-actions', 'computer-body', 'detail-status', 'detail-progress', 'detail-info', 'detail-technical', 'detail-operations', 'detail-lifecycle', 'file-list', 'file-breadcrumbs', 'mount-status', 'terminal-host', 'node-claims', 'node-install-progress']) $(id).replaceChildren();
+  for (const id of ['preview-text', 'preview-name', 'preview-meta', 'detail-title', 'detail-node-label', 'computer-title', 'sandbox-reason', 'terminal-message', 'files-status', 'create-error', 'node-install-command', 'node-pair-error', 'node-pair-feedback', 'node-result-title', 'node-result-description', 'node-result-detail']) text(id, '');
+  work.forget(); renderRail();
+  for (const id of ['metric-nodes', 'metric-running', 'metric-cpu', 'metric-memory', 'metric-storage', 'metric-limit', 'metric-disk', 'metric-snapshots']) text(id, '—');
+  $('totals').hidden = $('metric-disk-wrap').hidden = $('metric-snapshot-wrap').hidden = $('inventory-summary').hidden = true;
   $('sandbox-search').value = ''; $('sandbox-status').value = 'all'; $('filter-clear').hidden = true;
-  text('result-count', '正在同步工作空间…');
+  text('result-count', t('workspace.loading'));
   showError('');
-  $('connection').classList.add('stale'); text('connection', '正在同步工作空间…');
-  text('refresh-note', '正在同步当前工作空间状态…');
-  renderWorkspaceLoadingPlaceholders('正在读取当前工作空间数据…');
-  closeFilePreview(); setTerminalOpen(false); $('file-search').value = ''; $('terminal-host').hidden = true; $('terminal-empty').hidden = false; text('terminal-status', '未连接'); $('vm-name').value = '';
+  $('connection').classList.add('stale'); text('connection', t('workspace.loading'));
+  text('refresh-note', t('workspace.loading'));
+  renderWorkspaceLoadingPlaceholders(t('workspace.loading'));
+  closeFilePreview(); setTerminalOpen(false); $('file-search').value = ''; $('terminal-host').hidden = true; $('terminal-empty').hidden = false; text('terminal-status', t('terminal.off')); $('vm-name').value = '';
   app.sandboxSignature = app.nodeSignature = app.operationSignature = app.mountSignature = app.detailSignature = app.lifecycleSignature = app.detailOperationSignature = null;
   clearQuotaForm(); clearMembersAndInvitesState(); renderControlPlaneQuotas(); disableActions();
 }
@@ -1608,7 +1758,7 @@ async function reconcileSessionFromServer(noticeMessage = '', {allowReconcile = 
   renderWorkspaceSwitcher();
   try {
     const latest = await api('/api/session');
-    if (!latest?.csrf || !latest?.user) throw new Error('无法取得最新工作空间会话。');
+    if (!latest?.csrf || !latest?.user) throw problem('error.sessionInvalid');
     clearIdentityPendingSync();
     applySession(latest);
     app.authorized = true;
@@ -1619,7 +1769,7 @@ async function reconcileSessionFromServer(noticeMessage = '', {allowReconcile = 
     const ok = await refresh({reconcileBudget: budget});
     if (ok && latest.user.project && latest.user.project !== prevProject) {
       const ws = currentWorkspace();
-      toast(`已同步至最新工作空间「${ws?.name || latest.user.project}」。`);
+      toast(t('workspace.now', {name: ws?.name || latest.user.project}));
     }
     return ok;
   } catch (error) {
@@ -1627,14 +1777,14 @@ async function reconcileSessionFromServer(noticeMessage = '', {allowReconcile = 
     app.workspaceTransitioning = false;
     app.workspaceSwitching = false;
     app.connected = false;
-    const msg = error.message || '工作空间会话同步失败，请刷新页面重试。';
+    const msg = errorText(error);
     app.identityPendingSync = true;
     app.identityPendingOldProject = app.identityPendingOldProject || prevProject;
     if (!app.identityPendingPriorWorkspaces.length) app.identityPendingPriorWorkspaces = [...app.workspaces];
-    app.identityPendingSyncError = `${msg}；在取得最新权威会话前已暂停旧角色写操作，请点击刷新重试。`;
+    app.identityPendingSyncError = t('workspace.paused', {error: msg});
     clearLatestInvite();
     showError(app.identityPendingSyncError);
-    renderWorkspaceErrorPlaceholders(`工作空间会话同步失败：${error.message || '请重试'}`);
+    renderWorkspaceErrorPlaceholders(t('workspace.syncFailed', {error: msg}));
     disableActions();
     renderWorkspaceSwitcher();
     renderAdminControls();
@@ -1648,13 +1798,13 @@ async function calibrateAfterUncertainTransition({epoch, previousProject, error,
   try {
     const synced = await api('/api/session');
     if (epoch !== app.authEpoch || !app.authorized || (tx && tx.token !== app.workspaceTransitionSeq)) return {calibrated: false, switched: false};
-    if (!synced?.csrf || !synced?.user) throw new Error('会话核对响应无效。');
+    if (!synced?.csrf || !synced?.user) throw problem('error.sessionInvalid');
     if (synced.user.project !== previousProject) {
       endWorkspaceTransition(tx?.token);
       const ok = await activateWorkspaceSession(synced, {allowReconcile: false});
       if (ok) {
         const active = currentWorkspace();
-        toast(`操作结果已核对：已切换至工作空间「${active?.name || synced.user.project}」。`);
+        toast(t('workspace.now', {name: active?.name || synced.user.project}));
       }
       return {calibrated: true, switched: ok};
     }
@@ -1662,7 +1812,7 @@ async function calibrateAfterUncertainTransition({epoch, previousProject, error,
     applySession(synced);
     endWorkspaceTransition(tx?.token);
     if (app.connected) { if (app.data) renderMetrics(); syncConnectionControls(); recoverInterruptedMembersView(tx); }
-    const uncertainMsg = `操作结果未知，已核对当前仍在原工作空间（${error.message}），请确认后再决定是否重试。`;
+    const uncertainMsg = t('workspace.uncertain', {error: errorText(error)});
     onStayedSame?.(uncertainMsg);
     showError(uncertainMsg); toast(uncertainMsg);
     return {calibrated: true, switched: false};
@@ -1670,7 +1820,7 @@ async function calibrateAfterUncertainTransition({epoch, previousProject, error,
     if (tx && tx.token !== app.workspaceTransitionSeq) return {calibrated: false, switched: false};
     endWorkspaceTransition(tx?.token);
     app.connected = false;
-    const unknownMsg = `${error.message} 会话核对未完成，请点击刷新确认当前工作空间，勿盲目重复提交。`;
+    const unknownMsg = t('workspace.unverified', {error: errorText(error)});
     onStayedSame?.(unknownMsg);
     showError(unknownMsg);
     disableActions();
@@ -1689,12 +1839,12 @@ async function switchWorkspace(projectId, {bypassIdentityLock = false, allowReco
   try {
     const next = await api('/api/session/project', {project_id: projectId});
     if (epoch !== app.authEpoch || !app.authorized || tx.token !== app.workspaceTransitionSeq) return false;
-    if (!next?.csrf || !next?.user) throw new Error('切换工作空间失败：会话响应无效。');
+    if (!next?.csrf || !next?.user) throw problem('error.sessionInvalid');
     endWorkspaceTransition(tx.token);
     const ok = await activateWorkspaceSession(next, {allowReconcile, reconcileBudget});
     if (ok) {
       const active = currentWorkspace();
-      toast(`已切换至工作空间「${active?.name || next.user.project}」。`);
+      toast(t('workspace.now', {name: active?.name || next.user.project}));
     }
     return ok;
   } catch (error) {
@@ -1705,7 +1855,7 @@ async function switchWorkspace(projectId, {bypassIdentityLock = false, allowReco
       return result.switched;
     }
     endWorkspaceTransition(tx.token);
-    showError(error.message); toast(error.message);
+    const message = errorText(error); showError(message); toast(message);
     if (app.connected) { if (app.data) renderMetrics(); syncConnectionControls(); recoverInterruptedMembersView(tx); }
     return false;
   } finally {
@@ -1717,7 +1867,7 @@ function renderTeamControls() {
   $('team-submit').disabled = blocked;
   $('team-cancel').disabled = app.teamSubmitting;
   $('team-close').disabled = app.teamSubmitting;
-  text('team-submit', app.teamSubmitting ? '创建中…' : '创建并进入');
+  text('team-submit', app.teamSubmitting ? t('newTeam.creating') : t('team.submit'));
 }
 function openTeamDialog() {
   if (!app.authorized || !supportsWorkspaces() || !app.canCreateTeam || isProjectBlocked()) return;
@@ -1734,19 +1884,19 @@ function closeTeamDialog() {
   text('team-error', ''); $('team-error').hidden = true;
 }
 function mapTeamCreateError(error, slug) {
-  if (error?.status === 409 || error?.code === 'slug_conflict') return `工作空间标识「${slug}」已被占用，请更换其他标识。`;
-  if (error?.status === 429 || error?.code === 'quota_exceeded') return '当前账号已达到可创建团队工作空间的上限。';
-  if (error?.status === 403) return '当前账号暂无权限创建团队工作空间。';
-  return error?.message || '创建团队工作空间失败，请稍后重试。';
+  if (error?.status === 409 || error?.code === 'slug_conflict') return t('newTeam.slugTaken', {slug});
+  if (error?.status === 429 || error?.code === 'quota_exceeded') return t('newTeam.limit');
+  if (error?.status === 403) return t('newTeam.forbidden');
+  return errorText(error, 'newTeam.failed');
 }
 async function submitTeamCreate(event) {
   event?.preventDefault();
   if (!app.authorized || app.authMode !== 'sso' || !app.canCreateTeam || app.teamSubmitting || isProjectBlocked()) return false;
   const name = $('team-name').value.trim();
   const slug = $('team-slug').value.trim().toLowerCase();
-  if (!name) { text('team-error', '请输入团队名称。'); $('team-error').hidden = false; return false; }
-  if ([...name].length > 80) { text('team-error', '团队名称最多 80 个字符。'); $('team-error').hidden = false; return false; }
-  if (!validWorkspaceSlug(slug)) { text('team-error', '标识必须以小写字母开头，仅允许小写字母、数字和连字符（a-z, 0-9, -），最长 63 个字符。'); $('team-error').hidden = false; return false; }
+  if (!name) { text('team-error', t('newTeam.nameMissing')); $('team-error').hidden = false; return false; }
+  if ([...name].length > 80) { text('team-error', t('newTeam.nameTooLong')); $('team-error').hidden = false; return false; }
+  if (!validWorkspaceSlug(slug)) { text('team-error', t('newTeam.slugInvalid')); $('team-error').hidden = false; return false; }
   const epoch = app.authEpoch;
   const previousProject = app.user?.project || '';
   app.teamSubmitting = true; text('team-error', ''); $('team-error').hidden = true;
@@ -1766,10 +1916,10 @@ async function submitTeamCreate(event) {
       if (!app.workspaces.some(w => w.project_id === result.workspace.project_id)) app.workspaces.push(result.workspace);
       ok = await switchWorkspace(result.workspace.project_id);
     } else {
-      showError('团队工作空间已创建，但服务端未返回可切换的会话。请刷新页面确认。');
+      showError(t('newTeam.noSession'));
       return false;
     }
-    if (ok) toast(`已创建并切换至团队工作空间「${result?.workspace?.name || name}」。`);
+    if (ok) toast(t('newTeam.created', {name: result?.workspace?.name || name}));
     return ok;
   } catch (error) {
     if (tx.token !== app.workspaceTransitionSeq) return false;
@@ -1798,15 +1948,41 @@ async function submitTeamCreate(event) {
   }
 }
 
+// Names come from the member list, which every member may read (the team view shows it). It is read when a
+// sandbox belongs to somebody whose name is not known yet: once for each such person, and after a failure
+// not before a minute has passed. Without a name the subject stays.
+const people = {project: '', items: [], asked: new Set(), notBefore: 0, loading: false};
+function forgetPeople() { Object.assign(people, {project: '', items: [], asked: new Set(), notBefore: 0, loading: false}); }
+function personName(subject) {
+  const same = item => item?.subject === subject, member = same(app.user) ? app.user : membersState.items.find(same) || people.items.find(same);
+  return member ? formatMemberPrimary(member) : subject;
+}
+async function loadPeople(options) {
+  const project = app.user?.project || '';
+  if (!app.authorized || !supportsWorkspaces() || isProjectBlocked() || !project || app.view === 'members') return;
+  if (people.project !== project) { forgetPeople(); people.project = project; }
+  const known = new Set([app.user.subject, ...people.asked, ...membersState.items.map(item => item.subject)]);
+  const missing = [...new Set((app.data?.sandboxes || []).map(box => box.owner))].filter(owner => owner && !known.has(owner));
+  if (!missing.length || people.loading || Date.now() < people.notBefore) return;
+  people.loading = true; const epoch = app.authEpoch, asked = people.asked, current = () => epoch === app.authEpoch && people.asked === asked && app.user?.project === project && !isProjectBlocked();
+  try {
+    const data = await api('/api/workspaces/members', undefined, options), list = Array.isArray(data) ? data : data?.members;
+    if (!current()) return;
+    if (!Array.isArray(list) || list.some(item => !item || typeof item.subject !== 'string' || mismatchProject(project, item.project_id))) throw problem('error.invalidAnswer');
+    for (const owner of missing) asked.add(owner);
+    people.items = list; if (app.data) { renderMetrics(); renderSandboxes(); renderDetail(); renderNodes(); }
+  } catch { if (current()) people.notBefore = Date.now() + 60000; }
+  finally { if (people.asked === asked) people.loading = false; }
+}
 function formatMemberPrimary(member) {
-  if (!member) return '未知成员';
+  if (!member) return t('team.unknownMember');
   const handle = typeof member.preferred_username === 'string' ? member.preferred_username.trim() : '';
   if (handle) return handle.startsWith('@') ? handle : `@${handle}`;
   const name = typeof member.name === 'string' ? member.name.trim() : '';
   if (name) return name;
   const email = typeof member.email === 'string' ? member.email.trim() : '';
   if (email) return email;
-  return member.subject || '未知成员';
+  return member.subject || t('team.unknownMember');
 }
 function formatMemberSecondary(member, primary) {
   if (!member) return '';
@@ -1826,18 +2002,23 @@ function formatCreatorDisplay(subject) {
 }
 function renderMembers() {
   const owner = isOwner();
-  text('members-subtitle', app.identityPendingSync ? '权限变更待同步，正在核对最新会话身份…' : owner ? '管理当前工作空间成员角色，或移除不再需要访问权限的成员。' : '查看当前工作空间成员与权限角色。仅所有者可调整成员角色。');
-  text('members-count', membersState.loaded ? `${membersState.items.length} 名成员` : '');
+  text('members-subtitle', app.identityPendingSync ? t('team.syncing') : owner ? t('team.members.owner') : t('team.members.viewer'));
+  text('members-count', membersState.loaded ? t('team.count', {n: membersState.items.length}) : '');
   const memberErr = app.identityPendingSync ? (app.identityPendingSyncError || membersState.error) : membersState.error;
   text('members-error', memberErr); $('members-error').hidden = !memberErr;
   text('members-feedback', membersState.feedback); $('members-feedback').hidden = !membersState.feedback;
   $('members-refresh').disabled = membersState.loading || !app.authorized || !app.connected || isProjectBlocked();
-  const rows = $('member-rows'); rows.replaceChildren();
+  const rows = $('member-rows');
+  // Drawn only when something changed: an open role menu must survive the three-second sync.
+  const signature = JSON.stringify([owner, membersState.unsupported, membersState.loaded, Boolean(membersState.error), membersState.items, [...membersState.busy], membersState.confirmRemove, app.connected, isProjectBlocked(), app.user?.subject]);
+  if (app.memberSignature === signature) return; app.memberSignature = signature;
+  work.keepFocus(rows, () => {
+  rows.replaceChildren();
   if (!membersState.loaded) {
-    const tr = el('tr'); const td = el('td', 'empty', membersState.error ? '暂未能读取成员列表。' : membersState.loading ? '正在读取成员列表…' : '等待工作空间就绪后读取成员列表…'); td.colSpan = 4; tr.append(td); rows.append(tr); return;
+    const tr = el('tr'); const td = el('td', 'empty', membersState.error ? t('team.loadFailed') : t('common.loading')); td.colSpan = 4; tr.append(td); rows.append(tr); return;
   }
   if (!membersState.items.length) {
-    const tr = el('tr'); const td = el('td', 'empty', '当前工作空间暂无成员记录。'); td.colSpan = 4; tr.append(td); rows.append(tr); return;
+    const tr = el('tr'); const td = el('td', 'empty', t('team.empty')); td.colSpan = 4; tr.append(td); rows.append(tr); return;
   }
   const ownerCount = membersState.items.filter(item => item.role === 'owner').length;
   for (const member of membersState.items) {
@@ -1851,54 +2032,54 @@ function renderMembers() {
     const idBox = el('div', 'member-identity');
     const primaryRow = el('div', 'member-primary');
     primaryRow.append(el('strong', '', primary));
-    if (isSelf) primaryRow.append(el('span', 'tag', '当前账号'));
+    if (isSelf) primaryRow.append(el('span', 'tag', t('team.you')));
     idBox.append(primaryRow);
-    if (secondary) { const sub = el('span', 'member-subject mono', secondary); sub.title = member.subject || ''; idBox.append(sub); }
+    if (secondary) { const sub = el('span', 'member-subject', secondary); sub.title = member.subject || ''; idBox.append(sub); }
     idCell.append(idBox);
     const roleCell = el('td');
-    const pill = el('span', `role-pill${member.role === 'owner' ? ' is-owner' : member.role === 'operator' ? ' is-operator' : ''}`, `${roleLabel(member.role)} (${member.role})`);
-    roleCell.append(pill);
     const addedCell = el('td', 'resource-text', time(member.added_at));
     const actionCell = el('td');
     if (owner && !membersState.unsupported) {
       const controls = el('div', 'member-controls');
-      const select = el('select', 'member-role-select');
-      select.setAttribute('aria-label', `调整 ${primary} 的角色`);
-      for (const [value, label] of [['owner', '所有者 (owner)'], ['operator', '操作员 (operator)'], ['viewer', '只读成员 (viewer)']]) {
+      const select = el('select', 'member-role-select'); select.dataset.key = 'role:' + member.subject;
+      attr(select, 'aria-label', t('team.changeRole', {name: primary}));
+      for (const [value, label] of Object.entries(roleLabels)) {
         const option = el('option', '', label); option.value = value; select.append(option);
       }
       select.value = member.role;
       select.disabled = busy || !app.connected || isLastSelfOwner || isProjectBlocked();
-      if (isLastSelfOwner) select.title = '工作空间至少需要保留一名所有者';
+      if (isLastSelfOwner) attr(select, 'title', t('team.lastOwner'));
       select.addEventListener('change', () => { void updateMemberRole(member.subject, select.value); });
-      controls.append(select);
+      roleCell.append(select);
       if (membersState.confirmRemove === member.subject) {
         const group = el('span', 'member-confirm-group');
-        const confirmBtn = el('button', 'button danger-button compact', busy ? '移除中…' : '确认移除');
-        confirmBtn.type = 'button'; confirmBtn.disabled = busy || !app.connected || isLastSelfOwner || isProjectBlocked();
-        confirmBtn.setAttribute('aria-label', `确认移除 ${primary}`);
+        const confirmBtn = el('button', 'button primary', busy ? t('team.removing') : t('team.confirmRemove'));
+        confirmBtn.type = 'button'; confirmBtn.dataset.key = 'confirm:' + member.subject; confirmBtn.disabled = busy || !app.connected || isLastSelfOwner || isProjectBlocked();
+        attr(confirmBtn, 'aria-label', t('team.confirmRemoveNamed', {name: primary}));
         confirmBtn.addEventListener('click', () => { void removeMember(member.subject); });
-        const cancelBtn = el('button', 'button secondary compact', '取消');
-        cancelBtn.type = 'button'; cancelBtn.disabled = busy;
+        const cancelBtn = el('button', 'button', t('common.cancel'));
+        // The focus moves here, so a held or doubled Enter never confirms.
+        cancelBtn.type = 'button'; cancelBtn.dataset.key = 'remove:' + member.subject; cancelBtn.disabled = busy;
         cancelBtn.addEventListener('click', () => { membersState.confirmRemove = null; renderMembers(); });
         group.append(confirmBtn, cancelBtn);
         controls.append(group);
       } else {
-        const removeBtn = el('button', 'text-button danger-text', '移除');
-        removeBtn.type = 'button';
-        removeBtn.setAttribute('aria-label', `移除成员 ${primary}`);
+        const removeBtn = el('button', 'text-button', t('team.remove'));
+        removeBtn.type = 'button'; removeBtn.dataset.key = 'remove:' + member.subject;
+        attr(removeBtn, 'aria-label', t('team.removeNamed', {name: primary}));
         removeBtn.disabled = busy || !app.connected || isLastSelfOwner || isProjectBlocked();
-        if (isLastSelfOwner) removeBtn.title = '不能移除工作空间的最后一名所有者';
+        if (isLastSelfOwner) attr(removeBtn, 'title', t('team.lastOwner'));
         removeBtn.addEventListener('click', () => { membersState.confirmRemove = member.subject; renderMembers(); });
         controls.append(removeBtn);
       }
       actionCell.append(controls);
     } else {
-      actionCell.append(el('span', 'muted', '—'));
+      roleCell.append(el('span', '', roleLabel(member.role)));
     }
     tr.append(idCell, roleCell, addedCell, actionCell);
     rows.append(tr);
   }
+  });
 }
 function resolveInviteURL(result) {
   const origin = typeof location !== 'undefined' && location.origin && location.origin !== 'null' ? location.origin : '';
@@ -1920,22 +2101,25 @@ function renderInvites() {
     return;
   }
   $('invite-create-form').hidden = invitesState.unsupported;
-  text('invites-count', invitesState.loaded ? `${invitesState.items.length} 条活跃邀请` : '');
+  text('invites-count', invitesState.loaded ? t('invite.count', {n: invitesState.items.length}) : '');
   text('invites-error', invitesState.error); $('invites-error').hidden = !invitesState.error;
   const blocked = invitesState.creating || invitesState.unsupported || !app.authorized || !app.connected || isProjectBlocked();
   $('invite-create-submit').disabled = blocked;
-  setButtonContent($('invite-create-submit'), 'link', invitesState.creating ? '生成中…' : '生成邀请链接');
+  text('invite-create-submit', invitesState.creating ? t('invite.creating') : t('invite.create'));
   $('invite-role').disabled = $('invite-ttl').disabled = $('invite-max-uses').disabled = blocked;
   const latest = invitesState.latest;
   $('invite-created-box').hidden = !latest;
   if (latest) {
     text('invite-created-url', latest.url);
-    text('invite-created-meta', `角色：${roleLabel(latest.role)} · 最多使用 ${latest.max_uses ?? '—'} 次${latest.expires_at ? ` · 有效期至 ${time(latest.expires_at)}` : ''}`);
+    text('invite-created-meta', live`${roleLabel(latest.role)} · ${t('invite.maxUses', {n: latest.max_uses ?? '—'})}${latest.expires_at ? live` · ${t('invite.validUntil', {time: time(latest.expires_at)})}` : ''}`);
   } else {
     text('invite-created-url', '');
     text('invite-created-meta', '');
   }
-  const rows = $('invite-rows'); rows.replaceChildren();
+  work.keepFocus($('invite-rows'), () => drawInvites($('invite-rows')));
+}
+function drawInvites(rows) {
+  rows.replaceChildren();
   function emptyInviteRow(message) {
     const tr = el('tr');
     const td = el('td', 'empty', message);
@@ -1943,21 +2127,21 @@ function renderInvites() {
     tr.append(td);
     rows.append(tr);
   }
-  if (invitesState.unsupported) return emptyInviteRow('当前服务端尚未启用邀请链接功能。');
-  if (!invitesState.loaded) return emptyInviteRow(invitesState.error ? '暂未能读取邀请列表。' : invitesState.loading ? '正在读取活跃邀请…' : '等待工作空间就绪后读取活跃邀请…');
-  if (!invitesState.items.length) return emptyInviteRow('暂无有效邀请链接。可在上方生成新的邀请链接。');
+  if (invitesState.unsupported) return emptyInviteRow(t('invite.unsupported'));
+  if (!invitesState.loaded) return emptyInviteRow(invitesState.error ? t('invite.loadFailed') : t('common.loading'));
+  if (!invitesState.items.length) return emptyInviteRow(t('invite.empty'));
   for (const inv of invitesState.items) {
     const tr = el('tr');
     const busy = invitesState.busy.has(inv.invite_id);
     const roleCell = el('td');
-    roleCell.append(el('span', `role-pill${inv.role === 'owner' ? ' is-owner' : inv.role === 'operator' ? ' is-operator' : ''}`, `${roleLabel(inv.role)} (${inv.role})`), el('span', 'mono', short(inv.invite_id)));
+    roleCell.append(el('span', '', roleLabel(inv.role)), el('span', 'row-sub mono', short(inv.invite_id)));
     const usesCell = el('td', 'resource-text', `${inv.uses ?? 0} / ${inv.max_uses ?? '—'}`);
     const expCell = el('td', 'resource-text', time(inv.expires_at));
     const creatorCell = el('td', 'muted', formatCreatorDisplay(inv.created_by));
     const actionCell = el('td');
-    const revokeBtn = el('button', 'text-button danger-text', busy ? '撤销中…' : '撤销');
-    revokeBtn.type = 'button';
-    revokeBtn.setAttribute('aria-label', `撤销邀请 ${inv.invite_id}`);
+    const revokeBtn = el('button', 'text-button', busy ? t('invite.revoking') : t('invite.revoke'));
+    revokeBtn.type = 'button'; revokeBtn.dataset.key = 'revoke:' + inv.invite_id;
+    attr(revokeBtn, 'aria-label', t('invite.revokeNamed', {id: inv.invite_id}));
     revokeBtn.disabled = busy || !app.connected || isProjectBlocked();
     revokeBtn.addEventListener('click', () => { void revokeInvite(inv.invite_id); });
     actionCell.append(revokeBtn);
@@ -1993,7 +2177,7 @@ async function syncSessionAfterMembershipChange({removedSelf = false, oldProject
   try {
     const next = await api('/api/session');
     if (epoch !== app.authEpoch || !app.authorized) return false;
-    if (!next?.csrf || !next?.user) throw new Error('会话同步响应无效。');
+    if (!next?.csrf || !next?.user) throw problem('error.sessionInvalid');
     if (app.selfMutationInFlight > 0) {
       return false;
     }
@@ -2017,8 +2201,8 @@ async function syncSessionAfterMembershipChange({removedSelf = false, oldProject
       if (ok) {
         const ws = currentWorkspace();
         toast(wasConfirmedRemoved && !stillMemberOfPrev
-          ? `你已退出原工作空间，已切换至「${ws?.name || next.user.project}」。`
-          : `工作空间权限已更新，当前位于「${ws?.name || next.user.project}」。`);
+          ? t('workspace.leftNow', {name: ws?.name || next.user.project})
+          : t('workspace.accessChanged', {name: ws?.name || next.user.project}));
       }
       return ok;
     }
@@ -2029,14 +2213,14 @@ async function syncSessionAfterMembershipChange({removedSelf = false, oldProject
         const switched = await switchWorkspace(fallback.project_id, {reconcileBudget: budget});
         if (switched) {
           toast(wasConfirmedRemoved
-            ? `你已退出原工作空间，已切换至「${fallback.name || fallback.project_id}」。`
-            : `当前工作空间访问权限已变更，已切换至「${fallback.name || fallback.project_id}」。`);
+            ? t('workspace.leftNow', {name: fallback.name || fallback.project_id})
+            : t('workspace.accessChanged', {name: fallback.name || fallback.project_id}));
         }
         return switched;
       }
       resetWorkspaceScopedState();
       applySession(next);
-      showError('你已退出当前工作空间，暂无其他可切换的工作空间。');
+      showError(t('workspace.leftNone'));
       return false;
     }
     applySession(next);
@@ -2048,11 +2232,11 @@ async function syncSessionAfterMembershipChange({removedSelf = false, oldProject
       const wasConfirmedRemoved = Boolean(removedSelf || app.identityPendingRemoved);
       const fallback = savedWorkspaces.find(ws => ws.project_id !== previousProject);
       if (wasConfirmedRemoved && app.selfMutationInFlight === 0 && fallback) {
-        showError(`已退出原工作空间，正在尝试切回「${fallback.name || fallback.project_id}」…`);
+        showError(t('workspace.leaving', {name: fallback.name || fallback.project_id}));
         const switched = await switchWorkspace(fallback.project_id, {bypassIdentityLock: true, reconcileBudget: budget});
         if (!switched) {
           app.identityPendingSync = true;
-          app.identityPendingSyncError = error.message || '切回有效工作空间失败，请点击刷新重试。';
+          app.identityPendingSyncError = errorText(error);
           showError(app.identityPendingSyncError);
           disableActions();
           renderAdminControls(); renderMembers(); renderInvites();
@@ -2060,7 +2244,7 @@ async function syncSessionAfterMembershipChange({removedSelf = false, oldProject
         return switched;
       }
       app.identityPendingSync = true;
-      app.identityPendingSyncError = `${error.message || '同步最新身份权限失败'}；已暂停旧角色写操作，请点击刷新重新同步。`;
+      app.identityPendingSyncError = t('workspace.paused', {error: errorText(error)});
       showError(app.identityPendingSyncError);
       disableActions();
       renderAdminControls(); renderMembers(); renderInvites();
@@ -2082,13 +2266,13 @@ async function loadMembersList({allowReconcile = true, reconcileBudget = null} =
     const data = await api('/api/workspaces/members', undefined, {reconcileBudget: budget});
     if (epoch !== app.authEpoch || memberReq !== membersState.request || isProjectBlocked() || (app.user?.project || '') !== targetProject) return;
     const list = Array.isArray(data) ? data : (Array.isArray(data?.members) ? data.members : null);
-    if (!list) throw new Error('成员列表响应无效。');
+    if (!list) throw problem('error.invalidAnswer');
     if (list.some(item => mismatchProject(targetProject, item?.project_id))) {
       membersState.loading = false;
       if (consumeReconcileBudget(budget)) {
-        void reconcileSessionFromServer('检测到成员列表归属工作空间已变化，正在同步最新工作空间…', {reconcileBudget: budget});
+        void reconcileSessionFromServer(t('workspace.changedElsewhere'), {reconcileBudget: budget});
       } else {
-        membersState.error = '成员列表归属工作空间与当前会话持续不一致，请点击刷新重试。';
+        membersState.error = t('workspace.wrongData');
         renderMembers();
       }
       return;
@@ -2107,8 +2291,8 @@ async function loadMembersList({allowReconcile = true, reconcileBudget = null} =
       renderAdminControls();
       if (!consumeReconcileBudget(budget)) {
         app.identityPendingSyncError = !selfMember
-          ? '成员列表与当前工作空间身份持续不一致，已暂停旧角色操作，请点击刷新重试。'
-          : `成员角色（${roleLabel(selfMember.role)}）与当前会话（${roleLabel(app.user.role)}）持续不一致，已暂停旧角色操作，请点击刷新重试。`;
+          ? t('team.notListed')
+          : t('team.roleMismatch', {listed: roleLabel(selfMember.role), session: roleLabel(app.user.role)});
         showError(app.identityPendingSyncError);
         renderMembers(); renderInvites();
         return;
@@ -2121,9 +2305,9 @@ async function loadMembersList({allowReconcile = true, reconcileBudget = null} =
     if (epoch !== app.authEpoch || memberReq !== membersState.request || isProjectBlocked()) return;
     if ([404, 405, 501].includes(error.status)) {
       membersState.unsupported = true;
-      membersState.error = '当前后端尚未启用工作空间成员管理接口。';
+      membersState.error = t('team.unsupported');
     } else {
-      membersState.error = error.message;
+      membersState.error = errorText(error);
     }
   } finally {
     if (epoch === app.authEpoch && memberReq === membersState.request) {
@@ -2143,13 +2327,13 @@ async function loadInvitesList({allowReconcile = true, reconcileBudget = null} =
     const data = await api('/api/workspaces/invites', undefined, {reconcileBudget: budget});
     if (epoch !== app.authEpoch || inviteReq !== invitesState.request || isProjectBlocked() || (app.user?.project || '') !== targetProject) return;
     const list = Array.isArray(data) ? data : (Array.isArray(data?.invites) ? data.invites : null);
-    if (!list) throw new Error('邀请列表响应无效。');
+    if (!list) throw problem('error.invalidAnswer');
     if (list.some(item => mismatchProject(targetProject, item?.project_id))) {
       invitesState.loading = false;
       if (consumeReconcileBudget(budget)) {
-        void reconcileSessionFromServer('检测到邀请列表归属工作空间已变化，正在同步最新工作空间…', {reconcileBudget: budget});
+        void reconcileSessionFromServer(t('workspace.changedElsewhere'), {reconcileBudget: budget});
       } else {
-        invitesState.error = '邀请列表归属工作空间与当前会话持续不一致，请点击刷新重试。';
+        invitesState.error = t('workspace.wrongData');
         renderInvites();
       }
       return;
@@ -2161,7 +2345,7 @@ async function loadInvitesList({allowReconcile = true, reconcileBudget = null} =
       invitesState.unsupported = true;
       invitesState.error = '';
     } else {
-      invitesState.error = error.message;
+      invitesState.error = errorText(error);
     }
   } finally {
     if (epoch === app.authEpoch && inviteReq === invitesState.request) {
@@ -2183,7 +2367,7 @@ async function updateMemberRole(subject, role) {
   const ownerCount = membersState.items.filter(item => item.role === 'owner').length;
   const existing = membersState.items.find(item => item.subject === subject);
   if (existing && subject === app.user?.subject && existing.role === 'owner' && role !== 'owner' && ownerCount <= 1) {
-    membersState.error = '不能降级工作空间的最后一名所有者。'; renderMembers(); return;
+    membersState.error = t('team.lastOwner'); renderMembers(); return;
   }
   const epoch = app.authEpoch;
   const driftSeq = app.bindingDriftSeq;
@@ -2218,8 +2402,8 @@ async function updateMemberRole(subject, role) {
     membersState.request++;
     membersState.items = membersState.items.map(item => item.subject === subject ? {...item, role} : item);
     const display = formatMemberPrimary(existing || {subject});
-    membersState.feedback = `已将 ${display} 的角色调整为${roleLabel(role)}。`;
-    toast(membersState.feedback);
+    membersState.feedback = t('team.roleChanged', {name: display, role: roleLabel(role)});
+    toast(membersState.feedback, {undo: work.undoRole(subject, existing?.role, role)});
     membersState.busy.delete(subject);
     if (isSelf) {
       await syncSessionAfterMembershipChange({oldProject: expectedProject, priorWorkspaces});
@@ -2230,7 +2414,7 @@ async function updateMemberRole(subject, role) {
   } catch (error) {
     releaseSelf();
     if (epoch === app.authEpoch) {
-      membersState.error = error.message;
+      membersState.error = errorText(error);
       const definiteBusinessReject = isSelf && !prevPendingSync && driftSeq === app.bindingDriftSeq && !error.workspaceChanged && !isUncertainWriteError(error) && !app.reconcilingSession && app.selfMutationInFlight === 0;
       if (definiteBusinessReject) {
         clearIdentityPendingSync();
@@ -2238,7 +2422,7 @@ async function updateMemberRole(subject, role) {
       } else if (isSelf) {
         app.identitySyncRequiredVersion++;
         app.identityPendingSync = true;
-        app.identityPendingSyncError = `${error.message || '角色变更结果待核对'}；已暂停旧角色写操作，请点击刷新确认最新身份。`;
+        app.identityPendingSyncError = t('workspace.paused', {error: errorText(error)});
         showError(app.identityPendingSyncError);
         disableActions();
         renderAdminControls();
@@ -2259,7 +2443,7 @@ async function removeMember(subject) {
   if (!existing || membersState.confirmRemove !== subject) return;
   const ownerCount = membersState.items.filter(item => item.role === 'owner').length;
   if (subject === app.user?.subject && existing.role === 'owner' && ownerCount <= 1) {
-    membersState.error = '不能移除工作空间的最后一名所有者。'; membersState.confirmRemove = null; renderMembers(); return;
+    membersState.error = t('team.lastOwner'); membersState.confirmRemove = null; renderMembers(); return;
   }
   const epoch = app.authEpoch;
   const driftSeq = app.bindingDriftSeq;
@@ -2295,7 +2479,7 @@ async function removeMember(subject) {
     membersState.items = membersState.items.filter(item => item.subject !== subject);
     membersState.confirmRemove = null;
     const display = formatMemberPrimary(existing);
-    membersState.feedback = `已将 ${display} 移出当前工作空间。`;
+    membersState.feedback = t('team.removed', {name: display});
     toast(membersState.feedback);
     membersState.busy.delete(subject);
     if (isSelf) {
@@ -2308,7 +2492,7 @@ async function removeMember(subject) {
   } catch (error) {
     releaseSelf();
     if (epoch === app.authEpoch) {
-      membersState.error = error.message;
+      membersState.error = errorText(error);
       const definiteBusinessReject = isSelf && !prevPendingSync && driftSeq === app.bindingDriftSeq && !error.workspaceChanged && !isUncertainWriteError(error) && !app.reconcilingSession && app.selfMutationInFlight === 0;
       if (definiteBusinessReject) {
         clearIdentityPendingSync();
@@ -2316,7 +2500,7 @@ async function removeMember(subject) {
       } else if (isSelf) {
         app.identitySyncRequiredVersion++;
         app.identityPendingSync = true;
-        app.identityPendingSyncError = `${error.message || '退出工作空间结果待核对'}；已暂停旧角色写操作，请点击刷新确认最新身份。`;
+        app.identityPendingSyncError = t('workspace.paused', {error: errorText(error)});
         showError(app.identityPendingSyncError);
         disableActions();
         renderAdminControls();
@@ -2337,7 +2521,7 @@ async function createInvite(event) {
   const ttlSeconds = Number($('invite-ttl').value);
   const maxUses = Number($('invite-max-uses').value);
   if (!['owner', 'operator', 'viewer'].includes(role) || !Number.isInteger(ttlSeconds) || ttlSeconds <= 0 || !Number.isInteger(maxUses) || maxUses <= 0) {
-    invitesState.error = '请选择有效的角色、有效期与使用次数。'; renderInvites(); return;
+    invitesState.error = t('invite.invalidChoice'); renderInvites(); return;
   }
   const epoch = app.authEpoch;
   const createVersion = ++invitesState.createVersion;
@@ -2348,17 +2532,16 @@ async function createInvite(event) {
     if (epoch !== app.authEpoch || createVersion !== invitesState.createVersion || app.view !== 'members' || !isOwner() || app.user?.project !== targetProject) return;
     invitesState.request++;
     const url = resolveInviteURL(result);
-    if (!url) throw new Error('服务未返回有效的邀请链接。');
+    if (!url) throw problem('invite.noLink');
     invitesState.latest = {invite_id: result.invite_id || '', url, role: result.role || role, max_uses: result.max_uses ?? maxUses, expires_at: result.expires_at || ''};
     if (result.invite_id) {
       const record = {invite_id: result.invite_id, project_id: result.project_id || targetProject, role: result.role || role, max_uses: result.max_uses ?? maxUses, uses: result.uses ?? 0, created_by: result.created_by || app.user?.subject || '', created_at: result.created_at || new Date().toISOString(), expires_at: result.expires_at || ''};
       invitesState.items = [record, ...invitesState.items.filter(item => item.invite_id !== record.invite_id)];
       invitesState.loaded = true;
     }
-    toast('邀请链接已生成，请立即复制保存。');
     void loadInvitesList();
   } catch (error) {
-    if (epoch === app.authEpoch && createVersion === invitesState.createVersion) invitesState.error = error.message;
+    if (epoch === app.authEpoch && createVersion === invitesState.createVersion) invitesState.error = errorText(error);
   } finally {
     if (epoch === app.authEpoch) { invitesState.creating = false; renderInvites(); }
   }
@@ -2373,10 +2556,10 @@ async function revokeInvite(inviteId) {
     invitesState.request++;
     invitesState.items = invitesState.items.filter(item => item.invite_id !== inviteId);
     if (invitesState.latest?.invite_id === inviteId) clearLatestInvite();
-    toast('邀请链接已撤销。');
+    toast(t('invite.revoked'));
     void loadInvitesList();
   } catch (error) {
-    if (epoch === app.authEpoch) invitesState.error = error.message;
+    if (epoch === app.authEpoch) invitesState.error = errorText(error);
   } finally {
     if (epoch === app.authEpoch) { invitesState.busy.delete(inviteId); renderInvites(); }
   }
@@ -2394,10 +2577,10 @@ function renderInviteAccept() {
   text('invite-accept-token-preview', token ? `${token.slice(0, 8)}…${token.slice(-4)}` : '');
   text('invite-accept-error', pendingInvite.error); $('invite-accept-error').hidden = !pendingInvite.error;
   $('invite-accept-confirm').disabled = pendingInvite.submitting || pendingInvite.terminalError || !token || !app.authorized || !app.connected || isProjectBlocked();
-  text('invite-accept-confirm', pendingInvite.submitting ? '正在加入…' : '接受并切换');
+  text('invite-accept-confirm', pendingInvite.submitting ? t('join.joining') : t('invite.accept'));
   $('invite-accept-dismiss').disabled = pendingInvite.submitting;
   $('invite-accept-close').disabled = pendingInvite.submitting;
-  text('invite-accept-dismiss', pendingInvite.terminalError ? '关闭' : '暂不加入');
+  text('invite-accept-dismiss', pendingInvite.terminalError ? t('common.close') : t('invite.later'));
 }
 function openInviteAccept(token) {
   if (!token || !/^[A-Za-z0-9_-]{43}$/.test(token) || !app.authorized || app.authMode !== 'sso') {
@@ -2418,14 +2601,14 @@ function dismissInviteAccept() {
 function mapInviteAcceptError(error) {
   const code = lower(error?.code);
   if (error?.status === 404 || error?.status === 410 || ['expired', 'invite_expired', 'revoked', 'invite_revoked', 'invalid', 'not_found'].includes(code)) {
-    return {message: '该邀请链接无效、已过期或已被撤销，请联系工作空间所有者重新生成。', terminal: true};
+    return {message: t('join.gone'), terminal: true};
   }
   if (error?.status === 409 || ['exhausted', 'invite_exhausted', 'max_uses_reached'].includes(code)) {
-    return {message: '该邀请链接已达到最大使用次数，请联系工作空间所有者重新生成。', terminal: true};
+    return {message: t('join.usedUp'), terminal: true};
   }
-  if (error?.status === 400) return {message: error.message || '邀请链接格式无效，已清理链接参数。', terminal: true};
-  if (error?.status === 403) return {message: error.message || '当前账号暂无权接受此工作空间邀请。', terminal: false};
-  return {message: error?.message || '加入工作空间失败，请稍后重试。', terminal: false};
+  if (error?.status === 400) return {message: t('join.malformed'), terminal: true};
+  if (error?.status === 403) return {message: t('join.forbidden'), terminal: false};
+  return {message: errorText(error, 'join.failed'), terminal: false};
 }
 async function acceptInvite() {
   if (!pendingInvite.token || pendingInvite.submitting || pendingInvite.terminalError || !app.authorized || app.authMode !== 'sso' || isProjectBlocked()) return false;
@@ -2448,12 +2631,12 @@ async function acceptInvite() {
     } else if (result?.accepted?.project_id) {
       ok = await switchWorkspace(result.accepted.project_id);
     } else {
-      showError('邀请已接受，但服务端未返回可切换的工作空间会话，请刷新页面确认。');
+      showError(t('join.noSession'));
       return false;
     }
     if (ok) {
-      const wsName = result?.accepted?.name || currentWorkspace()?.name || result?.accepted?.project_id || '目标工作空间';
-      toast(result?.accepted?.already_member ? `你已是工作空间「${wsName}」成员，已为你切换。` : `已加入工作空间「${wsName}」并切换。`);
+      const wsName = result?.accepted?.name || currentWorkspace()?.name || result?.accepted?.project_id || t('workspace.title');
+      toast(result?.accepted?.already_member ? t('join.alreadyMember', {name: wsName}) : t('join.joined', {name: wsName}));
     }
     return ok;
   } catch (error) {
@@ -2510,12 +2693,12 @@ function extractQuotaRows(section) {
   if (!section || typeof section !== 'object') return [];
   const usage = section.usage || {};
   const specs = [
-    {label: '沙箱配额', active: usage.active_sandboxes, reserved: usage.reserved_sandboxes, max: effectiveQuotaLimit(section, 'max_active_sandboxes'), format: v => `${formatNumber(v, 0)} 台`},
-    {label: 'vCPU 配额', active: usage.active_vcpu, reserved: usage.reserved_vcpu, max: effectiveQuotaLimit(section, 'max_active_vcpu'), format: v => `${formatNumber(v, 1)} vCPU`},
-    {label: '内存配额', active: usage.active_memory_mib, reserved: usage.reserved_memory_mib, max: effectiveQuotaLimit(section, 'max_active_memory_mib'), format: v => `${formatGiB(v)} GiB`},
-    {label: '已提交磁盘', active: quotaDiskUsage(usage), reserved: 0, max: effectiveQuotaLimit(section, 'max_disk_gib'), format: v => `${formatNumber(v, 1)} GiB`},
-    {label: '快照数量', active: usage.snapshots, reserved: 0, max: effectiveQuotaLimit(section, 'max_snapshots'), format: v => `${formatNumber(v, 0)} 个`},
-    {label: '快照容量', active: usage.snapshot_mib, reserved: 0, max: effectiveQuotaLimit(section, 'max_snapshot_mib'), format: v => v >= 1024 ? `${formatGiB(v)} GiB` : `${formatNumber(v, 0)} MiB`},
+    {label: t('quota.sandboxes'), active: usage.active_sandboxes, reserved: usage.reserved_sandboxes, max: effectiveQuotaLimit(section, 'max_active_sandboxes'), format: v => t('quota.machines', {n: Number(formatNumber(v, 0))})},
+    {label: 'vCPU', active: usage.active_vcpu, reserved: usage.reserved_vcpu, max: effectiveQuotaLimit(section, 'max_active_vcpu'), format: v => `${formatNumber(v, 1)} vCPU`},
+    {label: t('detail.memory'), active: usage.active_memory_mib, reserved: usage.reserved_memory_mib, max: effectiveQuotaLimit(section, 'max_active_memory_mib'), format: v => `${formatGiB(v)} GiB`},
+    {label: t('quota.disk'), active: quotaDiskUsage(usage), reserved: 0, max: effectiveQuotaLimit(section, 'max_disk_gib'), format: v => `${formatNumber(v, 1)} GiB`},
+    {label: t('quota.snapshots'), active: usage.snapshots, reserved: 0, max: effectiveQuotaLimit(section, 'max_snapshots'), format: v => t('quota.items', {n: Number(formatNumber(v, 0))})},
+    {label: t('quota.snapshotSize'), active: usage.snapshot_mib, reserved: 0, max: effectiveQuotaLimit(section, 'max_snapshot_mib'), format: v => v >= 1024 ? `${formatGiB(v)} GiB` : `${formatNumber(v, 0)} MiB`},
   ];
   return specs
     .filter(item => Number.isFinite(item.active) || Number.isFinite(item.reserved) && item.reserved > 0 || Number.isFinite(item.max))
@@ -2524,26 +2707,26 @@ function extractQuotaRows(section) {
       const reserved = Number.isFinite(item.reserved) && item.reserved > 0 ? item.reserved : 0;
       const occupied = active + reserved;
       const hasMax = Number.isFinite(item.max) && item.max > 0;
-      const maxLabel = hasMax ? item.format(item.max) : '不限';
-      const detail = reserved > 0 ? `活跃 ${item.format(active)} · 预留 ${item.format(reserved)}` : '';
-      return {label: item.label, active, reserved, used: occupied, max: hasMax ? item.max : null, text: `${item.format(occupied)} / ${maxLabel}`, detail};
+      const maxLabel = hasMax ? item.format(item.max) : t('common.unlimited');
+      const detail = reserved > 0 ? t('quota.split', {active: item.format(active), reserved: item.format(reserved)}) : '';
+      return {label: item.label, active, reserved, used: occupied, max: hasMax ? item.max : null, text: live`${item.format(occupied)} / ${maxLabel}`, detail};
     });
 }
 function renderQuotaMeterGrid(container, rows, status = 'loaded', errorMessage = '', {stale = false, updatedAt = null} = {}) {
   container.replaceChildren();
   if (status === 'error') {
-    container.append(el('p', 'field-error', `控制面配额读取失败：${errorMessage || '请稍后重试'}`));
+    container.append(el('p', 'field-error', t('quota.failed', {error: errorMessage || t('error.unknown')})));
     return;
   }
   if (status === 'unsupported') {
-    container.append(el('p', 'metering-empty', '当前服务端尚未启用控制面配额接口。'));
+    container.append(el('p', 'metering-empty', t('quota.unsupported')));
     return;
   }
   if (status === 'loading' || status === 'idle') {
-    container.append(el('p', 'metering-empty', '正在读取控制面配额…'));
+    container.append(el('p', 'metering-empty', t('common.loading')));
     return;
   }
-  if (!rows.length) { container.append(el('p', 'metering-empty', '暂无控制面配额项。')); return; }
+  if (!rows.length) { container.append(el('p', 'metering-empty', t('quota.empty'))); return; }
   for (const row of rows) {
     const item = el('div', 'quota-meter-item');
     const head = el('div', 'quota-meter-head');
@@ -2553,15 +2736,14 @@ function renderQuotaMeterGrid(container, rows, status = 'loaded', errorMessage =
       const meter = el('meter', 'quota-meter');
       meter.min = 0; meter.max = row.max; meter.low = row.max * 0.7; meter.high = row.max * 0.9; meter.optimum = 0;
       meter.value = Math.min(row.max, row.used);
-      meter.setAttribute('aria-label', `${row.label} ${row.text}`);
+      attr(meter, 'aria-label', live`${row.label} ${row.text}`);
       item.append(meter);
     }
     if (row.detail) item.append(el('span', 'quota-meter-sub', row.detail));
     container.append(item);
   }
   if (stale) {
-    const staleNote = el('p', 'metering-note', `配额刷新失败（${errorMessage || '网络异常'}），当前显示${updatedAt ? ` ${time(updatedAt)} 的` : ''}缓存数据。`);
-    staleNote.setAttribute('role', 'status');
+    const staleNote = el('p', 'metering-note', updatedAt ? t('usage.stale', {time: time(updatedAt), error: errorMessage || t('error.unknown')}) : t('usage.staleUndated', {error: errorMessage || t('error.unknown')}));
     container.append(staleNote);
   }
 }
@@ -2581,11 +2763,11 @@ function isValidMeteringTimestamp(value) {
 }
 function meteringScopeLabel(scope) {
   const s = lower(scope);
-  if (s === 'user') return '当前项目个人用量';
-  if (s === 'project') return '工作空间汇总用量';
-  if (s === 'org') return '组织汇总用量';
-  if (s === 'sandbox') return '单实例用量';
-  return '纯计量记账';
+  if (s === 'user') return t('usage.scope.user');
+  if (s === 'project') return t('usage.scope.project');
+  if (s === 'org') return t('usage.scope.org');
+  if (s === 'sandbox') return t('usage.scope.sandbox');
+  return t('usage.scope.other');
 }
 function extractMeteringSummary(metering) {
   if (!metering || typeof metering !== 'object') return null;
@@ -2632,12 +2814,12 @@ function extractMeteringSummary(metering) {
   }
 
   const stats = [
-    {label: 'CPU 核时', value: `${formatSignedNumber(cpuHours, 2)} vCPU·h`},
-    {label: '内存时', value: `${formatSignedNumber(memGibHours, 2)} GiB·h`},
-    {label: '中继流量', value: signedBytes(relayBytes)},
+    {label: t('usage.cpu'), value: `${formatSignedNumber(cpuHours, 2)} vCPU·h`},
+    {label: t('usage.memory'), value: `${formatSignedNumber(memGibHours, 2)} GiB·h`},
+    {label: t('usage.relay'), value: signedBytes(relayBytes)},
   ];
-  if (hasStorageField) stats.push({label: '存储时', value: `${formatSignedNumber(storageGibHours, 2)} GiB·h`});
-  if (hasGpuField && gpuHours !== 0) stats.push({label: 'GPU 核时', value: `${formatSignedNumber(gpuHours, 2)} GPU·h`});
+  if (hasStorageField) stats.push({label: t('usage.storage'), value: `${formatSignedNumber(storageGibHours, 2)} GiB·h`});
+  if (hasGpuField && gpuHours !== 0) stats.push({label: t('usage.gpu'), value: `${formatSignedNumber(gpuHours, 2)} GPU·h`});
 
   const balances = [];
   if (Array.isArray(metering.balances)) {
@@ -2659,9 +2841,9 @@ function extractMeteringSummary(metering) {
 
   let period = typeof metering.window === 'string' ? metering.window : typeof metering.period === 'string' ? metering.period : typeof primaryWindow?.window === 'string' ? primaryWindow.window : typeof primaryWindow?.label === 'string' ? primaryWindow.label : '';
   if (!period && (isValidMeteringTimestamp(metering.from) || isValidMeteringTimestamp(metering.to))) {
-    const fromLabel = isValidMeteringTimestamp(metering.from) ? time(metering.from) : '起始';
-    const toLabel = isValidMeteringTimestamp(metering.to) ? time(metering.to) : '当前';
-    period = `${fromLabel} – ${toLabel}`;
+    const fromLabel = isValidMeteringTimestamp(metering.from) ? time(metering.from) : t('usage.fromStart');
+    const toLabel = isValidMeteringTimestamp(metering.to) ? time(metering.to) : t('usage.toNow');
+    period = live`${fromLabel} – ${toLabel}`;
   }
   const scope = typeof metering.scope === 'string' ? metering.scope : '';
   const scopeLabel = meteringScopeLabel(scope);
@@ -2672,15 +2854,15 @@ function extractMeteringSummary(metering) {
 function renderMeteringInto(container, summary, status = 'loaded', errorMessage = '', {stale = false, updatedAt = null} = {}) {
   container.replaceChildren();
   if (status === 'error') {
-    container.append(el('p', 'field-error', `计量数据暂不可用：${errorMessage || '请稍后重试'}`));
+    container.append(el('p', 'field-error', t('usage.failed', {error: errorMessage || t('error.unknown')})));
     return;
   }
   if (status === 'unsupported') {
-    container.append(el('p', 'metering-empty', '当前服务端尚未启用计量摘要接口。'));
+    container.append(el('p', 'metering-empty', t('usage.unsupported')));
     return;
   }
   if (status === 'loading' || status === 'idle' || !summary) {
-    container.append(el('p', 'metering-empty', '正在读取计量数据…'));
+    container.append(el('p', 'metering-empty', t('common.loading')));
     return;
   }
   const grid = el('div', `metering-grid${summary.stats.length === 4 ? ' is-even' : ''}`);
@@ -2691,12 +2873,11 @@ function renderMeteringInto(container, summary, status = 'loaded', errorMessage 
   }
   container.append(grid);
   if (stale) {
-    const staleNote = el('p', 'metering-note', `计量最近一次刷新失败（${errorMessage || '网络异常'}），当前显示${updatedAt ? ` ${time(updatedAt)} 的` : ''}缓存数据。`);
-    staleNote.setAttribute('role', 'status');
+    const staleNote = el('p', 'metering-note', updatedAt ? t('usage.stale', {time: time(updatedAt), error: errorMessage || t('error.unknown')}) : t('usage.staleUndated', {error: errorMessage || t('error.unknown')}));
     container.append(staleNote);
   }
   if (summary.negativeBalance) {
-    container.append(el('p', 'metering-note', '当前统计包含负向冲正调整记录，账本按净增量记账。'));
+    container.append(el('p', 'metering-note', t('usage.corrections')));
   }
   if (summary.balances.length) {
     const box = el('div', 'metering-balances');
@@ -2708,7 +2889,7 @@ function renderMeteringInto(container, summary, status = 'loaded', errorMessage 
     container.append(box);
   }
   if (!summary.hasActivity) {
-    container.append(el('p', 'metering-empty', `当前统计范围（${summary.scopeLabel}）暂无累计计量记录；运行沙箱或产生中继流量后将按纯资源单位自动记账。`));
+    container.append(el('p', 'metering-empty', t('usage.empty')));
   }
 }
 function renderUserQuotaSummary(container, userSection) {
@@ -2716,7 +2897,7 @@ function renderUserQuotaSummary(container, userSection) {
   container.hidden = !rows.length;
   container.replaceChildren();
   if (!rows.length) return;
-  container.append(el('strong', '', '当前项目个人配额：'), el('span', '', rows.slice(0, 4).map(r => `${r.label} ${r.text}`).join(' · ')));
+  container.append(el('strong', '', t('quota.yours')), el('span', '', joined(' · ', rows.slice(0, 4).map(r => live`${r.label} ${r.text}`))));
 }
 function renderControlPlaneQuotas() {
   const hasAny = app.quotasStatus === 'loaded' || app.meteringStatus === 'loaded' || app.quotasStatus === 'error' || app.meteringStatus === 'error';
@@ -2731,9 +2912,9 @@ function renderControlPlaneQuotas() {
   meteringBox.hidden = !showMetering;
   if (showMetering) {
     const summary = app.meteringStatus === 'loaded' ? extractMeteringSummary(app.metering) : null;
-    const scopeText = summary?.scopeLabel ? ` · ${summary.scopeLabel}` : '';
-    const periodText = summary?.period ? ` · ${summary.period}` : '';
-    meteringBox.replaceChildren(el('h4', '', `计量摘要${scopeText}${periodText}`));
+    const scopeText = summary?.scopeLabel ? live` · ${summary.scopeLabel}` : '';
+    const periodText = summary?.period ? live` · ${summary.period}` : '';
+    meteringBox.replaceChildren(el('h4', '', live`${t('usage.title')}${scopeText}${periodText}`));
     const body = el('div', 'metering-summary-body');
     renderMeteringInto(body, summary, app.meteringStatus, app.meteringError, {stale: app.meteringStale, updatedAt: app.meteringUpdatedAt});
     meteringBox.append(body);
@@ -2747,8 +2928,8 @@ function renderMembersTelemetry() {
   renderQuotaMeterGrid($('members-quotas-body'), rows, app.quotasStatus, app.quotasError, {stale: app.quotasStale, updatedAt: app.quotasUpdatedAt});
   renderUserQuotaSummary($('members-user-quotas'), app.quotas?.user);
   const summary = app.meteringStatus === 'loaded' ? extractMeteringSummary(app.metering) : null;
-  text('members-metering-scope', summary?.scopeLabel || (app.meteringStatus === 'error' ? '读取失败' : '纯计量记账'));
-  text('telemetry-period', summary?.period ? `统计窗口：${summary.period}` : '');
+  text('members-metering-scope', summary?.scopeLabel || (app.meteringStatus === 'error' ? t('usage.notLoaded') : ''));
+  text('telemetry-period', summary?.period ? live`${summary.period}` : '');
   renderMeteringInto($('members-metering-body'), summary, app.meteringStatus, app.meteringError, {stale: app.meteringStale, updatedAt: app.meteringUpdatedAt});
 }
 async function refreshWorkspaceTelemetry({allowReconcile = true, reconcileBudget = null} = {}) {
@@ -2768,17 +2949,17 @@ async function refreshWorkspaceTelemetry({allowReconcile = true, reconcileBudget
         data => {
           if (epoch !== app.authEpoch || !app.authorized || isProjectBlocked() || (app.user?.project || '') !== targetProject) return;
           if (!validQuotasPayload(data)) {
-            if (app.quotas) { app.quotasStale = true; app.quotasError = '控制面配额响应格式无效'; }
-            else { app.quotas = null; app.quotasStatus = 'error'; app.quotasError = '控制面配额响应格式无效'; }
+            if (app.quotas) { app.quotasStale = true; app.quotasError = t('error.invalidAnswer'); }
+            else { app.quotas = null; app.quotasStatus = 'error'; app.quotasError = t('error.invalidAnswer'); }
             return;
           }
           if (mismatchProject(targetProject, data.project?.project_id) || mismatchProject(targetProject, data.user?.project_id)) {
             if (consumeReconcileBudget(budget)) {
-              void reconcileSessionFromServer('检测到配额归属工作空间已变化，正在同步最新工作空间…', {reconcileBudget: budget});
+              void reconcileSessionFromServer(t('workspace.changedElsewhere'), {reconcileBudget: budget});
             } else if (app.quotas) {
-              app.quotasStale = true; app.quotasError = '控制面配额归属与当前工作空间持续不一致';
+              app.quotasStale = true; app.quotasError = t('workspace.wrongData');
             } else {
-              app.quotas = null; app.quotasStatus = 'error'; app.quotasError = '控制面配额归属与当前工作空间持续不一致';
+              app.quotas = null; app.quotasStatus = 'error'; app.quotasError = t('workspace.wrongData');
             }
             return;
           }
@@ -2789,9 +2970,9 @@ async function refreshWorkspaceTelemetry({allowReconcile = true, reconcileBudget
           if ([404, 405, 501].includes(error.status)) {
             app.quotasUnsupported = true; app.quotas = null; app.quotasStatus = 'unsupported'; app.quotasError = ''; app.quotasStale = false;
           } else if (app.quotas) {
-            app.quotasStatus = 'loaded'; app.quotasStale = true; app.quotasError = error.message;
+            app.quotasStatus = 'loaded'; app.quotasStale = true; app.quotasError = errorText(error);
           } else {
-            app.quotasStatus = 'error'; app.quotasStale = false; app.quotasError = error.message;
+            app.quotasStatus = 'error'; app.quotasStale = false; app.quotasError = errorText(error);
           }
         }
       ).finally(() => {
@@ -2816,17 +2997,17 @@ async function refreshWorkspaceTelemetry({allowReconcile = true, reconcileBudget
         data => {
           if (epoch !== app.authEpoch || !app.authorized || isProjectBlocked() || (app.user?.project || '') !== targetProject) return;
           if (!validMeteringPayload(data)) {
-            if (app.metering) { app.meteringStale = true; app.meteringError = '计量摘要响应缺少有效指标字段'; }
-            else { app.metering = null; app.meteringStatus = 'error'; app.meteringError = '计量摘要响应缺少有效指标字段'; }
+            if (app.metering) { app.meteringStale = true; app.meteringError = t('error.invalidAnswer'); }
+            else { app.metering = null; app.meteringStatus = 'error'; app.meteringError = t('error.invalidAnswer'); }
             return;
           }
           if (lower(data.scope) === 'project' && mismatchProject(targetProject, data.scope_id)) {
             if (consumeReconcileBudget(budget)) {
-              void reconcileSessionFromServer('检测到计量数据归属工作空间已变化，正在同步最新工作空间…', {reconcileBudget: budget});
+              void reconcileSessionFromServer(t('workspace.changedElsewhere'), {reconcileBudget: budget});
             } else if (app.metering) {
-              app.meteringStale = true; app.meteringError = '计量归属与当前工作空间持续不一致';
+              app.meteringStale = true; app.meteringError = t('workspace.wrongData');
             } else {
-              app.metering = null; app.meteringStatus = 'error'; app.meteringError = '计量归属与当前工作空间持续不一致';
+              app.metering = null; app.meteringStatus = 'error'; app.meteringError = t('workspace.wrongData');
             }
             return;
           }
@@ -2837,9 +3018,9 @@ async function refreshWorkspaceTelemetry({allowReconcile = true, reconcileBudget
           if ([404, 405, 501].includes(error.status)) {
             app.meteringUnsupported = true; app.metering = null; app.meteringStatus = 'unsupported'; app.meteringError = ''; app.meteringStale = false;
           } else if (app.metering) {
-            app.meteringStatus = 'loaded'; app.meteringStale = true; app.meteringError = error.message;
+            app.meteringStatus = 'loaded'; app.meteringStale = true; app.meteringError = errorText(error);
           } else {
-            app.meteringStatus = 'error'; app.meteringStale = false; app.meteringError = error.message;
+            app.meteringStatus = 'error'; app.meteringStale = false; app.meteringError = errorText(error);
           }
         }
       ).finally(() => {
@@ -2866,7 +3047,7 @@ $('team-slug').addEventListener('input', () => { teamDialog.slugEdited = Boolean
 $('team-form').addEventListener('submit', submitTeamCreate);
 $('members-refresh').addEventListener('click', () => { void loadMembersView(); });
 $('invite-create-form').addEventListener('submit', createInvite);
-$('invite-created-copy').addEventListener('click', () => copyText(invitesState.latest?.url, '邀请链接'));
+$('invite-created-copy').addEventListener('click', () => copyText(invitesState.latest?.url, t('invite.link')));
 $('invite-created-dismiss').addEventListener('click', () => { clearLatestInvite(); renderInvites(); });
 $('invite-accept-confirm').addEventListener('click', () => { void acceptInvite(); });
 $('invite-accept-dismiss').addEventListener('click', dismissInviteAccept);
@@ -2877,6 +3058,7 @@ document.addEventListener?.('keydown', event => { if (event.key === 'Escape' && 
 
 window.addEventListener('pagehide', () => { clearLatestInvite(); void stopTerminal(); });
 function clearPrivateState() {
+  work.forget();
   if (app.user) rememberNodePair('');
   clearLatestInvite();
   clearInviteAcceptPreview();
@@ -2890,13 +3072,13 @@ function clearPrivateState() {
   if (terminal) { terminal.closed = true; terminal.ready = false; terminal.abort.abort(); clearTimeout(terminal.pollTimer); clearTimeout(terminal.resizeTimer); closeTerminalSocket(terminal); terminal.observer?.disconnect(); terminal.term.dispose?.(); }
   nodePair.request++; clearTimeout(nodePair.timer); nodePair.timer = null; nodePair.session = null; nodePair.busy = nodePair.polling = false; nodePair.claimsSignature = ''; nodePair.selected = null; nodePair.probeAttempt = null; nodePair.probeError = ''; nodePair.missingSession = false; nodePair.platform = 'darwin/arm64'; nodePair.supportedTargets = ['darwin/arm64']; nodePair.bootstrapUnavailable = false; nodePair.sessionUnavailable = false;
   resizing.sandbox = null; resizing.request = null;
-  for (const id of ['detail-dialog', 'create-dialog', 'resize-dialog', 'limits-dialog', 'node-dialog', 'team-dialog', 'invite-accept-dialog']) if ($(id).open) $(id).close();
-  for (const id of ['sandbox-rows', 'node-cards', 'operation-rows', 'detail-info', 'detail-technical', 'detail-resources', 'detail-operations', 'detail-lifecycle', 'file-list', 'file-breadcrumbs', 'mount-status', 'terminal-host', 'node-claims', 'node-install-progress']) $(id).replaceChildren();
-  for (const id of ['preview-text', 'preview-name', 'preview-meta', 'detail-title', 'detail-node-label', 'sandbox-reason', 'terminal-message', 'files-status', 'toast', 'detail-toast', 'create-error', 'node-install-command', 'node-pair-error', 'node-pair-feedback', 'node-result-title', 'node-result-description', 'node-result-detail', 'team-error', 'invite-accept-error']) text(id, '');
-  for (const id of ['metric-nodes', 'metric-running', 'metric-cpu', 'metric-memory', 'metric-storage', 'nav-count', 'metric-limit', 'metric-disk', 'metric-snapshots']) text(id, '—');
-  $('metric-disk-wrap').hidden = $('metric-snapshot-wrap').hidden = true;
-  text('result-count', '登录后查看实例'); $('sandbox-status').value = 'all'; $('filter-clear').hidden = true;
-  closeFilePreview(); setTerminalOpen(false); $('file-search').value = ''; $('terminal-host').hidden = true; $('terminal-empty').hidden = false; text('terminal-status', '未连接'); $('vm-name').value = ''; $('sandbox-search').value = '';
+  for (const id of ['detail-dialog', 'computer-dialog', 'create-dialog', 'resize-dialog', 'limits-dialog', 'node-dialog', 'team-dialog', 'invite-accept-dialog']) if ($(id).open) $(id).close();
+  for (const id of ['sandbox-rows', 'node-cards', 'computer-status', 'computer-actions', 'computer-body', 'operation-rows', 'detail-status', 'detail-progress', 'detail-info', 'detail-technical', 'detail-operations', 'detail-lifecycle', 'file-list', 'file-breadcrumbs', 'mount-status', 'terminal-host', 'node-claims', 'node-install-progress']) $(id).replaceChildren();
+  for (const id of ['preview-text', 'preview-name', 'preview-meta', 'detail-title', 'detail-node-label', 'computer-title', 'sandbox-reason', 'terminal-message', 'files-status', 'create-error', 'node-install-command', 'node-pair-error', 'node-pair-feedback', 'node-result-title', 'node-result-description', 'node-result-detail', 'team-error', 'invite-accept-error']) text(id, '');
+  for (const id of ['metric-nodes', 'metric-running', 'metric-cpu', 'metric-memory', 'metric-storage', 'metric-limit', 'metric-disk', 'metric-snapshots']) text(id, '—');
+  $('totals').hidden = $('metric-disk-wrap').hidden = $('metric-snapshot-wrap').hidden = true; renderRail();
+  text('result-count', t('list.signedOut')); $('sandbox-status').value = 'all'; $('filter-clear').hidden = true;
+  closeFilePreview(); setTerminalOpen(false); $('file-search').value = ''; $('terminal-host').hidden = true; $('terminal-empty').hidden = false; text('terminal-status', t('terminal.off')); $('vm-name').value = ''; $('sandbox-search').value = '';
   app.sandboxSignature = app.nodeSignature = app.operationSignature = app.mountSignature = null;
   clearQuotaForm(); clearMembersAndInvitesState(); renderControlPlaneQuotas(); renderWorkspaceSwitcher(); renderAdminControls(); disableActions(); if (app.authMode === 'sso') showSSO(null);
 }
@@ -2912,7 +3094,7 @@ function safeAvatarURL(raw) {
   } catch { return ''; }
 }
 function formatIdentityName(user) {
-  if (!user) return '尚未登录';
+  if (!user) return t('account.signedOut');
   const handle = typeof user.preferred_username === 'string' ? user.preferred_username.trim() : '';
   if (handle) return handle.startsWith('@') ? handle : `@${handle}`;
   const name = typeof user.name === 'string' ? user.name.trim() : '';
@@ -2921,11 +3103,11 @@ function formatIdentityName(user) {
   if (email) return email;
   const subject = typeof user.subject === 'string' ? user.subject.trim() : '';
   if (subject && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(subject)) return subject;
-  return '已登录用户';
+  return t('account.signedIn');
 }
 function renderIdentityAvatar(user, displayName) {
   const avatar = $('identity-avatar');
-  const fallback = user ? (displayName.replace(/^@/, '').trim().slice(0, 1).toUpperCase() || 'U') : 'H';
+  const fallback = user ? (String(displayName).replace(/^@/, '').trim().slice(0, 1).toUpperCase() || 'U') : 'H';
   const picture = user ? safeAvatarURL(user.picture) : '';
   if (!picture) {
     avatar.classList.remove('has-image');
@@ -2959,11 +3141,11 @@ function showSSO(user) {
   } else if (prevRole && (prevRole !== user.role || prevProject !== user.project)) {
     clearLatestInvite();
   }
-  text('environment-note', user ? 'OAuth 已认证 · 权限按工作空间隔离' : '尚未登录 · 登录后按工作空间隔离权限');
+  text('environment-note', user ? '' : t('account.signedOut'));
   const displayName = formatIdentityName(user);
   text('identity-name', displayName); $('identity-name').title = user?.email || user?.preferred_username || user?.subject || '';
   renderIdentityAvatar(user, displayName);
-  text('identity-role', user ? `${user.project} · ${user.role}` : '需要 OAuth 登录');
+  text('identity-role', user ? live`${user.project} · ${roleLabel(user.role)}` : t('account.needSignIn'));
   $('logout').hidden = !user;
   $('login-panel').hidden = Boolean(user);
   renderWorkspaceSwitcher(); renderAdminControls(); renderInvites();
@@ -2989,27 +3171,38 @@ function redirectToLogin(reason = '') {
 $('logout').addEventListener('click', async () => {
   await stopTerminal();
   try { await api('/auth/logout', {}); clearPrivateState(); showSSO(null); redirectToLogin('signed-out'); }
-  catch (error) { showError(error.message); }
+  catch (error) { showError(errorText(error)); }
 });
+// Theme and language change in place: nothing is loaded, closed or typed again.
+function renderPreferences() { const zh = window.hbxPrefs?.lang === 'zh'; text('lang-mark', t('shell.languageMark')); $('lang-toggle').lang = zh ? 'en' : 'zh-CN'; if (app.terminal) app.terminal.term.options.theme = terminalTheme(); }
+$('lang-toggle').addEventListener('click', () => window.hbxPrefs.setLang(window.hbxPrefs.lang === 'zh' ? 'en' : 'zh'));
+$('theme-toggle').addEventListener('click', () => window.hbxPrefs.setTheme(window.hbxPrefs.theme === 'dark' ? 'light' : 'dark'));
+// The hint of a rail button goes away once it is pressed.
+document.querySelectorAll('.rail-item').forEach(item => { item.addEventListener('click', () => item.classList.add('pressed')); item.addEventListener('pointerleave', () => item.classList.remove('pressed')); });
+for (const name of ['hbx:lang', 'hbx:theme']) document.addEventListener?.(name, renderPreferences);
 async function boot() {
-  initTerminalLayout();
+  initTerminalLayout(); renderPreferences();
+  try { app.grouping = localStorage.getItem('hbx.grouping') === 'computer' ? 'computer' : 'status'; } catch { /* Optional preference. */ }
+  $('sandbox-grouping').value = app.grouping;
   try {
     const fragment = location.hash.slice(1); const token = /^[A-Za-z0-9_-]{43}$/.test(fragment) ? fragment : ''; history.replaceState(null, '', location.pathname + location.search);
     const session = token ? await api('/api/session', {token}) : await api('/api/session');
-    if (!session.csrf) throw new Error('没有取得控制台会话，请重新登录。');
+    if (!session.csrf) throw problem('error.sessionInvalid');
     const initialRoute = routeFromSearch(location.search);
+    const computer = new URLSearchParams(location.search).get('computer');
     const hasInvite = hasInviteSearchParam(location.search);
     const inviteToken = inviteFromSearch(location.search);
     app.authorized = true;
     applySession(session);
     await refresh();
     changeView(initialRoute.view); if (initialRoute.sandbox && app.data?.sandboxes.some(s => s.id === initialRoute.sandbox)) { select(initialRoute.sandbox); changeTab(initialRoute.tab); }
+    if (initialRoute.view === 'nodes' && app.data?.nodes.some(node => node.id === computer)) selectComputer(computer);
     if (hasInvite) {
       if (inviteToken && app.authMode === 'sso') openInviteAccept(inviteToken);
-      else { clearInviteFromURL(); if (app.authMode === 'sso') toast('邀请链接格式无效，已清理链接参数。'); }
+      else { clearInviteFromURL(); if (app.authMode === 'sso') toast(t('join.malformed')); }
     }
   }
-  catch (error) { showError(error.message); text('connection', '尚未连接'); $('connection').classList.add('stale'); await discoverLogin(); }
+  catch (error) { showError(errorText(error)); text('connection', t('connection.none')); $('connection').classList.add('stale'); if (error.network && !app.authorized) $('sandbox-rows').replaceChildren(emptyState(t('connection.none'), t('connection.never'), t('common.retry'), () => location.reload())); await discoverLogin(); }
   setInterval(refresh, 3000);
 }
 boot();

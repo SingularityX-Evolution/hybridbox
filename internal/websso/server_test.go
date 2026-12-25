@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -439,7 +440,7 @@ func TestCrossSitePortalNavigationIsNarrowlyAllowed(t *testing.T) {
 
 func TestPublicProductAssetsAreAllowlisted(t *testing.T) {
 	f := setup(t)
-	for _, path := range []string{"/", "/login", "/login/", "/login?next=%2Fconsole%2F", "/login/styles.css", "/login/app.js", "/brand.css", "/console/app.js", "/console/vendor/xterm/xterm.js", "/favicon.svg"} {
+	for _, path := range []string{"/", "/login", "/login/", "/login?next=%2Fconsole%2F", "/login/styles.css", "/login/app.js", "/brand.css", "/console/app.js", "/console/prefs.js", "/console/theme.css", "/console/i18n.js", "/console/work.js", "/console/favicon.svg", "/console/vendor/xterm/xterm.js", "/favicon.svg"} {
 		if w := f.request("GET", path, nil, nil); w.Code != 200 {
 			t.Fatalf("public asset %s: %d", path, w.Code)
 		}
@@ -504,6 +505,26 @@ func TestLandingAssetsMatchDist(t *testing.T) {
 	for _, path := range []string{"/install.sh", "/install.ps1", "/preview.html", "/README.md", "/hybridbox-site.zip", "/.gitignore"} {
 		if w := f.request("GET", path, nil, nil); w.Code != http.StatusNotFound {
 			t.Errorf("unlisted file %s: %d", path, w.Code)
+		}
+	}
+}
+
+// A file that a page links but the gateway does not list is a 404 in production.
+func TestEveryAssetLinkedByShippedPagesIsPublic(t *testing.T) {
+	linked := regexp.MustCompile(`<(?:script|link)\b[^>]*\b(?:src|href)="(/[^"]+)"`)
+	for _, page := range []string{"console", "login"} {
+		raw, err := os.ReadFile(filepath.Join("..", "..", "sites", page, "index.html"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		assets := linked.FindAllStringSubmatch(string(raw), -1)
+		if len(assets) < 3 {
+			t.Fatalf("%s: found only %d linked assets", page, len(assets))
+		}
+		for _, asset := range assets {
+			if !publicAsset(asset[1]) {
+				t.Errorf("%s links %s, which the gateway does not serve", page, asset[1])
+			}
 		}
 	}
 }

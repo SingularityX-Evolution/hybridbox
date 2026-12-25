@@ -35,7 +35,8 @@ from dev import Lab, ROOT, load, save, disk_guard, lab_state_dir
 STATIC = ROOT / 'sites/console'
 LANDING = ROOT / 'sites/landing/dist'
 LOGIN = ROOT / 'sites/login'
-CONSOLE_ASSETS = ('app.js', 'styles.css', 'vendor/xterm/xterm.js',
+CONSOLE_ASSETS = ('app.js', 'styles.css', 'prefs.js', 'theme.css', 'i18n.js', 'work.js',
+                  'favicon.svg', 'vendor/xterm/xterm.js',
                   'vendor/xterm/xterm.css', 'vendor/xterm/addon-fit.js')
 # Files of the landing page, by exact name. internal/websso/server.go keeps the same
 # list and tests on both sides compare it with the directory. The installers stay out.

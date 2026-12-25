@@ -26,6 +26,8 @@ function assetFor(urlPath) {
     '/brand.css': 'landing/dist/brand.css', '/favicon.svg': 'landing/dist/favicon.svg',
     '/login/app.js': 'login/app.js', '/login/styles.css': 'login/styles.css',
     '/console/app.js': 'console/app.js', '/console/styles.css': 'console/styles.css',
+    '/console/prefs.js': 'console/prefs.js', '/console/theme.css': 'console/theme.css', '/console/i18n.js': 'console/i18n.js',
+    '/console/work.js': 'console/work.js', '/console/favicon.svg': 'console/favicon.svg',
     '/console/vendor/xterm/xterm.js': 'console/vendor/xterm/xterm.js',
     '/console/vendor/xterm/xterm.css': 'console/vendor/xterm/xterm.css',
     '/console/vendor/xterm/addon-fit.js': 'console/vendor/xterm/addon-fit.js',
@@ -33,8 +35,8 @@ function assetFor(urlPath) {
   return files[urlPath] ? path.join(root, files[urlPath]) : null;
 }
 
-async function fixture(browser, mode = 'sso') {
-  const context = await browser.newContext({viewport: {width: 1440, height: 1000}, reducedMotion: 'reduce'});
+async function fixture(browser, mode = 'sso', options = {}) {
+  const context = await browser.newContext({locale: 'zh-CN', viewport: {width: 1440, height: 1000}, reducedMotion: 'reduce', ...options});
   const page = await context.newPage();
   const state = {expired: false, logoutCalls: 0, unexpectedRequests: [], errors: []};
   page.on('pageerror', error => state.errors.push(error.message));
@@ -84,6 +86,8 @@ async function fixture(browser, mode = 'sso') {
         state.logoutCalls++;
         return respond(200, {ok: true});
       }
+      // A server without quotas and usage: the console asks once and goes on.
+      if (['/api/workspaces/quotas', '/api/workspaces/metering'].includes(url.pathname) && request.method() === 'GET') return respond(404, {error: {message: 'Not supported here'}});
       state.unexpectedRequests.push(request.method() + ' ' + url.pathname);
       return respond(404, {error: {message: 'Fixture route not supplied'}});
     } catch (error) {
@@ -117,6 +121,7 @@ async function run() {
     const logout = await fixture(browser); fixtures.push(logout);
     await openPrivatePreview(logout.page);
     await logout.page.locator('#detail-close').click();
+    await logout.page.locator('#account-open').click();
     await logout.page.locator('#logout').click();
     await logout.page.waitForURL(origin + '/login?reason=signed-out');
     await logout.page.locator('#login-notice').waitFor({state: 'visible'});
@@ -144,11 +149,28 @@ async function run() {
 
     const local = await fixture(browser, 'local-demo'); fixtures.push(local);
     await local.page.goto(origin + '/console/', {waitUntil: 'networkidle'});
-    await local.page.waitForFunction(() => document.getElementById('global-error').textContent.includes('本地启动命令'));
+    await local.page.waitForFunction(() => document.getElementById('global-error').textContent.includes('启动命令'));
     assert.equal(local.page.url(), origin + '/console/');
     assert.equal(await local.page.locator('#login-submit').count(), 0);
     assert.equal(await local.page.locator('#create-open').isDisabled(), true);
     checks.push('Local demo with a missing enterprise auth endpoint remains in the console with its local bootstrap guidance');
+
+    const reader = await fixture(browser, 'sso', {locale: 'en-GB', colorScheme: 'dark', viewport: {width: 360, height: 740}}); fixtures.push(reader);
+    const login = reader.page, shown = selector => login.locator(selector).innerText();
+    await login.goto(origin + '/login?error=denied&next=' + encodeURIComponent(deepLink), {waitUntil: 'networkidle'});
+    assert.equal(await shown('h1'), 'Sign in to Hybridbox'); assert.equal(await login.title(), 'Sign in · Hybridbox');
+    assert.equal(await shown('#login-label'), 'Sign in with GitHub'); assert.match(await shown('#login-notice'), /no access.*owner/);
+    assert.doesNotMatch(await login.locator('main').innerText(), /\p{Script=Han}/u);
+    const ground = () => login.evaluate(() => getComputedStyle(document.body).backgroundColor);
+    assert.equal(await ground(), 'rgb(0, 0, 0)');
+    await login.getByRole('button', {name: '中文'}).click(); await login.getByRole('button', {name: '切换黑白主题'}).click();
+    assert.equal(await shown('h1'), '登录 Hybridbox'); assert.match(await shown('#login-notice'), /联系它的所有者/); assert.equal(await login.title(), '登录 · Hybridbox');
+    assert.equal(await login.evaluate(() => document.documentElement.lang), 'zh-CN'); assert.equal(await ground(), 'rgb(255, 255, 255)');
+    assert.ok(await login.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'login scrolls sideways at 360 px');
+    await login.reload({waitUntil: 'networkidle'}); assert.equal(await shown('#login-label'), '使用 GitHub 登录');
+    await login.goto(origin + '/console/', {waitUntil: 'networkidle'});
+    assert.deepEqual(await login.evaluate(() => [document.documentElement.lang, document.documentElement.dataset.theme]), ['zh-CN', 'light']);
+    checks.push('Login follows the browser language and theme, switches both in place, and shares the choice with the console');
 
     for (const {state} of fixtures) {
       assert.deepEqual(state.errors, [], 'browser JavaScript errors');

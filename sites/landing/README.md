@@ -12,7 +12,7 @@ Everything the page loads sits directly in `dist/`. Subfolders are not served.
 | `styles.css`, `app.js` | Styles and the entry module. `app.js` imports the other `.js` files |
 | `still-<scene>-<state>.webp` | Pictures of the scenes for machines that cannot draw them fast enough |
 | `*.woff2` | Subset fonts, with their licences in the `.txt` file beside them |
-| `brand.css`, `favicon.svg` | Shared with the login page and the console. Change them only together with those pages |
+| `brand.css`, `favicon.svg` | Landing page icon and legacy shared brand stylesheet (the console and login page now use `sites/console/theme.css` and `sites/console/favicon.svg`) |
 | `install.sh`, `install.ps1` | Installers for the static host. The gateway and the console bridge leave them out |
 
 Links from other pages rely on the section ids in `index.html`. The console and the login page link to `/#start`.
@@ -21,7 +21,7 @@ Links from other pages rely on the section ids in `index.html`. The console and 
 
 [The gateway](../../internal/websso/server.go) lets anyone load the files in `landingAssets` and passes the request to [the console bridge](../../scripts/console.py), which reads the file named in `LANDING_ASSETS` and sets the content type and the policy header. Both lists hold exact names. Tests in `internal/websso/server_test.go` and `scripts/test_console.py` compare them with `dist/` and fail when a file is missing on either side.
 
-To add a file, put it in `dist/`, then add its name to both lists. A new file type also needs an entry in `CONTENT_TYPES` in `scripts/console.py`. The [login fixture](../login/tests/browser.cjs) uses only `brand.css` and `favicon.svg`.
+To add a file, put it in `dist/`, then add its name to both lists. A new file type also needs an entry in `CONTENT_TYPES` in `scripts/console.py`. The console and sign-in pages load their shared `theme.css`, `prefs.js`, and `favicon.svg` from `sites/console/` instead of `sites/landing/dist/`.
 
 The policy allows scripts, fonts and connections from the same origin only, and no inline scripts. Responses are not cached or compressed, so each visit downloads every file again. The page may load at most 900 KB before scrolling, and 1,600 KB for a visit that scrolls through the whole page on a machine that shows the pictures made in advance. `tests/demos.json` holds both limits (`budget_kb` and `scroll_budget_kb`).
 

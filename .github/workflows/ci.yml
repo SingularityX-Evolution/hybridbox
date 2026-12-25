@@ -106,7 +106,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: node --test sites/console/app.test.cjs sites/login/app.test.cjs
+      - run: node --test sites/console/*.test.cjs sites/login/*.test.cjs
       - run: npm run check:content
         working-directory: sites/docs
 

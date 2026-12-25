@@ -4,6 +4,7 @@ import copy
 import datetime
 import http.client
 import json
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -195,6 +196,27 @@ class HTTPTest(HTTPFixture):
                      '/.gitignore', '/../../scripts/console.py', '/%2e%2e/%2e%2e/scripts/console.py'):
             with self.subTest(path=path):
                 self.assertEqual(self.request(path=path)[0], 404)
+
+    def test_every_asset_linked_by_the_pages_is_served_in_all_modes(self):
+        # A linked file missing from the allowlist is a 404 only in production.
+        for page in (console.STATIC / 'index.html', console.LOGIN / 'index.html'):
+            assets = re.findall(r'<(?:script|link)\b[^>]*\b(?:src|href)="(/[^"]+)"', page.read_text())
+            self.assertGreaterEqual(len(assets), 3, page)
+            for path in assets:
+                enterprise = console.static_asset(path, True)
+                self.assertIsNotNone(enterprise, path)
+                self.assertTrue(enterprise.is_file(), path)
+                if path != '/favicon.svg':  # Landing asset, absent from the local demo root.
+                    self.assertEqual(console.static_asset(path, False), enterprise)
+
+    def test_shared_console_assets_have_exact_paths_and_types(self):
+        for name in ('prefs.js', 'theme.css', 'i18n.js', 'work.js', 'favicon.svg'):
+            for enterprise in (False, True):
+                self.assertEqual(console.static_asset('/console/' + name, enterprise), console.STATIC / name)
+            self.assertEqual(console.static_asset('/' + name, False), console.STATIC / name)
+        for path in ('/prefs.js', '/theme.css', '/i18n.js', '/work.js', '/console/app.test.cjs',
+                     '/console/prefs.js/', '/console/tests/browser.cjs'):
+            self.assertIsNone(console.static_asset(path, True), path)
 
     def test_read_requires_session(self):
         status, _, body = self.request()

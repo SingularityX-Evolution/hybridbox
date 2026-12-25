@@ -455,7 +455,8 @@ func publicAsset(path string) bool {
 	}
 	switch path {
 	case "/login/styles.css", "/login/app.js",
-		"/console/app.js", "/console/styles.css", "/console/vendor/xterm/xterm.js",
+		"/console/app.js", "/console/styles.css", "/console/prefs.js", "/console/theme.css",
+		"/console/i18n.js", "/console/work.js", "/console/favicon.svg", "/console/vendor/xterm/xterm.js",
 		"/console/vendor/xterm/xterm.css", "/console/vendor/xterm/addon-fit.js":
 		return true
 	}
