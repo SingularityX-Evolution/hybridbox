@@ -79,22 +79,29 @@ func validate(g protocol.Grant, now time.Time) error {
 	}
 	switch g.Action {
 	case "node-probe":
-		if !protocol.ValidID(g.ProbeNonce) || g.TargetLeaseEpoch < 1 || g.TargetSandboxID != "" || g.TargetGeneration != 0 || g.ServiceID != "" || g.LinkID != "" || g.SourceNodeID != "" || g.SourceSandboxID != "" || g.ExpiresAt.Sub(g.IssuedAt) > 15*time.Second {
+		if !protocol.ValidID(g.ProbeNonce) || g.TargetLeaseEpoch < 1 || g.TargetSandboxID != "" || g.TargetGeneration != 0 || g.ServiceID != "" || g.TargetPort != 0 || g.LinkID != "" || g.SourceNodeID != "" || g.SourceSandboxID != "" || g.ExpiresAt.Sub(g.IssuedAt) > 15*time.Second {
 			return errors.New("invalid node probe scope")
 		}
 	case "egress":
 		// Actor carries the OIDC subject. TargetSandboxID and generation bind
 		// this tunnel to the requesting workload on the compute host.
-		if !protocol.ValidID(g.Project) || !utf8.ValidString(g.Actor) || strings.TrimSpace(g.Actor) != g.Actor || strings.IndexFunc(g.Actor, unicode.IsControl) >= 0 || g.ServiceID != "" || g.LinkID != "" {
+		if !protocol.ValidID(g.Project) || !utf8.ValidString(g.Actor) || strings.TrimSpace(g.Actor) != g.Actor || strings.IndexFunc(g.Actor, unicode.IsControl) >= 0 || g.ServiceID != "" || g.TargetPort != 0 || g.LinkID != "" {
 			return errors.New("invalid egress grant scope")
 		}
 	case "exec":
-		if g.ServiceID != "" || g.LinkID != "" || g.SourceSandboxID != "" {
-			return errors.New("exec grant cannot carry a service or source sandbox")
+		if g.ServiceID != "" || g.TargetPort != 0 || g.LinkID != "" || g.SourceSandboxID != "" {
+			return errors.New("exec grant cannot carry a service, target port or source sandbox")
 		}
 	case "connect":
-		if !protocol.ValidID(g.ServiceID) {
-			return errors.New("connect requires registered service")
+		if !protocol.ValidID(g.ServiceID) || g.TargetPort != 0 {
+			return errors.New("connect requires registered service without target port")
+		}
+	case "port-forward":
+		if g.ServiceID != "" || g.LinkID != "" || g.SourceNodeID != "" || g.SourceSandboxID != "" || g.SourceGeneration != 0 || g.SourceLeaseEpoch != 0 {
+			return errors.New("port-forward grant cannot carry service or link source")
+		}
+		if g.TargetPort < 1 || g.TargetPort > 65535 || protocol.IsReservedGuestPort(g.TargetPort) {
+			return errors.New("port-forward requires an allowed guest port")
 		}
 	default:
 		return fmt.Errorf("unsupported grant action %q", g.Action)

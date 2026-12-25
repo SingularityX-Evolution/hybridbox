@@ -135,6 +135,14 @@ func TestPostgresLifecycle(t *testing.T) {
 		{"RestoreReservation", TestSnapshotRestoreTimeoutReleasesPendingRunQuotaOnly},
 		{"RestoreConfirmation", TestSnapshotLateRestoreSuccessHeartbeatRejectedBeforeGC},
 		{"RestoreExpiry", TestSnapshotRestoreTimeoutPollVsGCMatrix},
+		{"PortForwardLifecycle", TestPortForwardLifecycleAndRenewal},
+		{"CatalogListeningPorts", TestCatalogListeningPortsVisibilityAndCleanup},
+		{"PortForwardLegacyConsistency", TestPortForwardLegacyServiceAndConnectReservedPortsConsistency},
+		{"PortForwardDERPMetering", TestPortForwardDERPMeteringAttributionAndRenewalRecovery},
+		{"PortForwardDERPRevokedRenewedOverlap", TestPortForwardDERPRevokedRenewedGrantOverlapConflict},
+		{"NodeRevocationEvents", TestControlNodeEventsWakesImmediatelyOnRevocation},
+		{"NodeRevocationEventsIsolation", TestControlNodeEventsIsolationLeaseRotationAndExpiredPruning},
+		{"NodeRevokedGrantsTargetedLookup", TestControlNodeRevokedGrantsAvoidsFullGrantTableScan},
 	} {
 		t.Run(tc.name, tc.run)
 	}

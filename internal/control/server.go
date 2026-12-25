@@ -75,7 +75,67 @@ type Server struct {
 	onboardingRequests int
 	remote             RemoteProvider
 	remoteInFlight     map[string]bool
+	listeningPorts     map[string]sandboxListeningPorts
+	nodeLeases         map[string]protocol.NodeLease
+	revocations        revocationBroker
 }
+
+type sandboxListeningPorts struct {
+	bootID     string
+	nodeID     string
+	leaseEpoch int64
+	observedAt time.Time
+	ports      []protocol.ListeningPort
+}
+
+func (s *Server) setNodeLease(nodeID string, lease protocol.NodeLease) {
+	if nodeID == "" {
+		return
+	}
+	if s.nodeLeases == nil {
+		s.nodeLeases = map[string]protocol.NodeLease{}
+	}
+	s.nodeLeases[nodeID] = lease
+}
+
+func (s *Server) sweepExpiredListeningPorts() {
+	now := s.now()
+	for id, entry := range s.listeningPorts {
+		if entry.observedAt.IsZero() || now.Sub(entry.observedAt) > 30*time.Second {
+			delete(s.listeningPorts, id)
+			continue
+		}
+		if entry.leaseEpoch > 0 {
+			if lease, ok := s.nodeLeases[entry.nodeID]; ok && (lease.Epoch != entry.leaseEpoch || !now.Before(lease.ExpiresAt)) {
+				delete(s.listeningPorts, id)
+			}
+		}
+	}
+}
+
+func (s *Server) sandboxListeningPorts(b protocol.Sandbox) []protocol.ListeningPort {
+	entry, ok := s.listeningPorts[b.ID]
+	if !ok {
+		return nil
+	}
+	if b.Observed != "running" || b.Desired != "running" || b.Readiness != "ready" || b.AccessRevoked || b.BootID == "" {
+		delete(s.listeningPorts, b.ID)
+		return nil
+	}
+	if entry.bootID != b.BootID || entry.nodeID != b.NodeID || len(entry.ports) == 0 ||
+		entry.observedAt.IsZero() || s.now().Sub(entry.observedAt) > 30*time.Second {
+		delete(s.listeningPorts, b.ID)
+		return nil
+	}
+	if entry.leaseEpoch > 0 {
+		if lease, ok := s.nodeLeases[b.NodeID]; ok && (lease.Epoch != entry.leaseEpoch || !s.now().Before(lease.ExpiresAt)) {
+			delete(s.listeningPorts, b.ID)
+			return nil
+		}
+	}
+	return protocol.SanitizeListeningPorts(entry.ports, b.NetworkPolicy)
+}
+
 type actor struct {
 	project, orgID string
 	projects       map[string]bool
@@ -196,7 +256,7 @@ func newServer(parent context.Context, cfg Config, recovery bool) (*Server, erro
 		_ = st.close()
 		return nil, e
 	}
-	s := &Server{cfg: cfg, store: st, now: time.Now, remote: remote, remoteInFlight: map[string]bool{}}
+	s := &Server{cfg: cfg, store: st, now: time.Now, remote: remote, remoteInFlight: map[string]bool{}, listeningPorts: map[string]sandboxListeningPorts{}, nodeLeases: map[string]protocol.NodeLease{}}
 	s.tenant = newTenantAuthorizer(s)
 	s.metering = newMeteringRecorder(s)
 	s.egress = newEgressPolicyHook(s)
@@ -254,6 +314,7 @@ func newServer(parent context.Context, cfg Config, recovery bool) (*Server, erro
 }
 func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
+		s.revocations.Close()
 		s.identityPolicy.closed.Store(true)
 		s.identityPolicy.invalidate()
 		if s.cancelM2 != nil {
@@ -342,6 +403,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasPrefix(r.URL.Path, "/v1/remote/") {
 		s.serveRemote(w, r, a, requestedProject)
+		return
+	}
+	if a.node != nil && r.URL.Path == "/v1/nodes/self/events" && r.Method == http.MethodGet {
+		s.serveNodeEvents(w, r, a)
 		return
 	}
 	s.mu.Lock()
@@ -719,9 +784,16 @@ func (s *Server) tx(f func(*storeTx) error) error {
 	if e != nil {
 		return e
 	}
-	defer tx.Rollback()
+	defer func() {
+		s.revocations.ClearTx(tx)
+		_ = tx.Rollback()
+	}()
 	if e = f(tx); e != nil {
 		return e
 	}
-	return tx.Commit()
+	if e = tx.Commit(); e != nil {
+		return e
+	}
+	s.revocations.CommitTx(tx)
+	return nil
 }

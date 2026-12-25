@@ -149,13 +149,14 @@ func (a *agent) usesEgressProxy(b protocol.Sandbox) bool {
 }
 
 func (a *agent) ensureEgress(ctx context.Context, b protocol.Sandbox, ep protocol.GuestEndpoint, boot string) error {
-	if existing := a.egress[b.ID]; existing != nil && !reflect.DeepEqual(existing.policy, b.NetworkPolicy) {
-		existing.Close()
-		delete(a.egress, b.ID)
-	}
 	if creatorEgress(b) && (b.NetworkPolicy.Validate() != nil || b.TrustedLab ||
 		b.NodeID == b.NetworkPolicy.EgressNodeID ||
 		(b.Runtime != "mac-vz" && (b.NetworkPolicy.AllowPublicInternet || len(b.NetworkPolicy.L4Allowlist) > 0))) {
+		if existing := a.egress[b.ID]; existing != nil {
+			existing.Close()
+			delete(a.egress, b.ID)
+			a.setEgressInternalPorts(b.ID, "", nil)
+		}
 		return errors.New("unsafe creator egress policy")
 	}
 	proxy := a.usesEgressProxy(b)
@@ -164,15 +165,25 @@ func (a *agent) ensureEgress(ctx context.Context, b protocol.Sandbox, ep protoco
 		forwards = b.NetworkPolicy.VsockForwards
 	}
 	if !proxy && len(forwards) == 0 {
+		if existing := a.egress[b.ID]; existing != nil {
+			existing.Close()
+			delete(a.egress, b.ID)
+			a.setEgressInternalPorts(b.ID, "", nil)
+		}
 		return nil
 	}
 	if !a.egressAllowed(b.ID, b.Generation) || !a.policyMatches(b.ID, b.NetworkPolicy) {
+		if existing := a.egress[b.ID]; existing != nil {
+			existing.Close()
+			delete(a.egress, b.ID)
+			a.setEgressInternalPorts(b.ID, "", nil)
+		}
 		return errors.New("egress authorization is unavailable")
 	}
 	if a.egress == nil {
 		a.egress = map[string]*egressSession{}
 	}
-	if s := a.egress[b.ID]; s != nil {
+	if s := a.egress[b.ID]; s != nil && reflect.DeepEqual(s.policy, b.NetworkPolicy) {
 		select {
 		case <-s.done:
 		default:
@@ -180,6 +191,18 @@ func (a *agent) ensureEgress(ctx context.Context, b protocol.Sandbox, ep protoco
 				return nil
 			}
 		}
+	}
+	// Mark bridge rebuild in progress BEFORE tearing down old tunnels or opening
+	// new dynamic listeners so no port-forward dial can race a newly bound port.
+	a.beginBridgeRebuild(b.ID, boot)
+	var internalPorts []int
+	success := false
+	defer func() {
+		if !success {
+			a.endBridgeRebuildEgress(b.ID, boot, nil, false)
+		}
+	}()
+	if s := a.egress[b.ID]; s != nil {
 		s.Close()
 		delete(a.egress, b.ID)
 	}
@@ -187,7 +210,6 @@ func (a *agent) ensureEgress(ctx context.Context, b protocol.Sandbox, ep protoco
 	s := &egressSession{policy: b.NetworkPolicy, boot: boot, generation: b.Generation, cancel: cancel, done: make(chan struct{})}
 	setupDone := make(chan struct{})
 	go a.watchEgressAuthorization(lifetime, ctx, setupDone, b.ID, b.Generation, cancel, s.policy)
-	success := false
 	defer func() {
 		if !success {
 			s.Close()
@@ -208,6 +230,10 @@ func (a *agent) ensureEgress(ctx context.Context, b protocol.Sandbox, ep protoco
 			return errors.New("approved vsock bridge unavailable")
 		}
 		s.endpoints = append(s.endpoints, t)
+		internalPorts = append(internalPorts, f.GuestPort)
+		if addr, ok := t.Addr().(*net.TCPAddr); ok && addr.Port > 0 {
+			internalPorts = append(internalPorts, addr.Port)
+		}
 		if port == 0 {
 			upstream, ok := t.Addr().(*net.TCPAddr)
 			if !ok {
@@ -222,11 +248,18 @@ func (a *agent) ensureEgress(ctx context.Context, b protocol.Sandbox, ep protoco
 		if err := a.startEgressProxy(ctx, lifetime, b, s, ssh); err != nil {
 			return err
 		}
+		internalPorts = append(internalPorts, guestProxyPort)
+		if s.tunnel != nil {
+			if addr, ok := s.tunnel.Addr().(*net.TCPAddr); ok && addr.Port > 0 {
+				internalPorts = append(internalPorts, addr.Port)
+			}
+		}
 	}
 	if lifetime.Err() != nil || ctx.Err() != nil || !a.egressAllowed(b.ID, b.Generation) {
 		return errors.New("controlled egress setup authorization expired")
 	}
 	a.egress[b.ID] = s
+	a.endBridgeRebuildEgress(b.ID, boot, internalPorts, true)
 	success = true
 	close(setupDone)
 	for _, t := range s.endpoints {

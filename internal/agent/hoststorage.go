@@ -111,6 +111,7 @@ func (a *agent) readyHostStorage(ctx context.Context, b protocol.Sandbox, state 
 		return fail("HostStorageGuestBootChanged", errors.New("host-share guest boot identity changed"))
 	}
 	state.BootID = boot
+	a.invalidateStaleLocalBoot(b.ID, boot)
 	// Only expose the gateway after the workload identity is ready on this boot.
 	if e = a.prepareCredential(ctx, b, boot, ssh); e != nil {
 		a.closeForwards(b.ID)

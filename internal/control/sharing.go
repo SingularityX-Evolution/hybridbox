@@ -151,6 +151,11 @@ func (s *Server) sandboxInventory(a actor, objects []storedObject) ([]protocol.S
 		visible[box.ID] = access.View
 		if access.View {
 			box.Access = &access
+			if access.Use {
+				box.ListeningPorts = s.sandboxListeningPorts(box)
+			} else {
+				box.ListeningPorts = nil
+			}
 			out = append(out, box)
 		}
 	}
@@ -296,7 +301,7 @@ func (s *Server) sharing(w http.ResponseWriter, r *http.Request, a actor, id, ac
 		}
 		for _, grant := range grants {
 			if s.inProject(a, grant.Project) && grant.Actor == req.Subject && grant.TargetSandboxID == id && s.now().Before(grant.ExpiresAt) {
-				if err := put(tx, "revoked-grant", grant.ID, grant.ID); err != nil {
+				if err := s.revokeGrant(tx, grant.ID); err != nil {
 					return err
 				}
 			}

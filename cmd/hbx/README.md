@@ -84,6 +84,19 @@ hbx link list
 hbx link revoke LINK_ID
 ```
 
+For ad-hoc developer access without pre-registering a persistent service, use `hbx port-forward` (available on Linux, macOS and Windows client-only builds):
+
+```sh
+hbx port-forward research 3000
+hbx port-forward research 8080:3000 5432
+hbx --json port-forward research --bind ::1 0:5173
+```
+
+- **Authorization & grant reuse**: requires `use` permission on the target sandbox (`owner`, project `owner`, or `use`/`manage` collaborator; `view`-only members are denied). `hbx port-forward` issues one 5-minute renewable Ed25519 grant per remote port and reuses it across all concurrent local connections, renewing active streams out-of-band without injecting control frames into the TCP byte stream.
+- **Loopback-only local binding**: `--bind` defaults to `127.0.0.1` and accepts only explicit loopback IP literals (never `0.0.0.0`, `::`, LAN IPs or hostnames). Single-port renewal or listener failures isolate only that port without interrupting healthy sibling forwards.
+- **Reserved & internal port protection**: the control plane statically rejects guest ports `22` (`sshd`), `53` (`systemd-resolved`), `3128` (creator egress proxy) and configured `NetworkPolicy.VsockForwards` at service registration and grant issuance (`hbx port-forward`, `hbx service add`, `hbx connect`). At runtime, the node agent additionally protects dynamically allocated internal storage/egress reverse-forward ports (pausing/re-checking dials across bridge rebuild epochs) and filters them from guest port discovery. Node agents pool up to 6 SSH connections (8 channels each, 48 concurrent streams per sandbox) and fall back from `127.0.0.1` to `[::1]` on connection refused.
+- **Revocation & bidirectional rolling upgrade compatibility**: when a node holds an active `/v1/nodes/self/events` channel (enabled via `Desired.supports_revocation_events`), control-plane revocations (share/member/grant revocation, stop/delete, node revocation or lease rotation) wake the node immediately so active forwarded streams close in `<1s`; when disconnected or paired with an older control plane, revocation falls back cleanly to bounded `PollInterval` / `policyTTL` (30s) enforcement. Guest listening-port reporting is negotiated via `Desired.supports_listening_ports` with a one-shot 400 fallback if a rolling rollback hits a strict older control plane, and both capabilities activate automatically in-process once an upgraded control plane is reached.
+
 Storage profiles contain metadata endpoints and secret references, never passwords. Mount declarations are required and read-only unless `create --writable` is explicit:
 
 ```sh

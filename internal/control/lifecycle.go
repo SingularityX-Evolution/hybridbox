@@ -343,6 +343,7 @@ func (s *Server) createSandbox(w http.ResponseWriter, r *http.Request, a actor) 
 	if e = s.saveOperation(a, scope, key, digest, b, op); e != nil {
 		return e
 	}
+	delete(s.listeningPorts, b.ID)
 	operationResponse(w, op)
 	return nil
 }
@@ -476,6 +477,7 @@ func (s *Server) action(w http.ResponseWriter, r *http.Request, a actor, id stri
 	if e = s.saveOperation(a, scope, key, digest, b, op); e != nil {
 		return e
 	}
+	delete(s.listeningPorts, b.ID)
 	operationResponse(w, op)
 	return nil
 }
@@ -517,7 +519,7 @@ func (s *Server) lifecycleEffects(tx *storeTx, b protocol.Sandbox, action string
 		}
 		for _, grant := range grants {
 			if s.projectOf(grant.Project) == s.projectOf(b.Project) && (grant.SourceSandboxID == b.ID || grant.TargetSandboxID == b.ID) && s.now().Before(grant.ExpiresAt) {
-				if err := put(tx, "revoked-grant", grant.ID, grant.ID); err != nil {
+				if err := s.revokeGrant(tx, grant.ID); err != nil {
 					return err
 				}
 			}

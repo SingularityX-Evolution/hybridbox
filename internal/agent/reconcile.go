@@ -484,6 +484,7 @@ func (a *agent) ready(ctx context.Context, b protocol.Sandbox, state protocol.Ru
 		return state, errors.New("guest boot identity changed during inspection")
 	}
 	state.BootID = boot
+	a.invalidateStaleLocalBoot(b.ID, boot)
 	if err := a.prepareCredential(ctx, b, boot, ssh); err != nil {
 		return state, err
 	}
@@ -505,18 +506,22 @@ func (a *agent) ready(ctx context.Context, b protocol.Sandbox, state protocol.Ru
 		if f := a.forwards[key]; f != nil && a.forwardBoot[key] == boot {
 			return f.Mappings, nil
 		}
+		a.beginBridgeRebuild(s.ID, boot)
 		if f := a.forwards[key]; f != nil {
 			f.Close()
 			delete(a.forwards, key)
+			delete(a.forwardBoot, key)
 		}
 		// The forward context deliberately outlives this bounded mount call. It is
 		// owned by the agent and closed on state change, lost policy or shutdown.
 		f, e := storage.StartForwardSet(a.lifetime(), storage.ForwardConfig{ID: p.ID, StateDir: filepath.Join(a.cfg.RuntimeStateDir, "storage"), Guest: ep, Endpoints: approved})
 		if e != nil {
+			a.endBridgeRebuildStorage(s.ID, key, boot, nil, false)
 			return nil, e
 		}
 		a.forwards[key] = f
 		a.forwardBoot[key] = boot
+		a.endBridgeRebuildStorage(s.ID, key, boot, f.Mappings, true)
 		return f.Mappings, nil
 	}}
 	if len(b.Mounts) > 0 {
@@ -583,8 +588,16 @@ func (a *agent) closeForwards(sandbox string) {
 	}
 	if sandbox == "" {
 		clear(a.prepared)
+		a.clearInternalPorts("")
+		if a.sshPool != nil {
+			a.sshPool.EvictAll()
+		}
 	} else {
 		delete(a.prepared, sandbox)
+		a.clearInternalPorts(sandbox)
+		if a.sshPool != nil {
+			a.sshPool.EvictSandbox(sandbox)
+		}
 	}
 }
 

@@ -372,7 +372,7 @@ func (h creatorPolicy) revoke(w http.ResponseWriter, r *http.Request, a actor) e
 			now := h.s.now()
 			for _, g := range grants {
 				if g.Action == "egress" && h.s.inProject(a, g.Project) && g.TargetNodeID == n.ID && now.Before(g.ExpiresAt) {
-					if err = put(tx, "revoked-grant", g.ID, g.ID); err != nil {
+					if err = h.s.revokeGrant(tx, g.ID); err != nil {
 						return err
 					}
 				}
@@ -383,7 +383,7 @@ func (h creatorPolicy) revoke(w http.ResponseWriter, r *http.Request, a actor) e
 			if err != nil || g.Action != "egress" || g.Project != a.project || !canWrite(a, g.Actor) {
 				return egressDenied()
 			}
-			if err = put(tx, "revoked-grant", id, id); err != nil {
+			if err = h.s.revokeGrant(tx, id); err != nil {
 				return err
 			}
 		}

@@ -4,12 +4,15 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -23,7 +26,10 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
 )
 
-const policyTTL = 30 * time.Second
+const (
+	policyTTL           = 30 * time.Second
+	maxAgentReportBytes = 768 << 10
+)
 
 // guestAPI is injected only by tests; Run always uses host-key-pinned SSH.
 type guestAPI interface {
@@ -37,36 +43,46 @@ type observed struct {
 	State                protocol.RuntimeState
 }
 type agent struct {
-	cfg           Config
-	control       *client.Client
-	recipes       map[string]protocol.Environment
-	endpoints     map[string][]string
-	runtimes      map[string]protocol.Runtime
-	guest         func(protocol.GuestEndpoint) guestAPI
-	storageByName StorageRegistry
-	public        ed25519.PublicKey
-	capabilities  []protocol.Capability
-	journal       journal
-	journalDir    string
-	transport     *transport.Server
-	links         *LinkManager
-	forwards      map[string]*storage.ForwardSet
-	forwardBoot   map[string]string
-	prepared      map[string]string
-	egress        map[string]*egressSession
-	credentials   map[string]installedCredential
-	mu            sync.RWMutex
-	desired       protocol.Desired
-	refreshed     time.Time
-	local         map[string]observed
-	pending       map[string]protocol.OperationResult
-	observations  map[string]protocol.Observation
-	activeID      string
-	activeCancel  context.CancelFunc
-	runContext    context.Context
-	instanceID    string
-	lease         protocol.NodeLease
-	nextRenew     time.Time
+	cfg                Config
+	control            *client.Client
+	recipes            map[string]protocol.Environment
+	endpoints          map[string][]string
+	runtimes           map[string]protocol.Runtime
+	guest              func(protocol.GuestEndpoint) guestAPI
+	sshPool            *guest.SSHPool
+	storageByName      StorageRegistry
+	public             ed25519.PublicKey
+	capabilities       []protocol.Capability
+	journal            journal
+	journalDir         string
+	transport          *transport.Server
+	links              *LinkManager
+	forwards           map[string]*storage.ForwardSet
+	forwardBoot        map[string]string
+	prepared           map[string]string
+	egress             map[string]*egressSession
+	credentials        map[string]installedCredential
+	internalPortsMu    sync.RWMutex
+	internalPorts      map[string]*sandboxInternalPorts
+	internalPortEpochs map[string]uint64
+	mu                 sync.RWMutex
+	desired            protocol.Desired
+	refreshed          time.Time
+	invalidationEpoch  uint64
+	local              map[string]observed
+	pending            map[string]protocol.OperationResult
+	observations       map[string]protocol.Observation
+	resCursor          string
+	obsCursor          string
+	eventsWake         chan struct{}
+	eventsTimeoutMS    int
+	eventsMismatchBase time.Duration
+	activeID           string
+	activeCancel       context.CancelFunc
+	runContext         context.Context
+	instanceID         string
+	lease              protocol.NodeLease
+	nextRenew          time.Time
 
 	activeResizeRecoveryOnly bool
 }
@@ -120,7 +136,8 @@ func Run(parent context.Context, c Config) (returnErr error) {
 	a := &agent{cfg: c, control: cc, recipes: recipes, endpoints: endpoints, public: ed25519.PublicKey(pub), journal: j, journalDir: jdir, runtimes: map[string]protocol.Runtime{
 		"mac-vz":            macvz.New(macvz.Config{StateDir: filepath.Join(c.RuntimeStateDir, "mac"), LimaBinary: c.LimaBinary, UnlimitedVMs: c.UnlimitedVMs, VMLimits: c.VMLimits, VsockEndpointKeys: keys, NodeLimits: c.Limits, AccountingRoot: c.StateDir, HostStorageFile: c.HostStorageFile}),
 		"linux-firecracker": firecracker.New(firecracker.Config{StateDir: filepath.Join(c.RuntimeStateDir, "firecracker"), HelperBinary: c.HostHelperPath, NodeLimits: c.Limits, VMLimits: c.VMLimits}),
-	}, guest: func(e protocol.GuestEndpoint) guestAPI { return guest.NewSSH(e) }, forwards: map[string]*storage.ForwardSet{}, forwardBoot: map[string]string{}, prepared: map[string]string{}, local: map[string]observed{}, pending: map[string]protocol.OperationResult{}, observations: map[string]protocol.Observation{}}
+	}, guest: func(e protocol.GuestEndpoint) guestAPI { return guest.NewSSH(e) }, sshPool: guest.NewSSHPool(), forwards: map[string]*storage.ForwardSet{}, forwardBoot: map[string]string{}, prepared: map[string]string{}, local: map[string]observed{}, pending: map[string]protocol.OperationResult{}, observations: map[string]protocol.Observation{}, eventsWake: make(chan struct{}, 1)}
+	defer a.sshPool.Close()
 	if c.Limits != nil {
 		a.instanceID = protocol.NewID("agent")
 	}
@@ -196,6 +213,10 @@ func Run(parent context.Context, c Config) (returnErr error) {
 			returnErr = cleanupErr
 		}
 	}()
+	syncNow := make(chan struct{}, 1)
+	if a.transport != nil {
+		go a.watchRevocationEvents(ctx, syncNow)
+	}
 	tick := time.NewTicker(c.PollInterval)
 	defer tick.Stop()
 	for {
@@ -220,46 +241,388 @@ func Run(parent context.Context, c Config) (returnErr error) {
 			return nil
 		case err = <-failures:
 			return err
+		case <-syncNow:
 		case <-tick.C:
 		}
 	}
 }
-func (a *agent) sync(ctx context.Context) error {
-	if a.cfg.Limits != nil {
-		if err := a.maintainIdentity(ctx); err != nil {
-			return err
+func rotateSortedIDs(ids []string, cursor string) []string {
+	if cursor == "" || len(ids) <= 1 {
+		return ids
+	}
+	idx, _ := slices.BinarySearch(ids, cursor)
+	if idx == 0 || idx >= len(ids) {
+		return ids
+	}
+	out := make([]string, 0, len(ids))
+	out = append(out, ids[idx:]...)
+	out = append(out, ids[:idx]...)
+	return out
+}
+
+func stripObservationListeningPorts(obs protocol.Observation) protocol.Observation {
+	if obs.Workload == nil || len(obs.Workload.ListeningPorts) == 0 {
+		return obs
+	}
+	wlCopy := *obs.Workload
+	wlCopy.ListeningPorts = nil
+	if wlCopy.CredentialSerial == "" && len(wlCopy.Processes) == 0 {
+		obs.Workload = nil
+	} else {
+		obs.Workload = &wlCopy
+	}
+	return obs
+}
+
+func stripObservationProcesses(obs protocol.Observation) protocol.Observation {
+	if obs.Workload == nil || len(obs.Workload.Processes) == 0 {
+		return obs
+	}
+	wlCopy := *obs.Workload
+	wlCopy.Processes = nil
+	if wlCopy.CredentialSerial == "" && len(wlCopy.ListeningPorts) == 0 {
+		obs.Workload = nil
+	} else {
+		obs.Workload = &wlCopy
+	}
+	return obs
+}
+
+func reportHasListeningPorts(r protocol.Report) bool {
+	for _, obs := range r.Observations {
+		if obs.Workload != nil && len(obs.Workload.ListeningPorts) > 0 {
+			return true
 		}
 	}
+	return false
+}
+
+func stripReportListeningPorts(r *protocol.Report) {
+	for i := range r.Observations {
+		r.Observations[i] = stripObservationListeningPorts(r.Observations[i])
+	}
+}
+
+// isLegacyReportDecodeError matches only the strict DisallowUnknownFields JSON
+// decode failure from older control planes ("invalid JSON request" from
+// control/server.go readJSON, or a decoder error mentioning "unknown field"),
+// never semantic 400 invalid_request errors such as report size or transport
+// identity validation failures.
+func isLegacyReportDecodeError(api *client.Error) bool {
+	if api == nil || api.Status != http.StatusBadRequest || api.Code != "invalid_request" {
+		return false
+	}
+	msg := strings.ToLower(strings.TrimSpace(api.Message))
+	return msg == "invalid json request" || strings.Contains(msg, "unknown field")
+}
+
+func (a *agent) invalidateStaleLocalBoot(sandboxID, boot string) {
+	if sandboxID == "" || boot == "" {
+		return
+	}
+	changed := false
+	a.mu.Lock()
+	if prev, ok := a.local[sandboxID]; ok && prev.State.BootID != "" && prev.State.BootID != boot {
+		prev.State.Ready = false
+		prev.State.Reason = "BootIdentityChanged"
+		a.local[sandboxID] = prev
+		changed = true
+	}
+	a.mu.Unlock()
+	if changed {
+		// Advance the sandbox epoch outside a.mu even when no internal bridge
+		// table exists so any in-flight guest dial from the previous boot fails
+		// its post-dial verification and closes cleanly.
+		a.bumpInternalPortEpoch(sandboxID)
+	}
+}
+
+func (a *agent) verifyLocalBootReady(sandboxID, bootID string) error {
 	a.mu.RLock()
-	r := protocol.Report{Capabilities: a.capabilities}
-	r.InstanceID = a.instanceID
-	r.LeaseEpoch = a.lease.Epoch
-	for _, v := range a.pending {
-		if len(r.Results) < 100 {
-			r.Results = append(r.Results, v)
+	defer a.mu.RUnlock()
+	if a.refreshed.IsZero() || time.Since(a.refreshed) > policyTTL || (a.cfg.Limits != nil && (!time.Now().Before(a.lease.ExpiresAt) || a.desired.LeaseEpoch != a.lease.Epoch)) {
+		return errors.New("node authorization snapshot stale")
+	}
+	var sb protocol.Sandbox
+	for _, b := range a.desired.Sandboxes {
+		if b.ID == sandboxID {
+			sb = b
+			break
 		}
 	}
-	for _, v := range a.observations {
-		if len(r.Observations) < 1000 {
-			r.Observations = append(r.Observations, v)
-		}
+	local, ok := a.local[sandboxID]
+	if !ok || sb.ID == "" || sb.AccessRevoked || sb.Desired != "running" || sb.Readiness != "ready" ||
+		local.Revision != sb.Revision || local.Generation != sb.Generation ||
+		!local.State.Ready || local.State.State != "running" ||
+		(bootID != "" && (local.State.BootID != bootID || sb.BootID != bootID)) {
+		return errors.New("sandbox boot or readiness changed during dial")
+	}
+	return nil
+}
+
+func (a *agent) applyStopStreams() {
+	a.mu.Lock()
+	a.invalidationEpoch++
+	a.refreshed = time.Time{}
+	a.desired.SupportsRevocationEvents = false
+	if a.activeCancel != nil {
+		a.activeCancel()
+	}
+	a.mu.Unlock()
+	if a.transport != nil {
+		a.transport.CloseActiveStreams()
+	}
+	if a.sshPool != nil {
+		a.sshPool.EvictAll()
+	}
+}
+
+func (a *agent) buildReport(ctx context.Context) (protocol.Report, map[string]protocol.Observation) {
+	rep, sent, _, _ := a.buildReportWithCursors(ctx)
+	return rep, sent
+}
+
+func (a *agent) buildReportWithCursors(ctx context.Context) (protocol.Report, map[string]protocol.Observation, string, string) {
+	a.mu.RLock()
+	supportsPorts := a.desired.SupportsListeningPorts
+	resCursor := a.resCursor
+	obsCursor := a.obsCursor
+	r := protocol.Report{
+		Capabilities: a.capabilities,
+		InstanceID:   a.instanceID,
+		LeaseEpoch:   a.lease.Epoch,
+	}
+	resIDs := make([]string, 0, len(a.pending))
+	for id := range a.pending {
+		resIDs = append(resIDs, id)
+	}
+	slices.Sort(resIDs)
+	resIDs = rotateSortedIDs(resIDs, resCursor)
+	pendingSnap := make(map[string]protocol.OperationResult, len(resIDs))
+	for _, id := range resIDs {
+		pendingSnap[id] = a.pending[id]
+	}
+	obsIDs := make([]string, 0, len(a.observations))
+	for id := range a.observations {
+		obsIDs = append(obsIDs, id)
+	}
+	slices.Sort(obsIDs)
+	obsIDs = rotateSortedIDs(obsIDs, obsCursor)
+	allObs := make(map[string]protocol.Observation, len(obsIDs))
+	for _, id := range obsIDs {
+		allObs[id] = a.observations[id]
 	}
 	a.mu.RUnlock()
+
 	r.Status = a.nodeStatus(ctx)
 	a.reportM2(ctx, r.Status)
 	if a.transport != nil {
 		r.Address = a.transport.Address()
 		r.PeerKey = a.transport.PeerKey()
 	}
+
+	// Ensure base report alone always fits inside maxAgentReportBytes.
+	if raw, err := json.Marshal(r); err != nil || len(raw) > maxAgentReportBytes {
+		if r.Status != nil {
+			statusCopy := *r.Status
+			statusCopy.WarmPool = nil
+			statusCopy.TransportPath = nil
+			r.Status = &statusCopy
+			if raw2, err2 := json.Marshal(r); err2 != nil || len(raw2) > maxAgentReportBytes {
+				r.Status = nil
+			}
+		}
+	}
+
+	maxRes := min(len(resIDs), 100)
+	maxObs := min(len(obsIDs), 1000)
+	r.Results = make([]protocol.OperationResult, 0, maxRes)
+	for _, id := range resIDs[:maxRes] {
+		r.Results = append(r.Results, pendingSnap[id])
+	}
+	nextResCursor := ""
+	if maxRes < len(resIDs) {
+		nextResCursor = resIDs[maxRes]
+	}
+
+	sentObs := make(map[string]protocol.Observation, maxObs)
+	r.Observations = make([]protocol.Observation, 0, maxObs)
+	for _, id := range obsIDs[:maxObs] {
+		orig := allObs[id]
+		item := orig
+		if !supportsPorts {
+			item = stripObservationListeningPorts(item)
+		}
+		r.Observations = append(r.Observations, item)
+		sentObs[id] = orig
+	}
+	nextObsCursor := ""
+	if maxObs < len(obsIDs) {
+		nextObsCursor = obsIDs[maxObs]
+	}
+
+	if raw, err := json.Marshal(r); err == nil && len(raw) <= maxAgentReportBytes {
+		return r, sentObs, nextResCursor, nextObsCursor
+	}
+
+	// Pass 1: drop optional ListeningPorts while preserving lifecycle, processes and credentials.
+	stripReportListeningPorts(&r)
+	if raw, err := json.Marshal(r); err == nil && len(raw) <= maxAgentReportBytes {
+		return r, sentObs, nextResCursor, nextObsCursor
+	}
+
+	// Pass 2: strictly pack results and observations within maxAgentReportBytes
+	// (no exceptions even for the first item) while advancing cursors fairly.
+	base := r
+	base.Results = nil
+	base.Observations = nil
+	baseRaw, err := json.Marshal(base)
+	used := len(baseRaw)
+	if err != nil {
+		used = maxAgentReportBytes
+	}
+
+	keptRes := make([]protocol.OperationResult, 0, maxRes)
+	nextResCursor = ""
+	resOverhead := len(`,"results":[]`)
+	for i, id := range resIDs[:maxRes] {
+		res := pendingSnap[id]
+		itemRaw, merr := json.Marshal(res)
+		if merr != nil {
+			continue
+		}
+		extra := len(itemRaw)
+		if len(keptRes) == 0 {
+			extra += resOverhead
+		} else {
+			extra++ // comma
+		}
+		if used+extra > maxAgentReportBytes {
+			if len(keptRes) > 0 {
+				nextResCursor = id
+				break
+			}
+			// Even the first result alone exceeds the hard cap; advance past it
+			// so subsequent results are not starved forever.
+			if i+1 < len(resIDs) {
+				nextResCursor = resIDs[i+1]
+			}
+			continue
+		}
+		used += extra
+		keptRes = append(keptRes, res)
+		if i+1 == maxRes && maxRes < len(resIDs) {
+			nextResCursor = resIDs[maxRes]
+		}
+	}
+	r.Results = keptRes
+
+	keptObs := make([]protocol.Observation, 0, maxObs)
+	keptSent := make(map[string]protocol.Observation, maxObs)
+	nextObsCursor = ""
+	obsOverhead := len(`,"observations":[]`)
+	for i, id := range obsIDs[:maxObs] {
+		orig := allObs[id]
+		item := stripObservationListeningPorts(orig)
+		itemRaw, merr := json.Marshal(item)
+		if merr != nil {
+			continue
+		}
+		extra := len(itemRaw)
+		if len(keptObs) == 0 {
+			extra += obsOverhead
+		} else {
+			extra++ // comma
+		}
+		if used+extra > maxAgentReportBytes && len(keptObs) == 0 {
+			// Try stripping optional process list for an oversized single observation
+			// while keeping lifecycle state and credential serial intact.
+			trimmed := stripObservationProcesses(item)
+			if trimmedRaw, terr := json.Marshal(trimmed); terr == nil {
+				item = trimmed
+				itemRaw = trimmedRaw
+				extra = len(itemRaw) + obsOverhead
+			}
+		}
+		if used+extra > maxAgentReportBytes {
+			if len(keptObs) > 0 {
+				nextObsCursor = id
+				break
+			}
+			if i+1 < len(obsIDs) {
+				nextObsCursor = obsIDs[i+1]
+			}
+			continue
+		}
+		used += extra
+		keptObs = append(keptObs, item)
+		keptSent[id] = orig
+		if i+1 == maxObs && maxObs < len(obsIDs) {
+			nextObsCursor = obsIDs[maxObs]
+		}
+	}
+	r.Observations = keptObs
+
+	// Final hard-cap guard against exact serialized size.
+	for {
+		raw, merr := json.Marshal(r)
+		if merr == nil && len(raw) <= maxAgentReportBytes {
+			break
+		}
+		if len(r.Observations) > 0 {
+			dropped := r.Observations[len(r.Observations)-1]
+			r.Observations = r.Observations[:len(r.Observations)-1]
+			delete(keptSent, dropped.SandboxID)
+			nextObsCursor = dropped.SandboxID
+			continue
+		}
+		if len(r.Results) > 0 {
+			dropped := r.Results[len(r.Results)-1]
+			r.Results = r.Results[:len(r.Results)-1]
+			nextResCursor = dropped.OperationID
+			continue
+		}
+		break
+	}
+	return r, keptSent, nextResCursor, nextObsCursor
+}
+
+func (a *agent) sync(ctx context.Context) error {
+	a.mu.RLock()
+	startEpoch := a.invalidationEpoch
+	a.mu.RUnlock()
+	if a.cfg.Limits != nil {
+		if err := a.maintainIdentity(ctx); err != nil {
+			return err
+		}
+	}
+	r, sentObs, nextResCursor, nextObsCursor := a.buildReportWithCursors(ctx)
 	reportStarted := time.Now()
 	reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	err := a.control.Do(reqCtx, "POST", "/v1/nodes/self/reports", r, nil, "")
 	cancel()
 	if err != nil {
-		return err
+		// Rolling rollback / mixed-version control plane safety: if an older
+		// control plane with strict DisallowUnknownFields rejects ListeningPorts
+		// with a JSON decode 400 error, strip ListeningPorts and retry once without
+		// exiting the node agent. Preserve all 401/403/404/409 and semantic 400 errors.
+		var api *client.Error
+		if errors.As(err, &api) && isLegacyReportDecodeError(api) && reportHasListeningPorts(r) {
+			a.mu.Lock()
+			a.desired.SupportsListeningPorts = false
+			a.mu.Unlock()
+			stripReportListeningPorts(&r)
+			reportStarted = time.Now()
+			reqCtx, cancel = context.WithTimeout(ctx, 12*time.Second)
+			err = a.control.Do(reqCtx, "POST", "/v1/nodes/self/reports", r, nil, "")
+			cancel()
+		}
+		if err != nil {
+			return err
+		}
 	}
 	a.mu.Lock()
-	if a.cfg.Limits != nil {
+	if a.cfg.Limits != nil && a.invalidationEpoch == startEpoch {
 		a.lease.ExpiresAt = reportStarted.Add(25 * time.Second)
 	}
 	for _, v := range r.Results {
@@ -267,11 +630,13 @@ func (a *agent) sync(ctx context.Context) error {
 			delete(a.pending, v.OperationID)
 		}
 	}
-	for _, v := range r.Observations {
-		if a.observations[v.SandboxID] == v {
-			delete(a.observations, v.SandboxID)
+	for id, orig := range sentObs {
+		if a.observations[id] == orig {
+			delete(a.observations, id)
 		}
 	}
+	a.resCursor = nextResCursor
+	a.obsCursor = nextObsCursor
 	a.mu.Unlock()
 	var d protocol.Desired
 	reqCtx, cancel = context.WithTimeout(ctx, 12*time.Second)
@@ -292,6 +657,10 @@ func (a *agent) sync(ctx context.Context) error {
 		}
 	}
 	a.mu.Lock()
+	if a.invalidationEpoch != startEpoch {
+		a.mu.Unlock()
+		return errors.New("commands snapshot superseded by node invalidation")
+	}
 	a.desired = d
 	a.refreshed = time.Now()
 	if a.activeCancel != nil {
@@ -307,6 +676,9 @@ func (a *agent) sync(ctx context.Context) error {
 		}
 	}
 	a.mu.Unlock()
+	if d.SupportsRevocationEvents {
+		a.notifyEventsWake()
+	}
 	if a.transport != nil {
 		for _, id := range d.RevokedGrants {
 			a.transport.Revoke(id)
@@ -397,6 +769,33 @@ func (a *agent) authorize(ctx context.Context, g protocol.Grant) error {
 			return errors.New("grant revoked")
 		}
 	}
+	if g.Action == "port-forward" {
+		if g.ServiceID != "" || g.LinkID != "" || g.TargetPort < 1 || g.TargetPort > 65535 || protocol.IsReservedGuestPort(g.TargetPort) {
+			return errors.New("port-forward target port denied")
+		}
+		sb, _, err := a.lookup(ctx, g.TargetSandboxID, "")
+		if err != nil {
+			return err
+		}
+		if protocol.IsBlockedGuestPort(g.TargetPort, sb.NetworkPolicy) {
+			return errors.New("port-forward target port is blocked by network policy")
+		}
+		if _, err := a.beginGuestPortDial(sb.ID, sb.BootID, g.TargetPort); err != nil {
+			return err
+		}
+	}
+	if g.Action == "connect" && g.ServiceID != "" {
+		sb, svc, err := a.lookup(ctx, g.TargetSandboxID, g.ServiceID)
+		if err != nil {
+			return err
+		}
+		if protocol.IsBlockedGuestPort(svc.Port, sb.NetworkPolicy) {
+			return errors.New("service target port is reserved or internal")
+		}
+		if _, err := a.beginGuestPortDial(sb.ID, sb.BootID, svc.Port); err != nil {
+			return err
+		}
+	}
 	if g.LinkID != "" {
 		found := false
 		for _, l := range d.Links {
@@ -441,11 +840,38 @@ func (a *agent) exec(ctx context.Context, b protocol.Sandbox, r protocol.ExecReq
 	return a.guest(ep).Run(ctx, r)
 }
 func (a *agent) dial(ctx context.Context, b protocol.Sandbox, s protocol.Service) (net.Conn, error) {
+	if _, fresh := a.snapshot(); !fresh {
+		return nil, errors.New("node authorization snapshot stale")
+	}
+	if protocol.IsBlockedGuestPort(s.Port, b.NetworkPolicy) {
+		return nil, errors.New("target port is reserved and cannot be forwarded")
+	}
+	epoch, err := a.beginGuestPortDial(b.ID, b.BootID, s.Port)
+	if err != nil {
+		return nil, err
+	}
 	ep, err := a.endpoint(ctx, b.ID)
 	if err != nil {
 		return nil, err
 	}
-	return a.guest(ep).DialGuest(ctx, s.Port)
+	var conn net.Conn
+	if a.sshPool != nil {
+		conn, err = a.sshPool.DialGuest(ctx, b.ID, b.BootID, ep, s.Port)
+	} else {
+		conn, err = a.guest(ep).DialGuest(ctx, s.Port)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := a.verifyGuestPortDial(b.ID, b.BootID, s.Port, epoch); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if err := a.verifyLocalBootReady(b.ID, b.BootID); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
 }
 func (a *agent) terminal(ctx context.Context, b protocol.Sandbox, r protocol.TerminalRequest, receive func() (protocol.TerminalMessage, error), send func(protocol.TerminalMessage) error) (protocol.ExecResult, error) {
 	ep, err := a.endpoint(ctx, b.ID)

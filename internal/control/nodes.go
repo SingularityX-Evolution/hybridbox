@@ -39,15 +39,11 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 	if e != nil {
 		return e
 	}
-	revoked, e := decodeKind[string](objects, "revoked-grant")
-	if e != nil {
-		return e
-	}
 	revision, e := policyRevision(s.store.db)
 	if e != nil {
 		return e
 	}
-	out := protocol.Desired{Commands: []protocol.Command{}, Sandboxes: []protocol.Sandbox{}, Services: []protocol.Service{}, Links: []protocol.Link{}, RevokedGrants: revoked, PolicyRevision: revision, GrantPublicKey: s.publicKey()}
+	out := protocol.Desired{Commands: []protocol.Command{}, Sandboxes: []protocol.Sandbox{}, Services: []protocol.Service{}, Links: []protocol.Link{}, RevokedGrants: []string{}, PolicyRevision: revision, GrantPublicKey: s.publicKey(), SupportsListeningPorts: true, SupportsRevocationEvents: true}
 	out.LeaseEpoch = lease.Epoch
 	byID := map[string]protocol.Sandbox{}
 	for _, b := range sandboxes {
@@ -55,6 +51,10 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 			out.Sandboxes = append(out.Sandboxes, b)
 			byID[b.ID] = b
 		}
+	}
+	out.RevokedGrants, e = s.nodeRevokedGrants(s.store.db, a, objects, byID)
+	if e != nil {
+		return e
 	}
 	for _, v := range services {
 		if !s.inProject(a, v.Project) {
@@ -93,8 +93,10 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 		write(w, 200, out)
 		return nil
 	}
+	var clearPorts []string
 	e = s.tx(func(tx *storeTx) error {
 		changed := false
+		clearPorts = nil
 		for _, queued := range pending {
 			op := queued.Operation
 			b := byID[op.SandboxID]
@@ -219,6 +221,7 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 					return e
 				}
 				byID[b.ID] = b
+				clearPorts = append(clearPorts, b.ID)
 				changed = true
 			}
 			c := protocol.Command{Operation: op, Sandbox: b}
@@ -256,7 +259,7 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 			if err != nil {
 				return err
 			}
-			out.RevokedGrants, err = decodeKind[string](updated, "revoked-grant")
+			out.RevokedGrants, err = s.nodeRevokedGrants(tx, a, updated, byID)
 			if err != nil {
 				return err
 			}
@@ -270,6 +273,9 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 	})
 	if e != nil {
 		return e
+	}
+	for _, id := range clearPorts {
+		delete(s.listeningPorts, id)
 	}
 	bindAgentKernels(*a.node, &out)
 	write(w, 200, out)
@@ -337,6 +343,7 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 		n.Address = req.Address
 		n.PeerKey = req.PeerKey
 	}
+	portUpdates := map[string]sandboxListeningPorts{}
 	e := s.tx(func(tx *storeTx) error {
 		if n.OwnerKind == "project" {
 			lease.ExpiresAt = s.now().Add(nodeLeaseTTL)
@@ -393,7 +400,7 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 			}
 			for _, g := range grants {
 				if (g.SourceNodeID == n.ID || g.TargetNodeID == n.ID) && s.now().Before(g.ExpiresAt) {
-					if e = put(tx, "revoked-grant", g.ID, g.ID); e != nil {
+					if e = s.revokeGrant(tx, g.ID); e != nil {
 						return e
 					}
 				}
@@ -515,6 +522,9 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 				return e
 			}
 			appliedResults[b.ID] = true
+			if b.Observed != "running" || b.Desired != "running" || b.Readiness != "ready" || b.AccessRevoked || b.BootID == "" {
+				portUpdates[b.ID] = sandboxListeningPorts{}
+			}
 			if e = s.audit(tx, n.ID, "operation."+res.State, op.ID); e != nil {
 				return e
 			}
@@ -572,7 +582,7 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 					}
 					for _, g := range grants {
 						if (g.SourceSandboxID == b.ID || g.TargetSandboxID == b.ID) && s.now().Before(g.ExpiresAt) {
-							if e = put(tx, "revoked-grant", g.ID, g.ID); e != nil {
+							if e = s.revokeGrant(tx, g.ID); e != nil {
 								return e
 							}
 						}
@@ -590,6 +600,7 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 				if e = put(tx, "sandbox", b.ID, b); e != nil {
 					return e
 				}
+				portUpdates[b.ID] = sandboxListeningPorts{}
 				continue
 			}
 			if (obs.Runtime.State == "stopped" || obs.Runtime.State == "absent" || obs.Runtime.State == "deleted") && (b.Observed == "running" || b.Desired != "running") && b.Observed != obs.Runtime.State {
@@ -623,12 +634,37 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 			if e = put(tx, "sandbox", b.ID, b); e != nil {
 				return e
 			}
+			if b.Observed == "running" && b.Desired == "running" && b.Readiness == "ready" && !b.AccessRevoked && b.BootID != "" && obs.Workload != nil && len(obs.Workload.ListeningPorts) > 0 {
+				portUpdates[b.ID] = sandboxListeningPorts{
+					bootID:     b.BootID,
+					nodeID:     n.ID,
+					leaseEpoch: lease.Epoch,
+					observedAt: s.now(),
+					ports:      protocol.SanitizeListeningPorts(obs.Workload.ListeningPorts, b.NetworkPolicy),
+				}
+			} else {
+				portUpdates[b.ID] = sandboxListeningPorts{}
+			}
 		}
 		return nil
 	})
 	if e != nil {
 		return e
 	}
+	if n.OwnerKind == "project" {
+		s.setNodeLease(n.ID, lease)
+	}
+	for id, update := range portUpdates {
+		if len(update.ports) == 0 || update.bootID == "" {
+			delete(s.listeningPorts, id)
+		} else {
+			if s.listeningPorts == nil {
+				s.listeningPorts = map[string]sandboxListeningPorts{}
+			}
+			s.listeningPorts[id] = update
+		}
+	}
+	s.sweepExpiredListeningPorts()
 	write(w, 200, map[string]bool{"accepted": true})
 	return nil
 }

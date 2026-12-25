@@ -73,6 +73,7 @@ type Server struct {
 	listener        net.Listener
 	mu              sync.Mutex
 	active          map[net.Conn]protocol.Grant
+	portStreams     map[net.Conn]*portForwardStream
 	revoked         map[string]bool
 	closed          bool
 }
@@ -112,7 +113,7 @@ func NewServer(ctx context.Context, cfg Config) (*Server, error) {
 	if cfg.DisableSTUN {
 		obs.SetSTUNEnabled(false)
 	}
-	return &Server{cfg: cfg, tail: t, effectiveRegion: effectiveRegion, obs: obs, listener: listener, active: map[net.Conn]protocol.Grant{}, revoked: map[string]bool{}}, nil
+	return &Server{cfg: cfg, tail: t, effectiveRegion: effectiveRegion, obs: obs, listener: listener, active: map[net.Conn]protocol.Grant{}, portStreams: map[net.Conn]*portForwardStream{}, revoked: map[string]bool{}}, nil
 }
 func loadKey(path string) (*tailcat.PrivateKey, error) {
 	if path == "" {
@@ -210,10 +211,17 @@ func (s *Server) Close() error {
 	}
 	s.closed = true
 	conns := make([]net.Conn, 0, len(s.active))
+	var cancels []context.CancelFunc
 	for c := range s.active {
 		conns = append(conns, c)
+		if pf, ok := s.portStreams[c]; ok && pf.cancel != nil {
+			cancels = append(cancels, pf.cancel)
+		}
 	}
 	s.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 	for _, c := range conns {
 		_ = c.Close()
 	}
@@ -231,12 +239,40 @@ func (s *Server) Revoke(id string) {
 	s.mu.Lock()
 	s.revoked[id] = true
 	var conns []net.Conn
+	var cancels []context.CancelFunc
 	for c, g := range s.active {
 		if g.ID == id || g.LinkID == id {
 			conns = append(conns, c)
+			if pf, ok := s.portStreams[c]; ok && pf.cancel != nil {
+				cancels = append(cancels, pf.cancel)
+			}
 		}
 	}
 	s.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
+// CloseActiveStreams terminates all currently active streams without closing
+// the transport listener (used when the node's own lease or identity is revoked).
+func (s *Server) CloseActiveStreams() {
+	s.mu.Lock()
+	conns := make([]net.Conn, 0, len(s.active))
+	var cancels []context.CancelFunc
+	for c := range s.active {
+		conns = append(conns, c)
+		if pf, ok := s.portStreams[c]; ok && pf.cancel != nil {
+			cancels = append(cancels, pf.cancel)
+		}
+	}
+	s.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 	for _, c := range conns {
 		_ = c.Close()
 	}
@@ -291,56 +327,109 @@ func (s *Server) validate(ctx context.Context, g protocol.Grant, peer string) (p
 	if g.Action == "connect" && (svc.ID != g.ServiceID || svc.SandboxID != sb.ID || svc.Project != g.Project || svc.Port < 1 || svc.Port > 65535) {
 		return zero, svc, errors.New("service is not registered for target")
 	}
+	if g.Action == "port-forward" {
+		if g.ServiceID != "" || g.LinkID != "" || g.TargetPort < 1 || g.TargetPort > 65535 || protocol.IsBlockedGuestPort(g.TargetPort, sb.NetworkPolicy) {
+			return zero, svc, errors.New("port-forward target port is not allowed")
+		}
+		svc = protocol.Service{SandboxID: sb.ID, Project: sb.Project, Port: g.TargetPort}
+	}
 	if err := s.cfg.Authorize(ctx, g); err != nil {
 		return zero, svc, err
 	}
 	return sb, svc, nil
 }
 func (s *Server) handle(parent context.Context, c net.Conn) {
-	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(15 * time.Second))
 	peer := ""
 	for _, v := range s.tail.PeerEnv(c.LocalAddr(), c.RemoteAddr()) {
 		if p, ok := strings.CutPrefix(v, "TAILCAT_PEER_KEY="); ok {
 			peer = p
 		}
 	}
+	s.handleWithPeer(parent, c, peer)
+}
+
+func (s *Server) handleWithPeer(parent context.Context, c net.Conn, peer string) {
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(15 * time.Second))
 	var h protocol.ConnectHeader
 	if err := readFrame(c, &h); err != nil {
 		return
 	}
 	g, err := authz.Verify(s.cfg.GrantPublicKey, h.Grant, time.Now())
 	if err != nil {
-		_ = writeFrame(c, response{Error: "authorization denied"})
+		_ = writeFrame(c, response{Error: "authorization denied", Denied: true})
 		return
 	}
 	sb, svc, err := s.validate(parent, g, peer)
 	if err != nil {
-		_ = writeFrame(c, response{Error: "authorization denied"})
+		denied := !errors.Is(err, ErrPortForwardTemporaryUnavailable)
+		_ = writeFrame(c, response{Error: "authorization denied", Denied: denied})
 		return
 	}
 	if !validOperationPayload(g.Action, h) {
-		_ = writeFrame(c, response{Error: "operation payload mismatch"})
+		_ = writeFrame(c, response{Error: "operation payload mismatch", Denied: true})
+		return
+	}
+	if g.Action == "port-forward" && h.Renew != nil {
+		if err := s.renewPortForwardStreams(parent, peer, g, h.Renew.StreamID); err != nil {
+			denied := errors.Is(err, ErrPortForwardAuthorizationDenied)
+			_ = writeFrame(c, response{Error: "renewal denied", Denied: denied})
+			return
+		}
+		_ = writeFrame(c, response{OK: true, StreamRenewal: true})
 		return
 	}
 	var ctx context.Context
 	var cancel context.CancelFunc
-	if h.Terminal != nil {
+	if h.Terminal != nil || g.Action == "port-forward" {
 		ctx, cancel = context.WithCancel(parent)
 	} else {
 		ctx, cancel = context.WithDeadline(parent, g.ExpiresAt)
 	}
 	defer cancel()
+	// Set the initial port-forward deadline BEFORE publishing into s.portStreams
+	// so a concurrent OOB renewal can never be overwritten by an older deadline.
+	if g.Action == "port-forward" {
+		if err := c.SetDeadline(g.ExpiresAt); err != nil {
+			return
+		}
+	}
 	s.mu.Lock()
 	if s.closed || s.revoked[g.ID] || s.revoked[g.LinkID] {
 		s.mu.Unlock()
 		return
 	}
+	if s.active == nil {
+		s.active = map[net.Conn]protocol.Grant{}
+	}
 	s.active[c] = g
+	var pfStream *portForwardStream
+	if g.Action == "port-forward" {
+		if s.portStreams == nil {
+			s.portStreams = map[net.Conn]*portForwardStream{}
+		}
+		pfStream = &portForwardStream{
+			id:      h.StreamID,
+			peer:    peer,
+			conn:    c,
+			cancel:  cancel,
+			changed: make(chan struct{}, 1),
+		}
+		s.portStreams[c] = pfStream
+	}
 	s.mu.Unlock()
-	defer func() { s.mu.Lock(); delete(s.active, c); s.mu.Unlock() }()
+	defer func() {
+		s.mu.Lock()
+		delete(s.active, c)
+		delete(s.portStreams, c)
+		s.mu.Unlock()
+	}()
 	if h.Terminal != nil {
 		s.serveAuthorizedTerminal(ctx, c, sb, *h.Terminal, g, peer, 5*time.Minute)
+		return
+	}
+	if g.Action == "port-forward" {
+		s.servePortForwardStream(ctx, cancel, c, sb, svc, g, peer, pfStream)
 		return
 	}
 	go func() {
@@ -407,6 +496,8 @@ func (s *Server) handle(parent context.Context, c net.Conn) {
 type response struct {
 	OK              bool                 `json:"ok,omitempty"`
 	TerminalRenewal bool                 `json:"terminal_renewal,omitempty"`
+	StreamRenewal   bool                 `json:"stream_renewal,omitempty"`
+	Denied          bool                 `json:"denied,omitempty"`
 	Error           string               `json:"error,omitempty"`
 	Result          *protocol.ExecResult `json:"result,omitempty"`
 }
@@ -440,11 +531,21 @@ func readFrame(r io.Reader, v any) error {
 	return json.Unmarshal(raw, v)
 }
 func bridge(ctx context.Context, a, b net.Conn) {
+	bctx, bcancel := context.WithCancel(ctx)
+	defer bcancel()
 	done := make(chan struct{}, 2)
 	copyOne := func(dst, src net.Conn) {
-		_, _ = io.Copy(dst, src)
-		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
+		_, err := io.Copy(dst, src)
+		if err == nil {
+			if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+				_ = cw.CloseWrite()
+			}
+		} else {
+			// Hard I/O error (not clean EOF): cancel both directions so a silent
+			// reverse peer cannot stall cleanup indefinitely.
+			bcancel()
+			_ = a.Close()
+			_ = b.Close()
 		}
 		done <- struct{}{}
 	}
@@ -452,9 +553,12 @@ func bridge(ctx context.Context, a, b net.Conn) {
 	go copyOne(b, a)
 	for i := 0; i < 2; i++ {
 		select {
-		case <-ctx.Done():
+		case <-bctx.Done():
 			_ = a.Close()
 			_ = b.Close()
+			for j := i; j < 2; j++ {
+				<-done
+			}
 			return
 		case <-done:
 		}
@@ -706,11 +810,17 @@ func (c *Client) Connect(ctx context.Context, g protocol.SignedGrant) (net.Conn,
 // Forward serves a local listener using independently authorized connections.
 // The caller owns the listener address and must bind user-facing ports to loopback.
 func Forward(ctx context.Context, ln net.Listener, dial func(context.Context) (net.Conn, error)) error {
+	runCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
-	defer close(done)
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		close(done)
+		wg.Wait()
+	}()
 	go func() {
 		select {
-		case <-ctx.Done():
+		case <-runCtx.Done():
 			_ = ln.Close()
 		case <-done:
 		}
@@ -723,14 +833,16 @@ func Forward(ctx context.Context, ln net.Listener, dial func(context.Context) (n
 			}
 			return err
 		}
+		wg.Add(1)
 		go func() {
+			defer wg.Done()
 			defer a.Close()
-			b, err := dial(ctx)
+			b, err := dial(runCtx)
 			if err != nil {
 				return
 			}
 			defer b.Close()
-			bridge(ctx, a, b)
+			bridge(runCtx, a, b)
 		}()
 	}
 }

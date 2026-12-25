@@ -21,9 +21,17 @@ const maxTerminalFrame = 128 << 10
 func validOperationPayload(action string, h protocol.ConnectHeader) bool {
 	switch action {
 	case "exec":
-		return (h.Exec != nil) != (h.Terminal != nil)
+		return (h.Exec != nil) != (h.Terminal != nil) && h.StreamID == "" && h.Renew == nil
 	case "connect", "node-probe", "egress":
-		return h.Exec == nil && h.Terminal == nil
+		return h.Exec == nil && h.Terminal == nil && h.StreamID == "" && h.Renew == nil
+	case "port-forward":
+		if h.Exec != nil || h.Terminal != nil {
+			return false
+		}
+		if h.Renew != nil {
+			return h.StreamID == "" && (h.Renew.StreamID == "" || protocol.ValidID(h.Renew.StreamID))
+		}
+		return h.StreamID == "" || protocol.ValidID(h.StreamID)
 	default:
 		return false
 	}
