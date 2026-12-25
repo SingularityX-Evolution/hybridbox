@@ -208,11 +208,22 @@ func (s *Server) closeRun(tx *storeTx, b protocol.Sandbox, reason string, now ti
 
 // Open is idempotent by sandbox, generation and boot ID. Repeated reports
 // also require idempotent close, release and tick.
+type activeQuotaEnsurer interface {
+	EnsureActiveQuota(tx *storeTx, b protocol.Sandbox) error
+}
+
 func (s *Server) recordRuntime(tx *storeTx, b protocol.Sandbox, open bool, now time.Time) error {
 	switch b.Observed {
 	case "stopped", "deleted", "absent", "failed":
 		return s.closeRun(tx, b, b.Observed, now)
 	case "running":
+		if !b.AccessRevoked {
+			if ensurer, ok := s.tenant.(activeQuotaEnsurer); ok {
+				if err := ensurer.EnsureActiveQuota(tx, b); err != nil {
+					return err
+				}
+			}
+		}
 		if open && b.Desired == "running" && b.Readiness == "ready" && b.BootID != "" {
 			return s.metering.OnSandboxWindowOpen(tx, b, now)
 		}

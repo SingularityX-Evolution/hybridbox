@@ -19,6 +19,11 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
 )
 
+const (
+	fileRequestTimeout = 20 * time.Second
+	fileDialTimeout    = 10 * time.Second
+)
+
 type fileClient interface {
 	Exec(context.Context, protocol.ExecRequest) (protocol.ExecResult, error)
 	Close() error
@@ -124,7 +129,7 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request, v *session, ident
 		}
 		return
 	}
-	deadline := s.now().Add(65 * time.Second)
+	deadline := s.now().Add(fileRequestTimeout)
 	if v.expires.Before(deadline) {
 		deadline = v.expires
 	}
@@ -267,7 +272,7 @@ func (s *Server) filePeer(ctx context.Context, v *session, identity Identity, id
 	if peer != nil {
 		return peer, nil
 	}
-	openCtx, stop := context.WithTimeout(ctx, 15*time.Second)
+	openCtx, stop := context.WithTimeout(ctx, fileDialTimeout)
 	client, expires, err := s.dialFiles(openCtx, v.token, identity, id)
 	openErr := openCtx.Err()
 	stop()

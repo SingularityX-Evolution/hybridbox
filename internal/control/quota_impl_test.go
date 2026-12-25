@@ -343,3 +343,47 @@ func TestTenantUpgradePersonalCeilingsOnce(t *testing.T) {
 		t.Fatal(l, err)
 	}
 }
+
+func TestTenantQuotaRecoversAfterTransientAbsentObservationAndRestart(t *testing.T) {
+	f := tenantFixture(t, protocol.RegistrationClosed, protocol.QuotaSpec{MaxActiveVCPU: 8})
+	n, device := f.readyNode()
+	op := tenantJSON[protocol.Operation](t, tenantCall(t, f, f.bob, "", "POST", "/v1/sandboxes", spec(n.ID, "recover-vm"), 202))
+	send := func(report protocol.Report) {
+		t.Helper()
+		status, body := f.request(device, "", "POST", "/v1/nodes/self/reports", "", report)
+		decode[map[string]bool](t, status, body, 200)
+	}
+	// A transient absent observation during startup releases the reservation.
+	send(protocol.Report{Observations: []protocol.Observation{{
+		SandboxID: op.SandboxID, Generation: 1, Revision: op.ExpectedRevision,
+		Runtime: protocol.RuntimeState{ID: op.SandboxID, State: "absent"},
+	}}})
+	view := func(kind string) protocol.QuotaUsage {
+		return tenantJSON[tenantQuotaView](t, tenantCall(t, f, f.bob, "", "GET", "/v1/quotas?scope_kind="+kind, nil, 200)).Usage
+	}
+	if u := view("project"); u.ActiveSandboxes != 0 || u.ReservedSandboxes != 0 {
+		t.Fatalf("expected released reservation after absent observation, got %+v", u)
+	}
+	// Once the VM finishes starting and reports running, quota usage must reflect it again.
+	send(protocol.Report{Results: []protocol.OperationResult{{
+		OperationID: op.ID, State: "succeeded",
+		Runtime: protocol.RuntimeState{ID: op.SandboxID, State: "running", BootID: "boot-1", Ready: true},
+	}}})
+	if u := view("project"); u.ActiveSandboxes != 1 || u.ActiveVCPU != 2 || u.ActiveMemoryMiB != 2048 {
+		t.Fatalf("project usage not restored on running result: %+v", u)
+	}
+	if u := view("user"); u.ActiveSandboxes != 1 || u.ActiveVCPU != 2 {
+		t.Fatalf("user usage not restored on running result: %+v", u)
+	}
+	// Even if a running sandbox had a released reservation prior to control restart, startup reconciles it.
+	if err := f.s.tx(func(tx *storeTx) error { return f.s.tenant.ReleaseQuota(tx, op.SandboxID, "stale") }); err != nil {
+		t.Fatal(err)
+	}
+	if u := view("project"); u.ActiveSandboxes != 0 {
+		t.Fatalf("expected 0 before restart, got %+v", u)
+	}
+	restartTenant(t, f)
+	if u := view("project"); u.ActiveSandboxes != 1 || u.ActiveVCPU != 2 || u.ActiveMemoryMiB != 2048 {
+		t.Fatalf("project usage not reconciled on restart: %+v", u)
+	}
+}

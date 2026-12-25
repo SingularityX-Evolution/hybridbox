@@ -1,7 +1,7 @@
 'use strict';
 
 const $ = (id) => document.getElementById(id);
-const app = {authEpoch: 0, authMode: 'local-demo', user: null, csrf: '', workspaces: [], hasWorkspacesFeature: false, canCreateTeam: false, workspaceMenuOpen: false, workspaceSwitching: false, workspaceTransitioning: false, workspaceTransitionSeq: 0, reconcilingSession: false, syncingIdentity: false, selfMutationInFlight: 0, identitySyncRequiredVersion: 0, bindingDriftSeq: 0, identityPendingSync: false, identityPendingSyncError: '', identityPendingRemoved: false, identityPendingOldProject: '', identityPendingPriorWorkspaces: [], teamSubmitting: false, quotas: null, metering: null, quotasStatus: 'idle', meteringStatus: 'idle', quotasError: '', meteringError: '', quotasStale: false, meteringStale: false, quotasUpdatedAt: null, meteringUpdatedAt: null, telemetryEnabled: false, telemetryRequest: 0, telemetryInFlight: {quotas: null, metering: null}, quotasUnsupported: false, meteringUnsupported: false, data: null, selected: null, tab: 'overview', view: 'sandboxes', loading: false, refreshSeq: 0, lastUpdated: null, authorized: false, connected: false, createSubmitting: false, busy: new Set(), mounts: new Map(), files: new Map(), fileBusy: new Map(), createRequest: null, sandboxSignature: null, terminal: null, terminalOpen: false, terminalRatio: 45, fileSelection: null, fileSignature: null, fileRequest: 0, limitsRequest: 0, limitsLoading: false, limitsSubmitting: false, limitsRevision: 0, grouping: 'status'};
+const app = {authEpoch: 0, authMode: 'local-demo', user: null, csrf: '', workspaces: [], hasWorkspacesFeature: false, canCreateTeam: false, workspaceMenuOpen: false, workspaceSwitching: false, workspaceTransitioning: false, workspaceTransitionSeq: 0, reconcilingSession: false, syncingIdentity: false, selfMutationInFlight: 0, identitySyncRequiredVersion: 0, bindingDriftSeq: 0, identityPendingSync: false, identityPendingSyncError: '', identityPendingRemoved: false, identityPendingOldProject: '', identityPendingPriorWorkspaces: [], teamSubmitting: false, quotas: null, metering: null, quotasStatus: 'idle', meteringStatus: 'idle', quotasError: '', meteringError: '', quotasStale: false, meteringStale: false, quotasUpdatedAt: null, meteringUpdatedAt: null, telemetryEnabled: false, telemetryRequest: 0, telemetryInFlight: {quotas: null, metering: null}, quotasUnsupported: false, meteringUnsupported: false, data: null, selected: null, tab: 'overview', view: 'sandboxes', loading: false, refreshSeq: 0, lastUpdated: null, authorized: false, connected: false, createSubmitting: false, busy: new Set(), mounts: new Map(), files: new Map(), fileBusy: new Map(), fileAbort: new Map(), createRequest: null, sandboxSignature: null, terminal: null, terminalOpen: false, terminalRatio: 45, listWidth: 344, listCollapsed: false, fitFrame: 0, fileSelection: null, fileSignature: null, fileRequest: 0, limitsRequest: 0, limitsLoading: false, limitsSubmitting: false, limitsRevision: 0, grouping: 'status', cpQuotasSignature: null, membersTelemetrySignature: null, invitesSignature: null};
 const roleLabels = {owner: t('role.owner'), operator: t('role.operator'), viewer: t('role.viewer')};
 const teamDialog = {slugEdited: false};
 const membersState = {loading: false, loaded: false, unsupported: false, busy: new Set(), items: [], error: '', feedback: '', confirmRemove: null, request: 0};
@@ -69,7 +69,7 @@ async function api(path, body, options = {}) {
   if (projectScoped && app.user?.project) config.headers['X-HBX-Project'] = app.user.project;
   if (body !== undefined) { config.headers['Content-Type'] = 'application/json'; config.body = JSON.stringify(body); }
   let response;
-  try { response = await fetch(path, config); } catch { const err = problem(reading ? 'error.network.read' : 'error.network'); err.network = true; throw err; }
+  try { response = await fetch(path, config); } catch (caught) { const err = problem(reading ? 'error.network.read' : 'error.network'); err.network = true; if (config.signal?.aborted || caught?.name === 'AbortError') err.aborted = true; throw err; }
   let result = null;
   let parsed = false;
   try { result = await response.json(); parsed = true; } catch { /* non-JSON body */ }
@@ -350,26 +350,41 @@ function quotaDiskUsage(usage) {
   return undefined;
 }
 function roleLabel(role) { return Object.hasOwn(roleLabels, role) ? roleLabels[role] : (role || t('role.member')); }
+function observedProjectQuotaFloor() {
+  const running = (app.data?.sandboxes || []).filter(s => lower(s.observed) === 'running');
+  if (!running.length) return null;
+  return {
+    active_sandboxes: running.length,
+    active_vcpu: running.reduce((n, s) => n + (s.resources?.vcpu || 0), 0),
+    active_memory_mib: running.reduce((n, s) => n + (s.resources?.memory_mib || 0), 0),
+    committed_disk_gib: running.reduce((n, s) => n + (s.resources?.disk_gib || 0), 0),
+  };
+}
 function renderMetrics() {
   const data = app.data; if (!data) return; $('totals').hidden = false;
   const boxes = data.sandboxes.filter(s => lower(s.observed) !== 'deleted'); const running = boxes.filter(s => lower(s.observed) === 'running');
+  const observedBoxes = running.length;
+  const observedVcpu = running.reduce((n, s) => n + (s.resources?.vcpu || 0), 0);
+  const observedMem = running.reduce((n, s) => n + (s.resources?.memory_mib || 0), 0);
+  const observedDisk = running.reduce((n, s) => n + (s.resources?.disk_gib || 0), 0);
   const online = data.nodes.filter(n => n.online && !n.revoked).length; text('metric-nodes', online); text('metric-nodes-label', t('list.online', {n: online}));
   const projectQuota = app.quotas?.project;
   if (projectQuota && (projectQuota.quota || projectQuota.limits || projectQuota.usage)) {
     const usage = projectQuota.usage || {};
-    const activeBoxes = Number.isFinite(usage.active_sandboxes) ? usage.active_sandboxes : running.length;
+    const activeBoxes = Number.isFinite(usage.active_sandboxes) ? Math.max(usage.active_sandboxes, observedBoxes) : observedBoxes;
     const reservedBoxes = Number.isFinite(usage.reserved_sandboxes) && usage.reserved_sandboxes > 0 ? usage.reserved_sandboxes : 0;
     const rawMaxBoxes = effectiveQuotaLimit(projectQuota, 'max_active_sandboxes');
     const maxBoxes = Number.isFinite(rawMaxBoxes) && rawMaxBoxes > 0 ? rawMaxBoxes : null;
-    const activeVcpu = Number.isFinite(usage.active_vcpu) ? usage.active_vcpu : running.reduce((n, s) => n + (s.resources?.vcpu || 0), 0);
+    const activeVcpu = Number.isFinite(usage.active_vcpu) ? Math.max(usage.active_vcpu, observedVcpu) : observedVcpu;
     const reservedVcpu = Number.isFinite(usage.reserved_vcpu) && usage.reserved_vcpu > 0 ? usage.reserved_vcpu : 0;
     const rawMaxVcpu = effectiveQuotaLimit(projectQuota, 'max_active_vcpu');
     const maxVcpu = Number.isFinite(rawMaxVcpu) && rawMaxVcpu > 0 ? rawMaxVcpu : null;
-    const activeMem = Number.isFinite(usage.active_memory_mib) ? usage.active_memory_mib : running.reduce((n, s) => n + (s.resources?.memory_mib || 0), 0);
+    const activeMem = Number.isFinite(usage.active_memory_mib) ? Math.max(usage.active_memory_mib, observedMem) : observedMem;
     const reservedMem = Number.isFinite(usage.reserved_memory_mib) && usage.reserved_memory_mib > 0 ? usage.reserved_memory_mib : 0;
     const rawMaxMem = effectiveQuotaLimit(projectQuota, 'max_active_memory_mib');
     const maxMem = Number.isFinite(rawMaxMem) && rawMaxMem > 0 ? rawMaxMem : null;
-    const diskUsed = quotaDiskUsage(usage);
+    const rawDiskUsed = quotaDiskUsage(usage);
+    const diskUsed = Number.isFinite(rawDiskUsed) ? Math.max(rawDiskUsed, observedDisk) : rawDiskUsed;
     const rawMaxDisk = effectiveQuotaLimit(projectQuota, 'max_disk_gib');
     const maxDisk = Number.isFinite(rawMaxDisk) && rawMaxDisk > 0 ? rawMaxDisk : null;
     text('metric-running', activeBoxes);
@@ -387,9 +402,9 @@ function renderMetrics() {
     $('metric-snapshot-wrap').hidden = !hasSnap;
     if (hasSnap) text('metric-snapshots', live`${usage.snapshots ?? 0} / ${Number.isFinite(rawMaxSnap) && rawMaxSnap > 0 ? rawMaxSnap : t('common.unlimited')}`);
   } else {
-    text('metric-running', running.length);
-    text('metric-cpu', `${running.reduce((n, s) => n + (s.resources?.vcpu || 0), 0)} vCPU`);
-    text('metric-memory', t('metric.allocated', {size: (running.reduce((n, s) => n + (s.resources?.memory_mib || 0), 0) / 1024).toFixed(0)}));
+    text('metric-running', observedBoxes);
+    text('metric-cpu', `${observedVcpu} vCPU`);
+    text('metric-memory', t('metric.allocated', {size: formatGiB(observedMem)}));
     text('metric-limit', live`/ ${quotaLabel(data.limits?.max_vms)}`);
     $('metric-disk-wrap').hidden = true;
     $('metric-snapshot-wrap').hidden = true;
@@ -1007,11 +1022,11 @@ function renderDetail() {
   const terminal = app.terminal;
   if (terminal && !terminal.closed && (terminal.identity !== identity(sandbox) || !ready)) void stopTerminal(t('terminal.stateChanged'));
   $('terminal-toggle').disabled = !canAccess(sandbox, 'use');
-  if (!canAccess(sandbox, 'use')) { disposeTerminal(); setTerminalOpen(false); app.mounts.delete(sandbox.id); app.files.delete(sandbox.id); app.fileRequest++; app.fileSignature = null; $('file-list').replaceChildren(); $('file-breadcrumbs').replaceChildren(); closeFilePreview(); text('files-status', t('files.needUse')); }
+  if (!canAccess(sandbox, 'use')) { disposeTerminal(); setTerminalOpen(false); cancelFileRequest(sandbox.id); app.mounts.delete(sandbox.id); app.files.delete(sandbox.id); app.fileRequest++; app.fileSignature = null; $('file-list').replaceChildren(); $('file-breadcrumbs').replaceChildren(); closeFilePreview(); text('files-status', t('files.needUse')); }
   $('terminal-connect').disabled = !ready || Boolean(app.terminal && !app.terminal.closed); $('terminal-empty-connect').disabled = !ready; $('terminal-connect').hidden = Boolean(app.terminal && !app.terminal.closed); $('terminal-disconnect').hidden = !app.terminal || app.terminal.closed;
   text('terminal-hint', !canAccess(sandbox, 'use') ? t('terminal.needUse') : ready ? t('terminal.hint') : lower(sandbox.observed) === 'stopped' ? t('terminal.hint.stopped') : t('terminal.hint.waiting'));
   $('copy-sandbox-id').disabled = !app.authorized;
-  let files = app.files.get(sandbox.id); if (files && (files.identity !== identity(sandbox) || !ready)) { app.fileRequest++; app.files.delete(sandbox.id); files = null; app.fileSignature = null; $('file-list').replaceChildren(); $('file-breadcrumbs').replaceChildren(); closeFilePreview(); text('files-status', t('files.stateChanged')); }
+  let files = app.files.get(sandbox.id); if (files && (files.identity !== identity(sandbox) || !ready)) { cancelFileRequest(sandbox.id); app.fileRequest++; app.files.delete(sandbox.id); files = null; app.fileSignature = null; $('file-list').replaceChildren(); $('file-breadcrumbs').replaceChildren(); closeFilePreview(); text('files-status', t('files.stateChanged')); }
   renderFileControls(files);
   renderMounts(sandbox); renderDetailOperations(sandbox);
 }
@@ -1056,7 +1071,7 @@ function sideBySide() { return window.matchMedia('(min-width: 1101px)').matches;
 function select(id) {
   if (app.view !== 'sandboxes') changeView('sandboxes');
   const fresh = app.selected !== id || !$('detail-dialog').open;
-  if (app.selected !== id) { closeShares(); void stopTerminal(); disposeTerminal(); app.fileRequest++; app.mountSignature = null; app.detailOperationSignature = null; app.lifecycleSignature = null; app.detailSignature = null; app.fileSignature = null; $('file-search').value = ''; $('file-list').replaceChildren(); $('file-breadcrumbs').replaceChildren(); closeFilePreview(); text('files-status', isReady((app.data?.sandboxes || []).find(box => box.id === id)) ? t('files.start') : t('files.waiting')); }
+  if (app.selected !== id) { closeShares(); void stopTerminal(); disposeTerminal(); cancelFileRequest(app.selected); app.fileRequest++; app.mountSignature = null; app.detailOperationSignature = null; app.lifecycleSignature = null; app.detailSignature = null; app.fileSignature = null; $('file-search').value = ''; $('file-list').replaceChildren(); $('file-breadcrumbs').replaceChildren(); closeFilePreview(); text('files-status', isReady((app.data?.sandboxes || []).find(box => box.id === id)) ? t('files.start') : t('files.waiting')); }
   app.selected = id; if (!$('detail-dialog').open) $('detail-dialog').show();
   if (fresh) setTerminalOpen(sideBySide() && canAccess(current(), 'use'));
   renderSandboxes(); renderDetail(); changeTab('overview'); syncRoute();
@@ -1077,9 +1092,9 @@ function renderWorkspaceErrorPlaceholders(message) {
   for (const id of ['sandbox-rows', 'node-cards']) { const box = el('div', 'empty'); box.append(el('p', 'field-error', message), makeRetry()); $(id).replaceChildren(box); }
   const row = el('tr'); const cell = el('td', 'empty'); cell.colSpan = 5; cell.append(el('p', 'field-error', message), makeRetry()); row.append(cell); $('operation-rows').replaceChildren(row);
 }
-function syncConnectionControls() {
+function syncConnectionControls({skipAdmin = false} = {}) {
   renderWorkspaceSwitcher();
-  renderAdminControls();
+  if (!skipAdmin) renderAdminControls();
   renderTeamControls();
   if (app.view === 'members' || membersState.loaded || membersState.loading || membersState.error) renderMembers();
   renderInvites();
@@ -1141,7 +1156,7 @@ async function refresh({allowReconcile = true, allowMembersLoad = true, reconcil
       $('file-list').replaceChildren(); $('file-breadcrumbs').replaceChildren(); closeFilePreview(); app.selected = null; $('detail-dialog').close();
     }
     renderDetail(); if ($('share-dialog').open) renderShareControls();
-    syncConnectionControls();
+    syncConnectionControls({skipAdmin: true});
     $('connection').replaceChildren(icon('s-running'), el('span', '', t('connection.ok', {time: clock(new Date())})));
     $('connection').classList.remove('stale');
     text('refresh-note', t('list.refreshNote'));
@@ -1201,11 +1216,111 @@ function changeView(view) {
 }
 function changeTab(tab, {load = true} = {}) { app.tab = tab; document.querySelectorAll('[data-tab]').forEach(button => { const active = button.dataset.tab === tab; button.setAttribute('aria-selected', String(active)); button.tabIndex = active ? 0 : -1; $('panel-' + button.dataset.tab).hidden = !active; }); if (load && tab === 'files' && current() && isReady(current())) { const files = app.files.get(app.selected); if (files?.identity === identity(current())) renderFiles(files); else void browse('/workspace'); } if (tab === 'storage' && current() && app.mounts.get(app.selected)?.identity !== identity(current()) && isReady(current())) void checkMounts(); syncRoute(); }
 
+const LIST_WIDTH_DEFAULT = 344, LIST_WIDTH_MIN = 220, LIST_WIDTH_MAX = 460, LIST_COLLAPSE_THRESHOLD = 140;
+function listWidthMax() {
+  const bounds = $('main-content')?.getBoundingClientRect?.();
+  if (bounds && bounds.width > LIST_WIDTH_MIN * 2) return Math.min(LIST_WIDTH_MAX, Math.max(LIST_WIDTH_MIN, Math.floor(bounds.width * 0.45)));
+  return LIST_WIDTH_MAX;
+}
+function clampListWidth(value) {
+  const width = Number(value);
+  return Number.isFinite(width) ? Math.min(listWidthMax(), Math.max(LIST_WIDTH_MIN, Math.round(width))) : LIST_WIDTH_DEFAULT;
+}
+function scheduleFitTerminal(terminal = app.terminal) {
+  if (!terminal || terminal.closed || !app.terminalOpen) return;
+  if (typeof requestAnimationFrame !== 'function') { fitTerminal(terminal); return; }
+  if (app.fitFrame) return;
+  app.fitFrame = requestAnimationFrame(() => { app.fitFrame = 0; fitTerminal(app.terminal); });
+}
+function setListWidth(value, persist = false) {
+  app.listWidth = clampListWidth(value);
+  $('main-content').style.setProperty('--list-width', `${app.listWidth}px`);
+  const resizer = $('list-resizer');
+  if (resizer) {
+    resizer.setAttribute('aria-valuemin', String(LIST_WIDTH_MIN));
+    resizer.setAttribute('aria-valuemax', String(listWidthMax()));
+    resizer.setAttribute('aria-valuenow', String(app.listWidth));
+    attr(resizer, 'aria-valuetext', t('list.width', {width: app.listWidth}));
+  }
+  if (persist) { try { localStorage.setItem('hbx.listWidth', String(app.listWidth)); } catch { /* Layout still works when local storage is unavailable. */ } }
+  scheduleFitTerminal();
+  return app.listWidth;
+}
+function setListCollapsed(collapsed, {persist = false, focus = false} = {}) {
+  app.listCollapsed = Boolean(collapsed);
+  $('main-content').classList.toggle('list-collapsed', app.listCollapsed);
+  const label = app.listCollapsed ? t('list.expand') : t('list.collapse');
+  for (const id of ['list-toggle', 'computer-list-toggle']) {
+    const button = $(id);
+    if (!button) continue;
+    button.setAttribute('aria-expanded', String(!app.listCollapsed));
+    attr(button, 'aria-label', label);
+    attr(button, 'title', label);
+  }
+  if (persist) { try { localStorage.setItem('hbx.listCollapsed', app.listCollapsed ? '1' : '0'); } catch { /* Optional preference. */ } }
+  scheduleFitTerminal();
+  if (focus) {
+    const active = app.view === 'nodes' ? $('computer-list-toggle') : $('list-toggle');
+    active?.focus?.({preventScroll: true});
+  }
+  return app.listCollapsed;
+}
+function toggleListCollapsed(options = {}) {
+  return setListCollapsed(!app.listCollapsed, {persist: true, ...options});
+}
+function resizeListByKey(event) {
+  if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggleListCollapsed({focus: true}); return; }
+  let value;
+  if (event.key === 'ArrowLeft') value = app.listWidth - (event.shiftKey ? 40 : 16);
+  if (event.key === 'ArrowRight') value = app.listWidth + (event.shiftKey ? 40 : 16);
+  if (event.key === 'Home') value = LIST_WIDTH_MIN;
+  if (event.key === 'End') value = listWidthMax();
+  if (value !== undefined) { event.preventDefault(); setListWidth(value, true); }
+}
+function initListLayout() {
+  let storedWidth = null, storedCollapsed = null;
+  try { storedWidth = localStorage.getItem('hbx.listWidth'); storedCollapsed = localStorage.getItem('hbx.listCollapsed'); } catch { /* Optional preference. */ }
+  setListWidth(storedWidth === null || storedWidth === undefined || storedWidth === '' ? LIST_WIDTH_DEFAULT : storedWidth);
+  setListCollapsed(storedCollapsed === '1');
+  for (const id of ['list-toggle', 'computer-list-toggle']) $(id)?.addEventListener('click', () => toggleListCollapsed());
+  const resizer = $('list-resizer');
+  if (!resizer) return;
+  let dragging = null, snapCollapse = false;
+  resizer.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || app.listCollapsed) return;
+    event.preventDefault();
+    dragging = event.pointerId; snapCollapse = false;
+    resizer.setPointerCapture?.(event.pointerId);
+    $('main-content').classList.add('is-resizing-list');
+  });
+  resizer.addEventListener('pointermove', event => {
+    if (dragging !== event.pointerId) return;
+    const bounds = $('main-content').getBoundingClientRect();
+    if (bounds.width <= 0) return;
+    const raw = event.clientX - bounds.left;
+    snapCollapse = raw < LIST_COLLAPSE_THRESHOLD;
+    $('main-content').classList.toggle('is-collapsing-list', snapCollapse);
+    if (!snapCollapse) setListWidth(raw);
+  });
+  const finish = event => {
+    if (dragging !== event.pointerId) return;
+    dragging = null;
+    $('main-content').classList.remove('is-resizing-list', 'is-collapsing-list');
+    if (snapCollapse) { snapCollapse = false; setListCollapsed(true, {persist: true}); }
+    else setListWidth(app.listWidth, true);
+  };
+  resizer.addEventListener('pointerup', finish);
+  resizer.addEventListener('pointercancel', finish);
+  resizer.addEventListener('lostpointercapture', finish);
+  resizer.addEventListener('dblclick', () => setListWidth(LIST_WIDTH_DEFAULT, true));
+  resizer.addEventListener('keydown', resizeListByKey);
+}
+
 function clampTerminalRatio(value) { const ratio = Number(value); return Number.isFinite(ratio) ? Math.min(65, Math.max(30, ratio)) : 45; }
 function setTerminalRatio(value, persist = false) {
   app.terminalRatio = clampTerminalRatio(value); $('workspace-split').style.setProperty('--terminal-width', `${app.terminalRatio}%`); $('workspace-resizer').setAttribute('aria-valuenow', String(Math.round(app.terminalRatio))); attr($('workspace-resizer'), 'aria-valuetext', t('terminal.width', {percent: Math.round(app.terminalRatio)}));
   if (persist) { try { localStorage.setItem('hybrid-terminal-width', String(app.terminalRatio)); } catch { /* Layout still works when local storage is unavailable. */ } }
-  fitTerminal(); return app.terminalRatio;
+  scheduleFitTerminal(); return app.terminalRatio;
 }
 function fitTerminal(terminal = app.terminal) {
   if (!terminal || terminal.closed || !app.terminalOpen) return false;
@@ -1229,7 +1344,7 @@ function initTerminalLayout() {
   resizer.addEventListener('pointermove', event => { if (dragging !== event.pointerId) return; const bounds = $('workspace-split').getBoundingClientRect(); if (bounds.width > 0) setTerminalRatio((event.clientX - bounds.left) / bounds.width * 100); });
   const finish = event => { if (dragging !== event.pointerId) return; dragging = null; $('workspace-split').classList.remove('is-resizing'); setTerminalRatio(app.terminalRatio, true); };
   resizer.addEventListener('pointerup', finish); resizer.addEventListener('pointercancel', finish); resizer.addEventListener('lostpointercapture', finish); resizer.addEventListener('dblclick', () => setTerminalRatio(45, true)); resizer.addEventListener('keydown', resizeTerminalByKey);
-  window.addEventListener('resize', () => fitTerminal());
+  window.addEventListener('resize', () => { if (!app.listCollapsed) setListWidth(app.listWidth); scheduleFitTerminal(); });
 }
 
 // The terminal is mounted once per detail workspace, never during state polling.
@@ -1245,7 +1360,7 @@ function terminalTheme() { return terminalThemes[document.documentElement?.datas
 function setupTerminal() {
   if (typeof Terminal !== 'function' || !window.FitAddon) throw problem('terminal.notLoaded');
   $('terminal-empty').hidden = true; $('terminal-host').hidden = false;
-  const term = new Terminal({cursorBlink: !window.matchMedia('(prefers-reduced-motion: reduce)').matches, fontSize: 13, fontFamily: 'ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace', scrollback: 3000, theme: terminalTheme(), allowProposedApi: false, screenReaderMode: true});
+  const term = new Terminal({cursorBlink: !window.matchMedia('(prefers-reduced-motion: reduce)').matches, fontSize: 13, fontFamily: 'ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace', scrollback: 3000, theme: terminalTheme(), allowProposedApi: false, screenReaderMode: false});
   work.terminalKeys(term);
   const fit = new FitAddon.FitAddon(); term.loadAddon(fit); term.open($('terminal-host')); term.options.disableStdin = true;
   if (term.textarea) attr(term.textarea, 'aria-label', t('terminal.input'));
@@ -1253,7 +1368,7 @@ function setupTerminal() {
   term.onData(data => sendInput(terminal, new TextEncoder().encode(data)));
   term.onBinary(data => sendInput(terminal, Uint8Array.from(data, char => char.charCodeAt(0))));
   term.onResize(({cols, rows}) => { if ((!terminal.id && terminal.transport !== 'websocket') || terminal.closed || !terminal.ready) return; clearTimeout(terminal.resizeTimer); terminal.resizeTimer = setTimeout(() => { queueTerminal(terminal, 'resize', {cols: Math.min(500, Math.max(20, cols)), rows: Math.min(200, Math.max(5, rows))}); }, 100); });
-  terminal.observer = new ResizeObserver(() => fitTerminal(terminal)); terminal.observer.observe($('terminal-host')); app.terminal = terminal; fitTerminal(terminal); term.resize(Math.min(500, Math.max(20, term.cols)), Math.min(200, Math.max(5, term.rows))); return terminal;
+  terminal.observer = new ResizeObserver(() => scheduleFitTerminal(terminal)); terminal.observer.observe($('terminal-host')); app.terminal = terminal; fitTerminal(terminal); term.resize(Math.min(500, Math.max(20, term.cols)), Math.min(200, Math.max(5, term.rows))); return terminal;
 }
 function disposeTerminal() { const terminal = app.terminal; if (!terminal) return; terminal.closed = true; terminal.abort.abort(); clearTimeout(terminal.pollTimer); clearTimeout(terminal.resizeTimer); closeTerminalSocket(terminal); terminal.observer?.disconnect(); terminal.term.dispose(); app.terminal = null; $('terminal-host').replaceChildren(); $('terminal-host').hidden = true; $('terminal-empty').hidden = false; text('terminal-status', t('terminal.off')); }
 async function connectTerminal() {
@@ -1359,10 +1474,33 @@ async function stopTerminal(message = t('terminal.disconnected.help'), terminal 
   if (terminal.transport === 'websocket') { closeTerminalSocket(terminal); return; }
   if (terminal.id) { try { await api(`/api/terminals/${encodeURIComponent(terminal.id)}/close`, {}, {keepalive: true}); } catch { if (app.terminal === terminal) text('terminal-message', live`${message} ${t('terminal.closeUnconfirmed')}`); } }
 }
+const FILE_REQUEST_TIMEOUT_MS = 18000;
+function cancelFileRequest(sandboxId) {
+  if (!sandboxId) {
+    for (const id of [...app.fileAbort.keys()]) cancelFileRequest(id);
+    return;
+  }
+  const active = app.fileAbort.get(sandboxId);
+  if (active) {
+    clearTimeout(active.timer);
+    app.fileAbort.delete(sandboxId);
+    try { active.controller?.abort(); } catch { /* ignore */ }
+  }
+  app.busy.delete(`files:${sandboxId}`);
+  app.fileBusy.delete(sandboxId);
+  if (app.selected === sandboxId) $('file-list').setAttribute('aria-busy', 'false');
+}
 async function browse(path, action = 'list') {
-  const sandbox = current(); if (!sandbox || !isReady(sandbox) || !app.authorized || app.busy.has(`files:${sandbox.id}`)) return; const request = ++app.fileRequest; const targetIdentity = identity(sandbox); app.busy.add(`files:${sandbox.id}`); app.fileBusy.set(sandbox.id, request); text('files-status', t('common.loading')); $('files-status').className = 'file-status'; $('file-list').setAttribute('aria-busy', 'true'); renderDetail();
+  const sandbox = current(); if (!sandbox || !isReady(sandbox) || !app.authorized || app.busy.has(`files:${sandbox.id}`)) return;
+  const request = ++app.fileRequest; const targetIdentity = identity(sandbox);
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  let timedOut = false;
+  const timer = controller ? setTimeout(() => { timedOut = true; try { controller.abort(); } catch { /* ignore */ } }, FILE_REQUEST_TIMEOUT_MS) : null;
+  timer?.unref?.();
+  if (controller) app.fileAbort.set(sandbox.id, {request, controller, timer});
+  app.busy.add(`files:${sandbox.id}`); app.fileBusy.set(sandbox.id, request); text('files-status', t('common.loading')); $('files-status').className = 'file-status'; $('file-list').setAttribute('aria-busy', 'true'); renderDetail();
   try {
-    const result = await api(`/api/sandboxes/${encodeURIComponent(sandbox.id)}/files`, {path, action});
+    const result = await api(`/api/sandboxes/${encodeURIComponent(sandbox.id)}/files`, {path, action}, controller ? {signal: controller.signal} : undefined);
     if (request !== app.fileRequest || app.selected !== sandbox.id || identity(current()) !== targetIdentity || !isReady(current())) return;
     if (action === 'read') {
       app.fileSelection = {sandbox: sandbox.id, identity: targetIdentity, path: result.path || path}; $('file-preview').hidden = false; $('file-workspace').classList.add('has-preview'); text('preview-name', (result.path || path).split('/').pop()); $('preview-name').title = result.path || path; text('preview-meta', live`${bytes(result.size)}${result.truncated ? t('files.cut') : ''}${result.binary ? '' : t('files.previewOnly')}`); text('preview-text', result.binary ? t('files.binary') : result.text || ''); text('files-status', ''); updateFileSelection(); ($('preview-back').getClientRects().length ? $('preview-back') : $('preview-close')).focus();
@@ -1371,8 +1509,22 @@ async function browse(path, action = 'list') {
       if (changedDirectory) { $('file-search').value = ''; closeFilePreview(); }
       app.files.set(sandbox.id, {...result, identity: targetIdentity}); renderFiles(app.files.get(sandbox.id)); text('files-status', '');
     }
-  } catch (error) { if (request === app.fileRequest) { text('files-status', errorText(error)); $('files-status').className = 'file-status field-error'; } }
-  finally { if (app.fileBusy.get(sandbox.id) === request) { app.busy.delete(`files:${sandbox.id}`); app.fileBusy.delete(sandbox.id); if (app.selected === sandbox.id) $('file-list').setAttribute('aria-busy', 'false'); } if (app.selected === sandbox.id) renderDetail(); }
+  } catch (error) {
+    if (error?.aborted && !timedOut) return;
+    if (request === app.fileRequest) {
+      const message = timedOut ? t('files.timeout') : errorText(error);
+      text('files-status', message); $('files-status').className = 'file-status field-error';
+      if (action === 'list' && !app.files.get(sandbox.id) && app.selected === sandbox.id) {
+        $('file-list').replaceChildren(emptyState(message, '', t('common.retry'), () => { void browse(path, action); }));
+      }
+    }
+  }
+  finally {
+    clearTimeout(timer);
+    if (app.fileAbort.get(sandbox.id)?.request === request) app.fileAbort.delete(sandbox.id);
+    if (app.fileBusy.get(sandbox.id) === request) { app.busy.delete(`files:${sandbox.id}`); app.fileBusy.delete(sandbox.id); if (app.selected === sandbox.id) $('file-list').setAttribute('aria-busy', 'false'); }
+    if (app.selected === sandbox.id) renderDetail();
+  }
 }
 function parentDirectory(record) {
   if (!record?.path || !record.root || record.path === record.root || !record.path.startsWith(record.root + '/')) return null;
@@ -1468,7 +1620,7 @@ $('computer-dialog').addEventListener('close', () => {
   if (leftWithoutFocus($('computer-dialog'))) [...document.querySelectorAll('#node-cards [data-computer]')].find(button => button.dataset.computer === id)?.focus({preventScroll: true});
 });
 $('detail-dialog').addEventListener('close', () => {
-  closeShares(); void stopTerminal(); app.fileRequest++; syncRoute(); renderSandboxes();
+  closeShares(); void stopTerminal(); cancelFileRequest(app.selected); app.fileRequest++; syncRoute(); renderSandboxes();
   const row = leftWithoutFocus($('detail-dialog')) && [...document.querySelectorAll('#sandbox-rows [data-open]')].find(button => button.dataset.open === app.selected); if (row) row.focus({preventScroll: true});
 });
 $('terminal-toggle').addEventListener('click', () => setTerminalOpen(!app.terminalOpen, {focus: true})); $('terminal-collapse').addEventListener('click', () => setTerminalOpen(false, {focus: true})); $('terminal-empty-connect').addEventListener('click', connectTerminal);
@@ -1711,7 +1863,8 @@ function resetWorkspaceScopedState() {
   app.authEpoch++; app.refreshSeq++; app.limitsRequest++; app.fileRequest++; app.telemetryRequest++;
   app.loading = false; app.connected = false; app.lastUpdated = null;
   app.data = null; app.selected = null; app.fileSelection = null; app.fileSignature = null;
-  app.files.clear(); app.fileBusy.clear(); app.mounts.clear(); app.busy.clear();
+  cancelFileRequest(); app.files.clear(); app.fileBusy.clear(); app.mounts.clear(); app.busy.clear();
+  app.cpQuotasSignature = app.membersTelemetrySignature = app.invitesSignature = null;
   app.quotas = null; app.metering = null; app.quotasStatus = 'idle'; app.meteringStatus = 'idle'; app.quotasError = ''; app.meteringError = '';
   app.quotasStale = false; app.meteringStale = false; app.quotasUpdatedAt = null; app.meteringUpdatedAt = null;
   app.quotasUnsupported = false; app.meteringUnsupported = false;
@@ -2116,7 +2269,11 @@ function renderInvites() {
     text('invite-created-url', '');
     text('invite-created-meta', '');
   }
-  work.keepFocus($('invite-rows'), () => drawInvites($('invite-rows')));
+  const invitesSig = JSON.stringify([invitesState.unsupported, invitesState.loaded, Boolean(invitesState.error), invitesState.items, [...invitesState.busy], app.connected, isProjectBlocked(), membersState.items.length]);
+  if (app.invitesSignature !== invitesSig) {
+    app.invitesSignature = invitesSig;
+    work.keepFocus($('invite-rows'), () => drawInvites($('invite-rows')));
+  }
 }
 function drawInvites(rows) {
   rows.replaceChildren();
@@ -2689,14 +2846,19 @@ function validMeteringPayload(data) {
   if (data.balances && typeof data.balances === 'object' && !Array.isArray(data.balances) && Object.values(data.balances).some(v => Number.isFinite(v) || (v && typeof v === 'object' && Number.isFinite(v.remaining ?? v.balance ?? v.used)))) return true;
   return false;
 }
-function extractQuotaRows(section) {
+function extractQuotaRows(section, floor = null) {
   if (!section || typeof section !== 'object') return [];
   const usage = section.usage || {};
+  const floored = (value, key) => {
+    const f = floor && Number.isFinite(floor[key]) ? floor[key] : null;
+    if (Number.isFinite(value)) return f !== null ? Math.max(value, f) : value;
+    return f !== null ? f : value;
+  };
   const specs = [
-    {label: t('quota.sandboxes'), active: usage.active_sandboxes, reserved: usage.reserved_sandboxes, max: effectiveQuotaLimit(section, 'max_active_sandboxes'), format: v => t('quota.machines', {n: Number(formatNumber(v, 0))})},
-    {label: 'vCPU', active: usage.active_vcpu, reserved: usage.reserved_vcpu, max: effectiveQuotaLimit(section, 'max_active_vcpu'), format: v => `${formatNumber(v, 1)} vCPU`},
-    {label: t('detail.memory'), active: usage.active_memory_mib, reserved: usage.reserved_memory_mib, max: effectiveQuotaLimit(section, 'max_active_memory_mib'), format: v => `${formatGiB(v)} GiB`},
-    {label: t('quota.disk'), active: quotaDiskUsage(usage), reserved: 0, max: effectiveQuotaLimit(section, 'max_disk_gib'), format: v => `${formatNumber(v, 1)} GiB`},
+    {label: t('quota.sandboxes'), active: floored(usage.active_sandboxes, 'active_sandboxes'), reserved: usage.reserved_sandboxes, max: effectiveQuotaLimit(section, 'max_active_sandboxes'), format: v => t('quota.machines', {n: Number(formatNumber(v, 0))})},
+    {label: 'vCPU', active: floored(usage.active_vcpu, 'active_vcpu'), reserved: usage.reserved_vcpu, max: effectiveQuotaLimit(section, 'max_active_vcpu'), format: v => `${formatNumber(v, 1)} vCPU`},
+    {label: t('detail.memory'), active: floored(usage.active_memory_mib, 'active_memory_mib'), reserved: usage.reserved_memory_mib, max: effectiveQuotaLimit(section, 'max_active_memory_mib'), format: v => `${formatGiB(v)} GiB`},
+    {label: t('quota.disk'), active: floored(quotaDiskUsage(usage), 'committed_disk_gib'), reserved: 0, max: effectiveQuotaLimit(section, 'max_disk_gib'), format: v => `${formatNumber(v, 1)} GiB`},
     {label: t('quota.snapshots'), active: usage.snapshots, reserved: 0, max: effectiveQuotaLimit(section, 'max_snapshots'), format: v => t('quota.items', {n: Number(formatNumber(v, 0))})},
     {label: t('quota.snapshotSize'), active: usage.snapshot_mib, reserved: 0, max: effectiveQuotaLimit(section, 'max_snapshot_mib'), format: v => v >= 1024 ? `${formatGiB(v)} GiB` : `${formatNumber(v, 0)} MiB`},
   ];
@@ -2903,8 +3065,12 @@ function renderControlPlaneQuotas() {
   const hasAny = app.quotasStatus === 'loaded' || app.meteringStatus === 'loaded' || app.quotasStatus === 'error' || app.meteringStatus === 'error';
   $('limits-control-plane').hidden = !hasAny;
   $('limits-bridge-heading').hidden = !hasAny;
-  if (!hasAny) return;
-  const rows = extractQuotaRows(app.quotas?.project);
+  if (!hasAny) { app.cpQuotasSignature = null; return; }
+  const floor = observedProjectQuotaFloor();
+  const sig = JSON.stringify([app.quotas, app.metering, app.quotasStatus, app.meteringStatus, String(app.quotasError), String(app.meteringError), app.quotasStale, app.meteringStale, app.quotasUpdatedAt?.getTime?.() || 0, app.meteringUpdatedAt?.getTime?.() || 0, floor]);
+  if (app.cpQuotasSignature === sig) return;
+  app.cpQuotasSignature = sig;
+  const rows = extractQuotaRows(app.quotas?.project, floor);
   renderQuotaMeterGrid($('limits-cp-grid'), rows, app.quotasStatus, app.quotasError, {stale: app.quotasStale, updatedAt: app.quotasUpdatedAt});
   renderUserQuotaSummary($('limits-cp-user'), app.quotas?.user);
   const meteringBox = $('limits-cp-metering');
@@ -2923,8 +3089,12 @@ function renderControlPlaneQuotas() {
 function renderMembersTelemetry() {
   const show = supportsWorkspaces() && (app.quotasStatus === 'loaded' || app.meteringStatus === 'loaded' || app.quotasStatus === 'error' || app.meteringStatus === 'error');
   $('members-telemetry-section').hidden = !show;
-  if (!show) return;
-  const rows = extractQuotaRows(app.quotas?.project);
+  if (!show) { app.membersTelemetrySignature = null; return; }
+  const floor = observedProjectQuotaFloor();
+  const sig = JSON.stringify([app.quotas, app.metering, app.quotasStatus, app.meteringStatus, String(app.quotasError), String(app.meteringError), app.quotasStale, app.meteringStale, app.quotasUpdatedAt?.getTime?.() || 0, app.meteringUpdatedAt?.getTime?.() || 0, floor]);
+  if (app.membersTelemetrySignature === sig) return;
+  app.membersTelemetrySignature = sig;
+  const rows = extractQuotaRows(app.quotas?.project, floor);
   renderQuotaMeterGrid($('members-quotas-body'), rows, app.quotasStatus, app.quotasError, {stale: app.quotasStale, updatedAt: app.quotasUpdatedAt});
   renderUserQuotaSummary($('members-user-quotas'), app.quotas?.user);
   const summary = app.meteringStatus === 'loaded' ? extractMeteringSummary(app.metering) : null;
@@ -3067,7 +3237,8 @@ function clearPrivateState() {
   app.workspaces = []; app.hasWorkspacesFeature = false; app.canCreateTeam = false; app.workspaceSwitching = false; app.workspaceTransitioning = false; app.workspaceTransitionSeq++; app.reconcilingSession = false; app.syncingIdentity = false; app.selfMutationInFlight = 0; app.identitySyncRequiredVersion++; clearIdentityPendingSync(); app.teamSubmitting = false;
   app.quotas = null; app.metering = null; app.quotasStatus = 'idle'; app.meteringStatus = 'idle'; app.quotasError = ''; app.meteringError = ''; app.quotasStale = false; app.meteringStale = false; app.quotasUpdatedAt = null; app.meteringUpdatedAt = null;
   app.telemetryEnabled = false; app.quotasUnsupported = false; app.meteringUnsupported = false; app.telemetryInFlight = {quotas: null, metering: null};
-  app.data = null; app.selected = null; app.fileSelection = null; app.fileSignature = null; app.fileRequest++; app.files.clear(); app.fileBusy.clear(); app.mounts.clear(); app.busy.clear();
+  app.data = null; app.selected = null; app.fileSelection = null; app.fileSignature = null; app.fileRequest++; cancelFileRequest(); app.files.clear(); app.fileBusy.clear(); app.mounts.clear(); app.busy.clear();
+  app.cpQuotasSignature = app.membersTelemetrySignature = app.invitesSignature = null;
   const terminal = app.terminal; app.terminal = null;
   if (terminal) { terminal.closed = true; terminal.ready = false; terminal.abort.abort(); clearTimeout(terminal.pollTimer); clearTimeout(terminal.resizeTimer); closeTerminalSocket(terminal); terminal.observer?.disconnect(); terminal.term.dispose?.(); }
   nodePair.request++; clearTimeout(nodePair.timer); nodePair.timer = null; nodePair.session = null; nodePair.busy = nodePair.polling = false; nodePair.claimsSignature = ''; nodePair.selected = null; nodePair.probeAttempt = null; nodePair.probeError = ''; nodePair.missingSession = false; nodePair.platform = 'darwin/arm64'; nodePair.supportedTargets = ['darwin/arm64']; nodePair.bootstrapUnavailable = false; nodePair.sessionUnavailable = false;
@@ -3181,7 +3352,7 @@ $('theme-toggle').addEventListener('click', () => window.hbxPrefs.setTheme(windo
 document.querySelectorAll('.rail-item').forEach(item => { item.addEventListener('click', () => item.classList.add('pressed')); item.addEventListener('pointerleave', () => item.classList.remove('pressed')); });
 for (const name of ['hbx:lang', 'hbx:theme']) document.addEventListener?.(name, renderPreferences);
 async function boot() {
-  initTerminalLayout(); renderPreferences();
+  initListLayout(); initTerminalLayout(); renderPreferences();
   try { app.grouping = localStorage.getItem('hbx.grouping') === 'computer' ? 'computer' : 'status'; } catch { /* Optional preference. */ }
   $('sandbox-grouping').value = app.grouping;
   try {
@@ -3203,6 +3374,7 @@ async function boot() {
     }
   }
   catch (error) { showError(errorText(error)); text('connection', t('connection.none')); $('connection').classList.add('stale'); if (error.network && !app.authorized) $('sandbox-rows').replaceChildren(emptyState(t('connection.none'), t('connection.never'), t('common.retry'), () => location.reload())); await discoverLogin(); }
-  setInterval(refresh, 3000);
+  setInterval(() => { if (document.visibilityState !== 'hidden') void refresh(); }, 3000);
+  document.addEventListener?.('visibilitychange', () => { if (document.visibilityState === 'visible' && app.authorized) void refresh(); });
 }
 boot();

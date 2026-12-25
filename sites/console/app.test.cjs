@@ -45,7 +45,7 @@ function load(overrides = {}) {
   vm.runInContext(fs.readFileSync(__dirname + '/i18n.js', 'utf8'), context);
   vm.runInContext(fs.readFileSync(__dirname + '/work.js', 'utf8'), context);
   vm.runInContext(source + '\nglobalThis.testing={openCreate,openNodePair,retryNodePair,nodePair,nodePairCommand,activeNodePairCommand,parseSupportedTargets,selectNodePlatform,sessionPlatformLabel,nodeDisplayState,nodeOnline,nodeRuntimeReady,nodeAccessReady,usableNode,setNodePairSession,renderNodePair,renderNodePending,approveNodePair,cancelNodePair,closeNodePair,pollNodePair,app,sendInput,connectTerminal,disposeTerminal,stopTerminal,encodeBytes,decodeBytes,bytes,canWrite,isOwner,canManageLimits,quotaLabel,renderMetrics,renderAdminControls,openLimits,saveLimits,showSSO,safeAvatarURL,formatIdentityName,discoverLogin,clearPrivateState,renderSandboxes,filteredSandboxes,routeFromSearch,loginLocation,redirectToLogin,refresh,clampTerminalRatio,setTerminalRatio,setTerminalOpen,fitTerminal,resizeTerminalByKey,closeFilePreview,filteredFileEntries,parentDirectory,renderFiles,renderDetail,browse,changeTab,node:document.getElementById,setAPI:fn=>{api=fn;}};', context);
-  vm.runInContext('Object.assign(testing, {renderNodes:(...args)=>renderNodes(...args),renderOperations:(...args)=>renderOperations(...args),checkMounts:(...args)=>checkMounts(...args),openShares:(...args)=>openShares(...args),closeShares:(...args)=>closeShares(...args),saveShare:(...args)=>saveShare(...args),revokeShare:(...args)=>revokeShare(...args),canAccess:(...args)=>canAccess(...args),lifecycle:(...args)=>lifecycle(...args),applySession:(...args)=>applySession(...args),switchWorkspace:(...args)=>switchWorkspace(...args),setWorkspaceMenuOpen:(...args)=>setWorkspaceMenuOpen(...args),openTeamDialog:(...args)=>openTeamDialog(...args),submitTeamCreate:(...args)=>submitTeamCreate(...args),slugifyWorkspaceName:(...args)=>slugifyWorkspaceName(...args),validWorkspaceSlug:(...args)=>validWorkspaceSlug(...args),changeView:(...args)=>changeView(...args),loadMembersView:(...args)=>loadMembersView(...args),loadMembersList:(...args)=>loadMembersList(...args),loadInvitesList:(...args)=>loadInvitesList(...args),updateMemberRole:(...args)=>updateMemberRole(...args),removeMember:(...args)=>removeMember(...args),createInvite:(...args)=>createInvite(...args),revokeInvite:(...args)=>revokeInvite(...args),clearLatestInvite:(...args)=>clearLatestInvite(...args),inviteFromSearch:(...args)=>inviteFromSearch(...args),hasInviteSearchParam:(...args)=>hasInviteSearchParam(...args),openInviteAccept:(...args)=>openInviteAccept(...args),acceptInvite:(...args)=>acceptInvite(...args),dismissInviteAccept:(...args)=>dismissInviteAccept(...args),refreshWorkspaceTelemetry:(...args)=>refreshWorkspaceTelemetry(...args),extractQuotaRows:(...args)=>extractQuotaRows(...args),extractMeteringSummary:(...args)=>extractMeteringSummary(...args),reconcileSessionFromServer:(...args)=>reconcileSessionFromServer(...args),isProjectScopedAPI:(...args)=>isProjectScopedAPI(...args),api:(...args)=>api(...args),membersState,invitesState,pendingInvite});', context);
+  vm.runInContext('Object.assign(testing, {renderNodes:(...args)=>renderNodes(...args),renderOperations:(...args)=>renderOperations(...args),checkMounts:(...args)=>checkMounts(...args),openShares:(...args)=>openShares(...args),closeShares:(...args)=>closeShares(...args),saveShare:(...args)=>saveShare(...args),revokeShare:(...args)=>revokeShare(...args),canAccess:(...args)=>canAccess(...args),lifecycle:(...args)=>lifecycle(...args),applySession:(...args)=>applySession(...args),switchWorkspace:(...args)=>switchWorkspace(...args),setWorkspaceMenuOpen:(...args)=>setWorkspaceMenuOpen(...args),openTeamDialog:(...args)=>openTeamDialog(...args),submitTeamCreate:(...args)=>submitTeamCreate(...args),slugifyWorkspaceName:(...args)=>slugifyWorkspaceName(...args),validWorkspaceSlug:(...args)=>validWorkspaceSlug(...args),changeView:(...args)=>changeView(...args),loadMembersView:(...args)=>loadMembersView(...args),loadMembersList:(...args)=>loadMembersList(...args),loadInvitesList:(...args)=>loadInvitesList(...args),updateMemberRole:(...args)=>updateMemberRole(...args),removeMember:(...args)=>removeMember(...args),createInvite:(...args)=>createInvite(...args),revokeInvite:(...args)=>revokeInvite(...args),clearLatestInvite:(...args)=>clearLatestInvite(...args),inviteFromSearch:(...args)=>inviteFromSearch(...args),hasInviteSearchParam:(...args)=>hasInviteSearchParam(...args),openInviteAccept:(...args)=>openInviteAccept(...args),acceptInvite:(...args)=>acceptInvite(...args),dismissInviteAccept:(...args)=>dismissInviteAccept(...args),refreshWorkspaceTelemetry:(...args)=>refreshWorkspaceTelemetry(...args),extractQuotaRows:(...args)=>extractQuotaRows(...args),extractMeteringSummary:(...args)=>extractMeteringSummary(...args),reconcileSessionFromServer:(...args)=>reconcileSessionFromServer(...args),isProjectScopedAPI:(...args)=>isProjectScopedAPI(...args),api:(...args)=>api(...args),clampListWidth:(...args)=>clampListWidth(...args),setListWidth:(...args)=>setListWidth(...args),setListCollapsed:(...args)=>setListCollapsed(...args),toggleListCollapsed:(...args)=>toggleListCollapsed(...args),resizeListByKey:(...args)=>resizeListByKey(...args),initListLayout:(...args)=>initListLayout(...args),cancelFileRequest:(...args)=>cancelFileRequest(...args),observedProjectQuotaFloor:(...args)=>observedProjectQuotaFloor(...args),renderControlPlaneQuotas:(...args)=>renderControlPlaneQuotas(...args),renderMembersTelemetry:(...args)=>renderMembersTelemetry(...args),select:(...args)=>select(...args),membersState,invitesState,pendingInvite});', context);
   return Object.assign(context.testing, {document, stored});
 }
 function terminal() { return {id: 'test-session', closed: false, ready: true, pendingBytes: 0, sending: Promise.resolve(), abort: new AbortController(), term: {options: {}}, observer: {disconnect() {}}}; }
@@ -3045,4 +3045,125 @@ test('new instances describe optional FUSE storage and invite placeholders align
   assert.ok(!html.includes('默认不挂载 JuiceFS'));
   const css = fs.readFileSync(__dirname + '/styles.css', 'utf8');
   assert.match(css, /\.invites-table td\.empty\[colspan\]\s*\{[^}]*text-align:\s*left/);
+});
+
+test('list divider resizes within bounds, collapses via button or drag snap, persists and refits terminal', () => {
+  const ui = load();
+  let fits = 0;
+  ui.app.terminalOpen = true;
+  ui.app.terminal = {closed: false, fit: {fit() { fits++; }}};
+  ui.initListLayout();
+  assert.equal(ui.app.listWidth, 344);
+  assert.equal(ui.node('main-content').style.getPropertyValue('--list-width'), '344px');
+  assert.equal(ui.node('list-resizer').getAttribute('aria-valuenow'), '344');
+  assert.equal(ui.app.listCollapsed, false);
+
+  // Width clamping and persistence
+  assert.equal(ui.setListWidth(100, true), 220);
+  assert.equal(ui.stored.get('hbx.listWidth'), '220');
+  assert.equal(ui.setListWidth(900, true), 460);
+  assert.equal(ui.stored.get('hbx.listWidth'), '460');
+  assert.ok(fits >= 2);
+
+  // Keyboard resize + Enter toggle
+  const key = (k, extra = {}) => { const e = {key: k, shiftKey: false, preventDefault() { this.prevented = true; }, ...extra}; ui.resizeListByKey(e); return e; };
+  assert.equal(key('Home').prevented, true);
+  assert.equal(ui.app.listWidth, 220);
+  assert.equal(key('ArrowRight', {shiftKey: true}).prevented, true);
+  assert.equal(ui.app.listWidth, 260);
+  assert.equal(key('Enter').prevented, true);
+  assert.equal(ui.app.listCollapsed, true);
+  assert.equal(ui.node('main-content').classList.contains('list-collapsed'), true);
+  assert.equal(ui.node('list-toggle').getAttribute('aria-expanded'), 'false');
+  assert.equal(ui.stored.get('hbx.listCollapsed'), '1');
+
+  // Toggle button expands back
+  ui.node('list-toggle').events.get('click')();
+  assert.equal(ui.app.listCollapsed, false);
+  assert.equal(ui.node('list-toggle').getAttribute('aria-expanded'), 'true');
+  assert.equal(ui.stored.get('hbx.listCollapsed'), '0');
+
+  // Pointer drag below threshold snaps to collapsed; double-click resets default width
+  const resizer = ui.node('list-resizer');
+  resizer.setPointerCapture = () => {};
+  resizer.events.get('pointerdown')({button: 0, pointerId: 1, preventDefault() {}});
+  resizer.events.get('pointermove')({pointerId: 1, clientX: 380});
+  assert.equal(ui.app.listWidth, 380);
+  resizer.events.get('pointermove')({pointerId: 1, clientX: 110});
+  assert.equal(ui.node('main-content').classList.contains('is-collapsing-list'), true);
+  resizer.events.get('pointerup')({pointerId: 1});
+  assert.equal(ui.app.listCollapsed, true);
+  ui.setListCollapsed(false, {persist: true});
+  resizer.events.get('dblclick')();
+  assert.equal(ui.app.listWidth, 344);
+});
+
+test('closing detail dialog aborts in-flight file request and unlocks immediate reopen', async () => {
+  const ui = fileUI();
+  let aborted = false;
+  let calls = 0;
+  ui.setAPI((path, body, options) => {
+    calls++;
+    return new Promise((resolve, reject) => {
+      options?.signal?.addEventListener?.('abort', () => {
+        aborted = true;
+        const err = new Error('aborted'); err.aborted = true; reject(err);
+      });
+      if (calls === 2) resolve(ui.record);
+    });
+  });
+  const first = ui.browse('/workspace');
+  assert.equal(ui.app.busy.has('files:file-vm'), true);
+  ui.node('detail-dialog').events.get('close')();
+  await first;
+  assert.equal(aborted, true);
+  assert.equal(ui.app.busy.has('files:file-vm'), false);
+  await ui.browse('/workspace/project');
+  assert.equal(calls, 2);
+  assert.equal(ui.app.files.get('file-vm').path, '/workspace/project');
+});
+
+test('running quota floor reconciles stale zero quota usage against live running sandboxes', () => {
+  const ui = load();
+  ui.app.authorized = true; ui.app.connected = true; ui.app.authMode = 'sso';
+  ui.app.user = {subject: 'u-aaron', role: 'owner', project: 'hybridbox'};
+  ui.app.data = {
+    project: 'hybridbox',
+    nodes: [{id: 'node-1', name: 'mac-studio-lima', online: true, revoked: false}],
+    sandboxes: [{id: 'sbx-1', name: 'nervafs-mvp1-accept', node_id: 'node-1', observed: 'running', desired: 'running', readiness: 'ready', resources: {vcpu: 4, memory_mib: 4096, disk_gib: 8}}],
+    operations: [], storage: [], limits: {max_vms: 2, can_manage: true},
+  };
+  ui.app.quotasStatus = 'loaded';
+  ui.app.quotas = {
+    project: {
+      project_id: 'hybridbox',
+      quota: {max_active_sandboxes: 0, max_active_vcpu: 0, max_active_memory_mib: 0, max_disk_gib: 0},
+      limits: {max_active_sandboxes: 0, max_active_vcpu: 0, max_active_memory_mib: 0, max_disk_gib: 0},
+      usage: {active_sandboxes: 0, reserved_sandboxes: 0, active_vcpu: 0, reserved_vcpu: 0, active_memory_mib: 0, reserved_memory_mib: 0, committed_disk_gib: 0},
+    },
+  };
+  ui.renderMetrics();
+  assert.equal(ui.node('metric-running').textContent, '1');
+  assert.equal(ui.node('metric-cpu').textContent, '4 vCPU');
+  assert.equal(ui.node('metric-memory').textContent, '/ 4 GiB 已分配');
+  assert.equal(ui.node('metric-disk').textContent, '8 GiB / 不限');
+  const rows = ui.extractQuotaRows(ui.app.quotas.project, ui.observedProjectQuotaFloor());
+  assert.equal(rows[0].used, 1);
+  assert.equal(rows[1].used, 4);
+  assert.equal(rows[2].used, 4096);
+  assert.equal(rows[3].used, 8);
+});
+
+test('console assets share footer bar height token and contain no innerHTML or inline handlers', () => {
+  const css = fs.readFileSync(__dirname + '/styles.css', 'utf8');
+  assert.match(css, /--footer-bar-height:\s*32px/);
+  for (const sel of [/\.totals\s*\{[^}]*height:\s*var\(--footer-bar-height\)/, /\.terminal-foot\s*\{[^}]*height:\s*var\(--footer-bar-height\)/, /\.files-foot\s*\{[^}]*height:\s*var\(--footer-bar-height\)/]) {
+    assert.match(css, sel);
+  }
+  const html = fs.readFileSync(__dirname + '/index.html', 'utf8');
+  assert.doesNotMatch(html, /\s(?:style|onclick|onchange|oninput)=/i);
+  for (const file of ['app.js', 'work.js', 'i18n.js', 'prefs.js']) {
+    const src = fs.readFileSync(__dirname + '/' + file, 'utf8');
+    assert.doesNotMatch(src, /\.innerHTML\b/);
+  }
 });

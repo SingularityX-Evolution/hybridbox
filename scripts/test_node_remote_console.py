@@ -310,3 +310,23 @@ class RemoteNodeConsoleTest(ServiceFixture):
         self.lab.data['start_intents'] = [{'idempotency_key': 'other-start'}]
         self.assert_api('reconciliation_required', self.app.remote_capacity, self.lab, [], self.remote)
         self.budget.assert_not_called()
+
+    def test_legacy_owned_mac_node_with_advertised_https_recipe_is_ready(self):
+        self.remote.pop('owner_kind', None)
+        self.remote['owner'] = 'admin'
+        snapshot = self.app.snapshot()
+        remote = next(n for n in snapshot['nodes'] if n['id'] == 'node-remote')
+        self.assertEqual(remote['creation'], {
+            'runtime': 'mac-vz', 'arch': 'arm64', 'environment_id': 'ubuntu-arm64',
+        })
+        result = self.app.create(self.body())
+        self.assertEqual(result['sandbox_id'], 'sbx-new')
+        # Unready phase on legacy-owned node still blocks creation.
+        self.remote['status']['phase'] = 'preparing'
+        remote = next(n for n in self.app.snapshot()['nodes'] if n['id'] == 'node-remote')
+        self.assertIsNone(remote['creation'])
+        # Foreign owner still cannot use legacy-owned node even with advertised recipes.
+        self.remote['status']['phase'] = 'ready'
+        self.remote['owner'] = 'bob'
+        remote = next(n for n in self.app.snapshot()['nodes'] if n['id'] == 'node-remote')
+        self.assertIsNone(remote['creation'])

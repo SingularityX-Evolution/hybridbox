@@ -245,43 +245,113 @@ func (d *tenantDirectory) ReleaseQuota(tx *storeTx, id, reason string) error {
 	return err
 }
 
-// On upgrade, account for legacy work already in flight, even if it exceeds
-// the new ceiling. A recorded release must never be undone by a restart.
-func (d *tenantDirectory) seedReservations(tx *storeTx) error {
-	active, err := d.ProjectActive(tx, d.s.cfg.Project)
-	if err != nil || !active {
+// EnsureActiveQuota reconciles a running, non-revoked sandbox's active
+// reservation in an active project, e.g. when a transient absent/stopped
+// observation released it before the node finished starting the VM.
+func (d *tenantDirectory) EnsureActiveQuota(tx *storeTx, b protocol.Sandbox) error {
+	if d.startErr != nil || b.AccessRevoked || b.ID == "" || !validTenantSubject(b.Owner) {
+		return nil
+	}
+	project := d.s.projectOf(b.Project)
+	var org string
+	err := tx.QueryRow("SELECT p.org_id"+activeProjectsSQL+" AND p.project_id=$1", project).Scan(&org)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
-	rows, err := tx.Query(`SELECT b.data FROM objects b LEFT JOIN quota_reservations r ON r.sandbox_id=b.id
- WHERE b.kind='sandbox' AND r.sandbox_id IS NULL`)
+	r := b.Resources
+	if r.VCPU < 0 || r.MemoryMiB < 0 || r.DiskGiB < 0 {
+		return nil
+	}
+	var state string
+	var oldVCPU, oldMem, oldDisk int
+	err = tx.QueryRow("SELECT state,vcpu,memory_mib,disk_gib FROM quota_reservations WHERE sandbox_id=$1", b.ID).
+		Scan(&state, &oldVCPU, &oldMem, &oldDisk)
+	if err == nil && state == "active" && oldVCPU == r.VCPU && oldMem == r.MemoryMiB && oldDisk == r.DiskGiB {
+		return nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	_, err = tx.Exec(reserveSQL, b.ID, org, project, b.Owner, r.VCPU, r.MemoryMiB, r.DiskGiB, d.s.now().UnixMilli())
+	return err
+}
+
+// On upgrade or restart, account for legacy work already in flight and running
+// sandboxes in active projects whose reservation was missing or prematurely
+// released. Disabled projects and revoked sandboxes remain excluded.
+func (d *tenantDirectory) seedReservations(tx *storeTx) error {
+	activeOrgs := map[string]string{}
+	pRows, err := tx.Query("SELECT p.project_id,p.org_id" + activeProjectsSQL)
+	if err != nil {
+		return err
+	}
+	for pRows.Next() {
+		var projectID, orgID string
+		if err := pRows.Scan(&projectID, &orgID); err != nil {
+			pRows.Close()
+			return err
+		}
+		activeOrgs[projectID] = orgID
+	}
+	if err := pRows.Err(); err != nil {
+		pRows.Close()
+		return err
+	}
+	pRows.Close()
+	if len(activeOrgs) == 0 {
+		return nil
+	}
+	rows, err := tx.Query(`SELECT b.data,COALESCE(r.state,'') FROM objects b LEFT JOIN quota_reservations r ON r.sandbox_id=b.id
+ WHERE b.kind='sandbox' AND (r.sandbox_id IS NULL OR r.state<>'active')`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	var pending []protocol.Sandbox
+	type seedEntry struct {
+		b       protocol.Sandbox
+		org     string
+		project string
+	}
+	var pending []seedEntry
 	for rows.Next() {
 		var data []byte
-		if err := rows.Scan(&data); err != nil {
+		var existingState string
+		if err := rows.Scan(&data, &existingState); err != nil {
 			return err
 		}
 		var b protocol.Sandbox
 		if err := json.Unmarshal(data, &b); err != nil {
 			return err
 		}
-		if b.AccessRevoked || d.s.projectOf(b.Project) != d.s.cfg.Project {
+		if b.AccessRevoked || !validTenantSubject(b.Owner) {
 			continue
 		}
-		switch b.Observed {
-		case "running", "provisioning", "starting", "unknown", "stopping", "deleting":
-			pending = append(pending, b)
+		project := d.s.projectOf(b.Project)
+		org, ok := activeOrgs[project]
+		if !ok {
+			continue
+		}
+		if existingState == "" {
+			if project != d.s.cfg.Project && b.Observed != "running" {
+				continue
+			}
+			switch b.Observed {
+			case "running", "provisioning", "starting", "unknown", "stopping", "deleting":
+				pending = append(pending, seedEntry{b: b, org: org, project: project})
+			}
+		} else if b.Observed == "running" && b.Desired == "running" {
+			pending = append(pending, seedEntry{b: b, org: org, project: project})
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	for _, b := range pending {
-		r := b.Resources
-		if _, err := tx.Exec(reserveSQL, b.ID, d.s.cfg.Project, d.s.cfg.Project, b.Owner, r.VCPU, r.MemoryMiB, r.DiskGiB, d.s.now().UnixMilli()); err != nil {
+	for _, entry := range pending {
+		r := entry.b.Resources
+		if _, err := tx.Exec(reserveSQL, entry.b.ID, entry.org, entry.project, entry.b.Owner, r.VCPU, r.MemoryMiB, r.DiskGiB, d.s.now().UnixMilli()); err != nil {
 			return err
 		}
 	}

@@ -265,6 +265,7 @@ const work = (() => {
       if (isOwner() && supportsWorkspaces() && !invitesState.unsupported) add('do', 'invite', () => { changeView('members'); $('invite-role').focus(); });
       if (supportsWorkspaces() && app.canCreateTeam && !isProjectBlocked()) add('do', 'newTeam', openTeamDialog);
       if (ready('refresh')) add('do', 'refresh', press('refresh'));
+      if ((app.view === 'sandboxes' && $('detail-dialog').open || app.view === 'nodes' && $('computer-dialog').open) && typeof toggleListCollapsed === 'function') add('do', app.listCollapsed ? 'expandList' : 'collapseList', () => toggleListCollapsed());
       for (const [view, hint] of [['sandboxes', 'g s'], ['nodes', 'g c'], ['operations', 'g a'], ['members', 'g t']]) if (view !== 'members' || supportsWorkspaces()) add('go', 'go.' + view, () => changeView(view), {hint});
       for (const node of app.data?.nodes || []) {
         add('computers', 'computer', () => selectComputer(node.id), {id: 'node:' + node.id, label: t('palette.computer', {name: node.name}), also: node.id, detail: nodeDisplayState(node).label});

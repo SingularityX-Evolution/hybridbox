@@ -531,9 +531,12 @@ class Console:
             raise APIError(409, 'vm_limit', f'当前可见配额占用 {len(allocated)} 台，控制台配额为 {maximum} 台；目标节点仍会独立检查宿主预算')
 
     def remote_recipe(self, lab, node, capability):
-        if node.get('owner_kind') != 'project':
-            return self.legacy_linux_recipe(lab, node, capability)
         recipes = (node.get('status') or {}).get('environments') or []
+        if node.get('owner_kind') != 'project':
+            if not recipes:
+                return self.legacy_linux_recipe(lab, node, capability)
+            if (node.get('status') or {}).get('phase') != 'ready':
+                raise APIError(409, 'node_unavailable', '目标节点运行时尚未就绪')
         compatible = [v for v in recipes if v.get('arch') == capability['arch']]
         if len(compatible) != 1:
             raise APIError(409, 'environment_unavailable', '目标节点需要一个与运行架构匹配的已批准镜像')
