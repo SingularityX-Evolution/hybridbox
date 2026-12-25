@@ -226,3 +226,27 @@ test('command palette toggles terminal screen reader mode and persists choice', 
   assert.equal(ui.stored.get('hbx.termA11y'), 'off');
   assert.ok(ids().includes('enableScreenReader'));
 });
+test('command palette exposes sidecar collapse/expand commands and auto-expands sidecar when opening files', () => {
+  const ui = ready(load(), {sandboxes: [box('web')]});
+  const ids = () => ui.work.commands().map(item => item.id);
+  assert.ok(!ids().includes('collapseSidecar'));
+  assert.ok(!ids().includes('expandSidecar'));
+  ui.node('detail-dialog').open = true;
+  assert.ok(ids().includes('collapseSidecar'));
+  assert.ok(ui.work.search(ui.work.commands(), '收起侧栏').some(item => item.id === 'collapseSidecar'));
+  assert.ok(ui.work.search(ui.work.commands(), 'hide sidecar').some(item => item.id === 'collapseSidecar'));
+  ui.work.commands().find(item => item.id === 'collapseSidecar').run();
+  assert.equal(ui.app.sidecarCollapsed, true);
+  assert.equal(ui.stored.get('hbx.sidecarCollapsed'), '1');
+  assert.ok(ids().includes('expandSidecar'));
+  assert.ok(ui.work.search(ui.work.commands(), '展开侧栏').some(item => item.id === 'expandSidecar'));
+  assert.ok(ui.work.search(ui.work.commands(), 'show sidecar').some(item => item.id === 'expandSidecar'));
+
+  // Triggering "Browse files" from command palette auto-expands the collapsed sidecar.
+  ui.app.selected = 'web';
+  const filesCmd = ui.work.commands().find(item => item.id === 'files:web');
+  assert.ok(filesCmd);
+  filesCmd.run();
+  assert.equal(ui.app.sidecarCollapsed, false);
+  assert.equal(ui.app.tab, 'files');
+});
