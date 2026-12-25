@@ -320,13 +320,44 @@ func (a *agent) invalidateStaleLocalBoot(sandboxID, boot string) {
 	if sandboxID == "" || boot == "" {
 		return
 	}
+	changed := false
 	a.mu.Lock()
 	if prev, ok := a.local[sandboxID]; ok && prev.State.BootID != "" && prev.State.BootID != boot {
 		prev.State.Ready = false
 		prev.State.Reason = "BootIdentityChanged"
 		a.local[sandboxID] = prev
+		changed = true
 	}
 	a.mu.Unlock()
+	if changed {
+		// Advance the sandbox epoch outside a.mu even when no internal bridge
+		// table exists so any in-flight guest dial from the previous boot fails
+		// its post-dial verification and closes cleanly.
+		a.bumpInternalPortEpoch(sandboxID)
+	}
+}
+
+func (a *agent) verifyLocalBootReady(sandboxID, bootID string) error {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.refreshed.IsZero() || time.Since(a.refreshed) > policyTTL || (a.cfg.Limits != nil && (!time.Now().Before(a.lease.ExpiresAt) || a.desired.LeaseEpoch != a.lease.Epoch)) {
+		return errors.New("node authorization snapshot stale")
+	}
+	var sb protocol.Sandbox
+	for _, b := range a.desired.Sandboxes {
+		if b.ID == sandboxID {
+			sb = b
+			break
+		}
+	}
+	local, ok := a.local[sandboxID]
+	if !ok || sb.ID == "" || sb.AccessRevoked || sb.Desired != "running" || sb.Readiness != "ready" ||
+		local.Revision != sb.Revision || local.Generation != sb.Generation ||
+		!local.State.Ready || local.State.State != "running" ||
+		(bootID != "" && (local.State.BootID != bootID || sb.BootID != bootID)) {
+		return errors.New("sandbox boot or readiness changed during dial")
+	}
+	return nil
 }
 
 func (a *agent) applyStopStreams() {
@@ -833,6 +864,10 @@ func (a *agent) dial(ctx context.Context, b protocol.Sandbox, s protocol.Service
 		return nil, err
 	}
 	if err := a.verifyGuestPortDial(b.ID, b.BootID, s.Port, epoch); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if err := a.verifyLocalBootReady(b.ID, b.BootID); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}

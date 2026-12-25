@@ -46,6 +46,15 @@ func (a *agent) bumpInternalPortEpochLocked(sandboxID string) uint64 {
 	return a.internalPortEpochs[sandboxID]
 }
 
+func (a *agent) bumpInternalPortEpoch(sandboxID string) {
+	if sandboxID == "" {
+		return
+	}
+	a.internalPortsMu.Lock()
+	a.bumpInternalPortEpochLocked(sandboxID)
+	a.internalPortsMu.Unlock()
+}
+
 func (a *agent) ensureInternalPortsEntryLocked(sandboxID, bootID string) *sandboxInternalPorts {
 	if a.internalPorts == nil {
 		a.internalPorts = map[string]*sandboxInternalPorts{}

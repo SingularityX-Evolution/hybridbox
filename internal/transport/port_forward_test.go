@@ -975,6 +975,130 @@ func TestPortForwardTransientRebuildRetriesOOBAndRecoversWhileRealRevocationStop
 			t.Fatalf("Maintain exited before original expiry window elapsed")
 		}
 	})
+
+	t.Run("first-validate-ok-second-validate-transient-recovers", func(t *testing.T) {
+		const ttl = 900 * time.Millisecond
+		s, g0, priv, openStream, realRenew := portForwardTestFixture(t, ttl)
+
+		// Within a single OOB renewal request, handleWithPeer calls s.validate once
+		// (outer) and renewPortForwardStreams calls s.validate a second time (inner).
+		// Trigger ErrPortForwardTemporaryUnavailable specifically on the 2nd validate
+		// of the first OOB request (call #2 after arming), then allow recovery.
+		var renewAuthCalls atomic.Int32
+		s.cfg.Authorize = func(_ context.Context, g protocol.Grant) error {
+			if g.PolicyRevision <= g0.PolicyRevision {
+				return nil
+			}
+			n := renewAuthCalls.Add(1)
+			if n == 2 {
+				return fmt.Errorf("%w: rebuild started between outer and inner validate", ErrPortForwardTemporaryUnavailable)
+			}
+			return nil
+		}
+
+		var oobCalls atomic.Int64
+		countedRenew := func(ctx context.Context, signed protocol.SignedGrant, streamID string) error {
+			oobCalls.Add(1)
+			return realRenew(ctx, signed, streamID)
+		}
+		session, err := newPortForwardSession(signPortForwardGrant(t, priv, g0), openStream, countedRenew, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer session.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		stream, err := session.Dial(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stream.Close()
+
+		// Wait for OOB renewal to hit outer=ok (#1), inner=transient (#2), then recover (#3+#4).
+
+		var controlRenews atomic.Int64
+		var mu sync.Mutex
+		cur := g0
+		go func() {
+			_ = session.Maintain(ctx, func(context.Context) (protocol.SignedGrant, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				controlRenews.Add(1)
+				now := time.Now().UTC()
+				if !now.After(cur.IssuedAt) {
+					now = cur.IssuedAt.Add(time.Millisecond)
+				}
+				cur.IssuedAt = now
+				cur.ExpiresAt = now.Add(2 * time.Second)
+				cur.PolicyRevision++
+				return authz.Sign(priv, cur)
+			})
+		}()
+
+		time.Sleep(time.Until(g0.ExpiresAt) + 120*time.Millisecond)
+		if got := oobCalls.Load(); got < 2 {
+			t.Fatalf("expected >=2 OOB calls (retry after 2nd-validate transient), got %d", got)
+		}
+		if got := controlRenews.Load(); got != 1 {
+			t.Fatalf("expected strictly 1 control renewal reusing same grant, got %d", got)
+		}
+		if _, err := stream.Write([]byte("mid-renew-ok")); err != nil {
+			t.Fatalf("stream failed after 2nd-validate transient recovery: %v", err)
+		}
+		buf := make([]byte, 12)
+		if _, err := io.ReadFull(stream, buf); err != nil || string(buf) != "mid-renew-ok" {
+			t.Fatalf("stream echo after 2nd-validate transient recovery: %q %v", buf, err)
+		}
+	})
+
+	t.Run("second-validate-persistent-transient-never-extends-expiry", func(t *testing.T) {
+		const ttl = 500 * time.Millisecond
+		s, g0, priv, openStream, realRenew := portForwardTestFixture(t, ttl)
+
+		// Outer validate succeeds (odd calls), inner renewPortForwardStreams validate
+		// always returns ErrPortForwardTemporaryUnavailable (even calls).
+		var renewAuthCalls atomic.Int32
+		s.cfg.Authorize = func(_ context.Context, g protocol.Grant) error {
+			if g.PolicyRevision <= g0.PolicyRevision {
+				return nil
+			}
+			if renewAuthCalls.Add(1)%2 == 0 {
+				return fmt.Errorf("%w: inner transient persists", ErrPortForwardTemporaryUnavailable)
+			}
+			return nil
+		}
+		session, err := newPortForwardSession(signPortForwardGrant(t, priv, g0), openStream, realRenew, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer session.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		stream, err := session.Dial(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stream.Close()
+
+		err = session.Maintain(ctx, func(context.Context) (protocol.SignedGrant, error) {
+			next := g0
+			next.IssuedAt = time.Now().UTC()
+			if !next.IssuedAt.After(g0.IssuedAt) {
+				next.IssuedAt = g0.IssuedAt.Add(time.Millisecond)
+			}
+			next.ExpiresAt = next.IssuedAt.Add(2 * time.Second)
+			next.PolicyRevision++
+			return authz.Sign(priv, next)
+		})
+		if err == nil || errors.Is(err, ErrPortForwardAuthorizationDenied) {
+			t.Fatalf("expected expiry error (not permanent denial) when inner transient persists, got %v", err)
+		}
+		if time.Now().Before(g0.ExpiresAt.Add(-20 * time.Millisecond)) {
+			t.Fatalf("Maintain exited before original expiry elapsed")
+		}
+	})
 }
 
 func TestForwardCancelsSilentLongLivedStreamsOnUnexpectedListenerError(t *testing.T) {

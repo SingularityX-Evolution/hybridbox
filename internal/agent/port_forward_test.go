@@ -1372,6 +1372,179 @@ func TestAgentCrossBootIDBridgeSnapshotMismatchBlocksUntilConsistent(t *testing.
 	}
 }
 
+func TestAgentInFlightDialClosedOnLocalBootInvalidationWithoutBridgeTable(t *testing.T) {
+	a, _, fg, c := fixture(t)
+	a.sshPool = nil
+	b := c.Sandbox
+	b.Observed, b.Readiness, b.BootID = "running", "ready", "boot-A"
+	a.desired.Sandboxes = []protocol.Sandbox{b}
+	a.local[b.ID] = observed{
+		Revision:   b.Revision,
+		Generation: b.Generation,
+		State:      protocol.RuntimeState{ID: b.ID, State: "running", Ready: true, BootID: "boot-A"},
+	}
+
+	// Ensure NO bridge table entry exists for this sandbox.
+	a.internalPortsMu.RLock()
+	hasBridge := a.internalPorts[b.ID] != nil
+	a.internalPortsMu.RUnlock()
+	if hasBridge {
+		t.Fatal("expected empty internal bridge table for sandbox")
+	}
+
+	dialEntered := make(chan struct{})
+	dialRelease := make(chan struct{})
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	tracked := &trackingCloseConn{Conn: c1}
+
+	var dialOnce sync.Once
+	a.guest = func(protocol.GuestEndpoint) guestAPI {
+		return &barrierDialGuest{
+			fakeGuest: fg,
+			onDial: func(context.Context, int) (net.Conn, error) {
+				first := false
+				dialOnce.Do(func() {
+					first = true
+					close(dialEntered)
+					<-dialRelease
+				})
+				if first {
+					return tracked, nil
+				}
+				p1, p2 := net.Pipe()
+				_ = p2.Close()
+				return p1, nil
+			},
+		}
+	}
+
+	// Start in-flight dial on boot-A and pause inside DialGuest.
+	dialErrCh := make(chan error, 1)
+	go func() {
+		conn, err := a.dial(context.Background(), b, protocol.Service{SandboxID: b.ID, Port: 3000})
+		if conn != nil {
+			_ = conn.Close()
+		}
+		dialErrCh <- err
+	}()
+	<-dialEntered
+
+	// Trigger local boot invalidation WITHOUT publishing any bridge table.
+	a.invalidateStaleLocalBoot(b.ID, "boot-B")
+
+	// Release the in-flight boot-A dial: post-dial verification MUST close conn and reject.
+	close(dialRelease)
+	if err := <-dialErrCh; err == nil {
+		t.Fatal("in-flight boot-A dial succeeded after local boot invalidation without bridge table")
+	}
+	if !tracked.closed.Load() {
+		t.Fatal("in-flight boot-A dial leaked guest connection after local boot invalidation")
+	}
+
+	// Once local readiness and Desired converge to boot-B, normal app port 3000 recovers.
+	b.BootID = "boot-B"
+	a.desired.Sandboxes = []protocol.Sandbox{b}
+	a.local[b.ID] = observed{
+		Revision:   b.Revision,
+		Generation: b.Generation,
+		State:      protocol.RuntimeState{ID: b.ID, State: "running", Ready: true, BootID: "boot-B"},
+	}
+	conn, err := a.dial(context.Background(), b, protocol.Service{SandboxID: b.ID, Port: 3000})
+	if err != nil {
+		t.Fatalf("normal port 3000 failed after boot-B convergence: %v", err)
+	}
+	_ = conn.Close()
+}
+
+type readyBootGuest struct {
+	*fakeGuest
+	bootID  string
+	onReady func()
+	onDial  func(context.Context, int) (net.Conn, error)
+}
+
+func (g *readyBootGuest) Ready(context.Context) (string, error) {
+	if g.onReady != nil {
+		g.onReady()
+	}
+	return g.bootID, nil
+}
+
+func (g *readyBootGuest) DialGuest(ctx context.Context, port int) (net.Conn, error) {
+	if g.onDial != nil {
+		return g.onDial(ctx, port)
+	}
+	return g.fakeGuest.DialGuest(ctx, port)
+}
+
+func TestAgentReadyHostStorageInvalidatesStaleLocalBootBeforeCredentialAndEgress(t *testing.T) {
+	a, rt, fg, c := fixture(t)
+	a.sshPool = nil
+	a.runtimes["mac-vz"] = &hostRuntime{fakeRuntime: rt}
+	rt.state = protocol.RuntimeState{ID: c.Sandbox.ID, State: "running", Ready: true}
+
+	b := c.Sandbox
+	b.Observed, b.Readiness, b.BootID = "running", "ready", "boot-A"
+	a.desired.Sandboxes = []protocol.Sandbox{b}
+	a.local[b.ID] = observed{
+		Revision:   b.Revision,
+		Generation: b.Generation,
+		State:      protocol.RuntimeState{ID: b.ID, State: "running", Ready: true, BootID: "boot-A"},
+	}
+
+	dialEntered := make(chan struct{})
+	dialRelease := make(chan struct{})
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	tracked := &trackingCloseConn{Conn: c1}
+
+	a.guest = func(protocol.GuestEndpoint) guestAPI {
+		return &readyBootGuest{
+			fakeGuest: fg,
+			bootID:    "boot-B",
+			onDial: func(context.Context, int) (net.Conn, error) {
+				close(dialEntered)
+				<-dialRelease
+				return tracked, nil
+			},
+		}
+	}
+
+	// Start in-flight boot-A dial before host-storage ready detects boot-B.
+	dialErrCh := make(chan error, 1)
+	go func() {
+		conn, err := a.dial(context.Background(), b, protocol.Service{SandboxID: b.ID, Port: 3000})
+		if conn != nil {
+			_ = conn.Close()
+		}
+		dialErrCh <- err
+	}()
+	<-dialEntered
+
+	// Execute real a.ready(...) which routes through readyHostStorage because
+	// hostRuntime.CheckHostStorage returns true.
+	st, err := a.ready(context.Background(), b, rt.state, nil)
+	if err != nil || !st.Ready || st.BootID != "boot-B" {
+		close(dialRelease)
+		t.Fatalf("readyHostStorage unexpected result: state=%+v err=%v", st, err)
+	}
+
+	// Even BEFORE reconcile writes back observeWorkload, readyHostStorage must have
+	// invalidated stale local readiness for boot-A and bumped the sandbox epoch.
+	if _, _, err := a.lookup(context.Background(), b.ID, ""); err == nil {
+		close(dialRelease)
+		t.Fatal("lookup remained ready after readyHostStorage observed boot-B")
+	}
+	close(dialRelease)
+	if err := <-dialErrCh; err == nil {
+		t.Fatal("in-flight boot-A dial succeeded across readyHostStorage boot change")
+	}
+	if !tracked.closed.Load() {
+		t.Fatal("in-flight boot-A dial leaked connection after readyHostStorage boot change")
+	}
+}
+
 func TestAgentStopStreamsInvalidatesStaleInFlightCommandsUntilFreshSync(t *testing.T) {
 	a, _, _, c := fixture(t)
 	b := c.Sandbox

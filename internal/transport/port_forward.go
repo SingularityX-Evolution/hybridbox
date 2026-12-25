@@ -110,6 +110,9 @@ func (s *Server) renewPortForwardStreams(ctx context.Context, peer string, next 
 		return ErrPortForwardAuthorizationDenied
 	}
 	if _, _, err := s.validate(ctx, next, peer); err != nil {
+		if errors.Is(err, ErrPortForwardTemporaryUnavailable) {
+			return err
+		}
 		return fmt.Errorf("%w: %v", ErrPortForwardAuthorizationDenied, err)
 	}
 	var failedConns []net.Conn
