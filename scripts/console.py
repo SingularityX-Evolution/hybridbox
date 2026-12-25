@@ -35,7 +35,8 @@ from dev import Lab, ROOT, load, save, disk_guard, lab_state_dir
 STATIC = ROOT / 'sites/console'
 LANDING = ROOT / 'sites/landing/dist'
 LOGIN = ROOT / 'sites/login'
-CONSOLE_ASSETS = ('app.js', 'styles.css', 'vendor/xterm/xterm.js',
+CONSOLE_ASSETS = ('app.js', 'styles.css', 'prefs.js', 'theme.css', 'i18n.js', 'work.js',
+                  'favicon.svg', 'vendor/xterm/xterm.js',
                   'vendor/xterm/xterm.css', 'vendor/xterm/addon-fit.js')
 LANDING_ASSETS = ('app.js', 'styles.css', 'favicon.svg', 'hybrid-landscape.svg',
                   'hybrid-landscape-mobile.svg')

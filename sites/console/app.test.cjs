@@ -32,6 +32,7 @@ function load(overrides = {}) {
       querySelector() { return null; },
       close() { this.open = false; },
       showModal() { this.open = true; },
+      show() { this.open = true; },
     };
     return result;
   }
@@ -41,6 +42,8 @@ function load(overrides = {}) {
   const unrefTimeout = (fn, ms, ...args) => { const t = setTimeout(fn, ms, ...args); t?.unref?.(); return t; };
   const context = vm.createContext({document, window: {addEventListener() {}, matchMedia: () => ({matches: false})}, localStorage: {getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key), has: key => stored.has(key)}, requestAnimationFrame: callback => callback(), TextEncoder, Uint8Array, AbortController, URL, URLSearchParams, setTimeout: unrefTimeout, clearTimeout, btoa: value => Buffer.from(value, 'binary').toString('base64'), atob: value => Buffer.from(value, 'base64').toString('binary'), ...overrides});
   const source = fs.readFileSync(__dirname + '/app.js', 'utf8').replace(/\nboot\(\);\s*$/, '\n');
+  vm.runInContext(fs.readFileSync(__dirname + '/i18n.js', 'utf8'), context);
+  vm.runInContext(fs.readFileSync(__dirname + '/work.js', 'utf8'), context);
   vm.runInContext(source + '\nglobalThis.testing={openCreate,openNodePair,retryNodePair,nodePair,nodePairCommand,activeNodePairCommand,parseSupportedTargets,selectNodePlatform,sessionPlatformLabel,nodeDisplayState,nodeOnline,nodeRuntimeReady,nodeAccessReady,usableNode,setNodePairSession,renderNodePair,renderNodePending,approveNodePair,cancelNodePair,closeNodePair,pollNodePair,app,sendInput,connectTerminal,disposeTerminal,stopTerminal,encodeBytes,decodeBytes,bytes,canWrite,isOwner,canManageLimits,quotaLabel,renderMetrics,renderAdminControls,openLimits,saveLimits,showSSO,safeAvatarURL,formatIdentityName,discoverLogin,clearPrivateState,renderSandboxes,filteredSandboxes,routeFromSearch,loginLocation,redirectToLogin,refresh,clampTerminalRatio,setTerminalRatio,setTerminalOpen,fitTerminal,resizeTerminalByKey,closeFilePreview,filteredFileEntries,parentDirectory,renderFiles,renderDetail,browse,changeTab,node:document.getElementById,setAPI:fn=>{api=fn;}};', context);
   vm.runInContext('Object.assign(testing, {renderNodes:(...args)=>renderNodes(...args),renderOperations:(...args)=>renderOperations(...args),checkMounts:(...args)=>checkMounts(...args),openShares:(...args)=>openShares(...args),closeShares:(...args)=>closeShares(...args),saveShare:(...args)=>saveShare(...args),revokeShare:(...args)=>revokeShare(...args),canAccess:(...args)=>canAccess(...args),lifecycle:(...args)=>lifecycle(...args),applySession:(...args)=>applySession(...args),switchWorkspace:(...args)=>switchWorkspace(...args),setWorkspaceMenuOpen:(...args)=>setWorkspaceMenuOpen(...args),openTeamDialog:(...args)=>openTeamDialog(...args),submitTeamCreate:(...args)=>submitTeamCreate(...args),slugifyWorkspaceName:(...args)=>slugifyWorkspaceName(...args),validWorkspaceSlug:(...args)=>validWorkspaceSlug(...args),changeView:(...args)=>changeView(...args),loadMembersView:(...args)=>loadMembersView(...args),loadMembersList:(...args)=>loadMembersList(...args),loadInvitesList:(...args)=>loadInvitesList(...args),updateMemberRole:(...args)=>updateMemberRole(...args),removeMember:(...args)=>removeMember(...args),createInvite:(...args)=>createInvite(...args),revokeInvite:(...args)=>revokeInvite(...args),clearLatestInvite:(...args)=>clearLatestInvite(...args),inviteFromSearch:(...args)=>inviteFromSearch(...args),hasInviteSearchParam:(...args)=>hasInviteSearchParam(...args),openInviteAccept:(...args)=>openInviteAccept(...args),acceptInvite:(...args)=>acceptInvite(...args),dismissInviteAccept:(...args)=>dismissInviteAccept(...args),refreshWorkspaceTelemetry:(...args)=>refreshWorkspaceTelemetry(...args),extractQuotaRows:(...args)=>extractQuotaRows(...args),extractMeteringSummary:(...args)=>extractMeteringSummary(...args),reconcileSessionFromServer:(...args)=>reconcileSessionFromServer(...args),isProjectScopedAPI:(...args)=>isProjectScopedAPI(...args),api:(...args)=>api(...args),membersState,invitesState,pendingInvite});', context);
   return Object.assign(context.testing, {document, stored});
@@ -207,7 +210,7 @@ test('SSO profile uses text, GitHub handle priority, safe https avatar fallback,
   ui.showSSO({subject: '<img src=x>', role: 'operator', project: 'public-beta'});
   assert.equal(ui.node('identity-name').textContent, '已登录用户');
   assert.equal(ui.node('identity-name').title, '<img src=x>');
-  assert.match(ui.node('identity-role').textContent, /public-beta · operator/);
+  assert.match(ui.node('identity-role').textContent, /public-beta · 操作员/);
   assert.doesNotMatch(ui.node('environment-note').textContent, /企业/);
   ui.showSSO({subject: 'CggyMTAyMTIzNA==', role: 'owner', project: 'default'});
   assert.equal(ui.node('identity-name').textContent, '已登录用户');
@@ -279,7 +282,7 @@ test('node onboarding blocks command display, copy, and CLI toggle on unpublishe
     if (tc.unpublished) {
       ui.selectNodePlatform(tc.unpublished);
       assert.doesNotMatch(ui.node('node-install-command').textContent, /curl|hbx node connect/, tc.name);
-      assert.match(ui.node('node-install-command').textContent, /尚未发布|暂不可用/, tc.name);
+      assert.match(ui.node('node-install-command').textContent, /暂无安装包|还没有命令/, tc.name);
       assert.equal(ui.node('node-command-copy').disabled, true, tc.name);
       assert.equal(ui.node('node-command-mode').disabled, true, tc.name);
       ui.node('node-command-mode').events.get('click')();
@@ -447,7 +450,7 @@ test('refresh failure preserves data but disables changes and reports staleness'
   ui.setAPI(async () => { throw new Error('network unavailable'); });
   await ui.refresh();
   assert.equal(ui.app.data, prior); assert.equal(ui.app.connected, false); assert.equal(ui.app.loading, false);
-  assert.match(ui.node('connection').textContent, /过期/); assert.match(ui.node('refresh-note').textContent, /最近成功同步/);
+  assert.match(ui.node('connection').textContent, /连接中断/); assert.match(ui.node('refresh-note').textContent, /显示的是.*的状态/);
   assert.equal(ui.node('create-open').disabled, true); assert.equal(ui.node('refresh').disabled, false);
 });
 
@@ -679,8 +682,8 @@ test('quota capability requires an authorized SSO owner and server capability', 
 
 test('unlimited and unknown quotas are never rendered as the old two-VM limit', () => {
   const ui = adminUI('owner', null); ui.renderMetrics();
-  assert.equal(ui.node('metric-limit').textContent, '/ 不限制数量');
-  assert.equal(ui.quotaLabel(undefined), '配额待同步'); assert.equal(ui.quotaLabel(0), '配额待同步'); assert.equal(ui.quotaLabel(12), '最多 12 台');
+  assert.equal(ui.node('metric-limit').textContent, '/ 不限数量');
+  assert.equal(String(ui.quotaLabel(undefined)), '配额未知'); assert.equal(String(ui.quotaLabel(0)), '配额未知'); assert.equal(String(ui.quotaLabel(12)), '最多 12 台');
   assert.equal(ui.node('inventory-summary').hidden, false); assert.match(ui.node('inventory-counts').textContent, /运行 2.*处理中 1/);
   assert.match(ui.node('inventory-status').textContent, /1 个请求待核对/);
   ui.showSSO({subject: 'member', role: 'operator', project: 'enterprise'});
@@ -699,12 +702,12 @@ test('quota dialog reads current server state, counts pending reservations and s
   ui.setAPI((path, body) => { calls.push({path, body}); if (body === undefined) return new Promise(resolve => { resolveRead = resolve; }); return Promise.resolve({limits: {max_vms: body.max_vms, can_manage: true}}); });
   const opening = ui.openLimits(); assert.equal(ui.node('limits-dialog').open, true); assert.equal(ui.node('limits-save').disabled, true); assert.equal(ui.node('limits-mode').disabled, true);
   assert.match(ui.node('limits-usage-note').textContent, /处理中 1.*结果待核对 1/); assert.equal(ui.node('limits-allocated').textContent, '4 台');
-  const source = ui.node('limits-sources').children[0]; assert.equal(source.children[1].children[0].textContent, '<old-vm>'); assert.equal(source.children[1].children[2].textContent, '未关联项目'); assert.equal(source.children[2].children[2].textContent, '当前项目');
+  const source = ui.node('limits-sources').children[0]; assert.equal(source.children[1].children[0].textContent, '<old-vm>'); assert.equal(source.children[1].children[2].textContent, '未关联'); assert.equal(source.children[2].children[2].textContent, '当前工作空间');
   resolveRead({limits: {max_vms: 8, can_manage: true}}); await opening;
   assert.equal(ui.node('limits-max').value, '8'); assert.equal(ui.node('limits-save').disabled, false);
   ui.node('limits-mode').value = 'unlimited'; await ui.saveLimits(submitEvent);
   assert.equal(calls.length, 2); assert.equal(calls[1].path, '/api/admin/limits'); assert.deepEqual(JSON.parse(JSON.stringify(calls[1].body)), {max_vms: null});
-  assert.equal(ui.app.data.limits.max_vms, null); assert.equal(ui.node('limits-dialog').open, false); assert.equal(ui.node('metric-limit').textContent, '/ 不限制数量');
+  assert.equal(ui.app.data.limits.max_vms, null); assert.equal(ui.node('limits-dialog').open, false); assert.equal(ui.node('metric-limit').textContent, '/ 不限数量');
 });
 
 test('invalid quota values and repeat submits do not send duplicate writes', async () => {
@@ -810,6 +813,13 @@ test('enterprise WebSocket authenticates its first frame and accepts individual 
   assert.equal(term.output.length, 0, 'typing must never synthesize local echo');
   socket.message({type:'output', data:Buffer.from('guest echoed this').toString('base64')}); await ui.app.terminal.receiving;
   assert.equal(Buffer.concat(term.output).toString(), 'guest echoed this');
+  await ui.stopTerminal();
+});
+
+test('a terminal that becomes ready late never takes the focus from where the person has gone on to type', async () => {
+  const ui = socketUI(); await ui.connectTerminal(); const socket = ui.sockets[0]; socket.open();
+  ui.node('sandbox-search').focus(); socket.message({type:'ready'}); await ui.app.terminal.receiving;
+  assert.equal(ui.app.terminal.ready, true); assert.notEqual(ui.terms[0].focused, true);
   await ui.stopTerminal();
 });
 
@@ -1057,7 +1067,7 @@ test('project administrators cannot be selected or granted a lower explicit shar
   ui.node('share-member').value = 'admin'; ui.node('share-member').events.get('change')();
   assert.equal(ui.node('share-save').disabled, true);
   await ui.saveShare('admin', 'view');
-  assert.equal(writes.length, 0); assert.match(ui.node('share-error').textContent, /管理员/);
+  assert.equal(writes.length, 0); assert.match(ui.node('share-error').textContent, /所有者/);
 });
 
 test('an explicit share for a promoted administrator shows inherited access and revoking retains that access', async () => {
@@ -1069,7 +1079,7 @@ test('an explicit share for a promoted administrator shows inherited access and 
       return path === '/api/members' ? [...shareMembers(), {subject: 'admin', role: 'owner'}] : {shares: [{subject: 'admin', permission: 'view'}]};
     });
     await ui.openShares();
-    assert.match(treeText(ui.node('share-list')), /管理员.*继承/);
+    assert.match(treeText(ui.node('share-list')), /所有者.*全部权限/);
     assert.equal(descendants(ui.node('share-list')).find(node => node.tagName === 'SELECT').disabled, true);
     assert.equal(descendants(ui.node('share-list')).find(node => node.textContent === '保存').disabled, true);
     assert.equal(descendants(ui.node('share-list')).find(node => node.textContent === '撤销').disabled, false);
@@ -1077,7 +1087,7 @@ test('an explicit share for a promoted administrator shows inherited access and 
     assert.equal(writes.length, 1); assert.equal(writes[0].path, '/api/sandboxes/sbx-shared/shares/revoke');
     assert.equal(writes[0].body.subject, 'admin');
     assert.match(ui.node('share-feedback').textContent, /共享记录/);
-    assert.match(ui.node('share-feedback').textContent, /管理员.*保留/);
+    assert.match(ui.node('share-feedback').textContent, /所有者.*保留/);
     assert.doesNotMatch(ui.node('share-feedback').textContent, /连接.*关闭/);
   }
 });
@@ -1247,11 +1257,14 @@ test('members view supports role updates, two-step removal, last-owner protectio
   const emptyInvite = ui.node('invite-rows').children[0].children[0];
   assert.equal(emptyInvite.colSpan, 5);
   assert.equal(emptyInvite.className, 'empty');
-  assert.match(emptyInvite.textContent, /暂无有效邀请链接/);
+  assert.match(emptyInvite.textContent, /没有有效的邀请链接/);
   const rowsText = treeText(ui.node('member-rows'));
   assert.match(rowsText, /@aaron/);
   assert.match(rowsText, /@bob_dev/);
   assert.match(rowsText, /<img src=x>/);
+
+  // An unchanged list is left alone, so an open role menu survives the sync; a lost connection draws it again.
+  const drawn = ui.node('member-rows').children[0]; await ui.loadMembersList(); assert.equal(ui.node('member-rows').children[0], drawn);
 
   // Last owner cannot demote or remove self.
   const selects = descendants(ui.node('member-rows')).filter(n => n.tagName === 'SELECT');
@@ -1451,9 +1464,9 @@ test('P1-1: switching, creating, and accepting workspaces synchronously clear ol
   const switchResult = await switching;
   assert.equal(switchResult, false);
   assert.equal(ui.app.connected, false);
-  assert.doesNotMatch(ui.node('toast').textContent, /已切换/);
+  assert.doesNotMatch(ui.node('toast').textContent, /当前工作空间：/);
   assert.match(ui.node('global-error').textContent, /gateway 500/);
-  assert.match(treeText(ui.node('operation-rows')), /状态读取失败/);
+  assert.match(treeText(ui.node('operation-rows')), /工作空间没有加载/);
 
   // Recovery succeeds and restores controls.
   ui.setAPI(async (path) => {
@@ -1480,7 +1493,7 @@ test('P1-1: switching, creating, and accepting workspaces synchronously clear ol
   const createOk = await ui.submitTeamCreate(submitEvent);
   assert.equal(createOk, false);
   assert.doesNotMatch(treeText(ui.node('operation-rows')), /op-new/);
-  assert.doesNotMatch(ui.node('toast').textContent, /已创建并切换/);
+  assert.doesNotMatch(ui.node('toast').textContent, /已创建/);
 
   // Accept-invite path: first state 500 clears old rows and must not toast success.
   ui.app.connected = true;
@@ -1497,7 +1510,7 @@ test('P1-1: switching, creating, and accepting workspaces synchronously clear ol
   const acceptOk = await ui.acceptInvite();
   assert.equal(acceptOk, false);
   assert.equal(ui.node('invites-section').hidden, true);
-  assert.doesNotMatch(ui.node('toast').textContent, /已加入工作空间/);
+  assert.doesNotMatch(ui.node('toast').textContent, /你已加入/);
 });
 
 test('P1-2: state project drift triggers session reconciliation, uncertain switch calibrates, missing project is not defaulted, and compat fallback checks switch failure', async () => {
@@ -1556,7 +1569,7 @@ test('P1-2: state project drift triggers session reconciliation, uncertain switc
   });
   const created = await fbUI.submitTeamCreate(submitEvent);
   assert.equal(created, false);
-  assert.doesNotMatch(fbUI.node('toast').textContent, /已创建并切换/);
+  assert.doesNotMatch(fbUI.node('toast').textContent, /已创建/);
 });
 
 test('P1-3: one-time invite URL clears DOM on dismiss, view leave, pagehide, and discards late in-flight creates', async () => {
@@ -1754,31 +1767,31 @@ test('P1-5 & P1-6: verbatim control-plane quotas (committed_disk_gib, effective 
   // Top summary strip: committed_disk_gib=45, reserved shown, no fabricated snapshots.
   assert.equal(ui.node('metric-running').textContent, '2');
   assert.equal(ui.node('metric-limit').textContent, '(+1 预留) / 配额 10 台');
-  assert.equal(ui.node('metric-cpu').textContent, '6+2 / 32 vCPU');
-  assert.equal(ui.node('metric-memory').textContent, '· 12+4 / 64 GiB');
+  assert.equal(ui.node('metric-cpu').textContent, '6 / 32 vCPU (+2 预留)');
+  assert.equal(ui.node('metric-memory').textContent, '· 12 / 64 GiB (+4 预留)');
   assert.equal(ui.node('metric-disk-wrap').hidden, false);
   assert.equal(ui.node('metric-disk').textContent, '45 / 200 GiB');
   assert.equal(ui.node('metric-snapshot-wrap').hidden, true);
 
   // Limits dialog and members page: user quota uses effective `quota` (4 vCPU, NOT "不限") and project-local wording.
   const userText = treeText(ui.node('limits-cp-user'));
-  assert.match(userText, /当前项目个人配额/);
+  assert.match(userText, /你的个人配额/);
   assert.doesNotMatch(userText, /跨工作空间/);
   assert.match(userText, /1 vCPU \/ 4 vCPU/);
   assert.match(treeText(ui.node('members-quotas-body')), /45 GiB \/ 200 GiB/);
-  assert.match(treeText(ui.node('members-quotas-body')), /活跃 2 台 · 预留 1 台/);
+  assert.match(treeText(ui.node('members-quotas-body')), /使用 2 台 · 预留 1 台/);
 
-  // Storage-only metering (storage_mib_seconds=3686400 -> 1 GiB·h) must NOT say "暂无累计计量记录".
+  // Storage-only metering (storage_mib_seconds=3686400 -> 1 GiB·h) must NOT say "还没有用量".
   const storageMeterText = treeText(ui.node('members-metering-body'));
-  assert.match(storageMeterText, /存储时.*1 GiB·h/);
-  assert.doesNotMatch(storageMeterText, /暂无累计计量记录/);
-  assert.equal(ui.node('members-metering-scope').textContent, '工作空间汇总用量');
+  assert.match(storageMeterText, /存储时间.*1 GiB·h/);
+  assert.doesNotMatch(storageMeterText, /还没有用量/);
+  assert.equal(ui.node('members-metering-scope').textContent, '整个工作空间');
 
   // GPU-only metering with scope="user".
   const gpuSummary = ui.extractMeteringSummary({scope: 'user', vcpu_seconds: 0, memory_mib_seconds: 0, relay_bytes: 0, gpu_seconds: 7200, negative_balance: false});
   assert.equal(gpuSummary.hasActivity, true);
-  assert.equal(gpuSummary.scopeLabel, '当前项目个人用量');
-  assert.ok(gpuSummary.stats.some(s => s.label === 'GPU 核时' && s.value === '2 GPU·h'));
+  assert.equal(String(gpuSummary.scopeLabel), '你的用量');
+  assert.ok(gpuSummary.stats.some(s => String(s.label) === 'GPU 时间' && s.value === '2 GPU·h'));
 
   // Negative adjustment / negative_balance preserved and displayed.
   const negSummary = ui.extractMeteringSummary({scope: 'project', vcpu_seconds: -3600, memory_mib_seconds: 0, relay_bytes: -1048576, gpu_seconds: 0, negative_balance: true});
@@ -1799,7 +1812,7 @@ test('P1-5 & P1-6: verbatim control-plane quotas (committed_disk_gib, effective 
   await partialUI.refreshWorkspaceTelemetry();
   assert.equal(partialUI.node('members-telemetry-section').hidden, false);
   const partialMeterText = treeText(partialUI.node('members-metering-body'));
-  assert.match(partialMeterText, /计量数据暂不可用/);
+  assert.match(partialMeterText, /用量没有加载/);
   assert.doesNotMatch(partialMeterText, /0 vCPU·h/);
 
   // Legacy backend 404 fallback: silent, zero errors, restores legacy limits display.
@@ -2036,7 +2049,7 @@ test('R2 P1-2: during workspace switch, members reads are blocked, stale in-flig
   assert.equal(mReconcileCount, 1);
   assert.equal(mMix.app.user.project, 'proj-ai');
   assert.equal(mMix.app.quotasStatus, 'error');
-  assert.match(mMix.app.quotasError, /持续不一致/);
+  assert.match(String(mMix.app.quotasError), /其他工作空间/);
 });
 
 test('R2 P1-3: self-demotion followed by failed /api/session holds identityPendingSync lock across state 200 until /api/session succeeds', async () => {
@@ -2134,7 +2147,7 @@ test('R2 P2-1..P2-5 & physical pairing removal: uncertain JSON-parse/500 calibra
   assert.equal(await loopUI.refresh(), false);
   assert.equal(sessionLoops, 1);
   assert.equal(stateLoops, 2);
-  assert.match(loopUI.node('global-error').textContent, /持续不一致/);
+  assert.match(loopUI.node('global-error').textContent, /不同的工作空间/);
 
   // P2-3: staying on members view, switching to B with first state 500 then recovering auto-loads members (no fake empty state).
   const memRec = load();
@@ -2154,9 +2167,9 @@ test('R2 P2-1..P2-5 & physical pairing removal: uncertain JSON-parse/500 calibra
   });
   assert.equal(await memRec.switchWorkspace('proj-ai'), false);
   assert.equal(memberGetCount, 0);
-  // Before loaded, members table must NOT claim "暂无成员记录".
+  // Before loaded, members table must NOT claim "还没有成员".
   memRec.changeView('members');
-  assert.doesNotMatch(treeText(memRec.node('member-rows')), /暂无成员记录/);
+  assert.doesNotMatch(treeText(memRec.node('member-rows')), /还没有成员/);
   failState = false;
   assert.equal(await memRec.refresh(), true);
   await new Promise(r => setTimeout(r, 0));
@@ -2182,7 +2195,7 @@ test('R2 P2-1..P2-5 & physical pairing removal: uncertain JSON-parse/500 calibra
   failMeter = true;
   await staleUI.refreshWorkspaceTelemetry();
   assert.equal(staleUI.app.meteringStale, true);
-  assert.match(treeText(staleUI.node('members-metering-body')), /刷新失败.*缓存数据/);
+  assert.match(treeText(staleUI.node('members-metering-body')), /刷新失败.*数据/);
 
   const incompleteUI = load();
   incompleteUI.app.authorized = true; incompleteUI.app.connected = true;
@@ -2195,8 +2208,8 @@ test('R2 P2-1..P2-5 & physical pairing removal: uncertain JSON-parse/500 calibra
   });
   await incompleteUI.refreshWorkspaceTelemetry();
   assert.equal(incompleteUI.app.meteringStatus, 'error');
-  assert.match(treeText(incompleteUI.node('members-metering-body')), /计量数据暂不可用/);
-  assert.doesNotMatch(treeText(incompleteUI.node('members-metering-body')), /暂无累计计量记录/);
+  assert.match(treeText(incompleteUI.node('members-metering-body')), /用量没有加载/);
+  assert.doesNotMatch(treeText(incompleteUI.node('members-metering-body')), /还没有用量/);
 
   // P2-5: opening limits dialog does NOT overwrite top #metric-limit when control-plane quotas are active.
   const limUI = load();
@@ -2306,7 +2319,7 @@ test('R3 P1-1: member role divergence shares allowReconcile budget without infin
   assert.equal(uiA.app.identityPendingSync, true);
   assert.equal(uiA.isOwner(), false);
   assert.equal(uiA.node('invites-section').hidden, true);
-  assert.match(uiA.node('global-error').textContent, /持续不一致/);
+  assert.match(uiA.node('global-error').textContent, /不能更改/);
 
   // (b) Initial state returns foreign project (or 409), session returns A owner, members persists viewer -> strictly 1 /api/session call and locked.
   const uiB = load();
@@ -2355,7 +2368,7 @@ test('R3 P1-1: member role divergence shares allowReconcile budget without infin
   await new Promise(r => setTimeout(r, 20));
   assert.equal(sessionC, 1);
   assert.equal(membersCallsC, 1);
-  assert.match(uiC.membersState.error, /持续不一致/);
+  assert.match(String(uiC.membersState.error), /其他工作空间/);
 
   // (d) Normal switch into members view issues members & invites GET exactly once each (no duplicate load).
   const uiD = load();
@@ -2569,8 +2582,8 @@ test('R3 P2-1 & P2-2: rejected switch recovers interrupted members/invites loadi
     });
     await mUI.refreshWorkspaceTelemetry();
     assert.equal(mUI.app.meteringStatus, 'error');
-    assert.match(treeText(mUI.node('members-metering-body')), /计量数据暂不可用/);
-    assert.doesNotMatch(treeText(mUI.node('members-metering-body')), /暂无累计计量记录/);
+    assert.match(treeText(mUI.node('members-metering-body')), /用量没有加载/);
+    assert.doesNotMatch(treeText(mUI.node('members-metering-body')), /还没有用量/);
   }
 
   const zeroUI = load();
@@ -2585,7 +2598,7 @@ test('R3 P2-1 & P2-2: rejected switch recovers interrupted members/invites loadi
   await zeroUI.refreshWorkspaceTelemetry();
   assert.equal(zeroUI.app.meteringStatus, 'loaded');
   assert.match(treeText(zeroUI.node('members-metering-body')), /0 vCPU·h/);
-  assert.match(treeText(zeroUI.node('members-metering-body')), /暂无累计计量记录/);
+  assert.match(treeText(zeroUI.node('members-metering-body')), /还没有用量/);
 });
 
 test('R4 P1-1: old 409 arriving before self-demotion PUT 200 with session 503 preserves identityPendingSync lock until authoritative viewer session arrives', async () => {
@@ -2864,7 +2877,7 @@ test('R5 P1-1: in-flight self DELETE/PUT blocks polling switches/unlocks, uncert
     assert.equal(ui.app.selfMutationInFlight, 0);
     assert.equal(switchCalls, 0);
     assert.equal(ui.app.user.project, 'proj-ai');
-    assert.doesNotMatch(ui.node('toast').textContent, /已退出原工作空间/);
+    assert.doesNotMatch(ui.node('toast').textContent, /你已离开原工作空间/);
 
     if (status === 403 || status === 409) {
       assert.equal(ui.app.identityPendingSync, false);
@@ -2877,7 +2890,7 @@ test('R5 P1-1: in-flight self DELETE/PUT blocks polling switches/unlocks, uncert
       assert.equal(sessionCalls, 1);
       assert.equal(switchCalls, 0);
       assert.equal(ui.app.user.project, 'proj-ai');
-      assert.doesNotMatch(ui.node('toast').textContent, /已退出原工作空间/);
+      assert.doesNotMatch(ui.node('toast').textContent, /你已离开原工作空间/);
     }
   }
 
@@ -2912,7 +2925,7 @@ test('R5 P1-1: in-flight self DELETE/PUT blocks polling switches/unlocks, uncert
   assert.equal(await ncUI.refresh(), true);
   assert.equal(nonConcSwitch, 0);
   assert.equal(ncUI.app.user.project, 'proj-ai');
-  assert.doesNotMatch(ncUI.node('toast').textContent, /已退出原工作空间/);
+  assert.doesNotMatch(ncUI.node('toast').textContent, /你已离开原工作空间/);
 
   // (c) Self PUT held -> polling refresh stays locked; and old state 409 -> PUT 503 -> pre-write owner session is discarded & triggers 2nd post-write session.
   let resolveOldState, resolvePut, resolveSession1;
@@ -3028,8 +3041,8 @@ test('R5 P1-2: repeated polling refresh() during slow GET /api/session does not 
 
 test('new instances describe optional FUSE storage and invite placeholders align left', () => {
   const html = fs.readFileSync(__dirname + '/index.html', 'utf8');
-  assert.ok(html.includes('新建实例默认不挂载外部 FUSE 存储插件（按需在数据源中配置）'));
-  assert.ok(!html.includes('新建实例默认不挂载 JuiceFS'));
+  assert.ok(html.includes('默认不挂载外部 FUSE 存储插件（按需在数据源中配置）'));
+  assert.ok(!html.includes('默认不挂载 JuiceFS'));
   const css = fs.readFileSync(__dirname + '/styles.css', 'utf8');
   assert.match(css, /\.invites-table td\.empty\[colspan\]\s*\{[^}]*text-align:\s*left/);
 });
