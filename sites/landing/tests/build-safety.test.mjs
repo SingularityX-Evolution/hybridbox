@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join, parse, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { buildSite, SITE_MARKER } from '../scripts/site.mjs';
+import { buildSite, SITE_MARKER, VERSION } from '../scripts/site.mjs';
 import { checkSite } from '../scripts/check-site.mjs';
 import { assertSafeHref, assertSafeSlug, buildDocs, inline, resolveInsideRoot } from '../../docs/scripts/build.mjs';
 
@@ -75,6 +75,15 @@ test('buildSite succeeds for new, empty, and marker-managed directories and writ
     await mkdir(empty);
     await buildSite(empty);
     assert.deepEqual(await checkSite(empty), []);
+
+    // Landing JSON-LD softwareVersion matches the single VERSION constant.
+    for (const file of ['index.html', 'en/index.html', 'zh/index.html']) {
+      const html = await readFile(join(empty, file), 'utf8');
+      const match = html.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/);
+      assert.ok(match, `${file} missing JSON-LD`);
+      const app = JSON.parse(match[1])['@graph'].find((node) => node['@type'] === 'SoftwareApplication');
+      assert.equal(app?.softwareVersion, VERSION);
+    }
   });
 });
 
