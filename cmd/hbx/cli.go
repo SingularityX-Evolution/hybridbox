@@ -60,10 +60,12 @@ func takesCommandValue(name string, rest []string) bool {
 		return false
 	}
 	switch strings.TrimLeft(name, "-") {
-	case "h", "help", "all", "allow-trusted-lab", "check", "destroy-workdisk", "dev", "dry-run",
+	case "h", "help", "all", "all-users", "allow-trusted-lab", "check", "destroy-workdisk", "dev", "dry-run",
 		"force", "foreground", "no-browser", "no-wait", "pty", "stdin", "token-stdin",
-		"trusted-lab", "unlimited-vms", "wait", "writable", "y", "yes":
+		"refresh-host-key", "remove", "trusted-lab", "unlimited-vms", "writable", "write", "y", "yes":
 		return false
+	case "wait":
+		return len(rest) >= 3 && rest[0] == "ssh" && rest[1] == "key" && rest[2] == "add"
 	case "version":
 		return len(rest) > 0 && rest[0] == "update"
 	case "project":

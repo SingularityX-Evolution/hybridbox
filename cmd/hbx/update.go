@@ -266,7 +266,8 @@ func (a *app) updateNotice(ctx context.Context, command string) func() {
 		return noop
 	}
 	switch command {
-	case "update", "completion", "__complete", "mcp", "terminal", "port-forward", "daemon", "version", "help", "control", "node", "agent", "dev-idp":
+	case "update", "completion", "__complete", "mcp", "terminal", "port-forward", "ssh", "ssh-config", "ssh-proxy",
+		"daemon", "version", "help", "control", "node", "agent", "dev-idp":
 		return noop
 	}
 	home, err := os.UserHomeDir()

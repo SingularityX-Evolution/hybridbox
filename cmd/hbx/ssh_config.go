@@ -442,7 +442,9 @@ func (a *app) sshConfig(ctx context.Context, args []string, native bool) error {
 	if e != nil {
 		return e
 	}
-	path, e := filepath.Abs(a.readConfigPath())
+	// Pin the credentials actually used by open, even if another config
+	// appeared in the fallback search path during the request.
+	path, e := filepath.Abs(a.loadedPath)
 	if e != nil {
 		return e
 	}

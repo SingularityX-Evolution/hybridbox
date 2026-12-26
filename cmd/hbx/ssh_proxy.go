@@ -50,6 +50,11 @@ func (a *app) sshProxy(parent context.Context, args []string) error {
 		return errors.New("ssh-proxy requires binary stdio, --json is not supported")
 	}
 	fs := a.flags("ssh-proxy")
+	// Even explicit help must keep ProxyCommand stdout binary-only.
+	fs.Usage = func() {
+		fs.SetOutput(a.errout)
+		fs.PrintDefaults()
+	}
 	id := fs.String("binding", "", "immutable local binding ID")
 	if e := parse(fs, args); e != nil {
 		return e

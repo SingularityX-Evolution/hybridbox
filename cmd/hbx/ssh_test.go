@@ -6,13 +6,16 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
@@ -175,6 +178,106 @@ func TestSSHCLIWithPinnedControl(t *testing.T) {
 		if e != nil || strings.Contains(out+diag, "fixture-user") || strings.Contains(out+diag, pub.HostKey) {
 			t.Fatalf("SSH CLI %v failed: %v %s", args, e, diag)
 		}
+	}
+}
+
+func TestSSHGlobalFlags(t *testing.T) {
+	t.Setenv("HBX_CONFIG", "")
+	t.Setenv("HBX_NO_AUTO_JSON", "")
+	for _, cmd := range []string{
+		"ssh-proxy sbx-a --binding b",
+		"ssh sbx-a -- echo --json --config foreign -o json",
+		"ssh config sbx-a --write", "ssh-config sbx-a --remove",
+		"ssh config sbx-a --refresh-host-key", "ssh key list sbx-a --all-users",
+		"ssh key add sbx-a --wait --json", // the value belongs to --wait, even if invalid
+	} {
+		want := strings.Fields(cmd)
+		args := slices.Clone(want)
+		wantQuiet := !slices.Contains(args, "--")
+		if wantQuiet {
+			args = append(args, "--quiet")
+		}
+		a := app{out: io.Discard}
+		got, err := a.globals(args)
+		if err != nil || a.json || a.quiet != wantQuiet || !slices.Equal(got, want) {
+			t.Errorf("global flags changed %q: %v json=%t quiet=%t err=%v", cmd, got, a.json, a.quiet, err)
+		}
+	}
+	for _, cmd := range []string{"ssh-proxy sbx-a -o json", "--json ssh-proxy sbx-a", "ssh-proxy sbx-a --output=json", "ssh-proxy --help"} {
+		out, diag, err := callRemoteCLI(filepath.Join(t.TempDir(), "absent"), strings.Fields(cmd), "")
+		if err == nil || out != "" || diag == "" || (!strings.Contains(cmd, "--help") && !strings.Contains(diag, "binary stdio")) {
+			t.Errorf("proxy output for %q: %q %q %v", cmd, out, diag, err)
+		}
+	}
+}
+
+func TestSSHNoUpdateNotice(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HBX_NO_UPDATE_CHECK", "")
+	oldVersion, enabled, tty := version, enableNotices, isTerminal
+	defer func() { version, enableNotices, isTerminal = oldVersion, enabled, tty }()
+	version, enableNotices = "v1.0.0", true
+	isTerminal = func(io.Writer) bool { return true }
+	dir := filepath.Join(home, ".hbx")
+	if err := client.EnsurePrivateDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	cache, _ := json.Marshal(notice{Checked: time.Now(), Latest: "v1.0.1"})
+	if err := client.WritePrivateFile(filepath.Join(dir, "update-check.json"), cache); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range []string{"ssh", "ssh-proxy", "ssh-config", "list"} {
+		var out, diag bytes.Buffer
+		a := app{out: &out, errout: &diag}
+		a.updateNotice(t.Context(), cmd)()
+		if out.Len() != 0 || (diag.Len() != 0) != (cmd == "list") {
+			t.Errorf("unexpected update notice for %s: %q %q", cmd, out.String(), diag.String())
+		}
+	}
+}
+
+func TestSSHConfigLookup(t *testing.T) {
+	home := t.TempDir()
+	t.Chdir(t.TempDir())
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HBX_CONFIG", "")
+	t.Setenv("HBX_NO_AUTO_JSON", "")
+	path := remoteCLIConfig(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/sandboxes" {
+			t.Errorf("unexpected route %s", r.URL.Path)
+		}
+		// Stop after authenticated discovery, before spawning a native client.
+		_ = json.NewEncoder(w).Encode([]protocol.Sandbox{})
+	})
+	cfg, err := client.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{filepath.Join(home, defaultConfig), defaultConfig, ".sbx/client.json", filepath.Join(home, ".sbx", "client.json")}
+	for _, p := range paths {
+		if err := client.Save(p, cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range paths {
+		for _, cmd := range []string{"ssh missing -- echo --json", "ssh key list missing", "ssh config missing"} {
+			a := app{out: io.Discard, errout: io.Discard}
+			err := a.dispatch(t.Context(), strings.Fields(cmd))
+			if err == nil || !strings.Contains(err.Error(), "sandbox not found") || a.json || a.loadedPath != p {
+				t.Fatalf("%s: loaded %q, want %q: %v", cmd, a.loadedPath, p, err)
+			}
+		}
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HBX_CONFIG", filepath.Join(home, "missing"))
+	out, diag, err := callRemoteCLI(path, []string{"ssh-proxy", "missing"}, "")
+	if err == nil || out != "" || !strings.Contains(diag, "sandbox not found") || json.Valid([]byte(diag)) {
+		t.Fatalf("proxy with leading --config: %q %q %v", out, diag, err)
 	}
 }
 
