@@ -102,6 +102,8 @@ func TestPostgresLifecycle(t *testing.T) {
 		{"InviteLastUseIsAtomic", TestInviteLastUseIsAtomic},
 		{"TenantRegistration", TestTenantRegistrationModes},
 		{"RegistrationAdmission", TestRegistrationAdmission},
+		{"RegistrationEligibility", TestRegistrationEligibility},
+		{"SandboxCreateEligibility", TestSandboxCreateEligibility},
 		{"OpenRegistrationCapacity", TestOpenRegistrationCapacity},
 		{"SandboxCreateAdmission", TestSandboxCreateAdmission},
 		{"SandboxCreateRate", TestSandboxCreateRate},

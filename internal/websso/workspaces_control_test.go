@@ -7,12 +7,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/control"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/coreos/go-oidc/v3/oidc"
 )
 
 // Exercise the actual directory, OIDC signature verification, quota and
@@ -169,4 +171,99 @@ func TestWorkspaceControlRoundTrip(t *testing.T) {
 	}
 	call(bob, "POST", "/api/session/project", `{"project_id":"`+project+`"}`, 403)
 	call(bob, "GET", "/api/session", "", 200)
+}
+
+// Use the actual callback, invitation transaction and control membership
+// resolution. A pre-existing session would miss the first-login failure.
+func TestInviteLoginAtCapacity(t *testing.T) {
+	f := setup(t)
+	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/jwks" {
+			f.issuer.Config.Handler.ServeHTTP(w, r)
+			return
+		}
+		origin := "http://" + r.Host
+		respond(w, 200, map[string]string{"issuer": origin, "jwks_uri": origin + "/jwks"})
+	}))
+	defer issuer.Close()
+	f.claims = map[string]any{"iss": issuer.URL}
+	f.s.verifier = oidc.NewVerifier(issuer.URL, oidc.NewRemoteKeySet(t.Context(), issuer.URL+"/jwks"), &oidc.Config{ClientID: "client"})
+	backend, err := control.New(control.Config{StateDir: t.TempDir(), Issuer: issuer.URL, ClientID: "client",
+		Project: "root", Members: map[string]string{"admin": "owner"}, RegistrationMode: protocol.RegistrationOpen, MaxOpenRegistrations: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	api := httptest.NewTLSServer(backend.Handler())
+	defer api.Close()
+	f.s.cfg.ControlURL, f.s.controlClient = api.URL, api.Client()
+	admin, csrf := f.login("admin")
+	create := onboardingRequest(f.s, "POST", "/api/workspaces", `{"slug":"invited"}`, admin, csrf)
+	var team struct {
+		Workspace protocol.Workspace `json:"workspace"`
+	}
+	if create.Code != 201 || json.Unmarshal(create.Body.Bytes(), &team) != nil {
+		t.Fatal("create team", create.Code)
+	}
+	issue := onboardingRequest(f.s, "POST", "/api/workspaces/invites", `{"role":"operator","max_uses":2}`, admin, csrf)
+	var invite struct {
+		Token string `json:"token"`
+	}
+	if issue.Code != 201 || json.Unmarshal(issue.Body.Bytes(), &invite) != nil || len(invite.Token) != 43 {
+		t.Fatal("issue invite", issue.Code)
+	}
+	callback := func(sub, next string) *httptest.ResponseRecorder {
+		q, c := f.beginAt("/auth/login?next=" + url.QueryEscape(next))
+		return f.request("GET", "/auth/callback?state="+q.Get("state")+"&code="+sub, c, nil)
+	}
+	join := func(sub string) {
+		t.Helper()
+		next := "/console/?tab=members&invite=" + invite.Token
+		landing := f.request("GET", next, nil, nil)
+		redirect, err := url.Parse(landing.Header().Get("Location"))
+		if err != nil || landing.Code != 303 || redirect.Path != "/login" || redirect.Query().Get("next") != next {
+			t.Fatal("invitation lost during login redirect")
+		}
+		page := callback(sub, redirect.Query().Get("next"))
+		binding := findCookie(page, inviteCookie)
+		match := regexp.MustCompile(`name="state" value="([^"]+)"`).FindStringSubmatch(page.Body.String())
+		if page.Code != 200 || page.Header().Get("Referrer-Policy") != "origin" || binding == nil || findCookie(page, sessionCookie) != nil || len(match) != 2 || strings.Contains(page.Body.String(), invite.Token) {
+			t.Fatal("expected consent without a project session or exposed invitation", page.Code)
+		}
+		confirm := func(state string) *httptest.ResponseRecorder {
+			body := url.Values{"state": {state}}.Encode()
+			r := httptest.NewRequest("POST", f.s.cfg.PublicOrigin+"/auth/invite", strings.NewReader(body))
+			r.Header.Set("Origin", f.s.cfg.PublicOrigin)
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			r.AddCookie(binding)
+			w := httptest.NewRecorder()
+			f.s.Handler().ServeHTTP(w, r)
+			return w
+		}
+		if confirm("wrong").Code != 403 {
+			t.Fatal("accepted wrong transaction state")
+		}
+		w := confirm(match[1])
+		c := findCookie(w, sessionCookie)
+		if w.Code != 303 || c == nil || w.Header().Get("Location") != "/console/?tab=members" {
+			t.Fatal("invited login failed", w.Code)
+		}
+		if confirm(match[1]).Code != 403 {
+			t.Fatal("replayed confirmation")
+		}
+		var view struct {
+			User       Identity             `json:"user"`
+			Workspaces []protocol.Workspace `json:"workspaces"`
+		}
+		session := f.request("GET", "/api/session", c, nil)
+		if session.Code != 200 || json.Unmarshal(session.Body.Bytes(), &view) != nil || view.User.Subject != sub ||
+			view.User.Project != team.Workspace.ProjectID || view.User.Role != "operator" || len(view.Workspaces) != 1 || view.Workspaces[0].Personal {
+			t.Fatal("expected only the invited project", session.Code)
+		}
+	}
+	join("early")
+	// The only personal slot is still free, then becomes full.
+	f.login("ordinary")
+	join("late")
+	expectLoginError(t, callback("overflow", "/console/"), "unavailable", "/console/")
 }

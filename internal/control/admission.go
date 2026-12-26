@@ -1,6 +1,7 @@
 package control
 
 import (
+	lru "container/list"
 	"errors"
 	"fmt"
 	"math"
@@ -43,25 +44,37 @@ func (b tokenBucket) outstanding(now time.Time, rps float64) float64 {
 	return max(0, b.spent-max(0, now.Sub(b.at).Seconds())*rps)
 }
 
-func (b tokenBucket) take(now time.Time, rps float64, burst int) (tokenBucket, error) {
+func (b tokenBucket) take(now time.Time, rps float64, burst int) (tokenBucket, int) {
 	if rps == 0 {
-		return b, nil
+		return b, 0
 	}
 	next := b.outstanding(now, rps) + 1
 	if excess := next - float64(max(1, burst)); excess > 0 {
-		seconds := min(86400, math.Ceil(excess/rps))
-		return b, &apiError{status: 429, code: "rate_limited", msg: "request rate exceeded", retryAfter: max(1, int(seconds))}
+		seconds := math.Ceil(excess / rps)
+		if seconds >= float64(math.MaxInt) {
+			return b, math.MaxInt
+		}
+		return b, max(1, int(seconds))
 	}
-	return tokenBucket{at: now, spent: next}, nil
+	return tokenBucket{at: now, spent: next}, 0
 }
 
 const maxRegistrationSubjects = 4096
 
+func rateLimited(seconds int) error {
+	return &apiError{status: 429, code: "rate_limited", msg: "request rate exceeded", retryAfter: seconds}
+}
+
+type subjectBucket struct {
+	key    string
+	bucket tokenBucket
+}
+
 type admissionState struct {
 	mu                   sync.Mutex
 	registration, create tokenBucket
-	subjects             map[string]tokenBucket
-	lastSweep            time.Time
+	subjects             map[string]*lru.Element
+	recent               lru.List
 	inflight             int
 	byUser               map[string]int
 }
@@ -75,35 +88,34 @@ func (s *Server) admitRegistration(subject string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := s.now()
-	global, err := a.registration.take(now, cfg.RegistrationRPS, cfg.RegistrationBurst)
-	if err != nil {
-		return err
-	}
+	global, wait := a.registration.take(now, cfg.RegistrationRPS, cfg.RegistrationBurst)
 	if rate := cfg.RegistrationSubjectRPS; rate > 0 {
-		b, found := a.subjects[subject]
-		if !found && len(a.subjects) >= maxRegistrationSubjects {
-			// Reclaim only fully refilled buckets. Never reset active limits
-			// under key churn or scan the whole map on every rejection.
-			if now.Sub(a.lastSweep) >= time.Second {
-				a.lastSweep = now
-				for key, bucket := range a.subjects {
-					if bucket.outstanding(now, rate) == 0 {
-						delete(a.subjects, key)
-					}
-				}
+		elem := a.subjects[subject]
+		var b tokenBucket
+		if elem != nil {
+			a.recent.MoveToFront(elem)
+			b = elem.Value.(subjectBucket).bucket
+		}
+		next, subjectWait := b.take(now, rate, cfg.RegistrationSubjectBurst)
+		if delay := max(wait, subjectWait); delay > 0 {
+			return rateLimited(delay)
+		}
+		// Evict only for an admitted subject. LRU keeps a busy subject's
+		// debt across churn even when all 4096 buckets are still refilling.
+		if elem == nil {
+			if a.subjects == nil {
+				a.subjects = make(map[string]*lru.Element)
 			}
 			if len(a.subjects) >= maxRegistrationSubjects {
-				return &apiError{status: 429, code: "rate_limited", msg: "registration busy", retryAfter: 1}
+				old := a.recent.Remove(a.recent.Back()).(subjectBucket)
+				delete(a.subjects, old.key)
 			}
+			elem = a.recent.PushFront(nil)
+			a.subjects[subject] = elem
 		}
-		next, err := b.take(now, rate, cfg.RegistrationSubjectBurst)
-		if err != nil {
-			return err
-		}
-		if a.subjects == nil {
-			a.subjects = make(map[string]tokenBucket)
-		}
-		a.subjects[subject] = next
+		elem.Value = subjectBucket{subject, next}
+	} else if wait > 0 {
+		return rateLimited(wait)
 	}
 	a.registration = global
 	return nil
@@ -117,13 +129,13 @@ func (s *Server) admitCreate(subject string) error {
 	a := &s.admission
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if (cfg.MaxInflightSandboxCreates > 0 && a.inflight >= cfg.MaxInflightSandboxCreates) ||
-		(cfg.MaxInflightSandboxCreatesPerUser > 0 && a.byUser[subject] >= cfg.MaxInflightSandboxCreatesPerUser) {
+	if (cfg.MaxInflightSandboxCreatesPerUser > 0 && a.byUser[subject] >= cfg.MaxInflightSandboxCreatesPerUser) ||
+		(cfg.MaxInflightSandboxCreates > 0 && a.inflight >= cfg.MaxInflightSandboxCreates) {
 		return &apiError{status: 429, code: "too_many_concurrent_creates", msg: "too many concurrent sandbox create requests", retryAfter: 1}
 	}
-	next, err := a.create.take(s.now(), cfg.SandboxCreateRPS, cfg.SandboxCreateBurst)
-	if err != nil {
-		return err
+	next, wait := a.create.take(s.now(), cfg.SandboxCreateRPS, cfg.SandboxCreateBurst)
+	if wait > 0 {
+		return rateLimited(wait)
 	}
 	a.create = next
 	if cfg.MaxInflightSandboxCreates > 0 {

@@ -416,23 +416,6 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		s.serveNodeEvents(w, r, a)
 		return
 	}
-	// Admit verified requests before the single-writer queue. Inside
-	// createSandbox the mutex would hide all concurrent creates.
-	if a.token != nil && r.Method == http.MethodPost {
-		switch r.URL.Path {
-		case "/v1/register", "/v1/workspaces":
-			if err := s.admitRegistration(a.subject); err != nil {
-				writeError(w, err)
-				return
-			}
-		case "/v1/sandboxes":
-			if err := s.admitCreate(a.subject); err != nil {
-				writeError(w, err)
-				return
-			}
-			defer s.releaseCreate(a.subject)
-		}
-	}
 	if err := s.mu.LockContext(r.Context()); err != nil {
 		return
 	}

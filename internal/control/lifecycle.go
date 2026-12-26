@@ -222,12 +222,38 @@ func operationResponse(w http.ResponseWriter, o protocol.Operation) {
 	write(w, http.StatusAccepted, o)
 }
 func (s *Server) createSandbox(w http.ResponseWriter, r *http.Request, a actor) error {
-	if a.role == "viewer" {
+	if a.role != "owner" && a.role != "operator" {
 		return fail(403, "forbidden", "write role required")
 	}
+	// The caller has already authorized membership under the writer lock.
+	if err := s.admitCreate(a.subject); err != nil {
+		return err
+	}
+	defer s.releaseCreate(a.subject)
 	var b protocol.Sandbox
-	if e := read(r, &b); e != nil {
-		return e
+	if s.cfg.MaxInflightSandboxCreates > 0 || s.cfg.MaxInflightSandboxCreatesPerUser > 0 {
+		// Slow request bodies must not monopolize the writer or hide
+		// concurrent requests. Restore the caller's lock even on panic.
+		err := func() error {
+			s.mu.Unlock()
+			defer s.mu.Lock()
+			return read(r, &b)
+		}()
+		if err != nil {
+			return err
+		}
+		if err := r.Context().Err(); err != nil {
+			return err
+		}
+		// Never switch to a fallback project on revocation or demotion.
+		if err := s.authorizeIdentity(r, &a, a.project); err != nil {
+			return err
+		}
+		if a.role != "owner" && a.role != "operator" {
+			return fail(403, "forbidden", "write role required")
+		}
+	} else if err := read(r, &b); err != nil {
+		return err
 	}
 	scope := "create"
 	if a.project != s.cfg.Project {

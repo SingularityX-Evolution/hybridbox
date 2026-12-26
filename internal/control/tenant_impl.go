@@ -180,6 +180,18 @@ const personalLookupSQL = `SELECT o.org_id,o.disabled,p.project_id FROM organiza
  LEFT JOIN projects p ON p.org_id=o.org_id AND p.slug='personal' AND p.disabled=0
  WHERE o.personal=1 AND o.created_by=$1 AND LENGTH(o.created_by)=LENGTH($1)`
 
+func (d *tenantDirectory) checkRegistrationBlock(q querier, subject string) error {
+	var seen int
+	err := q.QueryRow(registrationBlockSQL, subject, d.s.cfg.Project).Scan(&seen)
+	if err == nil {
+		return tenantDenied()
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return databaseUnavailable()
+	}
+	return nil
+}
+
 func (d *tenantDirectory) register(a actor, requested string) (protocol.ProjectMember, error) {
 	if !d.canRegister(a) {
 		return protocol.ProjectMember{}, tenantDenied()
@@ -187,18 +199,13 @@ func (d *tenantDirectory) register(a actor, requested string) (protocol.ProjectM
 	var m protocol.ProjectMember
 	err := d.s.tx(func(tx *storeTx) error {
 		// Memberships controlled by another tenant cannot veto registration.
-		var seen int
-		err := tx.QueryRow(registrationBlockSQL, a.subject, d.s.cfg.Project).Scan(&seen)
-		if err == nil {
-			return tenantDenied()
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
+		if err := d.checkRegistrationBlock(tx, a.subject); err != nil {
 			return err
 		}
 		var org string
 		var disabled bool
 		var project sql.NullString
-		err = tx.QueryRow(personalLookupSQL, a.subject).Scan(&org, &disabled, &project)
+		err := tx.QueryRow(personalLookupSQL, a.subject).Scan(&org, &disabled, &project)
 		if err == nil {
 			if disabled || !project.Valid || (requested != "" && requested != project.String) {
 				return tenantDenied()
@@ -211,13 +218,18 @@ func (d *tenantDirectory) register(a actor, requested string) (protocol.ProjectM
 				return tenantDenied()
 			}
 			m = members[0]
-			return nil
+			return d.s.admitRegistration(a.subject)
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 		if requested != "" {
 			return tenantDenied()
+		}
+		// Both explicit registration and first-time identity provisioning
+		// reach this point only after eligibility and revocation checks.
+		if err := d.s.admitRegistration(a.subject); err != nil {
+			return err
 		}
 		// Server.mu and the store's exclusive writer lock serialize this
 		// transaction with every other registration. Disabled personal
@@ -282,13 +294,6 @@ func (d *tenantDirectory) AuthorizeActor(q querier, r *http.Request, a *actor, r
 	if q != d.s.store.db {
 		return tenantDenied()
 	}
-	// GET identity can also provision a personal project. Charge only
-	// this fallback, never a returning member or an already charged POST.
-	if !explicit && d.canRegister(*a) {
-		if err := d.s.admitRegistration(a.subject); err != nil {
-			return err
-		}
-	}
 	m, err := d.register(*a, requested)
 	if err != nil {
 		return err
@@ -344,7 +349,7 @@ func (d *tenantDirectory) route(w http.ResponseWriter, r *http.Request, a actor)
 	}
 	// Acceptance authorizes the verified subject using the invite itself.
 	// No current membership (or selected project) is required.
-	if r.URL.Path == "/v1/invites/accept" {
+	if r.URL.Path == "/v1/invites/accept" || r.URL.Path == "/v1/invites/redeem" {
 		if r.Method != "POST" {
 			return tenantMethod()
 		}
