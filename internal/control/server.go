@@ -19,6 +19,7 @@ import (
 	"net/netip"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +31,10 @@ import (
 )
 
 type Config struct {
+	RegistrationRPS, RegistrationSubjectRPS, SandboxCreateRPS                         float64
+	RegistrationBurst, RegistrationSubjectBurst, SandboxCreateBurst                   int
+	MaxOpenRegistrations, MaxInflightSandboxCreates, MaxInflightSandboxCreatesPerUser int
+
 	Version                                                     string
 	SnapshotStoreURL, SnapshotStoreBucket, SnapshotStorePrefix  string
 	SnapshotStoreRegion, SnapshotStoreLocalDir, SnapshotKEKPath string
@@ -54,6 +59,7 @@ type Config struct {
 	RemoteFactories                      map[string]RemoteProviderFactory
 }
 type Server struct {
+	admission          admissionState
 	cancelM2           context.CancelFunc
 	closeOnce          sync.Once
 	closeErr           error
@@ -147,12 +153,13 @@ type actor struct {
 	node           *protocol.Node
 }
 type apiError struct {
-	status    int
-	code, msg string
+	status     int
+	code, msg  string
+	retryAfter int
 }
 
 func (e *apiError) Error() string             { return e.msg }
-func fail(status int, code, msg string) error { return &apiError{status, code, msg} }
+func fail(status int, code, msg string) error { return &apiError{status: status, code: code, msg: msg} }
 func (cfg *Config) normalizeExtraClientIDs() error {
 	seen := map[string]bool{cfg.ClientID: true}
 	var extra []string
@@ -493,7 +500,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		s.serveNodeEvents(w, r, a)
 		return
 	}
-	s.mu.Lock()
+	if err := s.mu.LockContext(r.Context()); err != nil {
+		return
+	}
 	defer s.mu.Unlock()
 	if r.Context().Err() != nil {
 		return
@@ -841,6 +850,9 @@ func write(w http.ResponseWriter, status int, v any) {
 func writeError(w http.ResponseWriter, e error) {
 	var a *apiError
 	if errors.As(e, &a) {
+		if a.retryAfter > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(a.retryAfter))
+		}
 		write(w, a.status, protocol.APIError{Code: a.code, Message: a.msg})
 		return
 	}

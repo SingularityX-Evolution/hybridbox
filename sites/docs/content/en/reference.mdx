@@ -7,6 +7,8 @@ This page is the authoritative list of what Hybridbox does today and what is pla
 
 ## Shipped
 
+`v0.2.0` was released on 2026-12-27 (including `hbx port-forward` and `hbx mcp`) and supersedes `v0.1.0` (2026-12-23).
+
 | Capability | Since | Source | How to verify |
 | --- | --- | --- | --- |
 | MIT license, public source | `v0.1.0` | `LICENSE` | Read the repository |
@@ -18,12 +20,12 @@ This page is the authoritative list of what Hybridbox does today and what is pla
 | Organizations, projects, RBAC, atomic quotas, `int64` usage ledger | `v0.1.0` | `internal/control/tenant_impl.go`, `quota_impl.go`, `metering_impl.go` | `go test ./internal/control`, PostgreSQL 17 CI job |
 | Copy-on-write disks and one-way warm pool | `v0.1.0` | `internal/warmpool`, runtime packages | `hbx node warm-pool status --node ID` |
 | SHA-256 verified one-line installers | `v0.1.0` | `sites/landing/dist/install.sh`, `install.ps1` | `python3 -m unittest scripts/test_install_scripts.py` |
-| Hosted Beta console with GitHub sign-in and node pairing | `main` (toward `v0.2.0`) | `internal/websso`, `sites/console` | [app.hybridbox.singularity-x.ai/console/](https://app.hybridbox.singularity-x.ai/console/) |
-| Web workspaces, invitations and quota views | `main` (toward `v0.2.0`) | `internal/control/invites.go`, `workspaces.go` | Console browser tests |
-| `hbx port-forward` and guest port discovery | `main` (toward `v0.2.0`) | `cmd/hbx/port_forward.go` | `go test ./cmd/hbx` |
-| Stdio MCP server (`hbx mcp`) for agent tools | `main` (toward `v0.2.0`; not in `v0.1.0`) | `cmd/hbx/mcp.go`, `internal/mcp/server.go` | `go test ./cmd/hbx ./internal/mcp` |
-| Isolated preview origins on `*.preview.hybridbox.singularity-x.ai` and a multi-tab console | `main` (toward `v0.2.0`) | `internal/websso/preview.go`, `sites/console` | `go test ./internal/websso` |
-| Same-domain bilingual docs, `llms.txt` and `llms-full.txt` | `main` (toward `v0.2.0`) | `sites/docs`, `sites/landing/scripts/site.mjs` | `npm run check:content` in `sites/docs` |
+| Hosted Beta console with GitHub sign-in and node pairing | `v0.2.0` | `internal/websso`, `sites/console` | [app.hybridbox.singularity-x.ai/console/](https://app.hybridbox.singularity-x.ai/console/) |
+| Web workspaces, invitations and quota views | `v0.2.0` | `internal/control/invites.go`, `workspaces.go` | Console browser tests |
+| `hbx port-forward` and guest port discovery | `v0.2.0` | `cmd/hbx/port_forward.go` | `go test ./cmd/hbx` |
+| Stdio MCP server (`hbx mcp`) for agent tools | `v0.2.0` | `cmd/hbx/mcp.go`, `internal/mcp/server.go` | `go test ./cmd/hbx ./internal/mcp` |
+| Isolated preview origins on `*.preview.hybridbox.singularity-x.ai` and a multi-tab console | `v0.2.0` | `internal/websso/preview.go`, `sites/console` | `go test ./internal/websso` |
+| Same-domain bilingual docs, `llms.txt` and `llms-full.txt` | `v0.2.0` | `sites/docs`, `sites/landing/scripts/site.mjs` | `npm run check:content` in `sites/docs` |
 
 ## Roadmap
 

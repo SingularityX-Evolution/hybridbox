@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join, parse, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { buildSite, SITE_MARKER } from '../scripts/site.mjs';
+import { buildSite, SITE_MARKER, VERSION } from '../scripts/site.mjs';
 import { checkSite } from '../scripts/check-site.mjs';
 import { assertSafeHref, assertSafeSlug, buildDocs, inline, resolveInsideRoot } from '../../docs/scripts/build.mjs';
 
@@ -75,6 +75,15 @@ test('buildSite succeeds for new, empty, and marker-managed directories and writ
     await mkdir(empty);
     await buildSite(empty);
     assert.deepEqual(await checkSite(empty), []);
+
+    // Landing JSON-LD softwareVersion matches the single VERSION constant.
+    for (const file of ['index.html', 'en/index.html', 'zh/index.html']) {
+      const html = await readFile(join(empty, file), 'utf8');
+      const match = html.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/);
+      assert.ok(match, `${file} missing JSON-LD`);
+      const app = JSON.parse(match[1])['@graph'].find((node) => node['@type'] === 'SoftwareApplication');
+      assert.equal(app?.softwareVersion, VERSION);
+    }
   });
 });
 
@@ -105,6 +114,28 @@ test('checkSite validates real file mode on install.sh', async () => {
     await chmod(join(dir, 'install.sh'), 0o644);
     const failures = await checkSite(dir);
     assert.ok(failures.some((msg) => /install\.sh mode/i.test(msg)), `expected mode failure, got: ${failures.join('; ')}`);
+  });
+});
+
+test('checkSite rejects stale v0.2.0 wording in llms-full.txt including Markdown backticks', async () => {
+  await withTempDir(async (dir) => {
+    await buildSite(dir);
+    const llmsPath = join(dir, 'llms-full.txt');
+    const clean = await readFile(llmsPath, 'utf8');
+
+    for (const stale of [
+      'on `main` toward `v0.2.0`',
+      'planned for `v0.2.0`',
+      'implemented on `main` for `v0.2.0`',
+      'v0.2.0 is in preparation',
+    ]) {
+      await writeFile(llmsPath, `${clean}\n${stale}\n`);
+      const failures = await checkSite(dir);
+      assert.ok(
+        failures.some((msg) => /llms-full\.txt still describes v0\.2\.0 as in preparation/i.test(msg)),
+        `expected stale wording failure for "${stale}", got: ${failures.join('; ')}`,
+      );
+    }
   });
 });
 

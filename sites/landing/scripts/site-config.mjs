@@ -1,4 +1,5 @@
 // Paths and the landing page texts, shared by site.mjs and check-site.mjs.
+import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -20,4 +21,10 @@ export const TEXT = {
     locale: 'zh_CN', htmlLang: 'zh-CN',
   },
 };
-export const VERSION = '0.1.0'; // latest published release; v0.2.0 is in preparation
+
+const DOCS_PKG = JSON.parse(readFileSync(join(LANDING, '..', 'docs', 'package.json'), 'utf8'));
+if (typeof DOCS_PKG.version !== 'string' || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(DOCS_PKG.version)) {
+  throw new Error(`invalid version in sites/docs/package.json: ${DOCS_PKG.version}`);
+}
+export const VERSION = DOCS_PKG.version;
+export const RELEASE_DATE = '2026-12-27';

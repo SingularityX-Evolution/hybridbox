@@ -75,6 +75,7 @@ type Identity struct {
 	OrgID   string `json:"org_id"`
 }
 type transaction struct {
+	invite                         *inviteLogin
 	binding, verifier, nonce, next string
 	expires                        time.Time
 }
@@ -571,6 +572,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			s.login(w, r)
 			return
 		}
+	case "/auth/invite":
+		if r.Method == http.MethodPost {
+			s.confirmInvite(w, r)
+			return
+		}
 	case "/auth/callback":
 		if r.Method == "GET" {
 			s.callback(w, r)
@@ -830,7 +836,7 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 	binding, e := r.Cookie(transactionCookie)
 	s.mu.Lock()
 	tx, ok := s.transactions[state]
-	if ok && e == nil && equal(tx.binding, binding.Value) {
+	if ok && tx.invite == nil && e == nil && equal(tx.binding, binding.Value) {
 		delete(s.transactions, state)
 	} else {
 		ok = false
@@ -895,10 +901,19 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		redirectLogin(w, r, tx.next, "failed")
 		return
 	}
-	identity, e := s.lookupIdentity(r.Context(), raw, "")
+	// An unscoped identity lookup may provision a personal organization.
+	// Complete an invitation first, only with the user's explicit consent.
+	if s.promptInvite(w, tx.next, raw, id) {
+		return
+	}
+	s.finishLogin(w, r, tx.next, raw, id, "")
+}
+
+func (s *Server) finishLogin(w http.ResponseWriter, r *http.Request, next, raw string, id *oidc.IDToken, project string) {
+	identity, e := s.lookupIdentity(r.Context(), raw, project)
 	if e != nil && !errors.Is(e, errDenied) {
 		s.logCallback("identity", callbackErrorClass(e, "unavailable"))
-		redirectLogin(w, r, tx.next, "unavailable")
+		redirectLogin(w, r, next, "unavailable")
 		return
 	}
 	if e != nil || identity.Subject != id.Subject {
@@ -907,7 +922,7 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 			class = "denied"
 		}
 		s.logCallback("identity", class)
-		redirectLogin(w, r, tx.next, "denied")
+		redirectLogin(w, r, next, "denied")
 		return
 	}
 	expires := s.now().Add(time.Duration(s.cfg.SessionTTLSeconds) * time.Second)
@@ -919,7 +934,7 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 	if len(s.sessions) >= maxSessions {
 		s.mu.Unlock()
 		s.logCallback("session", "capacity")
-		redirectLogin(w, r, tx.next, "unavailable")
+		redirectLogin(w, r, next, "unavailable")
 		return
 	}
 	s.sessions[v.id] = v
@@ -930,7 +945,7 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 	}
 	cookie(w, sessionCookie, v.id, max(1, int(expires.Sub(s.now()).Seconds())))
 	s.logCallback("complete", "success")
-	http.Redirect(w, r, tx.next, http.StatusSeeOther)
+	http.Redirect(w, r, next, http.StatusSeeOther)
 }
 
 // Only fixed stage/class names enter the private service log. OAuth errors may

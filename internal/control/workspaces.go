@@ -94,6 +94,14 @@ func (d *tenantDirectory) createWorkspace(w http.ResponseWriter, r *http.Request
 			}
 			return fail(429, "quota_exceeded", "active team limit reached")
 		}
+		if d.s.cfg.RegistrationRPS > 0 || d.s.cfg.RegistrationSubjectRPS > 0 {
+			if err := d.checkRegistrationBlock(tx, a.subject); err != nil {
+				return err
+			}
+			if err := d.s.admitRegistration(a.subject); err != nil {
+				return err
+			}
+		}
 		var exists int
 		err = tx.QueryRow("SELECT 1 FROM organizations WHERE slug=$1", space.Slug).Scan(&exists)
 		if err == nil {
