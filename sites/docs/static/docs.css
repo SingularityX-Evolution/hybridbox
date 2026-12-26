@@ -1,0 +1,90 @@
+/* Hybridbox documentation: static pages, no scripts. Fonts come from the landing page. */
+@font-face { font-family: "Cast"; src: url("/text.woff2") format("woff2"); font-weight: 400 700; font-stretch: 75% 100%; font-display: swap; }
+@font-face { font-family: "Cast Wide"; src: url("/wide.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Cast Mono"; src: url("/mono.woff2") format("woff2"); font-weight: 100 800; font-stretch: 75% 112.5%; font-display: swap; }
+
+:root {
+  --bg: #e9edf0; --paper: #f7f9fa; --ink: #101415; --soft: #4a5559; --line: #c3cbcf; --edge: #7b878c;
+  --orange: #ff7a1a; --blue: #0a2bdc; --code-bg: #dfe5e8;
+  --text: "Cast", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif;
+  --mono: "Cast Mono", ui-monospace, Menlo, Consolas, "PingFang SC", monospace;
+  --wide: "Cast Wide", "Cast", "PingFang SC", "Microsoft YaHei", sans-serif;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #0f1213; --paper: #161a1c; --ink: #e8ecee; --soft: #a5b0b4; --line: #2c3337; --edge: #5d686d; --blue: #8fa4ff; --code-bg: #1e2427; }
+}
+* { box-sizing: border-box; }
+html { background: var(--bg); color: var(--ink); font: 400 17px/1.65 var(--text); -webkit-text-size-adjust: 100%; }
+body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; }
+a { color: inherit; text-underline-offset: 0.2em; text-decoration-thickness: 1px; }
+a:hover { text-decoration-thickness: 2px; }
+:focus-visible { outline: 3px solid var(--blue); outline-offset: 3px; border-radius: 3px; }
+.skip { position: absolute; left: -9999px; z-index: 30; padding: 10px 16px; background: var(--ink); color: var(--bg); }
+.skip:focus { left: 12px; top: 12px; }
+
+.bar { position: sticky; top: 0; z-index: 10; display: flex; align-items: center; gap: 24px; flex-wrap: wrap; padding: 10px clamp(16px, 4vw, 48px); background: var(--bg); border-bottom: 1px solid var(--line); }
+.brand { display: flex; align-items: center; gap: 10px; font: 400 18px/1 var(--wide); text-decoration: none; min-height: 40px; }
+.bar nav { display: flex; gap: clamp(14px, 2vw, 26px); margin-left: auto; flex-wrap: wrap; font-size: 15px; }
+.bar nav a { text-decoration: none; min-height: 40px; display: flex; align-items: center; }
+.bar nav a:hover { text-decoration: underline; }
+.bar nav a.lang { align-self: center; min-height: 30px; padding: 0 12px; border-radius: 15px; background: var(--orange); color: #101415; }
+
+.layout { display: grid; grid-template-columns: minmax(200px, 260px) minmax(0, 1fr); gap: clamp(20px, 3vw, 48px); padding: 0 clamp(16px, 4vw, 48px); flex: 1; }
+.side { position: sticky; top: 64px; align-self: start; max-height: calc(100vh - 64px); overflow: auto; padding: 24px 0 40px; font-size: 15px; }
+.side ul { list-style: none; margin: 0; padding: 0; }
+.side li { margin: 2px 0; }
+.side a { display: block; padding: 4px 10px; border-radius: 8px; text-decoration: none; color: var(--soft); }
+.side a:hover { color: var(--ink); background: var(--paper); }
+.side a[aria-current="page"] { color: var(--ink); background: var(--paper); box-shadow: inset 3px 0 0 var(--orange); }
+.side .section { margin-top: 14px; }
+.side .section > span { display: block; padding: 4px 10px; font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--edge); }
+
+main { display: grid; grid-template-columns: minmax(0, 1fr) 220px; gap: 40px; padding: 28px 0 64px; min-width: 0; }
+article { min-width: 0; max-width: 820px; }
+.crumbs { margin: 0 0 10px; font-size: 14px; color: var(--soft); }
+h1, h2, h3, h4 { line-height: 1.2; letter-spacing: -0.01em; scroll-margin-top: 80px; }
+h1 { font: 400 clamp(28px, 3.4vw, 42px)/1.15 var(--wide); margin: 0 0 14px; text-wrap: balance; }
+h2 { font-size: 24px; margin: 44px 0 12px; padding-top: 14px; border-top: 1px solid var(--line); }
+h3 { font-size: 19px; margin: 28px 0 8px; }
+h4 { font-size: 17px; margin: 22px 0 6px; }
+.anchor { text-decoration: none; }
+.anchor:hover { text-decoration: underline; }
+.lead { font-size: 19px; color: var(--soft); margin: 0 0 24px; }
+p, li { max-width: 72ch; }
+ul, ol { padding-left: 1.4em; }
+li { margin: 4px 0; }
+strong { font-weight: 700; }
+code { font: 400 0.86em/1.5 var(--mono); font-stretch: 85%; background: var(--code-bg); padding: 0.1em 0.35em; border-radius: 5px; overflow-wrap: anywhere; }
+pre { background: var(--paper); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; overflow-x: auto; line-height: 1.5; }
+pre code { background: none; padding: 0; font-size: 14px; overflow-wrap: normal; white-space: pre; }
+blockquote { margin: 20px 0; padding: 12px 18px; border-left: 4px solid var(--orange); background: var(--paper); border-radius: 0 10px 10px 0; font-weight: 700; }
+blockquote p { margin: 0; }
+.table { overflow-x: auto; margin: 18px 0; border: 1px solid var(--line); border-radius: 12px; background: var(--paper); }
+table { border-collapse: collapse; width: 100%; font-size: 15px; }
+th, td { text-align: left; vertical-align: top; padding: 9px 12px; border-bottom: 1px solid var(--line); }
+thead th { font-weight: 700; background: var(--bg); }
+tbody tr:last-child td { border-bottom: 0; }
+.page-links { margin-top: 48px; padding-top: 16px; border-top: 1px solid var(--line); font-size: 14px; color: var(--soft); }
+
+.toc { position: sticky; top: 84px; align-self: start; font-size: 14px; }
+.toc p { margin: 0 0 6px; font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--edge); }
+.toc ul { list-style: none; padding: 0; margin: 0; }
+.toc a { display: block; padding: 3px 0; text-decoration: none; color: var(--soft); }
+.toc a:hover { color: var(--ink); text-decoration: underline; }
+
+.foot { display: flex; flex-wrap: wrap; gap: 20px; padding: 20px clamp(16px, 4vw, 48px); border-top: 1px solid var(--line); font-size: 14px; color: var(--soft); }
+
+/* the 404 page */
+.lost { max-width: 720px; margin: 0 auto; padding: 72px clamp(16px, 4vw, 48px); flex: 1; }
+.lost h1 { margin-bottom: 8px; }
+.lost ul { padding-left: 1.2em; }
+
+@media (max-width: 1100px) { main { grid-template-columns: minmax(0, 1fr); } .toc { display: none; } }
+@media (max-width: 760px) {
+  .layout { grid-template-columns: minmax(0, 1fr); }
+  .side { position: static; max-height: none; order: 2; padding: 16px 0 24px; border-top: 1px solid var(--line); }
+  main { order: 1; }
+  .side ul ul { display: flex; flex-wrap: wrap; gap: 2px 6px; }
+  .bar nav { margin-left: 0; width: 100%; }
+}

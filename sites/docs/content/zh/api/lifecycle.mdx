@@ -1,0 +1,111 @@
+---
+title: 实例生命周期与异步操作
+description: 创建、启停、删除计算、幂等恢复及 Unknown 的处理方式。
+---
+
+控制面先保存期望状态与 Operation，节点 Agent 再执行真实生命周期操作。收到 HTTP 202 后，应查询 Operation 和实例状态。
+
+## 创建实例
+
+`POST /v1/sandboxes` 需要 `Idempotency-Key`。以下 JSON 是格式模板，未提交；节点 ID、镜像路径和 SHA256 必须来自管理员批准的真实环境。
+
+```json
+{
+  "name": "research",
+  "node_id": "node-example",
+  "runtime": "mac-vz",
+  "environment": {
+    "id": "ubuntu-24-04-arm64",
+    "arch": "arm64",
+    "image": "/approved/path/ubuntu.img",
+    "image_sha256": "REPLACE_WITH_VERIFIED_64_CHARACTER_LOWERCASE_SHA256"
+  },
+  "resources": {
+    "vcpu": 2,
+    "memory_mib": 2048,
+    "disk_gib": 1
+  },
+  "mounts": [
+    {
+      "dataset": "sample",
+      "target": "/data/sample",
+      "required": true,
+      "read_only": true
+    }
+  ],
+  "trusted_lab": false
+}
+```
+
+runtime 只能为 `mac-vz` 或 `linux-firecracker`。Firecracker 还要求 environment 中的 kernel 路径及 kernel_sha256。环境文件是受控节点路径，不是任意下载 URL。节点白名单必须批准同一个环境。
+
+resources 至少为 1 vCPU、256 MiB 内存、1 GiB 工作盘；这只是协议最低值，节点还会按自身预算施加限制。
+
+mounts 可省略。声明的 dataset 必须存在，target 必须在 `/data/` 下且不含路径穿越。必需挂载未成功时不能视为 Ready。环境设置与节点能力、架构或隔离要求不匹配，返回 `409 capability_mismatch`。
+
+不要提交服务器分配的 id、owner、work_disk_id、revision、generation、boot_id、desired、observed、readiness、access_revoked 或 access 字段。创建成功时初始 revision/generation 为 1，desired 为 running，observed 为 provisioning，readiness 为 notready。
+
+## 响应与轮询
+
+创建和生命周期动作返回 `202 Operation`，同时带 `Location: /v1/operations/OP_ID`。以下只是说明响应形状，不是实际新建结果：
+
+```json
+{
+  "id": "op-example",
+  "idempotency_key": "research-create-001",
+  "actor": "user-example",
+  "project": "poc",
+  "node_id": "node-example",
+  "sandbox_id": "sbx-example",
+  "action": "create",
+  "expected_revision": 1,
+  "state": "pending",
+  "created_at": "2026-10-23T00:00:00Z",
+  "updated_at": "2026-10-23T00:00:00Z"
+}
+```
+
+用 `GET /v1/operations/{id}` 查询操作，用 `GET /v1/sandboxes` 核对目标实例。不能把 accepted、节点在线或 observed running 单独作为 Ready 判断；实际可连接还要求 desired running、readiness ready 和有效节点传输地址。
+
+| Operation state | 调用方行为 |
+| --- | --- |
+| pending / running | 继续查询，不重复提交新操作 |
+| succeeded | 检查最终实例状态，再继续后续工作 |
+| failed / cancelled | 读取 error，处理原因 |
+| unknown | 实际结果不确定，先核对节点与实例；不能自动当失败重跑 |
+
+## 启停与删除计算
+
+`POST /v1/sandboxes/{id}/actions` 同样需要幂等键：
+
+```json
+{
+  "action": "stop",
+  "expected_revision": 1
+}
+```
+
+| action | 行为 |
+| --- | --- |
+| start | 只允许 observed stopped；generation 递增，readiness 重置 |
+| stop | 正常关机，等待 guest 退出；工作盘保留 |
+| force-stop | 明确的强制停止，不保证最后写入完整 |
+| delete-compute | 删除计算，默认保留工作盘；不是快照或迁移 |
+
+每次新动作递增 revision。expected_revision 必须等于当前目录中的 revision，否则返回 `409 revision_conflict`。存在 pending、running 或 unknown 操作时返回 `409 operation_pending`；应先核对未完成操作。生命周期变化撤销关联的有效连接授权。
+
+获得 `manage` 共享权限的 operator 可以执行 start/stop/force-stop。delete-compute 仅允许实例所有者和项目 owner。共享变更后，节点下发操作前会重新检查执行者权限，不能凭此前已接受的请求继续执行失去授权的动作。
+
+CLI 的 `delete` 映射为 HTTP 的 `delete-compute`。目前没有 suspend/resume 内存快照语义，也没有删除工作盘的控制面动作。
+
+## 丢回包与幂等
+
+幂等键为 8–128 字符；作用域包含调用者、create 或指定实例的 action，以及键值。相同键和相同载荷返回已有 Operation；同键不同载荷返回 `409 idempotency_conflict`。
+
+创建前保存一个稳定键。超时或连接断开后先查操作目录，或用相同键、原始载荷重发控制请求。不要生成新键重新建机。幂等只解决控制请求重复，不能使任意 guest 命令安全重跑。
+
+action 重试需保持原始 expected_revision。CLI 的显式幂等键恢复逻辑会查找原操作；直接调用 HTTP 时必须自己保留原始载荷。
+
+## 状态边界
+
+节点离线不等于 VM 已停止。Agent 重启后需要按实例、revision、generation 与 boot_id 核对状态。意外 guest 重启会降低 readiness 并撤销相关授权。前台 exec 或终端未取得完整结束结果时返回 Unknown，必须核对进程和文件后再决定下一步。

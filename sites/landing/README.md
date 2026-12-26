@@ -27,6 +27,32 @@ The policy allows scripts, fonts and connections from the same origin only, and 
 
 The static hosting bundle (`hybridbox-site.zip`) also contains the two installers.
 
+## Static site
+
+`hybridbox.singularity-x.ai` is a static host (Cloudflare Pages). `scripts/site.mjs` builds everything it serves into one folder, `out/` by default (ignored by Git):
+
+| Path | Content |
+| --- | --- |
+| `/` | The English page (canonical `/en/`); a saved or requested Chinese choice moves to `/zh/` |
+| `/en/`, `/zh/` | One static page per language, built from `dist/index.html` and the `zh` words in `dist/words.js`, readable without JavaScript, with `canonical`, `hreflang`, Open Graph and JSON-LD |
+| `/en/docs/`, `/zh/docs/` | The documentation from `sites/docs`, with a `.md` twin of every page |
+| `/404.html` | A real not-found page, so unknown paths return 404 instead of the home page |
+| `/robots.txt`, `/sitemap.xml`, `/llms.txt`, `/llms-full.txt` | Plain files for crawlers and agents |
+| `/_redirects`, `/_headers` | `/docs` and `/docs/*` move to `/en/docs/`; content types for the text files |
+| everything in `dist/` | Unchanged, byte for byte, including `install.sh` and `install.ps1` |
+| `/og-image.png` | The sharing picture, from `static/` |
+
+On the static pages the language choices are links (`/en/` and `/zh/`); the gateway keeps its in-place switch. The gateway serves `dist/` only, so nothing here changes `landingAssets` or the console bridge.
+
+~~~sh
+node sites/landing/scripts/site.mjs                 # build into sites/landing/out
+node sites/landing/scripts/site.mjs --check         # build into a temporary folder and validate it
+python3 sites/landing/scripts/package.py --pages    # also write hybridbox-pages.zip of the whole folder
+npx wrangler pages deploy sites/landing/out --project-name PROJECT --branch main
+~~~
+
+Deploy only after review and green CI. Cloudflare Pages keeps every deployment, so a rollback is a redeploy of an earlier one. `node sites/landing/tests/site.cjs` opens the built folder in a headless browser with and without JavaScript.
+
 ## Preview
 
 From the repository root, start the page behind the real bridge handler, with its allowlist and headers.
@@ -35,7 +61,7 @@ From the repository root, start the page behind the real bridge handler, with it
 python3 sites/landing/tests/serve.py 4173 < /dev/tty
 ~~~
 
-Visit [the local page](http://127.0.0.1:4173/). Press Ctrl+D to stop it. Add `?lang=zh` for Chinese. The address wins over the saved choice, and English is the default.
+Visit [the local page](http://127.0.0.1:4173/). Press Ctrl+D to stop it. Add `?lang=zh` for Chinese. The address wins over the saved choice, and English is the default. The static site publishes the two languages as separate pages instead; see below.
 
 For one file to send or double-click, run the packager below and open `preview.html`.
 

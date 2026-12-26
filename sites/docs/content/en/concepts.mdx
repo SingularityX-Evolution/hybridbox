@@ -1,0 +1,42 @@
+---
+title: Core concepts
+description: The objects in Hybridbox — nodes, environments, sandboxes, operations, services, links, grants and snapshots — and the difference between desired, observed and ready state.
+---
+
+Hybridbox separates compute, persistent data, identity and connections. Each object below has its own lifecycle.
+
+## Resource model
+
+| Object | Meaning | Lifecycle |
+| --- | --- | --- |
+| Organization / project | The tenant and the permission boundary for members, nodes, sandboxes and quotas | Created by an owner; members have `owner`, `operator` or `viewer` roles |
+| Node | A Linux or Mac machine enrolled with its own device identity and running `hbx agent` | Enrolled, sends heartbeats, can be revoked; offline does not mean its VMs stopped |
+| Environment | An image, architecture and digest recipe that a node administrator approved | Comes from the node's allowlist; there is no separate catalog API for creating one |
+| Sandbox | A VM placed on one node, with its own `/workspace` disk | Created, running, stopped, started, resized, compute deleted |
+| Operation | One asynchronous change recorded by the control plane | `pending`, `running`, `succeeded`, `failed`, `cancelled` or `unknown` |
+| Service / Link | A registered guest port, and an authorized binding from one sandbox to another sandbox's service | Registered explicitly; revocation closes existing streams |
+| Connection grant | A short-lived signed authorization bound to a peer, sandbox, generation and action | At most 5 minutes; renewable for active terminals and forwards |
+| Snapshot | An encrypted Type A copy of `/workspace` | Created, listed, restored into a new sandbox, deleted |
+| Storage profile | An optional external filesystem definition with a secret reference, administered per node | The control plane never stores the storage password |
+
+## Three states you must not mix up
+
+**Desired state** is what the user asked for, **observed state** is what the node actually sees, and **readiness** says whether the sandbox can do work. An API response of `202` means the operation was accepted, not that the VM is ready.
+
+Heartbeats, `generation` and `boot_id` let the control plane tell an offline node from a restarted VM or a stale connection. After a restart, the agent reconciles existing sandboxes first; it never treats a timeout as "not created" and builds a second one.
+
+## How Linux and Mac nodes combine
+
+Linux nodes run microVMs with Firecracker and Jailer on KVM. Mac nodes run Linux guests with Apple Virtualization through Lima. Both share the same lifecycle API, but images, kernels and network isolation are implemented differently underneath. See the [Mac + Linux sandbox pool guide](/en/docs/guides/mac-linux-sandbox-pool/).
+
+The transport carries authorized connections to sandboxes, directly or through a relay. It does not replace the VM runtime, and it never opens unrestricted traffic between sandboxes.
+
+## Files, snapshots and what survives
+
+The work disk survives a normal stop; deleting compute keeps it too. Type A snapshots copy the files in `/workspace`, encrypted, and can be restored into a new sandbox on another architecture. They do not include memory, running processes or system changes outside `/workspace`, so a restore never resumes a process. Memory snapshots are roadmap milestone M4.
+
+`arm64` and `amd64` nodes can share source code, recipes and data; compiled binaries and memory state are not portable.
+
+## Principles after a failure
+
+Reuse the original idempotency key to recover a create or lifecycle operation. If a foreground `exec` or terminal disconnects without a complete result, the result is `unknown`: check the processes and files in the guest instead of rerunning input that may have side effects.

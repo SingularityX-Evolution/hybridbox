@@ -11,4 +11,6 @@ node sites/hybridbox/tests/motion.cjs
 python3 sites/hybridbox/scripts/package.py
 ~~~
 
-Set `PREVIEW_URL`, `PLAYWRIGHT_MODULE` and `CHROME_PATH` as needed. The canonical origin `https://hybridbox.example.com/` is a placeholder. Update the HTML, robots file, sitemap and browser assertion together when choosing a production origin.
+Set `PREVIEW_URL`, `PLAYWRIGHT_MODULE` and `CHROME_PATH` as needed.
+
+This is a legacy illustration and is not deployed. It carries `noindex` and points its canonical link at the published site, [hybridbox.singularity-x.ai/en/](https://hybridbox.singularity-x.ai/en/), which is built from `sites/landing` and `sites/docs` (see [the landing page README](../landing/README.md#static-site)). It has no robots file or sitemap of its own.

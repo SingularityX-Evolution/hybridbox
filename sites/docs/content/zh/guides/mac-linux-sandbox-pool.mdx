@@ -1,0 +1,111 @@
+---
+title: 搭建 Mac + Linux 沙箱池
+description: 用一个 Hybridbox 控制面和一个 hbx CLI，在 Linux Firecracker v1.17.0 节点与 Apple Silicon Lima 2.2.1 节点上运行 AI 编程 Agent 沙箱，并附各运行时能力矩阵。
+---
+
+**一个 Hybridbox 控制面可以同时管理 Linux 与 Apple Silicon Mac 节点。** Linux 节点用 KVM 上的 Firecracker v1.17.0 运行沙箱；Mac 经 Lima 2.2.1 使用 Apple Virtualization 运行沙箱。两类机器的登记方式相同，使用同一套 `hbx` 命令与 API，并可通过 Type A 快照在两者之间迁移 `/workspace`。
+
+## 准备条件
+
+| 角色 | 要求 |
+| --- | --- |
+| 控制面 | Linux 或 macOS 上的完整版 `hbx`。生产用 PostgreSQL，本地起步用 SQLite |
+| Linux 节点 | `amd64` 或 `arm64`，可用 `/dev/kvm`，Firecracker v1.17.0 与 Jailer、guest helper 和批准的环境清单 |
+| Mac 节点 | Apple Silicon，Lima 2.2.1 的 Apple Virtualization（`vz`）后端、guest helper 和批准的环境清单 |
+| 客户端 | macOS、Linux 或 Windows 上的 `hbx`，或浏览器中的 Web 控制台 |
+
+云主机只有在提供嵌套虚拟化时才能作为 Linux 节点；不要因为机器运行 Linux 就假定 `/dev/kvm` 可用。
+
+## 处处安装同一个 CLI
+
+```sh
+# macOS（Apple Silicon）与 Linux
+curl -fsSL https://hybridbox.singularity-x.ai/install.sh | sh
+```
+
+```powershell
+# Windows x64：仅客户端与创建者出网守护进程
+irm https://hybridbox.singularity-x.ai/install.ps1 | iex
+```
+
+两个脚本都会在安装前用发行版的 `SHA256SUMS` 校验二进制。Linux 与 macOS 构建包含客户端、节点（`node`、`agent`）与控制面（`control`）命令；Windows 构建包含客户端与 `hbx daemon`。
+
+## 登记节点
+
+在托管 Beta 控制台中，打开工作空间，按提示为 Mac 或 Linux 机器执行配对命令。在自托管控制面上，由 `owner` 签发一次性登记 token，新机器凭它加入：
+
+```sh
+# 在以项目 owner 身份登录的客户端上
+hbx --json node enrollment create --ttl 10m --project PROJECT_ID
+
+# 在新的 Linux 或 Mac 节点上；token 通过 stdin 传入，不要放进命令参数
+hbx node join --name linux-01 --state .hbx/node --token-stdin
+hbx agent --config .hbx/node/node.json \
+  --helper /absolute/path/sbx-guest-helper-linux-arm64 \
+  --environments /absolute/path/environments.json \
+  --runtime-state /short/private/path \
+  --relay-json /absolute/path/relay-region.json
+```
+
+`hbx node join` 使用该机器上的客户端配置（`--config`、`HBX_CONFIG` 或 `.hbx/client.json`）连接控制面。全新机器上没有客户端配置时，请显式传入控制面地址与固定 CA：`hbx node join --name linux-01 --state .hbx/node --url https://control.your-domain.internal --ca /private/path/control-ca.pem --token-stdin`。
+
+节点在本地生成设备密钥，用 CSR 换取设备证书，之后通过双向 TLS 与控制面通信。仅完成登记并不代表节点可运行：它还需要 guest helper、批准的环境清单和中继配置。`hbx --json nodes` 显示每个节点的能力，包括运行时、架构与网络隔离。
+
+## 把沙箱放到任一类节点上
+
+每个沙箱都放置在你指定的节点上。运行时必须与节点匹配：Linux 上为 `linux-firecracker`，Mac 上为 `mac-vz`。
+
+```sh
+hbx nodes
+hbx create agent-linux --node linux-01 --runtime linux-firecracker \
+  --environment /absolute/path/env-linux.json --cpu 2 --memory 2048 --disk 4 --wait
+hbx create agent-mac --node mac-mini --runtime mac-vz \
+  --environment /absolute/path/env-mac.json --cpu 2 --memory 2048 --disk 4 --wait
+hbx exec agent-linux -- uname -m
+hbx exec agent-mac -- uname -m
+```
+
+环境文件必须是该节点已批准的环境。Firecracker 环境还需要 `kernel` 与 `kernel_sha256`。环境与节点的运行时、架构或隔离要求不匹配时，控制面返回 `409 capability_mismatch`。接受请求前，控制面还会核对角色、配额与节点磁盘预算。
+
+## 能力矩阵
+
+| 能力 | Linux 节点 | Apple Silicon Mac 节点 |
+| --- | --- | --- |
+| 运行时名称 | `linux-firecracker` | `mac-vz` |
+| 虚拟机 | KVM 上的 Firecracker v1.17.0 | 经 Lima 2.2.1 的 Apple Virtualization |
+| 宿主架构 | `amd64`、`arm64` | `arm64` |
+| 进程约束 | Jailer，每个线程启用 seccomp mode 2 | 阻断网络的 Seatbelt 配置 |
+| 资源限制 | cgroup v2：`cpu.max`、`memory.max`、`pids.max`、`io.max` | 固定的 vCPU、内存与磁盘大小 |
+| 网络 | 独立网络命名空间，默认丢弃的 `nftables`，丢弃 IPv6 | 只允许你放行的代理 |
+| 写时复制磁盘 | 共享只读根镜像、有界可写层、种子盘（可选 XFS reflink） | APFS `clonefile(2)` 复制系统盘 |
+| 预热池 | 可选，`hbx agent --warm-pool-config FILE` | 可选，`hbx agent --warm-pool-config FILE` |
+| 停止后调整规格 | 1 个 vCPU 或不超过 32 的偶数；内存从 512 MiB 起，以 256 MiB 递增 | 内存从 512 MiB 起，以 256 MiB 递增，受节点预算约束 |
+| 创建者侧出网 | 无可用出网：`allow_public_internet` 与 L4 白名单会被拒绝（`400 unsafe_egress`），没有它们守护进程不放行任何目标 | 支持，策略中需设置 `allow_public_internet` 和/或 `l4_allowlist` |
+| Type A 快照 | 创建与恢复 | 创建与恢复，包括恢复 Linux 节点上的快照 |
+
+## 在 Linux 与 Mac 之间迁移工作
+
+Type A 快照保存 `/workspace` 中文件的加密规范副本。在 Linux `amd64` 节点上创建的快照可以恢复到 Mac `arm64` 节点上的新沙箱，反之亦然。
+
+```sh
+hbx snapshot create agent-linux --name before-refactor --wait
+hbx snapshot list --json
+hbx create agent-mac-2 --node mac-mini --runtime mac-vz \
+  --environment /absolute/path/env-mac.json --from-snapshot SNAPSHOT_ID --wait
+```
+
+快照不包含内存、运行中的程序、`/workspace` 之外的系统改动、`/run/sbx-secrets` 中的运行时密钥以及外部挂载。为某一架构编译的二进制仍需在另一架构上重新构建。控制面需要配置快照存储（`--snapshot-store-local-dir` 或兼容 S3 的存储）与私有的 `--snapshot-kek-path`；未配置时快照接口返回 `501 snapshots_unavailable`。
+
+## 平台支持
+
+| 组件 | macOS，Apple Silicon | Linux，x86-64 | Linux，arm64 | Windows，x64 |
+| --- | --- | --- | --- | --- |
+| `hbx` 客户端与 `hbx daemon` | 支持 | 支持 | 支持 | 支持 |
+| 节点（`hbx agent`） | 支持 | 支持 | 支持 | 不支持 |
+| 控制面（`hbx control serve`） | 支持 | 支持 | 支持 | 不支持 |
+
+## 相关页面
+
+- [节点纳管与运行时](/zh/docs/guides/nodes/)
+- [威胁模型](/zh/docs/security/threat-model/)：共享节点上谁能读到什么
+- [CLI 指南](/zh/docs/guides/cli/)

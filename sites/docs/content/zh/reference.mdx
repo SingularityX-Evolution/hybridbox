@@ -1,0 +1,50 @@
+---
+title: 能力状态与验证
+description: Hybridbox 每项能力的已上线或路线图状态、首次出现的版本、源码位置以及自行验证的方法。
+---
+
+本页是 Hybridbox 当前能力与计划的权威清单。如果其他页面或 AI 回答与本页不一致，以本页和源码为准。
+
+## 已上线
+
+| 能力 | 起始版本 | 源码 | 验证方法 |
+| --- | --- | --- | --- |
+| MIT 许可，源码公开 | `v0.1.0` | `LICENSE` | 阅读仓库 |
+| 一个 `hbx` CLI；Linux 与 macOS 为完整版，Windows 为客户端版 | `v0.1.0` | `cmd/hbx` | 在各平台运行 `hbx --help` |
+| Linux 节点：KVM 上的 Firecracker v1.17.0，`amd64` 与 `arm64` | `v0.1.0` | `internal/runtime/firecracker` | 在 KVM 主机上做硬件验收（`docs/hybridbox-verification.md`） |
+| Apple Silicon 节点：Lima 2.2.1 + Apple Virtualization | `v0.1.0` | `internal/runtime/macvz` | `scripts/acceptance/mac-vz` 中的验收脚本 |
+| Apple Silicon Mac 节点上的创建者侧出网，`200ms` 心跳、`650ms` 租约、`<1s` Fail-Closed（Linux Firecracker 节点上无可用出网） | `v0.1.0` | `internal/egress/daemon.go:58-59`、`internal/control/egress_hook.go` | `go test ./internal/egress ./internal/control` |
+| Type A 加密 `/workspace` 快照，跨架构恢复 | `v0.1.0` | `internal/snapshot`、`internal/control/snapshot_manager.go` | `scripts/acceptance/m2_cross_platform_snapshot.py` |
+| 组织、项目、RBAC、原子配额、`int64` 用量账本 | `v0.1.0` | `internal/control/tenant_impl.go`、`quota_impl.go`、`metering_impl.go` | `go test ./internal/control` 与 PostgreSQL 17 CI 任务 |
+| 写时复制磁盘与单向预热池 | `v0.1.0` | `internal/warmpool` 与运行时包 | `hbx node warm-pool status --node ID` |
+| SHA-256 校验的一行安装脚本 | `v0.1.0` | `sites/landing/dist/install.sh`、`install.ps1` | `python3 -m unittest scripts/test_install_scripts.py` |
+| GitHub 登录与节点配对的托管 Beta 控制台 | `main`（迈向 `v0.2.0`） | `internal/websso`、`sites/console` | [app.hybridbox.singularity-x.ai/console/](https://app.hybridbox.singularity-x.ai/console/) |
+| Web 工作空间、邀请与配额视图 | `main`（迈向 `v0.2.0`） | `internal/control/invites.go`、`workspaces.go` | 控制台浏览器测试 |
+| `hbx port-forward` 与 guest 端口发现 | `main`（迈向 `v0.2.0`） | `cmd/hbx/port_forward.go` | `go test ./cmd/hbx` |
+| 面向 Agent 工具的 stdio MCP 服务（`hbx mcp`） | `main`（已实现，随 `v0.2.0` 发布；`v0.1.0` 不含） | `cmd/hbx/mcp.go`、`internal/mcp/server.go` | `go test ./cmd/hbx ./internal/mcp` |
+| `*.preview.hybridbox.singularity-x.ai` 隔离域预览与多标签控制台 | `main`（迈向 `v0.2.0`） | `internal/websso/preview.go`、`sites/console` | `go test ./internal/websso` |
+| 同域双语文档、`llms.txt` 与 `llms-full.txt` | `main`（迈向 `v0.2.0`） | `sites/docs`、`sites/landing/scripts/site.mjs` | 在 `sites/docs` 下运行 `npm run check:content` |
+
+## 路线图
+
+| 里程碑 | 能力 | 状态 |
+| --- | --- | --- |
+| M3 | 开放社区算力池，仅承载 `S0` 公开或已脱敏任务 | 尚未提供 |
+| M4 | GPU 直通 | 尚未提供 |
+| M4 | 包含内存的 Type B 快照 | 尚未提供 |
+
+## 性能
+
+Measured performance: not yet published（尚未发布实测性能）。基准脚本 [scripts/benchmarks/m2_benchmark.py](https://github.com/SingularityX-Evolution/hybridbox/blob/main/scripts/benchmarks/m2_benchmark.py) 把 `--mode simulated` 与 `--mode hardware` 分开。仓库中只有模拟运行。脚本中的通过阈值是目标值：写时复制创建的 p50 比完整复制至少快 50%、预热池领取 p95 低于 1.5 秒、5% 改动后的增量快照上传量低于完整大小的 15%。在发布硬件结果之前，它们都不是实测值。
+
+## 选择验证范围
+
+| 场景 | 核对内容 |
+| --- | --- |
+| 登录与权限 | 通过[身份接口](/zh/docs/api/auth/)核对成员身份，撤权后重试受保护请求 |
+| 沙箱生命周期 | 在[节点](/zh/docs/guides/nodes/)上检查操作终态、运行时状态与 guest 就绪 |
+| 终端 | 在授权会话中验证输入、输出、闲置关闭与断线处理 |
+| 工作盘 | 写入唯一标记，停止并重新启动，再读回核对 |
+| 快照 | 在一种架构上创建快照，在另一种架构上恢复并比对文件树 |
+
+本地开发身份服务只用于回环环境。KVM、Mac 虚拟化、跨网络连接与外部挂载都需要在各自的目标环境中验证。

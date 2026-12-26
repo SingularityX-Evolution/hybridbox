@@ -1,0 +1,42 @@
+---
+title: Operations and maintenance
+description: Run the Hybridbox control plane in production with PostgreSQL, back it up and restore it, upgrade safely, and troubleshoot common node and sandbox problems.
+---
+
+## Control database
+
+Use **PostgreSQL in production**. The control plane needs one writer and takes an exclusive advisory lock at startup. Pass `--database-config FILE` with a private JSON file (mode `0600`) that holds `driver` (`postgres` or `postgresql`), `host`, `port`, `database`, `user`, `password` and `sslmode` (`verify-full`); add `sslrootcert` for a private CA. Keep credentials out of command arguments. SQLite is the default for local use and tests.
+
+To move offline from SQLite, stop the controller, run `hbx control db-migrate` into an empty PostgreSQL database with a new backup directory, then `hbx control db-verify` before switching. `hbx control db-export` and `hbx control db-restore-sqlite` recover a portable backup into a new local state directory.
+
+## Backups
+
+```sh
+hbx control backup --state .hbx/control --output /absolute/private/new-backup
+hbx doctor
+```
+
+Stop the control process first; the command refuses an active state lock and an existing destination. A backup contains the private CA and grant signing keys, so store it encrypted with access control. It does not contain node device identities, VM disks, the snapshot store or its encryption key; back those up separately.
+
+## Upgrades
+
+Stop accepting operations, let pending ones settle, back up the control plane and disks separately, then upgrade in this order: control plane, node agents, CLI and Web gateway. After restoring an old backup, re-check revocations and resource changes made after it was taken. Configuration templates for systemd and launchd are in the repository under `deploy/`.
+
+A control plane that serves remote nodes needs matching DNS or IP names in its certificate, set with `--tls-names` when the identity is first created. Existing identities are kept; changing names does not silently rotate the server certificate.
+
+## Troubleshooting
+
+| Symptom | Next step |
+| --- | --- |
+| Node online but the terminal cannot connect | Check the sandbox is running and ready, the node's transport address, guest SSH and the grant |
+| Terminal shows `unknown` | Check processes and files in the guest; do not replay input |
+| Create or start refused by disk protection | Check the host's free space and the project's resources; never lower the guard to make it pass |
+| A configured external mount is unavailable | Probe the mount from the guest and check credentials and connectivity of the storage service |
+| Create timed out | Recover the operation with the original idempotency key and check the real sandbox before doing anything else |
+| Snapshot routes return `501` | Configure a snapshot store and `--snapshot-kek-path` on the control plane |
+| Creator egress refused with `400 unsafe_egress` | The sandbox is on a Linux Firecracker node, where creator egress cannot grant destinations; place it on a Mac node with `allow_public_internet` and/or an `l4_allowlist` |
+| Creator egress admitted but every request is refused | The policy grants no destination; on a Mac node add `allow_public_internet: true` and/or an `l4_allowlist` |
+
+## Verifying the documentation
+
+Run `npm run check:content` in `sites/docs` to validate front matter, links, navigation and the published site output.

@@ -1,0 +1,63 @@
+---
+title: Local console bridge
+description: The loopback-only browser bridge in scripts/console.py — session exchange, route table, terminal polling, file browsing, mount probes and error format.
+---
+
+The Python bridge in `scripts/console.py` listens only on `127.0.0.1`. It reuses the CLI configuration of a local development setup and hands browser actions to the real backend. It is a single-machine entry point, not an alias of the Go `/v1` API and not the hosted multi-user console.
+
+## Session and request boundaries
+
+The start link carries a one-time token. The page exchanges it with `POST /api/session` for an HttpOnly, `SameSite=Strict` cookie and a CSRF value, then removes the token from the address bar. The cookie lasts at most 8 hours; the underlying development OIDC login expires separately.
+
+Every request must use the exact Host. POST requests must come from the same Origin and, except for the first token exchange, carry the session cookie and `X-CSRF-Token`. The bridge uses one fixed development identity and only changes VMs registered in that setup. Do not send these requests from another site, and never publish a start URL, cookie or CSRF value.
+
+## Routes
+
+| Method | Path | Request | Success |
+| --- | --- | --- | --- |
+| POST | `/api/session` | token | `200`, csrf and cookie |
+| GET | `/api/session` | — | `200`, csrf |
+| GET | `/api/state` | — | `200`, sandboxes, nodes, operations and more |
+| POST | `/api/sandboxes` | name, node_id, request_id | `202 Operation` |
+| POST | `/api/sandboxes/{id}/start` | request_id | `202 Operation` |
+| POST | `/api/sandboxes/{id}/stop` | request_id | `202 Operation` |
+| POST | `/api/sandboxes/{id}/exec` | command | `200`, state, exit_code, stdout, stderr |
+| POST | `/api/sandboxes/{id}/terminal` | cols, rows | `201`, session_id, cursor |
+| POST | `/api/sandboxes/{id}/files` | path, action | `200`, a directory listing or text preview |
+| POST | `/api/sandboxes/{id}/mounts` | empty object | `200`, real mount probe result |
+| GET | `/api/terminals/{id}/events?cursor=N` | cursor | `200`, events, cursor, closed |
+| POST | `/api/terminals/{id}/input` | data (base64 bytes) | `200`, accepted: true |
+| POST | `/api/terminals/{id}/resize` | cols, rows | `200`, accepted: true |
+| POST | `/api/terminals/{id}/close` | empty object | `200`, closed: true |
+
+Only terminal events accept a query string. The bridge has no force-stop, delete, file write or upload route.
+
+## Terminals
+
+The browser creates a session, polls events by cursor and sends input and resize events one at a time. Events are `ready`, `output` (base64) and `exit`. A normal exit carries `completed` and `exit_code`; an uncertain end is `unknown` and is never reconnected or replayed. At most two terminals are active. Five minutes without input or output closes one; polling and resizing do not count as activity, and a session that stops polling for 45 seconds is cleaned up. Each input is at most 1536 decoded bytes, the output buffer is 1 MiB, and sizes range from 2–500 columns and 2–200 rows.
+
+## Files
+
+```json
+{"path":"/workspace","action":"list"}
+```
+
+Only `/workspace`, `/data` and their descendants are allowed. Symbolic links are not followed and special files are not read. A directory lists at most 200 entries and a text preview is at most 8 KiB; larger results are marked `truncated`, and binary files are not previewed as text.
+
+## Mount probes
+
+The mounts route reads the guest's mountinfo for `/workspace` and any configured external mounts, then probes accessibility, `statvfs` capacity and `boot_id`. A configured mount is not proof that it works: a missing or inaccessible required mount, or an identity change during the probe, is never reported healthy. Capacity reported by a network filesystem is logical, not the host's free disk.
+
+## One-shot exec
+
+`exec` accepts a command string that is parsed only inside the guest with `sh -lc`. Commands are at most 8 KiB and run for at most 60 seconds; each output stream shows at most 64 KiB. HTTP `200` does not mean exit code 0; check `state`, `exit_code` and `truncated`. Use a terminal for interactive work, and never rerun an `unknown` result automatically.
+
+## Error format
+
+The bridge wraps errors, unlike the Go control plane:
+
+```json
+{ "error": { "code": "session_required", "message": "sign in with the console link from the local start command" } }
+```
+
+Authentication failures return 401 or 403, terminal conflicts 409, concurrency limits 429, and an unavailable backend or expired development login 503.

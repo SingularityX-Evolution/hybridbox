@@ -1,0 +1,41 @@
+---
+title: 节点纳管与运行时
+description: 节点可用需要设备身份、能力探测与可运行的 VM 运行时三个条件。Linux Firecracker 与 Apple Silicon Mac 节点如何登记、各运行时强制什么约束，以及节点如何安全重连。
+---
+
+## 登记不等于可运行
+
+`owner` 签发一次性登记 token。节点在本地生成密钥，用 CSR 换取设备证书，之后通过双向 TLS 获取命令并上报观察结果。用户登录 token 不会复制到节点状态中。
+
+```sh
+hbx --json node enrollment create --ttl 10m --project PROJECT_ID
+hbx node join --name linux-01 --state .hbx/node --token-stdin
+hbx agent --config .hbx/node/node.json --helper /absolute/path/sbx-guest-helper-linux-amd64 \
+  --environments /absolute/path/environments.json --runtime-state /short/private/path \
+  --relay-json /absolute/path/relay-region.json
+```
+
+`hbx node join` 使用该机器上的客户端配置（`--config`、`HBX_CONFIG` 或 `.hbx/client.json`）连接控制面。全新机器上没有客户端配置时，请显式传入控制面地址与固定 CA：`hbx node join --name linux-01 --state .hbx/node --url https://control.your-domain.internal --ca /private/path/control-ca.pem --token-stdin`。
+
+加入后，节点还需要运行时目录、guest helper、批准的环境清单与中继配置。控制台与 `hbx --json nodes` 显示真实能力；隔离、镜像摘要或运行时条件不满足时，节点会明确报告失败，而不是假装就绪。在托管 Beta 控制台上，配对命令会以签名、固定版本的下载替你完成这些步骤。
+
+## Apple Silicon Mac 节点
+
+Mac 使用 Lima 2.2.1 的 Apple Virtualization（`vz`）后端运行批准的 Ubuntu `arm64` guest。系统盘与工作盘分离，SSH 为私有并固定 host key，宿主 VMM 运行在阻断其网络的 Seatbelt 配置下。可信实验模式只用于实验，不等于严格隔离。
+
+## Linux Firecracker 节点
+
+Linux 节点使用 KVM、带 Jailer 的 Firecracker v1.17.0、专用 UID、每 VM 网络命名空间中的 TAP 设备，以及 VM 外的 `nftables` 规则。Firecracker 环境必须包含 `kernel` 与 `kernel_sha256`。云主机必须提供虚拟化能力，运行 Linux 并不保证 `/dev/kvm` 可用。镜像配方、helper 与验证脚本位于仓库 `images/` 目录。
+
+## 网络与服务
+
+每个连接都需要控制面授权，目标沙箱必须就绪；服务须先登记，或由拥有 `use` 权限的用户通过 `hbx port-forward` 临时访问。guest 端口默认不会对项目内所有人开放。
+
+## 重连与清理
+
+离线节点恢复后，先核对已有 VM、boot ID 与工作盘归属，再处理新操作。只清理节点自己登记的资源；不要删除用户无关的 Lima VM、磁盘或全局状态目录。
+
+## 相关页面
+
+- [Mac + Linux 沙箱池](/zh/docs/guides/mac-linux-sandbox-pool/)
+- [威胁模型](/zh/docs/security/threat-model/)

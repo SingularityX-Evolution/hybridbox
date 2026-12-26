@@ -6,25 +6,54 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-### Changed
+## [0.2.0] — in preparation
 
-- New landing page. The gateway and the console bridge serve its files by exact name, with the right types for fonts and images. Tests compare both lists with `sites/landing/dist`.
-- PostgreSQL is the only production control database. SQLite remains available for local development and tests. Removed the MySQL driver and translation layer. Unsupported database configurations fail at startup.
-- CI runs schema upgrades, portable transfers and control-plane lifecycle tests on PostgreSQL 17 with the race detector.
-- The unified `hbx` CLI includes node and control-plane commands on Linux and macOS. Windows and `-tags hbx_client_only` builds keep only client and creator egress commands.
-- All builds accept trailing `--json` on all snapshot subcommands.
-- The Web console has a new layout: an icon rail, a grouped sandbox list and the opened sandbox beside it with terminal, files, storage and activity. Computers use the same pattern: a compact list and the opened computer with its capacity, sandboxes, checks and technical details. All existing functions, permissions and safety checks remain.
-- The console and the sign-in page no longer use the landing page stylesheet. They share `prefs.js`, `theme.css` and `favicon.svg` from `sites/console`.
+This release is being prepared on `main`; the tag has not been published yet. It adds the hosted Beta console and the developer access features built since `v0.1.0`.
 
 ### Added
 
-#### Web console
+- **Hosted Beta console** at `app.hybridbox.singularity-x.ai` with GitHub sign-in, project workspaces, invitations and multi-platform node pairing.
+- **Multi-tenant Web workspaces**: workspace switching, member invitations with hashed tokens, effective quota and usage views, and per-project isolation of bridge state.
+- **Platform port forwarding**: `hbx port-forward SANDBOX [LOCAL:]REMOTE [...]` on Linux, macOS and Windows, with one renewable 5-minute grant per remote port, loopback-only binding, guest port discovery, reserved-port protection and `<1s` revocation when the node event channel is connected.
+- **Stdio MCP server (`hbx mcp`)**: implemented on `main` for `v0.2.0` (not in `v0.1.0`) across macOS, Linux and Windows, exposing project sandbox tools for AI coding agents over MCP stdio.
+- **Isolated preview origins**: sandbox web apps open on `*.preview.hybridbox.singularity-x.ai`, separate from the console origin, with a ports discovery panel.
+- **Multi-tab workbench**: the console rebuilt in black and white, in Chinese and English, with collapsible and resizable panels and several open sandboxes.
+- **Node packages**: signed, pinned per-platform node downloads in one POSIX installer, with resumable verified downloads. FUSE storage is opt-in, so a default macOS node install stays minimal.
+- **Same-domain bilingual documentation and GEO/AEO groundwork**: static `/en/` and `/zh/` landing pages readable without JavaScript, documentation at `/en/docs/` and `/zh/docs/` with Markdown twins, `hreflang` pairs, a real `404.html`, `robots.txt`, `sitemap.xml`, `llms.txt` and `llms-full.txt`, and five canonical English pages (what Hybridbox is, an honest E2B comparison, Mac + Linux pools, creator-side egress, threat model) with full Chinese versions.
+
+### Changed
+
+- The documentation site no longer uses Next.js. A zero-dependency generator (`sites/docs/scripts/build.mjs`) writes static pages, and `node sites/landing/scripts/site.mjs` merges them with the landing page into one folder for static hosting. `npm run check:content` validates sources and the published output.
+- The documentation was rewritten against `main`: removed stale wording about internal storage and identity setups, added the snapshot routes (`GET /v1/snapshots` and related), tenancy, metering and egress routes, and an authoritative shipped-vs-roadmap page.
+- Landing page title, description and subtitle state the product category first; creator egress documents its Mac-node requirement and destination policy rules accurately; documentation links stay on `hybridbox.singularity-x.ai`.
+- New landing page. The gateway and the console bridge serve its files by exact name, with the right types for fonts and images. Tests compare both lists with `sites/landing/dist`.
+- The Web console has a new layout: an icon rail, a grouped sandbox list and the opened sandbox beside it with terminal, files, storage and activity. Computers use the same pattern: a compact list and the opened computer with its capacity, sandboxes, checks and technical details. All existing functions, permissions and safety checks remain.
+- The console and the sign-in page no longer use the landing page stylesheet. They share `prefs.js`, `theme.css` and `favicon.svg` from `sites/console`.
+
+#### Web console additions
 - Chinese and English for the console and the sign-in page, switched in place and remembered in the browser.
 - White and black themes that follow the system until one is chosen.
 - Sandboxes show the name of their owner when the workspace member list has it. Names are searchable and are cleared on sign-out and workspace switch.
 - A command palette (⌘K / Ctrl+K), single-key shortcuts and a key list. The terminal keeps its keys.
 - Progress steps from recorded operations, retry for definite failures, and undo for sharing and role changes.
 - `sites/console/tests/browser.cjs` checks languages, themes, contrast, keyboard use and layout from 360 to 1920 px. Two tests ensure that the local bridge and the gateway serve every file that the pages link.
+
+### Fixed
+
+- The sandbox and workspace name patterns are valid in browsers that compile them with the `v` flag.
+
+## [0.1.0] — 2026-12-23
+
+First public release.
+
+### Changed
+
+- PostgreSQL is the only production control database. SQLite remains available for local development and tests. Removed the MySQL driver and translation layer. Unsupported database configurations fail at startup.
+- CI runs schema upgrades, portable transfers and control-plane lifecycle tests on PostgreSQL 17 with the race detector.
+- The unified `hbx` CLI includes node and control-plane commands on Linux and macOS. Windows and `-tags hbx_client_only` builds keep only client and creator egress commands.
+- All builds accept trailing `--json` on all snapshot subcommands.
+
+### Added
 
 #### M2 — CoW Disks, One-Way Warm Pool, Type A Encrypted Snapshots & Open-Source Packaging
 - **M2 Frozen Contracts & Schema v3**:
@@ -59,9 +88,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Enforced Lima 2.2.1 / Apple VZ Seatbelt offline profiles, owner emergency controls (`hbx node drain`, `hbx node panic-stop`), and `/run/sbx-secrets` RAM-only `tmpfs`.
 - **Cross-Platform Pure Client & Core Platform**:
   - Delivered 4-platform `hbx` (`darwin/arm64`, `linux/amd64`, `linux/arm64`, `windows/amd64`) with client-only dependency checks, OIDC/PKCE login, mTLS node enrollment, single-sandbox sharing, renewable interactive terminals, host-controlled egress proxy, workload SPIFFE mTLS PKI, and portable SQLite/PostgreSQL control storage.
-
-### Fixed
-- The sandbox and workspace name patterns are valid in browsers that compile them with the `v` flag.
 
 ### Security
 - Documented transparent two-way host/guest physical trust boundaries (`S0` vs `S1/S2` workload classification) across `README.md`, `SECURITY.md`, and M2 snapshot documentation.

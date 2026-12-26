@@ -1,0 +1,110 @@
+---
+title: Quickstart
+description: Install hbx, start a local Hybridbox control plane with a development identity provider, sign in with PKCE and inspect the inventory in about ten minutes, then add a node and create your first sandbox.
+---
+
+There are two ways to start. The **hosted Beta console** is the fastest: open [app.hybridbox.singularity-x.ai/console/](https://app.hybridbox.singularity-x.ai/console/), sign in with GitHub, create a workspace and pair your first Mac or Linux node with the command it shows. The **self-hosted path** below runs the control plane on your own machine; it needs no VM for the first steps.
+
+## 1. Install `hbx`
+
+```sh
+# Apple Silicon macOS or Linux (x86-64, arm64): installs into ~/.local/bin
+curl -fsSL https://hybridbox.singularity-x.ai/install.sh | sh
+```
+
+```powershell
+# Windows x64: installs %LOCALAPPDATA%\Hybridbox\bin\hbx.exe (client only)
+irm https://hybridbox.singularity-x.ai/install.ps1 | iex
+```
+
+The scripts resolve the latest tag from [GitHub Releases](https://github.com/SingularityX-Evolution/hybridbox/releases), verify the binary against that tag's `SHA256SUMS` and run `hbx version`. Set `HBX_VERSION` to pin a release or `HBX_INSTALL_DIR` to choose the directory. The control plane and node commands need the Linux or macOS build.
+
+## 2. Start a development identity provider
+
+Use three terminals in the same directory. Keep everything on loopback.
+
+```sh
+# Terminal 1
+hbx dev-idp serve --client-id hybridbox-cli --listen 127.0.0.1:9000
+```
+
+## 3. Start a local control plane
+
+Choose **one** of the two startup modes below in Terminal 2 — both bind `127.0.0.1:8443`, so do not run them both at the same time. SQLite is the default for local use; use PostgreSQL with `--database-config FILE` in production.
+
+**Option A — Default start (without snapshots):**
+
+```sh
+# Terminal 2: SQLite control plane with one project and two members
+hbx control serve --client-id hybridbox-cli --state .hbx/control --listen 127.0.0.1:8443 \
+  --issuer http://127.0.0.1:9000 --project demo --members alice=owner,bob=operator
+```
+
+Without both snapshot storage and a key-encryption key (KEK), snapshot routes return `501 snapshots_unavailable`; with only one of them configured, the control plane refuses to start.
+
+**Option B — Start with snapshot storage enabled:**
+
+First, initialize the KEK **once** (never overwrite an existing `.hbx/snapshot.kek`, or previously encrypted snapshots become permanently unrecoverable). Keep a separate backup of `.hbx/snapshot.kek` and reuse that same file whenever you restart the control plane:
+
+```sh
+# One-time KEK initialization — fails instead of overwriting an existing key
+(umask 077 && mkdir -p .hbx && set -o noclobber && openssl rand -base64 32 > .hbx/snapshot.kek)
+```
+
+Then start (and later restart) the control plane using the existing `.hbx/snapshot.kek`:
+
+```sh
+# Terminal 2: SQLite control plane with local encrypted snapshot storage
+hbx control serve --client-id hybridbox-cli --state .hbx/control --listen 127.0.0.1:8443 \
+  --issuer http://127.0.0.1:9000 --project demo --members alice=owner,bob=operator \
+  --snapshot-store-local-dir .hbx/snapshots --snapshot-kek-path .hbx/snapshot.kek
+```
+
+## 4. Sign in and look around
+
+```sh
+# Terminal 3
+hbx --config .hbx/client.json login --url https://127.0.0.1:8443 \
+  --issuer http://127.0.0.1:9000 --ca .hbx/control/ca.pem --dev --subject alice
+hbx --config .hbx/client.json --json nodes
+hbx --config .hbx/client.json --json list
+```
+
+`--dev --subject` runs the real authorization-code + PKCE flow against the loopback development issuer; it is refused for any other issuer. An empty inventory is expected: no node has joined yet.
+
+## 5. Add a node and create a sandbox
+
+On a Linux machine with KVM or an Apple Silicon Mac, enroll it as a node (see [Node enrollment and runtimes](/en/docs/guides/nodes/)). First, create a sandbox and run commands inside it:
+
+```sh
+hbx create dev-box --node NODE --runtime linux-firecracker \
+  --environment /absolute/path/env.json --cpu 2 --memory 2048 --disk 4 --wait
+hbx exec dev-box -- uname -a
+hbx exec dev-box --stdin -- tar xf - -C /workspace < project.tar
+```
+
+Use `--runtime mac-vz` on a Mac. The environment file must be one the node has approved.
+
+**Optional — take a `/workspace` snapshot** (run while the sandbox is still `running`, and only if you started the control plane with snapshot storage and a KEK in step 3, Option B):
+
+```sh
+hbx snapshot create dev-box --name first --wait
+```
+
+Finally, stop the sandbox when you are done:
+
+```sh
+hbx stop dev-box --wait
+```
+
+Stopping keeps the `/workspace` disk; `hbx delete` removes the compute and also keeps the work disk.
+
+## 6. Clean up
+
+Stop the three processes with Ctrl+C. Treat `.hbx/` as private state: it holds tokens, keys and the local database.
+
+## Next steps
+
+- [Core concepts](/en/docs/concepts/) — desired, observed and ready states, operations and grants.
+- [CLI guide](/en/docs/guides/cli/) — every common command in one place.
+- [Mac + Linux sandbox pool](/en/docs/guides/mac-linux-sandbox-pool/) — a mixed pool under one control plane.

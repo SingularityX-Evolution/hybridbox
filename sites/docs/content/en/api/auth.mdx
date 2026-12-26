@@ -1,0 +1,85 @@
+---
+title: Authentication and permissions
+description: How Hybridbox authenticates users with OIDC and PKCE, enrolls nodes with one-time tokens and mutual TLS, applies owner/operator/viewer roles and single-sandbox sharing, and revokes access.
+---
+
+The control plane separates user identity from node device identity. Users sign in and manage resources; nodes enroll once and then use their own certificates to fetch commands and report state.
+
+## User sign-in
+
+`hbx login` uses the OIDC authorization code flow with S256 PKCE and a callback on a random loopback port. It checks state, nonce, issuer, audience and signature, stores the verified **ID token** and sends it as a Bearer token on control requests. There is no custom API-key issuer and no automatic refresh-token flow; sign in again when the token expires. The hosted Beta console signs users in with GitHub; a self-hosted control plane uses the OIDC provider you configure.
+
+Issuers must use HTTPS; only a loopback development issuer may use HTTP. The control plane always uses HTTPS and the CLI requires a pinned CA file. There is no documented way to skip certificate checks.
+
+```sh
+hbx --config /private/path/client.json login \
+  --url https://control.your-domain.internal \
+  --ca /private/path/control-ca.pem \
+  --issuer https://idp.your-domain.internal
+```
+
+The client configuration contains the token and is saved with mode `0600`. Never paste it, a login URL or a private key into documentation. `--dev --subject alice` runs the real PKCE flow against an explicit loopback fixture and cannot bypass a production identity provider.
+
+## Organizations, projects and roles
+
+Members belong to organizations and projects. Each request acts in one project, and a member has one role in it.
+
+| Action | owner | operator | viewer |
+| --- | --- | --- | --- |
+| See nodes and storage profiles | Whole project | Whole project | Whole project |
+| See sandboxes and services | Whole project | Own or shared with them | Own or shared for viewing |
+| See links | Whole project | Own | Own |
+| See operations | Whole project | Own, and those on sandboxes they can see | Own, and those on sandboxes they can see |
+| Create a sandbox | Yes, owned by them | Yes, owned by them | No |
+| Start and stop | Whole project | Own or shared with `manage` | No |
+| Get exec or connect grants | Whole project | Own or shared with `use` / `manage` | No |
+| Delete compute, manage sharing, register services | Whole project | Own | No |
+| Create a link | Write access on both ends | Both ends owned by them | No |
+| Issue enrollment tokens, register storage, revoke nodes or members | Yes | No | No |
+
+An `operator` is not a project administrator. Reading an operation on a sandbox you cannot see returns `404`, not `403`, so the sandbox's existence is not revealed.
+
+## Sharing one sandbox
+
+Sandboxes are private by default. The owner or a project `owner` can share one sandbox with an active member of the same project. Use `GET /v1/members` to find the exact `subject`; no credentials are exchanged.
+
+| Permission | Status and operations | Terminal, exec, files, service connections | Start, stop, force-stop | Re-share, delete compute |
+| --- | --- | --- | --- | --- |
+| `view` | Yes | No | No | No |
+| `use` | Yes | Yes | No | No |
+| `manage` | Yes | Yes | Yes | No |
+
+Project viewers can only receive `view`. Sharing does not transfer ownership and does not allow creating durable cross-sandbox links. `use` runs guest commands, so it includes everything the guest account can read; `view` is metadata only, not a read-only shell.
+
+```text
+GET  /v1/sandboxes/{id}/shares
+POST /v1/sandboxes/{id}/shares         {"subject":"bob","permission":"use"}
+POST /v1/sandboxes/{id}/shares/revoke  {"subject":"bob"}
+```
+
+Responses are `{"shares":[{"subject":"bob","permission":"use"}]}`. Setting a member again updates the permission; revoking twice is safe. The sandbox list returns the caller's `access` flags (`view`, `use`, `manage`, `share`, `delete`), and `GET /v1/sandboxes/{id}/access` re-reads them. They are computed by the server and cannot be submitted.
+
+Changing or revoking a share revokes that member's existing connection grants, and node policy sync closes their connections. Commands that already ran are not rolled back.
+
+## Node enrollment
+
+An `owner` calls `POST /v1/enrollments`, optionally naming a project member as node owner. The default TTL is 600 seconds (1–3600 allowed), and the token works once. The new device generates its own Ed25519 key and calls `POST /v1/nodes/enroll` with name, token and CSR. It receives the node object, a device certificate, the CA and the grant verification key; the private key never leaves the device. A used, expired or orphaned token returns `403 invalid_enrollment`.
+
+A device identity can only call its own `/v1/nodes/self/*` routes and `POST /v1/connections` for a valid link that matches its registered peer. It cannot list user inventory or create sandboxes. Revoking the node owner also stops the device from authenticating.
+
+## Revocation
+
+`POST /v1/revocations` takes `kind` and `id`:
+
+| kind | Who and effect |
+| --- | --- |
+| node | owner; the node identity stops working and its active grants are revoked |
+| member | owner; revokes the member, their nodes, sandbox access and links, and cancels their pending operations |
+| link | write access to the link; revokes it and its grants |
+| grant | owner, or the original actor with write access; revokes that grant |
+
+An owner cannot revoke their own active membership, and there is no API to restore a revoked member. Revocation refuses new connections and closes existing streams after policy sync. It does not power off VMs; manage compute separately.
+
+## The local Web session is a separate layer
+
+The browser never holds a control-plane token. The local console bridge exchanges a one-time start link for an HttpOnly cookie and checks the Origin and a CSRF token on every POST. See [Local console bridge](/en/docs/api/local-console/).

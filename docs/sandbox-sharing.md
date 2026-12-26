@@ -22,7 +22,7 @@ hbx share set research --member bob --permission view
 hbx share revoke research --member bob
 ```
 
-`--member` 使用成员目录中的精确 subject；同名实例通过 ID 区分。分享别人的同名实例不会阻止成员创建自己的实例。完整 HTTP 契约见 [认证与权限](../sites/docs/content/docs/api/auth.mdx)。独立的 `hbx remote` 提供方资源仍使用原有私有权限模型。
+`--member` 使用成员目录中的精确 subject；同名实例通过 ID 区分。分享别人的同名实例不会阻止成员创建自己的实例。完整 HTTP 契约见 [认证与权限](../sites/docs/content/zh/api/auth.mdx)。独立的 `hbx remote` 提供方资源仍使用原有私有权限模型。
 
 ## 撤销与实现边界
 

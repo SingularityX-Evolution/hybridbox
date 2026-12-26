@@ -1,0 +1,119 @@
+---
+title: API reference
+description: The Hybridbox control-plane HTTPS API — routes, permissions, request and response shapes, snapshots, metering, egress and error format — and how it differs from the data plane and the local console bridge.
+---
+
+This page follows the Go implementation on `main`. Field names and states must match the code of the same version: routes are in `internal/control/server.go`, lifecycle in `lifecycle.go`, services and connections in `resources.go`, snapshots in `snapshot_manager.go`, devices in `nodes.go`, and types in `internal/protocol/types.go`.
+
+## Three interface layers
+
+| Layer | Responsibility | Entry point |
+| --- | --- | --- |
+| Go control plane | Identity, tenancy, inventory, desired state, asynchronous operations, signed grants, snapshots, metering | HTTPS `/v1` |
+| Data plane | With a grant, connect to a node to run guest commands, terminals, service connections and port forwards | `hbx` and the node transport protocol |
+| Local console bridge | Turns a browser session into existing CLI calls for a single-machine setup | Loopback HTTP `/api` |
+
+The control plane has no HTTP route that runs a command, browses files or reads mount state directly. Use the [CLI](/en/docs/guides/cli/) or the [local console bridge](/en/docs/api/local-console/). There is no API-key issuing endpoint, official SDK or OpenAPI download today.
+
+## Core routes
+
+"User" means a member authenticated through OIDC who is still active in the project. Sandbox permissions combine ownership and single-sandbox sharing; see [Authentication and permissions](/en/docs/api/auth/). Lists return JSON arrays; sharing returns a `shares` wrapper object. There is no pagination or filtering today.
+
+| Method | Path | Permission | Request | Success |
+| --- | --- | --- | --- | --- |
+| GET | `/healthz` | None | — | `200`, `status: ok` |
+| GET | `/v1/identity` | User | — | `200`, subject, role, project |
+| GET | `/v1/members` | User | — | `200`, active members' subject and role |
+| GET | `/v1/catalog` | User | — | `200`, one combined inventory of the nodes, sandboxes, operations and storage profiles the caller can see |
+| POST | `/v1/enrollments` | owner | project, ttl_seconds, owner | `201`, token, expires_at, project |
+| POST | `/v1/nodes/enroll` | One-time enrollment token | name, token, csr | `201`, node, certificate, ca, grant_public_key |
+| GET | `/v1/nodes` | User | — | `200 Node[]` |
+| GET | `/v1/sandboxes` | User, filtered by view permission | — | `200 Sandbox[]` including the caller's `access` |
+| POST | `/v1/sandboxes` | owner / operator | Sandbox create fields, `Idempotency-Key` header | `202 Operation` |
+| GET | `/v1/sandboxes/{id}/access` | View permission | — | `200`, view/use/manage/share/delete |
+| GET | `/v1/sandboxes/{id}/shares` | Sandbox owner / project owner | — | `200`, shares |
+| POST | `/v1/sandboxes/{id}/shares` | Sandbox owner / project owner | subject, permission | `200`, shares |
+| POST | `/v1/sandboxes/{id}/shares/revoke` | Sandbox owner / project owner | subject | `200`, shares |
+| POST | `/v1/sandboxes/{id}/actions` | Start/stop need manage; delete needs sandbox owner / project owner | action, expected_revision | `202 Operation` |
+| GET | `/v1/sandboxes/{id}/processes` | Sandbox owner / project owner | — | `200 ProcessStatus[]` |
+| POST | `/v1/sandboxes/{id}/credentials` | Sandbox owner / project owner with write access | optional ttl_seconds, `Idempotency-Key` header | `202 WorkloadCredential` |
+| GET | `/v1/operations` | Filtered by actor and view permission | — | `200 Operation[]` |
+| GET | `/v1/operations/{id}` | owner / operation actor / view permission | — | `200 Operation` |
+| GET | `/v1/services` | User, filtered by view permission | — | `200 Service[]` |
+| POST | `/v1/services` | Sandbox write permission | sandbox_id, name, port | `201 Service`; same registration `200` |
+| GET | `/v1/links` | User, filtered by owner | — | `200 Link[]` |
+| POST | `/v1/links` | Write permission on both sandboxes | source_sandbox_id, target_sandbox_id, service_id, listen_port | `201 Link`; same registration `200` |
+| GET | `/v1/storage-profiles` | User | — | `200 StorageProfile[]` |
+| POST | `/v1/storage-profiles` | owner | id, name, meta_url, secret_ref, read_only | `201 StorageProfile`; same profile `200` |
+| POST | `/v1/connections` | Sandbox `use`, or a device matching a Link | ConnectionRequest | `201 Connection` |
+| POST | `/v1/connections/{id}/renew` | Original actor with current `use` | source_peer_key | `200 SignedGrant` |
+| POST | `/v1/revocations` | Depends on kind | kind, id | `200`, revoked: true |
+| GET | `/v1/nodes/self/commands` | Node device mTLS | — | `200 Desired` |
+| POST | `/v1/nodes/self/reports` | Node device mTLS | Report | `200`, accepted: true |
+
+There is no `GET /v1/sandboxes/{id}`: clients resolve an ID or name from the list. There is no `DELETE` sandbox route: deleting compute is the lifecycle action `delete-compute`, which keeps the work disk.
+
+## Snapshot routes
+
+| Method | Path | Permission | Success |
+| --- | --- | --- | --- |
+| POST | `/v1/sandboxes/{id}/snapshots` | `manage` permission on the sandbox (owner, project owner or a `manage` share) | Snapshot accepted; poll until ready |
+| GET | `/v1/snapshots` | User; lists snapshots the caller can read | `200` snapshot list |
+| GET | `/v1/snapshots/{id}` | Snapshot owner, or view permission on its source sandbox | `200 Snapshot` |
+| DELETE | `/v1/snapshots/{id}` | Snapshot owner / project owner | Snapshot deleted |
+
+Restore by creating a sandbox with `from_snapshot_id` (`hbx create --from-snapshot`). Without a configured store and key, snapshot routes return `501 snapshots_unavailable`. Chunk transfer uses short-lived presigned tickets under `/v1/snapshot-objects/`, used by nodes rather than by clients.
+
+## Tenancy, metering and egress routes
+
+| Group | Routes | Used by |
+| --- | --- | --- |
+| Tenancy | `/v1/orgs`, `/v1/projects`, `/v1/quotas`, `/v1/workspaces`, `/v1/invites/accept`, `/v1/register` | `hbx tenant` and the Web console |
+| Metering | `GET /v1/metering/summary`, `GET /v1/metering/ledger`, `POST /v1/metering/adjustments` | `hbx metering`; adjustments need the full build and an owner |
+| Creator egress | `/v1/egress/nodes`, `/v1/egress/grants`, `/v1/egress/grants/check`, `/v1/egress/revoke` | `hbx daemon` and node agents |
+| Node onboarding | `/v1/enrollment-sessions`, `/v1/nodes/self/*` | Pairing flows and node agents |
+
+## Resource fields
+
+| Type | Key fields |
+| --- | --- |
+| Node | id, name, project, owner, capabilities, last_seen, revoked |
+| Capability | runtime, arch, available, network_isolation, reason |
+| Sandbox | id, name, owner, node_id, runtime, environment, resources, mounts, network_policy, desired, observed, readiness, revision, generation, boot_id, work_disk_id, access |
+| Operation | id, idempotency_key, actor, sandbox_id, action, expected_revision, state, error, created_at, updated_at |
+| Service | id, sandbox_id, name, port, project, owner |
+| Link | id, source_sandbox_id, target_sandbox_id, service_id, listen_port, revoked |
+| StorageProfile | id, name, project, meta_url, secret_ref, read_only |
+
+The node list hides transport addresses and peer keys. A heartbeat is not a VM lifecycle event; an offline device does not mean its VMs stopped.
+
+## Error format
+
+Control-plane errors are a top-level object:
+
+```json
+{
+  "code": "revision_conflict",
+  "message": "sandbox revision changed"
+}
+```
+
+| HTTP status | Meaning and typical codes |
+| --- | --- |
+| 400 | Invalid input: invalid_request, invalid_environment, invalid_action, invalid_mount, unsafe_egress |
+| 401 | Missing or invalid authentication: unauthorized |
+| 403 | Permission or enrollment failure: forbidden, invalid_enrollment, access_revoked, egress_denied |
+| 404 | Unknown route, or an object that does not exist or is not visible: not_found |
+| 405 | Unsupported method on services, links, storage-profiles or snapshot routes: method |
+| 409 | State conflict: revision_conflict, idempotency_conflict, operation_pending, not_ready, node_offline, capability_mismatch |
+| 500 | Internal failure: internal |
+| 501 | Snapshot store not configured: snapshots_unavailable |
+
+Request bodies must be a single JSON object with no unknown fields, at most 1 MiB.
+
+## Pages in this section
+
+- [Authentication and permissions](/en/docs/api/auth/)
+- [Sandbox lifecycle and operations](/en/docs/api/lifecycle/)
+- [Connections, services and links](/en/docs/api/connections/)
+- [Local console bridge](/en/docs/api/local-console/)

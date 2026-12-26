@@ -1,0 +1,114 @@
+---
+title: 连接、服务与 Link
+description: 通过短期签名授权连接真实 guest，管理端口与跨实例服务访问。
+---
+
+控制面决定谁可以连接；tailcat 建立数据通道；节点验证授权后使用私有 SSH 访问 guest。命令输出与终端数据不经过一个虚构的控制面 exec HTTP 路由。
+
+## 获取授权
+
+`POST /v1/connections` 返回 address 和签名 grant，不执行命令。请求 action 为 exec 或 connect。以下为字段模板，peer key 必须由实际 tailcat 客户端生成：
+
+```json
+{
+  "sandbox_id": "sbx-example",
+  "action": "exec",
+  "source_peer_key": "REPLACE_WITH_ACTUAL_TAILCAT_PEER_KEY"
+}
+```
+
+```json
+{
+  "address": "NODE_TRANSPORT_ADDRESS",
+  "grant": {
+    "payload": "SIGNED_PAYLOAD",
+    "signature": "SIGNATURE"
+  }
+}
+```
+
+这些示例未发往真实控制面。直接集成 tailcat 时需要实现连接协议，不能把返回地址当普通 REST URL。通常先使用 [CLI](/zh/docs/guides/cli/)。
+
+授权绑定项目、调用者、源 peer key、目标节点、实例和 generation；service 与 Link 连接还绑定其资源标识。有效期为 5 分钟。目标实例必须 desired/observed running 且 ready，目标节点需有有效地址、peer 身份和 30 秒内的心跳。
+
+普通用户不能在请求中设置 link_id。设备身份只能为有效 Link 申请 connect，source_peer_key 必须匹配设备当前登记值，来源实例和目标实例都必须可用。
+
+实例所有者、项目 owner 或获得该实例 `use`/`manage` 共享权限的 operator 可以取得 exec/connect 授权。`view` 不允许终端和文件访问。共享撤销或权限变更会废止该成员已有的实例连接授权。
+
+## exec 与交互终端
+
+exec 授权不允许 service_id。CLI 用结构化 argv、cwd、env、stdin 和超时在 guest 内执行命令；控制面没有 shell 字符串执行入口。
+
+交互终端复用 exec 类授权，但数据面头部携带 TerminalRequest。guest 端建立真正的 SSH PTY，支持输入、窗口变化、输出和退出事件。
+
+终端会在当前授权到期前调用 `POST /v1/connections/{grant_id}/renew`，提交 `{"source_peer_key":"当前客户端公钥"}`。成功响应为 `200 SignedGrant`（payload、signature），仍只包含最长 5 分钟的授权。服务端要求原调用者、有效项目身份及实例使用权限，并核对旧授权未过期/撤销、目标 generation 和节点身份未变化；grant ID 和授权范围保持不变。节点校验续签后更新原连接的期限，不重建 shell。普通 exec 和服务转发仍使用原有期限。
+
+连续 5 分钟没有非空输入或输出时，终端按闲置关闭。尺寸变化、授权续签和浏览器轮询不延长闲置计时。长时间无输出的前台任务也可能触发闲置关闭；登录失效、撤权或无法在旧授权到期前续签也会关闭连接。
+
+部署顺序为控制面、节点 Agent、CLI/Web 网关和页面。旧节点不支持续签时会明确要求升级，不能把旧服务视为已具备闲置会话能力。
+
+`hbx terminal` 使用 NDJSON，不是原始本机 TTY。输入格式：
+
+```text
+{"type":"input","data":"cHdkCg=="}
+{"type":"resize","cols":100,"rows":30}
+{"type":"close"}
+```
+
+此处 data 是字节的 base64；示例代表 `pwd` 加换行。输出事件包括 ready、output、exit。正常 exit 带 completed 与 exit_code；失去结束确认时为 unknown。不能自动连接新 shell 或重放已发送输入。
+
+## 注册服务
+
+`POST /v1/services` 注册一个 guest TCP 端口。注册本身不会启动应用：
+
+```json
+{
+  "sandbox_id": "sbx-example",
+  "name": "web",
+  "port": 8080
+}
+```
+
+端口范围为 1–65535。同实例、同名、同端口再次注册返回已有 Service；同名不同端口返回 `409 name_conflict`。当前没有修改或删除 Service 的公开接口。
+
+`connect` 授权必须指定属于目标实例的 service_id。CLI 只监听指定的本机 loopback 地址：
+
+```sh
+bin/hbx --config CLIENT.json service add research web --port 8080
+bin/hbx --config CLIENT.json connect research web --listen 127.0.0.1:18080
+```
+
+模板中的实例和配置需替换；应用应已在 guest 内监听 8080。该转发没有创建公网入口。
+
+## 临时端口转发
+
+位于迈向 `v0.2.0` 的 `main`，不属于 `v0.1.0` 发行版。`hbx port-forward SANDBOX [LOCAL:]REMOTE [...]` 无需登记服务即可转发 guest 端口。它需要 `use` 权限，每个远端端口复用一份可续签的 5 分钟授权，只绑定回环地址（默认 `127.0.0.1`），并自动发现 guest 内正在监听的端口。guest 端口 `22`、`53`、`3128` 与已配置的 vsock 转发会被拒绝。节点事件通道在线时，撤权会在 1 秒内关闭转发流；否则按有界轮询生效。
+
+## Sandbox 间 Link
+
+`POST /v1/links` 要求调用者是两端实例的所有者或项目 owner，并指定目标 Service；实例共享权限不授予创建持久 Link 的能力：
+
+```json
+{
+  "source_sandbox_id": "sbx-source",
+  "target_sandbox_id": "sbx-target",
+  "service_id": "svc-example",
+  "listen_port": 18080
+}
+```
+
+listen_port 是来源 guest 的 loopback 端口，范围 1024–65535。来源与目标不能为同一实例。相同来源端口已绑定其他目标时返回 `409 port_conflict`；相同有效绑定返回已有 Link。
+
+```sh
+bin/hbx --config CLIENT.json link create source target web --port 18080
+bin/hbx --config CLIENT.json link list
+bin/hbx --config CLIENT.json link revoke LINK_ID
+```
+
+以上为语法模板，不会由文档站执行。Link 建立后，来源 guest 通过自己的 loopback 端口访问已登记的目标服务。
+
+## 过期与撤销
+
+撤权、generation 变化或授权到期都会关闭已有连接。拒绝新连接只是其中一部分；客户端不能把重新取得授权解释为允许自动重试未知副作用。
+
+终端关闭会结束该专用 SSH 会话，但不保证已经脱离 shell 的后台进程结束。检查后台任务应使用新的显式命令。访问策略也不能代替 VM 外的网络隔离，运行时仍须实现独立的 guest 出入口约束。

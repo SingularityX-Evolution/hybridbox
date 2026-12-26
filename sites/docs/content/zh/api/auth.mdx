@@ -1,0 +1,104 @@
+---
+title: 认证与权限
+description: 用户 OIDC、一次性节点登记、设备 mTLS 和对象所有权的实际规则。
+---
+
+控制面区分用户身份与节点设备身份。用户登录后管理资源；节点登记后使用自己的证书领取命令和报告状态。
+
+## 用户登录
+
+`hbx login` 使用 OIDC Authorization Code + S256 PKCE，通过随机 loopback 端口接收回调，核对 state、nonce、issuer、audience 和签名。当前 CLI 保存的是校验后的 **ID token**，并把它放在控制请求的 Bearer 头中。没有自定义 API key 发行与自动 refresh-token 流程。
+
+普通 issuer 必须使用 HTTPS；只有 loopback 开发身份服务允许 HTTP。控制面仍使用 HTTPS，CLI 要求固定的 CA 文件，不提供忽略证书校验的文档捷径。
+
+以下是命令模板，需替换控制面地址、CA 文件与 issuer。地址均为占位符：
+
+```sh
+bin/hbx --config /private/path/client.json login \
+  --url https://control.your-domain.internal \
+  --ca /private/path/control-ca.pem \
+  --issuer https://idp.your-domain.internal
+```
+
+客户端配置包含 token，保存为 0600。不要将配置、日志中的登录链接或证书私钥放进文档站。token 到期后重新登录；本地开发环境的 `--dev --subject alice` 仍执行真实 PKCE，只允许显式 loopback fixture，不能用来绕过生产身份提供方。
+
+## 项目角色与所有权
+
+成员属于组织与项目。每个请求在一个项目内执行，成员在该项目中有一个角色。托管 Beta 控制台使用 GitHub 登录；自托管控制面使用你配置的 OIDC 提供方。
+
+| 操作 | owner | operator | viewer |
+| --- | --- | --- | --- |
+| 查看节点与 StorageProfile 目录 | 项目全部 | 项目全部 | 项目全部 |
+| 查看 Sandbox | 项目全部 | 自己拥有或获得共享的 | 自己拥有或获得查看共享的 |
+| 查看 Service | 项目全部 | 自己拥有或获得共享的 | 自己拥有或获得查看共享的 |
+| 查看 Link | 项目全部 | 自己拥有的 | 自己拥有的 |
+| 查看 Operation | 项目全部 | 自己发起的及可查看实例的操作 | 自己发起的及可查看实例的操作 |
+| 创建 Sandbox | 可以，归自己所有 | 可以，归自己所有 | 不可以 |
+| 启停实例 | 项目全部 | 自己拥有或获得管理共享的 | 不可以 |
+| 取得 exec/connect 授权 | 项目全部 | 自己拥有或获得使用/管理共享的 | 不可以 |
+| 删除计算、管理共享、注册服务 | 项目全部 | 自己拥有的 | 不可以 |
+| 创建 Link | 对两端均有写权限 | 两端均为自己拥有 | 不可以 |
+| 签发登记 token、注册存储、撤销节点/成员 | 可以 | 不可以 | 不可以 |
+
+operator 不是项目级管理员。无实例查看权限时读取该实例的 Operation 会返回 404，而非暴露它存在后再返回 403；撤销共享后，即使某个操作由接收人此前发起，也不能继续读取。
+
+## 单台实例共享
+
+实例默认私有。所有者或项目 owner 可以把已登记 Mac/Linux 节点上的单台实例分享给当前项目内的指定有效成员；这里的项目是当前组织权限边界。使用 `GET /v1/members` 获取可选择的 `subject` 和项目角色，不需要交换登录凭证。
+
+| 共享权限 | 查看状态与操作 | 终端、exec、文件及服务连接 | 启停/强制停止 | 再分享/删除计算 |
+| --- | --- | --- | --- | --- |
+| `view`（查看） | 可以 | 不可以 | 不可以 | 不可以 |
+| `use`（使用） | 可以 | 可以 | 不可以 | 不可以 |
+| `manage`（管理） | 可以 | 可以 | 可以 | 不可以 |
+
+项目 viewer 只能获得 `view`。不存在、已撤销或其他项目的成员不能成为接收人。项目 owner 已具有项目范围权限，不接受额外的共享授权；如果接收人后来升为项目 owner，撤销旧共享记录不会移除其管理员权限。共享不改变实例所有者，也不授予持久跨实例 Link 的创建权。`use` 允许运行 guest 命令，因此包含该 guest 账号原有的文件访问能力；“查看”只表示实例元数据，不提供只读 shell。
+
+所有者/管理员通过以下接口管理共享：
+
+```text
+GET  /v1/sandboxes/{id}/shares
+POST /v1/sandboxes/{id}/shares         {"subject":"bob","permission":"use"}
+POST /v1/sandboxes/{id}/shares/revoke  {"subject":"bob"}
+```
+
+接口返回 `{"shares":[{"subject":"bob","permission":"use"}]}`；修改同一成员会更新其权限，重复撤销是安全的。`subject` 是精确的 OIDC 身份标识，放在 JSON 中，可包含斜杠。
+
+实例目录返回当前调用者的 `access`：`view`、`use`、`manage`、`share`、`delete` 五个布尔值。`GET /v1/sandboxes/{id}/access` 可重新查询这些权限，无访问权时返回 404。它们由服务端计算，不能在创建实例时提交。控制台用它们控制可用操作，服务端仍对每次请求和节点执行重新鉴权。
+
+权限变更和撤销会废止接收人对该实例的已有连接授权，并通过节点策略同步关闭连接；未执行操作不能继续沿用旧权限。这不是同步终止所有 guest 进程，已经运行的命令及其数据副作用不会回滚。撤销项目成员会继续覆盖全部实例共享。
+
+本功能用于受控节点上的 Sandbox；远程提供方的资源遵循独立的权限模型。
+
+## 节点登记
+
+owner 调用 `POST /v1/enrollments`，可指定项目成员作为节点 owner。省略 owner 时归签发者；省略 TTL 时为 600 秒，可设置 1–3600 秒。响应 token 只用于一次登记。
+
+新设备在本地生成独立 Ed25519 私钥，使用 `POST /v1/nodes/enroll` 提交 name、token、CSR。成功返回节点对象、设备证书、CA 和连接授权验签公钥；私钥不离开设备。已使用、过期或所属成员不可用的登记 token 返回 `403 invalid_enrollment`。
+
+设备 mTLS 身份只能调用：
+
+- `GET /v1/nodes/self/commands`
+- `POST /v1/nodes/self/reports`
+- `POST /v1/connections`，且必须匹配本设备已登记 peer 与有效 Link
+
+不能用设备证书调用用户目录或创建实例。节点 owner 被撤销后，设备也不可继续认证。
+
+## 撤权
+
+`POST /v1/revocations` 接受 kind 和 id：
+
+| kind | 权限与影响 |
+| --- | --- |
+| node | owner；节点身份失效，关联有效连接授权撤销 |
+| member | owner；撤销成员、其节点、实例访问和关联 Link，并取消相关未完成操作 |
+| link | Link 写权限；撤销 Link 与已有相关授权 |
+| grant | owner 或原授权 actor 的写权限；撤销指定授权 |
+
+不能撤销当前 owner 自己的有效 membership。没有恢复已撤销成员的公开 API。
+
+撤权会使数据面拒绝新连接，并在策略更新后关闭已有流。不能将“已撤权”解释为 VM 自动关机；计算生命周期需要单独处理。
+
+## 本地 Web 会话是另一层
+
+浏览器不直接持有控制面 token。本地 Python 桥以一次性启动链接换取 HttpOnly cookie，并对 POST 校验同源 Origin 和 CSRF。它固定使用本地开发环境的开发身份，不是托管多用户控制台。详见 [本地控制台桥](/zh/docs/api/local-console/)。

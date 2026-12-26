@@ -1,0 +1,59 @@
+---
+title: Threat model
+description: What Hybridbox sandbox isolation protects against and what it does not. Isolation layers on Linux and Mac nodes, the node-owner trust boundary, S0/S1/S2 workload classes, and why the future community pool is limited to S0.
+---
+
+**Hybridbox isolates sandboxes from each other and from the host, but it does not protect a sandbox from the person who controls its node.** Each sandbox is a virtual machine with its own Linux kernel, confined by several further layers. Whoever controls a node can read the memory and files of sandboxes on it. Decide where a workload may run by how sensitive it is.
+
+## Isolation layers
+
+| Layer | Linux node | Apple Silicon Mac node |
+| --- | --- | --- |
+| Machine | Firecracker v1.17.0 microVM on KVM, own guest kernel | Apple Virtualization VM through Lima 2.2.1, own guest kernel |
+| Process | Jailer with a dedicated UID, seccomp mode 2 on every thread | Seatbelt profile that blocks the host network |
+| Limits | cgroup v2: `cpu.max`, `memory.max`, `pids.max`, `io.max`; non-sparse disk reservation and a minimum free-disk guard | Fixed vCPU, memory and disk size; minimum free-disk guard |
+| Network | Per-VM network namespace, default-drop `nftables`, IPv6 dropped; no direct internet unless allowed | Only a proxy you allow |
+| Secrets | `/run/sbx-secrets` and `/run/sbx-mounts` are RAM-only `tmpfs`, never written to disk or snapshots | Same |
+| Access | Users sign in with OIDC (GitHub on the hosted console); nodes use mutual TLS; every connection needs a signed grant valid for at most 5 minutes | Same |
+| Revocation | Revoking a member, share, grant or node closes its connections; with the node event channel connected, forwarded streams close in under one second | Same |
+
+Node owners also have local emergency controls on the machine itself: `hbx node panic-stop` stops one sandbox or all of them (`--all`), and `hbx node drain` takes the node out of service.
+
+## The trust boundary you must accept
+
+> Whoever controls a node can read the memory and files of sandboxes on it.
+
+Virtualization protects the host from the guest and guests from each other. It does not protect a guest from the host. A malicious or compromised node operator can inspect live guest memory, decrypted `/workspace` files and anything a process in the sandbox can see, including secrets injected for that run. Type A snapshots are encrypted at rest and in transit, but that protects the stored copy, not the running sandbox.
+
+This is true of every VM-based sandbox system, hosted or self-hosted. Hybridbox states it explicitly because it is built to pool machines that belong to different people.
+
+## Workload classes
+
+| Class | Examples | Where it may run |
+| --- | --- | --- |
+| `S0` — public or sanitized | Open-source repositories, public datasets, synthetic tests, code with secrets removed | Any node, including shared nodes owned by others |
+| `S1` / `S2` — confidential or regulated | Private source code, customer or regulated data, production credentials and other sensitive runtime secrets | Only nodes that you or your organization control |
+
+Hybridbox treats `S1` and `S2` the same way for placement: both stay on self-owned or organization-controlled node pools.
+
+## The community pool is limited to `S0`
+
+The open community compute pool is roadmap milestone **M3** and does not exist yet. When it ships, it will accept only `S0` workloads, because its nodes will be operated by people you have not vetted. Confidential code and secrets will continue to belong on your own or your organization's nodes.
+
+## Other controls that limit exposure
+
+- **Creator-side egress** (Mac nodes) keeps upstream proxy credentials on the creator's machine and cuts off outbound access within one second if the creator disappears. See [Creator-side egress](/en/docs/security/creator-egress/).
+- **Warm pool VMs** are zero-tenant and offline while they wait, are assigned to exactly one sandbox and are destroyed with it, never reused.
+- **Port forwarding** binds only to loopback addresses on the client and rejects reserved guest ports such as `22`, `53` and `3128`.
+- **Preview origins** serve sandbox web apps from isolated `*.preview.hybridbox.singularity-x.ai` subdomains, separate from the console origin.
+- **Idempotent operations** let clients recover a lost response without creating a second sandbox; results that cannot be confirmed are reported as `unknown`, never retried automatically.
+
+## Reporting a vulnerability
+
+Follow [SECURITY.md](https://github.com/SingularityX-Evolution/hybridbox/blob/main/SECURITY.md) to report privately. Do not open a public issue for a vulnerability.
+
+## Related pages
+
+- [What is Hybridbox?](/en/docs/what-is-hybridbox/)
+- [Mac + Linux sandbox pool](/en/docs/guides/mac-linux-sandbox-pool/)
+- [Authentication and permissions](/en/docs/api/auth/)

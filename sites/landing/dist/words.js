@@ -1,13 +1,13 @@
 // Chinese for the text in index.html (zh), and every sentence that changes while the page is used (live).
 
 export const zh = {
-  title: 'Hybridbox — 贡献一台电脑，拥有一个计算集群',
+  title: 'Hybridbox — 自托管的 AI 编程 Agent 微虚机沙箱 · 共享一台电脑，用上整个集群',
   skip: '跳到正文', menu: '菜单', navLabel: '页面', langLabel: '语言', osLabel: '操作系统', startLinks: '项目链接',
   nav1: '交互演示', nav2: '架构', nav3: '快照', nav4: '团队', nav5: '安全', docs: '文档', console: '控制台',
   copy: '复制', simulation: '模拟演示', more: '更多', moreOutput: '显示全部', yes: '可以', no: '不可以', supported: '支持', unsupported: '不支持',
 
-  h1: '贡献一台电脑，拥有一个计算集群',
-  lead: '把闲置的 Mac 或 Linux 主机接入共享算力池，需要时随时调用集群中的隔离 Linux 微虚拟机跑代码和 AI 编程智能体——同一个人既是算力贡献者，也是开发者。当前支持自托管与团队池，面向开放的社区算力共享演进。每个沙箱默认禁止直连公网，只看得到你给的文件；需要出网时可使用节点受控代理，或在 Mac 节点通过创建者出口经本机代理访问。',
+  h1: '共享一台电脑，用上整个集群。',
+  lead: '今天，Hybridbox 把你和团队自有的 Linux 与 Apple Silicon Mac 机器组成隔离的 Linux 微虚拟机沙箱池，供编程智能体使用——用一个 <code>hbx</code> 命令行和一个控制面自托管，或直接使用托管 Beta 控制台。开放的社区算力池在路线图中（M3），仅承载 <code>S0</code> 公开或脱敏任务。每个沙箱只看得到你给它的文件，默认禁止直连公网。',
   openConsole: '打开控制台', heroTry: '在线体验沙箱',
   partSecrets: '机密数据', partSeed: '种子盘', partWritable: '可写层', partRoot: '根镜像', partNode: '你的节点',
 
@@ -25,18 +25,18 @@ export const zh = {
   arch_snapshots: '快照',
   archGo_request: '追踪一次请求', archR_request0: '共五步，从你的终端到沙箱。', archWhat: '追踪路径', archRoute1: '一次请求', archRoute2: '出网流量', archRoute3: '一次快照', archApart: '展开层级',
 
-  netH: '用你自己的网络出网，不借用节点公网出口', netP: '沙箱默认不能直连公网，节点可按需提供受控代理。对于 Mac 节点上的沙箱，可通过 API 启用创建者出口，将 HTTP/HTTPS 流量加密回流到你的本机或本地代理（上游代理凭据绝不离开你的设备，断连也不会回落到节点代理）。',
-  netMoreInfo: '创建沙箱时指定 <code>egress_mode: "creator"</code>，把 <code>egress_node_id</code> 设为你的本机，并开启 <code>allow_public_internet</code>。上游代理地址与凭据只留在你的设备上。',
+  netH: '用你自己的网络出网，不借用节点公网出口', netP: '沙箱默认不能直连公网，节点可按需提供受控代理。在 Apple Silicon Mac 节点上，创建者出口会把沙箱的 HTTP/HTTPS 流量加密回流到你的本机或本地代理（上游代理凭据绝不离开你的设备，断连也不会回落到节点）。<a href="https://hybridbox.singularity-x.ai/zh/docs/security/creator-egress/">了解创建者出口</a>',
+  netMoreInfo: '在 Mac 节点上创建沙箱，指定 <code>egress_mode: "creator"</code>、你的本机作为 <code>egress_node_id</code>，并授予目标策略（<code>allow_public_internet: true</code> 和/或 <code>l4_allowlist</code>）；否则守护进程拒绝全部目标。在 Linux Firecracker 节点上，这两项策略会被拒绝（<code>400 unsafe_egress</code>）以防绕过隧道，因此 Linux 节点目前不支持经创建者出口访问外网。上游代理地址与凭据只留在你的设备上。',
   netStop: '停掉 hbx daemon', netR0: '出口隧道已开启：沙箱经由你的本机访问外网。', netBox: 'Mac 节点上的沙箱', netLaptop: '你的本机', netWeb: '互联网',
   netRuler: 'hbx daemon 停止之后，以三分之一的真实速度播放', net200: '200 毫秒：应收到心跳', net650: '650 毫秒：授权作废', net1000: '1,000 毫秒内：全部关闭',
 
-  snapH: '在 Linux 与 Mac 节点间无缝迁移工作区', snapP: '快照是 <code>/workspace</code> 全部文件的加密副本，可在池内另一架构节点的新沙箱中直接恢复。',
+  snapH: '在 Linux 与 Mac 节点间无缝迁移工作区', snapP: '快照是 <code>/workspace</code> 全部文件的加密副本，可在池内另一架构节点的新沙箱中直接恢复。<a href="https://hybridbox.singularity-x.ai/zh/docs/guides/storage/">查看快照文档</a>',
   snapMoreInfo: '快照不包含系统注入的运行时密钥（<code>/run/sbx-secrets</code>）或外部挂载（<code>/data</code>），也不包含系统改动、内存和运行中的程序；你主动保存在 <code>/workspace</code> 中的文件会随工作区一并加密备份。快照存放在本地目录或兼容 S3 的存储里。',
   snapA: 'Linux 节点，amd64', snapB: 'Mac 节点，arm64', snapB0: '做一份快照', snapR0: '存储还是空的。',
 
   poolH: '提前预热纯净空机，用后即毁', poolP: '节点可提前启动几台零租户、断网状态的纯净虚拟机待命。每台只分配给一个沙箱，随沙箱一起销毁、绝不复用。默认关闭。', poolBlanks: '预热空机', poolYours: '你的沙箱', poolClaim: '创建沙箱', poolR0: '四台预热空机已待命。',
 
-  teamH: '多租户工作空间、单沙箱共享与团队配额', teamP: '通过邀请链接拉团队加入共享工作空间，或按权限精细共享单个沙箱，随时一键收回。',
+  teamH: '多租户工作空间、单沙箱共享与团队配额', teamP: '通过邀请链接拉团队加入共享工作空间，或按权限精细共享单个沙箱，随时一键收回。<a href="https://hybridbox.singularity-x.ai/zh/docs/api/auth/">角色与共享</a>',
   teamMoreInfo: '工作空间里的每个成员也有角色。<b>owner</b> 管理工作空间内的全部沙箱、邀请链接与成员。<b>operator</b> 可创建并使用自己的沙箱。<b>viewer</b> 仅可查看，且只能被授予“查看”权限。',
   teamTable: '各项权限允许做什么', teamAct: '操作', teamView: '查看', teamUse: '使用', teamManage: '管理', teamOwner: '所有者',
   team1: '看状态和操作记录', team2: '运行命令、读写文件', team3: '打开它的服务', team4: '启动和停止', team5: '共享、调整规格、删除',
@@ -46,12 +46,12 @@ export const zh = {
 
   secH: '沙箱之间靠什么隔开', secP: '每个沙箱都是一台有自己 Linux 内核的虚拟机，外面还有几道墙。', secTable: 'Linux 节点和 Mac 节点上的隔离', secWall: '隔离',
   sec1: '机器', sec1l: 'Firecracker v1.17.0，基于 KVM', sec1m: 'Apple 虚拟化，经由 Lima 2.2.1', sec2: '进程', sec2l: 'Jailer，每个线程都有 seccomp', sec2m: '禁止联网的 Seatbelt 配置', sec3: '上限', sec3l: 'cgroup v2：CPU、内存、进程数、磁盘速度', sec3m: '固定的 vCPU、内存和磁盘大小', sec4: '网络', sec4l: '独立命名空间，nftables 默认拦截流量', sec4m: '只能走你允许的代理', sec6: '访问', sec6b: '托管控制台支持 GitHub 登录，自托管接入你的 OIDC 服务；节点使用双向 TLS，每次连接均需最长 5 分钟的签名授权',
-  secLimitH: '安全边界：它防不住什么', secLimitP: '谁控制了节点，谁就能读到上面正在运行的沙箱的内存和文件。公共或脱敏任务适合跑在共享节点上，机密代码、敏感数据与凭据请仅运行在你或组织可控的自有节点上。',
+  secLimitH: '安全边界：它防不住什么', secLimitP: '谁控制了节点，谁就能读到上面正在运行的沙箱的内存和文件。共享节点以及未来 M3 社区算力池仅承载 <code>S0</code> 公开或脱敏任务；机密代码、敏感数据与凭据（<code>S1</code>/<code>S2</code>）请仅运行在你或组织可控的自有节点上。<a href="https://hybridbox.singularity-x.ai/zh/docs/security/threat-model/">阅读威胁模型</a>',
 
-  platH: '跨平台支持矩阵', platP: '同一个控制面可以同时使用 Linux 节点和 Mac 节点。Web 控制台在浏览器里打开。', platTable: '支持的系统', platPart: '组件', platMac: 'macOS，Apple 芯片', plat1: 'hbx 和 hbx daemon', plat3: '节点',
+  platH: '跨平台支持矩阵', platP: '同一个控制面可以同时使用 Linux 节点和 Mac 节点。Web 控制台在浏览器里打开。<a href="https://hybridbox.singularity-x.ai/zh/docs/guides/mac-linux-sandbox-pool/">搭建 Mac + Linux 沙箱池</a>', platTable: '支持的系统', platPart: '组件', platMac: 'macOS，Apple 芯片', plat1: 'hbx 和 hbx daemon', plat3: '节点',
 
-  startH: '用托管控制台快速上手，或安装 hbx 自托管', startP: '可直接打开托管控制台（GitHub 登录），创建工作空间、邀请成员并一键接入你的第一台 Mac 或 Linux 节点；或安装下方 <code>hbx</code> 命令行（脚本自动校验官方 SHA-256），按<a href="https://github.com/SingularityX-Evolution/hybridbox#quickstart-try-the-control-plane-without-a-vm">快速开始</a>在本地启动自托管控制面。',
-  start1: '登录', start3: '创建沙箱', start3Note: '请使用目标节点批准的环境清单 <code>env.json</code>（Linux Firecracker 需含 <code>kernel</code> 与 <code>kernel_sha256</code>，结构见仓库内 <a href="https://github.com/SingularityX-Evolution/hybridbox/blob/main/sites/docs/content/docs/api/lifecycle.mdx"><code>sites/docs/content/docs/api/lifecycle.mdx</code></a>）。', start4: '在里面运行', start5: '停止它', linkReleases: '版本发布', linkSecurity: '安全策略', linkLicence: 'MIT 许可证',
+  startH: '用托管控制台快速上手，或安装 hbx 自托管', startP: '可直接打开托管控制台（GitHub 登录），创建工作空间、邀请成员并一键接入你的第一台 Mac 或 Linux 节点；或安装下方 <code>hbx</code> 命令行（脚本自动校验官方 SHA-256），按<a href="https://hybridbox.singularity-x.ai/zh/docs/quickstart/">快速开始</a>在本地启动自托管控制面。',
+  start1: '登录', start3: '创建沙箱', start3Note: '请使用目标节点批准的环境清单 <code>env.json</code>（Linux Firecracker 需含 <code>kernel</code> 与 <code>kernel_sha256</code>，结构见<a href="https://hybridbox.singularity-x.ai/zh/docs/api/lifecycle/">生命周期 API</a>）。', start4: '在里面运行', start5: '停止它', linkReleases: '版本发布', linkSecurity: '安全策略', linkLicence: 'MIT 许可证',
 };
 
 export const live = {

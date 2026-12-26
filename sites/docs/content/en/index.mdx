@@ -1,0 +1,42 @@
+---
+title: Hybridbox documentation
+description: Self-hosted microVM sandboxes for AI coding agents. Guides, CLI, API and security model for Hybridbox, the MIT-licensed sandbox pool for your own Linux and Apple Silicon Mac machines.
+---
+
+**Hybridbox is an MIT-licensed, self-hosted microVM sandbox platform for developers and AI coding agents.** One control plane and one `hbx` CLI pool the Linux machines (Firecracker on KVM) and Apple Silicon Macs (Apple Virtualization through Lima) that you or your team already own. Every sandbox is a virtual machine with its own Linux kernel, its own `/workspace` disk, and no direct internet access by default.
+
+Start with [What is Hybridbox?](/en/docs/what-is-hybridbox/) for a one-page overview, or jump to the task you have.
+
+## Start here
+
+| You want to | Read |
+| --- | --- |
+| Understand what Hybridbox is and is not | [What is Hybridbox?](/en/docs/what-is-hybridbox/) |
+| Decide between Hybridbox and E2B | [Self-hosted E2B alternative](/en/docs/compare/e2b/) |
+| Try the control plane locally in ten minutes | [Quickstart](/en/docs/quickstart/) |
+| Pool Linux and Mac machines under one control plane | [Mac + Linux sandbox pool](/en/docs/guides/mac-linux-sandbox-pool/) |
+| Route sandbox traffic through your own machine | [Creator-side egress](/en/docs/security/creator-egress/) |
+| Know exactly what the isolation does and does not protect | [Threat model](/en/docs/security/threat-model/) |
+| Learn the objects: nodes, sandboxes, operations, grants | [Core concepts](/en/docs/concepts/) |
+| Drive everything from a terminal or an agent | [CLI guide](/en/docs/guides/cli/) |
+| Integrate with the control plane over HTTPS | [API reference](/en/docs/api/) |
+
+## Shipped today vs roadmap
+
+| Shipped (open source, `v0.1.0` and `main` toward `v0.2.0`) | Roadmap (not available yet) |
+| --- | --- |
+| MIT-licensed source on GitHub, one `hbx` CLI for macOS, Linux and Windows | **M3** — an open community compute pool, limited to `S0` public or sanitized workloads |
+| Linux nodes: Firecracker v1.17.0 on KVM, `amd64` and `arm64` | **M4** — GPU passthrough |
+| Apple Silicon Mac nodes: Lima 2.2.1 with Apple Virtualization | **M4** — Type B snapshots that include memory |
+| Creator-side egress for Mac-node sandboxes with `<1s` fail-closed cut-off (`200ms` heartbeat, `650ms` lease) | |
+| Type A encrypted `/workspace` snapshots that restore across architectures | |
+| Organizations, projects, RBAC, atomic quotas and an `int64` usage ledger | |
+| Copy-on-write disks and an optional one-way warm pool | |
+| `hbx port-forward`, isolated preview origins and a multi-tab Web console | |
+| Hosted Beta console with GitHub sign-in at `app.hybridbox.singularity-x.ai` | |
+
+The [capability status page](/en/docs/reference/) lists each item with its source and the way to verify it.
+
+## For agents and crawlers
+
+Every page has a Markdown twin: add `.md` to the page path, for example [/en/docs/what-is-hybridbox.md](/en/docs/what-is-hybridbox.md). The site index for language models is [/llms.txt](/llms.txt), and [/llms-full.txt](/llms-full.txt) contains the full English documentation in one file. Identifiers in examples are placeholders; replace them with objects from your own control plane.

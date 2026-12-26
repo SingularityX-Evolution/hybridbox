@@ -1,0 +1,95 @@
+---
+title: 创建者侧出网
+description: 让 Hybridbox 沙箱的出站 HTTP/HTTPS 流量经由创建者本机上的 hbx daemon 出网。代理凭据永不到达计算节点，200ms 心跳与 650ms 租约保证 1 秒内 Fail-Closed 断流。
+---
+
+**创建者侧出网让沙箱经由创建者本人的机器访问互联网，而不是经由计算节点。** 你在笔记本或工作站上运行 `hbx daemon`。沙箱的出站 HTTP/HTTPS 流量通过经过授权的加密隧道到达这个守护进程，由它直连或经你自己的本地代理转发。代理地址与凭据从不离开你的机器；守护进程一旦停止，沙箱会在 1 秒内失去出网能力，而不是回落到节点网络。目前它在 Apple Silicon Mac 节点上可用；在 Linux Firecracker 节点上不提供任何出网能力（见下文）。
+
+## 当前在哪些节点上可用
+
+| 节点 | 状态 | 网络策略需要什么 |
+| --- | --- | --- |
+| Apple Silicon Mac（`mac-vz`） | 可用 | `egress_mode: "creator"`、`egress_node_id`，并至少授予一种目标：`allow_public_internet: true`（80 与 443 端口上的公网主机）和/或 `l4_allowlist`（精确的公网 IP 与端口） |
+| Linux Firecracker（`linux-firecracker`） | 无可用出网 | 使用创建者出网时，控制面会以 `400 unsafe_egress` 拒绝 `allow_public_internet` 与 `l4_allowlist`，因为 Firecracker 会把它们变成绕过隧道的宿主 NAT 规则；两者都关闭时，`hbx daemon` 拒绝所有目标 |
+
+隧道只负责承载流量；守护进程放行哪些目标由沙箱的网络策略决定（[internal/egress/policy.go](https://github.com/SingularityX-Evolution/hybridbox/blob/main/internal/egress/policy.go)）。只设置模式与节点 ID，沙箱能进入隧道，但没有任何可访问的目标。
+
+## 为什么需要它
+
+Hybridbox 沙箱默认不能直连公网。节点可以提供受控代理，但流量会从节点所有者的网络出去。以下情况不适合这样做：
+
+- 节点属于同事或共享池，你不希望自己的请求从他们的网络发出；
+- 你需要自己的网络路径或本地代理，例如公司代理，或本机的 Clash、HTTP、HTTPS、SOCKS5 客户端；
+- 上游代理需要凭据，而这些凭据不能复制到别人的机器上。
+
+## 流量如何流动
+
+1. 沙箱内的进程使用 guest 内 `127.0.0.1:3128` 的 HTTP 代理。
+2. 节点 Agent 通过已授权隧道转发该连接。它只持有短期出网授权，从不持有上游凭据。
+3. 创建者本机上的 `hbx daemon` 向控制面复核授权，然后直连，或经 `--upstream-file` 中的私有上游建立出站连接。
+4. 控制面为守护进程维持租约，租约结束即撤销授权。
+
+`hbx daemon` 注册一个 `egress-only` 节点，`compute_quota = 0`。控制面永远不会把沙箱调度到它上面，并且只有同一项目中的同一所有者才能把沙箱绑定到它。
+
+## `<1s` Fail-Closed 保证
+
+| 机制 | 数值 | 作用 |
+| --- | --- | --- |
+| `HeartbeatInterval` | `200ms` | `hbx daemon` 每秒续租五次 |
+| `NodeTimeout` | `650ms` | 650 毫秒内未续租即判定守护进程离线，拒绝新授权与复核 |
+| 授权复核超时 | `240ms` | 复核未及时应答即拒绝，而非放行 |
+| 租约纪元 | 单调递增 | 守护进程重启或重连会推进纪元，旧授权随之失效 |
+| 连接绑定 | `sandbox_id` + `generation` + 源 peer key | 沙箱停止、撤权或重启都会关闭其隧道 |
+
+前两个数值定义在源码 [internal/egress/daemon.go:58-59](https://github.com/SingularityX-Evolution/hybridbox/blob/main/internal/egress/daemon.go#L58-L59)：
+
+```go
+HeartbeatInterval = 200 * time.Millisecond
+NodeTimeout       = 650 * time.Millisecond
+```
+
+两者共同限定了断流时间：创建者合上笔记本、断网或撤销访问时，活跃出网连接在 1 秒内关闭，且不会回退到节点自己的互联网连接。
+
+## 凭据只留在你的机器上
+
+`--upstream-file` 指向一个私有文件（在 macOS 与 Linux 上须为模式 `0600` 的普通文件，最大 4096 字节），内容为以下之一：
+
+- `direct`：从创建者本机直接出网；省略该参数时的默认行为；
+- `http://[user:pass@]host:port` 或 `https://[user:pass@]host:port`；
+- `socks5://[user:pass@]host:port` 或 `socks5h://[user:pass@]host:port`。
+
+上游配置不会被序列化：其字符串形式只报告代理类型。发往控制面的注册信息、隧道状态与审计事件只包含代理类型与固定状态码，绝不包含地址、用户名、密码、请求路径或原始代理错误。拨号时还会拒绝私网、回环、链路本地与云元数据地址。
+
+## 配置步骤
+
+1. 在创建者本机写入上游文件：
+
+```sh
+install -d -m 700 ~/.hybridbox
+printf 'socks5h://127.0.0.1:7890\n' > ~/.hybridbox/upstream.txt
+chmod 600 ~/.hybridbox/upstream.txt
+```
+
+2. 启动守护进程，支持 macOS、Linux 与 Windows：
+
+```sh
+hbx daemon --node creator-laptop \
+  --derp-map https://relay.your-domain.internal/derpmap.json \
+  --upstream-file ~/.hybridbox/upstream.txt
+```
+
+3. 在 Mac 节点上创建沙箱，网络策略中把 `egress_mode` 设为 `"creator"`，把 `egress_node_id` 设为你的守护进程节点，并写明允许访问的目标：`allow_public_internet: true` 放行 80 与 443 端口上的公网主机，和/或用 `l4_allowlist` 列出精确的公网 IP 与端口。沙箱内的进程以 `127.0.0.1:3128` 作为 HTTP 与 HTTPS 代理。
+
+## 控制面强制执行的规则
+
+- 计算节点与出网节点必须是不同节点，出网节点必须是同一项目中该沙箱所有者的个人节点，而不是项目共享节点。
+- `trusted_lab` 沙箱不能使用创建者出网。
+- 在 Linux Firecracker 节点上，使用创建者出网的沙箱不能同时请求 `allow_public_internet` 或 L4 白名单。这些设置会成为绕过隧道的宿主 NAT 规则，控制面会以 `400 unsafe_egress` 拒绝。由于守护进程此时没有可放行的目标，创建者出网目前在 Linux 节点上不提供任何出网能力。
+- 在 Mac 节点上，策略中的 `allow_public_internet` 与 `l4_allowlist` 由隧道另一端的 `hbx daemon` 执行；不存在宿主 NAT 路径，两者都未设置时所有目标都会被拒绝。
+- 创建沙箱或申请授权时，如果守护进程租约不在有效期内，控制面返回 `403 egress_denied`。
+
+## 相关页面
+
+- [威胁模型](/zh/docs/security/threat-model/)
+- [自托管 E2B 替代方案](/zh/docs/compare/e2b/)
+- 仓库中的设计说明：[docs/m1-creator-egress.md](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/m1-creator-egress.md)

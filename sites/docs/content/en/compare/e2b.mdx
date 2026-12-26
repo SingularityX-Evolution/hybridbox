@@ -1,0 +1,54 @@
+---
+title: Looking for a self-hosted E2B alternative? When Hybridbox fits, and when it doesn't
+description: An honest comparison of Hybridbox and E2B for AI coding agent sandboxes. When to choose E2B, when to choose self-hosted Hybridbox on your own Linux and Mac machines, and a qualitative architecture matrix.
+---
+
+**Short answer:** choose **E2B** if you want a mature, managed sandbox service with polished SDKs and memory pause/resume today. Choose **Hybridbox** if you need to run agent sandboxes across several machines you own, mix Linux boxes and Apple Silicon Macs in one pool, or send a Mac-node sandbox's traffic out through the creator's own machine with a `<1s` fail-closed cut-off.
+
+Both projects run untrusted code in microVMs rather than containers. They differ in who operates the infrastructure, which hardware it runs on and which features are mature. This page is written by the Hybridbox project; E2B details are based on E2B's public documentation at the time of writing, so check [e2b.dev/docs](https://e2b.dev/docs) for the current state.
+
+## When E2B is the better choice
+
+- **You want it managed.** E2B runs the sandbox fleet for you. There are no nodes, kernels, images or upgrades to operate.
+- **You want mature SDKs.** E2B provides Python and JavaScript/TypeScript SDKs and a code-interpreter workflow that many agent frameworks already integrate. Hybridbox offers the `hbx` CLI and an HTTPS API, with no official language SDKs yet.
+- **You need memory pause and resume.** E2B can pause a sandbox and later resume it with memory and running processes intact. Hybridbox snapshots only the `/workspace` files today; memory snapshots (Type B) are on the M4 roadmap.
+- **You need elastic scale without hardware.** If you do not have spare machines, a hosted service is simpler than building a pool.
+
+## When Hybridbox is the better choice
+
+- **Multi-node self-hosting on your own hardware.** One control plane schedules sandboxes onto many enrolled machines that you or your team own, with organizations, projects, roles, atomic quotas and an `int64` usage ledger built in.
+- **A mixed Mac + Linux pool.** Linux nodes run Firecracker v1.17.0 on KVM; Apple Silicon Macs run Apple Virtualization through Lima 2.2.1. The same `hbx` commands and API work on both, and Type A snapshots move a `/workspace` between architectures. See the [Mac + Linux sandbox pool guide](/en/docs/guides/mac-linux-sandbox-pool/).
+- **Creator-side egress (Mac nodes).** A sandbox on an Apple Silicon Mac node can send its outbound HTTP/HTTPS traffic through `hbx daemon` on the creator's own machine and local proxy. Proxy credentials never reach the compute node, and access closes in under one second if the creator goes offline. See [Creator-side egress](/en/docs/security/creator-egress/).
+- **MIT license and code you can read.** The whole stack, including the control plane, node agent, CLI and console, is MIT-licensed on GitHub.
+
+## Architecture matrix
+
+This matrix is qualitative. It describes how each system is built, not how fast it is.
+
+| Dimension | E2B | Hybridbox |
+| --- | --- | --- |
+| Isolation unit | Firecracker microVM | Firecracker microVM on Linux; Apple Virtualization VM on Apple Silicon Macs |
+| Default operating model | Managed cloud service; open-source infrastructure with bring-your-own-cloud and self-hosting paths | Self-hosted control plane and nodes; hosted Beta console |
+| Host hardware | Linux hosts with KVM | Linux hosts with KVM (`amd64`, `arm64`) and Apple Silicon Macs |
+| Multiple machines in one pool | Operated by E2B, or by you when self-hosting its infrastructure | Built in: enroll machines as nodes of one control plane |
+| Client interface | Python and JavaScript/TypeScript SDKs, CLI, API | `hbx` CLI (macOS, Linux, Windows), Web console, HTTPS API |
+| Persistence | Pause and resume with memory and filesystem | Type A encrypted `/workspace` snapshots, cross-architecture restore; memory snapshots on the roadmap (M4) |
+| Outbound network | Internet access from the sandbox platform, with controls | Blocked by default; node proxy; or, on Mac nodes, creator-side egress through the creator's machine with `<1s` fail-closed cut-off |
+| Teams and quotas | Team accounts on the managed service | Organizations, projects, `owner`/`operator`/`viewer`, single-sandbox sharing, atomic quotas, `int64` ledger |
+| License | Apache-2.0 for the open-source parts | MIT |
+| Measured performance | See E2B's own publications | **Measured performance: not yet published** |
+
+**Measured performance: not yet published.** Hybridbox has not published hardware benchmark results. The repository includes the benchmark harness, [scripts/benchmarks/m2_benchmark.py](https://github.com/SingularityX-Evolution/hybridbox/blob/main/scripts/benchmarks/m2_benchmark.py), which separates `simulated` evidence from `hardware` evidence. Only `--mode simulated` runs exist in the repository today; numbers in design documents are targets, not measurements.
+
+## Questions to ask before you choose
+
+1. Do you already own machines that sit idle, including Macs? If yes, Hybridbox can pool them.
+2. Must source code and credentials stay on hardware you control? With a self-hosted control plane, sandboxes and their `/workspace` disks run on your own nodes and the control plane runs where you deploy it. Snapshots may be stored in an external S3-compatible bucket, but each chunk is encrypted with a per-snapshot key (AES-256-GCM envelope encryption, the key wrapped by the control plane's KEK) before it is uploaded. Creator-egress proxy credentials stay on the creator's own machine. The hosted Beta console is a control plane operated for you. Read the [threat model](/en/docs/security/threat-model/) for what this does and does not protect.
+3. Do your agents rely on resuming a running process after a pause? Today that favors E2B.
+4. Do you want to operate infrastructure at all? If not, a managed service is the honest answer.
+
+## Related pages
+
+- [What is Hybridbox?](/en/docs/what-is-hybridbox/)
+- [Quickstart](/en/docs/quickstart/)
+- [Capability status and verification](/en/docs/reference/)

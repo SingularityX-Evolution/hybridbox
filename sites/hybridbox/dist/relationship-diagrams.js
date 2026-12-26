@@ -28,7 +28,7 @@
     "Memory、Knowledge、Skills 随权限接入新环境。": "Mount Memory, Knowledge and Skills in authorized environments.",
     "：Sandbox 与数据、凭证和网络的关系": ": Sandbox, data, credentials and networking",
     "：Sandbox 及三条访问路径": ": Sandbox and three access paths",
-    "宿主机内运行隔离 VM。应用进入 Agent 进程，进程使用独立工作区和 JuiceFS 挂载。数据读写通往外部分布式存储。Vault 向挂载客户端提供限定凭证，向 API 代理提供上游密钥；API 请求经出口网关与指定公网 IP 到达服务。tailcat 将获授权的其他 Sandbox 连接起来。Snapshot 用于兼容环境恢复。": "An isolated VM runs on each host. Apps launch Agent processes with a dedicated workspace and JuiceFS mounts. Data is read from and written to external distributed storage. Vault provides scoped credentials to mount clients and upstream keys to the API proxy. API requests reach services through the egress gateway and a designated public IP. tailcat connects authorized peer Sandboxes. Snapshots restore compatible environments. ",
+    "宿主机内运行隔离 VM。应用进入 Agent 进程，进程使用独立工作区和 FUSE 存储 挂载。数据读写通往外部分布式存储。Vault 向挂载客户端提供限定凭证，向 API 代理提供上游密钥；API 请求经出口网关与指定公网 IP 到达服务。tailcat 将获授权的其他 Sandbox 连接起来。Snapshot 用于兼容环境恢复。": "An isolated VM runs on each host. Apps launch Agent processes with a dedicated workspace and FUSE storage mounts. Data is read from and written to external distributed storage. Vault provides scoped credentials to mount clients and upstream keys to the API proxy. API requests reach services through the egress gateway and a designated public IP. tailcat connects authorized peer Sandboxes. Snapshots restore compatible environments. ",
     "桌面与会话操作事件单独发送到外部审计存储，独立于 VM 生命周期保留。": "Desktop and session events are sent separately to an external audit store, retained independently of the VM lifecycle.",
     "宿主提供算力 · 工具与依赖在 VM 内": "Host provides compute · Tools stay inside the VM",
     "独立运行边界": "Isolated runtime",
@@ -57,7 +57,7 @@
     "Snapshot + 持久数据 → 在兼容节点重建 / 恢复": "Snapshot + Persistent data → Restore on compatible nodes",
     "凭证授权": "Credentials",
     "网络请求": "Network",
-    "先在 Mac、Linux 或云宿主机上启动独立 Sandbox。应用与 Agent 在 VM 内运行。路径一：VM 挂载点通过 FUSE 访问 JuiceFS；路径二：Vault 为挂载签发限定凭证，为 API 代理提供上游密钥；路径三：Sandbox 通过 tailcat 访问获授权的其他 Sandbox，或经出口网关和指定公网 IP 访问外部 API。": "Start an isolated Sandbox on a Mac, Linux or cloud host. Apps and Agents run inside the VM. Path one: the VM uses FUSE mounts to access JuiceFS. Path two: Vault issues scoped mount credentials and supplies upstream keys to the API proxy. Path three: tailcat connects authorized Sandboxes, while the egress gateway routes external API calls through a designated public IP. ",
+    "先在 Mac、Linux 或云宿主机上启动独立 Sandbox。应用与 Agent 在 VM 内运行。路径一：VM 挂载点通过 FUSE 访问 FUSE 存储；路径二：Vault 为挂载签发限定凭证，为 API 代理提供上游密钥；路径三：Sandbox 通过 tailcat 访问获授权的其他 Sandbox，或经出口网关和指定公网 IP 访问外部 API。": "Start an isolated Sandbox on a Mac, Linux or cloud host. Apps and Agents run inside the VM. Path one: the VM uses FUSE mounts to access FUSE storage. Path two: Vault issues scoped mount credentials and supplies upstream keys to the API proxy. Path three: tailcat connects authorized Sandboxes, while the egress gateway routes external API calls through a designated public IP. ",
     "桌面操作产生的会话事件单独写入 VM 外的审计存储。": "Desktop session events are written separately to an audit store outside the VM.",
     "独立工作区 · 数据挂载 · 运行环境": "Workspace · Data mounts · Runtime",
     "从 Sandbox 出发，看清每一条路径": "Follow each path from the Sandbox",
@@ -126,7 +126,7 @@
     const audit = key === 'team';
     const height = audit ? 750 : 650;
     return `<svg class="relationship-svg relationship-desktop${i18n?.language === 'en' ? ' diagram-en' : ''}" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 ${height}" role="img" aria-labelledby="${p}-title ${p}-desc">
-      <title id="${p}-title">${esc(t(s.name))}${esc(t('：Sandbox 与数据、凭证和网络的关系'))}</title><desc id="${p}-desc">${esc(t('宿主机内运行隔离 VM。应用进入 Agent 进程，进程使用独立工作区和 JuiceFS 挂载。数据读写通往外部分布式存储。Vault 向挂载客户端提供限定凭证，向 API 代理提供上游密钥；API 请求经出口网关与指定公网 IP 到达服务。tailcat 将获授权的其他 Sandbox 连接起来。Snapshot 用于兼容环境恢复。'))}${audit ? esc(t('桌面与会话操作事件单独发送到外部审计存储，独立于 VM 生命周期保留。')) : ''}</desc>
+      <title id="${p}-title">${esc(t(s.name))}${esc(t('：Sandbox 与数据、凭证和网络的关系'))}</title><desc id="${p}-desc">${esc(t('宿主机内运行隔离 VM。应用进入 Agent 进程，进程使用独立工作区和 FUSE 存储 挂载。数据读写通往外部分布式存储。Vault 向挂载客户端提供限定凭证，向 API 代理提供上游密钥；API 请求经出口网关与指定公网 IP 到达服务。tailcat 将获授权的其他 Sandbox 连接起来。Snapshot 用于兼容环境恢复。'))}${audit ? esc(t('桌面与会话操作事件单独发送到外部审计存储，独立于 VM 生命周期保留。')) : ''}</desc>
       ${defs(p)}
       <rect width="1120" height="${height}" fill="#f8f7f1" stroke="none" data-graph-role="background"/>
       <rect data-graph-role="container" class="host-outline" x="24" y="38" width="470" height="523" rx="5"/>
@@ -139,7 +139,7 @@
       ${edge(p,'local-io','M170 337 V430','data','文件读写',129,386)}
       ${edge(p,'mounted-io','M350 337 V430','data','访问 /data',397,386)}
       ${node(p,'workspace',80,430,170,66,s.workspace,s.local,'compute data','storage')}
-      ${node(p,'mount',278,430,160,66,'JuiceFS client','FUSE 挂载点','data credentials','storage')}
+      ${node(p,'mount',278,430,160,66,'FUSE storage client','FUSE 挂载点','data credentials','storage')}
       ${edge(p,'peer-link','M438 285 H552 V129 H680','network','tailcat · 授权互联',601,115)}
       ${node(p,'peer',680,95,200,68,s.peer,s.peerDetail,'network')}
       ${text(902,122,'其他节点上的','quiet')}${text(902,145,'独立 Sandbox','quiet')}
@@ -151,7 +151,7 @@
       ${edge(p,'upstream-secret','M780 365 V315','credentials','上游密钥',829,344)}
       ${edge(p,'mount-grant','M680 400 H580 V447 H438','credentials','限定凭证',624,388)}
       ${edge(p,'data-read-write','M438 473 H632 V520 H680','data','数据读写',533,495)}
-      ${node(p,'juicefs',680,485,200,75,'JuiceFS',s.data,'data','storage')}
+      ${node(p,'shared-data',680,485,200,75,'FUSE storage',s.data,'data','storage')}
       ${text(900,511,key === 'agent' ? '+ Skills' : key === 'team' ? 'Cookies 按权限保留' : '按权限读写','quiet')}
       ${text(900,534,'外部分布式存储','quiet')}
       ${audit ? `${edge(p,'audit-events','M80 318 H12 V627 H80','data','操作事件',46,614)}${node(p,'audit-store',80,590,358,74,'外部审计存储','桌面 / 会话事件 · 独立于 VM 保留','data','storage')}` : ''}
@@ -164,7 +164,7 @@
     const auditOffset = key === 'team' ? 110 : 0;
     const mobileApp = key === 'research' ? 'VS Code Server / JupyterLab' : key === 'team' ? 'VNC / Browser / SSH' : 'Codex / Hermes / Custom';
     return `<svg class="relationship-svg relationship-mobile mobile${i18n?.language === 'en' ? ' diagram-en' : ''}" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 ${1020 + auditOffset}" role="img" aria-labelledby="${p}-title ${p}-desc">
-      <title id="${p}-title">${esc(t(s.name))}${esc(t('：Sandbox 及三条访问路径'))}</title><desc id="${p}-desc">${esc(t('先在 Mac、Linux 或云宿主机上启动独立 Sandbox。应用与 Agent 在 VM 内运行。路径一：VM 挂载点通过 FUSE 访问 JuiceFS；路径二：Vault 为挂载签发限定凭证，为 API 代理提供上游密钥；路径三：Sandbox 通过 tailcat 访问获授权的其他 Sandbox，或经出口网关和指定公网 IP 访问外部 API。'))}${auditOffset ? esc(t('桌面操作产生的会话事件单独写入 VM 外的审计存储。')) : ''}</desc>${defs(p)}
+      <title id="${p}-title">${esc(t(s.name))}${esc(t('：Sandbox 及三条访问路径'))}</title><desc id="${p}-desc">${esc(t('先在 Mac、Linux 或云宿主机上启动独立 Sandbox。应用与 Agent 在 VM 内运行。路径一：VM 挂载点通过 FUSE 访问 FUSE 存储；路径二：Vault 为挂载签发限定凭证，为 API 代理提供上游密钥；路径三：Sandbox 通过 tailcat 访问获授权的其他 Sandbox，或经出口网关和指定公网 IP 访问外部 API。'))}${auditOffset ? esc(t('桌面操作产生的会话事件单独写入 VM 外的审计存储。')) : ''}</desc>${defs(p)}
       <rect width="360" height="${1020 + auditOffset}" fill="#f8f7f1" stroke="none" data-graph-role="background"/>
       <rect data-graph-role="container" class="host-outline" x="12" y="18" width="336" height="328" rx="5"/>
       ${text(28,45,'HOST / Mac · Linux · Cloud','overline')}
@@ -175,7 +175,7 @@
       ${node(p,'runtime',46,216,268,62,s.runtime,s.runtimeDetail,'compute data credentials network','runtime')}
       ${text(48,308,'独立工作区 · 数据挂载 · 运行环境','quiet')}
       ${text(20,385,'从 Sandbox 出发，看清每一条路径','route-heading')}
-      <g class="relation-part" data-flow="data">${text(20,428,'01 / 数据访问','route-heading')}${node(p,'mount',20,450,115,66,'VM /data','FUSE 挂载','data credentials','storage')}${edge(p,'data-read-write','M135 482 H222','data','读写',178,469)}${node(p,'juicefs',222,450,118,66,'JuiceFS','共享数据','data','storage')}${text(20,543,key === 'research' ? '研究数据 / 产物按权限访问' : key === 'team' ? 'Browser profile / Cookies 按权限保留' : 'Memory / Knowledge / Skills','quiet')}${auditOffset ? `${node(p,'audit-source',20,558,115,66,'桌面操作','会话事件','data')}${edge(p,'audit-events','M135 590 H222','data','事件',178,577)}${node(p,'audit-store',222,558,118,66,'审计存储','VM 外保留','data','storage')}` : ''}</g>
+      <g class="relation-part" data-flow="data">${text(20,428,'01 / 数据访问','route-heading')}${node(p,'mount',20,450,115,66,'VM /data','FUSE 挂载','data credentials','storage')}${edge(p,'data-read-write','M135 482 H222','data','读写',178,469)}${node(p,'shared-data',222,450,118,66,'FUSE storage','共享数据','data','storage')}${text(20,543,key === 'research' ? '研究数据 / 产物按权限访问' : key === 'team' ? 'Browser profile / Cookies 按权限保留' : 'Memory / Knowledge / Skills','quiet')}${auditOffset ? `${node(p,'audit-source',20,558,115,66,'桌面操作','会话事件','data')}${edge(p,'audit-events','M135 590 H222','data','事件',178,577)}${node(p,'audit-store',222,558,118,66,'审计存储','VM 外保留','data','storage')}` : ''}</g>
       <g class="relation-part" data-flow="credentials" transform="translate(0 ${auditOffset})">${text(20,590,'02 / 凭证使用','route-heading')}${node(p,'vault',20,612,115,66,'Vault','密钥保管','credentials','vault')}${edge(p,'credential-use','M135 644 H222','credentials','授权',178,631)}${node(p,'credential-target',222,612,118,66,'访问服务','代理 / 令牌','credentials','vault')}${text(20,705,'挂载：限定凭证；API：代理保管上游密钥','quiet')}</g>
       <g class="relation-part" data-flow="network" transform="translate(0 ${auditOffset})">${text(20,754,'03 / 网络与公网','route-heading')}${node(p,'peer-source',20,776,115,66,'Sandbox','Agent 进程','network')}${edge(p,'peer-link','M135 808 H222','network','tailcat',178,794)}${node(p,'peer',222,776,118,66,'其他 Agent','授权互联','network')}
       ${node(p,'api-source',20,883,92,66,'请求','Sandbox','network')}${edge(p,'api-request','M112 916 H138','network','',0,0)}${node(p,'gateway',138,883,90,66,'网关','指定 IP','network credentials','gateway')}${edge(p,'public-request','M228 916 H254','network','',0,0)}${node(p,'upstream',254,883,86,66,key === 'team' ? 'Web' : 'API','公网服务','network')}
