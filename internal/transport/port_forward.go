@@ -106,7 +106,16 @@ func (s *Server) servePortForwardStream(ctx context.Context, cancel context.Canc
 }
 
 func (s *Server) renewPortForwardStreams(ctx context.Context, peer string, next protocol.Grant, targetStreamID string) error {
-	if next.Action != "port-forward" || next.ServiceID != "" || next.LinkID != "" {
+	if next.Action != "port-forward" {
+		return ErrPortForwardAuthorizationDenied
+	}
+	return s.renewStreams(ctx, peer, next, targetStreamID)
+}
+func (s *Server) renewStreams(ctx context.Context, peer string, next protocol.Grant, targetStreamID string) error {
+	if next.Action == protocol.ActionSSHTunnel && (!protocol.ValidID(targetStreamID) || !next.ValidSSHScope()) {
+		return ErrPortForwardAuthorizationDenied
+	}
+	if next.ServiceID != "" || next.LinkID != "" {
 		return ErrPortForwardAuthorizationDenied
 	}
 	if _, _, err := s.validate(ctx, next, peer); err != nil {
@@ -156,7 +165,7 @@ func (s *Server) renewPortForwardStreams(ctx context.Context, peer string, next 
 				// sibling stream never vetoes healthy active streams.
 				continue
 			}
-			if !samePortForwardScope(cur, next) {
+			if !sameRenewableScope(cur, next) {
 				retErr = ErrPortForwardAuthorizationDenied
 				return
 			}
@@ -166,7 +175,7 @@ func (s *Server) renewPortForwardStreams(ctx context.Context, peer string, next 
 				alreadyConfirmed++
 				continue
 			}
-			if err := validatePortForwardRenewal(cur, next, now); err != nil {
+			if err := validateRenewal(cur, next, now); err != nil {
 				retErr = fmt.Errorf("%w: %v", ErrPortForwardAuthorizationDenied, err)
 				return
 			}
@@ -182,7 +191,7 @@ func (s *Server) renewPortForwardStreams(ctx context.Context, peer string, next 
 		applied := 0
 		var lastErr error
 		for _, pf := range toRenew {
-			if err := pf.conn.SetDeadline(next.ExpiresAt); err != nil {
+			if err := s.extendStream(pf.conn, next); err != nil {
 				lastErr = err
 				failedConns = append(failedConns, pf.conn)
 				if pf.cancel != nil {
@@ -216,7 +225,7 @@ func (s *Server) renewPortForwardStreams(ctx context.Context, peer string, next 
 
 func samePortForwardScope(a, b protocol.Grant) bool {
 	a.IssuedAt, a.ExpiresAt, a.PolicyRevision = b.IssuedAt, b.ExpiresAt, b.PolicyRevision
-	return a == b && b.Action == "port-forward" && b.ServiceID == "" && b.LinkID == "" &&
+	return a == b && !b.HasSSHScope() && b.Action == "port-forward" && b.ServiceID == "" && b.LinkID == "" &&
 		b.TargetPort >= 1 && b.TargetPort <= 65535 && !protocol.IsReservedGuestPort(b.TargetPort)
 }
 
@@ -274,6 +283,9 @@ func (c *Client) PortForward(ctx context.Context, signed protocol.SignedGrant) (
 	if err != nil {
 		return nil, err
 	}
+	return c.openRenewable(ctx, signed, g)
+}
+func (c *Client) openRenewable(ctx context.Context, signed protocol.SignedGrant, g protocol.Grant) (*PortForwardConn, error) {
 	streamID := protocol.NewID("pf")
 	conn, err := c.open(ctx, protocol.ConnectHeader{Grant: signed, StreamID: streamID})
 	if err != nil {
@@ -286,7 +298,7 @@ func (c *Client) PortForward(ctx context.Context, signed protocol.SignedGrant) (
 	}
 	if !r.OK {
 		conn.Close()
-		return nil, errors.New("port-forward connection denied: " + r.Error)
+		return nil, errors.New(g.Action + " connection denied: " + r.Error)
 	}
 	if err := conn.SetDeadline(g.ExpiresAt); err != nil {
 		conn.Close()
@@ -308,6 +320,9 @@ func (c *Client) RenewPortForward(ctx context.Context, signed protocol.SignedGra
 	if _, err := portForwardGrant(signed, time.Now()); err != nil {
 		return err
 	}
+	return c.renewStream(ctx, signed, streamID)
+}
+func (c *Client) renewStream(ctx context.Context, signed protocol.SignedGrant, streamID string) error {
 	if streamID != "" && !protocol.ValidID(streamID) {
 		return errors.New("invalid port-forward stream ID")
 	}
@@ -528,11 +543,11 @@ func (s *PortForwardSession) Maintain(ctx context.Context, renew func(context.Co
 					}
 					continue
 				}
-				next, err := portForwardGrant(nextSigned, time.Now())
+				next, err := parseRenewableGrant(nextSigned, time.Now(), current.Action)
 				if err != nil {
 					return err
 				}
-				if err := validatePortForwardRenewal(current, next, time.Now()); err != nil {
+				if err := validateRenewal(current, next, time.Now()); err != nil {
 					return err
 				}
 				pendingSigned = &nextSigned
@@ -595,8 +610,15 @@ func (s *PortForwardSession) propagateRenewal(ctx context.Context, nextSigned pr
 	if !hasRenewable {
 		return nil
 	}
+	id := ""
+	if next.Action == protocol.ActionSSHTunnel {
+		if len(conns) != 1 {
+			return ErrPortForwardAuthorizationDenied
+		}
+		id = conns[0].StreamID()
+	}
 	renewCtx, cancel := context.WithDeadline(ctx, minTime(time.Now().Add(s.requestTimeout), oldExpiresAt))
-	err := s.renewStreams(renewCtx, nextSigned, "")
+	err := s.renewStreams(renewCtx, nextSigned, id)
 	cancel()
 	if err != nil {
 		return err
@@ -633,6 +655,9 @@ func jitteredBackoff(base, remaining time.Duration) time.Duration {
 
 // portForwardGrant checks the client-visible grant shape and canonical encoding.
 func portForwardGrant(signed protocol.SignedGrant, now time.Time) (protocol.Grant, error) {
+	return parseRenewableGrant(signed, now, "port-forward")
+}
+func parseRenewableGrant(signed protocol.SignedGrant, now time.Time, action string) (protocol.Grant, error) {
 	var g protocol.Grant
 	if len(signed.Payload) > 16384 || len(signed.Signature) != 86 {
 		return g, errors.New("invalid port-forward grant size")
@@ -652,17 +677,24 @@ func portForwardGrant(signed protocol.SignedGrant, now time.Time) (protocol.Gran
 	if err != nil || !bytes.Equal(raw, canonical) {
 		return g, errors.New("noncanonical port-forward grant payload")
 	}
-	if g.Action != "port-forward" || g.LinkID != "" || g.ServiceID != "" || g.TargetPort < 1 || g.TargetPort > 65535 || protocol.IsReservedGuestPort(g.TargetPort) || g.SourceSandboxID != "" || g.SourceNodeID != "" || g.SourceGeneration != 0 || g.SourceLeaseEpoch != 0 || g.ProbeNonce != "" || !protocol.ValidID(g.ID) || g.Actor == "" || g.Project == "" || !ValidPeerKey(g.SourcePeerKey) || !protocol.ValidID(g.TargetNodeID) || !protocol.ValidID(g.TargetSandboxID) || g.TargetGeneration < 1 || g.TargetLeaseEpoch < 0 || g.PolicyRevision < 0 || g.IssuedAt.IsZero() || g.IssuedAt.After(now) || !g.ExpiresAt.After(now) || g.ExpiresAt.Sub(g.IssuedAt) > authz.MaxGrantTTL {
+	pf := action == "port-forward" && !g.HasSSHScope() && g.TargetPort >= 1 && g.TargetPort <= 65535 && !protocol.IsReservedGuestPort(g.TargetPort)
+	if g.Action != action || (!pf && !g.ValidSSHScope()) || g.LinkID != "" || g.ServiceID != "" || g.SourceSandboxID != "" || g.SourceNodeID != "" || g.SourceGeneration != 0 || g.SourceLeaseEpoch != 0 || g.ProbeNonce != "" || !protocol.ValidID(g.ID) || g.Actor == "" || g.Project == "" || !ValidPeerKey(g.SourcePeerKey) || !protocol.ValidID(g.TargetNodeID) || !protocol.ValidID(g.TargetSandboxID) || g.TargetGeneration < 1 || g.TargetLeaseEpoch < 0 || g.PolicyRevision < 0 || g.IssuedAt.IsZero() || g.IssuedAt.After(now) || !g.ExpiresAt.After(now) || g.ExpiresAt.Sub(g.IssuedAt) > authz.MaxGrantTTL {
 		return g, errors.New("invalid or expired port-forward grant")
 	}
 	return g, nil
 }
 
 func validatePortForwardRenewal(old, next protocol.Grant, now time.Time) error {
+	if old.Action != "port-forward" {
+		return ErrPortForwardAuthorizationDenied
+	}
+	return validateRenewal(old, next, now)
+}
+func validateRenewal(old, next protocol.Grant, now time.Time) error {
 	if !now.Before(old.ExpiresAt) || !next.IssuedAt.After(old.IssuedAt) || !next.ExpiresAt.After(old.ExpiresAt) || next.PolicyRevision < old.PolicyRevision {
 		return errors.New("port-forward renewal is expired or not monotonic")
 	}
-	if !samePortForwardScope(old, next) {
+	if !sameRenewableScope(old, next) {
 		return errors.New("port-forward renewal changed authorization scope")
 	}
 	return nil

@@ -161,7 +161,7 @@ func Run(parent context.Context, c Config) (returnErr error) {
 	defer storageCancel()
 	a.runContext = storageContext
 	if c.DERPRegion != nil || c.DERPMapURL != "" {
-		a.transport, err = transport.NewServer(ctx, transport.Config{NodeID: c.Client.NodeID, KeyPath: filepath.Join(c.StateDir, "tailcat-key.json"), Region: c.DERPRegion, DERPMapURL: c.DERPMapURL, GrantPublicKey: a.public, Lookup: a.lookup, Authorize: a.authorize, Exec: a.exec, Terminal: a.terminal, Dial: a.dial})
+		a.transport, err = transport.NewServer(ctx, transport.Config{NodeID: c.Client.NodeID, KeyPath: filepath.Join(c.StateDir, "tailcat-key.json"), Region: c.DERPRegion, DERPMapURL: c.DERPMapURL, GrantPublicKey: a.public, Lookup: a.lookup, Authorize: a.authorize, Exec: a.exec, Terminal: a.terminal, Dial: a.dial, DialSSH: a.dialSSH, ConfirmSSH: a.confirmSSH})
 		if err != nil {
 			return err
 		}
@@ -216,6 +216,7 @@ func Run(parent context.Context, c Config) (returnErr error) {
 	syncNow := make(chan struct{}, 1)
 	if a.transport != nil {
 		go a.watchRevocationEvents(ctx, syncNow)
+		go a.syncSSH(ctx)
 	}
 	tick := time.NewTicker(c.PollInterval)
 	defer tick.Stop()
@@ -767,6 +768,14 @@ func (a *agent) authorize(ctx context.Context, g protocol.Grant) error {
 	for _, id := range d.RevokedGrants {
 		if id == g.ID {
 			return errors.New("grant revoked")
+		}
+	}
+	if g.Action == protocol.ActionSSHTunnel {
+		if !g.ValidSSHScope() || !d.SupportsSSHAccessV1 || !d.SupportsRevocationEvents || !slices.Contains(d.SSHTargets, g.TargetSandboxID) {
+			return errors.New("SSH unavailable")
+		}
+		if err := a.verifyLocalBootReady(g.TargetSandboxID, g.TargetBootID); err != nil {
+			return err
 		}
 	}
 	if g.Action == "port-forward" {

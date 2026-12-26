@@ -227,40 +227,46 @@ type Link struct {
 	Revoked         bool   `json:"revoked"`
 }
 type Grant struct {
-	ID               string    `json:"id"`
-	Actor            string    `json:"actor"`
-	Project          string    `json:"project"`
-	SourcePeerKey    string    `json:"source_peer_key"`
-	SourceNodeID     string    `json:"source_node_id,omitempty"`
-	SourceSandboxID  string    `json:"source_sandbox_id,omitempty"`
-	SourceGeneration int64     `json:"source_generation,omitempty"`
-	TargetNodeID     string    `json:"target_node_id"`
-	TargetSandboxID  string    `json:"target_sandbox_id"`
-	TargetGeneration int64     `json:"target_generation"`
-	TargetLeaseEpoch int64     `json:"target_lease_epoch,omitempty"`
-	SourceLeaseEpoch int64     `json:"source_lease_epoch,omitempty"`
-	ProbeNonce       string    `json:"probe_nonce,omitempty"`
-	Action           string    `json:"action"`
-	ServiceID        string    `json:"service_id,omitempty"`
-	TargetPort       int       `json:"target_port,omitempty"`
-	LinkID           string    `json:"link_id,omitempty"`
-	PolicyRevision   int64     `json:"policy_revision"`
-	IssuedAt         time.Time `json:"issued_at"`
-	ExpiresAt        time.Time `json:"expires_at"`
+	TargetBootID     string     `json:"target_boot_id,omitempty"`
+	SSHHostKeySHA256 string     `json:"ssh_host_key_sha256,omitempty"`
+	SSHKeyRevision   int64      `json:"ssh_key_revision,omitempty"`
+	SSHProfile       SSHProfile `json:"ssh_profile,omitempty"`
+	ID               string     `json:"id"`
+	Actor            string     `json:"actor"`
+	Project          string     `json:"project"`
+	SourcePeerKey    string     `json:"source_peer_key"`
+	SourceNodeID     string     `json:"source_node_id,omitempty"`
+	SourceSandboxID  string     `json:"source_sandbox_id,omitempty"`
+	SourceGeneration int64      `json:"source_generation,omitempty"`
+	TargetNodeID     string     `json:"target_node_id"`
+	TargetSandboxID  string     `json:"target_sandbox_id"`
+	TargetGeneration int64      `json:"target_generation"`
+	TargetLeaseEpoch int64      `json:"target_lease_epoch,omitempty"`
+	SourceLeaseEpoch int64      `json:"source_lease_epoch,omitempty"`
+	ProbeNonce       string     `json:"probe_nonce,omitempty"`
+	Action           string     `json:"action"`
+	ServiceID        string     `json:"service_id,omitempty"`
+	TargetPort       int        `json:"target_port,omitempty"`
+	LinkID           string     `json:"link_id,omitempty"`
+	PolicyRevision   int64      `json:"policy_revision"`
+	IssuedAt         time.Time  `json:"issued_at"`
+	ExpiresAt        time.Time  `json:"expires_at"`
 }
 type SignedGrant struct {
 	Payload   string `json:"payload"`
 	Signature string `json:"signature"`
 }
 type ConnectionRequest struct {
-	SandboxID     string `json:"sandbox_id"`
-	Action        string `json:"action"`
-	ServiceID     string `json:"service_id,omitempty"`
-	TargetPort    int    `json:"target_port,omitempty"`
-	SourcePeerKey string `json:"source_peer_key"`
-	LinkID        string `json:"link_id,omitempty"`
+	SSHProfile    SSHProfile `json:"ssh_profile,omitempty"`
+	SandboxID     string     `json:"sandbox_id"`
+	Action        string     `json:"action"`
+	ServiceID     string     `json:"service_id,omitempty"`
+	TargetPort    int        `json:"target_port,omitempty"`
+	SourcePeerKey string     `json:"source_peer_key"`
+	LinkID        string     `json:"link_id,omitempty"`
 }
 type Connection struct {
+	SSH     *SSHBinding `json:"ssh,omitempty"`
 	Address string      `json:"address"`
 	Grant   SignedGrant `json:"grant"`
 }
@@ -308,6 +314,8 @@ type Observation struct {
 	Workload   *WorkloadObservation `json:"workload,omitempty"`
 }
 type Desired struct {
+	SupportsSSHAccessV1      bool                 `json:"supports_ssh_access_v1,omitempty"`
+	SSHTargets               []string             `json:"ssh_targets,omitempty"`
 	Processes                []ProcessCommand     `json:"processes,omitempty"`
 	Credentials              []CredentialDelivery `json:"credentials,omitempty"`
 	LeaseEpoch               int64                `json:"lease_epoch,omitempty"`

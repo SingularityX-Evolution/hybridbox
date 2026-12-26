@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -23,6 +24,9 @@ type SSH struct{ endpoint protocol.GuestEndpoint }
 
 func NewSSH(endpoint protocol.GuestEndpoint) *SSH { return &SSH{endpoint: endpoint} }
 func (s *SSH) dial(ctx context.Context) (*ssh.Client, error) {
+	return s.dialVerified(ctx, nil)
+}
+func (s *SSH) dialVerified(ctx context.Context, verified *managementIdentity) (*ssh.Client, error) {
 	if s.endpoint.Address == "" || s.endpoint.User == "" || s.endpoint.KnownHostsPath == "" {
 		return nil, errors.New("SSH endpoint or pinned host keys missing")
 	}
@@ -46,6 +50,21 @@ func (s *SSH) dial(ctx context.Context) (*ssh.Client, error) {
 		return nil, err
 	}
 	cfg := &ssh.ClientConfig{User: s.endpoint.User, Auth: []ssh.AuthMethod{ssh.PublicKeys(signer)}, HostKeyCallback: hostKeys, Timeout: 15 * time.Second}
+	var observed ssh.PublicKey
+	if verified != nil {
+		cfg.HostKeyCallback = func(host string, addr net.Addr, k ssh.PublicKey) error {
+			if e := hostKeys(host, addr, k); e != nil {
+				return e
+			}
+			if k.Type() != ssh.KeyAlgoED25519 {
+				return errors.New("SSH access requires a pinned Ed25519 guest identity")
+			}
+			if observed == nil {
+				observed = k
+			}
+			return nil
+		}
+	}
 	conn, err := (&net.Dialer{Timeout: 15 * time.Second}).DialContext(ctx, "tcp", s.endpoint.Address)
 	if err != nil {
 		return nil, err
@@ -66,7 +85,7 @@ func (s *SSH) dial(ctx context.Context) (*ssh.Client, error) {
 			break
 		}
 		hostsRaw = rest
-		if hostKeys(s.endpoint.Address, conn.RemoteAddr(), pinned) == nil {
+		if (verified == nil || pinned.Type() == ssh.KeyAlgoED25519) && hostKeys(s.endpoint.Address, conn.RemoteAddr(), pinned) == nil {
 			if pinned.Type() == ssh.KeyAlgoRSA {
 				cfg.HostKeyAlgorithms = append(cfg.HostKeyAlgorithms, ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256)
 			} else {
@@ -89,6 +108,13 @@ func (s *SSH) dial(ctx context.Context) (*ssh.Client, error) {
 		return nil, err
 	}
 	_ = conn.SetDeadline(time.Time{})
+	if verified != nil {
+		if observed == nil {
+			conn.Close()
+			return nil, errors.New("missing verified host key")
+		}
+		*verified = managementIdentity{HostKey: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(observed))), Signer: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey()))), conn: conn}
+	}
 	return ssh.NewClient(cc, ch, req), nil
 }
 

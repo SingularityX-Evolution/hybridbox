@@ -329,3 +329,17 @@ func TestRealSSHServiceDial(t *testing.T) {
 		t.Fatalf("%q %v", buf, err)
 	}
 }
+
+func TestSSHVerifiedManagementKeys(t *testing.T) {
+	ep, host := sshFixture(t)
+	public, signer, e := NewSSH(ep).VerifiedSSHKeys(t.Context())
+	if e != nil || public != string(bytes.TrimSpace(ssh.MarshalAuthorizedKey(host.PublicKey()))) || signer == "" || signer == public {
+		t.Fatal("bad verified identity", e)
+	}
+	if e = os.WriteFile(ep.KnownHostsPath, nil, 0600); e != nil {
+		t.Fatal(e)
+	}
+	if public, signer, e = NewSSH(ep).VerifiedSSHKeys(t.Context()); e == nil || public != "" || signer != "" {
+		t.Fatal("accepted unverified host")
+	}
+}

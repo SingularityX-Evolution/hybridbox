@@ -14,6 +14,12 @@ func main() {
 	defer cancel()
 	if len(os.Args) == 2 {
 		switch os.Args[1] {
+		case "ssh-serve":
+			if err := guest.ServeSSH(ctx, os.Stdin, os.Stdout); err != nil {
+				fmt.Fprintln(os.Stderr, "isolated SSH unavailable")
+				os.Exit(1)
+			}
+			return
 		case "list-ports":
 			if err := guest.WriteListeningPortsJSON(os.Stdout); err != nil {
 				fmt.Fprintln(os.Stderr, "listening ports inspection failed")

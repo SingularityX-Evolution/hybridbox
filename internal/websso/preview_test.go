@@ -1108,3 +1108,9 @@ func TestPreviewBoundaryHardening(t *testing.T) {
 		}
 	}
 }
+
+func TestSSHAccessDoesNotOpenPreviewPort(t *testing.T) {
+	if !isBlockedPreviewPort(22) {
+		t.Fatal("management SSH must remain inaccessible through Web Preview")
+	}
+}

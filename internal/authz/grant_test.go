@@ -164,3 +164,27 @@ func TestPortForwardGrantScopeAndReservedPorts(t *testing.T) {
 		})
 	}
 }
+
+func TestSSHGrantScope(t *testing.T) {
+	now := time.Now()
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	g := validGrant(now)
+	g.Action = protocol.ActionSSHTunnel
+	g.TargetBootID = "boot"
+	g.SSHHostKeySHA256 = "SHA256:" + strings.Repeat("A", 43)
+	g.SSHKeyRevision = 1
+	g.SSHProfile = protocol.SSHShell
+	g.PolicyRevision = 1
+	if _, e := Sign(priv, g); e != nil {
+		t.Fatal(e)
+	}
+	for _, edit := range []func(*protocol.Grant){
+		func(g *protocol.Grant) { g.TargetPort = 22 }, func(g *protocol.Grant) { g.TargetBootID = "" }, func(g *protocol.Grant) { g.SSHProfile = "ide" }, func(g *protocol.Grant) { g.SSHKeyRevision = 0 }, func(g *protocol.Grant) { g.SSHHostKeySHA256 = "SHA256:bad" }, func(g *protocol.Grant) { g.Action = "exec" }, func(g *protocol.Grant) { g.SourceNodeID = "node" }, func(g *protocol.Grant) { g.Action = "port-forward"; g.TargetPort = 3000 },
+	} {
+		bad := g
+		edit(&bad)
+		if _, e := Sign(priv, bad); e == nil {
+			t.Fatal("invalid SSH scope signed")
+		}
+	}
+}

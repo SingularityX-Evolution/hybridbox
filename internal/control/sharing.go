@@ -295,6 +295,17 @@ func (s *Server) sharing(w http.ResponseWriter, r *http.Request, a actor, id, ac
 		if err := put(tx, "sandbox-shares", id, updated); err != nil {
 			return err
 		}
+		if req.Permission != "use" && req.Permission != "manage" {
+			role, e := s.tenant.MemberRole(tx, a.project, req.Subject)
+			if e != nil {
+				return e
+			}
+			if role != "owner" && req.Subject != b.Owner {
+				if e = s.disableSSH(tx, b, req.Subject); e != nil {
+					return e
+				}
+			}
+		}
 		grants, err := list[protocol.Grant](tx, "grant")
 		if err != nil {
 			return err

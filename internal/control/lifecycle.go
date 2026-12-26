@@ -495,6 +495,11 @@ func (op queuedOperation) hasPendingQuota() bool {
 }
 
 func (s *Server) lifecycleEffects(tx *storeTx, b protocol.Sandbox, action string) error {
+	if action == "delete-compute" {
+		if err := s.disableSSH(tx, b, ""); err != nil {
+			return err
+		}
+	}
 	switch action {
 	case "resize":
 		return nil // No running guest, links or credentials to change.

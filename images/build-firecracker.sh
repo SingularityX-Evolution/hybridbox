@@ -43,7 +43,7 @@ chmod 755 "$stage/root/usr/sbin/policy-rc.d"
 chroot "$stage/root" /bin/bash -se <<'GUEST'
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y --no-install-recommends openssh-server fuse3 ca-certificates sudo
+apt-get install -y --no-install-recommends openssh-server rsync fuse3 ca-certificates sudo
 id sbx >/dev/null 2>&1 || useradd -m -u 1000 -s /bin/bash sbx
 install -d -m 700 -o sbx -g sbx /home/sbx/.ssh
 install -d /etc/hybridbox /workspace

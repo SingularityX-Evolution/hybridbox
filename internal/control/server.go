@@ -78,6 +78,7 @@ type Server struct {
 	listeningPorts     map[string]sandboxListeningPorts
 	nodeLeases         map[string]protocol.NodeLease
 	revocations        revocationBroker
+	sshReports         map[string]sshReport
 }
 
 type sandboxListeningPorts struct {
@@ -302,6 +303,10 @@ func newServer(parent context.Context, cfg Config, recovery bool) (*Server, erro
 		_ = st.close()
 		return nil, err
 	}
+	if err := s.tx(s.reconcileStoredSSH); err != nil {
+		_ = st.close()
+		return nil, fmt.Errorf("reconcile stored SSH authority: %w", err)
+	}
 	if err := s.startIdentityPolicy(parent); err != nil {
 		_ = st.close()
 		return nil, fmt.Errorf("initialize membership policy: %w", err)
@@ -403,6 +408,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasPrefix(r.URL.Path, "/v1/remote/") {
 		s.serveRemote(w, r, a, requestedProject)
+		return
+	}
+	if a.node != nil && r.URL.Path == "/v1/nodes/self/ssh-confirm" && r.Method == "POST" {
+		s.serveSSHConfirm(w, r, a)
 		return
 	}
 	if a.node != nil && r.URL.Path == "/v1/nodes/self/events" && r.Method == http.MethodGet {
@@ -544,6 +553,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, a actor) error {
 		case path == "/v1/nodes/self" && r.Method == "GET":
 			write(w, 200, publicNode(*a.node))
 			return nil
+		case path == "/v1/nodes/self/ssh-sync" && r.Method == "POST":
+			return s.sshSync(w, r, a)
 		case path == "/v1/nodes/self/setup" && r.Method == "POST":
 			return s.nodeSetup(w, r, a)
 		case path == "/v1/nodes/self/lease" && r.Method == "POST":
@@ -577,6 +588,9 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, a actor) error {
 	}
 	if relative, ok := strings.CutPrefix(path, "/v1/sandboxes/"); ok {
 		parts := strings.Split(relative, "/")
+		if len(parts) >= 3 && parts[1] == "ssh" {
+			return s.sshRoute(w, r, a, parts[0], strings.Join(parts[2:], "/"))
+		}
 		if len(parts) >= 2 && parts[1] == "processes" {
 			return s.processRoute(w, r, a, parts)
 		}

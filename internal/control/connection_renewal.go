@@ -41,10 +41,10 @@ func (s *Server) renewConnection(w http.ResponseWriter, r *http.Request, a actor
 	if err != nil {
 		return databaseUnavailable()
 	}
-	directAction := (grant.Action == "exec" && grant.TargetPort == 0) ||
+	directAction := grant.ValidSSHScope() || (grant.Action == "exec" && grant.TargetPort == 0) ||
 		(grant.Action == "port-forward" && grant.TargetPort >= 1 && grant.TargetPort <= 65535 && !protocol.IsReservedGuestPort(grant.TargetPort))
 	if grant.ID != id || grant.Actor != a.subject || !s.inProject(a, grant.Project) || grant.SourcePeerKey != req.SourcePeerKey || !directAction || grant.ServiceID != "" || grant.LinkID != "" || grant.SourceNodeID != "" || grant.SourceSandboxID != "" || grant.SourceGeneration != 0 || grant.SourceLeaseEpoch != 0 || grant.ProbeNonce != "" {
-		return fail(403, "forbidden", "only the original direct exec or port-forward grant can be renewed")
+		return fail(403, "forbidden", "only the original direct exec, SSH or port-forward grant can be renewed")
 	}
 	now := s.now()
 	if grant.IssuedAt.IsZero() || grant.IssuedAt.After(now) || !now.Before(grant.ExpiresAt) || !grant.ExpiresAt.After(grant.IssuedAt) || grant.ExpiresAt.Sub(grant.IssuedAt) > authz.MaxGrantTTL {
@@ -104,6 +104,15 @@ func (s *Server) renewConnection(w http.ResponseWriter, r *http.Request, a actor
 		}
 	} else if grant.TargetLeaseEpoch != 0 {
 		return fail(409, "stale_connection", "node execution identity changed; open a new terminal")
+	}
+	if grant.Action == protocol.ActionSSHTunnel {
+		binding, e := s.sshBinding(box, grant.Actor)
+		if e != nil {
+			return e
+		}
+		if !matchesSSH(grant, binding, node.PeerKey) {
+			return fail(403, "ssh_stale", "SSH identity changed")
+		}
 	}
 	grant.PolicyRevision, err = policyRevision(s.store.db)
 	if err != nil {

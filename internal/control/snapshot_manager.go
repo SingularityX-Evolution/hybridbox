@@ -3352,6 +3352,9 @@ func (m *snapshotManagerImpl) abandonStalledAttempt(tx *storeTx, att snapshotOpA
 				return err
 			}
 			if sb, sbErr := get[protocol.Sandbox](tx, "sandbox", qop.SandboxID); sbErr == nil && sb.Observed == "provisioning" {
+				if e := m.s.disableSSH(tx, sb, ""); e != nil {
+					return e
+				}
 				sb.Desired = "deleted"
 				sb.Observed = "failed"
 				sb.Readiness = "notready"

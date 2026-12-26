@@ -43,6 +43,8 @@ func ValidateAddress(address, peer string) error {
 }
 
 type Config struct {
+	ConfirmSSH     func(context.Context, protocol.SSHConfirmRequest) (protocol.SSHConfirmReply, error)
+	DialSSH        func(context.Context, protocol.Sandbox, protocol.Grant, protocol.SSHProjection) (net.Conn, error)
 	NodeID         string
 	KeyPath        string
 	Region         *tailcfg.DERPRegion
@@ -64,6 +66,8 @@ type Config struct {
 }
 
 type Server struct {
+	confirming      bool
+	sshStreams      map[net.Conn]*sshGuard
 	cfg             Config
 	tail            *tailcat.Server
 	tailMu          sync.RWMutex
@@ -327,6 +331,9 @@ func (s *Server) validate(ctx context.Context, g protocol.Grant, peer string) (p
 	if g.Action == "connect" && (svc.ID != g.ServiceID || svc.SandboxID != sb.ID || svc.Project != g.Project || svc.Port < 1 || svc.Port > 65535) {
 		return zero, svc, errors.New("service is not registered for target")
 	}
+	if g.Action == protocol.ActionSSHTunnel && (!g.ValidSSHScope() || sb.BootID != g.TargetBootID || s.cfg.ConfirmSSH == nil || s.cfg.DialSSH == nil) {
+		return zero, svc, errors.New("SSH unavailable")
+	}
 	if g.Action == "port-forward" {
 		if g.ServiceID != "" || g.LinkID != "" || g.TargetPort < 1 || g.TargetPort > 65535 || protocol.IsBlockedGuestPort(g.TargetPort, sb.NetworkPolicy) {
 			return zero, svc, errors.New("port-forward target port is not allowed")
@@ -370,8 +377,9 @@ func (s *Server) handleWithPeer(parent context.Context, c net.Conn, peer string)
 		_ = writeFrame(c, response{Error: "operation payload mismatch", Denied: true})
 		return
 	}
-	if g.Action == "port-forward" && h.Renew != nil {
-		if err := s.renewPortForwardStreams(parent, peer, g, h.Renew.StreamID); err != nil {
+	renewable := g.Action == "port-forward" || g.Action == protocol.ActionSSHTunnel
+	if renewable && h.Renew != nil {
+		if err := s.renewStreams(parent, peer, g, h.Renew.StreamID); err != nil {
 			denied := errors.Is(err, ErrPortForwardAuthorizationDenied)
 			_ = writeFrame(c, response{Error: "renewal denied", Denied: denied})
 			return
@@ -381,7 +389,7 @@ func (s *Server) handleWithPeer(parent context.Context, c net.Conn, peer string)
 	}
 	var ctx context.Context
 	var cancel context.CancelFunc
-	if h.Terminal != nil || g.Action == "port-forward" {
+	if h.Terminal != nil || renewable {
 		ctx, cancel = context.WithCancel(parent)
 	} else {
 		ctx, cancel = context.WithDeadline(parent, g.ExpiresAt)
@@ -389,7 +397,7 @@ func (s *Server) handleWithPeer(parent context.Context, c net.Conn, peer string)
 	defer cancel()
 	// Set the initial port-forward deadline BEFORE publishing into s.portStreams
 	// so a concurrent OOB renewal can never be overwritten by an older deadline.
-	if g.Action == "port-forward" {
+	if renewable {
 		if err := c.SetDeadline(g.ExpiresAt); err != nil {
 			return
 		}
@@ -404,7 +412,7 @@ func (s *Server) handleWithPeer(parent context.Context, c net.Conn, peer string)
 	}
 	s.active[c] = g
 	var pfStream *portForwardStream
-	if g.Action == "port-forward" {
+	if renewable {
 		if s.portStreams == nil {
 			s.portStreams = map[net.Conn]*portForwardStream{}
 		}
@@ -422,8 +430,13 @@ func (s *Server) handleWithPeer(parent context.Context, c net.Conn, peer string)
 		s.mu.Lock()
 		delete(s.active, c)
 		delete(s.portStreams, c)
+		delete(s.sshStreams, c)
 		s.mu.Unlock()
 	}()
+	if g.Action == protocol.ActionSSHTunnel {
+		s.serveSSH(ctx, c, sb, g, pfStream)
+		return
+	}
 	if h.Terminal != nil {
 		s.serveAuthorizedTerminal(ctx, c, sb, *h.Terminal, g, peer, 5*time.Minute)
 		return

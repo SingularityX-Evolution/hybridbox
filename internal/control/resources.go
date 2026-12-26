@@ -224,6 +224,9 @@ func (s *Server) connection(w http.ResponseWriter, r *http.Request, a actor) err
 	if !transport.ValidPeerKey(req.SourcePeerKey) {
 		return fail(400, "invalid_request", "source peer key required")
 	}
+	if req.SSHProfile != "" && (req.SSHProfile != protocol.SSHShell || req.Action != protocol.ActionSSHTunnel) {
+		return fail(400, "ssh_profile", "only shell profile is supported for SSH")
+	}
 	dst, e := get[protocol.Sandbox](s.store.db, "sandbox", req.SandboxID)
 	if e != nil {
 		if !errors.Is(e, sql.ErrNoRows) {
@@ -284,7 +287,20 @@ func (s *Server) connection(w http.ResponseWriter, r *http.Request, a actor) err
 	if dst.AccessRevoked || dst.Desired != "running" || dst.Observed != "running" || dst.Readiness != "ready" {
 		return fail(409, "not_ready", "target sandbox is not ready")
 	}
+	var sshBinding *protocol.SSHBinding
 	switch req.Action {
+	case protocol.ActionSSHTunnel:
+		if req.ServiceID != "" || req.TargetPort != 0 || a.node != nil || req.LinkID != "" {
+			return fail(400, "invalid_request", "SSH requires a direct sandbox connection")
+		}
+		sshBinding, e = s.sshBinding(dst, a.subject)
+		if e != nil {
+			return e
+		}
+		g.SSHProfile = protocol.SSHShell
+		g.TargetBootID = dst.BootID
+		g.SSHHostKeySHA256 = sshBinding.HostKeySHA256
+		g.SSHKeyRevision = sshBinding.KeyRevision
 	case "exec":
 		if req.ServiceID != "" || req.TargetPort != 0 || a.node != nil {
 			return fail(400, "invalid_request", "exec cannot specify service, target port or device identity")
@@ -314,7 +330,7 @@ func (s *Server) connection(w http.ResponseWriter, r *http.Request, a actor) err
 			return fail(403, "reserved_port", "target port is reserved and cannot be forwarded")
 		}
 	default:
-		return fail(400, "invalid_action", "connection action must be exec, connect or port-forward")
+		return fail(400, "invalid_action", "connection action must be exec, connect, port-forward or ssh-tunnel")
 	}
 	n, e := get[protocol.Node](s.store.db, "node", dst.NodeID)
 	if e != nil && !errors.Is(e, sql.ErrNoRows) {
@@ -348,6 +364,9 @@ func (s *Server) connection(w http.ResponseWriter, r *http.Request, a actor) err
 	if e != nil {
 		return e
 	}
+	if sshBinding != nil && !matchesSSH(g, sshBinding, n.PeerKey) {
+		return fail(409, "ssh_stale", "SSH identity changed")
+	}
 	signed, e := authz.Sign(s.grantKey, g)
 	if e != nil {
 		return e
@@ -361,7 +380,7 @@ func (s *Server) connection(w http.ResponseWriter, r *http.Request, a actor) err
 	if e != nil {
 		return e
 	}
-	write(w, 201, protocol.Connection{Address: n.Address, Grant: signed})
+	write(w, 201, protocol.Connection{Address: n.Address, Grant: signed, SSH: sshBinding})
 	return nil
 }
 func (s *Server) online(n protocol.Node) bool {
@@ -447,6 +466,9 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 				return e
 			}
 			s.revocations.MarkTx(tx)
+			if err := s.recheckSSH(tx, map[string]bool{a.project: true}, req.ID); err != nil {
+				return err
+			}
 			match = func(g protocol.Grant) bool { return g.Actor == req.ID }
 			nodes, e := list[protocol.Node](tx, "node")
 			if e != nil {

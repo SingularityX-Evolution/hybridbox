@@ -340,6 +340,9 @@ func roleRank(role string) int {
 // Revoke every live grant in scope. An empty subject means all actors
 // when a project or organization is disabled.
 func (d *tenantDirectory) revokeGrants(tx *storeTx, projects map[string]bool, subject string) error {
+	if e := d.s.recheckSSH(tx, projects, subject); e != nil {
+		return e
+	}
 	grants, err := list[protocol.Grant](tx, "grant")
 	if err != nil {
 		return err

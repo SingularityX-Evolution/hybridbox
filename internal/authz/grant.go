@@ -77,7 +77,14 @@ func validate(g protocol.Grant, now time.Time) error {
 	if g.IssuedAt.After(now) || !now.Before(g.ExpiresAt) {
 		return errors.New("grant is not currently valid")
 	}
+	if g.Action != protocol.ActionSSHTunnel && g.HasSSHScope() {
+		return errors.New("unexpected SSH scope")
+	}
 	switch g.Action {
+	case protocol.ActionSSHTunnel:
+		if !g.ValidSSHScope() || !protocol.ValidID(g.Project) || !utf8.ValidString(g.Actor) || strings.TrimSpace(g.Actor) != g.Actor || strings.IndexFunc(g.Actor, unicode.IsControl) >= 0 {
+			return errors.New("invalid SSH grant scope")
+		}
 	case "node-probe":
 		if !protocol.ValidID(g.ProbeNonce) || g.TargetLeaseEpoch < 1 || g.TargetSandboxID != "" || g.TargetGeneration != 0 || g.ServiceID != "" || g.TargetPort != 0 || g.LinkID != "" || g.SourceNodeID != "" || g.SourceSandboxID != "" || g.ExpiresAt.Sub(g.IssuedAt) > 15*time.Second {
 			return errors.New("invalid node probe scope")

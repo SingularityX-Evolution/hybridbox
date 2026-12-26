@@ -54,6 +54,7 @@ try:
     call('create',sandbox=s)
     endpoint=call('endpoint',id=s['id'])['endpoint']
     first=install_helper(endpoint)
+    ssh(endpoint, "command -v rsync >/dev/null && test -x /usr/sbin/sshd")
     ssh(endpoint,"printf '%s\\n' runtime-smoke-retained > /workspace/runtime-smoke-marker")
     call('stop',id=s['id'],force=False)
     call('start',id=s['id'],sandbox=s)

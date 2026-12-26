@@ -134,6 +134,8 @@ func run(ctx context.Context, args []string, in io.Reader, out, errout io.Writer
 		return a.action(ctx, args[0], args[1:])
 	case "service", "link", "storage":
 		return a.resources(ctx, args[0], args[1:])
+	case "ssh", "ssh-config", "ssh-proxy":
+		return a.sshCommand(ctx, args[0], args[1:])
 	case "exec", "connect":
 		return a.connect(ctx, args[0], args[1:])
 	case "mcp":
@@ -187,6 +189,10 @@ Developer / Sandbox
   revoke --kind node|member|grant|link --id ID
   remote templates|list|get|create|start|stop|suspend|resume|delete|operations|exec
                             Remote machines through the control's remote provider
+  ssh NAME [-- COMMAND...]  Native shell over a dedicated SSH grant
+  ssh key add|list|remove NAME   Manage sandbox SSH public keys
+  ssh config [NAME] [--write]   Generate OpenSSH configuration (ssh-config)
+  ssh-proxy NAME [--binding ID]  Binary OpenSSH ProxyCommand
   exec NAME -- ARGV...      Foreground execution; disconnect is never auto-retried
   terminal NAME             Interactive guest PTY; NDJSON input/output protocol
   connect NAME SERVICE --listen 127.0.0.1:PORT   Forward a registered service

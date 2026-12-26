@@ -19,7 +19,7 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 	if err != nil {
 		return err
 	}
-	objects, e := listKinds(s.store.db, "sandbox", "operation", "service", "link", "revoked-grant", "managed-process", "workload-credential")
+	objects, e := listKinds(s.store.db, "sandbox", "operation", "service", "link", "revoked-grant", "managed-process", "workload-credential", sshKeysKind)
 	if e != nil {
 		return e
 	}
@@ -45,11 +45,17 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 	}
 	out := protocol.Desired{Commands: []protocol.Command{}, Sandboxes: []protocol.Sandbox{}, Services: []protocol.Service{}, Links: []protocol.Link{}, RevokedGrants: []string{}, PolicyRevision: revision, GrantPublicKey: s.publicKey(), SupportsListeningPorts: true, SupportsRevocationEvents: true}
 	out.LeaseEpoch = lease.Epoch
+	out.SupportsSSHAccessV1 = true
 	byID := map[string]protocol.Sandbox{}
 	for _, b := range sandboxes {
 		if s.inProject(a, b.Project) && b.NodeID == a.node.ID {
 			out.Sandboxes = append(out.Sandboxes, b)
 			byID[b.ID] = b
+		}
+	}
+	for _, o := range objects {
+		if o.kind == sshKeysKind && byID[o.id].ID != "" {
+			out.SSHTargets = append(out.SSHTargets, o.id)
 		}
 	}
 	out.RevokedGrants, e = s.nodeRevokedGrants(s.store.db, a, objects, byID)

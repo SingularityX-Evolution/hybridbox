@@ -139,6 +139,11 @@ func readDump(q querier) (databaseDump, error) {
 		}
 		d.Tables[table.name] = data
 	}
+	// Portable dumps never carry usable SSH streams. Normalize on both sides
+	// of the migration comparison so verification is still byte-exact.
+	if e := retireDumpSSH(&d); e != nil {
+		return d, e
+	}
 	// Database collations can differ. Sort in Go for byte-exact portable hashes.
 	sort.Slice(d.Objects, func(i, j int) bool {
 		a, b := d.Objects[i], d.Objects[j]
@@ -362,6 +367,9 @@ func targetEmpty(q querier) error {
 	return nil
 }
 func importDump(q querier, d databaseDump) error {
+	if e := retireDumpSSH(&d); e != nil {
+		return e
+	}
 	if err := d.validateTables(); err != nil {
 		return err
 	}
@@ -798,4 +806,35 @@ func syncDirectory(path string) error {
 	}
 	defer dir.Close()
 	return dir.Sync()
+}
+
+func retireDumpSSH(d *databaseDump) error {
+	revoked := map[string]bool{}
+	for _, o := range d.Objects {
+		if o.Kind == "revoked-grant" {
+			revoked[o.ID] = true
+		}
+	}
+	var keep []objectRow
+	for _, o := range d.Objects {
+		if o.Kind == "ssh-use" {
+			continue
+		}
+		keep = append(keep, o)
+		if o.Kind == "grant" && !revoked[o.ID] {
+			var g struct{ Action string }
+			if err := json.Unmarshal(o.Data, &g); err != nil {
+				return err
+			}
+			if g.Action == "ssh-tunnel" {
+				raw, _ := json.Marshal(o.ID)
+				keep = append(keep, objectRow{"revoked-grant", o.ID, raw})
+			}
+		}
+	}
+	if keep == nil {
+		keep = []objectRow{}
+	}
+	d.Objects = keep
+	return nil
 }

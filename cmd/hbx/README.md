@@ -84,6 +84,22 @@ hbx link list
 hbx link revoke LINK_ID
 ```
 
+### Native sandbox SSH
+
+All client builds, including Windows, support the [isolated shell profile](../../docs/ssh-access.md). With a valid login and an Ed25519 key, run the following.
+
+```sh
+hbx ssh key add research --key ~/.ssh/id_ed25519.pub
+hbx ssh research -- uname -a
+hbx ssh config research --alias lab --write
+ssh lab
+scp ./artifact lab:/workspace/
+sftp lab
+rsync -av -e ssh ./src/ lab:/workspace/src/
+```
+
+The generated alias binds an immutable sandbox ID and a pinned host key. Use `hbx ssh key list research` to check the applied revision and fingerprints. Use `hbx ssh config lab --remove` for local cleanup. Only `hbx ssh key remove research --id KEY_ID` or a change in access revokes authorization. SSH forwarding and IDE tunnels are disabled.
+
 For ad-hoc developer access without pre-registering a persistent service, use `hbx port-forward` (available on Linux, macOS and Windows client-only builds):
 
 ```sh

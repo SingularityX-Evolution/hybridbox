@@ -24,6 +24,8 @@ func validOperationPayload(action string, h protocol.ConnectHeader) bool {
 		return (h.Exec != nil) != (h.Terminal != nil) && h.StreamID == "" && h.Renew == nil
 	case "connect", "node-probe", "egress":
 		return h.Exec == nil && h.Terminal == nil && h.StreamID == "" && h.Renew == nil
+	case protocol.ActionSSHTunnel:
+		return h.Exec == nil && h.Terminal == nil && ((h.Renew == nil && protocol.ValidID(h.StreamID)) || (h.Renew != nil && h.StreamID == "" && protocol.ValidID(h.Renew.StreamID)))
 	case "port-forward":
 		if h.Exec != nil || h.Terminal != nil {
 			return false
