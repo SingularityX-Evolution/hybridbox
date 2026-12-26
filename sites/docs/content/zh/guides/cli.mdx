@@ -1,0 +1,118 @@
+---
+title: CLI 指南
+description: 用 hbx 命令行登录、创建与管理沙箱、执行命令、打开终端、创建快照、共享沙箱、转发端口并查询用量。
+---
+
+`hbx` 是 Hybridbox 唯一的命令行工具。运行 `hbx --help` 查看当前构建提供的命令。
+
+| 构建 | 命令 |
+| --- | --- |
+| 所有构建（macOS、Linux、Windows） | 登录、沙箱生命周期、`exec`、`terminal`、快照、共享、服务、Link、`port-forward`、远程计算、`usage`、`metering summary` 与 `metering ledger`、`hbx daemon` |
+| Linux 与 macOS 完整版 | 以上全部，另加 `control`、`dev-idp`、`node`、`agent`、`doctor`、`tenant` 与 `metering adjust` |
+
+`--config FILE`、`--json` 等全局参数放在子命令之前。未指定 `--config` 或 `HBX_CONFIG` 时，CLI 读取 `.hbx/client.json`。JSON 输出从不包含已保存的 token 或传输地址。
+
+## 登录
+
+```sh
+hbx --config CLIENT.json login --url https://control.your-domain.internal \
+  --ca /private/path/control-ca.pem --issuer https://idp.your-domain.internal
+hbx --config CLIENT.json --json nodes
+hbx --config CLIENT.json --json list
+hbx --config CLIENT.json operations
+```
+
+登录使用 OIDC 授权码流程与 S256 PKCE，在随机回环端口接收回调，校验 state、nonce、issuer、audience 与签名，然后把 token 保存到模式 `0600` 的文件。不要把 token 或登录链接粘贴到文档或共享日志中。
+
+## 创建、停止、启动、调整规格与删除
+
+```sh
+hbx create dev-box --node NODE --runtime mac-vz --environment ENV.json \
+  --cpu 2 --memory 2048 --disk 4 --idempotency-key dev-box-create-001 --wait
+hbx stop dev-box --idempotency-key dev-box-stop-001 --wait
+hbx resize dev-box --cpu 1 --memory 1536 --idempotency-key dev-box-size-001 --wait
+hbx start dev-box --wait
+hbx operations OP_ID --wait
+hbx delete dev-box --wait
+```
+
+- `--environment` 接受单个环境 JSON 对象；节点白名单是另一个数组。
+- 显式幂等键让你在丢失响应后找回原操作。保留原键并查询操作，不要重新创建。
+- `--wait` 把 `unknown` 报告为错误。未知结果绝不意味着可以盲目重试。
+- `force-stop` 是明确的强制停止。`delete` 删除计算并保留工作盘。
+- `resize` 在确认停止后可用，需要同时给出 CPU 与内存。内存从 512 MiB 起，以 256 MiB 递增；Firecracker 接受 1 个 vCPU 或不超过 32 的偶数。使用前先在 `hbx --json nodes` 中确认 `resource_sizing` 能力。
+
+## 执行命令与打开终端
+
+```sh
+hbx exec dev-box -- uname -srm
+hbx exec dev-box --cwd /workspace --timeout 30s -- python3 -m unittest
+hbx exec dev-box --stdin -- tar xf - -C /workspace < project.tar
+hbx terminal dev-box --cols 100 --rows 30
+```
+
+`exec` 发送结构化的 argv、工作目录、环境变量、stdin（最大 4 MiB）与超时；没有 shell 字符串入口。`hbx terminal` 在 stdin 与 stdout 上使用 NDJSON，而不是原始 TTY：输入事件为 `{"type":"input","data":"BASE64"}`、`{"type":"resize","cols":100,"rows":30}` 与 `{"type":"close"}`；输出事件为 `ready`、`output` 与 `exit`。活跃终端会原地续签 5 分钟授权；连续 5 分钟没有输入或输出即关闭。
+
+## 快照
+
+```sh
+hbx snapshot create dev-box --name before-refactor --wait
+hbx snapshot list --json
+hbx snapshot get SNAPSHOT_ID
+hbx create dev-box-2 --node NODE --runtime linux-firecracker \
+  --environment ENV.json --from-snapshot SNAPSHOT_ID --wait
+hbx snapshot delete SNAPSHOT_ID
+```
+
+控制面需要配置快照存储与密钥，见[工作盘、快照与存储](/zh/docs/guides/storage/)。
+
+## 共享沙箱
+
+```sh
+hbx members
+hbx share set dev-box --member bob --permission use
+hbx share list dev-box
+hbx share revoke dev-box --member bob
+```
+
+`view` 允许查看状态与操作；`use` 另允许终端、exec、文件与服务连接；`manage` 再允许启停。只有沙箱所有者或项目 `owner` 可以共享或删除计算。权限变化会撤销已有连接授权。
+
+## 服务、Link 与端口转发
+
+```sh
+hbx service add dev-box api --port 8000
+hbx connect dev-box api --listen 127.0.0.1:18000
+hbx link create source-box dev-box api --port 18000
+hbx port-forward dev-box 3000
+hbx port-forward dev-box 8080:3000 5432
+```
+
+`port-forward` 需要 `use` 权限，只绑定回环地址，每个远端端口复用一份可续签的 5 分钟授权，并拒绝 `22`、`53`、`3128` 等保留 guest 端口。登记服务或 Link 不会替你启动应用，应用必须已在 guest 内监听。
+
+## 团队、配额与用量
+
+```sh
+ORG_ID=$(hbx --json tenant orgs create --slug acme --name "Acme Engineering" | jq -r .id)
+PROJ_ID=$(hbx --json tenant projects create --org "$ORG_ID" --slug agents --name "Agent Pool" | jq -r .id)
+hbx tenant projects use --project "$PROJ_ID"
+hbx tenant members set --member bob --role operator
+hbx tenant quotas set --scope project --max-sandboxes 8 --max-vcpu 16 --max-memory-mib 32768 --max-disk-gib 128
+hbx metering summary --scope project
+hbx metering ledger --metric vcpu_seconds --limit 50
+```
+
+## 创建者侧出网与撤权
+
+```sh
+hbx daemon --node creator-laptop --derp-map https://relay.your-domain.internal/derpmap.json \
+  --upstream-file ~/.hybridbox/upstream.txt
+hbx revoke --kind grant --id GRANT_ID
+```
+
+见[创建者侧出网](/zh/docs/security/creator-egress/)。撤权类型为 `node`、`member`、`grant` 与 `link`；撤销访问不会停止计算。
+
+## 相关页面
+
+- [节点纳管与运行时](/zh/docs/guides/nodes/)
+- [API 参考](/zh/docs/api/)
+- [仓库中的命令说明](https://github.com/SingularityX-Evolution/hybridbox/blob/main/cmd/hbx/README.md)

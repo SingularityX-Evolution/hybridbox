@@ -1,0 +1,64 @@
+---
+title: Hybridbox 是什么？
+description: Hybridbox 是独立的 MIT 开源项目，在你自有的 Linux 与 Apple Silicon Mac 机器上，以自托管微虚机沙箱运行 AI 编程 Agent。
+---
+
+**Hybridbox 是面向 AI 编程 Agent 与开发者的自托管沙箱平台。** 它把你或团队已有的 Linux 机器与 Apple Silicon Mac 组成一个隔离微虚机沙箱池，由一个控制面和一个 `hbx` 命令行统一管理。你可以完全自己部署，也可以先从托管 Beta 控制台开始。
+
+Hybridbox 是 GitHub 上独立的 MIT 开源项目，不是任何内部或私有组件。源码、Issue 与发行版位于 [github.com/SingularityX-Evolution/hybridbox](https://github.com/SingularityX-Evolution/hybridbox)。
+
+## 一句话回答
+
+- **运行什么：** Linux 虚拟机。每个沙箱有自己的内核、自己的 `/workspace` 工作盘，未经允许不能直连公网。
+- **在哪里运行：** 在你的机器上。Linux 节点使用 KVM 上的 Firecracker v1.17.0（`amd64` 与 `arm64`）；Apple Silicon Mac 节点经 Lima 2.2.1 使用 Apple Virtualization。一个控制面同时管理两者。
+- **怎么使用：** 在 macOS、Linux 或 Windows 上用 `hbx`，或用 Web 控制台，或调用控制面 HTTPS API。
+- **适合谁：** 希望在自控硬件上运行 Agent 沙箱、并且可能混用 Linux 主机与 Mac、不愿把代码交给第三方沙箱云的团队。
+
+## 当前已上线 vs 后续路线图
+
+| 领域 | 已上线 | 路线图 |
+| --- | --- | --- |
+| 许可与源码 | MIT，GitHub 公开 | — |
+| CLI | 一个 `hbx`。Linux 与 macOS 构建包含客户端、节点与控制面命令；Windows 构建包含客户端与创建者出网守护进程 | — |
+| Linux 运行时 | KVM 上的 Firecracker v1.17.0，配合 Jailer、seccomp、cgroup v2 与每 VM 独立 `nftables` | — |
+| Mac 运行时 | Apple Silicon 上的 Lima 2.2.1 + Apple Virtualization + Seatbelt 配置 | — |
+| 网络 | 默认禁止直连公网；节点受控代理；创建者侧出网，`<1s` Fail-Closed 断流 | — |
+| 快照 | Type A：加密的 `/workspace` 文件树，可在另一架构恢复；不含内存与 `/run/sbx-secrets` | **M4** 包含内存的 Type B 快照 |
+| 团队 | 组织、项目、`owner`/`operator`/`viewer` 角色、单沙箱共享、原子配额、`int64` 用量账本 | — |
+| 开发者访问 | `hbx exec`、终端、已登记服务、`hbx port-forward`、隔离域预览、多标签 Web 控制台 | — |
+| 托管 | 自托管控制面；托管 Beta 控制台，GitHub 登录（AWS 新加坡区域） | — |
+| 共享算力 | 你自己与团队的机器 | **M3** 开放社区算力池，仅限 `S0` 任务 |
+| 加速器 | — | **M4** GPU 直通 |
+
+## 各部分如何协作
+
+1. **客户端**：`hbx`、Web 控制台或你的 Agent 调用控制面。
+2. **控制面**（`hbx control serve`）：核对身份、角色与配额，把请求记录为异步操作，并通知选定节点执行。生产使用 PostgreSQL，本地使用 SQLite。
+3. **节点**（`hbx agent`）：已登记的 Linux 或 Mac 机器负责启停 VM，并上报观察到的状态。
+4. **传输**：每个连接都需要一份短期签名授权（最长 5 分钟），可直连或经中继；撤权即关闭连接。
+5. **快照存储**：本地目录或兼容 S3 的存储，保存加密的 `/workspace` 快照。
+
+对象与生命周期见[核心概念](/zh/docs/concepts/)，混合池部署见 [Mac + Linux 沙箱池指南](/zh/docs/guides/mac-linux-sandbox-pool/)。
+
+## Hybridbox 不是什么
+
+- **不是以托管 SaaS 为主的产品。** 托管控制台处于 Beta；产品设计目标是运行在你掌控的硬件上。
+- **不是容器运行器。** 沙箱是虚拟机，不是共享宿主内核的容器。
+- **不能防范节点所有者。** 控制节点的人可以读取其上沙箱的内存与文件，见[威胁模型](/zh/docs/security/threat-model/)。
+- **还不是社区算力网络。** 开放社区池属于 M3 里程碑，尚未提供。
+- **尚未发布性能数据。** 仓库包含基准脚本，但尚未发布真实硬件实测结果。
+
+## 版本演进
+
+| 版本 | 日期 | 确立的能力 |
+| --- | --- | --- |
+| `v0.1.0` | 2026-12-23 | 首个公开发行：统一 `hbx`、Firecracker 与 Mac 运行时、创建者出网、多租户配额与计量、写时复制磁盘、预热池、Type A 快照、校验安装脚本 |
+| `v0.2.0` | `main` 上准备中 | GitHub 登录的托管 Beta 控制台、Web 工作空间与邀请、`hbx port-forward`、隔离域预览、多标签双语控制台、同域双语文档 |
+
+发行说明见 [CHANGELOG.md](https://github.com/SingularityX-Evolution/hybridbox/blob/main/CHANGELOG.md) 与 [GitHub Releases](https://github.com/SingularityX-Evolution/hybridbox/releases)。
+
+## 下一步
+
+- [快速开始](/zh/docs/quickstart/)：十分钟跑起本地控制面。
+- [自托管 E2B 替代方案](/zh/docs/compare/e2b/)：何时适合 Hybridbox，何时不适合。
+- [创建者侧出网](/zh/docs/security/creator-egress/)：让代理凭据留在你自己的机器上。

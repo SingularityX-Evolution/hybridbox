@@ -1,0 +1,42 @@
+---
+title: Hybridbox 文档
+description: 面向 AI 编程 Agent 的自托管微虚机沙箱。Hybridbox 的指南、CLI、API 与安全模型：MIT 开源，把你自有的 Linux 与 Apple Silicon Mac 机器组成沙箱池。
+---
+
+**Hybridbox 是 MIT 开源、可自托管的 AI 编程 Agent 与开发者微虚机沙箱平台。** 一个控制面加一个 `hbx` 命令行，把你或团队已有的 Linux 机器（KVM 上的 Firecracker）与 Apple Silicon Mac（经 Lima 使用 Apple Virtualization）组成一个沙箱池。每个沙箱都是拥有独立 Linux 内核、独立 `/workspace` 工作盘的虚拟机，默认不能直连公网。
+
+先读一页式概览 [Hybridbox 是什么？](/zh/docs/what-is-hybridbox/)，或直接跳到你要完成的任务。
+
+## 从这里开始
+
+| 你想完成什么 | 阅读 |
+| --- | --- |
+| 弄清 Hybridbox 是什么、不是什么 | [Hybridbox 是什么？](/zh/docs/what-is-hybridbox/) |
+| 在 Hybridbox 与 E2B 之间做选择 | [自托管 E2B 替代方案](/zh/docs/compare/e2b/) |
+| 十分钟在本机跑起控制面 | [快速开始](/zh/docs/quickstart/) |
+| 用一个控制面管理 Linux 与 Mac 机器 | [Mac + Linux 沙箱池](/zh/docs/guides/mac-linux-sandbox-pool/) |
+| 让沙箱流量经由你自己的机器出网 | [创建者侧出网](/zh/docs/security/creator-egress/) |
+| 准确了解隔离能防什么、不能防什么 | [威胁模型](/zh/docs/security/threat-model/) |
+| 理解节点、沙箱、操作与授权等对象 | [核心概念](/zh/docs/concepts/) |
+| 从终端或 Agent 完成全部操作 | [CLI 指南](/zh/docs/guides/cli/) |
+| 通过 HTTPS 对接控制面 | [API 参考](/zh/docs/api/) |
+
+## 当前已上线 vs 后续路线图
+
+| 已上线（开源，`v0.1.0` 及迈向 `v0.2.0` 的 `main`） | 路线图（尚未提供） |
+| --- | --- |
+| GitHub 上的 MIT 开源代码；一个 `hbx` CLI，覆盖 macOS、Linux、Windows | **M3**：开放社区算力池，仅承载 `S0` 公开或已脱敏任务 |
+| Linux 节点：KVM 上的 Firecracker v1.17.0，`amd64` 与 `arm64` | **M4**：GPU 直通 |
+| Apple Silicon Mac 节点：Lima 2.2.1 + Apple Virtualization | **M4**：包含内存的 Type B 快照 |
+| 创建者侧出网，`<1s` Fail-Closed 断流（`200ms` 心跳、`650ms` 租约） | |
+| Type A 加密 `/workspace` 快照，可跨架构恢复 | |
+| 组织、项目、RBAC、原子配额与 `int64` 用量账本 | |
+| 写时复制磁盘与可选的单向预热池 | |
+| `hbx port-forward`、隔离域预览与多标签 Web 控制台 | |
+| `app.hybridbox.singularity-x.ai` 托管 Beta 控制台（GitHub 登录） | |
+
+[能力状态页](/zh/docs/reference/)逐项列出来源与验证方法。
+
+## 面向 Agent 与爬虫
+
+每个页面都有 Markdown 版本：在页面路径后加 `.md`，例如 [/zh/docs/what-is-hybridbox.md](/zh/docs/what-is-hybridbox.md)。面向大模型的站点索引是 [/llms.txt](/llms.txt)，[/llms-full.txt](/llms-full.txt) 汇总了完整英文文档。示例中的标识符均为占位符，请替换成你自己控制面中的真实对象。

@@ -1,0 +1,54 @@
+---
+title: 在找可自托管的 E2B 替代方案？Hybridbox 何时适合、何时不适合
+description: Hybridbox 与 E2B 在 AI 编程 Agent 沙箱上的坦诚对比：何时应选 E2B，何时应在自有 Linux 与 Mac 机器上自托管 Hybridbox，以及定性架构对比矩阵。
+---
+
+**简短回答：** 如果你想要成熟的托管沙箱服务、完善的 SDK，以及今天就能用的内存暂停/恢复，选择 **E2B**。如果你需要在多台自有机器上运行 Agent 沙箱、把 Linux 主机与 Apple Silicon Mac 放进同一个池，或让沙箱流量经由创建者本机出网并在 `<1s` 内 Fail-Closed 断流，选择 **Hybridbox**。
+
+两个项目都在微虚机而非容器中运行不可信代码。区别在于谁运维基础设施、运行在什么硬件上，以及哪些功能已经成熟。本页由 Hybridbox 项目撰写；E2B 的信息依据撰写时 E2B 的公开文档，最新情况请以 [e2b.dev/docs](https://e2b.dev/docs) 为准。
+
+## 何时 E2B 是更好的选择
+
+- **你希望免运维。** E2B 替你运营沙箱集群，没有节点、内核、镜像或升级需要维护。
+- **你需要成熟的 SDK。** E2B 提供 Python 与 JavaScript/TypeScript SDK 及代码解释器工作流，许多 Agent 框架已直接集成。Hybridbox 目前提供 `hbx` CLI 与 HTTPS API，暂无官方语言 SDK。
+- **你需要内存暂停与恢复。** E2B 可以暂停沙箱，之后连同内存与运行中的进程一起恢复。Hybridbox 目前只快照 `/workspace` 文件；内存快照（Type B）属于 M4 路线图。
+- **你需要无需硬件的弹性扩容。** 没有闲置机器时，托管服务比自建沙箱池更简单。
+
+## 何时 Hybridbox 是更好的选择
+
+- **在自有硬件上多节点自托管。** 一个控制面把沙箱调度到你或团队拥有的多台已登记机器上，内置组织、项目、角色、原子配额与 `int64` 用量账本。
+- **Mac + Linux 混合池。** Linux 节点运行 KVM 上的 Firecracker v1.17.0；Apple Silicon Mac 经 Lima 2.2.1 使用 Apple Virtualization。同一套 `hbx` 命令与 API 在两者上通用，Type A 快照可以在不同架构之间迁移 `/workspace`。见 [Mac + Linux 沙箱池指南](/zh/docs/guides/mac-linux-sandbox-pool/)。
+- **创建者侧出网。** 沙箱可以把出站 HTTP/HTTPS 流量交给创建者本机上的 `hbx daemon` 与本地代理。代理凭据永远不会到达计算节点；创建者离线时访问在 1 秒内关闭。见[创建者侧出网](/zh/docs/security/creator-egress/)。
+- **MIT 许可、代码可读。** 控制面、节点 Agent、CLI 与控制台全部以 MIT 许可在 GitHub 开源。
+
+## 架构对比矩阵
+
+本矩阵是定性对比，描述各自的构建方式，而不是速度。
+
+| 维度 | E2B | Hybridbox |
+| --- | --- | --- |
+| 隔离单元 | Firecracker 微虚机 | Linux 上为 Firecracker 微虚机；Apple Silicon Mac 上为 Apple Virtualization 虚拟机 |
+| 默认运营模式 | 托管云服务；开源基础设施，提供自带云与自托管路径 | 自托管控制面与节点；托管 Beta 控制台 |
+| 宿主硬件 | 带 KVM 的 Linux 主机 | 带 KVM 的 Linux 主机（`amd64`、`arm64`）与 Apple Silicon Mac |
+| 多机组池 | 由 E2B 运营，或自托管其基础设施时由你运营 | 内置：把机器登记为同一控制面的节点 |
+| 客户端接口 | Python 与 JavaScript/TypeScript SDK、CLI、API | `hbx` CLI（macOS、Linux、Windows）、Web 控制台、HTTPS API |
+| 持久化 | 暂停与恢复，包含内存与文件系统 | Type A 加密 `/workspace` 快照，可跨架构恢复；内存快照属于路线图（M4） |
+| 出站网络 | 由沙箱平台提供受控的互联网访问 | 默认禁止；节点代理；或经创建者本机的创建者侧出网，`<1s` Fail-Closed 断流 |
+| 团队与配额 | 托管服务上的团队账号 | 组织、项目、`owner`/`operator`/`viewer`、单沙箱共享、原子配额、`int64` 账本 |
+| 许可 | 开源部分为 Apache-2.0 | MIT |
+| 实测性能 | 见 E2B 自己的发布 | **Measured performance: not yet published（尚未发布实测性能）** |
+
+**Measured performance: not yet published（尚未发布实测性能）。** Hybridbox 尚未发布真实硬件基准结果。仓库包含基准脚本 [scripts/benchmarks/m2_benchmark.py](https://github.com/SingularityX-Evolution/hybridbox/blob/main/scripts/benchmarks/m2_benchmark.py)，它把 `simulated` 证据与 `hardware` 证据分开记录。仓库中目前只有 `--mode simulated` 的运行；设计文档中的数字是目标值，不是实测值。
+
+## 选择前先回答这几个问题
+
+1. 你是否已有闲置机器，包括 Mac？如果有，Hybridbox 可以把它们组成池。
+2. 源码与凭据是否必须留在你掌控的硬件上？Hybridbox 把一切留在你的节点上；它能保护什么、不能保护什么，请读[威胁模型](/zh/docs/security/threat-model/)。
+3. 你的 Agent 是否依赖暂停后恢复运行中的进程？目前这更适合 E2B。
+4. 你是否愿意运维基础设施？如果不愿意，托管服务才是诚实的答案。
+
+## 相关页面
+
+- [Hybridbox 是什么？](/zh/docs/what-is-hybridbox/)
+- [快速开始](/zh/docs/quickstart/)
+- [能力状态与验证](/zh/docs/reference/)

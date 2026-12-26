@@ -1,0 +1,311 @@
+// Builds the single static folder published at https://hybridbox.singularity-x.ai/
+// (for example on Cloudflare Pages):
+//
+//   /                 English landing page (canonical /en/)
+//   /en/  /zh/        one static landing page per language, readable without JavaScript
+//   /en/docs/ /zh/docs/  the documentation (see sites/docs/scripts/build.mjs), with .md twins
+//   /404.html /robots.txt /sitemap.xml /llms.txt /llms-full.txt /_redirects /_headers
+//   every file of dist/ unchanged, including install.sh and install.ps1
+//
+// Usage: node sites/landing/scripts/site.mjs [--out DIR] [--check]
+// --check builds into a temporary folder and validates the result.
+import { mkdir, readFile, readdir, rm, writeFile, copyFile, mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { buildDocs, markdownTwin, escapeHtml, ORIGIN, REPO, CONSOLE, LANGS, OG_IMAGE } from '../../docs/scripts/build.mjs';
+import { zh } from '../dist/words.js';
+
+import { LANDING, DIST, STATIC, DEFAULT_OUT, TEXT, VERSION } from './site-config.mjs';
+
+export { LANDING, DIST, STATIC, DEFAULT_OUT, TEXT, VERSION };
+
+const VOID = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'source', 'track', 'wbr']);
+const TAG = /<(\/?)([a-zA-Z][\w-]*)((?:[^<>"']|"[^"]*"|'[^']*')*)>/g;
+const attr = (text) => escapeHtml(text);
+
+// Put the Chinese of words.js into every element marked data-t, as language.js does in the browser.
+export function translate(html, dict) {
+  html = html.replace(TAG, (tag, close, name, attrs) => {
+    const key = !close && attrs.match(/\sdata-ta="([^"]+)"/);
+    if (key && dict[key[1]]) attrs = attrs.replace(/\saria-label="[^"]*"/, ` aria-label="${attr(dict[key[1]])}"`);
+    return `<${close}${name}${attrs}>`;
+  });
+  let pos = 0;
+  for (;;) {
+    TAG.lastIndex = pos;
+    let open;
+    while ((open = TAG.exec(html)) && (open[1] || !/\sdata-t="[^"]*"/.test(open[3]))) { /* next opening tag with data-t */ }
+    if (!open) break;
+    const key = open[3].match(/\sdata-t="([^"]*)"/)[1];
+    const start = open.index + open[0].length;
+    if (!key || !dict[key] || VOID.has(open[2].toLowerCase())) { pos = start; continue; }
+    const name = open[2].toLowerCase();
+    let depth = 1, inner;
+    TAG.lastIndex = start;
+    while ((inner = TAG.exec(html))) {
+      if (inner[2].toLowerCase() !== name || VOID.has(name)) continue;
+      depth += inner[1] ? -1 : 1;
+      if (!depth) break;
+    }
+    if (!inner) throw new Error(`unclosed <${name} data-t="${key}">`);
+    html = html.slice(0, start) + dict[key] + html.slice(inner.index);
+    pos = start + dict[key].length;
+  }
+  return html;
+}
+
+function jsonLd(lang) {
+  const org = `${ORIGIN}/#organization`, software = `${ORIGIN}/#software`;
+  return JSON.stringify({
+    '@context': 'https://schema.org',
+    '@graph': [
+      { '@type': 'Organization', '@id': org, name: 'SingularityX-Evolution', url: 'https://github.com/SingularityX-Evolution' },
+      { '@type': 'WebSite', '@id': `${ORIGIN}/#website`, url: `${ORIGIN}/`, name: 'Hybridbox', inLanguage: ['en', 'zh-CN'], publisher: { '@id': org } },
+      {
+        '@type': 'SoftwareSourceCode', '@id': `${ORIGIN}/#source`, name: 'Hybridbox', codeRepository: REPO,
+        license: 'https://opensource.org/licenses/MIT', programmingLanguage: 'Go', author: { '@id': org }, targetProduct: { '@id': software },
+      },
+      {
+        '@type': 'SoftwareApplication', '@id': software, name: 'Hybridbox', description: TEXT[lang].description,
+        applicationCategory: 'DeveloperApplication', operatingSystem: 'Linux, macOS, Windows', softwareVersion: VERSION,
+        license: 'https://opensource.org/licenses/MIT', url: `${ORIGIN}/`, downloadUrl: `${REPO}/releases`,
+        isAccessibleForFree: true, publisher: { '@id': org }, sameAs: [REPO],
+      },
+    ],
+  }).replace(/</g, '\\u003c');
+}
+
+function head(lang) {
+  const t = TEXT[lang];
+  const url = `${ORIGIN}/${lang}/`;
+  return [
+    `<link rel="canonical" href="${url}">`,
+    `<link rel="alternate" hreflang="en" href="${ORIGIN}/en/">`,
+    `<link rel="alternate" hreflang="zh" href="${ORIGIN}/zh/">`,
+    `<link rel="alternate" hreflang="x-default" href="${ORIGIN}/en/">`,
+    `<meta property="og:url" content="${url}">`,
+    `<meta property="og:site_name" content="Hybridbox">`,
+    `<meta property="og:locale" content="${t.locale}">`,
+    `<meta property="og:image" content="${OG_IMAGE}">`,
+    `<meta property="og:image:width" content="1200">`,
+    `<meta property="og:image:height" content="630">`,
+    `<meta property="og:image:alt" content="Hybridbox">`,
+    `<meta name="twitter:card" content="summary_large_image">`,
+    `<script type="application/ld+json">${jsonLd(lang)}</script>`,
+  ].join('\n');
+}
+
+function replaceOnce(html, pattern, value, what) {
+  let hits = 0;
+  const out = html.replace(pattern, (...args) => { hits++; return typeof value === 'function' ? value(...args) : value; });
+  if (hits !== 1) throw new Error(`landing page: expected one ${what}, found ${hits}`);
+  return out;
+}
+
+// One static landing page from dist/index.html (the English source).
+export function landingPage(source, lang, { root = false } = {}) {
+  const t = TEXT[lang];
+  let html = source.replace(/\r\n/g, '\n');
+  if (lang === 'zh') html = translate(html, zh);
+  html = replaceOnce(html, /<html lang="en">/, `<html lang="${t.htmlLang}" data-page="${lang}"${root ? ' data-root' : ''}>`, '<html>');
+  html = replaceOnce(html, /<title>[^<]*<\/title>/, `<title>${attr(t.title)}</title>`, '<title>');
+  html = replaceOnce(html, /<meta name="description" content="[^"]*">/, `<meta name="description" content="${attr(t.description)}">`, 'description');
+  html = replaceOnce(html, /<meta property="og:title" content="[^"]*">/, `<meta property="og:title" content="${attr(t.title)}">`, 'og:title');
+  html = replaceOnce(html, /<meta property="og:description" content="[^"]*">/, `<meta property="og:description" content="${attr(t.description)}">\n${head(lang)}`, 'og:description');
+  // The language choices become links between the two pages.
+  html = replaceOnce(html, /<button type="button" data-lang="en"[^>]*>EN<\/button><button type="button" data-lang="zh"[^>]*>中文<\/button>/,
+    `<a href="/en/" hreflang="en" lang="en" data-lang="en"${lang === 'en' ? ' aria-current="true"' : ''}>EN</a>` +
+    `<a href="/zh/" hreflang="zh-CN" lang="zh-CN" data-lang="zh"${lang === 'zh' ? ' aria-current="true"' : ''}>中文</a>`, 'language choice');
+  // Files of dist/ sit at the site root, and documentation links stay on this site.
+  html = html.replace(/(\s(?:src|href|data-src)=")([\w-]+\.(?:css|js|svg|webp|woff2|png|avif))"/g, '$1/$2"');
+  html = html.replace(/https:\/\/hybridbox\.singularity-x\.ai\/(?:en|zh)\/docs\//g, `/${lang}/docs/`);
+  return html;
+}
+
+function notFoundPage() {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Page not found · 页面不存在 — Hybridbox</title>
+<link rel="icon" href="/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/docs-assets/docs.css">
+</head>
+<body>
+<header class="bar"><a class="brand" href="/en/"><img src="/mark.svg" alt="" width="24" height="24">Hybridbox</a></header>
+<main class="lost">
+<h1>Page not found</h1>
+<p>This address does not exist on hybridbox.singularity-x.ai. It may have moved when the documentation came to this site.</p>
+<ul><li><a href="/en/">Hybridbox home</a></li><li><a href="/en/docs/">Documentation</a></li><li><a href="/llms.txt">llms.txt</a></li></ul>
+<h2 lang="zh-CN">页面不存在</h2>
+<p lang="zh-CN">本站没有这个地址，文档迁移到本站时它可能已经改变。</p>
+<ul lang="zh-CN"><li><a href="/zh/">Hybridbox 首页</a></li><li><a href="/zh/docs/">中文文档</a></li></ul>
+</main>
+<footer class="foot"><span>Hybridbox · MIT</span><a href="${REPO}">GitHub</a></footer>
+</body>
+</html>
+`;
+}
+
+const CRAWLERS = ['Googlebot', 'OAI-SearchBot', 'GPTBot', 'Claude-SearchBot', 'ClaudeBot', 'PerplexityBot'];
+function robots() {
+  return CRAWLERS.map((bot) => `User-agent: ${bot}\nAllow: /\n`).join('\n') + `\nUser-agent: *\nAllow: /\n\nSitemap: ${ORIGIN}/sitemap.xml\n`;
+}
+
+function sitemap(docs) {
+  const entries = [{ alternates: { en: '/en/', zh: '/zh/' } }];
+  for (const page of docs.en.pages) entries.push({ alternates: page.alternates });
+  const urls = [];
+  for (const entry of entries) {
+    for (const lang of LANGS) {
+      if (!entry.alternates[lang]) continue;
+      const links = LANGS.filter((l) => entry.alternates[l]).map((l) => `    <xhtml:link rel="alternate" hreflang="${l}" href="${ORIGIN}${entry.alternates[l]}"/>`);
+      links.push(`    <xhtml:link rel="alternate" hreflang="x-default" href="${ORIGIN}${entry.alternates.en}"/>`);
+      urls.push(`  <url>\n    <loc>${ORIGIN}${entry.alternates[lang]}</loc>\n${links.join('\n')}\n  </url>`);
+    }
+  }
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">\n${urls.join('\n')}\n</urlset>\n`;
+}
+
+export const FACTS = `Hybridbox is an independent MIT-licensed open-source project on GitHub (${REPO}), not an internal or proprietary component. It runs AI coding agents and developer workloads in self-hosted microVM sandboxes on Linux and Apple Silicon Mac machines that you or your team own, managed by one control plane and one hbx CLI.
+
+Shipped (open source; v0.1.0 released 2026-12-23, plus main toward v0.2.0):
+- MIT license; one hbx CLI. Linux and macOS builds include client, node and control-plane commands; Windows builds include the client and the creator egress daemon.
+- Linux nodes: Firecracker v1.17.0 on KVM (amd64, arm64) with Jailer, seccomp, cgroup v2 and per-VM nftables.
+- Apple Silicon Mac nodes: Lima 2.2.1 with Apple Virtualization and a Seatbelt profile.
+- Creator-side egress: hbx daemon on the creator's machine carries sandbox HTTP/HTTPS egress; proxy credentials never reach the compute node; 200ms heartbeat and 650ms lease give a <1s fail-closed cut-off with no fallback to the node network (internal/egress/daemon.go:58-59).
+- Type A encrypted /workspace snapshots that restore across architectures; memory and /run/sbx-secrets are excluded.
+- Organizations, projects, owner/operator/viewer RBAC, single-sandbox sharing, atomic quotas and an int64 usage ledger.
+- Copy-on-write disks and an optional one-way warm pool.
+- hbx port-forward, isolated preview origins on *.preview.hybridbox.singularity-x.ai and a multi-tab bilingual Web console (main, toward v0.2.0).
+- Hosted Beta console with GitHub sign-in at ${CONSOLE} (main, toward v0.2.0).
+
+Roadmap (not available):
+- M3: an open community compute pool, limited to S0 public or sanitized workloads.
+- M4: GPU passthrough and Type B snapshots that include memory.
+
+Boundaries:
+- Whoever controls a node can read the memory and files of sandboxes on it. Run S1/S2 (confidential or regulated) workloads only on nodes you or your organization control.
+- Measured performance: not yet published. Benchmark thresholds in scripts/benchmarks/m2_benchmark.py are targets; only --mode simulated runs exist in the repository.
+- Sources: ${REPO}/blob/main/CHANGELOG.md and ${REPO}/releases`;
+
+const CANONICAL = ['what-is-hybridbox', 'compare/e2b', 'guides/mac-linux-sandbox-pool', 'security/creator-egress', 'security/threat-model'];
+
+function llms(docs) {
+  const link = (page) => `- [${page.title}](${ORIGIN}${page.url}): ${page.description} Markdown: ${ORIGIN}${page.mdUrl}`;
+  const canonical = CANONICAL.map((rel) => docs.en.pages.find((p) => p.rel === rel));
+  const rest = docs.en.pages.filter((p) => !CANONICAL.includes(p.rel));
+  return `# Hybridbox
+
+> MIT-licensed, self-hosted microVM sandboxes for AI coding agents. Pool the Linux (Firecracker) and Apple Silicon Mac machines your team owns under one control plane with a single hbx CLI.
+
+Hybridbox is an independent MIT-licensed open-source project on GitHub, not an internal or proprietary component. Shipped today: Linux Firecracker v1.17.0 and Apple Silicon Lima 2.2.1 nodes, creator-side egress with a <1s fail-closed cut-off, Type A encrypted /workspace snapshots, multi-tenant quotas and metering, and a hosted Beta console. Roadmap only: M3 community compute pool (S0 workloads only), M4 GPU passthrough and memory snapshots. Measured performance has not been published.
+
+## Start here
+
+${canonical.map(link).join('\n')}
+
+## Documentation
+
+${rest.map(link).join('\n')}
+
+## Chinese documentation
+
+${docs.zh.pages.map((page) => `- [${page.title}](${ORIGIN}${page.url})`).join('\n')}
+
+## Optional
+
+- [Full English documentation in one file](${ORIGIN}/llms-full.txt)
+- [Source code](${REPO})
+- [Releases](${REPO}/releases)
+- [Changelog](${REPO}/blob/main/CHANGELOG.md)
+- [Security policy](${REPO}/blob/main/SECURITY.md)
+- [Hosted Beta console](${CONSOLE})
+`;
+}
+
+function llmsFull(docs) {
+  return `# Hybridbox — full documentation
+
+Canonical site: ${ORIGIN}/
+Index: ${ORIGIN}/llms.txt
+
+## Facts: shipped vs roadmap
+
+${FACTS}
+
+${docs.en.pages.map((page) => markdownTwin(page)).join('\n\n')}`;
+}
+
+function headers(docs) {
+  const rules = [
+    '/*',
+    '  X-Content-Type-Options: nosniff',
+    '  Referrer-Policy: strict-origin-when-cross-origin',
+    '  X-Frame-Options: DENY',
+    '',
+    '/llms.txt',
+    '  Content-Type: text/plain; charset=utf-8',
+    '',
+    '/llms-full.txt',
+    '  Content-Type: text/plain; charset=utf-8',
+    '',
+  ];
+  for (const lang of LANGS) for (const page of docs[lang].pages) rules.push(page.mdUrl, '  Content-Type: text/markdown; charset=utf-8', '');
+  return rules.join('\n');
+}
+
+const REDIRECTS = `# Old documentation paths go to the English documentation.
+/docs /en/docs/ 301
+/docs/ /en/docs/ 301
+/docs/* /en/docs/:splat 301
+`;
+
+export async function buildSite(out = DEFAULT_OUT) {
+  await rm(out, { recursive: true, force: true });
+  await mkdir(out, { recursive: true });
+  // Every gateway file, byte for byte (installers included).
+  for (const entry of await readdir(DIST, { withFileTypes: true })) {
+    if (entry.isFile() && !entry.name.startsWith('.')) await copyFile(join(DIST, entry.name), join(out, entry.name));
+  }
+  for (const entry of await readdir(STATIC, { withFileTypes: true })) {
+    if (entry.isFile() && !entry.name.startsWith('.')) await copyFile(join(STATIC, entry.name), join(out, entry.name));
+  }
+  const source = await readFile(join(DIST, 'index.html'), 'utf8');
+  for (const lang of LANGS) {
+    await mkdir(join(out, lang), { recursive: true });
+    await writeFile(join(out, lang, 'index.html'), landingPage(source, lang));
+  }
+  await writeFile(join(out, 'index.html'), landingPage(source, 'en', { root: true }));
+  const docs = await buildDocs(out);
+  await writeFile(join(out, '404.html'), notFoundPage());
+  await writeFile(join(out, 'robots.txt'), robots());
+  await writeFile(join(out, 'sitemap.xml'), sitemap(docs));
+  await writeFile(join(out, 'llms.txt'), llms(docs));
+  await writeFile(join(out, 'llms-full.txt'), llmsFull(docs));
+  await writeFile(join(out, '_redirects'), REDIRECTS);
+  await writeFile(join(out, '_headers'), headers(docs));
+  return docs;
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  const args = process.argv.slice(2);
+  const at = args.indexOf('--out');
+  if (args.includes('--check')) {
+    const out = at >= 0 ? args[at + 1] : await mkdtemp(join(tmpdir(), 'hybridbox-site-'));
+    await buildSite(out);
+    const { checkSite } = await import('./check-site.mjs');
+    const failures = await checkSite(out);
+    if (at < 0) await rm(out, { recursive: true, force: true });
+    if (failures.length) { console.error(failures.join('\n')); process.exit(1); }
+    console.log('The published site passed every check.');
+  } else {
+    const out = at >= 0 ? args[at + 1] : DEFAULT_OUT;
+    const docs = await buildSite(out);
+    console.log(`Built ${out}: landing pages in ${LANGS.length} languages and ${LANGS.map((l) => docs[l].pages.length).reduce((a, b) => a + b)} documentation pages.`);
+  }
+}

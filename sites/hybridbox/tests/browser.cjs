@@ -45,7 +45,8 @@ async function run() {
     const { context, page } = await open();
     assert.match(await page.title(), /hybridbox/i);
     assert.doesNotMatch(await page.title(), /insta|对比/i);
-    assert.equal(await page.locator('link[rel="canonical"]').getAttribute('href'), 'https://hybridbox.example.com/');
+    assert.equal(await page.locator('link[rel="canonical"]').getAttribute('href'), 'https://hybridbox.singularity-x.ai/en/');
+    assert.equal(await page.locator('meta[name="robots"]').getAttribute('content'), 'noindex, nofollow');
     assert.equal(await page.locator('h1').count(), 1);
     assert.match(await page.locator('h1').innerText(), /给 Agent 一台电脑/);
     assert.doesNotMatch(await page.locator('body').innerText(), /insta|A\/B|分层概览|B 对比版|打开原版/iu);

@@ -1,0 +1,76 @@
+---
+title: 快速开始
+description: 安装 hbx，用开发身份服务启动本地 Hybridbox 控制面，以 PKCE 登录并查看资源目录，约十分钟完成；随后接入节点并创建第一个沙箱。
+---
+
+有两种起步方式。**托管 Beta 控制台**最快：打开 [app.hybridbox.singularity-x.ai/console/](https://app.hybridbox.singularity-x.ai/console/)，用 GitHub 登录，创建工作空间，再按页面给出的命令配对第一台 Mac 或 Linux 节点。下面的**自托管路径**在你自己的机器上运行控制面，前几步不需要虚拟机。
+
+## 1. 安装 `hbx`
+
+```sh
+# Apple Silicon macOS 或 Linux（x86-64、arm64）：安装到 ~/.local/bin
+curl -fsSL https://hybridbox.singularity-x.ai/install.sh | sh
+```
+
+```powershell
+# Windows x64：安装到 %LOCALAPPDATA%\Hybridbox\bin\hbx.exe（仅客户端）
+irm https://hybridbox.singularity-x.ai/install.ps1 | iex
+```
+
+脚本从 [GitHub Releases](https://github.com/SingularityX-Evolution/hybridbox/releases) 获取最新标签，用该标签的 `SHA256SUMS` 校验二进制，然后运行 `hbx version`。设置 `HBX_VERSION` 可固定版本，设置 `HBX_INSTALL_DIR` 可指定目录。控制面与节点命令需要 Linux 或 macOS 构建。
+
+## 2. 启动开发身份服务
+
+在同一目录打开三个终端，全部只监听回环地址。
+
+```sh
+# 终端 1
+hbx dev-idp serve --client-id hybridbox-cli --listen 127.0.0.1:9000
+```
+
+## 3. 启动本地控制面
+
+```sh
+# 终端 2：SQLite 控制面，一个项目、两个成员
+hbx control serve --client-id hybridbox-cli --state .hbx/control --listen 127.0.0.1:8443 \
+  --issuer http://127.0.0.1:9000 --project demo --members alice=owner,bob=operator
+```
+
+本地默认使用 SQLite。生产环境请通过 `--database-config FILE` 使用 PostgreSQL。
+
+## 4. 登录并查看
+
+```sh
+# 终端 3
+hbx --config .hbx/client.json login --url https://127.0.0.1:8443 \
+  --issuer http://127.0.0.1:9000 --ca .hbx/control/ca.pem --dev --subject alice
+hbx --config .hbx/client.json --json nodes
+hbx --config .hbx/client.json --json list
+```
+
+`--dev --subject` 针对回环开发 issuer 执行真实的授权码 + PKCE 流程，对其他 issuer 一律拒绝。此时目录为空是正常的：还没有节点加入。
+
+## 5. 接入节点并创建沙箱
+
+在带 KVM 的 Linux 机器或 Apple Silicon Mac 上把它登记为节点（见[节点纳管与运行时](/zh/docs/guides/nodes/)），然后创建并使用沙箱：
+
+```sh
+hbx create dev-box --node NODE --runtime linux-firecracker \
+  --environment /absolute/path/env.json --cpu 2 --memory 2048 --disk 4 --wait
+hbx exec dev-box -- uname -a
+hbx exec dev-box --stdin -- tar xf - -C /workspace < project.tar
+hbx snapshot create dev-box --name first --wait
+hbx stop dev-box --wait
+```
+
+在 Mac 上使用 `--runtime mac-vz`。环境文件必须是该节点已批准的环境。停止会保留 `/workspace` 工作盘；`hbx delete` 删除计算，同样保留工作盘。
+
+## 6. 清理
+
+用 Ctrl+C 停止三个进程。把 `.hbx/` 视为私有状态：其中有 token、密钥与本地数据库。
+
+## 下一步
+
+- [核心概念](/zh/docs/concepts/)：期望、观察与就绪状态，操作与授权。
+- [CLI 指南](/zh/docs/guides/cli/)：常用命令一览。
+- [Mac + Linux 沙箱池](/zh/docs/guides/mac-linux-sandbox-pool/)：用一个控制面管理混合池。

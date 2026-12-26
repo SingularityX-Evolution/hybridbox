@@ -2,9 +2,15 @@
 
 [![License MIT](https://img.shields.io/badge/license-MIT-236653)](LICENSE)
 
-Hybridbox is a self-hosted, multi-tenant Linux sandbox orchestration platform for developers and AI coding agents. A single control plane manages identities, organizations, atomic quotas, authoritative `int64` usage metering, and asynchronous lifecycle operations, while node agents run isolated Linux microVMs on **Firecracker/KVM (Linux `amd64`/`arm64`)** and **Lima/VZ (Apple Silicon macOS)**. Users interact from macOS, Linux, and Windows through the **`hbx`** CLI or the Web console.
+**Hybridbox is an MIT-licensed, self-hosted microVM sandbox platform for AI coding agents and developers.** One control plane and one `hbx` CLI pool the Linux machines (Firecracker v1.17.0 on KVM, `amd64`/`arm64`) and Apple Silicon Macs (Lima 2.2.1 with Apple Virtualization) that you or your team already own. Every sandbox is an isolated Linux microVM with its own kernel and `/workspace` disk, and no direct internet access by default. Run the whole stack yourself, or start with the hosted Beta console at [app.hybridbox.singularity-x.ai](https://app.hybridbox.singularity-x.ai/console/) (GitHub sign-in).
 
-[架构总览](docs/hybridbox-architecture.md) · [创建者出口](docs/m1-creator-egress.md) · [多租户与计量](docs/m1-multi-tenant-metering.md) · [CoW / 预热池 / 快照](docs/m2-cow-warmpool-snapshots.md) · [验证指南](docs/hybridbox-verification.md) · [命令行](cmd/hbx/README.md) · [部署模板](deploy/README.md) · [控制台](docs/web-console.md) · [中文文档站](sites/docs/README.md)
+The vision is the project's headline: *share one computer, use a whole cluster*. Today that means your own and your team's machines. An open community compute pool (milestone **M3**, limited to `S0` public or sanitized workloads) and GPU passthrough with memory snapshots (milestone **M4**) are on the roadmap and are not available yet. Hybridbox is an independent open-source project, not an internal or proprietary component.
+
+**Documentation:** [hybridbox.singularity-x.ai/en/docs/](https://hybridbox.singularity-x.ai/en/docs/) · [中文文档](https://hybridbox.singularity-x.ai/zh/docs/) · [llms.txt](https://hybridbox.singularity-x.ai/llms.txt)
+
+**Start here:** [What is Hybridbox?](https://hybridbox.singularity-x.ai/en/docs/what-is-hybridbox/) · [Self-hosted E2B alternative](https://hybridbox.singularity-x.ai/en/docs/compare/e2b/) · [Mac + Linux sandbox pool](https://hybridbox.singularity-x.ai/en/docs/guides/mac-linux-sandbox-pool/) · [Creator-side egress](https://hybridbox.singularity-x.ai/en/docs/security/creator-egress/) · [Threat model](https://hybridbox.singularity-x.ai/en/docs/security/threat-model/)
+
+Design notes in this repository: [架构总览](docs/hybridbox-architecture.md) · [创建者出口](docs/m1-creator-egress.md) · [多租户与计量](docs/m1-multi-tenant-metering.md) · [CoW / 预热池 / 快照](docs/m2-cow-warmpool-snapshots.md) · [验证指南](docs/hybridbox-verification.md) · [命令行](cmd/hbx/README.md) · [部署模板](deploy/README.md) · [控制台](docs/web-console.md) · [文档站源码](sites/docs/README.md)
 
 ## Architecture
 
@@ -23,9 +29,9 @@ Developers use `hbx` or the Web console to request sandboxes. The control plane 
 | Layer | Highlights | Reference |
 | --- | --- | --- |
 | **Isolated Runtimes** | Firecracker v1.17.0 + Jailer + seccomp mode 2 + cgroup v2 `io.max` + per-VM netns/`nftables` on Linux; Lima 2.2.1 + Apple Virtualization + Seatbelt on macOS; non-sparse host disk protection | [Runtime images](images/README.md) · [Firecracker limits](internal/runtime/firecracker/README.md) |
-| **One CLI (`hbx`)** | The Linux and macOS releases include client, node and control-plane commands. Windows runs the client, `hbx port-forward` and creator egress daemon. | [Command guide](cmd/hbx/README.md) |
+| **One CLI (`hbx`)** | The Linux and macOS releases include client, node and control-plane commands. Windows runs the client, `hbx port-forward` and the creator egress daemon (`hbx daemon` runs on macOS, Linux and Windows). | [Command guide](cmd/hbx/README.md) |
 | **Platform Port Forwarding (`hbx port-forward`)** | Ad-hoc loopback port forwarding (`hbx port-forward SANDBOX [LOCAL:]REMOTE [...]`) reusing one 5-minute renewable Ed25519 grant per remote port with out-of-band stream renewal, multiplexed SSH `direct-tcpip` pooling (`127.0.0.1` with `[::1]` fallback), automatic guest port discovery, `<1s` revocation push when the event channel is connected (bounded polling fallback when disconnected/legacy), and layered static + runtime internal-bridge port protection | [Command guide](cmd/hbx/README.md) · [Sandbox sharing](docs/sandbox-sharing.md) |
-| **Creator-Side Egress Separation (M1)** | `hbx daemon` registers an `egress-only` (`compute_quota=0`) node routing sandbox HTTP/HTTPS egress through the creator's own network or local Clash/HTTP/HTTPS/SOCKS5 upstream proxy; credentials never leave the creator host; `<1s` Fail-Closed lease/grant revocation; Firecracker NAT bypass prevention | [m1-creator-egress.md](docs/m1-creator-egress.md) |
+| **Creator-Side Egress Separation (M1)** | Works for sandboxes on both Linux Firecracker and Mac nodes. `hbx daemon` registers an `egress-only` (`compute_quota=0`) node routing sandbox HTTP/HTTPS egress through the creator's own network or local Clash/HTTP/HTTPS/SOCKS5 upstream proxy; credentials never leave the creator host; `<1s` Fail-Closed lease/grant revocation; Firecracker NAT bypass prevention (`allow_public_internet` and L4 allowlists are rejected with creator egress on Linux) | [m1-creator-egress.md](docs/m1-creator-egress.md) |
 | **Opt-in Edge STUN Discovery + Authenticated DERP Metering (M1)** | Rate-limited, anti-amplification RFC 5389 edge STUN assists P2P endpoint discovery, while grant-authorized WireGuard/tailcat sessions and `/verify`-authenticated DERP connections enforce access control and `PeerKey`-scoped relay byte accounting | [m1-multi-tenant-metering.md](docs/m1-multi-tenant-metering.md) |
 | **Multi-Tenant Organizations, Projects & Atomic Quotas (M1)** | Organizations, projects, `closed`/`oidc-domain`/`open` registration modes, RBAC (`owner`/`operator`/`viewer`), and single-writer transaction-atomic quota reservations across user/project/org | [m1-multi-tenant-metering.md](docs/m1-multi-tenant-metering.md) |
 | **Pure `int64` Authoritative Metering Ledger (M1)** | Append-only `metering_ledger` and `metering_balances` tracking exact integer resource units (`vcpu_seconds`, `memory_mib_seconds`, `relay_bytes`, `storage_mib_seconds`, `gpu_seconds`) with zero floating-point drift and strictly unit-only accounting | [m1-multi-tenant-metering.md](docs/m1-multi-tenant-metering.md) |
@@ -114,7 +120,7 @@ Store your private upstream specification (`direct`, `http://...`, `https://...`
 chmod 600 ~/.hybridbox/upstream.txt
 bin/hbx --config .hbx/client.json daemon \
   --node creator-laptop \
-  --derp-map https://relay.example.com/derpmap.json \
+  --derp-map https://relay.your-domain.internal/derpmap.json \
   --upstream-file ~/.hybridbox/upstream.txt
 ```
 

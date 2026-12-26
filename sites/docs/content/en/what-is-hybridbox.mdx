@@ -1,0 +1,64 @@
+---
+title: What is Hybridbox?
+description: Hybridbox is an independent MIT-licensed open-source platform that runs AI coding agents in self-hosted microVM sandboxes on the Linux and Apple Silicon Mac machines you own.
+---
+
+**Hybridbox is a self-hosted sandbox platform for AI coding agents and developers.** It turns the Linux machines and Apple Silicon Macs that you or your team already own into one pool of isolated microVM sandboxes, managed by a single control plane and a single `hbx` command-line tool. You can run the whole stack yourself, or start with the hosted Beta console.
+
+Hybridbox is an independent MIT-licensed open-source project on GitHub, not an internal or proprietary component. The source, issues and releases live at [github.com/SingularityX-Evolution/hybridbox](https://github.com/SingularityX-Evolution/hybridbox).
+
+## The short answer
+
+- **What it runs:** Linux virtual machines. Each sandbox has its own kernel, its own `/workspace` disk and no direct internet access unless you allow it.
+- **Where it runs:** on your machines. Linux nodes use Firecracker v1.17.0 on KVM (`amd64` and `arm64`); Apple Silicon Mac nodes use Apple Virtualization through Lima 2.2.1. One control plane schedules both.
+- **How you use it:** with `hbx` on macOS, Linux or Windows, with the Web console, or over the control-plane HTTPS API.
+- **Who it is for:** teams that want agent sandboxes on hardware they control, including a mix of Linux boxes and Macs, without sending code to a third-party sandbox cloud.
+
+## Shipped today vs roadmap
+
+| Area | Shipped | Roadmap |
+| --- | --- | --- |
+| License and source | MIT, public on GitHub | — |
+| CLI | One `hbx` binary. Linux and macOS builds include client, node and control-plane commands; Windows builds include the client and the creator egress daemon | — |
+| Linux runtime | Firecracker v1.17.0 on KVM with Jailer, seccomp, cgroup v2 and per-VM `nftables` | — |
+| Mac runtime | Lima 2.2.1 with Apple Virtualization and a Seatbelt profile, on Apple Silicon | — |
+| Network | Direct internet blocked by default; node proxy; creator-side egress with a `<1s` fail-closed cut-off | — |
+| Snapshots | Type A: encrypted `/workspace` file trees that restore on another architecture. Memory and `/run/sbx-secrets` are excluded | **M4** Type B memory snapshots |
+| Teams | Organizations, projects, `owner`/`operator`/`viewer` roles, single-sandbox sharing, atomic quotas, `int64` usage ledger | — |
+| Developer access | `hbx exec`, terminals, registered services, `hbx port-forward`, isolated preview origins, multi-tab Web console | — |
+| Hosting | Self-hosted control plane; hosted Beta console with GitHub sign-in (AWS, Singapore region) | — |
+| Shared compute | Your own and your team's machines | **M3** open community pool, `S0` workloads only |
+| Accelerators | — | **M4** GPU passthrough |
+
+## How it fits together
+
+1. **Clients** — `hbx`, the Web console, or your agent call the control plane.
+2. **Control plane** (`hbx control serve`) — checks identity, role and quota, records the request as an asynchronous operation and tells the chosen node what to do. PostgreSQL in production, SQLite for local use.
+3. **Nodes** (`hbx agent`) — enrolled Linux or Mac machines start and stop the VMs and report what they see.
+4. **Transport** — a short-lived signed grant (up to 5 minutes) authorizes each connection, directly or through a relay. Revocation closes it.
+5. **Snapshot store** — a local folder or S3-compatible storage holds encrypted `/workspace` snapshots.
+
+See [Core concepts](/en/docs/concepts/) for the objects and their lifecycles, and the [Mac + Linux sandbox pool guide](/en/docs/guides/mac-linux-sandbox-pool/) for a mixed pool.
+
+## What Hybridbox is not
+
+- **Not a hosted sandbox SaaS first.** The hosted console is a Beta; the product is designed to run on hardware you control.
+- **Not a container runner.** Sandboxes are virtual machines, not containers sharing the host kernel.
+- **Not protection from the node owner.** Whoever controls a node can read the memory and files of sandboxes on it. See the [threat model](/en/docs/security/threat-model/).
+- **Not a community compute network yet.** The open community pool is milestone M3 and is not available.
+- **No published performance numbers yet.** The repository contains benchmark scripts; measured hardware results have not been published.
+
+## Version history
+
+| Version | Date | What it established |
+| --- | --- | --- |
+| `v0.1.0` | 2026-12-23 | First public release: unified `hbx`, Firecracker and Mac runtimes, creator egress, multi-tenant quotas and metering, CoW disks, warm pool, Type A snapshots, verified installers |
+| `v0.2.0` | in preparation on `main` | Hosted Beta console with GitHub sign-in, Web workspaces and invitations, `hbx port-forward`, isolated preview origins, multi-tab bilingual console, same-domain bilingual docs |
+
+Release notes are in [CHANGELOG.md](https://github.com/SingularityX-Evolution/hybridbox/blob/main/CHANGELOG.md) and on [GitHub Releases](https://github.com/SingularityX-Evolution/hybridbox/releases).
+
+## Next steps
+
+- [Quickstart](/en/docs/quickstart/) — run a local control plane in ten minutes.
+- [Self-hosted E2B alternative](/en/docs/compare/e2b/) — when Hybridbox fits and when it does not.
+- [Creator-side egress](/en/docs/security/creator-egress/) — keep proxy credentials on your own machine.

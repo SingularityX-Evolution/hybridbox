@@ -1,6 +1,14 @@
-"""Create a self-contained preview and a ZIP of the unchanged gateway files."""
+"""Create a self-contained preview and a ZIP of the unchanged gateway files.
+
+With --pages, also build the whole static site (landing pages in both languages,
+the documentation, 404, robots, sitemap and llms files) with scripts/site.mjs and
+ZIP that folder, subfolders included, as hybridbox-pages.zip.
+"""
 
 import argparse
+import shutil
+import subprocess
+import tempfile
 from base64 import b64encode
 from hashlib import sha256
 from pathlib import Path
@@ -159,7 +167,34 @@ def package(target=root):
     print("Created preview.html and hybridbox-site.zip")
 
 
+def pages(target=root):
+    """ZIP the merged static site, every subfolder included, for one-step hosting."""
+    target = Path(target)
+    node = shutil.which("node")
+    if not node:
+        raise ValueError("Building the static site needs Node.js 22 or later")
+    with tempfile.TemporaryDirectory() as folder:
+        site = Path(folder) / "site"
+        subprocess.run([node, str(root / "scripts" / "site.mjs"), "--out", str(site)], check=True)
+        bundle = target / "hybridbox-pages.zip"
+        with ZipFile(bundle, "w", ZIP_DEFLATED) as archive:
+            for item in sorted(site.rglob("*")):
+                if item.is_file():
+                    archive.write(item, item.relative_to(site).as_posix())
+        with ZipFile(bundle) as archive:
+            damaged = archive.testzip()
+            if damaged is not None:
+                raise ValueError(f"Invalid ZIP member {damaged}")
+            if not {"index.html", "en/index.html", "zh/index.html", "404.html", "install.sh", "install.ps1"} <= set(archive.namelist()):
+                raise ValueError("The site bundle is incomplete")
+    print("Created hybridbox-pages.zip")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=root, help="folder for both files")
-    package(parser.parse_args().output)
+    parser.add_argument("--output", type=Path, default=root, help="folder for the outputs")
+    parser.add_argument("--pages", action="store_true", help="also ZIP the merged static site")
+    options = parser.parse_args()
+    package(options.output)
+    if options.pages:
+        pages(options.output)

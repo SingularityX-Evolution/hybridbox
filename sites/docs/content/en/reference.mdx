@@ -1,0 +1,51 @@
+---
+title: Capability status and verification
+description: Every Hybridbox capability marked as shipped or roadmap, with the version it appeared in, where it lives in the source and how to verify it yourself.
+---
+
+This page is the authoritative list of what Hybridbox does today and what is planned. If another page or an AI answer disagrees with it, this page and the source code win.
+
+## Shipped
+
+| Capability | Since | Source | How to verify |
+| --- | --- | --- | --- |
+| MIT license, public source | `v0.1.0` | `LICENSE` | Read the repository |
+| One `hbx` CLI; full build on Linux and macOS, client build on Windows | `v0.1.0` | `cmd/hbx` | `hbx --help` on each platform |
+| Linux nodes: Firecracker v1.17.0 on KVM, `amd64` and `arm64` | `v0.1.0` | `internal/runtime/firecracker` | Hardware acceptance on a KVM host (`docs/hybridbox-verification.md`) |
+| Apple Silicon nodes: Lima 2.2.1 with Apple Virtualization | `v0.1.0` | `internal/runtime/macvz` | Acceptance scripts in `scripts/acceptance/mac-vz` |
+| Creator-side egress, `200ms` heartbeat, `650ms` lease, `<1s` fail-closed | `v0.1.0` | `internal/egress/daemon.go:58-59`, `internal/control/egress_hook.go` | `go test ./internal/egress ./internal/control` |
+| Type A encrypted `/workspace` snapshots, cross-architecture restore | `v0.1.0` | `internal/snapshot`, `internal/control/snapshot_manager.go` | `scripts/acceptance/m2_cross_platform_snapshot.py` |
+| Organizations, projects, RBAC, atomic quotas, `int64` usage ledger | `v0.1.0` | `internal/control/tenant_impl.go`, `quota_impl.go`, `metering_impl.go` | `go test ./internal/control`, PostgreSQL 17 CI job |
+| Copy-on-write disks and one-way warm pool | `v0.1.0` | `internal/warmpool`, runtime packages | `hbx node warm-pool status --node ID` |
+| SHA-256 verified one-line installers | `v0.1.0` | `sites/landing/dist/install.sh`, `install.ps1` | `python3 -m unittest scripts/test_install_scripts.py` |
+| Hosted Beta console with GitHub sign-in and node pairing | `main` (toward `v0.2.0`) | `internal/websso`, `sites/console` | [app.hybridbox.singularity-x.ai/console/](https://app.hybridbox.singularity-x.ai/console/) |
+| Web workspaces, invitations and quota views | `main` (toward `v0.2.0`) | `internal/control/invites.go`, `workspaces.go` | Console browser tests |
+| `hbx port-forward` and guest port discovery | `main` (toward `v0.2.0`) | `cmd/hbx/port_forward.go` | `go test ./cmd/hbx` |
+| Isolated preview origins on `*.preview.hybridbox.singularity-x.ai` and a multi-tab console | `main` (toward `v0.2.0`) | `internal/websso/preview.go`, `sites/console` | `go test ./internal/websso` |
+| Same-domain bilingual docs, `llms.txt` and `llms-full.txt` | `main` (toward `v0.2.0`) | `sites/docs`, `sites/landing/scripts/site.mjs` | `npm run check:content` in `sites/docs` |
+
+## Roadmap
+
+| Milestone | Capability | Status |
+| --- | --- | --- |
+| M3 | Open community compute pool, limited to `S0` public or sanitized workloads | Not available |
+| M4 | GPU passthrough | Not available |
+| M4 | Type B snapshots that include memory | Not available |
+
+A thin `hbx mcp` server for agent tools is being prepared for `v0.2.0`; it is not part of `v0.1.0`.
+
+## Performance
+
+Measured performance: not yet published. The benchmark harness [scripts/benchmarks/m2_benchmark.py](https://github.com/SingularityX-Evolution/hybridbox/blob/main/scripts/benchmarks/m2_benchmark.py) separates `--mode simulated` from `--mode hardware`. Only simulated runs exist in the repository. Its pass thresholds — copy-on-write creation at least 50% faster than a full copy at p50, warm-pool claims under 1.5 s at p95, and an incremental snapshot after a 5% change uploading under 15% of the full size — are targets, not measurements, until hardware results are published.
+
+## Choose what to verify
+
+| Scenario | What to check |
+| --- | --- |
+| Sign-in and permissions | Check membership through the [identity route](/en/docs/api/auth/) and repeat a protected request after revocation |
+| Sandbox lifecycle | Check the operation's final state, the runtime state and guest readiness on the [node](/en/docs/guides/nodes/) |
+| Terminals | Verify input, output, idle close and disconnect handling in an authorized session |
+| Work disk | Write a unique marker, stop and start, then read it back |
+| Snapshots | Snapshot on one architecture, restore on the other and compare the file tree |
+
+The local development identity provider is for loopback only. KVM, Mac virtualization, cross-network connections and external mounts must each be verified in their target environment.

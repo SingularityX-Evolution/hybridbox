@@ -1,0 +1,82 @@
+---
+title: Sandbox lifecycle and operations
+description: Create, start, stop, force-stop and delete compute through the Hybridbox control plane, recover with idempotency keys, and handle unknown results safely.
+---
+
+The control plane first records the desired state and an operation; the node agent then performs the real lifecycle change. After an HTTP `202`, poll the operation and the sandbox.
+
+## Create a sandbox
+
+`POST /v1/sandboxes` requires an `Idempotency-Key` header. The node ID, image path and SHA-256 below are placeholders and must come from an environment the administrator approved.
+
+```json
+{
+  "name": "dev-box",
+  "node_id": "node-placeholder",
+  "runtime": "mac-vz",
+  "environment": {
+    "id": "ubuntu-24-04-arm64",
+    "arch": "arm64",
+    "image": "/approved/path/ubuntu.img",
+    "image_sha256": "REPLACE_WITH_VERIFIED_64_CHARACTER_LOWERCASE_SHA256"
+  },
+  "resources": { "vcpu": 2, "memory_mib": 2048, "disk_gib": 4 },
+  "trusted_lab": false
+}
+```
+
+`runtime` is `mac-vz` or `linux-firecracker`. Firecracker environments also need `kernel` and `kernel_sha256`. The environment refers to files on the node, never a download URL, and the node's allowlist must approve the same environment. Resources start at 1 vCPU, 256 MiB of memory and a 1 GiB work disk at the protocol level; nodes apply their own budgets.
+
+Optional `mounts` reference storage profiles; targets must be under `/data/` with no path traversal, and a required mount that fails keeps the sandbox from becoming ready. Optional `from_snapshot_id` restores a Type A snapshot into the new work disk. Optional `network_policy` sets egress, for example creator-side egress. A mismatch with the node's capabilities, architecture or isolation returns `409 capability_mismatch`.
+
+Do not send server-assigned fields such as `id`, `owner`, `work_disk_id`, `revision`, `generation`, `boot_id`, `desired`, `observed`, `readiness` or `access`. A new sandbox starts with revision and generation 1, desired `running`, observed `provisioning` and readiness `notready`.
+
+## Responses and polling
+
+Create and lifecycle actions return `202 Operation` with `Location: /v1/operations/OP_ID`:
+
+```json
+{
+  "id": "op-placeholder",
+  "idempotency_key": "dev-box-create-001",
+  "actor": "user-placeholder",
+  "sandbox_id": "sbx-placeholder",
+  "action": "create",
+  "expected_revision": 1,
+  "state": "pending"
+}
+```
+
+Poll `GET /v1/operations/{id}` and check the sandbox in `GET /v1/sandboxes`. Accepted, node online or observed `running` alone do not mean ready; a usable sandbox has desired `running`, readiness `ready` and a valid node transport address.
+
+| Operation state | What the caller does |
+| --- | --- |
+| pending / running | Keep polling; do not submit a new operation |
+| succeeded | Check the final sandbox state, then continue |
+| failed / cancelled | Read `error` and handle the cause |
+| unknown | The outcome is uncertain; check the node and sandbox first and never rerun automatically |
+
+## Start, stop and delete compute
+
+`POST /v1/sandboxes/{id}/actions` also needs an idempotency key:
+
+```json
+{ "action": "stop", "expected_revision": 1 }
+```
+
+| action | Behavior |
+| --- | --- |
+| start | Only from observed `stopped`; increments generation and resets readiness |
+| stop | Graceful shutdown; the work disk is kept |
+| force-stop | Explicit hard stop; the last writes may be incomplete |
+| delete-compute | Removes compute and keeps the work disk; it is not a snapshot or a migration |
+
+Every action increments the revision. `expected_revision` must equal the current revision or the request fails with `409 revision_conflict`. With a pending, running or unknown operation the request fails with `409 operation_pending`. Lifecycle changes revoke the sandbox's active connection grants. Members with a `manage` share can start, stop and force-stop; only the sandbox owner and project owners can delete compute. The CLI's `delete` maps to `delete-compute`. There is no suspend/resume with memory and no action that deletes the work disk.
+
+## Lost responses and idempotency
+
+Keys are 8–128 characters, scoped to the caller, the action (create or a given sandbox's action) and the key. The same key and payload return the existing operation; the same key with a different payload returns `409 idempotency_conflict`. Save a stable key before creating; after a timeout, look up the operation or resend the same request with the same key. Idempotency protects control requests only, not arbitrary guest commands.
+
+## State boundaries
+
+An offline node does not mean its VMs stopped. After an agent restart, state is reconciled by sandbox, revision, generation and `boot_id`. An unexpected guest reboot lowers readiness and revokes related grants. A foreground `exec` or terminal without a confirmed end returns `unknown`; check processes and files before deciding what to do next.

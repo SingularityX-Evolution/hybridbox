@@ -71,7 +71,7 @@ export class NetworkPicture {
   }
 }
 
-const REQUEST = "hbx exec research-mac -- \\\n    curl -sS -o /dev/null -w '%{http_code}\\n' https://example.com/";
+const REQUEST = "hbx exec research-mac -- \\\n    curl -sS -o /dev/null -w '%{http_code}\\n' https://pypi.org/";
 const CLOSED = '000\ncurl: (56) Proxy CONNECT aborted';
 
 export function startNetwork(root, picture) {

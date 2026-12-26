@@ -5,6 +5,7 @@ const listeners = [];
 export const language = { now: 'en' };
 const english = new Map();
 const KEY = 'hybridbox-language';
+const TITLE = 'Hybridbox — Self-hosted microVM sandboxes for AI coding agents · Share one computer, use a whole cluster';
 
 // Chinese lines should only break between words: mark the word edges, then forbid other breaks in CSS.
 const splitter = typeof Intl !== 'undefined' && Intl.Segmenter ? new Intl.Segmenter('zh', { granularity: 'word' }) : null;
@@ -50,8 +51,14 @@ export function setLanguage(next, remember = true) {
     el.setAttribute('aria-label', chinese && zh[el.dataset.ta] ? zh[el.dataset.ta] : el.dataset.english);
   }
   for (const el of document.querySelectorAll('*')) if (el.sentence) el.textContent = say(el.sentence.key, el.sentence.values);
-  for (const button of document.querySelectorAll('[data-lang]')) button.setAttribute('aria-pressed', String(button.dataset.lang === language.now));
-  document.title = chinese ? zh.title : 'Hybridbox — Share one computer. Use a whole cluster.';
+  for (const button of document.querySelectorAll('[data-lang]')) {
+    // On the static /en/ and /zh/ pages the choices are links to the other page.
+    if (button.tagName === 'A') {
+      if (button.dataset.lang === language.now) button.setAttribute('aria-current', 'true');
+      else button.removeAttribute('aria-current');
+    } else button.setAttribute('aria-pressed', String(button.dataset.lang === language.now));
+  }
+  document.title = chinese ? zh.title : TITLE;
   if (remember) try { localStorage.setItem(KEY, language.now); } catch { /* private mode */ }
   listeners.forEach((listener) => listener());
 }
@@ -60,6 +67,22 @@ export function startLanguage() {
   const asked = new URLSearchParams(location.search).get('lang');
   let saved = null;
   try { saved = localStorage.getItem(KEY); } catch { /* private mode */ }
+  // The static site publishes one page per language (/en/, /zh/). There the page
+  // decides the language and the choices are plain links; the root page sends a
+  // reader who asked for Chinese to /zh/.
+  const fixed = document.documentElement.dataset.page;
+  if (fixed === 'en' || fixed === 'zh') {
+    const wanted = /^(en|zh)/.test(asked || '') ? asked.slice(0, 2) : saved;
+    if ('root' in document.documentElement.dataset && wanted === 'zh') {
+      location.replace('/zh/' + location.hash);
+      return;
+    }
+    setLanguage(fixed, false);
+    for (const link of document.querySelectorAll('a[data-lang]')) link.addEventListener('click', () => {
+      try { localStorage.setItem(KEY, link.dataset.lang); } catch { /* private mode */ }
+    });
+    return;
+  }
   setLanguage(/^(en|zh)/.test(asked || '') ? asked.slice(0, 2) : saved || 'en', false);
   for (const button of document.querySelectorAll('[data-lang]')) button.addEventListener('click', () => setLanguage(button.dataset.lang));
 }

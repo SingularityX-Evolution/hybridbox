@@ -1,0 +1,47 @@
+---
+title: Workspaces, snapshots and storage
+description: The /workspace disk, Type A encrypted cross-architecture snapshots, copy-on-write disks and optional external storage profiles in Hybridbox, and the limits of each.
+---
+
+## The work disk
+
+Every sandbox has a `/workspace` disk for code, environment files and build output. It survives a normal stop and a compute delete. Files you write outside `/workspace` live in the writable layer (Linux) or the system-disk clone (Mac) and are not part of snapshots.
+
+## Copy-on-write disks
+
+On Linux nodes started with `hbx agent --cow-mode auto`, sandboxes share a read-only root image and each gets a bounded writable layer and a small seed disk with its SSH key; XFS reflink is used when available. On Mac nodes, each sandbox gets an APFS `clonefile(2)` copy of the system disk.
+
+## Type A snapshots
+
+A Type A snapshot is an encrypted, canonical copy of the files in `/workspace` (`filetree-cdc-v1`). Chunks are content-defined, so an incremental snapshot with `--parent` stores only changed pieces. A snapshot can be restored into a new sandbox on another architecture.
+
+| Included | Excluded |
+| --- | --- |
+| All files under `/workspace`, including sensitive files you saved there (encrypted) | Memory and running processes |
+| | System changes outside `/workspace` |
+| | Runtime secrets in `/run/sbx-secrets` |
+| | External mounts under `/data` |
+
+Configure `hbx control serve` with `--snapshot-store-local-dir` or S3-compatible storage, plus a private `--snapshot-kek-path`. With neither storage nor key configured, snapshot routes return `501 snapshots_unavailable` and restores return `400 snapshots_unavailable`. A partial configuration stops the control plane at startup.
+
+```sh
+hbx snapshot create dev-box --name before-refactor --wait
+hbx snapshot list --json
+hbx create dev-box-2 --node NODE --runtime mac-vz --environment ENV.json --from-snapshot SNAPSHOT_ID --wait
+```
+
+## Optional external storage profiles
+
+Storage profiles describe an external filesystem that a node can mount read-only (or writable on request) under `/data`. They are optional and off unless a node administrator installs the pinned client on that node. A profile holds an endpoint and a secret reference, never a password; secrets come from the node's private credential files.
+
+```sh
+hbx storage add --file /absolute/path/storage-profile.json
+hbx create data-box --node NODE --runtime mac-vz --environment ENV.json --mount sample=/data/sample --wait
+```
+
+Mounts are required and read-only unless `--writable` is given. A required mount that is not available keeps the sandbox from becoming ready. Registering a profile does not prove the mount works; the console's storage tab probes the guest for the real mount state. Capacity reported by a network filesystem is logical and says nothing about the host's free disk.
+
+## Related pages
+
+- [Mac + Linux sandbox pool](/en/docs/guides/mac-linux-sandbox-pool/)
+- [Threat model](/en/docs/security/threat-model/)

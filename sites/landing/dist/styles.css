@@ -41,8 +41,8 @@ nav, .top-console, .menu, .pick, .label, .tag, .spot, .layer, .card, .key, .choi
 .skip:focus { left: 12px; top: 12px; }
 
 /* the one mark: chosen, active or just changed */
-.pick [aria-pressed="true"], .choice label:has(input:checked), .label.changed, .layer.changed button, .matrix .on, .passed, .command [data-copied="true"] { background: var(--orange); color: var(--ink); }
-.field-orange .pick [aria-pressed="true"] { background: var(--ink); color: #fff; }
+.pick [aria-pressed="true"], .pick [aria-current="true"], .choice label:has(input:checked), .label.changed, .layer.changed button, .matrix .on, .passed, .command [data-copied="true"] { background: var(--orange); color: var(--ink); }
+.field-orange .pick [aria-pressed="true"], .field-orange .pick [aria-current="true"] { background: var(--ink); color: #fff; }
 
 /* header */
 .top { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 28px; padding: 0 var(--pad); min-height: 60px; background: var(--bg); }
@@ -54,9 +54,10 @@ nav, .top-console, .menu, .pick, .label, .tag, .spot, .layer, .card, .key, .choi
 .menu { display: none; min-width: 44px; min-height: 44px; }
 .top-end { display: flex; align-items: center; gap: 20px; }
 .pick { display: flex; gap: 2px; }
-.pick button { min-width: 44px; min-height: 44px; padding: 0 10px; border: solid transparent; border-width: 7px 0; border-radius: 12px / 14px; background-clip: padding-box !important; }
+.pick a { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }
+.pick button, .pick a { min-width: 44px; min-height: 44px; padding: 0 10px; border: solid transparent; border-width: 7px 0; border-radius: 12px / 14px; background-clip: padding-box !important; }
 .hero .pick button, .start .pick button { padding-inline: 8px; margin-left: -8px; margin-right: 14px; }
-.pick button:hover { text-decoration: underline; text-underline-offset: 0.25em; }
+.pick button:hover, .pick a:hover { text-decoration: underline; text-underline-offset: 0.25em; }
 
 /* hero */
 .hero { display: grid; grid-template-columns: minmax(0, 11.8fr) minmax(0, 15fr); gap: 28px; align-items: center; padding: 0 var(--pad) 28px; min-height: min(calc(100svh - 60px), 1040px); }
@@ -288,7 +289,7 @@ html[lang="zh-CN"] h1 { font-size: clamp(27px, 3.4vw, 60px); }
 }
 @media (max-width: 700px) {
   .top { gap: clamp(4px, 2.6vw, 14px); }
-  .top .pick button { padding: 0 6px; }
+  .top .pick button, .top .pick a { padding: 0 6px; }
   .top-console { display: none; }
   .nav-console { display: flex !important; }
   /* commands wrap between words, tables of output scroll */

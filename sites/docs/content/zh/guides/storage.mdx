@@ -1,0 +1,47 @@
+---
+title: 工作盘、快照与存储
+description: Hybridbox 的 /workspace 工作盘、Type A 加密跨架构快照、写时复制磁盘与可选外部存储配置，以及各自的边界。
+---
+
+## 工作盘
+
+每个沙箱都有一块 `/workspace` 工作盘，存放代码、环境文件与构建产物。正常停止与删除计算后都会保留。写在 `/workspace` 之外的文件位于可写层（Linux）或系统盘克隆（Mac），不属于快照。
+
+## 写时复制磁盘
+
+在以 `hbx agent --cow-mode auto` 启动的 Linux 节点上，沙箱共享只读根镜像，各自拥有有界可写层与一块存放 SSH 密钥的小种子盘；可用时使用 XFS reflink。在 Mac 节点上，每个沙箱获得一份 APFS `clonefile(2)` 系统盘副本。
+
+## Type A 快照
+
+Type A 快照是 `/workspace` 文件的加密规范副本（`filetree-cdc-v1`）。数据块按内容切分，因此带 `--parent` 的增量快照只存储变化的部分。快照可以恢复到另一架构节点上的新沙箱。
+
+| 包含 | 不包含 |
+| --- | --- |
+| `/workspace` 下的全部文件，包括你主动保存在其中的敏感文件（加密保存） | 内存与运行中的进程 |
+| | `/workspace` 之外的系统改动 |
+| | `/run/sbx-secrets` 中的运行时密钥 |
+| | `/data` 下的外部挂载 |
+
+为 `hbx control serve` 配置 `--snapshot-store-local-dir` 或兼容 S3 的存储，以及私有的 `--snapshot-kek-path`。存储与密钥都未配置时，快照接口返回 `501 snapshots_unavailable`，恢复返回 `400 snapshots_unavailable`；只配置一部分会使控制面拒绝启动。
+
+```sh
+hbx snapshot create dev-box --name before-refactor --wait
+hbx snapshot list --json
+hbx create dev-box-2 --node NODE --runtime mac-vz --environment ENV.json --from-snapshot SNAPSHOT_ID --wait
+```
+
+## 可选的外部存储配置
+
+StorageProfile 描述节点可以只读挂载（或按需可写挂载）到 `/data` 下的外部文件系统。它是可选功能，只有节点管理员在该节点上安装了固定版本的客户端才会启用。Profile 只保存端点与密钥引用，从不保存密码；密钥来自节点的私有凭证文件。
+
+```sh
+hbx storage add --file /absolute/path/storage-profile.json
+hbx create data-box --node NODE --runtime mac-vz --environment ENV.json --mount sample=/data/sample --wait
+```
+
+挂载默认为必需且只读，除非显式添加 `--writable`。必需挂载不可用时，沙箱不会就绪。登记 profile 不能证明挂载可用；控制台的存储页会到 guest 中探测真实挂载状态。网络文件系统报告的容量是逻辑容量，不代表宿主剩余磁盘。
+
+## 相关页面
+
+- [Mac + Linux 沙箱池](/zh/docs/guides/mac-linux-sandbox-pool/)
+- [威胁模型](/zh/docs/security/threat-model/)

@@ -1,0 +1,118 @@
+---
+title: CLI guide
+description: Use the hbx command-line tool to sign in, create and manage sandboxes, run commands, open terminals, take snapshots, share sandboxes, forward ports and query usage.
+---
+
+`hbx` is the single command-line tool for Hybridbox. Run `hbx --help` to see the commands in your build.
+
+| Build | Commands |
+| --- | --- |
+| Every build (macOS, Linux, Windows) | Sign-in, sandbox lifecycle, `exec`, `terminal`, snapshots, sharing, services, links, `port-forward`, remote compute, `usage`, `metering summary` and `metering ledger`, `hbx daemon` |
+| Full Linux and macOS builds | All of the above plus `control`, `dev-idp`, `node`, `agent`, `doctor`, `tenant` and `metering adjust` |
+
+Global flags such as `--config FILE` and `--json` go before the command. Without `--config` or `HBX_CONFIG`, the CLI reads `.hbx/client.json`. JSON output never includes saved tokens or transport addresses.
+
+## Sign in
+
+```sh
+hbx --config CLIENT.json login --url https://control.your-domain.internal \
+  --ca /private/path/control-ca.pem --issuer https://idp.your-domain.internal
+hbx --config CLIENT.json --json nodes
+hbx --config CLIENT.json --json list
+hbx --config CLIENT.json operations
+```
+
+Login uses the OIDC authorization code flow with S256 PKCE on a random loopback port. It verifies state, nonce, issuer, audience and signature, then saves the token in a mode-`0600` file. Do not paste the token or the login URL into documents or shared logs.
+
+## Create, stop, start, resize and delete
+
+```sh
+hbx create dev-box --node NODE --runtime mac-vz --environment ENV.json \
+  --cpu 2 --memory 2048 --disk 4 --idempotency-key dev-box-create-001 --wait
+hbx stop dev-box --idempotency-key dev-box-stop-001 --wait
+hbx resize dev-box --cpu 1 --memory 1536 --idempotency-key dev-box-size-001 --wait
+hbx start dev-box --wait
+hbx operations OP_ID --wait
+hbx delete dev-box --wait
+```
+
+- `--environment` takes a single environment JSON object; the node's allowlist is a separate array.
+- An explicit idempotency key lets you recover after a lost response. Keep the original key and check the operation instead of creating again.
+- `--wait` reports `unknown` as an error. An unknown result is never a licence to retry blindly.
+- `force-stop` is an explicit hard stop. `delete` removes compute and keeps the work disk.
+- `resize` works after a confirmed stop and needs both CPU and memory. Memory starts at 512 MiB in 256 MiB steps; Firecracker accepts 1 vCPU or an even count up to 32. Check the `resource_sizing` capability in `hbx --json nodes` first.
+
+## Run commands and open terminals
+
+```sh
+hbx exec dev-box -- uname -srm
+hbx exec dev-box --cwd /workspace --timeout 30s -- python3 -m unittest
+hbx exec dev-box --stdin -- tar xf - -C /workspace < project.tar
+hbx terminal dev-box --cols 100 --rows 30
+```
+
+`exec` sends a structured argv, working directory, environment, stdin (up to 4 MiB) and timeout; there is no shell-string endpoint. `hbx terminal` speaks NDJSON on stdin and stdout, not a raw TTY: input events are `{"type":"input","data":"BASE64"}`, `{"type":"resize","cols":100,"rows":30}` and `{"type":"close"}`; output events are `ready`, `output` and `exit`. An active terminal renews its 5-minute grant in place. Five minutes without input or output closes it.
+
+## Snapshots
+
+```sh
+hbx snapshot create dev-box --name before-refactor --wait
+hbx snapshot list --json
+hbx snapshot get SNAPSHOT_ID
+hbx create dev-box-2 --node NODE --runtime linux-firecracker \
+  --environment ENV.json --from-snapshot SNAPSHOT_ID --wait
+hbx snapshot delete SNAPSHOT_ID
+```
+
+The control plane needs a snapshot store and key; see [Workspaces, snapshots and storage](/en/docs/guides/storage/).
+
+## Share a sandbox
+
+```sh
+hbx members
+hbx share set dev-box --member bob --permission use
+hbx share list dev-box
+hbx share revoke dev-box --member bob
+```
+
+`view` allows status and operations; `use` adds terminal, exec, files and service connections; `manage` adds start and stop. Only the sandbox owner or a project `owner` can share or delete compute. Permission changes revoke existing connection grants.
+
+## Services, links and port forwarding
+
+```sh
+hbx service add dev-box api --port 8000
+hbx connect dev-box api --listen 127.0.0.1:18000
+hbx link create source-box dev-box api --port 18000
+hbx port-forward dev-box 3000
+hbx port-forward dev-box 8080:3000 5432
+```
+
+`port-forward` needs `use` permission, binds only to loopback addresses, reuses one renewable 5-minute grant per remote port and rejects reserved guest ports such as `22`, `53` and `3128`. Registering a service or link does not start the application; it must already listen inside the guest.
+
+## Teams, quotas and usage
+
+```sh
+ORG_ID=$(hbx --json tenant orgs create --slug acme --name "Acme Engineering" | jq -r .id)
+PROJ_ID=$(hbx --json tenant projects create --org "$ORG_ID" --slug agents --name "Agent Pool" | jq -r .id)
+hbx tenant projects use --project "$PROJ_ID"
+hbx tenant members set --member bob --role operator
+hbx tenant quotas set --scope project --max-sandboxes 8 --max-vcpu 16 --max-memory-mib 32768 --max-disk-gib 128
+hbx metering summary --scope project
+hbx metering ledger --metric vcpu_seconds --limit 50
+```
+
+## Creator-side egress and revocation
+
+```sh
+hbx daemon --node creator-laptop --derp-map https://relay.your-domain.internal/derpmap.json \
+  --upstream-file ~/.hybridbox/upstream.txt
+hbx revoke --kind grant --id GRANT_ID
+```
+
+See [Creator-side egress](/en/docs/security/creator-egress/). Revocation kinds are `node`, `member`, `grant` and `link`; revoking access does not stop compute.
+
+## Related pages
+
+- [Node enrollment and runtimes](/en/docs/guides/nodes/)
+- [API reference](/en/docs/api/)
+- [Command guide in the repository](https://github.com/SingularityX-Evolution/hybridbox/blob/main/cmd/hbx/README.md)

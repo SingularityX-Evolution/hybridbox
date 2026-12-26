@@ -1,0 +1,109 @@
+---
+title: Build a Mac + Linux sandbox pool
+description: Run AI coding agent sandboxes on Linux Firecracker v1.17.0 nodes and Apple Silicon Lima 2.2.1 nodes under one Hybridbox control plane, with one hbx CLI and a capability matrix for each runtime.
+---
+
+**One Hybridbox control plane can manage Linux and Apple Silicon Mac nodes side by side.** Linux nodes run sandboxes with Firecracker v1.17.0 on KVM; Macs run them with Apple Virtualization through Lima 2.2.1. You enroll both kinds of machine the same way, use the same `hbx` commands and API on both, and move a `/workspace` between them with Type A snapshots.
+
+## What you need
+
+| Role | Requirements |
+| --- | --- |
+| Control plane | Linux or macOS with the full `hbx` build. PostgreSQL for production, SQLite for a local start |
+| Linux node | `amd64` or `arm64`, `/dev/kvm` available, Firecracker v1.17.0 with Jailer, the guest helper and an approved environment list |
+| Mac node | Apple Silicon, Lima 2.2.1 with the Apple Virtualization (`vz`) backend, the guest helper and an approved environment list |
+| Clients | `hbx` on macOS, Linux or Windows, or the Web console in a browser |
+
+A cloud VM only works as a Linux node if it exposes nested virtualization; do not assume `/dev/kvm` exists because the machine runs Linux.
+
+## Install one CLI everywhere
+
+```sh
+# macOS (Apple Silicon) and Linux
+curl -fsSL https://hybridbox.singularity-x.ai/install.sh | sh
+```
+
+```powershell
+# Windows x64: client and creator egress daemon only
+irm https://hybridbox.singularity-x.ai/install.ps1 | iex
+```
+
+Both installers check the binary against the release `SHA256SUMS` before installing. Linux and macOS builds include the client, node (`node`, `agent`) and control-plane (`control`) commands; Windows builds include the client and `hbx daemon`.
+
+## Enroll nodes
+
+On the hosted Beta console, open your workspace and follow the pairing instructions for a Mac or Linux machine. On a self-hosted control plane, an `owner` issues a one-time enrollment token and the new machine joins with it:
+
+```sh
+# On a client signed in as a project owner
+hbx --json node enrollment create --ttl 10m --project PROJECT_ID
+
+# On the new Linux or Mac node; pass the token on stdin, never as an argument
+hbx node join --name linux-01 --state .hbx/node --token-stdin
+hbx agent --config .hbx/node/node.json \
+  --helper /absolute/path/sbx-guest-helper-linux-arm64 \
+  --environments /absolute/path/environments.json \
+  --runtime-state /short/private/path \
+  --relay-json /absolute/path/relay-region.json
+```
+
+The node generates its own device key, exchanges a CSR for a device certificate and then talks to the control plane over mutual TLS. Enrollment alone does not make a node runnable: it also needs the guest helper, an approved environment list and a relay configuration. `hbx --json nodes` shows each node's capabilities, including runtime, architecture and network isolation.
+
+## Place sandboxes on either kind of node
+
+Each sandbox is placed on a node you name. The runtime must match the node: `linux-firecracker` on Linux, `mac-vz` on a Mac.
+
+```sh
+hbx nodes
+hbx create agent-linux --node linux-01 --runtime linux-firecracker \
+  --environment /absolute/path/env-linux.json --cpu 2 --memory 2048 --disk 4 --wait
+hbx create agent-mac --node mac-mini --runtime mac-vz \
+  --environment /absolute/path/env-mac.json --cpu 2 --memory 2048 --disk 4 --wait
+hbx exec agent-linux -- uname -m
+hbx exec agent-mac -- uname -m
+```
+
+The environment file must be one the node has approved. Firecracker environments also need `kernel` and `kernel_sha256`. If the environment does not match the node's runtime, architecture or isolation, the control plane returns `409 capability_mismatch`. Before accepting a request it also checks role, quota and the node's disk budget.
+
+## Capability matrix
+
+| Capability | Linux node | Apple Silicon Mac node |
+| --- | --- | --- |
+| Runtime name | `linux-firecracker` | `mac-vz` |
+| Virtual machine | Firecracker v1.17.0 on KVM | Apple Virtualization through Lima 2.2.1 |
+| Host architectures | `amd64`, `arm64` | `arm64` |
+| Process confinement | Jailer, seccomp mode 2 on every thread | Seatbelt profile that blocks the network |
+| Resource limits | cgroup v2: `cpu.max`, `memory.max`, `pids.max`, `io.max` | Fixed vCPU, memory and disk size |
+| Network | Own network namespace, default-drop `nftables`, IPv6 dropped | Only a proxy you allow |
+| Copy-on-write disks | Shared read-only root image, bounded writable layer, seed disk (optional XFS reflink) | APFS `clonefile(2)` copy of the system disk |
+| Warm pool | Optional, `hbx agent --warm-pool-config FILE` | Optional, `hbx agent --warm-pool-config FILE` |
+| Resize after stop | 1 vCPU or an even count up to 32; RAM from 512 MiB in 256 MiB steps | RAM from 512 MiB in 256 MiB steps, within the node's budget |
+| Creator-side egress | Yes, with public internet and L4 allowlists left off | Yes |
+| Type A snapshots | Create and restore | Create and restore, including restore of a Linux node's snapshot |
+
+## Move work between Linux and Mac
+
+Type A snapshots store an encrypted, canonical copy of the files in `/workspace`. A snapshot taken on a Linux `amd64` node can be restored into a new sandbox on a Mac `arm64` node, and the other way round.
+
+```sh
+hbx snapshot create agent-linux --name before-refactor --wait
+hbx snapshot list --json
+hbx create agent-mac-2 --node mac-mini --runtime mac-vz \
+  --environment /absolute/path/env-mac.json --from-snapshot SNAPSHOT_ID --wait
+```
+
+Snapshots exclude memory, running programs, system changes outside `/workspace`, runtime secrets in `/run/sbx-secrets` and external mounts. Binaries compiled for one architecture still need to be rebuilt on the other. The control plane needs a snapshot store (`--snapshot-store-local-dir` or S3-compatible storage) and a private `--snapshot-kek-path`; without them, snapshot routes return `501 snapshots_unavailable`.
+
+## Platform support
+
+| Part | macOS, Apple Silicon | Linux, x86-64 | Linux, arm64 | Windows, x64 |
+| --- | --- | --- | --- | --- |
+| `hbx` client and `hbx daemon` | Yes | Yes | Yes | Yes |
+| Node (`hbx agent`) | Yes | Yes | Yes | No |
+| Control plane (`hbx control serve`) | Yes | Yes | Yes | No |
+
+## Related pages
+
+- [Node enrollment and runtimes](/en/docs/guides/nodes/)
+- [Threat model](/en/docs/security/threat-model/) — who can read what on a shared node
+- [CLI guide](/en/docs/guides/cli/)

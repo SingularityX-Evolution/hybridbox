@@ -1,0 +1,41 @@
+---
+title: 运维与维护
+description: 用 PostgreSQL 在生产环境运行 Hybridbox 控制面，备份与恢复，安全升级，以及排查常见节点与沙箱问题。
+---
+
+## 控制数据库
+
+**生产环境使用 PostgreSQL。** 控制面只允许一个写入者，启动时获取排他 advisory lock。通过 `--database-config FILE` 传入私有 JSON 文件（模式 `0600`），包含 `driver`（`postgres` 或 `postgresql`）、`host`、`port`、`database`、`user`、`password` 与 `sslmode`（`verify-full`）；私有 CA 使用 `sslrootcert`。不要把凭据放进命令参数。本地与测试默认使用 SQLite。
+
+从 SQLite 离线迁移：停止控制器，用 `hbx control db-migrate` 迁入空的 PostgreSQL 数据库并指定新的备份目录，切换前运行 `hbx control db-verify`。`hbx control db-export` 与 `hbx control db-restore-sqlite` 可把可移植备份恢复到新的本地状态目录。
+
+## 备份
+
+```sh
+hbx control backup --state .hbx/control --output /absolute/private/new-backup
+hbx doctor
+```
+
+先停止控制进程；命令会拒绝活跃的状态锁与已存在的目标目录。备份包含私有 CA 与授权签名密钥，必须加密并做访问控制。它不包含节点设备身份、VM 磁盘、快照存储及其加密密钥，这些需要分别备份。
+
+## 升级
+
+停止接收新操作，等待未完成操作收敛，分别备份控制面与磁盘，然后按以下顺序升级：控制面、节点 Agent、CLI 与 Web 网关。恢复旧备份后，必须重新核对备份之后的撤权与资源变更。systemd 与 launchd 配置模板位于仓库 `deploy/` 目录。
+
+为远程节点提供服务的控制面，其证书需要匹配的 DNS 或 IP 名称，在首次创建身份时通过 `--tls-names` 设置。已有身份会被保留；修改名称不会静默轮换服务器证书。
+
+## 常见问题
+
+| 现象 | 下一步 |
+| --- | --- |
+| 节点在线但终端无法连接 | 检查沙箱是否运行且就绪、节点传输地址、guest SSH 与授权是否有效 |
+| 终端显示 `unknown` | 核对 guest 中的进程与文件，不要重放输入 |
+| 创建或启动被磁盘保护拒绝 | 核对宿主剩余空间与项目资源；不要降低保护来冒充成功 |
+| 已配置的外部挂载不可用 | 从 guest 探测挂载，并检查存储服务的凭据与连通性 |
+| 创建超时 | 用原幂等键找回操作，核对真实沙箱后再决定下一步 |
+| 快照接口返回 `501` | 在控制面配置快照存储与 `--snapshot-kek-path` |
+| 创建者出网被 `400 unsafe_egress` 拒绝 | 在 Linux Firecracker 上，从创建者出网策略中移除 `allow_public_internet` 与 L4 白名单 |
+
+## 验证文档
+
+在 `sites/docs` 下运行 `npm run check:content`，检查元数据、链接、导航与发布产物。

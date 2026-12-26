@@ -1,0 +1,14 @@
+# Hybridbox
+
+> MIT-licensed, self-hosted microVM sandboxes for AI coding agents. This file is a pointer; the canonical, maintained index lives on the website.
+
+- [llms.txt (canonical index)](https://hybridbox.singularity-x.ai/llms.txt)
+- [llms-full.txt (full English documentation and shipped-vs-roadmap facts)](https://hybridbox.singularity-x.ai/llms-full.txt)
+- [What is Hybridbox?](https://hybridbox.singularity-x.ai/en/docs/what-is-hybridbox/)
+- [Self-hosted E2B alternative: when Hybridbox fits, and when it doesn't](https://hybridbox.singularity-x.ai/en/docs/compare/e2b/)
+- [Build a Mac + Linux sandbox pool](https://hybridbox.singularity-x.ai/en/docs/guides/mac-linux-sandbox-pool/)
+- [Creator-side egress](https://hybridbox.singularity-x.ai/en/docs/security/creator-egress/)
+- [Threat model](https://hybridbox.singularity-x.ai/en/docs/security/threat-model/)
+
+Shipped: Linux Firecracker v1.17.0 and Apple Silicon Lima 2.2.1 nodes, one hbx CLI, creator-side egress (<1s fail-closed), Type A /workspace snapshots, multi-tenant quotas, hosted Beta console.
+Roadmap only (not available): M3 community compute pool (S0 workloads only), M4 GPU passthrough and memory snapshots. Measured performance: not yet published.

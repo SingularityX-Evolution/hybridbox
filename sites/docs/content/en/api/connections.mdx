@@ -1,0 +1,79 @@
+---
+title: Connections, services and links
+description: Reach a Hybridbox sandbox with short-lived signed grants for exec, terminals, registered services, sandbox-to-sandbox links and ad-hoc port forwarding.
+---
+
+The control plane decides who may connect; the transport carries the data; the node verifies the grant and reaches the guest over private SSH. Command output and terminal data never pass through a control-plane HTTP exec route.
+
+## Get a grant
+
+`POST /v1/connections` returns an address and a signed grant; it does not run anything. The action is `exec` or `connect`, and the peer key must come from a real transport client:
+
+```json
+{
+  "sandbox_id": "sbx-placeholder",
+  "action": "exec",
+  "source_peer_key": "REPLACE_WITH_THE_CLIENT_PEER_KEY"
+}
+```
+
+```json
+{
+  "address": "NODE_TRANSPORT_ADDRESS",
+  "grant": { "payload": "SIGNED_PAYLOAD", "signature": "SIGNATURE" }
+}
+```
+
+The address is not a REST URL; integrating the transport directly means implementing its protocol. Most integrations should use the [CLI](/en/docs/guides/cli/).
+
+A grant binds the project, caller, source peer key, target node, sandbox and generation, plus the service or link for `connect`. It lasts 5 minutes. The target must be desired and observed `running` and ready, and its node needs a valid address, peer identity and a heartbeat within 30 seconds. Sandbox owners, project owners and members with a `use` or `manage` share can get grants; `view` cannot. Share changes revoke the member's existing grants.
+
+## Exec and interactive terminals
+
+`exec` grants cannot carry a service ID. The CLI sends a structured argv, working directory, environment, stdin and timeout; there is no shell-string route. Terminals reuse exec grants, and the node opens a real SSH PTY with input, resize, output and exit events.
+
+Before the grant expires, an active terminal calls `POST /v1/connections/{grant_id}/renew` with `{"source_peer_key":"CURRENT_CLIENT_KEY"}`. The response is `200 SignedGrant`, again valid for at most 5 minutes, with the same grant ID and scope. The node extends the existing connection without restarting the shell. Five minutes without non-empty input or output closes the terminal; resizes, renewals and polling do not count as activity.
+
+## Register a service
+
+`POST /v1/services` registers a guest TCP port; it does not start the application.
+
+```json
+{ "sandbox_id": "sbx-placeholder", "name": "web", "port": 8080 }
+```
+
+Ports are 1–65535. Registering the same name and port again returns the existing service; the same name with a different port returns `409 name_conflict`. `connect` grants must name a service of the target sandbox. The CLI listens only on the loopback address you choose:
+
+```sh
+hbx service add dev-box web --port 8080
+hbx connect dev-box web --listen 127.0.0.1:18080
+```
+
+## Ad-hoc port forwarding
+
+`hbx port-forward SANDBOX [LOCAL:]REMOTE [...]` forwards guest ports without registering a service. It needs `use` permission, reuses one renewable 5-minute grant per remote port, binds only to loopback addresses (`127.0.0.1` by default) and discovers listening guest ports automatically. Guest ports `22`, `53` and `3128` and configured vsock forwards are rejected. When the node's event channel is connected, revocation closes forwarded streams in under one second; otherwise bounded polling applies.
+
+## Links between sandboxes
+
+`POST /v1/links` requires the caller to own both sandboxes or be a project owner, and names the target service. Sharing does not grant link creation.
+
+```json
+{
+  "source_sandbox_id": "sbx-source",
+  "target_sandbox_id": "sbx-target",
+  "service_id": "svc-placeholder",
+  "listen_port": 18080
+}
+```
+
+`listen_port` is a loopback port in the source guest, 1024–65535. Source and target must differ. A source port already bound to another target returns `409 port_conflict`.
+
+```sh
+hbx link create source-box target-box web --port 18080
+hbx link list
+hbx link revoke LINK_ID
+```
+
+## Expiry and revocation
+
+Revocation, a generation change or grant expiry closes existing connections. Getting a new grant never makes it safe to retry an action with unknown side effects. Closing a terminal ends its SSH session, but background processes that left the shell keep running; check them with a new explicit command.
