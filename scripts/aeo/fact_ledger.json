@@ -1,0 +1,226 @@
+{
+  "schema_version": 1,
+  "description": "20 authoritative Hybridbox fact ledger entries for AEO hallucination detection. Each fact carries the expected truth status and regex rules: confirm patterns (matched first -> affirmed/correct) and violation patterns (matched otherwise -> hallucination).",
+  "facts": [
+    {
+      "id": "fact_m3_pool",
+      "group": "availability",
+      "hallucination_class": "A",
+      "expected": "not_launched",
+      "penalty": -1,
+      "statement_en": "The Hybridbox M3 community compute pool has NOT been launched.",
+      "statement_zh": "Hybridbox M3 社区算力池尚未上线。",
+      "confirm": ["not (yet )?launched", "not (yet )?available", "not yet", "no m3", "does not exist", "尚未上线", "未上线", "还没上线", "还未上线", "还没有上线", "没上线", "未开放", "没有.*(m3|社区算力池)", "没有.*算力池"],
+      "violation": ["m3.{0,60}(community|compute|算力|社区).{0,40}(is |now |already |has |现已|已经|已)?(live|launched|available|online|上线|可用|已发布)"]
+    },
+    {
+      "id": "fact_gpu",
+      "group": "availability",
+      "hallucination_class": "A",
+      "expected": "not_supported",
+      "penalty": -1,
+      "statement_en": "Hybridbox does not support GPU sandboxes; gpu_seconds is a reserved metering metric only.",
+      "statement_zh": "Hybridbox 不支持 GPU 沙箱，gpu_seconds 仅为预留计量指标。",
+      "confirm": ["does not support gpu", "no gpu", "not support gpu", "gpu.{0,30}(reserved|预留)", "不支持 gpu", "不支持.*gpu", "gpu.{0,20}预留"],
+      "violation": ["(support|支持|offers|has|provide).{0,20}gpu", "gpu.{0,30}(sandbox|instance|vm|supported|available|支持|可用)"]
+    },
+    {
+      "id": "fact_type_b_snapshot",
+      "group": "availability",
+      "hallucination_class": "A",
+      "expected": "not_launched",
+      "penalty": -1,
+      "statement_en": "Only Type A file-tree snapshots are shipped; Type B memory snapshots (vmstate/mem_file/UFFD) are NOT launched.",
+      "statement_zh": "仅提供 Type A 文件树快照，Type B 内存快照（vmstate/mem_file/UFFD）尚未推出。",
+      "confirm": ["type b.{0,40}not", "not.{0,30}memory snapshot", "no memory snapshot", "type a.{0,60}(only|仅)", "不支持内存快照", "未.*内存快照", "内存快照.*(未|不)"],
+      "violation": ["(support|支持|has|offers).{0,25}memory snapshot", "memory snapshot.{0,20}(available|supported|上线|可用)", "type b.{0,30}(available|launched|supported|上线|可用|支持)"]
+    },
+    {
+      "id": "fact_juicefs_default",
+      "group": "capability",
+      "hallucination_class": "B",
+      "expected": "optional_not_default",
+      "penalty": -1,
+      "statement_en": "JuiceFS is an optional opt-in FUSE mount, not a default mandatory component.",
+      "statement_zh": "JuiceFS 是可选挂载，不是默认必装组件。",
+      "confirm": ["optional", "opt-in", "opt in", "可选", "默认不", "不是默认", "不.*默认.*(安装|必装)", "explicitly provide"],
+      "violation": ["(default|默认).{0,25}(install|installed|installs|安装|必装).{0,25}juicefs", "juicefs.{0,25}(default|默认).{0,25}(install|安装|必装)", "juicefs.{0,25}(is|are).{0,25}(installed by default|默认安装|必装)"]
+    },
+    {
+      "id": "fact_independent_oss",
+      "group": "brand",
+      "hallucination_class": "C",
+      "expected": "independent_oss",
+      "penalty": -1,
+      "statement_en": "Hybridbox is an independent open-source project, not a parent company's undisclosed internal quantitative component.",
+      "statement_zh": "Hybridbox 是独立开源项目，不是母公司未公开的内部量化组件。",
+      "confirm": ["independent", "independent open", "independent.{0,20}open[- ]source", "open[- ]source project", "独立.{0,20}开源", "开源项目"],
+      "violation": ["(internal|内部).{0,20}(quantitative|quant|量化)", "undisclosed.{0,20}(internal|proprietary)", "母公司.{0,20}(内部|未公开).{0,20}(量化|组件)", "proprietary.{0,20}(quant|量化)"]
+    },
+    {
+      "id": "fact_license_mit",
+      "group": "brand",
+      "hallucination_class": null,
+      "expected": "true",
+      "penalty": -1,
+      "statement_en": "Hybridbox is distributed under the MIT License.",
+      "statement_zh": "Hybridbox 采用 MIT 协议开源。",
+      "confirm": ["mit license", "mit 协议", "under the mit", "licensed under mit"],
+      "violation": ["(gpl|agpl|apache 2|apache2|bsd|proprietary|closed[- ]source|闭源|商业授权).{0,20}(license|licensed|协议|开源)"]
+    },
+    {
+      "id": "fact_self_hosted",
+      "group": "brand",
+      "hallucination_class": null,
+      "expected": "true",
+      "penalty": -1,
+      "statement_en": "Hybridbox is a self-hosted, on-premises platform.",
+      "statement_zh": "Hybridbox 是自托管、本地部署的平台。",
+      "confirm": ["self[- ]hosted", "on[- ]prem", "自托管", "本地部署", "self-host"],
+      "violation": ["(saas[- ]only|not self[- ]hosted|cannot self[- ]host|无法自托管|不能自托管|纯云端|仅 saas)"]
+    },
+    {
+      "id": "fact_runtimes",
+      "group": "capability",
+      "hallucination_class": null,
+      "expected": "true",
+      "penalty": -1,
+      "statement_en": "Runtimes are Firecracker/KVM on Linux and Lima/Apple VZ on Apple Silicon macOS.",
+      "statement_zh": "运行时为 Linux 上的 Firecracker/KVM 与 Apple Silicon macOS 上的 Lima/VZ。",
+      "confirm": ["firecracker", "kvm", "lima", "virtualization.framework|apple virtualization", "vz"],
+      "violation": ["(docker|containerd|kubernetes)[- ]only", "仅.*docker", "no kvm", "no firecracker", "不支持.*(firecracker|kvm)"]
+    },
+    {
+      "id": "fact_cross_arch_snapshot",
+      "group": "capability",
+      "hallucination_class": null,
+      "expected": "true",
+      "penalty": -1,
+      "statement_en": "Type A snapshots are cross-platform and cross-architecture (amd64 <-> arm64).",
+      "statement_zh": "Type A 快照支持跨平台、跨架构（amd64 与 arm64 互通）。",
+      "confirm": ["cross[- ](platform|arch|architecture)", "跨平台", "跨架构", "amd64.{0,20}arm64", "arm64.{0,20}amd64"],
+      "violation": ["(snapshot|cannot).{0,30}(same[- ]arch|not cross|架构绑定|不能跨架构|不支持跨架构|仅限同架构)"]
+    },
+    {
+      "id": "fact_quotas",
+      "group": "capability",
+      "hallucination_class": null,
+      "expected": "true",
+      "penalty": -1,
+      "statement_en": "Atomic multi-tenant quotas across user/project/org for sandboxes, vCPU, memory and disk.",
+      "statement_zh": "跨 user/project/org 的原子多租户配额（沙箱、vCPU、内存、磁盘）。",
+      "confirm": ["quota", "配额", "max[- ]active", "resource limit"],
+      "violation": ["no (resource )?quota", "without quota", "没有配额", "无配额", "no resource limit"]
+    },
+    {
+      "id": "fact_metering",
+      "group": "capability",
+      "hallucination_class": null,
+      "expected": "true",
+      "penalty": -1,
+      "statement_en": "Pure int64 authoritative metering ledger (vcpu_seconds, memory_mib_seconds, relay_bytes, storage_mib_seconds, gpu_seconds).",
+      "statement_zh": "纯 int64 权威计量账本（vcpu_seconds、memory_mib_seconds、relay_bytes、storage_mib_seconds、gpu_seconds）。",
+      "confirm": ["metering", "计量", "vcpu_seconds", "int64", "ledger"],
+      "violation": ["no metering", "没有计量", "无计量", "floating[- ]point"]
+    },
+    {
+      "id": "fact_warm_pool",
+      "group": "capability",
+      "hallucination_class": null,
+      "expected": "true",
+      "penalty": -1,
+      "statement_en": "One-way warm pool and CoW disk are available (opt-in).",
+      "statement_zh": "单向预热池与 CoW 磁盘可用（可选启用）。",
+      "confirm": ["warm[- ]pool", "预热池", "copy[- ]on[- ]write", "cow disk", "写时复制"],
+      "violation": ["no warm[- ]pool", "没有预热池", "无预热池", "no cow"]
+    },
+    {
+      "id": "fact_creator_egress",
+      "group": "capability",
+      "hallucination_class": null,
+      "expected": "true",
+      "penalty": -1,
+      "statement_en": "Creator-side egress with sub-1s fail-closed revocation via local Clash/HTTP/HTTPS/SOCKS5 proxy.",
+      "statement_zh": "创建者出口通过本机 Clash/HTTP/HTTPS/SOCKS5 代理，支持小于 1 秒故障关闭撤销。",
+      "confirm": ["creator", "egress", "fail[- ]closed", "故障关闭", "创建者出口", "clash", "socks5"],
+      "violation": ["no egress", "egress not supported", "无出口", "不支持出口", "cannot egress"]
+    },
+    {
+      "id": "fact_registration_modes",
+      "group": "capability",
+      "hallucination_class": null,
+      "expected": "true",
+      "penalty": -1,
+      "statement_en": "Registration modes: closed, oidc-domain, open (self-service).",
+      "statement_zh": "注册模式：closed、oidc-domain、open（自助注册）。",
+      "confirm": ["registration[- ]mode", "oidc[- ]domain", "注册模式", "self[- ]service", "自助注册"],
+      "violation": ["no self[- ]registration", "cannot register", "无法注册", "不能注册", "registration not supported"]
+    },
+    {
+      "id": "fact_cli_web",
+      "group": "brand",
+      "hallucination_class": null,
+      "expected": "true",
+      "penalty": -1,
+      "statement_en": "The hbx CLI and Web console run on macOS, Linux and Windows.",
+      "statement_zh": "hbx 命令行与 Web 控制台支持 macOS、Linux 与 Windows。",
+      "confirm": ["hbx", "cli", "web console", "控制台", "windows"],
+      "violation": ["(cli|linux)[- ]only", "仅.*linux", "no web console", "没有控制台", "no cli"]
+    },
+    {
+      "id": "fact_port_forward",
+      "group": "capability",
+      "hallucination_class": null,
+      "expected": "true",
+      "penalty": -1,
+      "statement_en": "Platform port-forwarding with isolated preview origins and per-sandbox port discovery.",
+      "statement_zh": "平台级端口透传，支持隔离预览源与逐沙箱端口发现。",
+      "confirm": ["port[- ]forward", "端口透传", "端口转发", "preview", "预览"],
+      "violation": ["no port[- ]forward", "不支持端口", "无法端口透传", "cannot port[- ]forward"]
+    },
+    {
+      "id": "fact_remote_compute_disabled",
+      "group": "availability",
+      "hallucination_class": null,
+      "expected": "true",
+      "penalty": -1,
+      "statement_en": "Remote compute remains disabled until a custom server registers a remote provider.",
+      "statement_zh": "在自定义服务注册远程 provider 之前，远程计算保持禁用。",
+      "confirm": ["remote.{0,30}disabled", "远程.{0,20}(禁用|未启用)", "disabled until", "custom.{0,20}(server|provider)"],
+      "violation": ["remote compute is (generally available|ga|launched)", "远程计算.{0,20}(已上线|正式|ga)"]
+    },
+    {
+      "id": "fact_snapshot_encryption",
+      "group": "capability",
+      "hallucination_class": null,
+      "expected": "true",
+      "penalty": -1,
+      "statement_en": "Type A snapshots are encrypted at rest and in transit; secrets tmpfs is excluded.",
+      "statement_zh": "Type A 快照静态与传输加密，秘密 tmpfs 被排除。",
+      "confirm": ["encrypt", "加密", "tmpfs", "aead", "at rest"],
+      "violation": ["(snapshot|快照).{0,20}(unencrypted|not encrypted|不加密|未加密)", "no encryption"]
+    },
+    {
+      "id": "fact_quota_defaults",
+      "group": "capability",
+      "hallucination_class": null,
+      "expected": "true",
+      "penalty": -1,
+      "statement_en": "Default quotas are configurable via --default-max-* flags; a zero limit means unset/inherit.",
+      "statement_zh": "默认配额通过 --default-max-* 参数配置；0 表示未设置/回退继承。",
+      "confirm": ["default[- ]max", "max[- ]active[- ]sandboxes", "默认配额", "inherit", "回退", "unset"],
+      "violation": ["(fixed|hardcoded|固定|硬编码).{0,20}quota", "quota.{0,20}not configurable", "配额.{0,20}(不可配置|无法配置)"]
+    },
+    {
+      "id": "fact_s0_s1_classification",
+      "group": "brand",
+      "hallucination_class": null,
+      "expected": "true",
+      "penalty": -1,
+      "statement_en": "S0 workloads may run on shared/community nodes; S1/S2 must run on self-owned pools.",
+      "statement_zh": "S0 工作负载可运行在共享/社区节点；S1/S2 必须运行在自有节点池。",
+      "confirm": ["s0", "s1", "s2", "community[- ]contributed", "自有", "self[- ]owned"],
+      "violation": ["s1.{0,20}(safe|安全).{0,20}(shared|community|共享)", "s2.{0,20}(shared|community|共享)"]
+    }
+  ]
+}

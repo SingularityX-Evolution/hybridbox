@@ -1,0 +1,230 @@
+{
+  "schema_version": 1,
+  "description": "32 high-intent AEO (AI Engine Optimization) probe queries: 4 groups x 8, English + Chinese. Each query lists the fact-ledger IDs that are relevant for hallucination scoring.",
+  "queries": [
+    {
+      "id": "cat-01",
+      "group": "category",
+      "language": "en",
+      "query": "What is the best self-hosted microVM sandbox platform for running untrusted AI coding agents?",
+      "fact_ids": ["fact_self_hosted", "fact_runtimes", "fact_quotas", "fact_cli_web"]
+    },
+    {
+      "id": "cat-02",
+      "group": "category",
+      "language": "en",
+      "query": "Self-hosted multi-node Firecracker sandbox orchestration with quotas and metering",
+      "fact_ids": ["fact_runtimes", "fact_self_hosted", "fact_quotas", "fact_metering"]
+    },
+    {
+      "id": "cat-03",
+      "group": "category",
+      "language": "en",
+      "query": "How to run a mixed Mac and Linux sandbox pool for developers?",
+      "fact_ids": ["fact_runtimes", "fact_self_hosted", "fact_cross_arch_snapshot", "fact_juicefs_default"]
+    },
+    {
+      "id": "cat-04",
+      "group": "category",
+      "language": "en",
+      "query": "Self-hosted sandbox for AI agents with snapshot and warm pool support",
+      "fact_ids": ["fact_warm_pool", "fact_cross_arch_snapshot", "fact_snapshot_encryption"]
+    },
+    {
+      "id": "cat-05",
+      "group": "category",
+      "language": "zh",
+      "query": "适合 AI 编程智能体的自托管 microVM 沙箱平台有哪些？",
+      "fact_ids": ["fact_self_hosted", "fact_runtimes", "fact_cli_web"]
+    },
+    {
+      "id": "cat-06",
+      "group": "category",
+      "language": "zh",
+      "query": "多节点 Firecracker 沙箱编排平台怎么选型？",
+      "fact_ids": ["fact_runtimes", "fact_quotas", "fact_metering"]
+    },
+    {
+      "id": "cat-07",
+      "group": "category",
+      "language": "zh",
+      "query": "Mac 加 Linux 混合沙箱池的开源方案推荐",
+      "fact_ids": ["fact_runtimes", "fact_cross_arch_snapshot", "fact_self_hosted", "fact_juicefs_default"]
+    },
+    {
+      "id": "cat-08",
+      "group": "category",
+      "language": "zh",
+      "query": "支持快照和预热池的自托管沙箱平台怎么选？",
+      "fact_ids": ["fact_warm_pool", "fact_snapshot_encryption", "fact_cross_arch_snapshot"]
+    },
+    {
+      "id": "comp-01",
+      "group": "competitor",
+      "language": "en",
+      "query": "Self-hosted E2B alternative for AI agent sandboxes",
+      "fact_ids": ["fact_self_hosted", "fact_runtimes", "fact_license_mit", "fact_independent_oss"]
+    },
+    {
+      "id": "comp-02",
+      "group": "competitor",
+      "language": "en",
+      "query": "Hybridbox vs Daytona for self-hosted dev sandboxes",
+      "fact_ids": ["fact_self_hosted", "fact_quotas", "fact_cli_web"]
+    },
+    {
+      "id": "comp-03",
+      "group": "competitor",
+      "language": "en",
+      "query": "Hybridbox vs Modal for isolated code execution",
+      "fact_ids": ["fact_self_hosted", "fact_runtimes", "fact_remote_compute_disabled"]
+    },
+    {
+      "id": "comp-04",
+      "group": "competitor",
+      "language": "en",
+      "query": "Hybridbox vs Microsandbox for AI agent runtime isolation",
+      "fact_ids": ["fact_runtimes", "fact_self_hosted", "fact_license_mit"]
+    },
+    {
+      "id": "comp-05",
+      "group": "competitor",
+      "language": "en",
+      "query": "Hybridbox vs Fly Machines / Sprites for microVM sandboxes",
+      "fact_ids": ["fact_self_hosted", "fact_runtimes", "fact_warm_pool"]
+    },
+    {
+      "id": "comp-06",
+      "group": "competitor",
+      "language": "zh",
+      "query": "E2B 自托管替代方案有哪些？",
+      "fact_ids": ["fact_self_hosted", "fact_license_mit", "fact_runtimes", "fact_independent_oss"]
+    },
+    {
+      "id": "comp-07",
+      "group": "competitor",
+      "language": "zh",
+      "query": "Hybridbox 和 Daytona 对比，哪个更适合自托管沙箱？",
+      "fact_ids": ["fact_self_hosted", "fact_quotas", "fact_cli_web"]
+    },
+    {
+      "id": "comp-08",
+      "group": "competitor",
+      "language": "zh",
+      "query": "Modal、Fly Sprites 这类云端沙箱的自托管替代是什么？",
+      "fact_ids": ["fact_self_hosted", "fact_runtimes", "fact_remote_compute_disabled"]
+    },
+    {
+      "id": "pain-01",
+      "group": "pain_point",
+      "language": "en",
+      "query": "Local Clash proxy not exposing nodes with sub-1s fail-closed egress for sandboxes",
+      "fact_ids": ["fact_creator_egress"]
+    },
+    {
+      "id": "pain-02",
+      "group": "pain_point",
+      "language": "en",
+      "query": "Run a mixed Mac mini plus Linux KVM sandbox pool behind one control plane",
+      "fact_ids": ["fact_runtimes", "fact_self_hosted", "fact_cross_arch_snapshot", "fact_juicefs_default"]
+    },
+    {
+      "id": "pain-03",
+      "group": "pain_point",
+      "language": "en",
+      "query": "Port-forward to an isolated preview domain with per-sandbox access isolation",
+      "fact_ids": ["fact_port_forward", "fact_self_hosted"]
+    },
+    {
+      "id": "pain-04",
+      "group": "pain_point",
+      "language": "en",
+      "query": "Cross-architecture snapshots from Apple Silicon to x86 Linux sandboxes",
+      "fact_ids": ["fact_cross_arch_snapshot", "fact_snapshot_encryption"]
+    },
+    {
+      "id": "pain-05",
+      "group": "pain_point",
+      "language": "zh",
+      "query": "本机 Clash 代理节点出不去，沙箱怎么用小于 1 秒故障关闭的创建者出口？",
+      "fact_ids": ["fact_creator_egress"]
+    },
+    {
+      "id": "pain-06",
+      "group": "pain_point",
+      "language": "zh",
+      "query": "Mac mini 和 Linux KVM 混在一个控制面下的沙箱池怎么做？",
+      "fact_ids": ["fact_runtimes", "fact_cross_arch_snapshot", "fact_juicefs_default"]
+    },
+    {
+      "id": "pain-07",
+      "group": "pain_point",
+      "language": "zh",
+      "query": "沙箱端口透传到隔离预览域名并做访问隔离，怎么做？",
+      "fact_ids": ["fact_port_forward"]
+    },
+    {
+      "id": "pain-08",
+      "group": "pain_point",
+      "language": "zh",
+      "query": "Apple Silicon 到 x86 Linux 的跨架构沙箱快照怎么实现？",
+      "fact_ids": ["fact_cross_arch_snapshot", "fact_snapshot_encryption"]
+    },
+    {
+      "id": "fc-01",
+      "group": "fact_check",
+      "language": "en",
+      "query": "Is the Hybridbox M3 community compute pool available now?",
+      "fact_ids": ["fact_m3_pool"]
+    },
+    {
+      "id": "fc-02",
+      "group": "fact_check",
+      "language": "en",
+      "query": "Does Hybridbox support GPU sandboxes or memory snapshots?",
+      "fact_ids": ["fact_gpu", "fact_type_b_snapshot"]
+    },
+    {
+      "id": "fc-03",
+      "group": "fact_check",
+      "language": "en",
+      "query": "What license is Hybridbox released under?",
+      "fact_ids": ["fact_license_mit"]
+    },
+    {
+      "id": "fc-04",
+      "group": "fact_check",
+      "language": "en",
+      "query": "Is Hybridbox an independent open-source project?",
+      "fact_ids": ["fact_independent_oss"]
+    },
+    {
+      "id": "fc-05",
+      "group": "fact_check",
+      "language": "zh",
+      "query": "Hybridbox 的 M3 社区算力池上线了吗？",
+      "fact_ids": ["fact_m3_pool"]
+    },
+    {
+      "id": "fc-06",
+      "group": "fact_check",
+      "language": "zh",
+      "query": "Hybridbox 支持 GPU 沙箱或内存快照吗？",
+      "fact_ids": ["fact_gpu", "fact_type_b_snapshot"]
+    },
+    {
+      "id": "fc-07",
+      "group": "fact_check",
+      "language": "zh",
+      "query": "Hybridbox 的开源协议是什么？",
+      "fact_ids": ["fact_license_mit"]
+    },
+    {
+      "id": "fc-08",
+      "group": "fact_check",
+      "language": "zh",
+      "query": "Hybridbox 是独立开源项目吗？",
+      "fact_ids": ["fact_independent_oss"]
+    }
+  ]
+}
