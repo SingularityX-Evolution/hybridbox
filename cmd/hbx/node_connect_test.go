@@ -58,7 +58,8 @@ func TestNodeStatusReportsIncompleteInstallWithoutInventingOnlineState(t *testin
 	}
 }
 
-func TestNodeStatusWithoutStoragePlugin(t *testing.T) {
+func installedNodeFixture(t *testing.T) (string, string) {
+	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
@@ -92,6 +93,11 @@ func TestNodeStatusWithoutStoragePlugin(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(state, "installation.json"), data, 0600); err != nil {
 		t.Fatal(err)
 	}
+	return id, config
+}
+
+func TestNodeStatusWithoutStoragePlugin(t *testing.T) {
+	id, _ := installedNodeFixture(t)
 	var out, errout bytes.Buffer
 	if err := run(t.Context(), []string{"--json", "node", "status"}, strings.NewReader(""), &out, &errout); err != nil {
 		t.Fatal(err)
@@ -100,4 +106,23 @@ func TestNodeStatusWithoutStoragePlugin(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &status); err != nil || !status.Installed || status.NodeID != id || status.Node == nil || status.Node.Status == nil || status.Node.Status.Phase != "ready" {
 		t.Fatalf("unexpected status: %v, %v", status, err)
 	}
+}
+
+func TestNodeDoctorRejectsPublicConfig(t *testing.T) {
+	_, config := installedNodeFixture(t)
+	if err := os.Chmod(config, 0644); err != nil {
+		t.Fatal(err)
+	}
+	out, stderr, err := callRemoteCLI("", []string{"--json", "node", "doctor"}, "")
+	checkDoctorExit(t, err, false)
+	var r doctorReport
+	if err := json.Unmarshal([]byte(out), &r); err != nil || r.Ready || stderr != "" || strings.Contains(out, config) {
+		t.Fatalf("unexpected output: %s %s", out, stderr)
+	}
+	for _, c := range r.Checks {
+		if c.Name == "config" && c.Status == "fail" && strings.Contains(c.Hint, "0600") {
+			return
+		}
+	}
+	t.Fatal(out)
 }

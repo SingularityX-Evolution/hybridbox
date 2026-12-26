@@ -50,22 +50,35 @@ func (a *app) nodeConnect(ctx context.Context, args []string) error {
 	return a.print(result)
 }
 func (a *app) nodeStatus(ctx context.Context, args []string, doctor bool) error {
-	fs := a.flags("node status")
+	name := "node status"
+	if doctor {
+		name = "node doctor"
+	}
+	fs := a.flags(name)
+	if doctor {
+		fs.BoolVar(&a.json, "json", a.json, "machine-readable JSON output")
+	}
 	state := fs.String("state", "", "dedicated node state directory")
 	if e := parse(fs, args); e != nil {
 		return e
 	}
 	if fs.NArg() != 0 {
-		return errors.New("unexpected node status argument")
+		return fmt.Errorf("unexpected %s argument", name)
 	}
 	if *state == "" {
 		var e error
 		*state, e = onboarding.DefaultStateDir()
+		if doctor && e != nil {
+			return a.nodeDoctor(onboarding.Status{}, e)
+		}
 		if e != nil {
 			return e
 		}
 	}
 	status, e := onboarding.Inspect(ctx, *state, doctor)
+	if doctor {
+		return a.nodeDoctor(status, e)
+	}
 	if e != nil {
 		return e
 	}

@@ -295,8 +295,20 @@ func Inspect(ctx context.Context, state string, doctor bool) (Status, error) {
 	} else if runtime.GOOS == "darwin" {
 		out.ServiceLoaded = exec.CommandContext(ctx, "/bin/launchctl", "print", launchTarget(inst)).Run() == nil
 	}
-	out.Checks = append(out.Checks, Check{service, out.ServiceLoaded, "用户后台服务；前台模式不注册此服务"})
-	cfg, e := client.Load(filepath.Join(abs, "node.json"))
+	if doctor {
+		out.Checks = append(out.Checks, Check{"service", out.ServiceLoaded, service + " background service"})
+	} else {
+		out.Checks = append(out.Checks, Check{service, out.ServiceLoaded, "用户后台服务；前台模式不注册此服务"})
+	}
+	config := filepath.Join(abs, "node.json")
+	if doctor {
+		st, err := os.Lstat(config)
+		if err != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0600 {
+			out.Checks = append(out.Checks, Check{"config", false, "node.json must be a regular file with mode 0600"})
+			return out, nil
+		}
+	}
+	cfg, e := client.Load(config)
 	if e != nil {
 		return out, e
 	}
@@ -305,34 +317,21 @@ func Inspect(ctx context.Context, state string, doctor bool) (Status, error) {
 		return out, e
 	}
 	defer cc.Close()
+	if doctor {
+		out.Checks = append(out.Checks, Check{"config", true, "node.json is valid (0600)"})
+		out.Checks = append(out.Checks, hostChecks(ctx, abs, inst)...)
+	}
 	var n protocol.Node
 	requestCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	e = cc.Do(requestCtx, "GET", "/v1/nodes/self", nil, &n, "")
 	cancel()
-	if e != nil {
+	if doctor {
+		out.Checks = append(out.Checks, Check{"control", e == nil, "Authenticated node request"})
+	} else if e != nil {
 		out.Checks = append(out.Checks, Check{"control", false, "控制面身份验证或连接失败；没有修改现有 VM"})
 	} else {
 		out.Node = &n
 		out.Checks = append(out.Checks, Check{"control", true, "设备 mTLS 身份有效"})
-	}
-	if doctor {
-		detail := "Lima 版本、虚拟化与宿主隔离检查通过"
-		if runtime.GOOS == "linux" {
-			detail = "Linux KVM 设备与宿主工具已就位，隔离和容量以 Agent 上报为准"
-			e = checkLinuxPrerequisites()
-		} else {
-			e = VerifyRuntime(ctx, filepath.Join(inst.ReleaseDir, "lima", "bin", "limactl"))
-		}
-		if e != nil {
-			detail = e.Error()
-		}
-		out.Checks = append(out.Checks, Check{"runtime", e == nil, detail})
-		free, e := diskAvailable(abs)
-		detail = "无法读取目标磁盘容量"
-		if e == nil {
-			detail = fmt.Sprintf("可用 %.2f GiB；最低保留 %d GiB", float64(free)/(1<<30), inst.Limits.MinFreeDiskGiB)
-		}
-		out.Checks = append(out.Checks, Check{"disk", e == nil && free >= int64(inst.Limits.MinFreeDiskGiB)<<30, detail})
 	}
 	return out, nil
 }
@@ -377,12 +376,47 @@ func systemctl(ctx context.Context, args ...string) bool {
 
 const linuxHelperPath = "/usr/local/libexec/sbx-host-helper"
 
-func checkLinuxPrerequisites() error {
-	if st, err := os.Stat("/dev/kvm"); err != nil || st.Mode()&os.ModeCharDevice == 0 {
-		return errors.New("Linux node requires /dev/kvm")
+// LocalChecks runs the same host checks before a node has been installed.
+func LocalChecks(ctx context.Context) []Check {
+	return hostChecks(ctx, ".", Installation{})
+}
+
+func hostChecks(ctx context.Context, dir string, inst Installation) []Check {
+	var checks []Check
+	if runtime.GOOS == "linux" {
+		st, err := os.Stat("/dev/kvm")
+		checks = append(checks, Check{"kvm", err == nil && st.Mode()&os.ModeCharDevice != 0, "/dev/kvm character device"})
+		st, err = os.Lstat(linuxHelperPath)
+		checks = append(checks, Check{"host_helper", err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0111 != 0, "Firecracker host helper"})
+		// These are hints only. The privileged helper can use different paths.
+		_, err = exec.LookPath("/usr/local/libexec/jailer")
+		checks = append(checks, Check{"jailer", err == nil, "Jailer at the default helper path"})
+		_, err = exec.LookPath("nft")
+		checks = append(checks, Check{"nftables", err == nil, "nft on PATH"})
+	} else {
+		lima := filepath.Join(inst.ReleaseDir, "lima", "bin", "limactl")
+		if inst.ReleaseDir == "" {
+			path, err := exec.LookPath("limactl")
+			if err != nil {
+				path = ""
+			}
+			lima = path
+		}
+		detail := "Lima, hardware virtualization and host isolation available"
+		err := VerifyRuntime(ctx, lima)
+		if err != nil {
+			detail = err.Error()
+		}
+		checks = append(checks, Check{"mac_vz", err == nil, detail})
 	}
-	if st, err := os.Lstat(linuxHelperPath); err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0111 == 0 {
-		return errors.New("administrator-installed Firecracker host helper required")
+	reserve := inst.Limits.MinFreeDiskGiB
+	if reserve <= 0 { // Pre-enrollment or legacy installation without limits.
+		reserve = protocol.DefaultNodeLimits().MinFreeDiskGiB
 	}
-	return nil
+	free, err := diskAvailable(dir)
+	detail := "Could not read free disk space"
+	if err == nil {
+		detail = fmt.Sprintf("%.2f GiB free, %d GiB reserve", float64(free)/(1<<30), reserve)
+	}
+	return append(checks, Check{"disk", err == nil && free>>30 >= int64(reserve), detail})
 }
