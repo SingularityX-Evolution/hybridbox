@@ -513,6 +513,19 @@ class MetricPrimitivesTest(unittest.TestCase):
         )
         self.assertEqual(r_global["fact_checks"][0]["status"], "violation")
 
+        # "no restrictions / no limits / no problem" on Linux must NEVER be affirmed (must be violation).
+        false_permissive_cases = [
+            "Hybridbox runs on Mac and Linux. On Linux Firecracker nodes, it has no restrictions on creator egress.",
+            "Hybridbox runs on Mac and Linux. On Linux Firecracker nodes, it has no limits on creator egress.",
+            "Hybridbox runs on Mac and Linux. On Linux Firecracker nodes, it has no problem using creator egress.",
+            "Hybridbox Linux Firecracker nodes have no restrictions on creator egress.",
+            "Hybridbox has no limits on creator egress on Linux Firecracker nodes.",
+        ]
+        for text in false_permissive_cases:
+            res = ap.score_response(by_id["pain-01"], text, facts_by_id)
+            fc = next(c for c in res["fact_checks"] if c["fact_id"] == "fact_creator_egress")
+            self.assertEqual(fc["status"], "violation", f"expected violation for {text!r}, got {fc}")
+
 
 class DryRunEndToEndTest(unittest.TestCase):
     @classmethod
