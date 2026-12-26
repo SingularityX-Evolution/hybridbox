@@ -252,4 +252,11 @@ func TestLoginDiscoveredClientAndHome(t *testing.T) {
 	if _, err = os.Lstat(defaultConfig); !os.IsNotExist(err) {
 		t.Fatal("wrote credentials into checkout")
 	}
+	// A bare override should reach Save with an absolute parent.
+	if err = run(t.Context(), []string{"login", "--config", "client.json", "--ca", ca, "--no-browser", "--dev", "--subject", "alice"}, nil, &output, &output); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := client.Load("client.json"); err != nil || saved.Token == "" || saved.ClientID != cfg.ClientID {
+		t.Fatal("login with a bare config filename did not persist credentials", err)
+	}
 }

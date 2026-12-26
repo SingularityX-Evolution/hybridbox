@@ -185,22 +185,34 @@ func installRelease(ctx context.Context, r release, dest string) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	if runtime.GOOS != "windows" {
-		return os.Rename(f.Name(), dest)
-	}
+	return replaceExecutable(dest, f.Name())
+}
+
+// A mapped Windows image may only become deletable after the previous
+// updater exits. Retry cleanup before moving the current executable.
+func replaceWindowsExecutable(dest, staged string, remove func(string) error) error {
 	old := dest + ".old"
-	if _, err = os.Lstat(old); !errors.Is(err, os.ErrNotExist) {
-		return errors.New("previous .old executable exists; inspect and remove it first")
-	}
-	if err = os.Rename(dest, old); err != nil {
+	if st, err := os.Lstat(old); err == nil {
+		if !st.Mode().IsRegular() {
+			return errors.New("refusing non-regular .old executable")
+		}
+		if err = remove(old); err != nil {
+			return fmt.Errorf("cannot remove previous .old executable: %w", err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err = os.Rename(f.Name(), dest); err != nil {
+	if err := os.Rename(dest, old); err != nil {
+		return err
+	}
+	if err := os.Rename(staged, dest); err != nil {
 		return errors.Join(err, os.Rename(old, dest))
 	}
-	_ = os.Remove(old)
+	// Best effort only. A running image is normally still locked here.
+	_ = remove(old)
 	return nil
 }
+
 func (a *app) update(ctx context.Context, args []string) error {
 	fs := a.flags("update")
 	check := fs.Bool("check", false, "show release without installing")

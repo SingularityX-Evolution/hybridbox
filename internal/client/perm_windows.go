@@ -231,14 +231,19 @@ func pinComponent(path string) (windows.Handle, windows.ByHandleFileInformation,
 	return h, info, nil
 }
 
-// pinPrivateDir walks dir from the volume root down. Each existing component
+func pinPrivateDir(dir string, create bool) (*pinnedDir, error) {
+	return pinDirectory(dir, create, true)
+}
+
+// pinDirectory walks dir from the volume root down. Each existing component
 // below the root is opened and verified with pinAccess and kept open before
 // the next one is touched; a reparse point is refused before anything is
 // created. Missing components are then created one level at a time (the last
 // with a protected private DACL), each opened and pinned before the next is
-// created. Finally the leaf's owner/DACL are proven private on its pinned
-// handle. Nothing is closed until the caller closes the returned chain.
-func pinPrivateDir(dir string, create bool) (pin *pinnedDir, err error) {
+// created. Only credentials require an existing leaf directory to have
+// a private DACL. Settings may live in a shared checkout, but the same
+// no-reparse checks and directory pinning apply to both.
+func pinDirectory(dir string, create, requirePrivate bool) (pin *pinnedDir, err error) {
 	abs, err := cleanAbs(dir)
 	if err != nil {
 		return nil, err
@@ -302,6 +307,9 @@ func pinPrivateDir(dir string, create bool) (pin *pinnedDir, err error) {
 			return pin, openErr
 		}
 		pin.chain, pin.handle, pin.info = append(pin.chain, h), h, info
+	}
+	if !requirePrivate {
+		return pin, nil
 	}
 	if pin.info, err = verifyHandle(pin.handle, true); err != nil {
 		// A pre-existing directory that other users can reach is refused rather
@@ -589,12 +597,56 @@ func (p *pinnedFile) writeAndSync(data []byte) error {
 	return p.file.Sync()
 }
 
-func writePrivateFile(path string, data []byte) (err error) {
+func writePrivateFile(path string, data []byte) error {
+	return writeAtomicFile(path, data, true)
+}
+
+// ReadSettingsFile permits existing workspace ACLs, never a reparse point.
+// Keep the parent pinned until the data has been read from the checked handle.
+func ReadSettingsFile(path string) ([]byte, error) {
+	abs, err := cleanAbs(path)
+	if err != nil {
+		return nil, err
+	}
+	pin, err := pinDirectory(filepath.Dir(abs), false, false)
+	if err != nil {
+		return nil, err
+	}
+	defer pin.close()
+	h, err := openNoFollow(abs, false, windows.FILE_GENERIC_READ)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(h), abs)
+	defer f.Close()
+	var info windows.ByHandleFileInformation
+	if err = windows.GetFileInformationByHandle(h, &info); err != nil {
+		return nil, err
+	}
+	if err = checkPrivateAttributes(info.FileAttributes); err != nil {
+		return nil, err
+	}
+	if kind, err := windows.GetFileType(h); err != nil || kind != windows.FILE_TYPE_DISK {
+		return nil, ErrNotPrivateFile
+	}
+	if err = verifyLocation(h, pin, filepath.Base(abs)); err != nil {
+		return nil, err
+	}
+	return io.ReadAll(f)
+}
+
+// WriteSettingsFile retains the protected file DACL without imposing a
+// credential directory DACL on an existing editor or project workspace.
+func WriteSettingsFile(path string, data []byte) error {
+	return writeAtomicFile(path, data, false)
+}
+
+func writeAtomicFile(path string, data []byte, credential bool) (err error) {
 	abs, err := cleanAbs(path)
 	if err != nil {
 		return err
 	}
-	pin, err := pinPrivateDir(filepath.Dir(abs), false)
+	pin, err := pinDirectory(filepath.Dir(abs), !credential, credential)
 	if err != nil {
 		return err
 	}
@@ -602,6 +654,27 @@ func writePrivateFile(path string, data []byte) (err error) {
 	// (deleted through its handle unless committed, then closed) before the
 	// directory chain is released from the leaf back to the root.
 	defer func() { err = errors.Join(err, pin.close()) }()
+	if !credential {
+		if st, e := os.Lstat(abs); e == nil {
+			if !st.Mode().IsRegular() {
+				return ErrNotPrivateFile
+			}
+			// Reparse points such as cloud placeholders can report a regular mode.
+			attr, e := windows.UTF16PtrFromString(abs)
+			if e != nil {
+				return e
+			}
+			attrs, e := windows.GetFileAttributes(attr)
+			if e != nil {
+				return e
+			}
+			if e = checkPrivateAttributes(attrs); e != nil {
+				return e
+			}
+		} else if !errors.Is(e, fs.ErrNotExist) {
+			return e
+		}
+	}
 	var suffix [12]byte
 	if _, err = rand.Read(suffix[:]); err != nil {
 		return err

@@ -52,6 +52,26 @@ func autoJSON(args []string) bool {
 	return false
 }
 
+// With flag.FlagSet, a non-boolean option owns the next token even if
+// that token looks like a global flag. The same spelling can be boolean
+// in one command and value-taking in another.
+func takesCommandValue(name string, rest []string) bool {
+	if !strings.HasPrefix(name, "-") || name == "-" {
+		return false
+	}
+	switch strings.TrimLeft(name, "-") {
+	case "h", "help", "all", "allow-trusted-lab", "check", "destroy-workdisk", "dev", "dry-run",
+		"force", "foreground", "no-browser", "no-wait", "pty", "stdin", "token-stdin",
+		"trusted-lab", "unlimited-vms", "wait", "writable", "y", "yes":
+		return false
+	case "version":
+		return len(rest) > 0 && rest[0] == "update"
+	case "project":
+		return !(len(rest) > 1 && rest[0] == "mcp" && rest[1] == "init")
+	}
+	return true
+}
+
 // Strip only recognized global flags. Preserve the guest argument vector verbatim.
 func (a *app) globals(args []string) ([]string, error) {
 	a.config = os.Getenv("HBX_CONFIG")
@@ -71,13 +91,13 @@ func (a *app) globals(args []string) ([]string, error) {
 			break
 		}
 		name, v, inline := strings.Cut(arg, "=")
-		// Control database exports own --output DIR. -o still selects the format.
-		if len(rest) > 1 && rest[0] == "control" && name == "--output" {
-			rest = append(rest, arg)
-			continue
+		if arg == "-ojson" || arg == "-otext" {
+			name, v, inline = "-o", arg[2:], true
 		}
-		switch name {
-		case "--json", "-json", "--quiet", "-q":
+		// Control database exports own --output DIR. -o still selects the format.
+		controlOutput := len(rest) > 1 && rest[0] == "control" && name == "--output"
+		switch {
+		case name == "--json" || name == "-json" || name == "--quiet" || name == "-q":
 			on := true
 			if inline {
 				var err error
@@ -93,7 +113,7 @@ func (a *app) globals(args []string) ([]string, error) {
 			} else {
 				a.quiet = on
 			}
-		case "--config", "-config", "--output", "-o":
+		case name == "--config" || name == "-config" || name == "-o" || name == "--output" && !controlOutput:
 			if !inline {
 				if i+1 == len(args) || args[i+1] == "--" {
 					problem = usageError("missing value for " + name)
@@ -115,11 +135,19 @@ func (a *app) globals(args []string) ([]string, error) {
 			a.json = v == "json"
 			format = true
 		default:
+			takesValue := !inline && takesCommandValue(name, rest)
 			rest = append(rest, arg)
+			if takesValue && i+1 < len(args) && args[i+1] != "--" {
+				i++
+				rest = append(rest, args[i])
+			}
 		}
 	}
 	if !format && autoJSON(rest) && !truth(os.Getenv("HBX_NO_AUTO_JSON")) && !isTerminal(a.out) {
 		a.json = true
+	}
+	if problem == nil && !a.implicitConfig && a.config != "" {
+		a.config, problem = absoluteConfigPath(a.config)
 	}
 	return rest, problem
 }

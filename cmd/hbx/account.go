@@ -36,6 +36,26 @@ func (a *app) readConfigPath() string {
 	return a.config
 }
 
+// Reject traversal and drive-relative paths before Abs can erase them.
+// Bare filenames and explicit ./ prefixes resolve to the current directory.
+func absoluteConfigPath(raw string) (string, error) {
+	if raw == "" {
+		return "", usageError("empty configuration path")
+	}
+	if len(raw) >= 2 && raw[1] == ':' && (len(raw) == 2 || raw[2] != '/' && raw[2] != '\\') {
+		return "", usageError("drive-relative configuration path")
+	}
+	for _, part := range strings.FieldsFunc(raw, func(c rune) bool { return c == '/' || c == '\\' }) {
+		if part == ".." {
+			return "", usageError("parent traversal in configuration path")
+		}
+	}
+	if runtime.GOOS == "windows" && strings.Contains(raw[len(filepath.VolumeName(raw)):], ":") {
+		return "", usageError("invalid Windows configuration path")
+	}
+	return filepath.Abs(raw)
+}
+
 // Check parents before creating files. Allow macOS's system root aliases.
 func checkPath(path string) error {
 	if path == "" {

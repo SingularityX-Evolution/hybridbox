@@ -322,3 +322,45 @@ func TestWindowsLocationRejectsFileOutsidePinnedDirectory(t *testing.T) {
 		t.Fatalf("path traversal accepted as a pinned file name: %v", err)
 	}
 }
+
+func TestWindowsSettingsAllowSharedDirectoryButKeepPrivateFile(t *testing.T) {
+	user, err := currentUserSID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared := t.TempDir()
+	setDACL(t, shared, "D:(A;OICI;FA;;;"+user+")(A;OICI;FR;;;WD)")
+	path := filepath.Join(shared, ".mcp.json")
+	if err = os.WriteFile(path, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = ReadSettingsFile(path); err != nil {
+		t.Fatal(err)
+	}
+	if err = WriteSettingsFile(path, []byte(`{"mcpServers":{}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = LstatPrivateFile(path); err != nil {
+		t.Fatal(err)
+	}
+	if err = EnsurePrivateDir(shared); !errors.Is(err, ErrNotPrivateFile) {
+		t.Fatal("changed directory policy", err)
+	}
+	if err = Save(filepath.Join(shared, "client.json"), Config{}); err == nil {
+		t.Fatal("credentials accepted shared directory")
+	}
+}
+func TestWindowsSettingsRejectJunctions(t *testing.T) {
+	target := t.TempDir()
+	link := filepath.Join(t.TempDir(), "junction")
+	makeJunction(t, link, target)
+	for _, p := range []string{link, filepath.Join(link, "nested", ".mcp.json")} {
+		if _, err := ReadSettingsFile(p); err == nil {
+			t.Fatal("read via junction")
+		}
+		if err := WriteSettingsFile(p, []byte("{}")); err == nil {
+			t.Fatal("wrote via junction")
+		}
+	}
+	assertEmptyDir(t, target)
+}

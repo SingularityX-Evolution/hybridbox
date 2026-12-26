@@ -56,13 +56,14 @@ func (a *app) get(ctx context.Context, args []string) error {
 			var dir egress.Directory
 			if c.Do(ctx, "GET", "/v1/egress/nodes", nil, &dir, "") == nil {
 				for _, n := range dir.Nodes {
-					if n.NodeID == p.EgressNodeID {
+					if n.NodeID == p.EgressNodeID && n.Status.State != "" {
 						state = n.Status.State
 					}
 				}
 			}
 		}
 	}
+	b.ListeningPorts = protocol.SanitizeListeningPorts(b.ListeningPorts, b.NetworkPolicy)
 	if a.json {
 		return a.print(struct {
 			protocol.Sandbox

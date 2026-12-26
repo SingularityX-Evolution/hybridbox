@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -52,13 +53,19 @@ func (a *app) mcpInit(args []string) error {
 			*path = filepath.Join(home, paths[0])
 		}
 	}
-	if err := checkPath(*path); err != nil {
+	targetPath, err := absoluteConfigPath(*path)
+	if err != nil {
+		return err
+	}
+	if err = checkPath(targetPath); err != nil {
 		return err
 	}
 	if a.config != "" {
-		targetPath, _ := filepath.Abs(*path)
-		configPath, _ := filepath.Abs(a.readConfigPath())
-		if targetPath == configPath {
+		configPath, err := absoluteConfigPath(a.readConfigPath())
+		if err != nil {
+			return err
+		}
+		if targetPath == configPath || runtime.GOOS == "windows" && strings.EqualFold(targetPath, configPath) {
 			return usageError("MCP settings must be separate from login credentials")
 		}
 	}
@@ -83,9 +90,9 @@ func (a *app) mcpInit(args []string) error {
 		}
 		argv = []string{"--config", cfg, "mcp"}
 	}
-	raw, err := os.ReadFile(*path)
+	raw, err := client.ReadSettingsFile(targetPath)
 	exists := err == nil
-	if err != nil && !os.IsNotExist(err) {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	entry := map[string]any{"command": *bin, "args": argv}
@@ -123,17 +130,14 @@ func (a *app) mcpInit(args []string) error {
 		return err
 	}
 	if !*dry {
-		if err = client.EnsurePrivateDir(filepath.Dir(*path)); err != nil {
+		if err = checkPath(targetPath); err != nil {
 			return err
 		}
-		if err = checkPath(*path); err != nil {
-			return err
-		}
-		latest, readErr := os.ReadFile(*path)
-		if exists && (readErr != nil || !bytes.Equal(raw, latest)) || !exists && !os.IsNotExist(readErr) {
+		latest, readErr := client.ReadSettingsFile(targetPath)
+		if exists && (readErr != nil || !bytes.Equal(raw, latest)) || !exists && !errors.Is(readErr, os.ErrNotExist) {
 			return errors.New("client settings changed during merge; retry")
 		}
-		if err = client.WritePrivateFile(*path, data); err != nil {
+		if err = client.WriteSettingsFile(targetPath, data); err != nil {
 			return err
 		}
 	}

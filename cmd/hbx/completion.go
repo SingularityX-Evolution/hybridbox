@@ -157,7 +157,16 @@ _hbx_complete() {
 compdef _hbx_complete hbx`,
 		"fish": `function __hbx_complete
     set -l words (commandline -opc)
-    hbx __complete words $words[2..-1] 2>/dev/null
+    set -l current (commandline -ct)
+    # Some Fish versions already omit the unfinished token from -opc.
+    if test -n "$current"; and test (count $words) -ge 2; and test "$words[-1]" = "$current"
+        set -e words[-1]
+    end
+    if test (count $words) -ge 2
+        hbx __complete words $words[2..] 2>/dev/null
+    else
+        hbx __complete words 2>/dev/null
+    end
 end
 complete -c hbx -f -a '(__hbx_complete)'`,
 		"powershell": `Register-ArgumentCompleter -Native -CommandName hbx -ScriptBlock {

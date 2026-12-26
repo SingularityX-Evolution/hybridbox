@@ -16,6 +16,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -336,6 +337,60 @@ func (s *Server) Close() error {
 	return s.closeErr
 }
 
+// IsGlobalUnicast also accepts documentation, transition, benchmarking
+// and shared networks. Keep the discovery filter aligned with egress policy.
+var specialIssuerRanges = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"), netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("192.31.196.0/24"), netip.MustParsePrefix("192.52.193.0/24"),
+	netip.MustParsePrefix("192.88.99.0/24"), netip.MustParsePrefix("192.175.48.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"), netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"), netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("168.63.129.16/32"),
+	netip.MustParsePrefix("2001::/23"), netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("2002::/16"), netip.MustParsePrefix("2620:4f:8000::/48"),
+	netip.MustParsePrefix("3fff::/20"),
+}
+
+func publicIssuerHost(host string) bool {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if ip.Zone() != "" || ip.IsPrivate() || !ip.IsGlobalUnicast() {
+			return false
+		}
+		// Only allocated IPv6 global unicast space, excluding NAT64 and mapped IPv4.
+		if ip.Is6() && !netip.MustParsePrefix("2000::/3").Contains(ip) {
+			return false
+		}
+		for _, prefix := range specialIssuerRanges {
+			if prefix.Contains(ip) {
+				return false
+			}
+		}
+		return true
+	}
+	if !strings.Contains(host, ".") || len(host) > 253 {
+		return false
+	}
+	for _, suffix := range []string{"localhost", "local", "localdomain", "internal", "home.arpa", "lan", "invalid", "metadata.azure.com", "metadata.tencentyun.com"} {
+		if host == suffix || strings.HasSuffix(host, "."+suffix) {
+			return false
+		}
+	}
+	// Do not treat non-canonical numeric IP spellings as public hostnames.
+	for _, label := range strings.Split(host, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, c := range label {
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+		}
+	}
+	tld := host[strings.LastIndexByte(host, '.')+1:]
+	return tld[0] >= 'a' && tld[0] <= 'z'
+}
+
 // Discovery never publishes OIDCConnectAddress, development endpoints or
 // private network addresses. Such deployments require explicit --issuer.
 func publicIssuer(raw string) string {
@@ -343,12 +398,7 @@ func publicIssuer(raw string) string {
 	if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Scheme != "https" {
 		return ""
 	}
-	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsPrivate() || ip.IsLoopback() || !ip.IsGlobalUnicast() {
-			return ""
-		}
-	} else if !strings.Contains(host, ".") || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") || strings.Contains(host, "%") {
+	if !publicIssuerHost(strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")) {
 		return ""
 	}
 	return raw

@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
@@ -246,8 +247,15 @@ func (a *app) login(ctx context.Context, args []string) error {
 const hostedControl = "https://app.hybridbox.singularity-x.ai"
 
 func safeLoginURL(raw string) bool {
+	// Check raw provider input before parsing. A platform URL handler may
+	// reinterpret separators and quotes when handing the URL to a browser.
+	if strings.ContainsAny(raw, "\"'<>`\\") || strings.IndexFunc(raw, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}) >= 0 {
+		return false
+	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" || strings.ContainsAny(raw, "\\\r\n") {
+	if err != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
 		return false
 	}
 	h := u.Hostname()

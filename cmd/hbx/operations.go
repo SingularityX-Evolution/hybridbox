@@ -130,7 +130,7 @@ func (a *app) create(ctx context.Context, args []string) error {
 		return e
 	}
 	defer c.Close()
-	n, e := placementNode(ctx, c, cfg.Project, *node, *runtime, *trusted)
+	n, e := placementNode(ctx, c, cfg.Project, *node, *runtime, env.Arch, *trusted)
 	if e != nil {
 		return e
 	}

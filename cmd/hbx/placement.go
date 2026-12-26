@@ -23,7 +23,29 @@ func runtimes(n protocol.Node, arch string, trusted bool) []string {
 	}
 	return names
 }
-func placementNode(ctx context.Context, c *client.Client, project, node, runtime string, trusted bool) (protocol.Node, error) {
+
+// Mirror the public portion of control's admission checks. Lease epoch and
+// capacity are still authoritative on the server at submission time.
+func placementReady(n protocol.Node, project string, now time.Time) bool {
+	if n.Revoked || n.Role == protocol.NodeRoleEgressOnly || n.ComputeQuota != nil && *n.ComputeQuota == 0 {
+		return false
+	}
+	if project != "" && n.Project != "" && project != n.Project {
+		return false
+	}
+	const freshness = 30 * time.Second
+	if now.Sub(n.LastSeen) > freshness || n.Status == nil || n.Status.Phase != "ready" {
+		return false
+	}
+	if n.OwnerKind == "project" && (n.Limits == nil || n.AccessVerifiedAt.IsZero() || n.Status.CheckedAt.IsZero()) {
+		return false
+	}
+	// Older personal nodes may not report a separate probe timestamp.
+	checked := n.Status.CheckedAt
+	return checked.IsZero() || (now.Sub(checked) <= freshness && !checked.After(now.Add(time.Second)))
+}
+
+func placementNode(ctx context.Context, c *client.Client, project, node, runtime, arch string, trusted bool) (protocol.Node, error) {
 	if node != "" {
 		return resolveNode(ctx, c, node)
 	}
@@ -33,11 +55,12 @@ func placementNode(ctx context.Context, c *client.Client, project, node, runtime
 	}
 	var selected protocol.Node
 	var choices []string
+	now := time.Now()
 	for _, n := range catalog.Nodes {
-		if n.Revoked || n.Role == protocol.NodeRoleEgressOnly || n.ComputeQuota != nil && *n.ComputeQuota == 0 || time.Since(n.LastSeen) > 30*time.Second || n.Status == nil || n.Status.Phase != "ready" || project != "" && n.Project != "" && project != n.Project {
+		if !placementReady(n, project, now) {
 			continue
 		}
-		names := runtimes(n, "", trusted)
+		names := runtimes(n, arch, trusted)
 		if len(names) == 0 || runtime != "" && !slices.Contains(names, runtime) {
 			continue
 		}
