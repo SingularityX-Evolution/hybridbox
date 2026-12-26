@@ -257,6 +257,8 @@ func (h Helper) dispatch(ctx context.Context, q Request) Response {
 	}
 	defer unlock()
 	var rec fcRecord
+	var reservation launchReservation
+	defer reservation.release()
 	if q.Action == "create" || q.Action == "start" || q.Action == "endpoint" {
 		if err := h.checkLocalStop(id, q.Action != "endpoint"); err != nil {
 			r.Error = err.Error()
@@ -270,7 +272,7 @@ func (h Helper) dispatch(ctx context.Context, q Request) Response {
 			e = h.validateBlank(q.Sandbox)
 		}
 		if e == nil {
-			rec, e = h.create(ctx, q.Sandbox)
+			rec, e = h.create(ctx, q.Sandbox, &reservation)
 		}
 	} else {
 		rec, e = h.read(id)
@@ -299,7 +301,7 @@ func (h Helper) dispatch(ctx context.Context, q Request) Response {
 		// Only the hash is consumed by the privileged host. HelperPath remains
 		// opaque metadata; the unprivileged adapter uploads its validated bytes.
 		if rec, e = h.prepareHelperUpdate(rec, q); e == nil {
-			r.State, e = h.start(ctx, rec)
+			r.State, e = h.start(ctx, rec, &reservation)
 		}
 		r.State.Ready = false
 		r.State.Reason = "guest helper must be installed and digest-verified by node"
@@ -373,7 +375,8 @@ func (h *Helper) resizeStopped(ctx context.Context, rec fcRecord, q Request) (pr
 		unlock, err = runtimeutil.Lock(h.Config.StateDir)
 		if err == nil {
 			defer unlock()
-			err = h.admit(sized)
+			rec.Sandbox.Resources = sized.Resources
+			err = h.admit(rec)
 		}
 	}
 	if err != nil {
@@ -382,7 +385,6 @@ func (h *Helper) resizeStopped(ctx context.Context, rec fcRecord, q Request) (pr
 	if err = ctx.Err(); err != nil {
 		return state, err
 	}
-	rec.Sandbox.Resources = sized.Resources
 	if err = h.save(rec); err != nil {
 		return state, fmt.Errorf("%w: %v", protocol.ErrResizeRejected, err)
 	}
@@ -442,7 +444,7 @@ func (h *Helper) approvedImage(path, hash string) error {
 	}
 	return runtimeutil.VerifyFile(path, hash)
 }
-func (h *Helper) create(ctx context.Context, s protocol.Sandbox) (fcRecord, error) {
+func (h *Helper) create(ctx context.Context, s protocol.Sandbox, reservation *launchReservation) (fcRecord, error) {
 	var r fcRecord
 	if e := s.Validate(); e != nil {
 		return r, e
@@ -505,10 +507,10 @@ func (h *Helper) create(ctx context.Context, s protocol.Sandbox) (fcRecord, erro
 	if count >= h.Config.MaxVMs {
 		return r, errors.New("VM budget reached")
 	}
-	if e := h.admit(s); e != nil {
+	r = fcRecord{CoW: h.mode, Blank: h.blank, Sandbox: s, Name: runtimeutil.ShortID("s", s.ID)}
+	if e := h.admit(r); e != nil {
 		return r, e
 	}
-	r = fcRecord{CoW: h.mode, Blank: h.blank, Sandbox: s, Name: runtimeutil.ShortID("s", s.ID)}
 	_, guest, _ := networkNames(r.Name)
 	r.Endpoint = protocol.GuestEndpoint{Address: net.JoinHostPort(guest, "2222"), User: "sbx", PrivateKeyPath: filepath.Join(h.dir(s.ID), "user_key"), KnownHostsPath: filepath.Join(h.dir(s.ID), "known_hosts")}
 	// A failed record write must not leave an empty directory that breaks
@@ -524,7 +526,15 @@ func (h *Helper) create(ctx context.Context, s protocol.Sandbox) (fcRecord, erro
 	if err = runtimeutil.AtomicJSON(filepath.Join(stage, "record.json"), r); err != nil {
 		return r, err
 	}
-	return r, os.Rename(stage, h.dir(s.ID))
+	if err = os.Rename(stage, h.dir(s.ID)); err != nil {
+		return r, err
+	}
+	// Inventory readers must see both the record and the reservation, or
+	// neither. Roll publication back under the same lock on a flock failure.
+	if err = reservation.acquire(h.dir(s.ID)); err != nil {
+		return r, errors.Join(err, os.Rename(h.dir(s.ID), stage))
+	}
+	return r, nil
 }
 func (h *Helper) ensureKeys(ctx context.Context, r fcRecord) error {
 	if r.Origin != "" {
@@ -819,7 +829,7 @@ func (h *Helper) prepareDisks(ctx context.Context, r fcRecord) error {
 	}
 	return nil
 }
-func (h *Helper) start(ctx context.Context, r fcRecord) (state protocol.RuntimeState, err error) {
+func (h *Helper) start(ctx context.Context, r fcRecord, reservation *launchReservation) (state protocol.RuntimeState, err error) {
 	ctx, cancel := h.watchPanic(ctx, r.Sandbox.ID)
 	defer cancel()
 	if r.Deleted {
@@ -864,6 +874,11 @@ func (h *Helper) start(ctx context.Context, r fcRecord) (state protocol.RuntimeS
 	if e = h.validateNetwork(r.Sandbox.NetworkPolicy); e != nil {
 		return state, e
 	}
+	if reservation.dir == nil {
+		if e = h.reserveLaunch(r, reservation); e != nil {
+			return state, e
+		}
+	}
 	if e = h.ensureKeys(ctx, r); e != nil {
 		return state, e
 	}
@@ -883,15 +898,9 @@ func (h *Helper) start(ctx context.Context, r fcRecord) (state protocol.RuntimeS
 			return state, err
 		}
 	}
-	reservation, e := h.allocateDisks(ctx, r)
-	if e != nil {
+	if e = h.allocateDisks(ctx, r); e != nil {
 		return state, e
 	}
-	defer func() {
-		if reservation != nil {
-			reservation.Close()
-		}
-	}()
 	if e = h.setupNetwork(ctx, r); e != nil {
 		return state, e
 	}
@@ -951,8 +960,7 @@ func (h *Helper) start(ctx context.Context, r fcRecord) (state protocol.RuntimeS
 		return state, e
 	}
 	// From this point capacity can verify the live VMM in its cgroup.
-	reservation.Close()
-	reservation = nil
+	reservation.release()
 	for _, c := range h.bootCalls(r) {
 		if e = API(ctx, socket, "PUT", c.path, c.body, nil); e != nil {
 			return state, e
@@ -1240,10 +1248,10 @@ func processHasID(cmd []byte, id string) bool {
 // x86 Firecracker exits on i8042 reset (reboot=k), not ACPI S5.
 // ARM guests use PSCI SYSTEM_OFF. Both paths run the systemd shutdown units.
 func shutdownCommand(arch string) string {
-	if arch == "amd64" {
-		return "sync && sudo systemctl reboot --no-block"
+	if effectiveArch(arch) == "arm64" {
+		return "sync && sudo systemctl poweroff --no-block"
 	}
-	return "sync && sudo systemctl poweroff --no-block"
+	return "sync && sudo systemctl reboot --no-block"
 }
 
 func (h *Helper) stop(ctx context.Context, r fcRecord, force bool) (protocol.RuntimeState, error) {

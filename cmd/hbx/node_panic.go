@@ -18,6 +18,7 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/firecracker"
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/macvz"
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
+	"golang.org/x/sys/unix"
 )
 
 type emergencyRuntime interface {
@@ -149,55 +150,19 @@ func (n emergencyNode) run(ctx context.Context, id string, destroy bool, out *em
 	if err := runtimeutil.InitRoot(n.root, n.kind); err != nil {
 		return err
 	}
-	if drain {
-		out.Marker = filepath.Join(n.root, ".drain")
-		if err := runtimeutil.AtomicWrite(out.Marker, []byte("drain\n"), 0600); err != nil {
-			return err
-		}
-		out.Drained = true
-		if err := runtimeutil.SyncDir(n.root); err != nil {
-			return err
-		}
+	targets, err := n.publishTargets(ctx, id, drain, out)
+	if err != nil {
+		return err
 	}
-	instances := filepath.Join(n.root, "instances")
-	info, err := os.Lstat(instances)
-	if errors.Is(err, os.ErrNotExist) && id == "" {
-		return nil
-	}
-	if err != nil || !info.IsDir() {
-		return errors.New("missing or unsafe instances directory")
-	}
-	ids := []string{id}
-	if id == "" {
-		entries, err := os.ReadDir(instances)
-		if err != nil {
-			return err
-		}
-		ids = nil
-		for _, entry := range entries {
-			ids = append(ids, entry.Name())
-		}
-	}
-	// Publish all stop requests before waiting for a potentially slow
-	// launch. The runtime checks these markers even when the agent is offline.
-	var targets []string
-	markerErrors := make(map[string]error)
-	for _, target := range ids {
-		dir := filepath.Join(instances, target)
-		if err := validateTarget(dir, target); err != nil {
-			out.Failed = append(out.Failed, emergencyResult{ID: target, Error: err.Error()})
-			continue
-		}
-		if !drain {
-			// Disk pressure must not prevent an emergency kill.
-			markerErrors[target] = runtimeutil.AtomicWrite(filepath.Join(dir, "panic-stop"), []byte("panic-stop\n"), 0600)
-		}
-		targets = append(targets, target)
-	}
+	n.actOnTargets(ctx, targets, drain, destroy, out)
+	return nil
+}
+
+func (n emergencyNode) actOnTargets(ctx context.Context, targets []emergencyTarget, drain, destroy bool, out *emergencyReceipt) {
 	for _, target := range targets {
-		result := emergencyResult{ID: target}
-		state, err := n.act(ctx, target, drain, destroy && markerErrors[target] == nil)
-		err = errors.Join(err, markerErrors[target])
+		result := emergencyResult{ID: target.id}
+		state, err := n.act(ctx, target.id, drain, destroy && target.markerErr == nil)
+		err = errors.Join(err, target.markerErr)
 		result.State = state
 		switch {
 		case err != nil:
@@ -211,17 +176,129 @@ func (n emergencyNode) run(ctx context.Context, id string, destroy bool, out *em
 			out.Success = append(out.Success, result)
 		}
 	}
-	return nil
+}
+
+type emergencyTarget struct {
+	id        string
+	markerErr error
+}
+
+// Serialize the snapshot and all markers with claim, discard and sweep.
+// Release the catalog lock before waiting on any individual sandbox.
+func (n emergencyNode) publishTargets(ctx context.Context, id string, drain bool, out *emergencyReceipt) ([]emergencyTarget, error) {
+	h, linux := n.emergencyRuntime.(*firecracker.Helper)
+	if linux {
+		wait, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		unlock, err := h.LockCatalog(wait)
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
+	}
+	if drain {
+		out.Marker = filepath.Join(n.root, ".drain")
+		if err := runtimeutil.AtomicWrite(out.Marker, []byte("drain\n"), 0600); err != nil {
+			return nil, err
+		}
+		out.Drained = true
+		if err := runtimeutil.SyncDir(n.root); err != nil {
+			return nil, err
+		}
+	}
+	instances := filepath.Join(n.root, "instances")
+	info, err := os.Lstat(instances)
+	if errors.Is(err, os.ErrNotExist) && (id == "" || linux) {
+		if id != "" {
+			out.Skipped = append(out.Skipped, emergencyResult{ID: id, State: "absent"})
+		}
+		return nil, nil
+	}
+	if err != nil || !info.IsDir() {
+		return nil, errors.New("missing or unsafe instances directory")
+	}
+	ids := []string{id}
+	if id == "" {
+		entries, err := os.ReadDir(instances)
+		if err != nil {
+			return nil, err
+		}
+		ids = nil
+		for _, entry := range entries {
+			ids = append(ids, entry.Name())
+		}
+	}
+	// Publish all stop requests before waiting for a potentially slow
+	// launch. The runtime checks these markers even when the agent is offline.
+	var targets []emergencyTarget
+	for _, target := range ids {
+		dir := filepath.Join(instances, target)
+		if err := validateTarget(dir, target); err != nil {
+			if linux && errors.Is(err, os.ErrNotExist) {
+				out.Skipped = append(out.Skipped, emergencyResult{ID: target, State: "absent"})
+			} else {
+				out.Failed = append(out.Failed, emergencyResult{ID: target, Error: err.Error()})
+			}
+			continue
+		}
+		item := emergencyTarget{id: target}
+		if !drain {
+			// A failed marker must not suppress the kill, but prevents destruction.
+			item.markerErr = writePanicMarker(dir)
+			if linux && errors.Is(item.markerErr, os.ErrNotExist) {
+				out.Skipped = append(out.Skipped, emergencyResult{ID: target, State: "absent"})
+				continue
+			}
+		}
+		targets = append(targets, item)
+	}
+	return targets, nil
+}
+
+// Pin the existing directory, never create it. AtomicWrite would mkdir a
+// retired instance, leaving a marker-only directory in the runtime catalog.
+func writePanicMarker(dir string) error {
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err = unix.Fstatat(fd, "record.json", &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return errors.New("unsafe instance record")
+	}
+	name := "." + protocol.NewID("panic")
+	tmp, err := unix.Openat(fd, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
+	if err != nil {
+		return err
+	}
+	defer unix.Unlinkat(fd, name, 0)
+	f := os.NewFile(uintptr(tmp), name)
+	_, err = f.WriteString("panic-stop\n")
+	if err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	return unix.Renameat(fd, name, fd, "panic-stop")
 }
 
 func validateTarget(dir, id string) error {
 	if !protocol.ValidID(id) {
 		return errors.New("invalid instance directory name")
 	}
-	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+	if info, err := os.Lstat(dir); err != nil {
+		return fmt.Errorf("instance directory: %w", err)
+	} else if !info.IsDir() {
 		return errors.New("missing or unsafe instance directory")
 	}
-	if info, err := os.Lstat(filepath.Join(dir, "record.json")); err != nil || !info.Mode().IsRegular() {
+	if info, err := os.Lstat(filepath.Join(dir, "record.json")); err != nil {
+		return fmt.Errorf("instance record: %w", err)
+	} else if !info.Mode().IsRegular() {
 		return errors.New("missing or unsafe instance record")
 	}
 	return nil
@@ -241,7 +318,9 @@ func (n emergencyNode) act(ctx context.Context, id string, drain, destroy bool) 
 			return "", err
 		}
 		defer unlock()
-		if err := validateTarget(filepath.Join(n.root, "instances", id), id); err != nil {
+		if err := validateTarget(filepath.Join(n.root, "instances", id), id); errors.Is(err, os.ErrNotExist) {
+			return "absent", nil
+		} else if err != nil {
 			return "", err
 		}
 		return h.PanicStopLocked(ctx, id, destroy)

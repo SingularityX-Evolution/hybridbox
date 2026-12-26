@@ -371,7 +371,9 @@ func TestFailedReentryCleansVMMAndNetwork(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			state, err := j.start(ctx, j.r)
+			var reservation launchReservation
+			defer reservation.release()
+			state, err := j.start(ctx, j.r, &reservation)
 			if err == nil || state.Ready || state.State != "stopped" || !slices.Equal(j.killed, []string{"41"}) {
 				t.Fatal(state, err, j.killed)
 			}

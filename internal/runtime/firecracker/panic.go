@@ -164,6 +164,9 @@ func (h *Helper) killJail(ctx context.Context, r fcRecord) (bool, error) {
 // not-yet-started VMMs must appear in the owner's live inventory.
 func (h *Helper) LocalState(_ context.Context, id string) (string, error) {
 	r, err := h.read(id)
+	if errors.Is(err, os.ErrNotExist) {
+		return "absent", nil
+	}
 	if err != nil {
 		return "", err
 	}
@@ -183,6 +186,9 @@ func (h *Helper) LocalState(_ context.Context, id string) (string, error) {
 // PanicStopLocked requires the exclusive lock returned by LockSandbox.
 func (h *Helper) PanicStopLocked(ctx context.Context, id string, destroy bool) (string, error) {
 	r, err := h.read(id)
+	if errors.Is(err, os.ErrNotExist) {
+		return "absent", nil
+	}
 	if err != nil {
 		return "", err
 	}

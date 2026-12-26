@@ -69,7 +69,8 @@ func TestStoppedResizeChecksDisksAndPreservesRestartInvariant(t *testing.T) {
 	}
 }
 
-func TestWorkspaceSingleWriterRejectsAnotherSandboxWithoutMutation(t *testing.T) {
+func approvedSandbox(t *testing.T) protocol.Sandbox {
+	t.Helper()
 	// create checks root-owned image inputs before checking disk assignments.
 	// A system executable is only a read-only ownership/checksum fixture here;
 	// no boot, image conversion, root command, or KVM operation is performed.
@@ -84,15 +85,22 @@ func TestWorkspaceSingleWriterRejectsAnotherSandboxWithoutMutation(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
+	s := upgradeFixture(t)
+	s.Environment.Arch = runtime.GOARCH
+	s.Environment.Image, s.Environment.Kernel = image, image
+	s.Environment.ImageSHA256, s.Environment.KernelSHA256 = ImageDigest(imageBytes), ImageDigest(imageBytes)
+	return s
+}
+
+func TestWorkspaceSingleWriterRejectsAnotherSandboxWithoutMutation(t *testing.T) {
+	owner := approvedSandbox(t)
 	for _, kind := range []string{"assigned", "deleted-other-owner", "deleted-other-project"} {
 		t.Run(kind, func(t *testing.T) {
 			commands := &runner{}
-			h := Helper{Config: HostConfig{StateDir: filepath.Join(t.TempDir(), "state"), ImageDir: filepath.Dir(image), MaxVMs: 2}, Run: commands}
-			owner := upgradeFixture(t)
-			owner.Environment.Arch = runtime.GOARCH
-			owner.Environment.Image, owner.Environment.Kernel = image, image
-			owner.Environment.ImageSHA256, owner.Environment.KernelSHA256 = ImageDigest(imageBytes), ImageDigest(imageBytes)
-			record, err := h.create(context.Background(), owner)
+			h := Helper{Config: HostConfig{StateDir: filepath.Join(t.TempDir(), "state"), ImageDir: filepath.Dir(owner.Environment.Image), MaxVMs: 2}, Run: commands}
+			var reservation launchReservation
+			defer reservation.release()
+			record, err := h.create(context.Background(), owner, &reservation)
 			if err != nil {
 				t.Fatal("initial owned sandbox record", err)
 			}
@@ -127,7 +135,7 @@ func TestWorkspaceSingleWriterRejectsAnotherSandboxWithoutMutation(t *testing.T)
 			if kind == "deleted-other-project" {
 				other.Project = "another-project"
 			}
-			if _, err = h.create(context.Background(), other); err == nil || !strings.Contains(err.Error(), "workspace already assigned") {
+			if _, err = h.create(context.Background(), other, &launchReservation{}); err == nil || !strings.Contains(err.Error(), "workspace already assigned") {
 				t.Fatalf("same work disk was not rejected by ownership guard: %v", err)
 			}
 			if _, err = os.Stat(h.dir(other.ID)); !errors.Is(err, os.ErrNotExist) {

@@ -25,6 +25,12 @@ func (h *Helper) LockSandbox(ctx context.Context, id string) (func(), error) {
 	return h.lockFile(ctx, ".sandbox-"+id)
 }
 
+// LockCatalog bounds the emergency CLI's wait for the same inventory lock
+// used by runtimeutil.Lock. Callers must release it before LockSandbox.
+func (h *Helper) LockCatalog(ctx context.Context) (func(), error) {
+	return h.lockFile(ctx, ".lock")
+}
+
 // Keep lock files outside instances (claim and discard rename/remove those
 // directories). Recheck the inode after flock: a previous owner can unlink
 // it between open and flock. Crashes leave an unlocked file, safe to reuse.
@@ -94,27 +100,44 @@ func (h *Helper) lockSandboxes(ctx context.Context, ids ...string) (func(), erro
 	return release, nil
 }
 
-// Reserve CPU, memory and a VM slot between admission and a verifiable PID.
-// The directory flock is only a liveness token. Both sides take it nonblocking
-// under the catalog lock. A killed helper cannot leave a stale reservation.
-func (h *Helper) reserveLaunch(s protocol.Sandbox) (*os.File, error) {
-	unlock, err := runtimeutil.Lock(h.Config.StateDir)
+// The directory flock reserves the launch across publication, key generation
+// and disk allocation. Neither acquisition nor observation waits for the other.
+// A killed helper cannot leave a stale reservation.
+type launchReservation struct {
+	dir *os.File
+}
+
+// Caller holds the catalog lock and has already passed admission.
+func (l *launchReservation) acquire(path string) error {
+	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
-	}
-	defer unlock()
-	if err = h.admit(s); err != nil {
-		return nil, err
-	}
-	f, err := os.Open(h.dir(s.ID))
-	if err != nil {
-		return nil, err
+		return err
 	}
 	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()
-		return nil, err
+		return err
 	}
-	return f, nil
+	l.dir = f
+	return nil
+}
+
+func (l *launchReservation) release() {
+	if l.dir != nil {
+		l.dir.Close()
+		l.dir = nil
+	}
+}
+
+func (h *Helper) reserveLaunch(r fcRecord, l *launchReservation) error {
+	unlock, err := runtimeutil.Lock(h.Config.StateDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err = h.admit(r); err != nil {
+		return err
+	}
+	return l.acquire(h.dir(r.Sandbox.ID))
 }
 
 func (h *Helper) launchReserved(id string) (bool, error) {
@@ -132,19 +155,23 @@ func (h *Helper) launchReserved(id string) (bool, error) {
 
 // Only disk writers serialize their free-space checks, preallocation and
 // shared reflink template construction. Release before networking or boot.
-func (h *Helper) allocateDisks(ctx context.Context, r fcRecord) (*os.File, error) {
+func (h *Helper) allocateDisks(ctx context.Context, r fcRecord) error {
 	unlock, err := h.lockFile(ctx, ".disk-allocator")
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer unlock()
-	reservation, err := h.reserveLaunch(r.Sandbox)
+
+	// Disk space can change while queued. Recheck without charging this
+	// launch twice. Release the catalog lock before the first disk write.
+	release, err := runtimeutil.Lock(h.Config.StateDir)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if err = h.prepareDisks(ctx, r); err != nil {
-		reservation.Close()
-		return nil, err
+	err = h.admit(r)
+	release()
+	if err != nil {
+		return err
 	}
-	return reservation, nil
+	return h.prepareDisks(ctx, r)
 }

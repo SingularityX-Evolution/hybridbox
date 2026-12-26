@@ -257,7 +257,147 @@ func TestEmergencyFirecrackerWaitsOnlyForItsSandbox(t *testing.T) {
 	ctx, cancel = context.WithTimeout(t.Context(), 400*time.Millisecond)
 	defer cancel()
 	// Validation of a missing target is immediate even with both locks held.
-	if _, err = n.act(ctx, "two", false, false); err == nil || !strings.Contains(err.Error(), "instance directory") {
+	if state, err := n.act(ctx, "two", false, false); err != nil || state != "absent" {
+		t.Fatal(state, err)
+	}
+}
+
+func TestPanicMarkerNeverRecreatesRetiredTarget(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "warm-one")
+	record := filepath.Join(dir, "record.json")
+	if err := runtimeutil.AtomicJSON(record, struct{}{}); err != nil {
 		t.Fatal(err)
+	}
+	if err := validateTarget(dir, "warm-one"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePanicMarker(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("retired instance resurrected", err)
+	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePanicMarker(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/dev/null", record); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePanicMarker(dir); err == nil {
+		t.Fatal("accepted symlink record")
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "panic-stop")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+}
+
+func TestEmergencyFirecrackerCatalogHandoff(t *testing.T) {
+	root := t.TempDir()
+	h := &firecracker.Helper{Config: firecracker.HostConfig{StateDir: root}}
+	n := emergencyNode{root, "hybridbox/firecracker/v1", h}
+	if err := runtimeutil.InitRoot(root, n.kind); err != nil {
+		t.Fatal(err)
+	}
+	// Deleted fixtures exercise actual ownership checks without signaling a VMM.
+	publish := func(id, origin string) string {
+		t.Helper()
+		dir := filepath.Join(root, "instances", id)
+		name := runtimeutil.ShortID("s", id)
+		if origin != "" {
+			name = runtimeutil.ShortID("s", origin)
+		}
+		if err := runtimeutil.AtomicJSON(filepath.Join(dir, "record.json"), map[string]any{
+			"Sandbox": protocol.Sandbox{ID: id}, "Name": name, "Deleted": true, "Origin": origin,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	old := publish("warm-one", "")
+	unlock, err := runtimeutil.Lock(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// While claim holds .lock, neither --all nor drain can publish a stale snapshot.
+	for _, command := range []string{"panic-stop", "drain"} {
+		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Millisecond)
+		out := emergencyReceipt{Command: command}
+		err = n.run(ctx, "", false, &out)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) || out.Drained {
+			t.Fatal(out, err)
+		}
+		if _, err := os.Lstat(filepath.Join(old, "panic-stop")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+	tenant := publish("tenant", "warm-one")
+	if err := os.RemoveAll(old); err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+
+	// A discard holding the first ID must not block other markers or the catalog.
+	first := publish("a-blank", "")
+	release, err := h.LockSandbox(t.Context(), "a-blank")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	out := emergencyReceipt{Command: "panic-stop"}
+	go func() { done <- n.run(ctx, "", false, &out) }()
+	for _, dir := range []string{first, tenant} {
+		for {
+			data, err := os.ReadFile(filepath.Join(dir, "panic-stop"))
+			if err == nil && string(data) == "panic-stop\n" {
+				break
+			}
+			select {
+			case err := <-done:
+				t.Fatal("returned before both markers", err)
+			case <-ctx.Done():
+				t.Fatal("marker not published", dir, err)
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+	}
+	unlock, err = h.LockCatalog(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(first); err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	release()
+	if err := <-done; err != nil || len(out.Failed) != 0 || len(out.Skipped) != 2 || out.Skipped[0] != (emergencyResult{ID: "a-blank", State: "absent"}) || out.Skipped[1].ID != "tenant" {
+		t.Fatal(out, err)
+	}
+	for _, dir := range []string{first, old} {
+		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("resurrected", dir, err)
+		}
+	}
+
+	// Retire the last record after drain releases the snapshot but before LocalState.
+	out = emergencyReceipt{Command: "drain"}
+	targets, err := n.publishTargets(ctx, "", true, &out)
+	if err != nil || !out.Drained || len(targets) != 1 {
+		t.Fatal(out, err)
+	}
+	if err := os.RemoveAll(tenant); err != nil {
+		t.Fatal(err)
+	}
+	n.actOnTargets(ctx, targets, true, false, &out)
+	if len(out.Failed) != 0 || len(out.Skipped) != 1 || out.Skipped[0] != (emergencyResult{ID: "tenant", State: "absent"}) {
+		t.Fatal(out)
 	}
 }

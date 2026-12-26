@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -16,14 +17,21 @@ import (
 )
 
 func TestGuestShutdownByArchitecture(t *testing.T) {
-	for _, arch := range []string{"amd64", "arm64"} {
-		t.Run(arch, func(t *testing.T) {
+	for _, tc := range []struct{ name, arch, expected string }{
+		{"amd64", "amd64", "amd64"},
+		{"arm64", "arm64", "arm64"},
+		{"mixed-amd64", " AmD64 ", "amd64"},
+		{"mixed-arm64", " ARM64 ", "arm64"},
+		{"missing", "", runtime.GOARCH},
+		{"whitespace", "   ", runtime.GOARCH},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			j := newJailFixture(t, "41")
-			j.r.Sandbox.Environment.Arch = arch
+			j.r.Sandbox.Environment.Arch = tc.arch
 			j.r.Endpoint.Address = "127.0.0.1:2222"
 			args := j.bootCalls(j.r)[1].body["boot_args"].(string)
 			want := "sync && sudo systemctl reboot --no-block"
-			if arch == "arm64" {
+			if tc.expected == "arm64" {
 				want = "sync && sudo systemctl poweroff --no-block"
 				if !strings.Contains(args, "console=ttyAMA0") || strings.Contains(args, "reboot=k") || strings.Contains(args, "pci=off") {
 					t.Fatal(args)
@@ -195,21 +203,22 @@ func TestSlowGuestDoesNotBlockOtherSandboxes(t *testing.T) {
 func TestLaunchReservationFencesConcurrentAdmission(t *testing.T) {
 	j := newJailFixture(t, "")
 	j.Config.MaxVMs = 1
-	lease, err := j.reserveLaunch(j.r.Sandbox)
+	var lease launchReservation
+	err := j.reserveLaunch(j.r, &lease)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lease.Close()
+	defer lease.release()
 	c, err := j.capacity("")
 	if err != nil || c.ReservedVMs != 1 || c.RunningVMs != 0 || c.ReservedVCPU != j.r.Sandbox.Resources.VCPU || c.ReservedMemoryMiB != j.r.Sandbox.Resources.MemoryMiB {
 		t.Fatal(c, err)
 	}
-	other := j.r.Sandbox
-	other.ID = "other"
-	if _, err = j.reserveLaunch(other); err == nil || !strings.Contains(err.Error(), "budget reached") {
+	other := j.r
+	other.Sandbox.ID = "other"
+	if err = j.reserveLaunch(other, &launchReservation{}); err == nil || !strings.Contains(err.Error(), "budget reached") {
 		t.Fatal(err)
 	}
-	lease.Close()
+	lease.release()
 	if c, err = j.capacity(""); err != nil || c.ReservedVMs != 0 {
 		t.Fatal(c, err)
 	}
@@ -289,10 +298,12 @@ func TestCapacityDuringDiskPreparation(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		reservation, err := j.allocateDisks(ctx, j.r)
-		if reservation != nil {
-			reservation.Close()
+		var reservation launchReservation
+		err := j.reserveLaunch(j.r, &reservation)
+		if err == nil {
+			err = j.allocateDisks(ctx, j.r)
 		}
+		reservation.release()
 		done <- err
 	}()
 	select {
@@ -306,7 +317,7 @@ func TestCapacityDuringDiskPreparation(t *testing.T) {
 	go func() { fast <- j.dispatch(ctx, Request{Action: "capacity"}) }()
 	select {
 	case result := <-fast:
-		if result.Error != "" || result.Capacity.ReservedVMs != 1 {
+		if result.Error != "" || result.Capacity.ReservedVMs != 1 || result.Capacity.ReservedDiskBytes != runtimeutil.GiB {
 			t.Fatal(result)
 		}
 	case <-time.After(400 * time.Millisecond):

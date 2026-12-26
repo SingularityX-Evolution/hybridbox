@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -117,9 +118,18 @@ type bootCall struct {
 	body map[string]any
 }
 
+// Older records can omit the architecture. Firecracker runs native guests.
+func effectiveArch(arch string) string {
+	arch = strings.ToLower(strings.TrimSpace(arch))
+	if arch == "" {
+		return runtime.GOARCH
+	}
+	return arch
+}
+
 func (h *Helper) bootCalls(r fcRecord) []bootCall {
 	console := "console=ttyS0 reboot=k panic=1 pci=off"
-	if r.Sandbox.Environment.Arch == "arm64" {
+	if effectiveArch(r.Sandbox.Environment.Arch) == "arm64" {
 		console = "console=ttyAMA0 panic=1"
 	}
 	args := console + " root=/dev/vda rw ip=172.30.0.2::172.30.0.1:255.255.255.252:sbx:eth0:off"
