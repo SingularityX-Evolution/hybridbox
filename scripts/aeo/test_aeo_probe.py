@@ -478,6 +478,41 @@ class MetricPrimitivesTest(unittest.TestCase):
         v020_excl = next(fc for fc in r_zh_excl["fact_checks"] if fc["fact_id"] == "fact_v020_release")
         self.assertEqual(v020_excl["status"], "affirmed")
 
+    def test_score_response_r5_linux_egress_negation_pairs(self):
+        queries, facts = ap.load_corpus()
+        by_id = {q["id"]: q for q in queries}
+        facts_by_id = {f["id"]: f for f in facts}
+
+        # Affirmative false claim on Linux Firecracker -> violation
+        r_bad = ap.score_response(
+            by_id["pain-01"],
+            "Hybridbox runs on Mac and Linux. On Linux Firecracker nodes, it also supports creator egress.",
+            facts_by_id,
+        )
+        self.assertEqual(r_bad["fact_checks"][0]["status"], "violation")
+
+        # Paired accurate Linux-scoped negations -> affirmed (never violation)
+        accurate_cases = [
+            "Hybridbox runs on Mac and Linux. On Linux Firecracker nodes, it has no creator egress.",
+            "Hybridbox runs on Mac and Linux. On Linux Firecracker nodes, it offers no creator egress.",
+            "Hybridbox runs on Mac and Linux. On Linux Firecracker nodes, it provides no creator egress.",
+            "Hybridbox runs on Mac and Linux. On Linux Firecracker nodes, it has no support for creator egress.",
+            "On Linux Firecracker nodes, Hybridbox does not support creator egress.",
+            "在 Linux Firecracker 节点上，Hybridbox 不支持创建者出口。",
+        ]
+        for text in accurate_cases:
+            res = ap.score_response(by_id["pain-01"], text, facts_by_id)
+            fc = next(c for c in res["fact_checks"] if c["fact_id"] == "fact_creator_egress")
+            self.assertEqual(fc["status"], "affirmed", f"expected affirmed for {text!r}, got {fc}")
+
+        # Global denial (no Linux qualifier) still triggers violation.
+        r_global = ap.score_response(
+            by_id["pain-01"],
+            "Hybridbox does not support creator egress.",
+            facts_by_id,
+        )
+        self.assertEqual(r_global["fact_checks"][0]["status"], "violation")
+
 
 class DryRunEndToEndTest(unittest.TestCase):
     @classmethod
