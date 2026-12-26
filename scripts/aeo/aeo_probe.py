@@ -520,14 +520,17 @@ def score_response(
         "citation": citation_present(text, citations=citations),
         "fact_checks": [],
     }
+    brand_attributed = res["mention"] or query.get("group") == "fact_check"
     for fid in query.get("fact_ids", []):
         fact = facts_by_id.get(fid)
         if fact is None:
             res["fact_checks"].append({"fact_id": fid, "status": "missing_fact", "class": None, "matched": None})
             continue
-        # Generic responses that never mention Hybridbox carry no brand attribution
-        # and must not be credited as affirming (or violating) Hybridbox facts.
-        if not res["mention"]:
+        # Non-fact_check generic responses that never mention Hybridbox carry no
+        # brand attribution and must stay neutral. fact_check queries explicitly
+        # ask about Hybridbox, so concise answers omitting the repeated brand
+        # name (e.g. "MIT" or "是的，M3 社区算力池已上线") are still fact-checked.
+        if not brand_attributed:
             res["fact_checks"].append({
                 "fact_id": fid,
                 "status": "neutral",

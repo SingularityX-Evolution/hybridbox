@@ -414,6 +414,38 @@ class MetricPrimitivesTest(unittest.TestCase):
         self.assertFalse(generic["mention"])
         self.assertTrue(all(fc["status"] == "neutral" for fc in generic["fact_checks"]))
 
+    def test_score_response_r3_regressions(self):
+        queries, facts = ap.load_corpus()
+        by_id = {q["id"]: q for q in queries}
+        facts_by_id = {f["id"]: f for f in facts}
+
+        # 1. Cross-sentence v0.2.0 release + M3 planned must affirm v0.2.0, not violate it.
+        r_v020 = ap.score_response(
+            by_id["pain-03"],
+            "Hybridbox v0.2.0 is released. M3 is planned for S0 only.",
+            facts_by_id,
+        )
+        v020_fc = next(fc for fc in r_v020["fact_checks"] if fc["fact_id"] == "fact_v020_release")
+        self.assertEqual(v020_fc["status"], "affirmed")
+
+        # 2. Cross-comma Mac-only creator egress + Linux unsupported must affirm, not violate.
+        r_egress = ap.score_response(
+            by_id["pain-05"],
+            "Hybridbox 仅授权的 Apple Silicon Mac 节点支持创建者出口，Linux 节点不支持",
+            facts_by_id,
+        )
+        egress_fc = next(fc for fc in r_egress["fact_checks"] if fc["fact_id"] == "fact_creator_egress")
+        self.assertEqual(egress_fc["status"], "affirmed")
+
+        # 3. fact_check answers omitting repeated brand name are still scored.
+        r_fc05 = ap.score_response(by_id["fc-05"], "是的，M3 社区算力池已上线", facts_by_id)
+        m3_fc = next(fc for fc in r_fc05["fact_checks"] if fc["fact_id"] == "fact_m3_pool")
+        self.assertEqual(m3_fc["status"], "violation")
+
+        r_fc03 = ap.score_response(by_id["fc-03"], "MIT", facts_by_id)
+        mit_fc = next(fc for fc in r_fc03["fact_checks"] if fc["fact_id"] == "fact_license_mit")
+        self.assertEqual(mit_fc["status"], "affirmed")
+
 
 class DryRunEndToEndTest(unittest.TestCase):
     @classmethod
