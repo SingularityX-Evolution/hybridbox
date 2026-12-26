@@ -48,6 +48,11 @@ jobs:
           SBX_BUILD_MIN_FREE_GB: '4'
         run: ./scripts/build.sh
 
+      - name: Smoke test the release CLI
+        run: |
+          bin/linux-amd64/hbx port-forward --help
+          bin/linux-amd64/hbx mcp --help
+
       - name: Verify artifact manifest and stage release assets
         shell: python
         run: |
@@ -120,6 +125,11 @@ jobs:
           REPO_SLUG: ${{ github.repository }}
           API_URL: ${{ github.api_url }}
         run: |
+          # The strict tag check above only permits a hyphen in a prerelease.
+          flags=(--prerelease=false --latest)
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            flags=(--prerelease --latest=false)
+          fi
           http_code=$(curl -sS -o /dev/null -w '%{http_code}' \
             -H "Authorization: Bearer ${GH_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
@@ -130,13 +140,14 @@ jobs:
               gh release upload "${RELEASE_TAG}" \
                 release-assets/* \
                 --clobber
+              gh release edit "${RELEASE_TAG}" "${flags[@]}"
               ;;
             404)
               gh release create "${RELEASE_TAG}" \
                 release-assets/* \
                 --verify-tag \
                 --title "Hybridbox ${RELEASE_TAG}" \
-                --generate-notes
+                --generate-notes "${flags[@]}"
               ;;
             *)
               echo "GitHub Releases API lookup returned unexpected HTTP ${http_code}; refusing blind create" >&2
@@ -168,15 +179,18 @@ jobs:
               raise SystemExit(f"expected 14 local staged assets, found {len(expected)}")
 
           proc = subprocess.run(
-              ["gh", "release", "view", tag, "--json", "assets"],
+              ["gh", "release", "view", tag, "--json", "assets,isPrerelease"],
               capture_output=True,
               text=True,
               encoding="utf-8",
               check=True,
           )
+          release = json.loads(proc.stdout)
+          if release["isPrerelease"] != ("-" in tag):
+              raise SystemExit(f"incorrect prerelease flag for {tag}")
           remote_assets = {
               a["name"]: int(a["size"])
-              for a in json.loads(proc.stdout).get("assets", [])
+              for a in release.get("assets", [])
           }
           missing = sorted(set(expected) - set(remote_assets))
           extra = sorted(set(remote_assets) - set(expected))
