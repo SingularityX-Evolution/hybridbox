@@ -1,0 +1,62 @@
+---
+name: hybridbox
+description: Use the hbx CLI or Hybridbox MCP server to create, inspect, run commands in, forward ports to, and snapshot authorized development sandboxes.
+license: MIT
+---
+
+# Hybridbox
+
+Use this workflow from Claude Code, Codex, Cursor, Antigravity or OpenCode. Check the installed build with `hbx version`. Keep the same control URL, project and sandbox ID throughout a task.
+
+## Establish scope
+
+1. Run `hbx whoami --json`. Verify the subject, control URL and active project. If login is missing, have the owner complete `hbx login` in a trusted terminal. For self-hosted control, use the owner's HTTPS origin and trusted `--ca` file. Use `--no-browser` to open the printed URL manually. Never copy credentials or authorization links into chat.
+2. Use `hbx project list --json` to find accessible projects. Only switch with authorization. `hbx project use PROJECT_ID` persists the selection. Prefer an explicit private `--config FILE` when working across accounts.
+3. Check `hbx ls --json` before creating compute. Reuse an authorized sandbox when appropriate. Inspect placement with `hbx catalog --json`. Choose an organization-controlled, isolated compute node for sensitive work.
+
+## Work in a sandbox
+
+```sh
+hbx create dev --json
+hbx get dev --json
+hbx exec dev --cwd /workspace -- pwd
+hbx exec dev --env-file ./test.env -e MODE=test -- sh -c 'printf "%s\n" "$MODE"'
+hbx port-forward dev 8080:3000
+```
+
+With one eligible node and one compatible environment, `create` infers placement. Omit the name to generate one. If choices are ambiguous, use `hbx create dev --node NODE_ID --env-id ENV_ID` and specify `--runtime` if necessary. Record the returned `sandbox_id` and use it in place of `dev`. Check observed state and readiness before executing.
+
+Keep guest argv after `--`. Explicit environment entries override the file. Avoid secrets in arguments, output and logs. With `--json`, exec stdout and stderr bytes are Base64. Preserve the guest exit status. Never replay a command or terminal input after an unknown result.
+
+Forward only to loopback. The example exposes guest port 3000 on local port 8080 until the foreground process stops. Inspect reported ports with `hbx get`. Outbound internet is closed by default. Respect network policy and reserved ports. Revocation and failed authorization renewal close access. Stop and recheck permissions if that happens.
+
+## Preserve and release work
+
+```sh
+hbx snapshot create dev --name before-change --wait --json
+hbx snapshot list --sandbox dev --json
+hbx snapshot get SNAPSHOT_ID --json
+hbx create restored --from-snapshot SNAPSHOT_ID --json
+hbx stop dev
+hbx start dev
+```
+
+Creation, start, stop and deletion wait by default. Use `--ready-timeout 10m` for slower starts or `--no-wait` to collect an operation ID and poll `hbx operations ID --wait --json`. For retries, keep the original idempotency key and identical request. Reconcile pending or unknown results first.
+
+Confirm ownership and destructive intent before deletion. Only with explicit approval use `hbx delete SANDBOX_ID --yes` or `hbx snapshot delete SNAPSHOT_ID --yes`. Compute deletion retains the work disk. `hbx logout` removes the local login.
+
+## Automate safely
+
+Global flags work on either side of the command before `--`. Use explicit `--json` for scripts and `-o text` for human tables. Read diagnostics from stderr. CLI error objects have an `error` field containing `code`, `message`, `exit_code`, `retryable` and optional HTTP status and hint.
+
+| Exit | Action |
+| --- | --- |
+| 0 | Inspect the result, including asynchronous state. |
+| 1 | Investigate runtime failure or cancellation. |
+| 2 | Correct arguments or obtain confirmation. |
+| 3 | Verify login and authorization. |
+| 4 | Check the project and resource ID. |
+| 5 | Resolve conflict, quota or capacity. |
+| 75 | Back off and reconcile before any retry. |
+
+For MCP, preview `hbx mcp init codex --dry-run`. Replace `codex` with `claude`, `cursor`, `opencode` or `antigravity` as needed. Review the path and command before dropping `--dry-run`. Use `--project` where supported or `--path FILE` for a custom destination. Restart the client. The stdio server uses a home login or an explicitly selected private config. Never commit a login file.

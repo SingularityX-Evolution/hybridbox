@@ -15,7 +15,7 @@ import (
 
 func (a *app) remote(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errors.New("remote requires templates, list, get, create, start, stop, suspend, resume, delete, operations or exec")
+		return usageError("remote requires templates, list, get, create, start, stop, suspend, resume, delete, operations or exec")
 	}
 	switch args[0] {
 	case "create":
@@ -27,7 +27,7 @@ func (a *app) remote(ctx context.Context, args []string) error {
 	case "templates", "list", "get", "operations":
 		return a.remoteRead(ctx, args[0], args[1:])
 	default:
-		return fmt.Errorf("unknown remote command %q", args[0])
+		return usagef("unknown remote command %q", args[0])
 	}
 }
 
@@ -42,10 +42,10 @@ func (a *app) remoteRead(ctx context.Context, kind string, args []string) error 
 		count = 1
 	}
 	if fs.NArg() != count || (*wait && kind != "operations") {
-		return fmt.Errorf("remote %s requires %d argument(s); --wait is only for operations", kind, count)
+		return usagef("remote %s requires %d argument(s); --wait is only for operations", kind, count)
 	}
 	if kind == "operations" && !protocol.ValidID(fs.Arg(0)) {
-		return errors.New("remote operations requires a local operation ID")
+		return usageError("remote operations requires a local operation ID")
 	}
 	c, _, err := a.open()
 	if err != nil {
@@ -95,10 +95,10 @@ func (a *app) remoteCreate(ctx context.Context, args []string) error {
 		return err
 	}
 	if fs.NArg() != 1 || !protocol.ValidID(fs.Arg(0)) || *template == "" || *cpu < 0 || *memory < 0 {
-		return errors.New("remote create requires a valid NAME, template and nonnegative CPU/memory")
+		return usageError("remote create requires a valid NAME, template and nonnegative CPU/memory")
 	}
 	if *suspend < 0 || *suspend%time.Second != 0 {
-		return errors.New("--auto-suspend must be a nonnegative whole number of seconds")
+		return usageError("--auto-suspend must be a nonnegative whole number of seconds")
 	}
 	seconds := int(*suspend / time.Second)
 	req := protocol.RemoteCreateRequest{Name: fs.Arg(0), TemplateID: *template, VCPU: *cpu, MemoryMiB: *memory, AutoSuspendAfterSeconds: &seconds}
@@ -126,7 +126,7 @@ func (a *app) remoteAction(ctx context.Context, action string, args []string) er
 		return err
 	}
 	if fs.NArg() != 1 || (*confirm != "" && action != "delete") {
-		return errors.New("remote lifecycle action requires one sandbox name or ID; --confirm-delete is only for delete")
+		return usageError("remote lifecycle action requires one sandbox name or ID; --confirm-delete is only for delete")
 	}
 	c, _, err := a.open()
 	if err != nil {
@@ -138,7 +138,7 @@ func (a *app) remoteAction(ctx context.Context, action string, args []string) er
 		return err
 	}
 	if action == "delete" && *confirm != sb.ID {
-		return fmt.Errorf("remote delete removes the machine AND all disks; pass --confirm-delete %s", sb.ID)
+		return usagef("remote delete removes the machine AND all disks; pass --confirm-delete %s", sb.ID)
 	}
 	if err = a.remoteIdempotency(idem); err != nil {
 		return err
@@ -156,7 +156,14 @@ func (a *app) remoteIdempotency(key *string) error {
 		*key = protocol.NewID("request")
 	}
 	if len(*key) < 8 || len(*key) > 128 || strings.ContainsAny(*key, "\r\n") {
-		return errors.New("Idempotency-Key must be 8–128 characters without newlines")
+		return usageError("Idempotency-Key must be 8–128 characters without newlines")
+	}
+	if a.quiet {
+		return nil
+	}
+	if a.json {
+		a.remoteKey = *key
+		return nil
 	}
 	_, err := fmt.Fprintf(a.errout, "Idempotency-Key: %s\n", *key)
 	return err
@@ -177,14 +184,14 @@ func resolveRemoteSandbox(ctx context.Context, c *client.Client, name string) (p
 		}
 		if sb.Name == name {
 			if found != nil {
-				return protocol.RemoteSandbox{}, errors.New("ambiguous remote sandbox name; use local ID")
+				return protocol.RemoteSandbox{}, missing("ambiguous remote sandbox name; use local ID")
 			}
 			copy := sb
 			found = &copy
 		}
 	}
 	if found == nil {
-		return protocol.RemoteSandbox{}, errors.New("remote sandbox not found or not authorized")
+		return protocol.RemoteSandbox{}, missing("remote sandbox not found or not authorized")
 	}
 	return *found, nil
 }
@@ -234,7 +241,7 @@ func (a *app) remoteExec(ctx context.Context, args []string) error {
 		}
 	}
 	if marker < 0 || marker == len(args)-1 {
-		return errors.New("remote exec requires SANDBOX -- ARGV...")
+		return usageError("remote exec requires SANDBOX -- ARGV...")
 	}
 	argv, args := args[marker+1:], args[:marker]
 	fs := a.flags("remote exec")
@@ -247,13 +254,13 @@ func (a *app) remoteExec(ctx context.Context, args []string) error {
 		return err
 	}
 	if fs.NArg() != 1 || *timeout < time.Second || *timeout > protocol.RemoteExecMaxSeconds*time.Second || *timeout%time.Second != 0 {
-		return errors.New("remote exec requires one sandbox and a timeout of 1–20 whole seconds")
+		return usageError("remote exec requires one sandbox and a timeout of 1–20 whole seconds")
 	}
 	req := protocol.ExecRequest{Argv: argv, Cwd: *cwd, TimeoutSeconds: int(*timeout / time.Second), Env: map[string]string{}}
 	for _, value := range vars {
 		key, value, ok := strings.Cut(value, "=")
 		if !ok || key == "" {
-			return errors.New("env must be NAME=value")
+			return usageError("env must be NAME=value")
 		}
 		req.Env[key] = value
 	}
@@ -264,7 +271,7 @@ func (a *app) remoteExec(ctx context.Context, args []string) error {
 			return err
 		}
 		if len(req.Stdin) > 512<<10 || !utf8.Valid(req.Stdin) {
-			return errors.New("remote stdin must be UTF-8 and at most 512 KiB")
+			return usageError("remote stdin must be UTF-8 and at most 512 KiB")
 		}
 	}
 	c, _, err := a.open()

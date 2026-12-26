@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { join, relative } from 'node:path';
 import { ORIGIN, LANGS, loadDocs } from '../../docs/scripts/build.mjs';
 import { problems } from '../../docs/scripts/rules.mjs';
-import { DIST, TEXT } from './site-config.mjs';
+import { DIST, TEXT, VERSION } from './site-config.mjs';
 
 const CRAWLERS = ['Googlebot', 'OAI-SearchBot', 'GPTBot', 'Claude-SearchBot', 'ClaudeBot', 'PerplexityBot'];
 const CANONICAL = ['what-is-hybridbox', 'compare/e2b', 'guides/mac-linux-sandbox-pool', 'security/creator-egress', 'security/threat-model'];
@@ -103,8 +103,11 @@ export async function checkSite(out) {
   }
   const full = await read('llms-full.txt');
   if (/<html|<!doctype/i.test(full)) fail('llms-full.txt is HTML');
-  for (const text of ['Shipped', 'Roadmap', 'M3', 'M4', 'v0.1.0', 'v0.2.0', 'Firecracker v1.17.0', 'Lima 2.2.1', 'Measured performance: not yet published', 'not an internal or proprietary component']) {
+  for (const text of ['Shipped', 'Roadmap', 'M3', 'M4', 'v0.1.0', `v${VERSION}`, '2026-12-27', 'superseded', 'Firecracker v1.17.0', 'Lima 2.2.1', 'Measured performance: not yet published', 'not an internal or proprietary component']) {
     if (!full.includes(text)) fail(`llms-full.txt lacks "${text}"`);
+  }
+  if (/\bin preparation\b|\btoward\s+`?v0\.2\.0`?|\bplanned\s+for\s+`?v0\.2\.0`?|\bon\s+`?main`?\s+for\s+`?v0\.2\.0`?/i.test(full)) {
+    fail('llms-full.txt still describes v0.2.0 as in preparation');
   }
 
   // _redirects must never loop on the landing page
@@ -128,8 +131,11 @@ export async function checkSite(out) {
     if (attrOf(html, /<meta property="og:url" content="([^"]*)">/) !== self) fail(`${where}: og:url`);
     const ld = attrOf(html, /<script type="application\/ld\+json">([\s\S]*?)<\/script>/);
     try {
-      const types = JSON.parse(ld)['@graph'].map((node) => node['@type']);
+      const graph = JSON.parse(ld)['@graph'];
+      const types = graph.map((node) => node['@type']);
       for (const type of ['Organization', 'SoftwareSourceCode', 'SoftwareApplication']) if (!types.includes(type)) fail(`${where}: JSON-LD lacks ${type}`);
+      const app = graph.find((node) => node['@type'] === 'SoftwareApplication');
+      if (!app || app.softwareVersion !== VERSION) fail(`${where}: JSON-LD softwareVersion is "${app?.softwareVersion}", expected "${VERSION}"`);
     } catch { fail(`${where}: JSON-LD does not parse`); }
     const h1 = attrOf(html, /<h1[^>]*>([\s\S]*?)<\/h1>/);
     if (h1 !== H1[lang]) fail(`${where}: h1 is "${h1}"`);

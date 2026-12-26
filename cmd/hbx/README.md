@@ -2,9 +2,17 @@
 
 Run `hbx --help` to see the commands in your build. Every build supports sandbox operations, snapshots, sharing, remote compute, `usage`, `metering summary|ledger` and [creator egress](../../docs/m1-creator-egress.md). The full Linux and macOS builds also include `control`, `dev-idp`, `node`, `agent`, `doctor`, [`tenant` and `metering adjust`](../../docs/m1-multi-tenant-metering.md). Windows and `-tags hbx_client_only` builds omit these commands. See [build instructions](../../README.md#build).
 
-Login defaults to the `hybridbox-cli` PKCE client. Without `--config` or `HBX_CONFIG`, the CLI reads `.hbx/client.json` and falls back to an existing `.sbx/client.json` when the new file is absent. New logins write to `.hbx/client.json`.
+Run `hbx login` to sign in with PKCE. Control selection follows `--url`, `HBX_URL`, the saved URL, then `https://app.hybridbox.singularity-x.ai`. Check the displayed origin. Use `--ca FILE` to pin a private CA and `--issuer URL` for servers without public discovery. Interactive login opens a browser unless given `--no-browser`.
 
-Global `--config` and `--json` flags precede the command. Command-specific flags may follow names. JSON command output never includes saved login tokens or transport addresses; `node enrollment create` intentionally returns the one-use token that was requested. `hbx --json exec` returns the protocol object, whose byte fields use JSON Base64 encoding.
+`--config FILE` overrides `HBX_CONFIG`. Default logins write to `~/.hbx/client.json`. Reads check that file, then the working directory's `.hbx/client.json` and `.sbx/client.json`, then `~/.sbx/client.json`. MCP stdio skips both working-directory paths. Run `hbx whoami` to confirm identity and path, `hbx project list` to see projects and `hbx project use ID_OR_NAME` to change the selected project. `logout` removes the active login. `logout --all` includes fallback locations unless an explicit path is selected.
+
+Global flags work before and after the command until `--`. Use `--json` or `-o json` in scripts. Piped inspection commands automatically emit JSON unless you use `-o text` or `HBX_NO_AUTO_JSON=1`. CLI errors go to stderr as an `error` object in JSON mode. Exit codes are 1 for runtime failure, 2 for usage, 3 for authentication or authorization, 4 for missing resources, 5 for conflict or quota, and 75 for transient failures. Guest exits pass through. JSON command output never includes saved login tokens or transport addresses; `node enrollment create` intentionally returns the one-use token that was requested. `hbx --json exec` returns the protocol object, whose byte fields use JSON Base64 encoding.
+
+With one eligible node and one advertised environment, run `hbx create dev` and inspect it with `hbx get dev`. You can omit the name, select `--node ID --env-id ID` or keep using a local manifest. Create, start, stop and delete wait up to five minutes by default. Use `--ready-timeout 10m` or `--no-wait` and track the returned operation ID. Scripted sandbox and snapshot deletes require `--yes`. Aliases include `ls`, `rm` and `forward`. For guest environment variables use `hbx exec dev --env-file vars -e MODE=test -- printenv MODE`.
+
+Run `hbx completion bash` (or zsh, fish, powershell) to generate a completion script. `hbx update --check` compares releases. `hbx update` verifies the release binary against SHA256SUMS before replacement. Use `--version TAG` for a specific release. Downgrading or replacing an untagged build requires `--force`. Tagged builds check for releases at most daily in interactive sessions. Disable the notice with `-q` or `HBX_NO_UPDATE_CHECK=1`.
+
+See the [agent skill](../../skills/hybridbox/SKILL.md) for automation and `hbx mcp init` examples.
 
 Use the full build to run local control and the development identity provider in separate processes.
 

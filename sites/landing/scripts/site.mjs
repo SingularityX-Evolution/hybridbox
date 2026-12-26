@@ -17,9 +17,9 @@ import { fileURLToPath } from 'node:url';
 import { buildDocs, markdownTwin, escapeHtml, ORIGIN, REPO, CONSOLE, LANGS, OG_IMAGE } from '../../docs/scripts/build.mjs';
 import { zh } from '../dist/words.js';
 
-import { LANDING, DIST, STATIC, DEFAULT_OUT, TEXT, VERSION } from './site-config.mjs';
+import { LANDING, DIST, STATIC, DEFAULT_OUT, TEXT, VERSION, RELEASE_DATE } from './site-config.mjs';
 
-export { LANDING, DIST, STATIC, DEFAULT_OUT, TEXT, VERSION };
+export { LANDING, DIST, STATIC, DEFAULT_OUT, TEXT, VERSION, RELEASE_DATE };
 export const SITE_MARKER = '.hybridbox-site-out';
 const SITE_MARKER_BODY = 'hybridbox-site-output\n';
 
@@ -176,7 +176,7 @@ function sitemap(docs) {
 
 export const FACTS = `Hybridbox is an independent MIT-licensed open-source project on GitHub (${REPO}), not an internal or proprietary component. It runs AI coding agents and developer workloads in self-hosted microVM sandboxes on Linux and Apple Silicon Mac machines that you or your team own, managed by one control plane and one hbx CLI.
 
-Shipped (open source; v0.1.0 released 2026-12-23, plus main toward v0.2.0):
+Shipped (open source; v${VERSION} released ${RELEASE_DATE}, superseding v0.1.0 released 2026-12-23):
 - MIT license; one hbx CLI. Linux and macOS builds include client, node and control-plane commands; Windows builds include the client and the creator egress daemon.
 - Linux nodes: Firecracker v1.17.0 on KVM (amd64, arm64) with Jailer, seccomp, cgroup v2 and per-VM nftables.
 - Apple Silicon Mac nodes: Lima 2.2.1 with Apple Virtualization and a Seatbelt profile.
@@ -184,8 +184,8 @@ Shipped (open source; v0.1.0 released 2026-12-23, plus main toward v0.2.0):
 - Type A encrypted /workspace snapshots that restore across architectures; memory and /run/sbx-secrets are excluded.
 - Organizations, projects, owner/operator/viewer RBAC, single-sandbox sharing, atomic quotas and an int64 usage ledger.
 - Copy-on-write disks and an optional one-way warm pool.
-- hbx port-forward, hbx mcp (stdio MCP server for agent tools), isolated preview origins on *.preview.hybridbox.singularity-x.ai and a multi-tab bilingual Web console (main, toward v0.2.0; not in v0.1.0).
-- Hosted Beta console with GitHub sign-in at ${CONSOLE} (main, toward v0.2.0).
+- hbx port-forward, hbx mcp (stdio MCP server for agent tools), isolated preview origins on *.preview.hybridbox.singularity-x.ai and a multi-tab bilingual Web console (shipped in v${VERSION} on ${RELEASE_DATE}; not in superseded v0.1.0).
+- Hosted Beta console with GitHub sign-in at ${CONSOLE} (shipped in v${VERSION}).
 
 Roadmap (not available):
 - M3: an open community compute pool, limited to S0 public or sanitized workloads.

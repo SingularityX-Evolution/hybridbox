@@ -386,12 +386,14 @@ class FakeLab:
         if args[0] == 'operations':
             return copy.deepcopy(self.operations)
         if args[0] == 'create':
+            assert '--no-wait' in args
             assert self.saved and self.saved[-1]['create_intents'], 'intent not persisted before CLI'
             if self.create_error:
                 raise self.create_error
             return {'id': 'op-new', 'sandbox_id': 'sbx-new', 'action': 'create', 'state': 'pending',
                     'idempotency_key': args[args.index('--idempotency-key') + 1]}
         if args[0] in ('stop', 'start'):
+            assert '--no-wait' in args
             return {'id': 'op-' + args[0], 'sandbox_id': args[1], 'state': 'pending'}
         if args[:2] == ('storage', 'list'):
             return []
@@ -693,11 +695,11 @@ class ServiceTest(ServiceFixture):
         result = self.app.action('sbx-owned', 'start', {'request_id': 'request-123'})
         self.assertEqual(result['state'], 'pending')
         self.budget.assert_called_once_with(self.state, reserve_bytes=console.GIB)
-        self.assertIn(('start', 'sbx-owned', '--idempotency-key', 'web-request-123'), self.lab.calls)
+        self.assertIn(('start', 'sbx-owned', '--no-wait', '--idempotency-key', 'web-request-123'), self.lab.calls)
 
     def test_stop_uses_normal_shutdown_without_force(self):
         self.app.action('sbx-owned', 'stop', {'request_id': 'request-123'})
-        self.assertIn(('stop', 'sbx-owned', '--idempotency-key', 'web-request-123'), self.lab.calls)
+        self.assertIn(('stop', 'sbx-owned', '--no-wait', '--idempotency-key', 'web-request-123'), self.lab.calls)
         self.budget.assert_not_called()
 
     def test_already_running_vm_cannot_be_started_again(self):

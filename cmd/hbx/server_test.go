@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -110,7 +111,7 @@ func TestLoginEnrollmentAndCatalogWithRealTLS(t *testing.T) {
 	if e = os.WriteFile(envFile, data, 0600); e != nil {
 		t.Fatal(e)
 	}
-	args := []string{"create", "research", "--node", "studio", "--runtime", "mac-vz", "--environment", envFile, "--idempotency-key", "same-create-key"}
+	args := []string{"create", "--no-wait", "research", "--node", "studio", "--runtime", "mac-vz", "--environment", envFile, "--idempotency-key", "same-create-key"}
 	first, e := call(args, "")
 	if e != nil {
 		t.Fatal(e)
@@ -126,7 +127,7 @@ func TestLoginEnrollmentAndCatalogWithRealTLS(t *testing.T) {
 	if e = device.Do(ctx, "POST", "/v1/nodes/self/reports", protocol.Report{Results: []protocol.OperationResult{{OperationID: created.ID, State: "succeeded", Runtime: protocol.RuntimeState{ID: created.SandboxID, State: "running", Ready: true, BootID: "fixture-boot"}}}}, nil, ""); e != nil {
 		t.Fatal(e)
 	}
-	stopArgs := []string{"stop", "research", "--idempotency-key", "same-stop-key"}
+	stopArgs := []string{"stop", "--no-wait", "research", "--idempotency-key", "same-stop-key"}
 	firstStop, e := call(stopArgs, "")
 	if e != nil {
 		t.Fatal(e)
@@ -199,5 +200,63 @@ func TestHelpFull(t *testing.T) {
 		if err != nil || !strings.Contains(out, want) {
 			t.Errorf("%s --help: expected %q, got %q, %v", command, want, out, err)
 		}
+	}
+}
+
+func TestLoginDiscoveredClientAndHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("HBX_CONFIG", "")
+	t.Chdir(t.TempDir())
+	idp := httptest.NewUnstartedServer(nil)
+	dev, err := devidp.New("http://"+idp.Listener.Addr().String(), "discovered-client")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idp.Config.Handler = dev.Handler()
+	idp.Start()
+	defer idp.Close()
+	c, err := control.New(control.Config{StateDir: t.TempDir(), Issuer: idp.URL, ClientID: "discovered-client", Project: "poc", Members: map[string]string{"alice": "owner"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	// Production discovery withholds private issuers. Supply loopback metadata
+	// only on the fixture so this test can finish the full PKCE exchange.
+	hs := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/discovery" {
+			if r.Header.Get("Authorization") != "" || r.Header.Get("X-HBX-Project") != "" {
+				t.Error("credentials on discovery")
+			}
+			json.NewEncoder(w).Encode(map[string]string{"oidc_issuer": idp.URL, "oidc_client_id": "discovered-client"})
+			return
+		}
+		c.Handler().ServeHTTP(w, r)
+	}))
+	hs.TLS, err = c.TLSConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs.StartTLS()
+	defer hs.Close()
+	_, _, ca, _ := c.TLSFiles()
+	t.Setenv("HBX_URL", hs.URL)
+	var output bytes.Buffer
+	if err = run(t.Context(), []string{"login", "--ca", ca, "--no-browser", "--dev", "--subject", "alice"}, nil, &output, &output); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := client.Load(filepath.Join(home, defaultConfig))
+	if err != nil || cfg.ClientID != "discovered-client" || cfg.Token == "" || strings.Contains(output.String(), cfg.Token) || !strings.Contains(output.String(), hs.URL) {
+		t.Fatal("incorrect discovered login")
+	}
+	if _, err = os.Lstat(defaultConfig); !os.IsNotExist(err) {
+		t.Fatal("wrote credentials into checkout")
+	}
+	// A bare override should reach Save with an absolute parent.
+	if err = run(t.Context(), []string{"login", "--config", "client.json", "--ca", ca, "--no-browser", "--dev", "--subject", "alice"}, nil, &output, &output); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := client.Load("client.json"); err != nil || saved.Token == "" || saved.ClientID != cfg.ClientID {
+		t.Fatal("login with a bare config filename did not persist credentials", err)
 	}
 }

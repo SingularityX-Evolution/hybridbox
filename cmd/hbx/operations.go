@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -32,6 +31,12 @@ func (a *app) list(ctx context.Context, kind string, args []string) error {
 	if e := parse(fs, args); e != nil {
 		return e
 	}
+	if (kind == "list" || kind == "nodes" || kind == "catalog") && (fs.NArg() != 0 || *wait) {
+		return usageError(kind + " takes no positional arguments or --wait")
+	}
+	if kind == "operations" && (fs.NArg() > 1 || fs.NArg() == 1 && !protocol.ValidID(fs.Arg(0)) || *wait && fs.NArg() == 0) {
+		return usageError("operations [ID] requires a valid ID to wait")
+	}
 	c, _, e := a.open()
 	if e != nil {
 		return e
@@ -39,9 +44,6 @@ func (a *app) list(ctx context.Context, kind string, args []string) error {
 	defer c.Close()
 	switch kind {
 	case "catalog":
-		if fs.NArg() != 0 || *wait {
-			return errors.New("catalog accepts no positional arguments or --wait")
-		}
 		var v protocol.Catalog
 		e = c.Do(ctx, "GET", "/v1/catalog", nil, &v, "")
 		if e == nil {
@@ -49,9 +51,6 @@ func (a *app) list(ctx context.Context, kind string, args []string) error {
 		}
 		return e
 	case "nodes":
-		if fs.NArg() != 0 {
-			return errors.New("nodes accepts no positional arguments")
-		}
 		var v []protocol.Node
 		e = c.Do(ctx, "GET", "/v1/nodes", nil, &v, "")
 		if e == nil {
@@ -74,9 +73,6 @@ func (a *app) list(ctx context.Context, kind string, args []string) error {
 			}
 			return e
 		}
-		if fs.NArg() != 1 {
-			return errors.New("operations accepts one ID")
-		}
 		var op protocol.Operation
 		if *wait {
 			op, e = waitOperation(ctx, c, fs.Arg(0))
@@ -95,7 +91,7 @@ func (a *app) create(ctx context.Context, args []string) error {
 	var fromSnapshot string
 	fs.Func("from-snapshot", "restore the workspace from a snapshot ID", func(id string) error {
 		if !protocol.ValidID(id) {
-			return errors.New("invalid snapshot ID")
+			return usageError("invalid snapshot ID")
 		}
 		fromSnapshot = id
 		return nil
@@ -107,7 +103,8 @@ func (a *app) create(ctx context.Context, args []string) error {
 	memory := fs.Int("memory", 2048, "memory MiB")
 	disk := fs.Int("disk", 4, "work disk GiB")
 	trusted := fs.Bool("trusted-lab", false, "explicit trusted experiment without verified isolation")
-	wait := fs.Bool("wait", false, "wait for ready")
+	wait := bindWait(fs, true)
+	envID := fs.String("env-id", "", "advertised environment ID or image digest")
 	idem := fs.String("idempotency-key", "", "stable retry key")
 	writable := fs.Bool("writable", false, "allow writes to declared data mounts")
 	var mounts stringList
@@ -115,27 +112,46 @@ func (a *app) create(ctx context.Context, args []string) error {
 	if e := parse(fs, args); e != nil {
 		return e
 	}
-	if fs.NArg() != 1 || *node == "" || *runtime == "" || *environment == "" {
-		return errors.New("create NAME requires --node, --runtime and --environment")
+	if fs.NArg() > 1 || fs.NArg() == 1 && !protocol.ValidID(fs.Arg(0)) || *environment != "" && *envID != "" || wait.timeout <= 0 || *cpu < 1 || *memory < 256 || *disk < 1 {
+		return usageError("create [NAME] [--env-id ID | --environment FILE] requires a valid name, resources and positive timeout")
+	}
+	name := fs.Arg(0)
+	if name == "" {
+		name = protocol.NewID("sbx")[:14]
 	}
 	var env protocol.Environment
-	if e := readJSON(*environment, &env); e != nil {
-		return e
+	if *environment != "" {
+		if err := readJSON(*environment, &env); err != nil {
+			return &cliError{2, err}
+		}
 	}
-	c, _, e := a.open()
+	c, cfg, e := a.open()
 	if e != nil {
 		return e
 	}
 	defer c.Close()
-	n, e := resolveNode(ctx, c, *node)
+	n, e := placementNode(ctx, c, cfg.Project, *node, *runtime, env.Arch, *trusted)
 	if e != nil {
 		return e
 	}
-	b := protocol.Sandbox{Name: fs.Arg(0), FromSnapshotID: fromSnapshot, NodeID: n.ID, Runtime: *runtime, Environment: env, Resources: protocol.Resources{VCPU: *cpu, MemoryMiB: *memory, DiskGiB: *disk}, TrustedLab: *trusted}
+	if *environment == "" {
+		env, e = advertised(n, *envID)
+		if e != nil {
+			return e
+		}
+	}
+	if *runtime == "" {
+		names := runtimes(n, env.Arch, *trusted)
+		if len(names) != 1 {
+			return usageError("cannot infer a unique available runtime; check hbx catalog and pass --runtime")
+		}
+		*runtime = names[0]
+	}
+	b := protocol.Sandbox{Name: name, FromSnapshotID: fromSnapshot, NodeID: n.ID, Runtime: *runtime, Environment: env, Resources: protocol.Resources{VCPU: *cpu, MemoryMiB: *memory, DiskGiB: *disk}, TrustedLab: *trusted}
 	for _, v := range mounts {
 		parts := strings.SplitN(v, "=", 2)
 		if len(parts) != 2 {
-			return errors.New("mount must be dataset=/data/path")
+			return usageError("mount must be dataset=/data/path")
 		}
 		b.Mounts = append(b.Mounts, protocol.Mount{Dataset: parts[0], Target: parts[1], Required: true, ReadOnly: !*writable})
 	}
@@ -146,15 +162,15 @@ func (a *app) create(ctx context.Context, args []string) error {
 	if e = c.Do(ctx, "POST", "/v1/sandboxes", b, &op, *idem); e != nil {
 		return fmt.Errorf("create request %s: %w", *idem, e)
 	}
-	if *wait {
-		op, e = waitOperation(ctx, c, op.ID)
-	}
-	_ = a.print(op)
-	return e
+	return a.finishOperation(ctx, c, op, wait)
 }
 func (a *app) action(ctx context.Context, action string, args []string) error {
 	fs := a.flags(action)
-	wait := fs.Bool("wait", false, "wait for outcome")
+	wait := bindWait(fs, action == "start" || action == "stop" || action == "delete")
+	var yes *bool
+	if action == "delete" {
+		yes = bindYes(fs)
+	}
 	revision := fs.Int64("revision", 0, "expected revision; defaults to current observed catalog")
 	idem := fs.String("idempotency-key", "", "stable retry key")
 	var sizing protocol.VMSizing
@@ -165,8 +181,13 @@ func (a *app) action(ctx context.Context, action string, args []string) error {
 	if e := parse(fs, args); e != nil {
 		return e
 	}
-	if fs.NArg() != 1 {
-		return fmt.Errorf("%s requires sandbox name or ID", action)
+	if fs.NArg() != 1 || wait.timeout <= 0 {
+		return usageError(action + " requires sandbox name or ID and a positive timeout")
+	}
+	if yes != nil {
+		if err := a.canPrompt(*yes); err != nil {
+			return err
+		}
 	}
 	c, _, e := a.open()
 	if e != nil {
@@ -177,10 +198,15 @@ func (a *app) action(ctx context.Context, action string, args []string) error {
 	if e != nil {
 		return e
 	}
+	if yes != nil && !*yes {
+		if err := a.confirm("sandbox", b.Name, b.ID); err != nil {
+			return err
+		}
+	}
 	request := protocol.ActionRequest{Action: action}
 	if action == "resize" {
 		if err := sizing.Validate(b.Runtime); err != nil {
-			return err
+			return &cliError{2, err}
 		}
 		request.Resize = &sizing
 	}
@@ -203,11 +229,7 @@ func (a *app) action(ctx context.Context, action string, args []string) error {
 					(action == "resize" && (op.Resize == nil || *op.Resize != sizing)) {
 					return &client.Error{Status: 409, Code: "idempotency_conflict", Message: "idempotency key was used for a different lifecycle request"}
 				}
-				if *wait {
-					op, e = waitOperation(ctx, c, op.ID)
-				}
-				_ = a.print(op)
-				return e
+				return a.finishOperation(ctx, c, op, wait)
 			}
 		}
 	}
@@ -226,15 +248,11 @@ func (a *app) action(ctx context.Context, action string, args []string) error {
 	if e != nil {
 		return fmt.Errorf("action request %s: %w", *idem, e)
 	}
-	if *wait {
-		op, e = waitOperation(ctx, c, op.ID)
-	}
-	_ = a.print(op)
-	return e
+	return a.finishOperation(ctx, c, op, wait)
 }
 func (a *app) resources(ctx context.Context, kind string, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("%s requires add/create/list/revoke", kind)
+		return usagef("%s requires add/create/list/revoke", kind)
 	}
 	verb := args[0]
 	fs := a.flags(kind + " " + verb)
@@ -259,7 +277,7 @@ func (a *app) resources(ctx context.Context, kind string, args []string) error {
 	switch kind {
 	case "service":
 		if verb != "add" || fs.NArg() != 2 || *port < 1 {
-			return errors.New("service add SANDBOX NAME --port PORT")
+			return usageError("service add SANDBOX NAME --port PORT")
 		}
 		b, e := resolveSandbox(ctx, c, fs.Arg(0))
 		if e != nil {
@@ -274,7 +292,7 @@ func (a *app) resources(ctx context.Context, kind string, args []string) error {
 	case "link":
 		if verb == "revoke" {
 			if fs.NArg() != 1 {
-				return errors.New("link revoke ID")
+				return usageError("link revoke ID")
 			}
 			var v any
 			if e = c.Do(ctx, "POST", "/v1/revocations", map[string]string{"kind": "link", "id": fs.Arg(0)}, &v, ""); e != nil {
@@ -283,7 +301,7 @@ func (a *app) resources(ctx context.Context, kind string, args []string) error {
 			return a.print(v)
 		}
 		if verb != "create" || fs.NArg() != 3 || *port < 1024 {
-			return errors.New("link create SOURCE TARGET SERVICE --port PORT (>=1024)")
+			return usageError("link create SOURCE TARGET SERVICE --port PORT (>=1024)")
 		}
 		src, e := resolveSandbox(ctx, c, fs.Arg(0))
 		if e != nil {
@@ -305,7 +323,7 @@ func (a *app) resources(ctx context.Context, kind string, args []string) error {
 		return a.print(result)
 	case "storage":
 		if verb != "add" || *file == "" {
-			return errors.New("storage add --file PROFILE.json")
+			return usageError("storage add --file PROFILE.json")
 		}
 		var p protocol.StorageProfile
 		if e = readJSON(*file, &p); e != nil {
@@ -317,7 +335,7 @@ func (a *app) resources(ctx context.Context, kind string, args []string) error {
 		}
 		return a.print(result)
 	}
-	return errors.New("unsupported resource command")
+	return usageError("unsupported resource command")
 }
 func (a *app) revoke(ctx context.Context, args []string) error {
 	fs := a.flags("revoke")
@@ -327,7 +345,7 @@ func (a *app) revoke(ctx context.Context, args []string) error {
 		return e
 	}
 	if *kind == "" || *id == "" {
-		return errors.New("revoke requires --kind and --id")
+		return usageError("revoke requires --kind and --id")
 	}
 	c, _, e := a.open()
 	if e != nil {

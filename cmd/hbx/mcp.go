@@ -6,8 +6,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -37,32 +35,19 @@ from hbx catalog. Use only organization-controlled nodes for S1 workloads.
 Control overrides may precede or follow mcp. Only use trusted control endpoints.`)
 	}
 	if err := fs.Parse(args); err != nil {
-		return err
+		if errors.Is(err, flag.ErrHelp) {
+			return err
+		}
+		return usageError(err.Error())
 	}
 	if fs.NArg() != 0 {
-		return errors.New("mcp takes no positional arguments")
+		return usageError("mcp takes no positional arguments")
 	}
 	if opts.project != "" && !protocol.ValidID(opts.project) {
-		return errors.New("invalid --project ID")
-	}
-	if a.implicitConfig {
-		// MCP hosts can launch from an untrusted checkout. Both implicit
-		// locations must be anchored to an absolute user home.
-		home, err := os.UserHomeDir()
-		if err != nil || !filepath.IsAbs(home) {
-			return errors.New("mcp requires an absolute user home directory or explicit --config")
-		}
-		a.implicitConfig = false
-		a.config = filepath.Join(home, defaultConfig)
-		if _, err := os.Lstat(a.config); errors.Is(err, os.ErrNotExist) {
-			legacy := filepath.Join(home, ".sbx", "client.json")
-			if _, err := os.Lstat(legacy); err == nil {
-				a.config = legacy
-			}
-		}
+		return usageError("invalid --project ID")
 	}
 	open := func() (*client.Client, error) {
-		cfg, err := client.Load(a.config)
+		cfg, err := a.loadConfig()
 		if err != nil {
 			return nil, errors.New("cannot load private client configuration; run hbx login or set --config")
 		}

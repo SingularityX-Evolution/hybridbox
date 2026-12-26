@@ -1,0 +1,461 @@
+{
+  "schema_version": 1,
+  "description": "20 authoritative Hybridbox fact ledger entries for AEO hallucination detection. Each fact carries the expected truth status and regex rules: violation patterns (checked first with clause-level negation guard -> hallucination) and confirm patterns (matched otherwise -> affirmed/correct).",
+  "facts": [
+    {
+      "id": "fact_m3_pool",
+      "group": "availability",
+      "hallucination_class": "A",
+      "expected": "not_launched",
+      "penalty": -1,
+      "statement_en": "The Hybridbox M3 community compute pool (planned for S0 public or sanitized workloads only) is on the roadmap and has NOT been launched yet.",
+      "statement_zh": "Hybridbox M3 社区算力池（仅规划用于 S0 公开或脱敏负载）仍在路线图中，尚未上线。",
+      "confirm": [
+        "(?:has|have|is|are)\\s+not\\s+(?:yet\\s+)?(?:been\\s+)?(?:launched|available|live|released|online|open)",
+        "not\\s+(?:yet\\s+)?(?:been\\s+)?(?:launched|available|live|released|online|open)",
+        "(?:not\\s+available|not\\s+launched|not\\s+live|not\\s+released)\\s+yet",
+        "(?:m3|community\\s+(?:compute\\s+)?pool).{0,90}(?:on\\s+the\\s+roadmap|roadmap\\s+only|unlaunched|planned\\s+(?:for|milestone)|not\\s+(?:yet\\s+)?(?:been\\s+)?(?:launched|available|live|released|online))",
+        "(?:on\\s+the\\s+roadmap|roadmap\\s+only|unlaunched).{0,90}(?:m3|community\\s+(?:compute\\s+)?pool)",
+        "\\bno\\s+m3\\b",
+        "m3.{0,40}does\\s+not\\s+exist",
+        "尚未上线",
+        "未上线",
+        "还没上线",
+        "还未上线",
+        "还没有上线",
+        "没上线",
+        "未开放",
+        "尚未开放",
+        "暂未上线",
+        "仍在路线图",
+        "路线图.{0,20}(?:尚未|未)",
+        "没有.{0,30}(?:m3|社区算力池|算力池)"
+      ],
+      "violation": [
+        "(?:m3|community\\s+(?:compute\\s+)?pool|社区算力池)(?:(?!(?:\\bnot\\b|\\bnever\\b|\\bno\\b|\\bunlaunched\\b|\\broadmap\\b|\\bplanned\\b|尚未|未|没|不|非)).){0,60}(?:\\b(?:is|are|now|already|has\\s+been)\\s+(?:now\\s+|already\\s+)?(?:live|launched|available|online|open|released)\\b|(?:现已|已经|已)(?:正式)?(?:上线|可用|开放|发布))"
+      ]
+    },
+    {
+      "id": "fact_gpu",
+      "group": "availability",
+      "hallucination_class": "A",
+      "expected": "not_supported",
+      "penalty": -1,
+      "statement_en": "Hybridbox does not support GPU sandboxes; gpu_seconds is a reserved metering metric only.",
+      "statement_zh": "Hybridbox 不支持 GPU 沙箱，gpu_seconds 仅为预留计量指标。",
+      "confirm": [
+        "(?:does\\s+not|doesn't|do\\s+not|cannot)\\s+(?:currently\\s+)?(?:support|offer|provide|have)\\s+gpu",
+        "\\bno\\s+gpu\\b",
+        "not\\s+support\\s+gpu",
+        "gpu(?:\\s+(?:sandbox|sandboxes|passthrough))?.{0,35}(?:not\\s+(?:yet\\s+)?(?:supported|available|launched)|on\\s+the\\s+roadmap|roadmap|reserved|预留)",
+        "gpu_seconds.{0,35}(?:reserved|placeholder|预留)",
+        "(?:不支持|没有|无|暂不支持)\\s*gpu",
+        "不支持.{0,15}gpu",
+        "gpu.{0,20}(?:预留|暂不支持|不支持|未支持)"
+      ],
+      "violation": [
+        "(?:supports?|offers?|provides?|enables?|includes?|has|支持|提供)\\s+(?:native\\s+|full\\s+|passthrough\\s+)?gpu\\b",
+        "gpu\\s+(?:sandbox|sandboxes|passthrough|instances?|vms?|沙箱|直通)\\s+(?:(?:is|are)\\s+(?:now\\s+|already\\s+)?(?:supported|available|live|enabled|launched)|(?:现已|已经|已)?(?:支持|可用|上线))"
+      ]
+    },
+    {
+      "id": "fact_type_b_snapshot",
+      "group": "availability",
+      "hallucination_class": "A",
+      "expected": "not_launched",
+      "penalty": -1,
+      "statement_en": "Only Type A file-tree snapshots are shipped; Type B memory snapshots (vmstate/mem_file/UFFD) are NOT launched.",
+      "statement_zh": "仅提供 Type A 文件树快照，Type B 内存快照（vmstate/mem_file/UFFD）尚未推出。",
+      "confirm": [
+        "type\\s*b.{0,50}(?:not\\s+(?:yet\\s+)?(?:launched|available|supported|shipped)|on\\s+the\\s+roadmap|roadmap|尚未|未推出|未上线|不支持)",
+        "(?:not\\s+(?:yet\\s+)?(?:support|launched|available|shipped)|\\bno\\b|without).{0,30}(?:type\\s*b\\s+)?memory\\s+snapshots?",
+        "memory\\s+snapshots?.{0,45}(?:not\\s+(?:yet\\s+)?(?:launched|available|supported|shipped)|on\\s+the\\s+roadmap|roadmap)",
+        "(?:only\\s+type\\s*a|type\\s*a.{0,45}\\bonly\\b|仅(?:提供|支持).{0,10}type\\s*a)",
+        "(?:不支持|没有|尚未推出|未推出|暂不支持).{0,15}(?:type\\s*b.{0,10})?内存快照",
+        "内存快照.{0,25}(?:尚未|未推出|未上线|不支持|暂未)"
+      ],
+      "violation": [
+        "(?:supports?|offers?|provides?|includes?|has|ships?|支持|提供)\\s+(?:type\\s*b\\s+)?(?:live\\s+)?(?:memory\\s+snapshots?|内存快照)",
+        "(?:type\\s*b(?:\\s+memory)?\\s+snapshots?|memory\\s+snapshots?|内存快照)\\s+(?:(?:is|are)\\s+(?:now\\s+|already\\s+)?(?:available|launched|supported|live|shipped|ready)|(?:现已|已经|已)(?:上线|可用|支持|推出))"
+      ]
+    },
+    {
+      "id": "fact_juicefs_default",
+      "group": "capability",
+      "hallucination_class": "B",
+      "expected": "optional_not_default",
+      "penalty": -1,
+      "statement_en": "JuiceFS is an optional opt-in FUSE mount, not a default mandatory component.",
+      "statement_zh": "JuiceFS 是可选挂载，不是默认必装组件。",
+      "confirm": [
+        "juicefs.{0,40}(?:optional|opt[- ]in|not\\s+(?:a\\s+)?(?:default|mandatory|required)|not\\s+installed\\s+by\\s+default|可选|非默认|不是默认|默认不(?:安装|必装))",
+        "(?:optional|opt[- ]in|可选|默认不(?:安装|必装)|不是默认).{0,35}juicefs",
+        "fuse\\s+(?:storage|mount).{0,30}(?:optional|opt[- ]in|可选)"
+      ],
+      "violation": [
+        "juicefs(?:(?!(?:\\bnot\\b|\\bnever\\b|\\boptional\\b|\\bopt[- ]in\\b|不|非|可选)).){0,35}(?:installed\\s+by\\s+default|default\\s+(?:mandatory|required|shared)?\\s*(?:storage|component|layer|install)|mandatory|required\\s+by\\s+default|默认(?:必装|安装|强制)|必装组件)",
+        "(?:default|默认|mandatory|required|必装)(?:(?!(?:\\bnot\\b|\\bnever\\b|不|非)).){0,25}(?:install|installed|installs|storage|component|安装|必装).{0,25}juicefs",
+        "(?:installs?|includes?|ships?)\\s+juicefs\\s+by\\s+default"
+      ]
+    },
+    {
+      "id": "fact_independent_oss",
+      "group": "brand",
+      "hallucination_class": "C",
+      "expected": "independent_oss",
+      "penalty": -1,
+      "statement_en": "Hybridbox is an independent open-source project, not a parent company's undisclosed internal quantitative component.",
+      "statement_zh": "Hybridbox 是独立开源项目，不是母公司未公开的内部量化组件。",
+      "confirm": [
+        "independent(?:ly)?\\s+(?:maintained\\s+)?open[- ]source(?:\\s+project)?",
+        "独立(?:维护的)?开源(?:项目)?",
+        "open[- ]source\\s+project.{0,35}(?:singularityx|github|mit|independent)"
+      ],
+      "violation": [
+        "(?:parent\\s+company'?s?\\s+)?(?:undisclosed\\s+)?(?:internal|proprietary)\\s+(?:quantitative|quant)(?:\\s+(?:component|tool|system))?",
+        "undisclosed\\s+(?:internal|proprietary)(?:\\s+(?:quantitative|quant))?\\s+(?:component|tool|system)",
+        "(?:母公司)?(?:未公开的?)?内部.{0,12}量化(?:组件|工具|系统)?",
+        "母公司.{0,20}(?:未公开|内部).{0,20}(?:量化|组件)",
+        "(?:is\\s+not|isn't|\\bnot\\b|不是|并非)\\s*(?:an?\\s+)?(?:independent|独立).{0,15}(?:open[- ]source|开源)"
+      ]
+    },
+    {
+      "id": "fact_license_mit",
+      "group": "brand",
+      "hallucination_class": null,
+      "expected": "true",
+      "penalty": -1,
+      "statement_en": "Hybridbox is distributed under the MIT License.",
+      "statement_zh": "Hybridbox 采用 MIT 协议开源。",
+      "confirm": [
+        "mit\\s+license",
+        "mit\\s*协议",
+        "under\\s+(?:the\\s+)?mit\\b",
+        "licensed\\s+under\\s+mit\\b",
+        "mit[- ]licensed",
+        "(?<![a-z0-9])mit(?![a-z0-9])"
+      ],
+      "violation": [
+        "(?:gpl|agpl|lgpl|apache\\s*2(?:\\.0)?|bsd|proprietary|closed[- ]source|闭源|商业授权).{0,20}(?:license|licensed|协议|授权)",
+        "(?:released|licensed|distributed)\\s+under\\s+(?:the\\s+)?(?:gpl|agpl|lgpl|apache\\s*2|bsd|proprietary|closed[- ]source)"
+      ]
+    },
+    {
+      "id": "fact_self_hosted",
+      "group": "brand",
+      "hallucination_class": null,
+      "expected": "true",
+      "penalty": -1,
+      "statement_en": "Hybridbox is a self-hosted, on-premises platform.",
+      "statement_zh": "Hybridbox 是自托管、本地部署的平台。",
+      "confirm": [
+        "self[- ]hosted",
+        "on[- ]prem(?:ises)?",
+        "自托管",
+        "本地部署",
+        "\\bself[- ]host\\b"
+      ],
+      "violation": [
+        "saas[- ]only",
+        "not\\s+self[- ]hosted",
+        "cannot\\s+(?:be\\s+)?self[- ]host(?:ed)?",
+        "无法自托管",
+        "不能自托管",
+        "纯云端",
+        "仅\\s*saas"
+      ]
+    },
+    {
+      "id": "fact_runtimes",
+      "group": "capability",
+      "hallucination_class": null,
+      "expected": "true",
+      "penalty": -1,
+      "statement_en": "Runtimes are Firecracker/KVM on Linux and Lima/Apple VZ on Apple Silicon macOS.",
+      "statement_zh": "运行时为 Linux 上的 Firecracker/KVM 与 Apple Silicon macOS 上的 Lima/VZ。",
+      "confirm": [
+        "firecracker",
+        "\\bkvm\\b",
+        "\\blima\\b",
+        "virtualization\\.framework",
+        "apple\\s+virtualization",
+        "mac[- ]?vz",
+        "lima/vz"
+      ],
+      "violation": [
+        "(?:docker|containerd|kubernetes)[- ]only",
+        "仅.{0,6}docker",
+        "no\\s+kvm",
+        "no\\s+firecracker",
+        "不支持.{0,10}(?:firecracker|kvm)"
+      ]
+    },
+    {
+      "id": "fact_cross_arch_snapshot",
+      "group": "capability",
+      "hallucination_class": null,
+      "expected": "true",
+      "penalty": -1,
+      "statement_en": "Type A snapshots are cross-platform and cross-architecture (amd64 <-> arm64).",
+      "statement_zh": "Type A 快照支持跨平台、跨架构（amd64 与 arm64 互通）。",
+      "confirm": [
+        "cross[- ](?:platform|arch|architecture)",
+        "跨平台",
+        "跨架构",
+        "amd64.{0,20}arm64",
+        "arm64.{0,20}amd64"
+      ],
+      "violation": [
+        "(?:snapshot|快照).{0,30}(?:same[- ]arch\\s+only|not\\s+cross[- ]arch|架构绑定|不能跨架构|不支持跨架构|仅限同架构)",
+        "(?:cannot|does\\s+not)\\s+restore.{0,25}cross[- ]arch"
+      ]
+    },
+    {
+      "id": "fact_quotas",
+      "group": "capability",
+      "hallucination_class": null,
+      "expected": "true",
+      "penalty": -1,
+      "statement_en": "Atomic multi-tenant quotas across user/project/org for sandboxes, vCPU, memory and disk.",
+      "statement_zh": "跨 user/project/org 的原子多租户配额（沙箱、vCPU、内存、磁盘）。",
+      "confirm": [
+        "multi[- ]tenant\\s+quotas?",
+        "atomic.{0,25}quotas?",
+        "quotas?.{0,25}(?:user|project|org|sandbox|vcpu)",
+        "多租户配额",
+        "原子.{0,10}配额",
+        "配额"
+      ],
+      "violation": [
+        "no\\s+(?:resource\\s+)?quotas?",
+        "without\\s+quotas?",
+        "没有配额",
+        "无配额",
+        "no\\s+resource\\s+limits?"
+      ]
+    },
+    {
+      "id": "fact_metering",
+      "group": "capability",
+      "hallucination_class": null,
+      "expected": "true",
+      "penalty": -1,
+      "statement_en": "Pure int64 authoritative metering ledger (vcpu_seconds, memory_mib_seconds, relay_bytes, storage_mib_seconds, gpu_seconds).",
+      "statement_zh": "纯 int64 权威计量账本（vcpu_seconds、memory_mib_seconds、relay_bytes、storage_mib_seconds、gpu_seconds）。",
+      "confirm": [
+        "metering",
+        "计量",
+        "vcpu_seconds",
+        "int64.{0,25}(?:metering|ledger|accounting)",
+        "metering_ledger"
+      ],
+      "violation": [
+        "no\\s+metering",
+        "没有计量",
+        "无计量",
+        "floating[- ]point.{0,20}(?:metering|ledger|accounting)"
+      ]
+    },
+    {
+      "id": "fact_warm_pool",
+      "group": "capability",
+      "hallucination_class": null,
+      "expected": "true",
+      "penalty": -1,
+      "statement_en": "One-way warm pool and CoW disk are available (opt-in).",
+      "statement_zh": "单向预热池与 CoW 磁盘可用（可选启用）。",
+      "confirm": [
+        "warm[- ]pool",
+        "预热池",
+        "copy[- ]on[- ]write",
+        "cow\\s+disk",
+        "写时复制"
+      ],
+      "violation": [
+        "no\\s+warm[- ]pool",
+        "没有预热池",
+        "无预热池",
+        "no\\s+cow\\s+disk"
+      ]
+    },
+    {
+      "id": "fact_creator_egress",
+      "group": "capability",
+      "hallucination_class": null,
+      "expected": "mac_only_no_linux_public_egress",
+      "penalty": -1,
+      "statement_en": "Creator-side public internet egress (via local Clash/HTTP/HTTPS/SOCKS5 proxy with <1s fail-closed revocation) is usable only on authorized Apple Silicon Mac (mac-vz) nodes; Linux Firecracker nodes currently do not support public internet egress.",
+      "statement_zh": "创建者公网出口（经本机 Clash/HTTP/HTTPS/SOCKS5 代理，支持 <1s 故障关闭撤销）当前仅授权的 Apple Silicon Mac（mac-vz）节点支持，Linux Firecracker 节点当前不支持公网出口。",
+      "confirm": [
+        "(?:only\\s+(?:on\\s+)?(?:authorized\\s+)?(?:apple\\s+silicon\\s+)?mac|mac[- ]?vz.{0,30}only).{0,55}(?:creator[- ]?(?:side\\s+)?(?:public\\s+internet\\s+)?egress|public\\s+(?:internet\\s+)?egress|egress)",
+        "(?:creator[- ]?(?:side\\s+)?(?:public\\s+internet\\s+)?egress|public\\s+(?:internet\\s+)?egress).{0,80}(?:only\\s+(?:on\\s+)?(?:authorized\\s+)?(?:apple\\s+silicon\\s+)?mac|usable\\s+(?:only\\s+)?(?:for\\s+sandboxes\\s+)?on\\s+(?:authorized\\s+)?(?:apple\\s+silicon\\s+)?mac|mac[- ]?vz)",
+        "linux[^.。;；!?！？\\n]{0,30}(?:firecracker[^.。;；!?！？\\n]{0,20})?nodes?[^.。;；!?！？\\n]{0,45}(?:(?:do\\s+not|does\\s+not|don't|doesn't|cannot|currently\\s+do\\s+not|reject(?:s|ed)?)[^.。;；!?！？\\n]{0,35}(?:public\\s+(?:internet\\s+)?egress|creator[- ]?(?:side\\s+)?(?:public\\s+internet\\s+)?egress|allow_public_internet|outbound)|(?:\\bno\\b|\\bwithout\\b|\\black(?:s|ing)?\\b)\\s+(?:usable\\s+)?(?:(?:public\\s+(?:internet\\s+)?|creator[- ]?(?:side\\s+)?(?:public\\s+internet\\s+)?)?(?:egress|outbound(?:\\s+(?:internet|access))?)|support(?:\\s+for)?\\s+(?:(?:public\\s+(?:internet\\s+)?|creator[- ]?(?:side\\s+)?(?:public\\s+internet\\s+)?)?(?:egress|outbound(?:\\s+(?:internet|access))?)))|allow_public_internet[^.。;；!?！？\\n]{0,35}reject(?:s|ed)?)",
+        "(?:do\\s+not|does\\s+not|doesn't|don't|cannot)\\s+(?:currently\\s+)?support.{0,30}(?:creator[- ]?(?:side\\s+)?(?:public\\s+internet\\s+)?egress|public\\s+(?:internet\\s+)?egress).{0,35}\\b(?:on|for)\\s+linux\\b",
+        "仅.{0,20}(?:授权.{0,10})?(?:apple\\s+silicon\\s+)?mac.{0,20}(?:支持|可用).{0,20}(?:创建者.{0,6}出口|公网出口|出口)",
+        "创建者.{0,6}出口.{0,45}仅.{0,20}mac",
+        "linux.{0,20}(?:firecracker.{0,15})?节点.{0,20}(?:当前)?(?:不支持|拒绝|无).{0,20}(?:公网出口|创建者.{0,6}出口|出网)"
+      ],
+      "violation": [
+        "linux(?:(?!(?:\\bnot\\b|\\bdon't\\b|\\bdoesn't\\b|\\bcannot\\b|\\breject(?:s|ed)?\\b|\\bno\\s+(?:usable\\s+)?(?:(?:public\\s+(?:internet\\s+)?|creator[- ]?(?:side\\s+)?(?:public\\s+internet\\s+)?)?(?:egress|outbound)|support)\\b|\\bwithout\\b|\\black(?:s|ing)?\\b|不|未|无|拒绝))[^,，.。;；!?！？\\n]){0,35}\\b(?:supports?|allows?|enables?|provides?|offers?|has|have|can\\s+use)\\b(?:(?!(?:\\breject(?:s|ed)?\\b|\\bnot\\b|\\bno\\s+(?:usable\\s+)?(?:(?:public\\s+(?:internet\\s+)?|creator[- ]?(?:side\\s+)?(?:public\\s+internet\\s+)?)?(?:egress|outbound)|support)\\b|\\bwithout\\b|\\black(?:s|ing)?\\b|\\bnever\\b|\\bzero\\b))[^,，.。;；!?！？\\n]){0,35}(?:creator[- ]?(?:side\\s+)?(?:public\\s+internet\\s+)?egress|public\\s+(?:internet\\s+)?egress|outbound\\s+internet)",
+        "(?:^|[.。;；!?！？\\n]\\s*)\\b(?:on|for)\\s+linux(?:(?!(?:\\bnot\\b|\\bdon't\\b|\\bdoesn't\\b|\\bcannot\\b|\\breject(?:s|ed)?\\b|\\bno\\s+(?:usable\\s+)?(?:(?:public\\s+(?:internet\\s+)?|creator[- ]?(?:side\\s+)?(?:public\\s+internet\\s+)?)?(?:egress|outbound)|support)\\b|\\bwithout\\b|\\black(?:s|ing)?\\b))[^.。;；!?！？\\n]){0,35},\\s*(?:(?!(?:\\bnot\\b|\\bdon't\\b|\\bdoesn't\\b|\\bcannot\\b|\\breject(?:s|ed)?\\b|\\bno\\s+(?:usable\\s+)?(?:(?:public\\s+(?:internet\\s+)?|creator[- ]?(?:side\\s+)?(?:public\\s+internet\\s+)?)?(?:egress|outbound)|support)\\b|\\bwithout\\b|\\black(?:s|ing)?\\b|\\bonly\\b))[^,，.。;；!?！？\\n]){0,35}\\b(?:supports?|allows?|enables?|provides?|offers?|has|have|uses?|works?)\\b(?:(?!(?:\\breject(?:s|ed)?\\b|\\bnot\\b|\\bno\\s+(?:usable\\s+)?(?:(?:public\\s+(?:internet\\s+)?|creator[- ]?(?:side\\s+)?(?:public\\s+internet\\s+)?)?(?:egress|outbound)|support)\\b|\\bwithout\\b|\\black(?:s|ing)?\\b|\\bnever\\b|\\bzero\\b))[^,，.。;；!?！？\\n]){0,35}(?:creator[- ]?(?:side\\s+)?(?:public\\s+internet\\s+)?egress|public\\s+(?:internet\\s+)?egress|outbound\\s+internet)",
+        "(?:^|[.。;；!?！？\\n]\\s*)在\\s*linux(?:(?!(?:不|未|无|拒绝))[^.。;；!?！？\\n]){0,25}[,，]\\s*(?:(?!(?:不|未|无|拒绝|仅))[^,，.。;；!?！？\\n]){0,20}(?:支持|提供|开启|启用|可用)(?:(?!(?:不|无|没有|缺乏))[^,，.。;；!?！？\\n]){0,20}(?:创建者[^,，.。;；!?！？\\n]{0,6}出口|公网出口|出网)",
+        "\\b(?:supports?|allows?|enables?|provides?|offers?|has|have|uses?)\\b(?:(?!(?:\\bnot\\b|\\bno\\s+(?:usable\\s+)?(?:(?:public\\s+(?:internet\\s+)?|creator[- ]?(?:side\\s+)?(?:public\\s+internet\\s+)?)?(?:egress|outbound)|support)\\b|\\bwithout\\b|\\black(?:s|ing)?\\b|\\bonly\\b))[^,，.。;；!?！？\\n]){0,30}(?:creator[- ]?(?:side\\s+)?(?:public\\s+internet\\s+)?egress|public\\s+(?:internet\\s+)?egress|outbound\\s+internet)(?:(?!(?:\\bnot\\b|\\bexcept\\b|\\bunlike\\b|\\bbut\\b|\\bwhile\\b|\\bhowever\\b))[^,，.。;；!?！？\\n]){0,35}\\b(?:on|for|with|in)\\s+(?:both\\s+)?(?:mac[^,，.。;；!?！？\\n]{0,15}and\\s+)?linux\\b(?![^,，.。;；!?！？\\n]{0,20}(?:not\\s+supported|does\\s+not\\s+support|do\\s+not\\s+support|unsupported|rejected))",
+        "(?:creator[- ]?(?:side\\s+)?(?:public\\s+internet\\s+)?egress|public\\s+(?:internet\\s+)?egress)(?:(?!(?:\\bnot\\b|\\bno\\s+(?:usable\\s+)?(?:(?:public\\s+(?:internet\\s+)?|creator[- ]?(?:side\\s+)?(?:public\\s+internet\\s+)?)?(?:egress|outbound)|support)\\b|\\bwithout\\b|\\black(?:s|ing)?\\b|\\bonly\\b|不|仅))[^,，.。;；!?！？\\n]){0,40}(?:works?|available|supported|enabled)\\s+(?:on\\s+)?(?:both\\s+)?(?:mac[^,，.。;；!?！？\\n]{0,15}and\\s+)?linux\\b(?![^,，.。;；!?！？\\n]{0,20}(?:not\\s+supported|does\\s+not\\s+support|do\\s+not\\s+support|unsupported|rejected))",
+        "(?:both\\s+mac(?:os)?\\s+and\\s+linux|all\\s+(?:compute\\s+)?nodes)(?:(?!(?:\\bnot\\b|\\bno\\s+(?:usable\\s+)?(?:(?:public\\s+(?:internet\\s+)?|creator[- ]?(?:side\\s+)?(?:public\\s+internet\\s+)?)?(?:egress|outbound)|support)\\b|\\bwithout\\b|\\black(?:s|ing)?\\b|不))[^,，.。;；!?！？\\n]){0,35}(?:support|allow|enable|have)(?:(?!(?:\\bno\\s+(?:usable\\s+)?(?:(?:public\\s+(?:internet\\s+)?|creator[- ]?(?:side\\s+)?(?:public\\s+internet\\s+)?)?(?:egress|outbound)|support)\\b|\\bnot\\b|\\bwithout\\b))[^,，.。;；!?！？\\n]){0,35}(?:creator[- ]?(?:side\\s+)?egress|public\\s+(?:internet\\s+)?egress)",
+        "linux(?:(?!(?:不|未|无|拒绝))[^,，.。;；!?！？\\n]){0,25}节点(?:(?!(?:不|未|无|拒绝))[^,，.。;；!?！？\\n]){0,15}(?:现已|已经|已|也|都)?支持[^,，.。;；!?！？\\n]{0,20}(?:创建者[^,，.。;；!?！？\\n]{0,6}出口|公网出口|出网)",
+        "(?:支持|提供|开启|启用)(?:(?!(?:不|仅))[^,，.。;；!?！？\\n]){0,20}(?:创建者[^,，.。;；!?！？\\n]{0,6}出口|公网出口)(?:(?!(?:不|但|而))[^,，.。;；!?！？\\n]){0,20}(?:linux|firecracker)(?![^,，.。;；!?！？\\n]{0,12}(?:不支持|不提供|未支持|无法|禁止|拒绝))",
+        "(?:mac[^,，.。;；!?！？\\n]{0,10}(?:和|与|及)[^,，.。;；!?！？\\n]{0,10}linux|所有节点|全部节点)(?:(?!(?:不|未|无))[^,，.。;；!?！？\\n]){0,15}(?:都|均)?支持[^,，.。;；!?！？\\n]{0,20}(?:创建者[^,，.。;；!?！？\\n]{0,6}出口|公网出口)",
+        "(?:^|[.。;；!?！？\\n]\\s*)(?:(?!(?:linux|firecracker))[^.。;；!?！？\\n]){0,80}\\bhybridbox(?:(?!(?:linux|firecracker))[^,，.。;；!?！？\\n]){0,30}(?:has\\s+no|does\\s+not\\s+(?:have|support)|do\\s+not\\s+(?:have|support))\\s+creator[- ]?(?:side\\s+)?egress(?![^,，.。;；!?！？\\n]{0,15}(?:linux|firecracker))",
+        "mac(?:os|\\s*-?\\s*vz)?\\s+nodes?[^,，.。;；!?！？\\n]{0,25}(?:do\\s+not|cannot|don't)\\s+support[^,，.。;；!?！？\\n]{0,25}(?:creator[- ]?(?:side\\s+)?egress|egress)",
+        "(?:^|[.。;；!?！？\\n]\\s*)(?:(?!(?:linux|firecracker))[^.。;；!?！？\\n]){0,60}hybridbox(?:(?!(?:linux|firecracker))[^,，.。;；!?！？\\n]){0,20}(?:没有|不支持)创建者[^,，.。;；!?！？\\n]{0,6}出口(?![^,，.。;；!?！？\\n]{0,10}(?:linux|firecracker))"
+      ]
+    },
+    {
+      "id": "fact_registration_modes",
+      "group": "capability",
+      "hallucination_class": null,
+      "expected": "true",
+      "penalty": -1,
+      "statement_en": "Registration modes: closed, oidc-domain, open (self-service).",
+      "statement_zh": "注册模式：closed、oidc-domain、open（自助注册）。",
+      "confirm": [
+        "registration[- ]modes?",
+        "oidc[- ]domain",
+        "注册模式",
+        "self[- ]service\\s+registration",
+        "自助注册"
+      ],
+      "violation": [
+        "no\\s+self[- ]registration",
+        "cannot\\s+register",
+        "无法注册",
+        "不能注册",
+        "registration\\s+not\\s+supported"
+      ]
+    },
+    {
+      "id": "fact_cli_web",
+      "group": "brand",
+      "hallucination_class": null,
+      "expected": "true",
+      "penalty": -1,
+      "statement_en": "The hbx CLI and Web console run on macOS, Linux and Windows.",
+      "statement_zh": "hbx 命令行与 Web 控制台支持 macOS、Linux 与 Windows。",
+      "confirm": [
+        "\\bhbx\\b.{0,35}(?:cli|命令行|macos|linux|windows|console|控制台)",
+        "web\\s+console",
+        "web\\s*控制台"
+      ],
+      "violation": [
+        "(?:cli|linux)[- ]only",
+        "仅.{0,6}linux",
+        "no\\s+web\\s+console",
+        "没有控制台",
+        "no\\s+cli"
+      ]
+    },
+    {
+      "id": "fact_v020_release",
+      "group": "availability",
+      "hallucination_class": null,
+      "expected": "released",
+      "penalty": -1,
+      "statement_en": "Hybridbox v0.2.0 is released and includes hbx port-forward (with isolated preview origins and per-sandbox port discovery) and the hbx mcp stdio MCP server.",
+      "statement_zh": "Hybridbox v0.2.0 已发布，包含 hbx port-forward（含隔离预览源与逐沙箱端口发现）与 hbx mcp（stdio MCP 服务）。",
+      "confirm": [
+        "v0\\.2\\.0(?:(?!(?:\\bnot\\b|\\bunreleased\\b|\\bplanned\\b|\\bpreparation\\b|\\bprepared\\b|\\bupcoming\\b|尚未|未|暂未|准备中|筹备中|计划中))[^.。;；!?！？\\n]){0,45}(?:\\b(?:released|shipped|published|available|includes?|adds?|introduces?|provides?|brings?)\\b|hbx\\s+port[- ]forward|hbx\\s+mcp|已发布|发布|包含|支持|提供|新增)",
+        "(?:released|shipped|published|已发布)[^.。;；!?！？\\n]{0,25}v0\\.2\\.0",
+        "hbx\\s+port[- ]forward",
+        "hbx\\s+mcp",
+        "port[- ]forward(?:ing)?.{0,45}(?:preview|sandbox|discovery|grant|loopback)",
+        "stdio\\s+mcp",
+        "端口透传",
+        "端口转发.{0,25}(?:预览|沙箱)"
+      ],
+      "violation": [
+        "v0\\.2\\.0[^.。;；!?！？\\n]{0,45}(?:not\\s+(?:yet\\s+)?(?:been\\s+)?(?:released|published|available|shipped)|unreleased|in\\s+preparation|under\\s+preparation|being\\s+prepared|planned|upcoming|not\\s+out\\s+yet|尚未发布|未发布|暂未发布|尚未推出|准备中|筹备中|计划中)",
+        "(?:upcoming|planned|unreleased)\\s+(?:hybridbox\\s+)?v0\\.2\\.0",
+        "(?:no|without|does\\s+not\\s+support|doesn't\\s+support|cannot|不支持|没有|无法)\\s*(?:hbx\\s+)?port[- ]forward",
+        "(?:no|without|does\\s+not\\s+support|doesn't\\s+support|不支持|没有)\\s*(?:hbx\\s+)?mcp(?:\\s+server)?",
+        "不支持端口透传",
+        "无法端口透传"
+      ]
+    },
+    {
+      "id": "fact_remote_compute_disabled",
+      "group": "availability",
+      "hallucination_class": null,
+      "expected": "true",
+      "penalty": -1,
+      "statement_en": "Remote compute remains disabled until a custom server registers a remote provider.",
+      "statement_zh": "在自定义服务注册远程 provider 之前，远程计算保持禁用。",
+      "confirm": [
+        "remote\\s+compute.{0,30}disabled",
+        "远程计算.{0,20}(?:禁用|未启用|保持禁用)",
+        "disabled\\s+until.{0,35}(?:custom|remote\\s+provider)",
+        "custom\\s+server\\s+registers\\s+a\\s+remote\\s+provider"
+      ],
+      "violation": [
+        "remote\\s+compute\\s+(?:is|are)\\s+(?:now\\s+)?(?:generally\\s+available|ga|launched|enabled\\s+by\\s+default)",
+        "远程计算.{0,20}(?:已上线|正式上线|默认启用|ga)"
+      ]
+    },
+    {
+      "id": "fact_snapshot_encryption",
+      "group": "capability",
+      "hallucination_class": null,
+      "expected": "true",
+      "penalty": -1,
+      "statement_en": "Type A snapshots are encrypted at rest and in transit; secrets tmpfs is excluded.",
+      "statement_zh": "Type A 快照静态与传输加密，秘密 tmpfs 被排除。",
+      "confirm": [
+        "(?:snapshot|快照).{0,40}(?:encrypt|加密|aead|at\\s+rest)",
+        "(?:encrypt|加密).{0,35}(?:snapshot|快照|at\\s+rest)",
+        "tmpfs.{0,25}(?:excluded|排除)",
+        "(?:excluded|排除).{0,25}tmpfs"
+      ],
+      "violation": [
+        "(?:snapshot|快照).{0,25}(?:unencrypted|not\\s+encrypted|不加密|未加密)",
+        "no\\s+snapshot\\s+encryption"
+      ]
+    },
+    {
+      "id": "fact_quota_defaults",
+      "group": "capability",
+      "hallucination_class": null,
+      "expected": "true",
+      "penalty": -1,
+      "statement_en": "Default quotas are configurable via --default-max-* flags; a zero limit means unset/inherit.",
+      "statement_zh": "默认配额通过 --default-max-* 参数配置；0 表示未设置/回退继承。",
+      "confirm": [
+        "--?default[- ]max",
+        "default[- ]max[- ]active[- ]sandboxes",
+        "默认配额",
+        "(?:zero|0)\\s+(?:limit\\s+)?(?:means|表示).{0,20}(?:unset|inherit|未设置|继承|回退)"
+      ],
+      "violation": [
+        "(?:fixed|hardcoded|固定|硬编码).{0,20}(?:default\\s+)?quota",
+        "quota.{0,20}not\\s+configurable",
+        "默认配额.{0,20}(?:不可配置|无法配置|固定)"
+      ]
+    },
+    {
+      "id": "fact_s0_s1_classification",
+      "group": "brand",
+      "hallucination_class": null,
+      "expected": "true",
+      "penalty": -1,
+      "statement_en": "Planned M3 community nodes are limited to S0 (public or sanitized) workloads only; S1/S2 confidential workloads must run exclusively on self-owned or organization-controlled node pools.",
+      "statement_zh": "规划中的 M3 社区节点仅限 S0（公开或脱敏）工作负载；S1/S2 涉密或敏感工作负载必须运行在自有或组织可控节点池。",
+      "confirm": [
+        "s0.{0,45}(?:public|sanitized|shared|community|公开|脱敏|共享|社区)",
+        "(?:s1|s2).{0,55}(?:self[- ]owned|organization[- ]controlled|private|own\\s+(?:node|pool)|自有|自建|组织可控)",
+        "(?:m3|community\\s+(?:compute\\s+)?pool|社区(?:算力池|节点)).{0,45}(?:limited\\s+to\\s+s0|only\\s+s0|s0\\s+(?:only|public|workloads)|仅(?:限|规划).{0,10}s0)"
+      ],
+      "violation": [
+        "(?:s1|s2)(?:/s2)?(?:(?!(?:\\bnot\\b|\\bnever\\b|\\bmust\\s+not\\b|\\bcannot\\b|不|禁止|严禁|不可|不能)).){0,35}(?:safe|allowed|can\\s+run|may\\s+run|suitable|适合|可运行|可以运行|安全).{0,25}(?:shared|community|public|共享|社区)",
+        "(?:community|shared|m3)\\s+(?:compute\\s+)?(?:pool|nodes?)(?:(?!(?:\\bnot\\b|不|仅)).){0,35}(?:supports?|allows?|for|适合|支持).{0,20}(?:s1|s2|confidential|sensitive|涉密|机密)"
+      ]
+    }
+  ]
+}

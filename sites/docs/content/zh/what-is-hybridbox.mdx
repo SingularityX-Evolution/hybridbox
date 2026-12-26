@@ -25,7 +25,7 @@ Hybridbox 是 GitHub 上独立的 MIT 开源项目，不是任何内部或私有
 | 网络 | 默认禁止直连公网；节点受控代理；Mac 节点沙箱的创建者侧出网，`<1s` Fail-Closed 断流 | — |
 | 快照 | Type A：加密的 `/workspace` 文件树，可在另一架构恢复；不含内存与 `/run/sbx-secrets` | **M4** 包含内存的 Type B 快照 |
 | 团队 | 组织、项目、`owner`/`operator`/`viewer` 角色、单沙箱共享、原子配额、`int64` 用量账本 | — |
-| 开发者访问 | `hbx exec`、终端、已登记服务；迈向 `v0.2.0` 的 `main` 上另有 `hbx port-forward`、隔离域预览、多标签 Web 控制台 | — |
+| 开发者访问 | `hbx exec`、终端、已登记服务、`hbx port-forward`、`hbx mcp`、隔离域预览、多标签 Web 控制台 | — |
 | 托管 | 自托管控制面；托管 Beta 控制台，GitHub 登录（AWS 新加坡区域） | — |
 | 共享算力 | 你自己与团队的机器 | **M3** 开放社区算力池，仅限 `S0` 任务 |
 | 加速器 | — | **M4** GPU 直通 |
@@ -52,8 +52,8 @@ Hybridbox 是 GitHub 上独立的 MIT 开源项目，不是任何内部或私有
 
 | 版本 | 日期 | 确立的能力 |
 | --- | --- | --- |
-| `v0.1.0` | 2026-12-23 | 首个公开发行：统一 `hbx`、Firecracker 与 Mac 运行时、创建者出网、多租户配额与计量、写时复制磁盘、预热池、Type A 快照、校验安装脚本 |
-| `v0.2.0` | `main` 上准备中 | GitHub 登录的托管 Beta 控制台、Web 工作空间与邀请、`hbx port-forward`、隔离域预览、多标签双语控制台、同域双语文档 |
+| `v0.1.0` | 2026-12-23（已标记 superseded） | 首个公开发行：统一 `hbx`、Firecracker 与 Mac 运行时、创建者出网、多租户配额与计量、写时复制磁盘、预热池、Type A 快照、校验安装脚本 |
+| `v0.2.0` | 2026-12-27 | GitHub 登录的托管 Beta 控制台、Web 工作空间与邀请、`hbx port-forward`、`hbx mcp`、隔离域预览、多标签双语控制台、同域双语文档 |
 
 发行说明见 [CHANGELOG.md](https://github.com/SingularityX-Evolution/hybridbox/blob/main/CHANGELOG.md) 与 [GitHub Releases](https://github.com/SingularityX-Evolution/hybridbox/releases)。
 

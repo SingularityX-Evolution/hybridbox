@@ -28,7 +28,7 @@ hbx tenant quotas get|set [--project ID] [--target-project ID] [--scope user|pro
 Quota set replaces the scope's limits. Omitted or zero limits inherit defaults.`
 
 func runTenant(a *app, ctx context.Context, args []string) error {
-	usage := errors.New(tenantUsage)
+	usage := usageError(tenantUsage)
 	if len(args) == 0 {
 		return usage
 	}
@@ -169,7 +169,7 @@ func runTenant(a *app, ctx context.Context, args []string) error {
 			return usage
 		}
 	}
-	cfg, err := client.Load(a.readConfigPath())
+	cfg, err := a.loadConfig()
 	if err != nil {
 		return err
 	}
@@ -185,6 +185,9 @@ func runTenant(a *app, ctx context.Context, args []string) error {
 		}
 		path = "/v1/projects/" + cfg.Project + "/members"
 	}
+	if action == "use" {
+		return a.selectProject(ctx, cfg)
+	}
 	c, err := client.New(cfg)
 	if err != nil {
 		return err
@@ -193,15 +196,6 @@ func runTenant(a *app, ctx context.Context, args []string) error {
 	var result json.RawMessage
 	if err := c.Do(ctx, method, path, body, &result, ""); err != nil {
 		return err
-	}
-	if action == "use" {
-		var info protocol.IdentityInfo
-		if json.Unmarshal(result, &info) != nil || info.Project != cfg.Project || info.Subject == "" || info.OrgID == "" {
-			return errors.New("control did not confirm project selection")
-		}
-		if err := client.Save(a.config, cfg); err != nil {
-			return err
-		}
 	}
 	return a.print(result)
 }

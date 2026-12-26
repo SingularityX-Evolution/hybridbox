@@ -88,3 +88,38 @@ func createPrivateFile(path string, data []byte) error {
 	}
 	return err
 }
+
+// ReadSettingsFile accepts regular editor settings with ordinary permissions.
+func ReadSettingsFile(path string) ([]byte, error) {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, ErrNotPrivateFile
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if current, err := f.Stat(); err != nil || !os.SameFile(st, current) {
+		return nil, ErrNotPrivateFile
+	}
+	return io.ReadAll(f)
+}
+
+// WriteSettingsFile installs editor settings with mode 0600.
+func WriteSettingsFile(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	if st, err := os.Lstat(path); err == nil {
+		if !st.Mode().IsRegular() {
+			return ErrNotPrivateFile
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return writePrivateFile(path, data)
+}

@@ -16,8 +16,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,6 +31,11 @@ import (
 )
 
 type Config struct {
+	RegistrationRPS, RegistrationSubjectRPS, SandboxCreateRPS                         float64
+	RegistrationBurst, RegistrationSubjectBurst, SandboxCreateBurst                   int
+	MaxOpenRegistrations, MaxInflightSandboxCreates, MaxInflightSandboxCreatesPerUser int
+
+	Version                                                     string
 	SnapshotStoreURL, SnapshotStoreBucket, SnapshotStorePrefix  string
 	SnapshotStoreRegion, SnapshotStoreLocalDir, SnapshotKEKPath string
 	DefaultMaxSnapshots, DefaultMaxSnapshotMiB                  int
@@ -52,6 +59,7 @@ type Config struct {
 	RemoteFactories                      map[string]RemoteProviderFactory
 }
 type Server struct {
+	admission          admissionState
 	cancelM2           context.CancelFunc
 	closeOnce          sync.Once
 	closeErr           error
@@ -146,12 +154,13 @@ type actor struct {
 	node           *protocol.Node
 }
 type apiError struct {
-	status    int
-	code, msg string
+	status     int
+	code, msg  string
+	retryAfter int
 }
 
 func (e *apiError) Error() string             { return e.msg }
-func fail(status int, code, msg string) error { return &apiError{status, code, msg} }
+func fail(status int, code, msg string) error { return &apiError{status: status, code: code, msg: msg} }
 func (cfg *Config) normalizeExtraClientIDs() error {
 	seen := map[string]bool{cfg.ClientID: true}
 	var extra []string
@@ -339,10 +348,92 @@ func (s *Server) Close() error {
 	})
 	return s.closeErr
 }
+
+// IsGlobalUnicast also accepts documentation, transition, benchmarking
+// and shared networks. Keep the discovery filter aligned with egress policy.
+var specialIssuerRanges = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"), netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("192.31.196.0/24"), netip.MustParsePrefix("192.52.193.0/24"),
+	netip.MustParsePrefix("192.88.99.0/24"), netip.MustParsePrefix("192.175.48.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"), netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"), netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("168.63.129.16/32"),
+	netip.MustParsePrefix("2001::/23"), netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("2002::/16"), netip.MustParsePrefix("2620:4f:8000::/48"),
+	netip.MustParsePrefix("3fff::/20"),
+}
+
+func publicIssuerHost(host string) bool {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if ip.Zone() != "" || ip.IsPrivate() || !ip.IsGlobalUnicast() {
+			return false
+		}
+		// Only allocated IPv6 global unicast space, excluding NAT64 and mapped IPv4.
+		if ip.Is6() && !netip.MustParsePrefix("2000::/3").Contains(ip) {
+			return false
+		}
+		for _, prefix := range specialIssuerRanges {
+			if prefix.Contains(ip) {
+				return false
+			}
+		}
+		return true
+	}
+	if !strings.Contains(host, ".") || len(host) > 253 {
+		return false
+	}
+	for _, suffix := range []string{"localhost", "local", "localdomain", "internal", "home.arpa", "lan", "invalid", "metadata.azure.com", "metadata.tencentyun.com"} {
+		if host == suffix || strings.HasSuffix(host, "."+suffix) {
+			return false
+		}
+	}
+	// Do not treat non-canonical numeric IP spellings as public hostnames.
+	for _, label := range strings.Split(host, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, c := range label {
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+		}
+	}
+	tld := host[strings.LastIndexByte(host, '.')+1:]
+	return tld[0] >= 'a' && tld[0] <= 'z'
+}
+
+// Discovery never publishes OIDCConnectAddress, development endpoints or
+// private network addresses. Such deployments require explicit --issuer.
+func publicIssuer(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Scheme != "https" {
+		return ""
+	}
+	if !publicIssuerHost(strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")) {
+		return ""
+	}
+	return raw
+}
+
 func (s *Server) Handler() http.Handler { return http.HandlerFunc(s.serve) }
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if r.URL.Path == "/v1/discovery" {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			http.Error(w, "method not allowed", 405)
+			return
+		}
+		issuer := publicIssuer(s.cfg.Issuer)
+		v := s.cfg.Version
+		if v == "" {
+			v = "dev"
+		}
+		write(w, 200, map[string]string{"api_version": protocol.Version, "version": v, "oidc_client_id": s.cfg.ClientID, "oidc_issuer": issuer})
+		return
+	}
 	if r.URL.Path == "/healthz" && r.Method == http.MethodGet {
 		if s.store.db.cloud() {
 			// Serialize local writer checks, but never hold the business mutex
@@ -418,7 +509,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		s.serveNodeEvents(w, r, a)
 		return
 	}
-	s.mu.Lock()
+	if err := s.mu.LockContext(r.Context()); err != nil {
+		return
+	}
 	defer s.mu.Unlock()
 	if r.Context().Err() != nil {
 		return
@@ -771,6 +864,9 @@ func write(w http.ResponseWriter, status int, v any) {
 func writeError(w http.ResponseWriter, e error) {
 	var a *apiError
 	if errors.As(e, &a) {
+		if a.retryAfter > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(a.retryAfter))
+		}
 		write(w, a.status, protocol.APIError{Code: a.code, Message: a.msg})
 		return
 	}

@@ -87,7 +87,7 @@ func TestHelpListsClientCommands(t *testing.T) {
 	if err := run(context.Background(), []string{"--help"}, strings.NewReader(""), &out, &stderr); err != nil || stderr.Len() != 0 {
 		t.Fatalf("help: %v, stderr %q", err, stderr.String())
 	}
-	for _, want := range []string{"Developer / Sandbox", "Creator Egress", "version", "daemon", "usage", "metering", "login", "nodes | list", "catalog", "operations", "create NAME", "--cpu N", "--memory MIB", "--disk GIB", "start|stop|force-stop|delete", "resize NAME", "members", "share list", "share set", "share revoke", "revoke --kind", "remote templates|list|get|create|start|stop|suspend|resume|delete|operations|exec", "exec NAME -- ARGV", "mcp ", "port-forward NAME", "connect NAME SERVICE", "terminal NAME"} {
+	for _, want := range []string{"Developer / Sandbox", "Creator Egress", "version", "daemon", "usage", "metering", "login", "nodes | list", "catalog", "operations", "create [NAME]", "--cpu N", "--memory MIB", "--disk GIB", "start|stop|force-stop|delete", "resize NAME", "members", "share list", "share set", "share revoke", "revoke --kind", "remote templates|list|get|create|start|stop|suspend|resume|delete|operations|exec", "exec NAME -- ARGV", "mcp ", "port-forward NAME", "connect NAME SERVICE", "terminal NAME"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("help is missing %q", want)
 		}
@@ -139,7 +139,7 @@ func TestCreateSendsRequestedResources(t *testing.T) {
 	if err := os.WriteFile(env, []byte(`{"id":"ubuntu","arch":"arm64","image":"img","image_sha256":"abc"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	out, _, err := callRemoteCLI(config, []string{"--json", "create", "research", "--node", "studio", "--runtime", "mac-vz", "--environment", env, "--cpu", "4", "--memory", "8192", "--disk", "64", "--idempotency-key", "stable-create-key"}, "")
+	out, _, err := callRemoteCLI(config, []string{"--json", "create", "--no-wait", "research", "--node", "studio", "--runtime", "mac-vz", "--environment", env, "--cpu", "4", "--memory", "8192", "--disk", "64", "--idempotency-key", "stable-create-key"}, "")
 	if err != nil || !strings.Contains(out, `"id":"op-create"`) {
 		t.Fatalf("out=%s err=%v", out, err)
 	}
@@ -157,9 +157,9 @@ func TestLifecycleActionsUseObservedRevision(t *testing.T) {
 		action string
 		resize *protocol.VMSizing
 	}{
-		{[]string{"stop", "research"}, "stop", nil},
+		{[]string{"stop", "--no-wait", "research"}, "stop", nil},
 		{[]string{"force-stop", "research"}, "force-stop", nil},
-		{[]string{"delete", "research"}, "delete-compute", nil},
+		{[]string{"delete", "--yes", "--no-wait", "research"}, "delete-compute", nil},
 		{[]string{"resize", "research", "--cpu", "6", "--memory", "12288"}, "resize", &protocol.VMSizing{VCPU: 6, MemoryMiB: 12288}},
 	} {
 		t.Run(tc.action, func(t *testing.T) {

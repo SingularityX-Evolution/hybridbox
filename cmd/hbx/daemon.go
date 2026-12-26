@@ -36,11 +36,17 @@ func (a *app) daemonKeyPath(node string) (string, error) {
 	// Never override an existing key or search outside an explicit config.
 	if a.implicitConfig {
 		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
-			legacy := filepath.Join(".sbx", name)
-			if st, err := os.Lstat(legacy); err == nil && st.Mode().IsRegular() {
-				path = legacy
+			for _, candidate := range a.configPaths() {
+				legacy := filepath.Join(filepath.Dir(candidate), name)
+				if st, err := os.Lstat(legacy); err == nil && st.Mode().IsRegular() && checkPath(legacy) == nil {
+					path = legacy
+					break
+				}
 			}
 		}
+	}
+	if err := checkPath(path); err != nil {
+		return "", err
 	}
 	absolute, err := filepath.Abs(path)
 	if err != nil {
@@ -68,7 +74,7 @@ func runDaemon(a *app, ctx context.Context, args []string) error {
 		if errors.Is(err, flag.ErrHelp) {
 			return err
 		}
-		return errors.New("invalid daemon options; see hbx daemon --help")
+		return usageError("invalid daemon options; see hbx daemon --help")
 	}
 	var explicitProxy bool
 	fs.Visit(func(f *flag.Flag) {
@@ -81,7 +87,7 @@ func runDaemon(a *app, ctx context.Context, args []string) error {
 	}
 	u, err := url.Parse(*relay)
 	if fs.NArg() != 0 || !protocol.ValidID(*node) || err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return errors.New("daemon requires --node ID and --derp-map HTTPS_URL")
+		return usageError("daemon requires --node ID and --derp-map HTTPS_URL")
 	}
 	upstream, err := readUpstream(*proxy)
 	if err != nil {
@@ -89,11 +95,11 @@ func runDaemon(a *app, ctx context.Context, args []string) error {
 	}
 	c, cfg, err := a.open()
 	if err != nil {
-		return errors.New("cannot open private client configuration")
+		return &cliError{3, errors.New("cannot open private client configuration")}
 	}
 	defer c.Close()
 	if cfg.Token == "" || cfg.NodeID != "" || cfg.KeyFile != "" {
-		return errors.New("daemon requires an hbx user login")
+		return &cliError{3, errors.New("daemon requires an hbx user login")}
 	}
 	keyPath, err := a.daemonKeyPath(*node)
 	if err != nil {

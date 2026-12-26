@@ -289,7 +289,7 @@ class Lab:
                     raise RuntimeError('Only registered, observed stopped compute may be cleaned')
             for ident in self.data['sandboxes']:
                 if catalog[ident]['observed'] == 'stopped':
-                    self.cli('delete', ident, '--wait')
+                    self.cli('delete', ident, '--yes', '--wait')
             return {'status': 'compute-deleted', 'work_disks': 'retained'}
         finally:
             self.down()

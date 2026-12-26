@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"text/tabwriter"
@@ -25,10 +24,10 @@ func runSnapshotCommand(a *app, ctx context.Context, args []string) error {
 		return a.snapshotList(ctx, args[1:])
 	case "get":
 		return a.snapshotGet(ctx, args[1:])
-	case "delete":
+	case "delete", "rm":
 		return a.snapshotDelete(ctx, args[1:])
 	default:
-		return fmt.Errorf("unknown snapshot subcommand %q; expected create, list, get or delete", args[0])
+		return usagef("unknown snapshot subcommand %q; expected create, list, get or delete", args[0])
 	}
 }
 
@@ -36,7 +35,7 @@ func (a *app) snapshotUsage() error {
 	_, err := fmt.Fprintln(a.out, `hbx snapshot create SANDBOX [--name NAME] [--parent SNAPSHOT_ID] [--idempotency-key KEY] [--wait] [--json]
 hbx snapshot list [--sandbox SANDBOX] [--json]
 hbx snapshot get SNAPSHOT_ID [--json]
-hbx snapshot delete SNAPSHOT_ID [--json]`)
+hbx snapshot delete|rm SNAPSHOT_ID [--yes|-y] [--json]`)
 	return err
 }
 
@@ -51,10 +50,10 @@ func (a *app) snapshotCreate(ctx context.Context, args []string) error {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("snapshot create requires one sandbox name or ID")
+		return usageError("snapshot create requires one sandbox name or ID")
 	}
 	if *parent != "" && !protocol.ValidID(*parent) {
-		return errors.New("invalid --parent snapshot ID")
+		return usageError("invalid --parent snapshot ID")
 	}
 	key := strings.TrimSpace(*idem)
 	if key == "" {
@@ -141,7 +140,7 @@ func resolveSnapshotSandboxFilter(ctx context.Context, c *client.Client, raw str
 		}
 		if s.Name == raw {
 			if found != nil {
-				return "", errors.New("ambiguous sandbox name; use ID")
+				return "", missing("ambiguous sandbox name; use ID")
 			}
 			copySandbox := s
 			found = &copySandbox
@@ -153,7 +152,7 @@ func resolveSnapshotSandboxFilter(ctx context.Context, c *client.Client, raw str
 	if protocol.ValidID(raw) {
 		return raw, nil
 	}
-	return "", errors.New("sandbox not found or not authorized")
+	return "", missing("sandbox not found or not authorized")
 }
 
 func (a *app) snapshotList(ctx context.Context, args []string) error {
@@ -164,7 +163,7 @@ func (a *app) snapshotList(ctx context.Context, args []string) error {
 		return err
 	}
 	if fs.NArg() != 0 {
-		return errors.New("snapshot list takes no positional arguments")
+		return usageError("snapshot list takes no positional arguments")
 	}
 	c, _, err := a.open()
 	if err != nil {
@@ -197,7 +196,7 @@ func (a *app) snapshotGet(ctx context.Context, args []string) error {
 		return err
 	}
 	if fs.NArg() != 1 || !protocol.ValidID(fs.Arg(0)) {
-		return errors.New("snapshot get requires one valid snapshot ID")
+		return usageError("snapshot get requires one valid snapshot ID")
 	}
 	c, _, err := a.open()
 	if err != nil {
@@ -217,12 +216,16 @@ func (a *app) snapshotGet(ctx context.Context, args []string) error {
 
 func (a *app) snapshotDelete(ctx context.Context, args []string) error {
 	fs := a.flags("snapshot delete")
+	yes := bindYes(fs)
 	fs.BoolVar(&a.json, "json", a.json, "machine-readable JSON output")
 	if err := parse(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 || !protocol.ValidID(fs.Arg(0)) {
-		return errors.New("snapshot delete requires one valid snapshot ID")
+		return usageError("snapshot delete requires one valid snapshot ID")
+	}
+	if err := a.canPrompt(*yes); err != nil {
+		return err
 	}
 	c, _, err := a.open()
 	if err != nil {
@@ -230,6 +233,15 @@ func (a *app) snapshotDelete(ctx context.Context, args []string) error {
 	}
 	defer c.Close()
 
+	if !*yes {
+		existing, err := c.GetSnapshot(ctx, fs.Arg(0))
+		if err != nil {
+			return err
+		}
+		if err = a.confirm("snapshot", existing.Name, fs.Arg(0)); err != nil {
+			return err
+		}
+	}
 	snap, err := c.DeleteSnapshot(ctx, fs.Arg(0))
 	if err != nil {
 		return err

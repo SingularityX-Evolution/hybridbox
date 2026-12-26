@@ -7,10 +7,28 @@ description: Use the hbx command-line tool to sign in, create and manage sandbox
 
 | Build | Commands |
 | --- | --- |
-| Every build (macOS, Linux, Windows) | Sign-in, sandbox lifecycle, `exec`, `terminal`, snapshots, sharing, services, links, `port-forward` and `mcp` (implemented on `main` for `v0.2.0`; not in `v0.1.0`), remote compute, `usage`, `metering summary` and `metering ledger`, `hbx daemon` |
+| Every build (macOS, Linux, Windows) | Sign-in, sandbox lifecycle, `exec`, `terminal`, snapshots, sharing, services, links, `port-forward` and `mcp` (shipped in `v0.2.0`, released 2026-12-27; not in superseded `v0.1.0`), remote compute, `usage`, `metering summary` and `metering ledger`, `hbx daemon` |
 | Full Linux and macOS builds | All of the above plus `control`, `dev-idp`, `node`, `agent`, `doctor`, `tenant` and `metering adjust` |
 
 Global flags such as `--config FILE` and `--json` go before the command. Without `--config` or `HBX_CONFIG`, the CLI reads `.hbx/client.json`. Exception: `hbx mcp` never implicitly reads `.hbx/client.json` from the current working directory; by default it reads only `~/.hbx/client.json` in your home directory (falling back to `~/.sbx/client.json`), or an explicit `--config` / `HBX_CONFIG`. JSON output never includes saved tokens or transport addresses.
+
+## Install and verify
+
+Install `hbx` with the SHA-256 verified scripts in [Quickstart](/en/docs/quickstart/), or use the pinned `v0.2.0` manifests in [packaging/README.md](https://github.com/SingularityX-Evolution/hybridbox/blob/main/packaging/README.md) via a local Homebrew Tap or Scoop bucket (Hybridbox is not yet in official `homebrew-core` or Scoop `main`):
+
+```sh
+# macOS (Apple Silicon) or Linux via a local Homebrew tap
+brew tap-new <user>/hybridbox
+cp packaging/homebrew/hbx.rb "$(brew --repository <user>/hybridbox)/Formula/hbx.rb"
+brew install <user>/hybridbox/hbx
+hbx version
+```
+
+```powershell
+# Windows x64 (pure-Go client + creator egress) via local Scoop manifest
+scoop install .\packaging\scoop\hbx.json
+hbx version
+```
 
 ## Sign in
 
@@ -87,7 +105,7 @@ hbx port-forward dev-box 3000
 hbx port-forward dev-box 8080:3000 5432
 ```
 
-`port-forward` is on `main` toward `v0.2.0`; the `v0.1.0` release does not include it. It needs `use` permission, binds only to loopback addresses, reuses one renewable 5-minute grant per remote port and rejects reserved guest ports such as `22`, `53` and `3128`. Registering a service or link does not start the application; it must already listen inside the guest.
+`port-forward` shipped in `v0.2.0` (released 2026-12-27); the superseded `v0.1.0` release does not include it. It needs `use` permission, binds only to loopback addresses, reuses one renewable 5-minute grant per remote port and rejects reserved guest ports such as `22`, `53` and `3128`. Registering a service or link does not start the application; it must already listen inside the guest.
 
 ## Teams, quotas and usage
 

@@ -50,7 +50,7 @@ func TestMeteringHBXUsageAndLedger(t *testing.T) {
 	})
 
 	// Default `hbx usage` queries summary and formats fixed-point display values.
-	out, _, err := callRemoteCLI(cfg, []string{"usage"}, "")
+	out, _, err := callRemoteCLI(cfg, []string{"usage", "-o", "text"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +77,7 @@ func TestMeteringHBXUsageAndLedger(t *testing.T) {
 	}
 
 	// `hbx metering ledger`
-	out, _, err = callRemoteCLI(cfg, []string{"metering", "ledger", "--sandbox", "sbx-1", "--metric", "vcpu_seconds"}, "")
+	out, _, err = callRemoteCLI(cfg, []string{"metering", "ledger", "-o", "text", "--sandbox", "sbx-1", "--metric", "vcpu_seconds"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}

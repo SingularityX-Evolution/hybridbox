@@ -133,7 +133,7 @@ class PrivateLab(Lab):
         return next(b for b in self.cli("list") if b["id"] == ident)
 
     def submit(self, name, node):
-        opts = ("create", name, "--node", node, "--runtime", "mac-vz",
+        opts = ("create", name, "--no-wait", "--node", node, "--runtime", "mac-vz",
                 "--environment", str(self.path / "environment.json"), "--cpu", "2", "--memory", "2048",
                 "--disk", "1", "--idempotency-key", name + "-create")
         self.data.setdefault("create_intents", []).append(dict(name=name, node=node, idempotency_key=name + "-create"))
@@ -184,7 +184,7 @@ class PrivateLab(Lab):
             if box["observed"] != "deleted":
                 if box["observed"] != "stopped":
                     self.cli("stop", ident, "--wait")
-                self.cli("delete", ident, "--wait")
+                self.cli("delete", ident, "--yes", "--wait")
             require(self.box(ident)["observed"] == "deleted", f"deletion not observed for {ident}")
         pids = {key: value["pid"] for key, value in self.data["processes"].items()}
         ports = {self.data["issuer_port"], self.data["control_port"]}

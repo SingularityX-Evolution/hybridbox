@@ -150,7 +150,7 @@ func (a *app) control(ctx context.Context, args []string) error {
 	if e != nil {
 		return e
 	}
-	cfg := control.Config{StateDir: *state, Issuer: *issuer, ClientID: *clientID, Project: *project, Members: roles, TrustedLab: *lab, OIDCConnectAddress: *connectAddress,
+	cfg := control.Config{Version: version, StateDir: *state, Issuer: *issuer, ClientID: *clientID, Project: *project, Members: roles, TrustedLab: *lab, OIDCConnectAddress: *connectAddress,
 		WorkloadTTLSeconds: *workloadTTL, WorkloadTrustDomain: *trustDomain, WorkloadCACN: *caCN,
 		WorkloadURNPrefix: *urnPrefix, WorkloadKeyPrefix: *keyPrefix}
 	if e = m1(&cfg); e != nil {

@@ -178,7 +178,7 @@ def run(state, environment, output):
         assert latest['resources']['disk_gib'] == 1
         record('downsizing and node restart retained identity and access')
         lifecycle('stop')
-        lab.cli('delete', ident, '--wait')
+        lab.cli('delete', ident, '--yes', '--wait')
         completed = True
     finally:
         if server is not None:

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"strings"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
@@ -24,12 +23,12 @@ func (a *app) connect(ctx context.Context, kind string, args []string) error {
 			}
 		}
 		if marker < 0 {
-			return errors.New("exec requires SANDBOX -- ARGV...")
+			return usageError("exec requires SANDBOX -- ARGV...")
 		}
 		argv = args[marker+1:]
 		args = args[:marker]
 		if len(argv) == 0 {
-			return errors.New("exec requires guest argv")
+			return usageError("exec requires guest argv")
 		}
 	}
 	fs := a.flags(kind)
@@ -40,6 +39,11 @@ func (a *app) connect(ctx context.Context, kind string, args []string) error {
 	pty := fs.Bool("pty", false, "request guest PTY")
 	derpMap := fs.String("derp-map", "", "explicit DERP map URL")
 	var vars stringList
+	var envFile string
+	if kind == "exec" {
+		fs.Var(&vars, "e", "alias for --env")
+		fs.StringVar(&envFile, "env-file", "", "file containing guest KEY=VALUE lines")
+	}
 	fs.Var(&vars, "env", "guest NAME=value (avoid secret values in command arguments)")
 	if e := parse(fs, args); e != nil {
 		return e
@@ -49,7 +53,7 @@ func (a *app) connect(ctx context.Context, kind string, args []string) error {
 		required = 2
 	}
 	if fs.NArg() != required {
-		return fmt.Errorf("%s requires sandbox%s", kind, map[bool]string{true: " and registered service", false: ""}[kind == "connect"])
+		return usagef("%s requires sandbox%s", kind, map[bool]string{true: " and registered service", false: ""}[kind == "connect"])
 	}
 	// Reject unsafe local input before contacting the control plane or
 	// creating a transport identity.
@@ -58,7 +62,11 @@ func (a *app) connect(ctx context.Context, kind string, args []string) error {
 			return e
 		}
 	} else if *timeout < time.Second || *timeout > 5*time.Minute {
-		return errors.New("exec timeout must be between one second and five minutes")
+		return usageError("exec timeout must be between one second and five minutes")
+	}
+	env, e := execEnvironment(envFile, vars)
+	if e != nil {
+		return e
 	}
 	c, _, e := a.open()
 	if e != nil {
@@ -94,21 +102,14 @@ func (a *app) connect(ctx context.Context, kind string, args []string) error {
 	}
 	tc.SetAddress(initial.Address)
 	if kind == "exec" {
-		req := protocol.ExecRequest{Argv: argv, Cwd: *cwd, TimeoutSeconds: int(timeout.Seconds()), PTY: *pty, Env: map[string]string{}}
-		for _, v := range vars {
-			parts := strings.SplitN(v, "=", 2)
-			if len(parts) != 2 {
-				return errors.New("env must be NAME=value")
-			}
-			req.Env[parts[0]] = parts[1]
-		}
+		req := protocol.ExecRequest{Argv: argv, Cwd: *cwd, TimeoutSeconds: int(timeout.Seconds()), PTY: *pty, Env: env}
 		if *stdin {
 			req.Stdin, e = io.ReadAll(io.LimitReader(a.in, (4<<20)+1))
 			if e != nil {
 				return e
 			}
 			if len(req.Stdin) > 4<<20 {
-				return errors.New("stdin exceeds 4 MiB")
+				return usageError("stdin exceeds 4 MiB")
 			}
 		}
 		exctx, cancel := context.WithTimeout(ctx, *timeout+5*time.Second)
@@ -172,7 +173,7 @@ func requireLoopbackListen(listen string) error {
 	}
 	ip := net.ParseIP(host)
 	if ip == nil || !ip.IsLoopback() {
-		return errors.New("forward listener must be an explicit loopback IP")
+		return usageError("forward listener must be an explicit loopback IP")
 	}
 	return nil
 }
