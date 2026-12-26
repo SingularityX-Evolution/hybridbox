@@ -30,24 +30,35 @@ hbx dev-idp serve --client-id hybridbox-cli --listen 127.0.0.1:9000
 
 ## 3. Start a local control plane
 
+Choose **one** of the two startup modes below in Terminal 2 — both bind `127.0.0.1:8443`, so do not run them both at the same time. SQLite is the default for local use; use PostgreSQL with `--database-config FILE` in production.
+
+**Option A — Default start (without snapshots):**
+
 ```sh
 # Terminal 2: SQLite control plane with one project and two members
 hbx control serve --client-id hybridbox-cli --state .hbx/control --listen 127.0.0.1:8443 \
   --issuer http://127.0.0.1:9000 --project demo --members alice=owner,bob=operator
 ```
 
-SQLite is the default for local use. Use PostgreSQL with `--database-config FILE` in production.
+Without both snapshot storage and a key-encryption key (KEK), snapshot routes return `501 snapshots_unavailable`; with only one of them configured, the control plane refuses to start.
 
-To use snapshots later (step 5), also start the control plane with a snapshot store and a private key-encryption key, for example:
+**Option B — Start with snapshot storage enabled:**
+
+First, initialize the KEK **once** (never overwrite an existing `.hbx/snapshot.kek`, or previously encrypted snapshots become permanently unrecoverable). Keep a separate backup of `.hbx/snapshot.kek` and reuse that same file whenever you restart the control plane:
 
 ```sh
-(umask 077 && openssl rand -hex 32 > .hbx/snapshot.kek)   # a 32-byte key in a private file
+# One-time KEK initialization — fails instead of overwriting an existing key
+(umask 077 && mkdir -p .hbx && set -o noclobber && openssl rand -base64 32 > .hbx/snapshot.kek)
+```
+
+Then start (and later restart) the control plane using the existing `.hbx/snapshot.kek`:
+
+```sh
+# Terminal 2: SQLite control plane with local encrypted snapshot storage
 hbx control serve --client-id hybridbox-cli --state .hbx/control --listen 127.0.0.1:8443 \
   --issuer http://127.0.0.1:9000 --project demo --members alice=owner,bob=operator \
   --snapshot-store-local-dir .hbx/snapshots --snapshot-kek-path .hbx/snapshot.kek
 ```
-
-Without both, snapshot routes return `501 snapshots_unavailable`; with only one of them, the control plane refuses to start.
 
 ## 4. Sign in and look around
 
@@ -70,11 +81,16 @@ hbx create dev-box --node NODE --runtime linux-firecracker \
   --environment /absolute/path/env.json --cpu 2 --memory 2048 --disk 4 --wait
 hbx exec dev-box -- uname -a
 hbx exec dev-box --stdin -- tar xf - -C /workspace < project.tar
-hbx snapshot create dev-box --name first --wait
 hbx stop dev-box --wait
 ```
 
-Use `--runtime mac-vz` on a Mac. The environment file must be one the node has approved. `hbx snapshot create` needs the snapshot store and key from step 3; skip it otherwise. Stopping keeps the `/workspace` disk; `hbx delete` removes the compute and also keeps the work disk.
+Use `--runtime mac-vz` on a Mac. The environment file must be one the node has approved. Stopping keeps the `/workspace` disk; `hbx delete` removes the compute and also keeps the work disk.
+
+**Optional — take a `/workspace` snapshot** (run only if you started the control plane with snapshot storage and a KEK in step 3, Option B):
+
+```sh
+hbx snapshot create dev-box --name first --wait
+```
 
 ## 6. Clean up
 

@@ -21,6 +21,7 @@ description: Hybridbox 每项能力的已上线或路线图状态、首次出现
 | GitHub 登录与节点配对的托管 Beta 控制台 | `main`（迈向 `v0.2.0`） | `internal/websso`、`sites/console` | [app.hybridbox.singularity-x.ai/console/](https://app.hybridbox.singularity-x.ai/console/) |
 | Web 工作空间、邀请与配额视图 | `main`（迈向 `v0.2.0`） | `internal/control/invites.go`、`workspaces.go` | 控制台浏览器测试 |
 | `hbx port-forward` 与 guest 端口发现 | `main`（迈向 `v0.2.0`） | `cmd/hbx/port_forward.go` | `go test ./cmd/hbx` |
+| 面向 Agent 工具的 stdio MCP 服务（`hbx mcp`） | `main`（已实现，随 `v0.2.0` 发布；`v0.1.0` 不含） | `cmd/hbx/mcp.go`、`internal/mcp/server.go` | `go test ./cmd/hbx ./internal/mcp` |
 | `*.preview.hybridbox.singularity-x.ai` 隔离域预览与多标签控制台 | `main`（迈向 `v0.2.0`） | `internal/websso/preview.go`、`sites/console` | `go test ./internal/websso` |
 | 同域双语文档、`llms.txt` 与 `llms-full.txt` | `main`（迈向 `v0.2.0`） | `sites/docs`、`sites/landing/scripts/site.mjs` | 在 `sites/docs` 下运行 `npm run check:content` |
 
@@ -31,8 +32,6 @@ description: Hybridbox 每项能力的已上线或路线图状态、首次出现
 | M3 | 开放社区算力池，仅承载 `S0` 公开或已脱敏任务 | 尚未提供 |
 | M4 | GPU 直通 | 尚未提供 |
 | M4 | 包含内存的 Type B 快照 | 尚未提供 |
-
-面向 Agent 工具的轻量 `hbx mcp` 服务正在为 `v0.2.0` 准备，不属于 `v0.1.0`。
 
 ## 性能
 

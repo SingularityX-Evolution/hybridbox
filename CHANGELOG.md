@@ -15,6 +15,7 @@ This release is being prepared on `main`; the tag has not been published yet. It
 - **Hosted Beta console** at `app.hybridbox.singularity-x.ai` with GitHub sign-in, project workspaces, invitations and multi-platform node pairing.
 - **Multi-tenant Web workspaces**: workspace switching, member invitations with hashed tokens, effective quota and usage views, and per-project isolation of bridge state.
 - **Platform port forwarding**: `hbx port-forward SANDBOX [LOCAL:]REMOTE [...]` on Linux, macOS and Windows, with one renewable 5-minute grant per remote port, loopback-only binding, guest port discovery, reserved-port protection and `<1s` revocation when the node event channel is connected.
+- **Stdio MCP server (`hbx mcp`)**: implemented on `main` for `v0.2.0` (not in `v0.1.0`) across macOS, Linux and Windows, exposing project sandbox tools for AI coding agents over MCP stdio.
 - **Isolated preview origins**: sandbox web apps open on `*.preview.hybridbox.singularity-x.ai`, separate from the console origin, with a ports discovery panel.
 - **Multi-tab workbench**: the console rebuilt in black and white, in Chinese and English, with collapsible and resizable panels and several open sandboxes.
 - **Node packages**: signed, pinned per-platform node downloads in one POSIX installer, with resumable verified downloads. FUSE storage is opt-in, so a default macOS node install stays minimal.
@@ -40,10 +41,6 @@ This release is being prepared on `main`; the tag has not been published yet. It
 ### Fixed
 
 - The sandbox and workspace name patterns are valid in browsers that compile them with the `v` flag.
-
-### Planned for this release
-
-- A thin `hbx mcp` server for agent tools.
 
 ## [0.1.0] — 2026-12-23
 

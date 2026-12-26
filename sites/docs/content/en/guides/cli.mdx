@@ -7,7 +7,7 @@ description: Use the hbx command-line tool to sign in, create and manage sandbox
 
 | Build | Commands |
 | --- | --- |
-| Every build (macOS, Linux, Windows) | Sign-in, sandbox lifecycle, `exec`, `terminal`, snapshots, sharing, services, links, `port-forward` (on `main`, toward `v0.2.0`; not in `v0.1.0`), remote compute, `usage`, `metering summary` and `metering ledger`, `hbx daemon` |
+| Every build (macOS, Linux, Windows) | Sign-in, sandbox lifecycle, `exec`, `terminal`, snapshots, sharing, services, links, `port-forward` and `mcp` (implemented on `main` for `v0.2.0`; not in `v0.1.0`), remote compute, `usage`, `metering summary` and `metering ledger`, `hbx daemon` |
 | Full Linux and macOS builds | All of the above plus `control`, `dev-idp`, `node`, `agent`, `doctor`, `tenant` and `metering adjust` |
 
 Global flags such as `--config FILE` and `--json` go before the command. Without `--config` or `HBX_CONFIG`, the CLI reads `.hbx/client.json`. JSON output never includes saved tokens or transport addresses.

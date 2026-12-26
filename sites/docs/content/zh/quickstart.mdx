@@ -30,24 +30,35 @@ hbx dev-idp serve --client-id hybridbox-cli --listen 127.0.0.1:9000
 
 ## 3. 启动本地控制面
 
+在终端 2 中从以下两种启动方式中**二选一**——两者都监听 `127.0.0.1:8443`，不要按顺序同时启动两个控制面。本地默认使用 SQLite；生产环境请通过 `--database-config FILE` 使用 PostgreSQL。
+
+**方式 A——默认启动（不启用快照）：**
+
 ```sh
 # 终端 2：SQLite 控制面，一个项目、两个成员
 hbx control serve --client-id hybridbox-cli --state .hbx/control --listen 127.0.0.1:8443 \
   --issuer http://127.0.0.1:9000 --project demo --members alice=owner,bob=operator
 ```
 
-本地默认使用 SQLite。生产环境请通过 `--database-config FILE` 使用 PostgreSQL。
+快照存储与密钥加密密钥（KEK）两者都未配置时，快照接口返回 `501 snapshots_unavailable`；只配置其中一个时，控制面拒绝启动。
 
-如果之后（第 5 步）要用快照，启动控制面时还需配置快照存储与私有的密钥加密密钥（KEK），例如：
+**方式 B——带快照存储启动：**
+
+首先**仅执行一次** KEK 初始化（切勿覆盖已有的 `.hbx/snapshot.kek`，否则既有加密快照将永久无法恢复）。请妥善备份 `.hbx/snapshot.kek`，日后重启控制面时始终复用同一个原文件：
 
 ```sh
-(umask 077 && openssl rand -hex 32 > .hbx/snapshot.kek)   # 私有文件中的 32 字节密钥
+# 仅首次初始化 KEK——若密钥文件已存在则直接失败，绝不覆盖
+(umask 077 && mkdir -p .hbx && set -o noclobber && openssl rand -base64 32 > .hbx/snapshot.kek)
+```
+
+然后使用已有 `.hbx/snapshot.kek` 启动（以及日后重启）控制面：
+
+```sh
+# 终端 2：带本地加密快照存储的 SQLite 控制面
 hbx control serve --client-id hybridbox-cli --state .hbx/control --listen 127.0.0.1:8443 \
   --issuer http://127.0.0.1:9000 --project demo --members alice=owner,bob=operator \
   --snapshot-store-local-dir .hbx/snapshots --snapshot-kek-path .hbx/snapshot.kek
 ```
-
-两者都未配置时，快照接口返回 `501 snapshots_unavailable`；只配置其中一个时，控制面拒绝启动。
 
 ## 4. 登录并查看
 
@@ -70,11 +81,16 @@ hbx create dev-box --node NODE --runtime linux-firecracker \
   --environment /absolute/path/env.json --cpu 2 --memory 2048 --disk 4 --wait
 hbx exec dev-box -- uname -a
 hbx exec dev-box --stdin -- tar xf - -C /workspace < project.tar
-hbx snapshot create dev-box --name first --wait
 hbx stop dev-box --wait
 ```
 
-在 Mac 上使用 `--runtime mac-vz`。环境文件必须是该节点已批准的环境。`hbx snapshot create` 需要第 3 步中的快照存储与密钥；未配置时请跳过这一步。停止会保留 `/workspace` 工作盘；`hbx delete` 删除计算，同样保留工作盘。
+在 Mac 上使用 `--runtime mac-vz`。环境文件必须是该节点已批准的环境。停止会保留 `/workspace` 工作盘；`hbx delete` 删除计算，同样保留工作盘。
+
+**可选——创建 `/workspace` 快照**（仅在第 3 步使用方式 B 配置了快照存储与 KEK 时执行）：
+
+```sh
+hbx snapshot create dev-box --name first --wait
+```
 
 ## 6. 清理
 

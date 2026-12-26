@@ -184,7 +184,7 @@ Shipped (open source; v0.1.0 released 2026-12-23, plus main toward v0.2.0):
 - Type A encrypted /workspace snapshots that restore across architectures; memory and /run/sbx-secrets are excluded.
 - Organizations, projects, owner/operator/viewer RBAC, single-sandbox sharing, atomic quotas and an int64 usage ledger.
 - Copy-on-write disks and an optional one-way warm pool.
-- hbx port-forward, isolated preview origins on *.preview.hybridbox.singularity-x.ai and a multi-tab bilingual Web console (main, toward v0.2.0).
+- hbx port-forward, hbx mcp (stdio MCP server for agent tools), isolated preview origins on *.preview.hybridbox.singularity-x.ai and a multi-tab bilingual Web console (main, toward v0.2.0; not in v0.1.0).
 - Hosted Beta console with GitHub sign-in at ${CONSOLE} (main, toward v0.2.0).
 
 Roadmap (not available):

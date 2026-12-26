@@ -21,6 +21,7 @@ This page is the authoritative list of what Hybridbox does today and what is pla
 | Hosted Beta console with GitHub sign-in and node pairing | `main` (toward `v0.2.0`) | `internal/websso`, `sites/console` | [app.hybridbox.singularity-x.ai/console/](https://app.hybridbox.singularity-x.ai/console/) |
 | Web workspaces, invitations and quota views | `main` (toward `v0.2.0`) | `internal/control/invites.go`, `workspaces.go` | Console browser tests |
 | `hbx port-forward` and guest port discovery | `main` (toward `v0.2.0`) | `cmd/hbx/port_forward.go` | `go test ./cmd/hbx` |
+| Stdio MCP server (`hbx mcp`) for agent tools | `main` (toward `v0.2.0`; not in `v0.1.0`) | `cmd/hbx/mcp.go`, `internal/mcp/server.go` | `go test ./cmd/hbx ./internal/mcp` |
 | Isolated preview origins on `*.preview.hybridbox.singularity-x.ai` and a multi-tab console | `main` (toward `v0.2.0`) | `internal/websso/preview.go`, `sites/console` | `go test ./internal/websso` |
 | Same-domain bilingual docs, `llms.txt` and `llms-full.txt` | `main` (toward `v0.2.0`) | `sites/docs`, `sites/landing/scripts/site.mjs` | `npm run check:content` in `sites/docs` |
 
@@ -31,8 +32,6 @@ This page is the authoritative list of what Hybridbox does today and what is pla
 | M3 | Open community compute pool, limited to `S0` public or sanitized workloads | Not available |
 | M4 | GPU passthrough | Not available |
 | M4 | Type B snapshots that include memory | Not available |
-
-A thin `hbx mcp` server for agent tools is being prepared for `v0.2.0`; it is not part of `v0.1.0`.
 
 ## Performance
 
