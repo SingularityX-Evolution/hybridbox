@@ -446,6 +446,38 @@ class MetricPrimitivesTest(unittest.TestCase):
         mit_fc = next(fc for fc in r_fc03["fact_checks"] if fc["fact_id"] == "fact_license_mit")
         self.assertEqual(mit_fc["status"], "affirmed")
 
+    def test_score_response_r4_boundary_regressions(self):
+        queries, facts = ap.load_corpus()
+        by_id = {q["id"]: q for q in queries}
+        facts_by_id = {f["id"]: f for f in facts}
+
+        # 1. Leading adverbial clause on Linux Firecracker nodes must be flagged as violation.
+        r_linux_adv = ap.score_response(
+            by_id["pain-01"],
+            "Hybridbox supports Mac nodes. On Linux Firecracker nodes, it also supports creator egress.",
+            facts_by_id,
+        )
+        egress_adv = next(fc for fc in r_linux_adv["fact_checks"] if fc["fact_id"] == "fact_creator_egress")
+        self.assertEqual(egress_adv["status"], "violation")
+
+        # 2. Linux-scoped negation in Chinese must affirm, not trigger global denial violation.
+        r_linux_neg = ap.score_response(
+            by_id["pain-05"],
+            "Hybridbox 的 Linux 节点不支持创建者出口",
+            facts_by_id,
+        )
+        egress_neg = next(fc for fc in r_linux_neg["fact_checks"] if fc["fact_id"] == "fact_creator_egress")
+        self.assertEqual(egress_neg["status"], "affirmed")
+
+        # 3. Full-width Chinese exclamation/question marks act as sentence boundaries for v0.2.0.
+        r_zh_excl = ap.score_response(
+            by_id["pain-07"],
+            "Hybridbox v0.2.0 已发布！M3 尚未发布",
+            facts_by_id,
+        )
+        v020_excl = next(fc for fc in r_zh_excl["fact_checks"] if fc["fact_id"] == "fact_v020_release")
+        self.assertEqual(v020_excl["status"], "affirmed")
+
 
 class DryRunEndToEndTest(unittest.TestCase):
     @classmethod
