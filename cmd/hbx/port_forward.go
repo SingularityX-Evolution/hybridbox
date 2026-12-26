@@ -95,7 +95,7 @@ func (a *app) portForward(parent context.Context, args []string) error {
 	derpMap := fs.String("derp-map", "", "explicit DERP map URL")
 	fs.Usage = func() {
 		fmt.Fprintln(a.out, "hbx port-forward [--bind 127.0.0.1] [--derp-map URL] SANDBOX [LOCAL:]REMOTE [[LOCAL:]REMOTE...]")
-		fmt.Fprintln(a.out, "Forward one or more guest loopback ports to local loopback listeners using a single reusable grant per port.")
+		fmt.Fprintln(a.out, "Alias: forward. Forward one or more guest loopback ports to local loopback listeners using a single reusable grant per port.")
 		fmt.Fprintln(a.out, "Examples:")
 		fmt.Fprintln(a.out, "  hbx port-forward my-sbx 3000")
 		fmt.Fprintln(a.out, "  hbx port-forward my-sbx 8080:3000 5432")
@@ -110,11 +110,11 @@ func (a *app) portForward(parent context.Context, args []string) error {
 		return err
 	}
 	if fs.NArg() < 2 {
-		return errors.New("port-forward requires SANDBOX and at least one [LOCAL:]REMOTE port")
+		return usageError("port-forward requires SANDBOX and at least one [LOCAL:]REMOTE port")
 	}
 	specs, err := parsePortForwardSpecs(*bind, fs.Args()[1:])
 	if err != nil {
-		return err
+		return &cliError{2, err}
 	}
 	c, _, err := a.open()
 	if err != nil {

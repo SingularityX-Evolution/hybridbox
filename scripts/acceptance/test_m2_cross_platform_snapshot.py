@@ -748,7 +748,7 @@ class M2CrossPlatformSnapshotAcceptanceTest(unittest.TestCase):
             "target_node_id": "node-mac-01",
             "target_runtime": "mac-vz",
             "argv": [
-                "hbx", "create", "t3", "--node", "node-mac-01", "--runtime", "mac-vz",
+                "hbx", "create", "t3", "--no-wait", "--node", "node-mac-01", "--runtime", "mac-vz",
                 "--environment", "/etc/hybridbox/env.json", "--from-snapshot", "snap-sim-linux2mac",
             ],
             "rejected_fail_closed": True,
@@ -992,7 +992,7 @@ class M2CrossPlatformSnapshotAcceptanceTest(unittest.TestCase):
                 "target_sandbox_id": "sb-tamper-3",
                 "target_node_id": "node-mac-01",
                 "target_runtime": "mac-vz",
-                "argv": ["hbx", "create", "t3", "--node", "node-mac-01", "--runtime", "mac-vz", "--environment", "/etc/hybridbox/env.json", "--from-snapshot", "snap-sim-linux2mac"],
+                "argv": ["hbx", "create", "t3", "--no-wait", "--node", "node-mac-01", "--runtime", "mac-vz", "--environment", "/etc/hybridbox/env.json", "--from-snapshot", "snap-sim-linux2mac"],
                 "wait_receipt": {"argv": ["hbx", "operations", "op-x", "--wait"]},
                 "rejected_fail_closed": True,
                 "workspace_mutated": False,
@@ -1021,7 +1021,7 @@ class M2CrossPlatformSnapshotAcceptanceTest(unittest.TestCase):
                 "target_sandbox_id": "sb-tamper-3",
                 "target_node_id": "node-mac-01",
                 "target_runtime": "mac-vz",
-                "argv": ["hbx", "create", "t3", "--node", "node-mac-01", "--runtime", "mac-vz", "--environment", "/etc/hybridbox/env.json", "--from-snapshot", "snap-sim-linux2mac"],
+                "argv": ["hbx", "create", "t3", "--no-wait", "--node", "node-mac-01", "--runtime", "mac-vz", "--environment", "/etc/hybridbox/env.json", "--from-snapshot", "snap-sim-linux2mac"],
                 "rejected_fail_closed": True,
                 "workspace_mutated": False,
                 "exit_code": 1,
@@ -1245,7 +1245,7 @@ class M2CrossPlatformSnapshotAcceptanceTest(unittest.TestCase):
             if rec["command"] == "get":
                 rec["argv"] = ["hbx", "--json", "snapshot", "get", shared_snap]
             elif rec["command"] == "delete":
-                rec["argv"] = ["hbx", "snapshot", "delete", shared_snap, "--wait"]
+                rec["argv"] = ["hbx", "snapshot", "delete", shared_snap, "--yes"]
         mig1["snapshot_cli_lifecycle"]["get_after_delete_receipt"]["argv"] = ["hbx", "snapshot", "get", shared_snap]
         mig1["snapshot_cli_lifecycle"]["cross_project_denied_receipt"]["argv"] = ["hbx", "snapshot", "get", shared_snap]
         argv1 = mig1["restore_receipt"]["argv"]

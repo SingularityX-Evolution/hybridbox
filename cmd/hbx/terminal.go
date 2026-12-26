@@ -29,10 +29,10 @@ func (a *app) terminal(parent context.Context, args []string) error {
 	}
 	request := protocol.TerminalRequest{Cols: *cols, Rows: *rows}
 	if err := request.Validate(); err != nil {
-		return err
+		return &cliError{2, err}
 	}
 	if fs.NArg() != 1 {
-		return errors.New("terminal requires one sandbox")
+		return usageError("terminal requires one sandbox")
 	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()

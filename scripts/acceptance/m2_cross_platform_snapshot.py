@@ -134,6 +134,7 @@ GLOBAL_FLAGS: dict[str, str] = {
     "--json": "bool",
 }
 CREATE_FLAGS: dict[str, str] = {
+    "--no-wait": "bool",
     "--node": "id",
     "--runtime": "str",
     "--environment": "str",
@@ -161,6 +162,7 @@ SNAPSHOT_LIST_FLAGS: dict[str, str] = {
 }
 SNAPSHOT_GET_FLAGS: dict[str, str] = {"--json": "bool"}
 SNAPSHOT_DELETE_FLAGS: dict[str, str] = {
+    "--yes": "bool",
     "--json": "bool",
     "--wait": "bool",
 }
@@ -1895,7 +1897,7 @@ def _make_migration_fixture(
                 {"command": "create", "argv": ["hbx", "snapshot", "create", src_sb, "--name", "m2-check", "--wait"], "exit_code": 0, "snapshot_id": snap_id, "operation_id": f"op-create-{snap_id}", "operation_state": "succeeded", "stdout_sha256": _digest(f"out:create:{snap_id}")},
                 {"command": "list", "argv": ["hbx", "--json", "snapshot", "list"], "exit_code": 0, "snapshot_id": snap_id, "stdout_sha256": _digest(f"out:list:{snap_id}")},
                 {"command": "get", "argv": ["hbx", "--json", "snapshot", "get", snap_id], "exit_code": 0, "snapshot_id": snap_id, "stdout_sha256": _digest(f"out:get:{snap_id}")},
-                {"command": "delete", "argv": ["hbx", "snapshot", "delete", snap_id, "--wait"], "exit_code": 0, "snapshot_id": snap_id, "operation_id": f"op-delete-{snap_id}", "operation_state": "succeeded", "stdout_sha256": _digest(f"out:delete:{snap_id}")},
+                {"command": "delete", "argv": ["hbx", "snapshot", "delete", snap_id, "--yes"], "exit_code": 0, "snapshot_id": snap_id, "operation_id": f"op-delete-{snap_id}", "operation_state": "succeeded", "stdout_sha256": _digest(f"out:delete:{snap_id}")},
             ],
             "state_transitions": ["creating", "ready", "deleting"],
             "get_after_delete_receipt": {"argv": ["hbx", "snapshot", "get", snap_id], "exit_code": 1, "http_status": 404, "error_code": "not_found", "stderr_sha256": _digest(f"err:after-del:{snap_id}")},
@@ -2252,7 +2254,7 @@ def build_simulated_evidence() -> dict[str, Any]:
             "target_sandbox_id": "sb-tamper-3",
             "target_node_id": "node-mac-01",
             "target_runtime": "mac-vz",
-            "argv": ["hbx", "create", "t3", "--node", "node-mac-01", "--runtime", "mac-vz", "--environment", "/etc/hybridbox/env.json", "--from-snapshot", "snap-sim-linux2mac"],
+            "argv": ["hbx", "create", "t3", "--no-wait", "--node", "node-mac-01", "--runtime", "mac-vz", "--environment", "/etc/hybridbox/env.json", "--from-snapshot", "snap-sim-linux2mac"],
             "exit_code": 0,
             "stdout_sha256": _digest("out:tamper:3:submit"),
             "before_workspace_sha256": tree_sha,

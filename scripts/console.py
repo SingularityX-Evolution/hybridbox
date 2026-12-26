@@ -664,7 +664,7 @@ class Console:
             lab.data.setdefault('create_intents', []).append(intent)
             lab.persist()  # Before POST; a lost response must not orphan compute.
             try:
-                op = lab.cli('create', name, '--node', node, '--runtime', capability['runtime'],
+                op = lab.cli('create', name, '--no-wait', '--node', node, '--runtime', capability['runtime'],
                              '--environment', str(environment), '--cpu', str(cpu),
                              '--memory', str(memory), '--disk', '1', '--idempotency-key', key)
             except (APIError, RuntimeError) as error:
@@ -750,7 +750,7 @@ class Console:
                 lab.persist()
             elif sandbox['observed'] != 'running':
                 raise APIError(409, 'invalid_state', '只有运行中的实例可停止')
-            return lab.cli(action, ident, '--idempotency-key', key)
+            return lab.cli(action, ident, '--no-wait', '--idempotency-key', key)
 
     def guest_exec(self, ident, argv):
         lab = self.lab()

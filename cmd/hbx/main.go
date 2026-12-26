@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -36,42 +37,52 @@ type exitError struct {
 func (e *exitError) Error() string { return e.message }
 
 type app struct {
-	config         string
-	implicitConfig bool
-	json           bool
-	in             io.Reader
-	out, errout    io.Writer
+	config, loadedPath, remoteKey         string
+	implicitConfig                        bool
+	json, quiet, explicitConfig, homeOnly bool
+	in                                    io.Reader
+	out, errout                           io.Writer
 }
 
 func main() {
+	enableNotices = true
 	ctx, cancel := signal.NotifyContext(context.Background(), shutdownSignals()...)
 	defer cancel()
 	if e := run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr); e != nil {
 		if errors.Is(e, flag.ErrHelp) {
 			return
 		}
-		var ex *exitError
-		if errors.As(e, &ex) {
-			if ex.message != "" {
-				fmt.Fprintln(os.Stderr, ex.message)
-			}
-			os.Exit(ex.code)
-		}
-		fmt.Fprintln(os.Stderr, e)
-		os.Exit(1)
+		os.Exit(classify(e).Exit)
 	}
 }
 
 func run(ctx context.Context, args []string, in io.Reader, out, errout io.Writer) error {
-	a := app{config: defaultConfig, in: in, out: out, errout: errout}
-	if v := os.Getenv("HBX_CONFIG"); v != "" {
-		a.config = v
+	a := app{in: in, out: out, errout: errout}
+	err := a.dispatch(ctx, args)
+	if err == nil && a.remoteKey != "" {
+		fmt.Fprintln(errout, "Idempotency-Key:", a.remoteKey)
+	}
+	if err != nil && !errors.Is(err, flag.ErrHelp) {
+		detail := classify(err)
+		if a.json {
+			_ = json.NewEncoder(errout).Encode(map[string]any{"error": detail})
+		} else if err.Error() != "" {
+			fmt.Fprintln(errout, err)
+		}
+	}
+	return err
+}
+
+func (a *app) dispatch(ctx context.Context, args []string) error {
+	var err error
+	args, err = a.globals(args)
+	if err != nil {
+		return err
 	}
 	fs := flag.NewFlagSet("hbx", flag.ContinueOnError)
-	fs.SetOutput(errout)
+	fs.SetOutput(io.Discard)
 	fs.Usage = func() {} // Print grouped help once on stdout below.
-	fs.StringVar(&a.config, "config", a.config, "private client configuration (env HBX_CONFIG)")
-	fs.BoolVar(&a.json, "json", false, "machine-readable JSON output")
+
 	var mcpFlags mcpOptions
 	mcpFlags.bind(fs)
 	showVersion := fs.Bool("version", false, "print version and exit")
@@ -79,45 +90,65 @@ func run(ctx context.Context, args []string, in io.Reader, out, errout io.Writer
 		if errors.Is(e, flag.ErrHelp) {
 			return a.usage()
 		}
-		return e
+		return usageError(e.Error())
 	}
-	a.implicitConfig = os.Getenv("HBX_CONFIG") == ""
 	var hasMCPFlags bool
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
-		case "config":
-			a.implicitConfig = false
 		case "url", "ca", "project":
 			hasMCPFlags = true
 		}
 	})
 	args = fs.Args()
 	if hasMCPFlags && (len(args) == 0 || args[0] != "mcp") {
-		return errors.New("global --url, --ca and --project apply only to mcp")
+		return usageError("global --url, --ca and --project apply only to mcp")
 	}
 	if *showVersion {
 		if len(args) != 0 {
-			return errors.New("--version takes no command; use hbx version")
+			return usageError("--version takes no command; use hbx version")
 		}
 		return a.version(nil)
 	}
 	if len(args) == 0 {
 		return a.usage()
 	}
+	if alias := aliases[args[0]]; alias != "" {
+		args[0] = alias
+	}
+	a.homeOnly = args[0] == "mcp"
+	if a.implicitConfig && a.config == "" && args[0] == "mcp" {
+		return usageError("mcp requires an absolute user home directory or explicit --config")
+	}
+	finish := a.updateNotice(ctx, args[0])
+	defer finish()
 	switch args[0] {
+	case "whoami":
+		return a.whoami(ctx, args[1:])
+	case "logout":
+		return a.logout(args[1:])
+	case "project":
+		return a.project(ctx, args[1:])
+	case "get":
+		return a.get(ctx, args[1:])
+	case "completion":
+		return a.completion(args[1:])
+	case "__complete":
+		return a.complete(ctx, args[1:])
+	case "update":
+		return a.update(ctx, args[1:])
 	case "help", "--help", "-h":
 		return a.usage()
 	case "version":
 		return a.version(args[1:])
 	case "daemon":
-		return runDaemon(&a, ctx, args[1:])
+		return runDaemon(a, ctx, args[1:])
 	case "metering":
 		if len(args) > 1 && args[1] == "adjust" {
 			return a.hostCommand(ctx, "metering adjust", args[2:])
 		}
 		fallthrough
 	case "usage":
-		return runMeteringCommand(&a, ctx, args[1:])
+		return runMeteringCommand(a, ctx, args[1:])
 	case "login":
 		return a.login(ctx, args[1:])
 	case "remote":
@@ -127,7 +158,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errout io.Writer
 	case "nodes", "list", "operations", "catalog":
 		return a.list(ctx, args[0], args[1:])
 	case "snapshot":
-		return runSnapshotCommand(&a, ctx, args[1:])
+		return runSnapshotCommand(a, ctx, args[1:])
 	case "create":
 		return a.create(ctx, args[1:])
 	case "start", "stop", "force-stop", "delete", "resize":
@@ -137,6 +168,9 @@ func run(ctx context.Context, args []string, in io.Reader, out, errout io.Writer
 	case "exec", "connect":
 		return a.connect(ctx, args[0], args[1:])
 	case "mcp":
+		if len(args) > 1 && args[1] == "init" {
+			return a.mcpInit(args[2:])
+		}
 		return a.mcp(ctx, args[1:], mcpFlags)
 	case "port-forward":
 		return a.portForward(ctx, args[1:])
@@ -147,38 +181,32 @@ func run(ctx context.Context, args []string, in io.Reader, out, errout io.Writer
 	case "control", "dev-idp", "node", "agent", "doctor", "tenant":
 		return a.hostCommand(ctx, args[0], args[1:])
 	default:
-		return fmt.Errorf("unknown command %q; run hbx help", args[0])
+		return usageError("unknown command; run hbx help")
 	}
-}
-
-// Use the old configuration for reads only. Login and project selection
-// save to the new default unless an explicit flag or environment says otherwise.
-func (a *app) readConfigPath() string {
-	if a.implicitConfig {
-		if _, err := os.Lstat(a.config); errors.Is(err, os.ErrNotExist) {
-			const legacy = ".sbx/client.json"
-			if st, err := os.Lstat(legacy); err == nil && st.Mode().IsRegular() {
-				return legacy
-			}
-		}
-	}
-	return a.config
 }
 
 func (a *app) usage() error {
-	_, e := fmt.Fprintln(a.out, `hbx [--config .hbx/client.json] [--json] COMMAND | hbx --version
-Global flags precede COMMAND. Command flags may follow positional names.
+	_, e := fmt.Fprintln(a.out, `hbx [--config ~/.hbx/client.json] [--json] COMMAND | hbx --version
+Global flags before or after COMMAND (until --): --config FILE, --json, -o/--output json|text, -q/--quiet
+  completion bash|zsh|fish|powershell            Generate shell completions
+  update [--check] [--version TAG] [--force]   Verify and install a release
+  whoami | logout [--all]                      Inspect or remove local login
+  project list|ls | project use ID_OR_NAME     Select an accessible project
+  get NAME                  Inspect one sandbox
+  mcp init CLIENT [--project] [--dry-run]      Configure an MCP client
+Aliases: ls = list, rm = delete, forward = port-forward
 
 Developer / Sandbox
   version                   Print version, platform and build revision
-  login                     Authorization code + PKCE login (--url --ca --issuer)
+  login                     Authorization code + PKCE login [--url URL] [--ca FILE] [--issuer URL] [--no-browser]
   nodes | list              List project nodes or authorized sandboxes
   catalog                   Read the authorized node, VM, operation and storage directory
   operations [ID] [--wait]  Inspect asynchronous results
   snapshot create|list|get|delete              Manage workspace snapshots
-  create NAME               Create on --node with --runtime and --environment JSON [--from-snapshot ID]
+  create [NAME]             [--node ID] [--runtime TYPE] [--env-id ID | --environment FILE] [--from-snapshot ID]
                             [--cpu N] [--memory MIB] [--disk GIB] [--wait]
-  start|stop|force-stop|delete NAME [--wait]
+  start|stop|force-stop|delete NAME [--no-wait] [--ready-timeout 5m]
+  create, start, stop and delete wait by default. Use --yes (-y) for scripted deletes.
   resize NAME --cpu N --memory MIB [--wait]    Resize confirmed stopped compute
   members                   List active project members eligible for sharing
   share list NAME           List an instance's member permissions
@@ -187,7 +215,7 @@ Developer / Sandbox
   revoke --kind node|member|grant|link --id ID
   remote templates|list|get|create|start|stop|suspend|resume|delete|operations|exec
                             Remote machines through the control's remote provider
-  exec NAME -- ARGV...      Foreground execution; disconnect is never auto-retried
+  exec NAME -- ARGV...      [--env-file FILE] [-e KEY=VALUE] before --; disconnect is never auto-retried
   terminal NAME             Interactive guest PTY; NDJSON input/output protocol
   connect NAME SERVICE --listen 127.0.0.1:PORT   Forward a registered service
   mcp                       Serve sandbox tools over stdio [--url URL --ca FILE --project ID]
@@ -233,7 +261,7 @@ func (a *app) version(args []string) error {
 		return e
 	}
 	if fs.NArg() != 0 {
-		return errors.New("version takes no arguments")
+		return usageError("version takes no arguments")
 	}
 	v := currentBuildInfo()
 	if a.json {
@@ -252,7 +280,17 @@ func (a *app) version(args []string) error {
 
 func (a *app) flags(name string) *flag.FlagSet {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
-	fs.SetOutput(a.errout)
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {
+		fmt.Fprintf(a.out, "Usage: hbx %s [options]\n", name)
+		for alias, cmd := range aliases {
+			if cmd == name {
+				fmt.Fprintln(a.out, "Alias:", alias)
+			}
+		}
+		fs.SetOutput(a.out)
+		fs.PrintDefaults()
+	}
 	return fs
 }
 
@@ -274,7 +312,7 @@ func parse(fs *flag.FlagSet, args []string) error {
 				b, ok := f.Value.(interface{ IsBoolFlag() bool })
 				if !ok || !b.IsBoolFlag() {
 					if i+1 >= len(args) {
-						return fmt.Errorf("missing value for %s", v)
+						return usageError("missing value for " + v)
 					}
 					i++
 					opts = append(opts, args[i])
@@ -284,13 +322,25 @@ func parse(fs *flag.FlagSet, args []string) error {
 			pos = append(pos, v)
 		}
 	}
-	return fs.Parse(append(opts, pos...))
+	if !slices.Contains(opts, "--help") && !slices.Contains(opts, "-h") {
+		fs.Usage = func() {}
+	}
+	if err := fs.Parse(append(append(opts, "--"), pos...)); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return err
+		}
+		return usageError(err.Error())
+	}
+	return nil
 }
 
 func (a *app) open() (*client.Client, client.Config, error) {
-	cfg, e := client.Load(a.readConfigPath())
+	cfg, e := a.loadConfig()
 	if e != nil {
 		return nil, cfg, e
+	}
+	if cfg.Token == "" && cfg.KeyFile == "" {
+		return nil, cfg, &cliError{3, errors.New("login required; run hbx login")}
 	}
 	c, e := client.New(cfg)
 	return c, cfg, e
@@ -333,21 +383,23 @@ func resolveNode(ctx context.Context, c *client.Client, name string) (protocol.N
 	if e := c.Do(ctx, "GET", "/v1/nodes", nil, &all, ""); e != nil {
 		return protocol.Node{}, e
 	}
-	var found *protocol.Node
 	for _, n := range all {
 		if n.ID == name {
 			return n, nil
 		}
+	}
+	var found *protocol.Node
+	for _, n := range all {
 		if n.Name == name {
 			if found != nil {
-				return protocol.Node{}, fmt.Errorf("ambiguous node name; use ID")
+				return protocol.Node{}, missing("ambiguous node name; use ID")
 			}
 			copy := n
 			found = &copy
 		}
 	}
 	if found == nil {
-		return protocol.Node{}, fmt.Errorf("node not found")
+		return protocol.Node{}, missing("node not found")
 	}
 	return *found, nil
 }
@@ -357,21 +409,26 @@ func resolveSandbox(ctx context.Context, c *client.Client, name string) (protoco
 	if e := c.Do(ctx, "GET", "/v1/sandboxes", nil, &all, ""); e != nil {
 		return protocol.Sandbox{}, e
 	}
-	var found *protocol.Sandbox
+	return findSandbox(all, name)
+}
+func findSandbox(all []protocol.Sandbox, name string) (protocol.Sandbox, error) {
 	for _, s := range all {
 		if s.ID == name {
 			return s, nil
 		}
+	}
+	var found *protocol.Sandbox
+	for _, s := range all {
 		if s.Name == name {
 			if found != nil {
-				return protocol.Sandbox{}, fmt.Errorf("ambiguous sandbox name; use ID")
+				return protocol.Sandbox{}, missing("ambiguous sandbox name; use ID")
 			}
 			copy := s
 			found = &copy
 		}
 	}
 	if found == nil {
-		return protocol.Sandbox{}, fmt.Errorf("sandbox not found or not authorized")
+		return protocol.Sandbox{}, missing("sandbox not found or not authorized")
 	}
 	return *found, nil
 }
@@ -386,12 +443,18 @@ func resolveService(ctx context.Context, c *client.Client, sandbox, name string)
 			return s, nil
 		}
 	}
-	return protocol.Service{}, fmt.Errorf("registered service not found")
+	return protocol.Service{}, missing("registered service not found")
 }
 
 func waitOperation(ctx context.Context, c *client.Client, id string) (protocol.Operation, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
+	return pollOperation(ctx, c, id)
+}
+func pollOperation(ctx context.Context, c *client.Client, id string) (protocol.Operation, error) {
+	if !protocol.ValidID(id) {
+		return protocol.Operation{}, usageError("invalid operation ID")
+	}
 	for {
 		var op protocol.Operation
 		if e := c.Do(ctx, http.MethodGet, "/v1/operations/"+id, nil, &op, ""); e != nil {

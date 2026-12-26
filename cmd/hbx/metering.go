@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -32,7 +31,7 @@ hbx metering ledger [--subject SUB] [--sandbox ID] [--metric KIND] [--from RFC33
 		if strings.HasPrefix(args[0], "-") {
 			return a.meteringSummary(ctx, args)
 		}
-		return fmt.Errorf("unknown metering subcommand %q; see hbx metering help", args[0])
+		return usagef("unknown metering subcommand %q; see hbx metering help", args[0])
 	}
 }
 
@@ -46,7 +45,7 @@ func (a *app) meteringSummary(ctx context.Context, args []string) error {
 		return err
 	}
 	if fs.NArg() != 0 {
-		return errors.New("metering summary takes no positional arguments")
+		return usageError("metering summary takes no positional arguments")
 	}
 	params := url.Values{}
 	if *scope != "" {
@@ -54,7 +53,7 @@ func (a *app) meteringSummary(ctx context.Context, args []string) error {
 		case "org", "project", "user", "sandbox":
 			params.Set("scope", *scope)
 		default:
-			return errors.New("--scope must be org, project, user or sandbox")
+			return usageError("--scope must be org, project, user or sandbox")
 		}
 	}
 	if *scopeID != "" {
@@ -62,13 +61,13 @@ func (a *app) meteringSummary(ctx context.Context, args []string) error {
 	}
 	if *from != "" {
 		if _, err := time.Parse(time.RFC3339Nano, *from); err != nil {
-			return errors.New("--from must use RFC3339 format")
+			return usageError("--from must use RFC3339 format")
 		}
 		params.Set("from", *from)
 	}
 	if *to != "" {
 		if _, err := time.Parse(time.RFC3339Nano, *to); err != nil {
-			return errors.New("--to must use RFC3339 format")
+			return usageError("--to must use RFC3339 format")
 		}
 		params.Set("to", *to)
 	}
@@ -105,13 +104,13 @@ func (a *app) meteringLedger(ctx context.Context, args []string) error {
 		return err
 	}
 	if fs.NArg() != 0 {
-		return errors.New("metering ledger takes no positional arguments")
+		return usageError("metering ledger takes no positional arguments")
 	}
 	if *limit < 1 || *limit > 1000 {
-		return errors.New("--limit must be between 1 and 1000")
+		return usageError("--limit must be between 1 and 1000")
 	}
 	if *offset < 0 {
-		return errors.New("--offset must be non-negative")
+		return usageError("--offset must be non-negative")
 	}
 	params := url.Values{}
 	params.Set("limit", strconv.Itoa(*limit))
@@ -126,19 +125,19 @@ func (a *app) meteringLedger(ctx context.Context, args []string) error {
 	}
 	if *metric != "" {
 		if !validCLIMetric(*metric) {
-			return errors.New("--metric must be vcpu_seconds, memory_mib_seconds, relay_bytes, storage_mib_seconds or gpu_seconds")
+			return usageError("--metric must be vcpu_seconds, memory_mib_seconds, relay_bytes, storage_mib_seconds or gpu_seconds")
 		}
 		params.Set("metric_kind", *metric)
 	}
 	if *from != "" {
 		if _, err := time.Parse(time.RFC3339Nano, *from); err != nil {
-			return errors.New("--from must use RFC3339 format")
+			return usageError("--from must use RFC3339 format")
 		}
 		params.Set("from", *from)
 	}
 	if *to != "" {
 		if _, err := time.Parse(time.RFC3339Nano, *to); err != nil {
-			return errors.New("--to must use RFC3339 format")
+			return usageError("--to must use RFC3339 format")
 		}
 		params.Set("to", *to)
 	}

@@ -169,7 +169,7 @@ def run(args):
         lab.data.setdefault('create_intents', []).append(intent)
         lab.persist()  # Must precede POST, including recovery from a lost reply.
         created = lab.cli(
-            'create', name, '--node', 'node-a', '--runtime', 'mac-vz',
+            'create', name, '--no-wait', '--node', 'node-a', '--runtime', 'mac-vz',
             '--environment', str(lab.path / 'environment.json'), '--cpu', '2',
             '--memory', '2048', '--disk', '1', '--mount', dataset + '=' + target,
             '--writable', '--idempotency-key', intent['idempotency_key'],
@@ -266,7 +266,7 @@ def run(args):
         if not disk.is_file():
             raise RuntimeError('Owned persistent work disk could not be identified')
         disk_before = disk.stat()
-        lab.cli('delete', ident, '--wait')
+        lab.cli('delete', ident, '--yes', '--wait')
         deleted_record = load(Path(record['Dir']) / 'record.json')
         disk_after = disk.stat()
         if (catalog()[ident]['observed'] != 'deleted' or not deleted_record['Deleted']

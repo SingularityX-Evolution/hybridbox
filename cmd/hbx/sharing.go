@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"strings"
 )
 
@@ -19,11 +18,11 @@ func (a *app) sharing(ctx context.Context, command string, args []string) error 
 			return err
 		}
 		if fs.NArg() != 0 {
-			return errors.New("members takes no arguments")
+			return usageError("members takes no arguments")
 		}
 	} else {
 		if len(args) == 0 || (args[0] != "list" && args[0] != "set" && args[0] != "revoke") {
-			return errors.New("share requires list, set or revoke")
+			return usageError("share requires list, set or revoke")
 		}
 		action := args[0]
 		fs := a.flags("share " + action)
@@ -33,23 +32,23 @@ func (a *app) sharing(ctx context.Context, command string, args []string) error 
 			return err
 		}
 		if fs.NArg() != 1 {
-			return errors.New("share requires one sandbox name or ID")
+			return usageError("share requires one sandbox name or ID")
 		}
 		name = fs.Arg(0)
 		switch action {
 		case "list":
 			if *member != "" || *permission != "" {
-				return errors.New("share list does not accept member or permission")
+				return usageError("share list does not accept member or permission")
 			}
 		case "set", "revoke":
 			if strings.TrimSpace(*member) == "" {
-				return errors.New("share set/revoke requires --member")
+				return usageError("share set/revoke requires --member")
 			}
 			if action == "set" && *permission != "view" && *permission != "use" && *permission != "manage" {
-				return errors.New("share set requires --permission view, use or manage")
+				return usageError("share set requires --permission view, use or manage")
 			}
 			if action == "revoke" && *permission != "" {
-				return errors.New("share revoke does not accept --permission")
+				return usageError("share revoke does not accept --permission")
 			}
 			method = "POST"
 			body = map[string]string{"subject": *member}

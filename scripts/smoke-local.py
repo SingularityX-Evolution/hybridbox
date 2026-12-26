@@ -68,7 +68,7 @@ def run(args):
         disk_guard(lab.path, reserve_bytes=6 * 1024**3)
         lab.data.setdefault('create_intents', []).append({'name': name, 'node': node, 'idempotency_key': name + '-create'})
         lab.persist()  # Recovery must know the intent even if the POST reply is lost.
-        spec = ['create', name, '--node', node, '--runtime', 'mac-vz', '--environment',
+        spec = ['create', name, '--no-wait', '--node', node, '--runtime', 'mac-vz', '--environment',
                 str(lab.path / 'environment.json'), '--cpu', '2', '--memory', '2048', '--disk', '1',
                 '--idempotency-key', name + '-create', *extra]
         operation = lab.cli(*spec)
@@ -175,7 +175,7 @@ def run(args):
         event('guest-outside-proxy-egress-denied', 'The host loopback probe succeeded. The guest could not reach the listener through the Lima host gateway.')
         lab.stop('forward')
         for ident in (b, a):
-            lab.cli('delete', ident, '--wait')
+            lab.cli('delete', ident, '--yes', '--wait')
             assert catalog()[ident]['observed'] == 'deleted'
         for path, identity in disk_identity.items():
             info = Path(path).stat()

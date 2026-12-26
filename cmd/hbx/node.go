@@ -38,6 +38,8 @@ func privateFile(path string, b []byte) error {
 func (a *app) node(ctx context.Context, args []string) error {
 	if len(args) > 0 {
 		switch args[0] {
+		case "list":
+			return a.list(ctx, "nodes", args[1:])
 		case "warm-pool":
 			return warmStatus(a, ctx, args[1:])
 		case "panic-stop", "drain":
@@ -95,7 +97,7 @@ func (a *app) node(ctx context.Context, args []string) error {
 	if !*stdin || !protocol.ValidID(*name) {
 		return errors.New("node join requires --token-stdin and --name")
 	}
-	cfg, e := client.Load(a.readConfigPath())
+	cfg, e := a.loadConfig()
 	if e != nil && (*server == "" || *ca == "") {
 		return e
 	}

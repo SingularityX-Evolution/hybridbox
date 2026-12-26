@@ -30,7 +30,7 @@ func TestM2CreateFromSnapshot(t *testing.T) {
 	if err := os.WriteFile(env, []byte(`{"id":"env"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	args := []string{"create", "clone", "--node", "node-one", "--runtime", "mac-vz", "--environment", env, "--from-snapshot"}
+	args := []string{"create", "--no-wait", "clone", "--node", "node-one", "--runtime", "mac-vz", "--environment", env, "--from-snapshot"}
 	if _, _, err := callRemoteCLI(config, append(args, "snap-one"), ""); err != nil {
 		t.Fatal(err)
 	}

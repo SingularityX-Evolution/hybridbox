@@ -29,6 +29,7 @@ import (
 )
 
 type Config struct {
+	Version                                                     string
 	SnapshotStoreURL, SnapshotStoreBucket, SnapshotStorePrefix  string
 	SnapshotStoreRegion, SnapshotStoreLocalDir, SnapshotKEKPath string
 	DefaultMaxSnapshots, DefaultMaxSnapshotMiB                  int
@@ -334,10 +335,43 @@ func (s *Server) Close() error {
 	})
 	return s.closeErr
 }
+
+// Discovery never publishes OIDCConnectAddress, development endpoints or
+// private network addresses. Such deployments require explicit --issuer.
+func publicIssuer(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Scheme != "https" {
+		return ""
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsPrivate() || ip.IsLoopback() || !ip.IsGlobalUnicast() {
+			return ""
+		}
+	} else if !strings.Contains(host, ".") || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") || strings.Contains(host, "%") {
+		return ""
+	}
+	return raw
+}
+
 func (s *Server) Handler() http.Handler { return http.HandlerFunc(s.serve) }
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if r.URL.Path == "/v1/discovery" {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			http.Error(w, "method not allowed", 405)
+			return
+		}
+		issuer := publicIssuer(s.cfg.Issuer)
+		v := s.cfg.Version
+		if v == "" {
+			v = "dev"
+		}
+		write(w, 200, map[string]string{"api_version": protocol.Version, "version": v, "oidc_client_id": s.cfg.ClientID, "oidc_issuer": issuer})
+		return
+	}
 	if r.URL.Path == "/healthz" && r.Method == http.MethodGet {
 		if s.store.db.cloud() {
 			// Serialize local writer checks, but never hold the business mutex

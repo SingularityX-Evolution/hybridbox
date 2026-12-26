@@ -77,7 +77,7 @@ func TestMeteringSummaryLedgerAndAdjust(t *testing.T) {
 	})
 
 	// Table summary output.
-	out, _, err := callRemoteCLI(cfg, []string{"metering", "summary", "--scope", "project", "--scope-id", "poc"}, "")
+	out, _, err := callRemoteCLI(cfg, []string{"metering", "summary", "-o", "text", "--scope", "project", "--scope-id", "poc"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}

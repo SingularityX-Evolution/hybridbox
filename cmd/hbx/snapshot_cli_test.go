@@ -46,6 +46,9 @@ func TestSnapshotCLICommands(t *testing.T) {
 		for _, position := range []string{"global", "trailing"} {
 			t.Run(tc.command+"/"+position, func(t *testing.T) {
 				args := []string{"snapshot", tc.command}
+				if tc.command == "delete" {
+					args = append(args, "--yes")
+				}
 				if tc.id != "" {
 					args = append(args, tc.id)
 				}
@@ -80,7 +83,7 @@ func TestSnapshotCLICommands(t *testing.T) {
 		t.Fatalf("get failed: out=%s err=%v", out, err)
 	}
 
-	out, _, err = callRemoteCLI(config, []string{"snapshot", "delete", "snap-new"}, "")
+	out, _, err = callRemoteCLI(config, []string{"snapshot", "delete", "snap-new", "-y"}, "")
 	if err != nil || !strings.Contains(out, "deleting") {
 		t.Fatalf("delete failed: out=%s err=%v", out, err)
 	}

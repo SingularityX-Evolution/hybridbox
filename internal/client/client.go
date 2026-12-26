@@ -22,15 +22,17 @@ import (
 )
 
 type Config struct {
-	URL      string `json:"url"`
-	CAFile   string `json:"ca_file"`
-	Token    string `json:"token,omitempty"`
-	Issuer   string `json:"issuer,omitempty"`
-	ClientID string `json:"client_id,omitempty"`
-	Project  string `json:"project,omitempty"`
-	NodeID   string `json:"node_id,omitempty"`
-	CertFile string `json:"cert_file,omitempty"`
-	KeyFile  string `json:"key_file,omitempty"`
+	OrgID       string `json:"org_id,omitempty"`
+	SystemRoots bool   `json:"system_roots,omitempty"`
+	URL         string `json:"url"`
+	CAFile      string `json:"ca_file"`
+	Token       string `json:"token,omitempty"`
+	Issuer      string `json:"issuer,omitempty"`
+	ClientID    string `json:"client_id,omitempty"`
+	Project     string `json:"project,omitempty"`
+	NodeID      string `json:"node_id,omitempty"`
+	CertFile    string `json:"cert_file,omitempty"`
+	KeyFile     string `json:"key_file,omitempty"`
 }
 type Client struct {
 	cfg  Config
@@ -92,16 +94,20 @@ func New(c Config) (*Client, error) {
 	if e != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
 		return nil, errors.New("control URL must be an HTTPS origin")
 	}
+	var pool *x509.CertPool
 	if c.CAFile == "" {
-		return nil, errors.New("pinned control CA file is required")
-	}
-	raw, e := os.ReadFile(c.CAFile)
-	if e != nil {
-		return nil, fmt.Errorf("read pinned CA: %w", e)
-	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(raw) {
-		return nil, errors.New("invalid pinned CA")
+		if !c.SystemRoots || c.KeyFile != "" || c.NodeID != "" {
+			return nil, errors.New("pinned control CA file is required")
+		}
+	} else {
+		raw, e := os.ReadFile(c.CAFile)
+		if e != nil {
+			return nil, fmt.Errorf("read pinned CA: %w", e)
+		}
+		pool = x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(raw) {
+			return nil, errors.New("invalid pinned CA")
+		}
 	}
 	tc := &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13}
 	if (c.CertFile == "") != (c.KeyFile == "") {

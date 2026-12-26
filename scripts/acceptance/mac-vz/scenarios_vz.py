@@ -236,7 +236,7 @@ def shared(lab, ev):
                duration_seconds=round(time.monotonic() - t0, 3), client_outcome="unknown")
     finally:
         link.close()
-    lab.cli("delete", ident, "--wait")
+    lab.cli("delete", ident, "--yes", "--wait")
     ev.add("real-compute-deleted", sandbox=ident, observed=lab.box(ident)["observed"])
 
 
