@@ -417,6 +417,7 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 		return e
 	}
 	var clearPorts []string
+	revokedNodes := map[string]bool{}
 	e = s.tx(func(tx *storeTx) error {
 		match := func(g protocol.Grant) bool { return false }
 		switch req.Kind {
@@ -429,6 +430,7 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 				return fail(404, "not_found", "node not found")
 			}
 			n.Revoked = true
+			revokedNodes[n.ID] = true
 			if e = put(tx, "node", n.ID, n); e != nil {
 				return e
 			}
@@ -474,7 +476,6 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 			if e != nil {
 				return e
 			}
-			revokedNodes := map[string]bool{}
 			for _, n := range nodes {
 				if s.inProject(a, n.Project) && n.Owner == req.ID && n.OwnerKind != "project" {
 					n.Revoked = true
@@ -591,7 +592,11 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 	if e != nil {
 		return e
 	}
+	for id := range revokedNodes {
+		s.evictNodeSSHReports(id)
+	}
 	for _, id := range clearPorts {
+		delete(s.sshReports, id)
 		delete(s.listeningPorts, id)
 	}
 	write(w, 200, map[string]bool{"revoked": true})

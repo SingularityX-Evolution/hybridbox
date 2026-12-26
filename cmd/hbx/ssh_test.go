@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"os/exec"
@@ -29,6 +30,9 @@ func TestSSHConfigAndRemoval(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
+	if err := client.EnsurePrivateDir(filepath.Join(home, ".ssh")); err != nil {
+		t.Fatal(err)
+	}
 	root, e := sshRoot()
 	if e != nil {
 		t.Fatal(e)
@@ -114,7 +118,7 @@ func TestSSHRejectsUnsafeInputAndBinaryJSON(t *testing.T) {
 			t.Fatal("unsafe path accepted")
 		}
 	}
-	for _, input := range []string{l.HostKey + "\n\n", l.HostKey + "\r\n", "restrict " + l.HostKey, "# key", "PRIVATE KEY"} {
+	for _, input := range []string{l.HostKey + "\n\n", l.HostKey + "\r\n\r\n", l.HostKey + "\r\n" + l.HostKey, l.HostKey + "\r comment", l.HostKey + "\r\r\n", "restrict " + l.HostKey, "# key", "PRIVATE KEY"} {
 		if _, e := readSSHPublic(strings.NewReader(input)); e == nil {
 			t.Fatal("unsafe key accepted")
 		}
@@ -132,6 +136,9 @@ func TestSSHCLIWithPinnedControl(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
+	if err := client.EnsurePrivateDir(filepath.Join(home, ".ssh")); err != nil {
+		t.Fatal(err)
+	}
 	l := localSSHFixture(t, home, 3)
 	sb := protocol.Sandbox{ID: l.SandboxID, Project: l.Project, NodeID: l.NodeID, Name: "research", BootID: "boot", Generation: 1}
 	binding := protocol.SSHBinding{Project: l.Project, NodeID: l.NodeID, SandboxID: l.SandboxID, Subject: l.Subject, Generation: 1, BootID: "boot", HostPublicKey: l.HostKey, HostKeySHA256: l.Fingerprint, PinRevision: 1, Profile: protocol.SSHShell, NodePeerKey: key.NewNode().Public().String(), KeyRevision: 1}
@@ -164,7 +171,7 @@ func TestSSHCLIWithPinnedControl(t *testing.T) {
 		}
 	})
 	for _, args := range [][]string{{"ssh", "key", "add", "research", "--stdin"}, {"ssh", "key", "list", "research", "--all-users"}, {"ssh-config", "research", "--write", "--alias", "lab"}, {"ssh", "key", "remove", "research", "--fingerprint", pub.Fingerprint, "--yes"}, {"ssh", "config", "lab", "--remove"}} {
-		out, diag, e := callRemoteCLI(cfg, args, pub.HostKey+" someone\n")
+		out, diag, e := callRemoteCLI(cfg, args, pub.HostKey+" someone\r\n")
 		if e != nil || strings.Contains(out+diag, "fixture-user") || strings.Contains(out+diag, pub.HostKey) {
 			t.Fatalf("SSH CLI %v failed: %v %s", args, e, diag)
 		}
@@ -177,7 +184,7 @@ func TestSSHSystemConfigParser(t *testing.T) {
 		t.Skip("system OpenSSH unavailable")
 	}
 	root := t.TempDir()
-	l := localSSHFixture(t, root, 5)
+	l := localSSHFixture(t, filepath.Join(root, "Program Files (x86)", "RUNNER~1", "工作区"), 5)
 	conf, e := l.render(root)
 	if e != nil {
 		t.Fatal(e)
@@ -194,5 +201,220 @@ func TestSSHSystemConfigParser(t *testing.T) {
 		if !strings.Contains(string(out), want) && !(want == "stricthostkeychecking true" && strings.Contains(string(out), "stricthostkeychecking yes")) {
 			t.Fatalf("OpenSSH did not apply %q", want)
 		}
+	}
+}
+
+func TestSSHPortablePaths(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "Program Files (x86)", "RUNNER~1", "用户 élève")
+	l := localSSHFixture(t, root, 1)
+	conf, err := l.render(root)
+	if err != nil || !strings.Contains(conf, filepath.ToSlash(root)) {
+		t.Fatalf("portable path rejected: %v", err)
+	}
+	for _, bad := range []string{"\x00", "\x01", "\t", "\r", "\n", "\u0085", "\xff", "\"", "'", "`", "%h", "%p", "$", "&", "|", ";", "<", ">", "*", "?", "[", "]", "!", "#", "^"} {
+		x := l
+		x.ClientPath += bad
+		if _, err = x.render(root); err == nil {
+			t.Errorf("unsafe suffix %q", bad)
+		}
+	}
+	if safeSSHPath("//host/share/file") || safeSSHPath("relative") || runtime.GOOS != "windows" && safeSSHPath(root+"\\bad") {
+		t.Fatal("unsafe path accepted")
+	}
+}
+
+func TestSSHWindowsPublicKeyInput(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	l := localSSHFixture(t, home, 1)
+	if err := os.Mkdir(filepath.Join(home, ".ssh"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(home, ".ssh", "test.pub")
+	line := l.HostKey + " a label\r\n"
+	if err := os.WriteFile(path, []byte(line), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, selector := range []string{path, ""} {
+		keys, err := collectSSHPublic(selector, false)
+		if err != nil || len(keys) != 1 || keys[0] != l.HostKey {
+			t.Fatalf("CRLF file %q: %v", selector, err)
+		}
+	}
+	for _, suffix := range []string{"", "\n", "\r", "\r\n"} {
+		k, err := readSSHPublic(strings.NewReader(l.HostKey + suffix))
+		if err != nil || k != l.HostKey {
+			t.Fatalf("terminator %q: %v", suffix, err)
+		}
+	}
+	if _, _, err := protocol.CanonicalSSHKey(line); err == nil {
+		t.Fatal("protocol parser accepted CRLF")
+	}
+	maxLine := l.HostKey + " " + strings.Repeat("x", 8192-len(l.HostKey)-1)
+	if _, err := readSSHPublic(strings.NewReader(maxLine + "\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readSSHPublic(strings.NewReader(maxLine + "x\r\n")); err == nil {
+		t.Fatal("oversized key accepted")
+	}
+}
+
+func TestSSHPreviewAndPrivatePinRefresh(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	l := localSSHFixture(t, home, 1)
+	rotated := localSSHFixture(t, home, 2)
+	sb := protocol.Sandbox{ID: l.SandboxID, Project: l.Project, NodeID: l.NodeID, Name: "research", BootID: "boot", Generation: 1}
+	binding := protocol.SSHBinding{Project: l.Project, NodeID: l.NodeID, SandboxID: l.SandboxID, Subject: l.Subject, Generation: 1, BootID: "boot", HostPublicKey: rotated.HostKey, HostKeySHA256: rotated.Fingerprint, PinRevision: 2, Profile: protocol.SSHShell, NodePeerKey: key.NewNode().Public().String(), KeyRevision: 1}
+	cfg := remoteCLIConfig(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/sandboxes":
+			_ = json.NewEncoder(w).Encode([]protocol.Sandbox{sb})
+		case "/v1/sandboxes/sbx-a/ssh/info":
+			_ = json.NewEncoder(w).Encode(binding)
+		default:
+			t.Errorf("unexpected route %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	})
+	for _, path := range []string{"//server/share/key", "unsafe%h/../key"} {
+		if _, _, err := callRemoteCLI(cfg, []string{"ssh", "config", "research", "--identity", path}, ""); err == nil {
+			t.Fatal("accepted unsafe raw identity path")
+		}
+	}
+	for _, args := range [][]string{{"ssh", "config"}, {"ssh", "config", "research"}, {"ssh-config", "research"}} {
+		out, diag, err := callRemoteCLI(cfg, args, "")
+		if err != nil || args[len(args)-1] == "research" && !strings.Contains(out, "ProxyCommand") {
+			t.Fatalf("preview failed: %v %s", err, diag)
+		}
+		if _, err = os.Lstat(filepath.Join(home, ".ssh")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("preview created .ssh")
+		}
+	}
+	if err := os.Mkdir(filepath.Join(home, ".ssh"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	root, err := sshRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	top := filepath.Join(home, ".ssh", "config")
+	const existing = "Include other.conf\nMatch all\n"
+	if err = os.WriteFile(top, []byte(existing), 0644); err != nil {
+		t.Fatal(err)
+	}
+	config, err := client.Load(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Origin = config.URL
+	l.CAHash, err = sshTrust(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.ClientPath = cfg
+	l.Included = false
+	if err = saveSSHLocal(root, &l, "", "", false); err != nil {
+		t.Fatal(err)
+	}
+	refresh := func(fp string) error {
+		_, _, e := callRemoteCLI(cfg, []string{"ssh", "config", "research", "--refresh-host-key", "--expect", fp}, "")
+		return e
+	}
+	if refresh(l.Fingerprint) == nil {
+		t.Fatal("accepted stale expectation")
+	}
+	if err = refresh(rotated.Fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readSSHLocal(root, l.id())
+	l.HostKey, l.Fingerprint, l.PinRevision = rotated.HostKey, rotated.Fingerprint, 2
+	if err != nil || got != l {
+		t.Fatalf("refresh changed private binding metadata: %v %v", got, err)
+	}
+	hosts, err := client.ReadPrivateFile(filepath.Join(root, "known_hosts"), 4096)
+	if err != nil || string(hosts) != l.id()+" "+l.HostKey+"\n" {
+		t.Fatal("pin refresh failed", err)
+	}
+	other := l
+	other.Project = "other"
+	other.Alias = l.id()
+	if err = saveSSHLocal(root, &other, "", "", false); err != nil {
+		t.Fatal(err)
+	}
+	remove := func(id string) error {
+		_, _, e := callRemoteCLI(cfg, []string{"ssh", "config", id, "--remove"}, "")
+		return e
+	}
+	if remove(l.SandboxID) == nil {
+		t.Fatal("removed ambiguous sandbox ID")
+	}
+	if err = remove(l.id()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = readSSHLocal(root, l.id()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("original binding retained")
+	}
+	if got, err = readSSHLocal(root, other.id()); err != nil || got != other {
+		t.Fatal("binding ID did not take precedence over alias")
+	}
+	if err = remove(other.id()); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(top); err != nil || string(data) != existing {
+		t.Fatal("modified unrelated config")
+	}
+	if _, err = os.Stat(filepath.Join(root, "config")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSSHRefreshRetainsInclude(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	if err := client.EnsurePrivateDir(filepath.Join(home, ".ssh")); err != nil {
+		t.Fatal(err)
+	}
+	root, err := sshRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := localSSHFixture(t, root, 1)
+	if err = saveSSHLocal(root, &l, "", "", true); err != nil {
+		t.Fatal(err)
+	}
+	replacement := localSSHFixture(t, root, 2)
+	replacement.PinRevision = 2
+	replacement.Included = false
+	replacement.Alias = "different"
+	if err = saveSSHLocal(root, &replacement, "", replacement.Fingerprint, false); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readSSHLocal(root, l.id())
+	if err != nil || !got.Included || got.Alias != l.Alias || got.HostKey != replacement.HostKey {
+		t.Fatal("lost installed binding", err)
+	}
+}
+
+func TestSSHParentSymlinkRejected(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires Windows privileges")
+	}
+	home := t.TempDir()
+	target := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.Symlink(target, filepath.Join(home, ".ssh")); err != nil {
+		t.Fatal(err)
+	}
+	for _, create := range []bool{true, false} {
+		if _, err := sshRootPath(create); err == nil {
+			t.Fatal("accepted parent symlink")
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(target, "hbx")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("wrote through symlink")
 	}
 }

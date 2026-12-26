@@ -137,6 +137,8 @@ func TestPostgresLifecycle(t *testing.T) {
 		{"RestoreExpiry", TestSnapshotRestoreTimeoutPollVsGCMatrix},
 		{"SSHRestoreRetiresSessions", TestSSHRestoreRetiresSessions},
 		{"SSHStoredAuthority", TestSSHStoredAuthority},
+		{"SSHReportInvalidation", TestSSHReportInvalidation},
+		{"SSHProjectLeaseInvalidation", TestSSHProjectLeaseInvalidation},
 		{"SSHControlLifecycle", TestSSHControlLifecycle},
 		{"SSHConfirmationBatch", TestSSHConfirmationBatch},
 		{"SSHRevoke", TestSSHRevoke},

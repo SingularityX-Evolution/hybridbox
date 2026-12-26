@@ -37,7 +37,7 @@ func readSSHPublic(r io.Reader) (string, error) {
 	if e != nil {
 		return "", e
 	}
-	s := strings.TrimSuffix(string(raw), "\n")
+	s := strings.TrimSuffix(strings.TrimSuffix(string(raw), "\n"), "\r")
 	k, _, e := protocol.CanonicalSSHKey(s)
 	return k, e
 }

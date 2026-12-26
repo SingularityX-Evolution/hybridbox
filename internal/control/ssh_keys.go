@@ -111,7 +111,20 @@ func (s *Server) disableSSH(tx *storeTx, b protocol.Sandbox, subject string) err
 	if e = put(tx, sshKeysKind, b.ID, k); e != nil {
 		return e
 	}
-	return s.revokeSSH(tx, b.ID, subject)
+	if err := s.revokeSSH(tx, b.ID, subject); err != nil {
+		return err
+	}
+	// Forget only the lost subject's acknowledgement on a shared sandbox.
+	// A new sync can safely rebuild this projection even after a rollback.
+	if rep, ok := s.sshReports[b.ID]; ok {
+		if subject != "" {
+			delete(rep.applied, k.Subjects[subject].Slot)
+		}
+		if subject == "" || len(rep.applied) == 0 {
+			delete(s.sshReports, b.ID)
+		}
+	}
+	return nil
 }
 
 func (s *Server) recheckSSH(tx *storeTx, projects map[string]bool, subject string) error {
@@ -310,9 +323,43 @@ func appliedSSH(rep sshReport, p protocol.SSHProjection) bool {
 	return ok && ack.Revision == p.Revision && ack.Digest == p.Digest && ack.BootID == p.BootID && ack.SandboxID == p.SandboxID
 }
 
+func (s *Server) evictNodeSSHReports(nodeID string) {
+	for id, rep := range s.sshReports {
+		if rep.node == nodeID {
+			delete(s.sshReports, id)
+		}
+	}
+}
+
+func (rep sshReport) matchesSandbox(b protocol.Sandbox) bool {
+	return b.Observed == "running" && b.Desired == "running" && b.Readiness == "ready" && !b.AccessRevoked && b.BootID != "" && rep.node == b.NodeID && rep.generation == b.Generation && rep.boot == b.BootID
+}
+
+// An applied revision describes one live execution identity. A recent sync
+// alone cannot establish that the same listener and process still own it.
 func (s *Server) currentSSHReport(b protocol.Sandbox) (sshReport, bool) {
 	rep, ok := s.sshReports[b.ID]
-	return rep, ok && b.Observed == "running" && b.Desired == "running" && b.Readiness == "ready" && !b.AccessRevoked && b.BootID != "" && rep.node == b.NodeID && rep.generation == b.Generation && rep.boot == b.BootID && s.now().Sub(rep.at) < 30*time.Second
+	if !ok {
+		return sshReport{}, false
+	}
+	stale := func() (sshReport, bool) { delete(s.sshReports, b.ID); return sshReport{}, false }
+	age := s.now().Sub(rep.at)
+	if !rep.matchesSandbox(b) || age < 0 || age >= 30*time.Second {
+		return stale()
+	}
+	node, err := get[protocol.Node](s.store.db, "node", b.NodeID)
+	if err != nil || node.ID != b.NodeID || s.projectOf(node.Project) != s.projectOf(b.Project) || !s.online(node) || node.PeerKey != rep.peer {
+		return stale()
+	}
+	if node.OwnerKind == "project" {
+		lease, err := s.currentNodeLease(node.ID)
+		if err != nil || lease.Epoch != rep.epoch || !s.now().Before(lease.ExpiresAt) {
+			return stale()
+		}
+	} else if rep.epoch != 0 {
+		return stale()
+	}
+	return rep, true
 }
 
 func (s *Server) sshBinding(b protocol.Sandbox, sub string) (*protocol.SSHBinding, error) {

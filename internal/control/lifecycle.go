@@ -186,8 +186,8 @@ func (s *Server) idempotency(a actor, r *http.Request, scope string, payload any
 	return key, digest, &op, e
 }
 func (s *Server) saveOperation(a actor, scope, key, digest string, b protocol.Sandbox, op protocol.Operation) error {
-	return s.tx(func(tx *storeTx) error {
-		deferred := !canWrite(a, b.Owner)
+	deferred := !canWrite(a, b.Owner)
+	err := s.tx(func(tx *storeTx) error {
 		if op.Action == "create" && b.FromSnapshotID != "" {
 			if err := s.snapshots.ReserveRestore(tx, a, b, op); err != nil {
 				return err
@@ -216,6 +216,10 @@ func (s *Server) saveOperation(a actor, scope, key, digest string, b protocol.Sa
 		}
 		return s.audit(tx, a.subject, "sandbox."+op.Action, b.ID)
 	})
+	if err == nil && !deferred {
+		delete(s.sshReports, b.ID)
+	}
+	return err
 }
 func operationResponse(w http.ResponseWriter, o protocol.Operation) {
 	w.Header().Set("Location", "/v1/operations/"+o.ID)

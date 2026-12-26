@@ -281,6 +281,7 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 		return e
 	}
 	for _, id := range clearPorts {
+		delete(s.sshReports, id)
 		delete(s.listeningPorts, id)
 	}
 	bindAgentKernels(*a.node, &out)
@@ -350,6 +351,12 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 		n.PeerKey = req.PeerKey
 	}
 	portUpdates := map[string]sandboxListeningPorts{}
+	var staleSSH []string
+	trackSSH := func(b protocol.Sandbox) {
+		if rep, ok := s.sshReports[b.ID]; ok && !rep.matchesSandbox(b) {
+			staleSSH = append(staleSSH, b.ID)
+		}
+	}
 	e := s.tx(func(tx *storeTx) error {
 		if n.OwnerKind == "project" {
 			lease.ExpiresAt = s.now().Add(nodeLeaseTTL)
@@ -527,6 +534,7 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 			if e = put(tx, "sandbox", b.ID, b); e != nil {
 				return e
 			}
+			trackSSH(b)
 			appliedResults[b.ID] = true
 			if b.Observed != "running" || b.Desired != "running" || b.Readiness != "ready" || b.AccessRevoked || b.BootID == "" {
 				portUpdates[b.ID] = sandboxListeningPorts{}
@@ -606,6 +614,7 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 				if e = put(tx, "sandbox", b.ID, b); e != nil {
 					return e
 				}
+				trackSSH(b)
 				portUpdates[b.ID] = sandboxListeningPorts{}
 				continue
 			}
@@ -640,6 +649,7 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 			if e = put(tx, "sandbox", b.ID, b); e != nil {
 				return e
 			}
+			trackSSH(b)
 			if b.Observed == "running" && b.Desired == "running" && b.Readiness == "ready" && !b.AccessRevoked && b.BootID != "" && obs.Workload != nil && len(obs.Workload.ListeningPorts) > 0 {
 				portUpdates[b.ID] = sandboxListeningPorts{
 					bootID:     b.BootID,
@@ -659,6 +669,12 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 	}
 	if n.OwnerKind == "project" {
 		s.setNodeLease(n.ID, lease)
+	}
+	if a.node.PeerKey != n.PeerKey {
+		s.evictNodeSSHReports(n.ID)
+	}
+	for _, id := range staleSSH {
+		delete(s.sshReports, id)
 	}
 	for id, update := range portUpdates {
 		if len(update.ports) == 0 || update.bootID == "" {

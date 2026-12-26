@@ -11,9 +11,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
@@ -46,7 +47,21 @@ func sshTrust(cfg client.Config) (string, error) {
 }
 
 var sshAlias = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$`)
-var sshPath = regexp.MustCompile(`^[A-Za-z0-9_./ :+@-]+$`)
+
+// Both OpenSSH and a platform-specific command interpreter will parse these
+// paths. Convert Windows separators first, then reject expansion and quoting.
+func safeSSHPath(path string) bool {
+	return filepath.IsAbs(path) && safeSSHPathText(path)
+}
+
+// Check raw input as well, before Join or Abs can normalize away a UNC
+// prefix or an invalid path component.
+func safeSSHPathText(path string) bool {
+	p := filepath.ToSlash(path)
+	return utf8.ValidString(p) &&
+		!strings.HasPrefix(p, "//") && strings.IndexFunc(p, unicode.IsControl) < 0 &&
+		!strings.ContainsAny(p, "\\\"'`%$&|;<>*?[]!#^")
+}
 
 func (l sshLocal) render(root string) (string, error) {
 	key, fp, e := protocol.CanonicalSSHKey(l.HostKey)
@@ -54,7 +69,7 @@ func (l sshLocal) render(root string) (string, error) {
 		return "", errors.New("invalid SSH host binding")
 	}
 	for _, p := range []string{root, l.ClientPath, l.Identity, l.Program} {
-		if !filepath.IsAbs(p) || !sshPath.MatchString(filepath.ToSlash(p)) || strings.HasPrefix(filepath.ToSlash(p), "//") {
+		if !safeSSHPath(p) {
 			return "", errors.New("unsafe path in SSH configuration")
 		}
 	}
@@ -128,19 +143,35 @@ func sshRead(p string) ([]byte, error) {
 	return b, e
 }
 
-func sshRoot() (string, error) {
-	home, e := os.UserHomeDir()
-	if e != nil {
-		return "", e
+func sshRoot() (string, error) { return sshRootPath(true) }
+
+// The parent belongs to OpenSSH and may have an inherited ACL. Only hbx
+// state needs the credential-store ACL. A preview must never create either.
+func sshRootPath(create bool) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
 	}
-	root := filepath.Join(home, ".ssh", "hbx")
-	for _, p := range []string{filepath.Dir(root), root, filepath.Join(root, "bindings")} {
-		if e = client.EnsurePrivateDir(p); e != nil {
-			return "", e
+	parent := filepath.Join(home, ".ssh")
+	root := filepath.Join(parent, "hbx")
+	if !safeSSHPath(home) || !safeSSHPath(root) {
+		return "", errors.New("unsafe SSH configuration directory")
+	}
+	for _, p := range []string{parent, root, filepath.Join(root, "bindings")} {
+		if create && p != parent {
+			if err = client.EnsurePrivateDir(p); err != nil {
+				return "", err
+			}
 		}
-		st, e := os.Lstat(p)
-		if e != nil || !st.IsDir() || runtime.GOOS != "windows" && st.Mode().Perm()&0077 != 0 {
-			return "", fmt.Errorf("expected private directory %s", p)
+		st, err := os.Lstat(p)
+		if errors.Is(err, os.ErrNotExist) && (!create || p == parent) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if !st.IsDir() || !safeSSHDir(st, p != parent) {
+			return "", fmt.Errorf("unsafe SSH directory %s", p)
 		}
 	}
 	return root, nil
@@ -155,7 +186,7 @@ func readSSHLocal(root, id string) (sshLocal, error) {
 	if e != nil {
 		return l, e
 	}
-	if json.Unmarshal(data, &l) != nil || l.id() != id {
+	if !utf8.Valid(data) || json.Unmarshal(data, &l) != nil || l.id() != id {
 		return l, errors.New("invalid SSH binding")
 	}
 	_, e = l.render(root)
@@ -164,6 +195,9 @@ func readSSHLocal(root, id string) (sshLocal, error) {
 
 func sshLocals(root string) ([]sshLocal, error) {
 	entries, e := os.ReadDir(filepath.Join(root, "bindings"))
+	if errors.Is(e, os.ErrNotExist) {
+		return nil, nil
+	}
 	if e != nil {
 		return nil, e
 	}
@@ -223,27 +257,41 @@ func saveSSHLocal(root string, add *sshLocal, remove, expect string, include boo
 	if e != nil {
 		return e
 	}
+	// Prefer the binding ID over any alias or sandbox ID in another domain.
+	exact := add == nil && slices.ContainsFunc(prev, func(l sshLocal) bool { return remove == l.id() })
+	if add == nil {
+		include = false
+	}
 	var list []sshLocal
 	for _, l := range prev {
 		if add != nil && l.id() == add.id() {
 			if (l.HostKey != add.HostKey || l.PinRevision != add.PinRevision || l.NodeID != add.NodeID) && (expect != add.Fingerprint || l.PinRevision >= add.PinRevision) {
 				return errors.New("SSH pin changed, explicitly refresh and verify fingerprint")
 			}
-			if !include && l.Included {
+			if !include && expect != "" {
+				// A pin-only refresh must preserve the installed alias, identity,
+				// paths and inclusion state, even for a private -F binding.
+				l.HostKey, l.Fingerprint, l.NodeID, l.PinRevision = add.HostKey, add.Fingerprint, add.NodeID, add.PinRevision
+				*add = l
+			} else if !include && l.Included {
 				add.Alias = l.Alias
 				add.Included = true
 			}
 			continue
 		}
-		if add == nil && (remove == "" || remove == l.SandboxID || strings.EqualFold(remove, l.Alias)) {
+		if add == nil && (remove == l.id() || !exact && (remove == "" || remove == l.SandboxID || strings.EqualFold(remove, l.Alias))) {
+			include = include || l.Included
 			continue
 		}
 		list = append(list, l)
 	}
 	if add != nil {
+		if !include && expect != "" && len(list) == len(prev) {
+			return errors.New("no existing SSH binding to refresh")
+		}
 		list = append(list, *add)
 	} else if remove != "" && len(list)+1 != len(prev) {
-		return errors.New("expected one local alias or sandbox ID")
+		return errors.New("expected one binding ID, local alias or sandbox ID")
 	}
 	slices.SortFunc(list, func(a, b sshLocal) int { return strings.Compare(a.id(), b.id()) })
 	next, aliases, e := sshFiles(root, list)
@@ -281,6 +329,13 @@ func saveSSHLocal(root string, add *sshLocal, remove, expect string, include boo
 		}
 		if raw != nil && string(raw) != old[path] {
 			return fmt.Errorf("refusing to overwrite modified hbx file %s", path)
+		}
+	}
+	if include && replacement != string(current) {
+		// Preflight the same directory policy as WritePrivateFile before
+		// changing any bindings, and only when replacing the main config.
+		if e = client.EnsurePrivateDir(filepath.Dir(top)); e != nil {
+			return e
 		}
 	}
 	if include && current != nil && replacement != string(current) {
@@ -334,15 +389,18 @@ func (a *app) sshConfig(ctx context.Context, args []string, native bool) error {
 	if e := parse(fs, args); e != nil {
 		return e
 	}
-	if fs.NArg() > 1 || native && fs.NArg() != 1 || refresh != (expect != "") || refresh && (!write || remove) || alias != "" && !sshAlias.MatchString(alias) {
+	if fs.NArg() > 1 || native && fs.NArg() != 1 || refresh != (expect != "") || refresh && remove || alias != "" && !sshAlias.MatchString(alias) {
 		return errors.New("invalid sandbox, alias or pin refresh options")
 	}
-	root, e := sshRoot()
+	if !remove && fs.NArg() > 0 && (!safeSSHPathText(*identity) || !safeSSHPathText(a.readConfigPath())) {
+		return errors.New("unsafe path in SSH configuration")
+	}
+	root, e := sshRootPath(native || write || refresh || remove)
 	if e != nil {
 		return e
 	}
 	if remove {
-		return saveSSHLocal(root, nil, fs.Arg(0), "", true)
+		return saveSSHLocal(root, nil, fs.Arg(0), "", false)
 	}
 	if fs.NArg() == 0 {
 		if refresh || alias != "" || *identity != "" {
@@ -415,16 +473,16 @@ func (a *app) sshConfig(ctx context.Context, args []string, native bool) error {
 			return err
 		}
 	}
-	conf, e := l.render(root)
-	if e != nil {
-		return e
-	}
-	if write || native {
+	if write || native || refresh {
 		if e = saveSSHLocal(root, &l, "", expect, write); e != nil {
 			return e
 		}
 	}
 	if !native {
+		conf, e := l.render(root)
+		if e != nil {
+			return e
+		}
 		_, e = fmt.Fprint(a.out, conf)
 		return e
 	}

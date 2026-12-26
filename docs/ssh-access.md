@@ -2,6 +2,8 @@
 
 A current Hybridbox login, sandbox **Use** access and an enrolled Ed25519 public key are required. The Linux guest needs an updated `sbx-guest-helper`, OpenSSH server, the `sbx` account and a pinned Ed25519 host key. Use the system OpenSSH client on macOS, Linux or Windows. Install rsync locally for rsync transfers. Windows client-only builds include every command below.
 
+On Windows, use Win32-OpenSSH 8.9 or newer (including 9.x, on Windows 11 or updated Windows 10) or Git-for-Windows OpenSSH. Legacy Windows clients that launch the proxy through `cmd.exe /c` can strip the quotes around the executable and client configuration paths. Keep both paths quoted and upgrade the client if that happens.
+
 ## Connect
 
 ```sh
@@ -29,7 +31,7 @@ hbx ssh key list NAME [--all-users]
 hbx ssh key remove NAME (--id KEY_ID | --fingerprint SHA256:...) [--yes]
 ```
 
-Without a selector the CLI requires one distinct usable Ed25519 key among local `~/.ssh/*.pub` files. Use `--all` to review eligible fingerprints and confirm, or `--yes` for automation. Standard input and file input accept a single line with an optional final LF. The parser removes trailing key labels before upload. It rejects options, certificates, control characters, private keys, multiple lines and input over 8 KiB. RSA is unsupported. The node additionally refuses its management key and guest host key. Each subject can have eight keys. A sandbox has at most 128 slots (including tombstones) and 128 active keys.
+Without a selector the CLI requires one distinct usable Ed25519 key among local `~/.ssh/*.pub` files. Use `--all` to review eligible fingerprints and confirm, or `--yes` for automation. Standard input and file input accept a single line with an optional final LF or CRLF. The parser removes trailing key labels before upload. It rejects options, certificates, control characters, private keys, multiple lines and input over 8 KiB. RSA is unsupported. The node additionally refuses its management key and guest host key. Each subject can have eight keys. A sandbox has at most 128 slots (including tombstones) and 128 active keys.
 
 Key changes persist in control first. HTTP 202 and unequal `revision` / `applied_revision` indicate a pending guest update. `--wait 0s` returns immediately. A timeout leaves the saved revision intact. Check node connectivity, guest readiness, helper version, pin and `hbx ssh key list NAME` before retrying. Re-adding the same key is idempotent. A revision conflict requires a fresh listing. Changing a keyset disconnects existing SSH sessions for that subject.
 
@@ -39,16 +41,16 @@ With **Use** you can enroll, inspect or remove your own keys. **Use + Manage** a
 
 ```text
 hbx ssh config [NAME] [--write] [--identity PATH] [--alias SAFE]
-hbx ssh-config NAME --write --refresh-host-key --expect SHA256:...
+hbx ssh-config NAME [--write] --refresh-host-key --expect SHA256:...
 hbx ssh config [ALIAS_OR_ID] --remove
 hbx ssh-proxy SANDBOX [--binding ID]
 ```
 
-Preview the stanza without `--write`. Omitting NAME enumerates existing local bindings and `--write` includes them. Removal works offline with the alias or immutable ID. Omitting the selector on removal removes all hbx bindings locally. This does not revoke any server-side key. Proxy stdin and stdout carry binary data. Diagnostics go to stderr and `--json` is rejected for proxy and native ssh.
+A plain preview creates no directories or files. Omitting NAME enumerates existing local bindings and `--write` includes them. Removal works offline with the alias, sandbox ID or immutable binding ID shown after `--binding` in the preview. Prefer the binding ID when several control domains share a sandbox ID. Removing a private `-F` binding leaves the main config untouched. Omitting the selector on removal removes all hbx bindings locally. This does not revoke any server-side key. Proxy stdin and stdout carry binary data. Diagnostics go to stderr and `--json` is rejected for proxy and native ssh.
 
-Managed data lives in `~/.ssh/hbx`. Directories are private (0700) and files are 0600 or private Windows ACL equivalents. Keep `~/.ssh` and any existing config private too. A single top-level `# >>> hbx >>>` ... `# <<< hbx <<<` Include refers to the generated file. hbx backs up the original file inside its private directory before replacement. Conflicting aliases, complex patterns, other Includes, Match blocks, symlinks and unsafe command substitutions are refused. Use `hbx ssh NAME` if automatic installation is unsuitable. Bindings contain only stable identity, trust and local paths. The generated client uses a distinct HostKeyAlias, strict checking, a dedicated `known_hosts` and `empty_global_hosts`, and no connection sharing. Login tokens, private keys and peer transport addresses are excluded.
+Managed data lives in `~/.ssh/hbx`. Directories are private (0700) and files are 0600 or private Windows ACL equivalents. The parent `~/.ssh` must be a plain directory. Private bindings can coexist with an inherited parent ACL or a readable main config. Updating the main config requires private file permissions and a safe parent directory. A single top-level `# >>> hbx >>>` ... `# <<< hbx <<<` Include refers to the generated file. hbx backs up the original file inside its private directory before replacement. Conflicting aliases, complex patterns, other Includes, Match blocks, symlinks and unsafe command substitutions are refused. Use `hbx ssh NAME` if automatic installation is unsuitable. Bindings contain only stable identity, trust and local paths. The generated client uses a distinct HostKeyAlias, strict checking, a dedicated `known_hosts` and `empty_global_hosts`, and no connection sharing. Login tokens, private keys and peer transport addresses are excluded.
 
-On first enrollment the node obtains the public host key from the successfully authenticated management handshake. A mismatched report quarantines access and revokes grants. A manager must independently verify the replacement and approve it with `POST /v1/sandboxes/{id}/ssh/host-pin/rotate` using both `old_fingerprint` and `new_fingerprint`. A verified management connection must exist first. After fresh sync, each affected client explicitly refreshes the local pin with `--write --refresh-host-key --expect` and any desired alias and identity. Do not disable strict checking to resolve a mismatch.
+On first enrollment the node obtains the public host key from the successfully authenticated management handshake. A mismatched report quarantines access and revokes grants. A manager must independently verify the replacement and approve it with `POST /v1/sandboxes/{id}/ssh/host-pin/rotate` using both `old_fingerprint` and `new_fingerprint`. A verified management connection must exist first. After fresh sync, use `hbx ssh config NAME --refresh-host-key --expect SHA256:...` to update an existing binding and known_hosts while retaining its alias, identity and Include status. Add `--write` when installing an alias in the main config. Do not disable strict checking to resolve a mismatch.
 
 ## Protocol and revocation
 

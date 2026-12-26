@@ -86,7 +86,7 @@ hbx link revoke LINK_ID
 
 ### Native sandbox SSH
 
-All client builds, including Windows, support the [isolated shell profile](../../docs/ssh-access.md). With a valid login and an Ed25519 key, run the following.
+All client builds, including Windows, support the [isolated shell profile](../../docs/ssh-access.md). Windows requires Win32-OpenSSH 8.9 or later (including 9.x on Windows 11 or updated Windows 10) or Git-for-Windows OpenSSH. Older clients that invoke `cmd.exe /c` may strip ProxyCommand quotes. With a valid login and an Ed25519 key, run the following.
 
 ```sh
 hbx ssh key add research --key ~/.ssh/id_ed25519.pub

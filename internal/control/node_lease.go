@@ -115,6 +115,7 @@ func (s *Server) acquireNodeLease(w http.ResponseWriter, r *http.Request, a acto
 	}
 	s.setNodeLease(n.ID, l)
 	if changed {
+		s.evictNodeSSHReports(n.ID)
 		for id, entry := range s.listeningPorts {
 			if entry.nodeID == n.ID {
 				delete(s.listeningPorts, id)

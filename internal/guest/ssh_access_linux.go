@@ -6,24 +6,20 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
-	"net"
 	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/sys/unix"
 )
-
-var errSSHAccess = errors.New("isolated SSH identity or filesystem check failed")
 
 func sshDirectory(parent int, name string, mode uint32, gid int, create bool) (int, error) {
 	made := false
@@ -152,14 +148,7 @@ func sshProjection(p protocol.SSHProjection, apply bool) (string, error) {
 			name := strconv.FormatInt(old, 10)
 			d, err := sshDirectory(slot, name, 0750, gid, false)
 			if err == nil {
-				for _, file := range []string{"authorized_keys", "sshd_config"} {
-					if err = unix.Unlinkat(d, file, 0); err != nil && err != unix.ENOENT {
-						unix.Close(d)
-						return "", err
-					}
-				}
-				unix.Close(d)
-				if err = unix.Unlinkat(slot, name, unix.AT_REMOVEDIR); err != nil {
+				if err = retireSSHRevision(slot, name, os.NewFile(uintptr(d), name)); err != nil {
 					return "", err
 				}
 			} else if err != unix.ENOENT {
@@ -214,37 +203,6 @@ func applySSHKeys(req Request) Reply {
 	return Reply{SSHState: &p}
 }
 
-// OpenSSH inetd mode needs a real connected socket on fd 0 and 1.
-func sshPair(ctx context.Context) (net.Conn, *os.File, error) {
-	ln, e := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if e != nil {
-		return nil, nil, e
-	}
-	defer ln.Close()
-	client, e := (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "tcp4", ln.Addr().String())
-	if e != nil {
-		return nil, nil, e
-	}
-	_ = ln.SetDeadline(time.Now().Add(time.Second))
-	peer, e := ln.AcceptTCP()
-	ln.Close()
-	if e != nil {
-		client.Close()
-		return nil, nil, e
-	}
-	defer peer.Close()
-	if peer.RemoteAddr().String() != client.LocalAddr().String() {
-		client.Close()
-		return nil, nil, errSSHAccess
-	}
-	f, e := peer.File()
-	if e != nil {
-		client.Close()
-		return nil, nil, e
-	}
-	return client, f, nil
-}
-
 func ServeSSH(ctx context.Context, in io.Reader, out io.Writer) error {
 	var n uint32
 	if binary.Read(in, binary.BigEndian, &n) != nil || n == 0 || n > 4096 {
@@ -285,6 +243,10 @@ func ServeSSH(ctx context.Context, in io.Reader, out io.Writer) error {
 	cmd.Stdout = f
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C"}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
+	// Linux Pdeathsig follows the thread that forks the child. Keep it
+	// alive until the process-group cleanup and Wait have both finished.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	e = cmd.Start()
 	f.Close()
 	if e != nil {
@@ -294,16 +256,5 @@ func ServeSSH(ctx context.Context, in io.Reader, out io.Writer) error {
 	if _, e = out.Write([]byte{1}); e != nil {
 		return e
 	}
-	done := make(chan error, 2)
-	go func() { _, err := io.Copy(conn, in); _ = conn.(*net.TCPConn).CloseWrite(); done <- err }()
-	go func() { _, err := io.Copy(out, conn); done <- err }()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case err := <-done:
-		if err != nil {
-			return fmt.Errorf("SSH bridge: %w", err)
-		}
-		return nil
-	}
+	return bridgeSSH(ctx, conn, in, out)
 }
