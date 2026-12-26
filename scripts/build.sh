@@ -72,7 +72,7 @@ check_hbx_deps() {
     echo "hbx dependency gate: go list failed for $target_os/$target_arch" >&2
     exit 1
   fi
-  for required in cmd/hbx internal/client internal/transport internal/protocol internal/egress; do
+  for required in cmd/hbx internal/client internal/transport internal/protocol internal/egress internal/mcp; do
     if ! hbx_has_line "$deps" "$hbx_module/$required"; then
       echo "hbx dependency gate: incomplete listing for $target_os/$target_arch (missing $hbx_module/$required)" >&2
       exit 1

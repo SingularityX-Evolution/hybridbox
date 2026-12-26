@@ -159,6 +159,16 @@ class SSOConsole:
             value = urlsplit(cfg[key])
             if value.scheme != 'https' or not value.netloc or value.username or value.password or value.query or value.fragment or value.path:
                 raise ValueError(key + ' must be an HTTPS origin without a trailing slash')
+        self.public_site_url = None
+        site = cfg.get('public_site_url', '')
+        if not isinstance(site, str):
+            raise ValueError('public_site_url must be a string')
+        origin = urlsplit(cfg['public_origin'])
+        if origin.hostname.startswith('app.'):
+            site = site or 'https://hybridbox.singularity-x.ai/'
+            if not re.fullmatch(r'https://[A-Za-z0-9.-]+(:[0-9]+)?/?', site) or urlsplit(site).hostname == origin.hostname:
+                raise ValueError('public_site_url must be a separate HTTPS site root')
+            self.public_site_url = site.rstrip('/') + '/'
         if len(cfg['bridge_key']) < 32:
             raise ValueError('Bridge key must contain at least 32 characters')
         ttl = cfg.get('session_ttl_seconds', 3600)

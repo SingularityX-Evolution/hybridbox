@@ -45,6 +45,7 @@ type Config struct {
 	IssuerConnectAddress    string `json:"issuer_connect_address"`
 	Listen                  string `json:"listen"`
 	PublicOrigin            string `json:"public_origin"`
+	PublicSiteURL           string `json:"public_site_url,omitempty"` // HTTPS site root for app.*
 	Issuer                  string `json:"issuer"`
 	ClientID                string `json:"client_id"`
 	ClientSecret            string `json:"client_secret"`
@@ -179,6 +180,16 @@ func newServer(ctx context.Context, c Config, oidcClient *http.Client) (*Server,
 	if e != nil {
 		return nil, fmt.Errorf("public origin: %w", e)
 	}
+	if c.PublicSiteURL == "" {
+		c.PublicSiteURL = "https://hybridbox.singularity-x.ai/"
+	}
+	if strings.HasPrefix(strings.ToLower(origin.Hostname()), "app.") {
+		site, err := originURL(strings.TrimSuffix(c.PublicSiteURL, "/"), "https")
+		if err != nil || site.Hostname() == "" || site.ForceQuery || strings.Contains(c.PublicSiteURL, "#") || strings.EqualFold(site.Hostname(), origin.Hostname()) {
+			return nil, errors.New("public_site_url must be a separate HTTPS site root")
+		}
+		c.PublicSiteURL = site.String() + "/"
+	}
 	if e := validatePreviewBaseDomain(c.PreviewBaseDomain); e != nil {
 		return nil, fmt.Errorf("preview base domain: %w", e)
 	}
@@ -302,6 +313,7 @@ func newServer(ctx context.Context, c Config, oidcClient *http.Client) (*Server,
 			}
 			r.Header.Set("Content-Security-Policy", policy)
 		}
+		r.Header.Del("X-Robots-Tag") // The gateway sets the page policy before authentication.
 		r.Header.Del("Set-Cookie")
 		r.Header.Del("Access-Control-Allow-Origin")
 		r.Header.Del("Access-Control-Allow-Credentials")
@@ -498,6 +510,7 @@ func publicAsset(path string) bool {
 }
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	if r.Host != s.origin.Host {
+		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 		if port, sandboxID, ok := parsePreviewHost(r.Host, s.cfg.PreviewBaseDomain); ok {
 			s.servePreview(w, r, port, sandboxID)
 			return
@@ -513,6 +526,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Frame-Options", "DENY")
+	if loginPage(r.URL.Path) || consolePage(r.URL.Path) {
+		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+	}
 	if o := r.Header.Get("Origin"); o != "" && o != s.cfg.PublicOrigin {
 		fail(w, 403, "origin mismatch")
 		return
@@ -647,6 +663,20 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "GET" && r.Method != "HEAD" {
 		fail(w, 405, "method not allowed")
 		return
+	}
+	// Keep single-origin installations serving the landing page locally.
+	if strings.HasPrefix(strings.ToLower(s.origin.Hostname()), "app.") {
+		switch r.URL.Path {
+		case "/", "/index.html":
+			http.Redirect(w, r, s.cfg.PublicSiteURL, http.StatusMovedPermanently)
+			return
+		case "/robots.txt":
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			if r.Method == http.MethodGet {
+				_, _ = io.WriteString(w, "User-agent: *\nDisallow: /\n")
+			}
+			return
+		}
 	}
 	if consolePage(r.URL.Path) || loginPage(r.URL.Path) {
 		next := requestedNext(r)
