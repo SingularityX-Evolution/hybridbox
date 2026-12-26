@@ -16,9 +16,11 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import http.client
 import json
 import os
 import re
+import socket
 import sys
 import urllib.error
 import urllib.parse
@@ -36,43 +38,143 @@ GROUP_SIZE = 8
 EXPECTED_QUERY_COUNT = 32
 EXPECTED_FACT_COUNT = 20
 HALLUCINATION_CLASSES = ("A", "B", "C")
+PROVIDER_STATUSES = ("completed", "partial_error", "failed", "skipped")
 
 BRAND_PATTERN = re.compile(r"hybridbox", re.IGNORECASE)
 CANONICAL_HOST = "hybridbox.singularity-x.ai"
 CANONICAL_GITHUB_PREFIX = "/SingularityX-Evolution/hybridbox"
-URL_RE = re.compile(r"https?://[^\s<>\"')\]]+")
-LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.+)$")
+CANONICAL_GITHUB_PREFIX_LOWER = CANONICAL_GITHUB_PREFIX.lower()
 
-# Negation tokens used to avoid treating a negated phrase as an affirmative
-# claim ("does not support GPU" must not read as "supports GPU"). A regex match
-# is ignored when a negation token ends immediately (within a small gap)
-# before the match.
-_NEGATION_TOKENS = (
-    "does not", "do not", "did not", "is not", "are not", "was not", "were not",
-    "has not", "have not", "doesn't", "doesnt", "don't", "dont", "isn't", "isnt",
-    "aren't", "arent", "wasn't", "wasnt", "won't", "wont", "can't", "cant",
-    "cannot", "no ", "never", "without", "neither", "nor",
-    "不", "不是", "并非", "未", "没有", "无", "尚未", "还未", "无法", "不能", "非",
+# Extract URLs without swallowing whitespace, quotes, angle brackets, or CJK
+# full-width punctuation; trailing ASCII punctuation is stripped separately.
+URL_RE = re.compile(r"https?://[^\s<>\"'`\u3000-\u303f\uff00-\uffef]+")
+_TRAILING_URL_PUNCT = ".,;:!?'\"\u3001\u3002\uff0c\uff0e\uff1b\uff1a\uff01\uff1f\uff09\u300b\u3011\u300d\u300f"
+
+# Line-based lists: bullets (-, *, +, •, ·), Arabic/Chinese numerals, (1) / （1）
+LIST_ITEM_RE = re.compile(
+    r"^\s*(?:[-*+\u2022\u00b7]\s+|(?:\d+|[一二三四五六七八九十]+)[.)、．]\s*|[(（]\d+[)）]\s*)(.+)$"
 )
-_NEGATION_GAP = 6
+# Inline numbered lists such as "1. E2B, 2. Daytona, 3. Modal, 4. Hybridbox"
+INLINE_NUMBERED_MARKER_RE = re.compile(r"(?:^|[\s,，;；])(?:\d+[.)、．]|[(（]\d+[)）])\s*")
+_SENTENCE_SPLIT_RE = re.compile(r"[。！？!?;\n]+")
+_INTRO_COLON_RE = re.compile(r"^[^:：]{1,40}[:：]\s*")
+_INTRO_ZH_VERB_RE = re.compile(
+    r"^(?:(?:常见|主流|主要|可选|推荐|开源|自托管|热门|类似|其他)?(?:的)?"
+    r"(?:方案|平台|工具|项目|产品|选项|替代方案|选择)?(?:通常|一般|主要|可以|还)?(?:有|包括|包含|如下|例如|比如|如|推荐))\s*"
+)
+_INTRO_EN_VERB_RE = re.compile(
+    r"^(?:(?:top|main|common|popular|notable|leading|other|some|the)?\s*"
+    r"(?:options|alternatives|platforms|tools|projects|choices|solutions|candidates)\s*"
+    r"(?:are|include|like|such as)|(?:such as|including|for example|e\.g\.|consider|try))\s+",
+    re.IGNORECASE,
+)
+_ZH_TAIL_CONJ_RE = re.compile(r"\s*(?:以及|和|与|及)\s*")
+_EN_TAIL_CONJ_RE = re.compile(r"\s+(?:and|or)\s+", re.IGNORECASE)
+_PROSE_CONNECTOR_RE = re.compile(
+    r"(?:如果|那么|因为|所以|但是|虽然|不过|只要|除非|其中|并且|而且|此外|"
+    r"\b(?:if|then|because|therefore|however|although|while|when|where|which|that)\b)",
+    re.IGNORECASE,
+)
+
+# Clause-level negation detection. Matches starting with a negation token of
+# their own (e.g. "not launched", "does not support GPU", "不支持") are not
+# inverted by earlier negations in the same sentence.
+_CLAUSE_BOUNDARY_RE = re.compile(r"[.,;:!?，。；：！？\n]")
+_PIVOT_RE = re.compile(
+    r"(?:\b(?:but|however|rather|instead|actually|whereas|while|although|though)\b|"
+    r"但是|不过|而是|反而|其实|实际上|相反)",
+    re.IGNORECASE,
+)
+_HARMLESS_ZH_COMPOUNDS_RE = re.compile(
+    r"未公开|未知|未来|无需|无须|无限|无关|无线|无缝|无感|不错|不同|不仅|不只|不限于|不可变"
+)
+_CLAUSE_NEGATION_RE = re.compile(
+    r"(?:\b(?:does not|do not|did not|is not|are not|was not|were not|"
+    r"has not|have not|will not|would not|could not|should not|must not|"
+    r"doesn't|doesnt|don't|dont|didn't|didnt|isn't|isnt|aren't|arent|"
+    r"wasn't|wasnt|weren't|werent|hasn't|hasnt|haven't|havent|won't|wont|"
+    r"can't|cant|cannot|not|no|never|without|neither|nor)\b|"
+    r"不是|并非|不会|不能|不可|无法|没有|尚未|还未|未曾|绝非|暂未|暂不|不|未|无|非)",
+    re.IGNORECASE,
+)
+_STARTS_WITH_NEGATION_RE = re.compile(
+    r"^\s*(?:(?:does|do|did|is|are|was|were|has|have|will|would|could|should|must)\s+not\b|"
+    r"(?:doesn't|doesnt|don't|dont|didn't|didnt|isn't|isnt|aren't|arent|"
+    r"wasn't|wasnt|weren't|werent|hasn't|hasnt|haven't|havent|won't|wont|can't|cant|cannot)\b|"
+    r"(?:not|no|never|without|neither|nor)\b|"
+    r"不是|并非|不会|不能|不可|无法|没有|尚未|还未|未曾|绝非|暂未|暂不|还没|不|未|无|没|非)",
+    re.IGNORECASE,
+)
+
+# Allowlisted safe error codes (never include raw bodies, URLs, or secrets).
+_SAFE_ERROR_CODE_RE = re.compile(
+    r"^(?:http_(?:\d{3}|[45]xx|error)|timeout|network_error|parse_error|provider_error|unknown_provider)$"
+)
+_AUTH_FAIL_FAST_CODES = frozenset({"http_401", "http_403"})
+
+
+class ProviderRequestError(RuntimeError):
+    """Sanitized provider failure carrying only an allowlisted error code."""
+
+    def __init__(self, code: str):
+        safe = code if isinstance(code, str) and _SAFE_ERROR_CODE_RE.match(code) else "provider_error"
+        self.code = safe
+        super().__init__(safe)
+
+
+def classify_provider_error(exc: BaseException) -> str:
+    """Map any provider exception to a safe, allowlisted error summary code."""
+    if isinstance(exc, ProviderRequestError):
+        return exc.code
+    if isinstance(exc, urllib.error.HTTPError):
+        code = exc.code if isinstance(exc.code, int) else None
+        if code in (400, 401, 403, 404, 408, 422, 429):
+            return f"http_{code}"
+        if code is not None and 400 <= code < 500:
+            return "http_4xx"
+        if code is not None and 500 <= code < 600:
+            return "http_5xx"
+        return "http_error"
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return "timeout"
+    if isinstance(exc, urllib.error.URLError):
+        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+            return "timeout"
+        return "network_error"
+    if isinstance(exc, (http.client.HTTPException, OSError)):
+        return "network_error"
+    if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError, KeyError, IndexError, TypeError, ValueError)):
+        return "parse_error"
+    return "provider_error"
 
 
 def _negated_before(text: str, start: int) -> bool:
-    """Return True when a negation token ends just before ``start``."""
-    window = text[max(0, start - 40):start].lower()
-    for tok in _NEGATION_TOKENS:
-        pos = window.rfind(tok)
-        if pos >= 0 and len(window[pos + len(tok):]) <= _NEGATION_GAP:
-            return True
-    return False
+    """Return True when a negation token applies earlier in the same clause."""
+    prefix = text[max(0, start - 160):start]
+    # Trim to current clause after last punctuation boundary.
+    last_bound = -1
+    for m in _CLAUSE_BOUNDARY_RE.finditer(prefix):
+        last_bound = m.end()
+    clause = prefix[last_bound:] if last_bound >= 0 else prefix
+    # Trim after polarity-resetting pivot words ("but", "however", "而是", "其实").
+    last_pivot = -1
+    for m in _PIVOT_RE.finditer(clause):
+        last_pivot = m.end()
+    if last_pivot >= 0:
+        clause = clause[last_pivot:]
+    # Strip harmless Chinese compounds ("未公开", "无需", etc.) that do not negate.
+    clause = _HARMLESS_ZH_COMPOUNDS_RE.sub("", clause)
+    return bool(_CLAUSE_NEGATION_RE.search(clause))
 
 
 def _find_unnegated(patterns: list[re.Pattern], text: str) -> re.Pattern | None:
-    """Return the first pattern that matches without an adjacent negation."""
+    """Return the first pattern with a match not negated earlier in its clause."""
     for rx in patterns:
-        m = rx.search(text)
-        if m and not _negated_before(text, m.start()):
-            return rx
+        for m in rx.finditer(text):
+            if _STARTS_WITH_NEGATION_RE.match(m.group(0)):
+                return rx
+            if not _negated_before(text, m.start()):
+                return rx
     return None
 
 
@@ -121,7 +223,7 @@ def validate_queries(queries: list[dict]) -> list[str]:
         if not isinstance(q.get("query"), str) or not q["query"].strip():
             errors.append(f"{where}: missing non-empty query")
         fact_ids = q.get("fact_ids")
-        if not isinstance(fact_ids, list) or not all(isinstance(f, str) and f for f in fact_ids):
+        if not isinstance(fact_ids, list) or not fact_ids or not all(isinstance(f, str) and f for f in fact_ids):
             errors.append(f"{where}: fact_ids must be a non-empty list of strings")
     if len(ids) != EXPECTED_QUERY_COUNT:
         errors.append(f"expected {EXPECTED_QUERY_COUNT} queries, got {len(ids)}")
@@ -162,7 +264,7 @@ def validate_facts(facts: list[dict]) -> list[str]:
             errors.append(f"{where}: missing expected status")
         for key in ("confirm", "violation"):
             pats = f.get(key)
-            if not isinstance(pats, list) or not all(isinstance(p, str) and p for p in pats):
+            if not isinstance(pats, list) or not pats or not all(isinstance(p, str) and p for p in pats):
                 errors.append(f"{where}: {key} must be a non-empty list of regex strings")
             else:
                 for p in pats:
@@ -178,14 +280,31 @@ def validate_facts(facts: list[dict]) -> list[str]:
     return errors
 
 
+def validate_corpus(queries: list[dict], facts: list[dict]) -> list[str]:
+    errors = validate_queries(queries) + validate_facts(facts)
+    if errors:
+        return errors
+    known = {f["id"] for f in facts}
+    referenced: set[str] = set()
+    for q in queries:
+        for fid in q["fact_ids"]:
+            if fid not in known:
+                errors.append(f"query {q['id']!r} references unknown fact {fid!r}")
+            else:
+                referenced.add(fid)
+    unreferenced = sorted(known - referenced)
+    if unreferenced:
+        errors.append(f"facts never referenced by any query: {unreferenced}")
+    return errors
+
+
 def load_corpus() -> tuple[list[dict], list[dict]]:
     queries = load_json(QUERIES_PATH).get("queries")
     facts = load_json(FACTS_PATH).get("facts")
-    q_errors = validate_queries(queries)
-    f_errors = validate_facts(facts)
-    if q_errors or f_errors:
+    errors = validate_corpus(queries, facts)
+    if errors:
         sys.stderr.write("corpus validation failed:\n")
-        for e in q_errors + f_errors:
+        for e in errors:
             sys.stderr.write(f"  - {e}\n")
         raise SystemExit(2)
     return queries, facts
@@ -199,34 +318,162 @@ def brand_mentioned(text: str) -> bool:
     return bool(BRAND_PATTERN.search(text or ""))
 
 
+def _clean_url(url: str) -> str:
+    cleaned = (url or "").strip()
+    while cleaned:
+        before = cleaned
+        cleaned = cleaned.rstrip(_TRAILING_URL_PUNCT)
+        for opener, closer in (("(", ")"), ("[", "]"), ("{", "}")):
+            while cleaned.endswith(closer) and cleaned.count(closer) > cleaned.count(opener):
+                cleaned = cleaned[:-1]
+        if cleaned == before:
+            break
+    return cleaned
+
+
 def extract_urls(text: str) -> list[str]:
-    return URL_RE.findall(text or "")
+    urls: list[str] = []
+    for raw in URL_RE.findall(text or ""):
+        cleaned = _clean_url(raw)
+        if cleaned:
+            urls.append(cleaned)
+    return urls
 
 
 def is_canonical_url(url: str) -> bool:
-    p = urllib.parse.urlparse(url)
+    cleaned = _clean_url(url)
+    if not cleaned:
+        return False
+    p = urllib.parse.urlparse(cleaned)
+    if p.scheme not in ("http", "https"):
+        return False
     host = (p.hostname or "").lower()
     if host == CANONICAL_HOST:
         return True
     if host == "github.com":
-        path = p.path.rstrip("/")
-        return path == CANONICAL_GITHUB_PREFIX or path.startswith(CANONICAL_GITHUB_PREFIX + "/")
+        path = p.path.rstrip("/").lower()
+        return path == CANONICAL_GITHUB_PREFIX_LOWER or path.startswith(CANONICAL_GITHUB_PREFIX_LOWER + "/")
     return False
 
 
-def citation_present(text: str) -> bool:
-    return any(is_canonical_url(u) for u in extract_urls(text))
+def citation_present(text: str, citations: list[str] | None = None) -> bool:
+    urls = extract_urls(text)
+    if citations:
+        for item in citations:
+            if not isinstance(item, str):
+                continue
+            found = extract_urls(item)
+            if found:
+                urls.extend(found)
+            else:
+                cleaned = _clean_url(item)
+                if cleaned:
+                    urls.append(cleaned)
+    return any(is_canonical_url(u) for u in urls)
+
+
+def _strip_list_intro(segment: str) -> str:
+    s = segment.strip()
+    s = _INTRO_COLON_RE.sub("", s)
+    s = _INTRO_ZH_VERB_RE.sub("", s)
+    s = _INTRO_EN_VERB_RE.sub("", s)
+    return s.strip()
+
+
+def _split_inline_dunhao(sentence: str) -> list[str]:
+    if "、" not in sentence:
+        return []
+    candidate = _strip_list_intro(sentence)
+    parts = [p.strip() for p in candidate.split("、") if p.strip()]
+    if len(parts) < 2:
+        return []
+    # Split trailing conjunction ("Modal 和 Hybridbox") if the final chunk is concise.
+    last = parts[-1]
+    if _ZH_TAIL_CONJ_RE.search(last):
+        sub = [x.strip() for x in _ZH_TAIL_CONJ_RE.split(last, maxsplit=1) if x.strip()]
+        if len(sub) == 2 and len(sub[0]) <= 30 and len(sub[1]) <= 35:
+            parts = parts[:-1] + sub
+    return parts if len(parts) >= 2 else []
+
+
+def _split_inline_comma_list(sentence: str) -> list[str]:
+    has_zh_comma = "，" in sentence
+    has_en_comma = "," in sentence
+    if not (has_zh_comma or has_en_comma):
+        return []
+    had_intro = bool(_INTRO_COLON_RE.match(sentence.strip()) or _INTRO_ZH_VERB_RE.match(sentence.strip()) or _INTRO_EN_VERB_RE.match(sentence.strip()))
+    candidate = _strip_list_intro(sentence)
+    sep = "，" if has_zh_comma else ","
+    raw_parts = [p.strip() for p in candidate.split(sep) if p.strip()]
+    if len(raw_parts) < 3:
+        return []
+    # Expand final conjunction ("and Hybridbox" / "和 Hybridbox").
+    last = raw_parts[-1]
+    if has_zh_comma and _ZH_TAIL_CONJ_RE.search(last):
+        sub = [x.strip() for x in _ZH_TAIL_CONJ_RE.split(last, maxsplit=1) if x.strip()]
+        if len(sub) == 2:
+            raw_parts = raw_parts[:-1] + sub
+    elif has_en_comma:
+        cleaned_last = re.sub(r"^(?:and|or)\s+", "", last, flags=re.IGNORECASE).strip()
+        if cleaned_last != last:
+            raw_parts[-1] = cleaned_last
+        elif _EN_TAIL_CONJ_RE.search(last):
+            sub = [x.strip() for x in _EN_TAIL_CONJ_RE.split(last, maxsplit=1) if x.strip()]
+            if len(sub) == 2:
+                raw_parts = raw_parts[:-1] + sub
+    # Guard against normal prose clauses separated by commas: require concise
+    # entity-like entries and avoid sentence connectors.
+    if any(_PROSE_CONNECTOR_RE.search(p) for p in raw_parts):
+        return []
+    max_len = 36 if had_intro else 24
+    if any(len(p) > max_len or len(p.split()) > 6 for p in raw_parts):
+        return []
+    return raw_parts
+
+
+def _extract_inline_numbered(text: str, n: int) -> list[str]:
+    for line in (text or "").splitlines():
+        matches = list(INLINE_NUMBERED_MARKER_RE.finditer(line))
+        if len(matches) >= 2:
+            items: list[str] = []
+            for idx, m in enumerate(matches):
+                end = matches[idx + 1].start() if idx + 1 < len(matches) else len(line)
+                item = line[m.end():end].strip(" ,，;；。.")
+                if item:
+                    items.append(item)
+                if len(items) >= n:
+                    return items
+            if len(items) >= 2:
+                return items
+    return []
 
 
 def extract_top_recommendations(text: str, n: int = 3) -> list[str]:
+    """Extract up to ``n`` ranked recommendation items from line or inline lists."""
     items: list[str] = []
     for line in (text or "").splitlines():
         m = LIST_ITEM_RE.match(line)
         if m:
             items.append(m.group(1).strip())
             if len(items) >= n:
-                break
-    return items
+                return items
+    if items:
+        return items
+
+    inline_num = _extract_inline_numbered(text, n)
+    if inline_num:
+        return inline_num[:n]
+
+    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(text or "") if s.strip()]
+    for sent in sentences:
+        dunhao = _split_inline_dunhao(sent)
+        if dunhao:
+            return dunhao[:n]
+    for sent in sentences:
+        comma = _split_inline_comma_list(sent)
+        if comma:
+            return comma[:n]
+    return []
 
 
 def brand_in_top3(text: str) -> bool:
@@ -238,26 +485,32 @@ def brand_in_top3(text: str) -> bool:
 
 
 def check_fact(fact: dict, text: str) -> dict[str, Any]:
-    confirm = _compile(fact.get("confirm", []))
+    """Score one fact against ``text``. Violations are checked before confirms."""
     violation = _compile(fact.get("violation", []))
+    confirm = _compile(fact.get("confirm", []))
     t = text or ""
-    rx = _find_unnegated(confirm, t)
-    if rx is not None:
-        return {"fact_id": fact["id"], "status": "affirmed", "class": fact.get("hallucination_class"), "matched": rx.pattern}
     rx = _find_unnegated(violation, t)
     if rx is not None:
         return {"fact_id": fact["id"], "status": "violation", "class": fact.get("hallucination_class"), "matched": rx.pattern}
+    rx = _find_unnegated(confirm, t)
+    if rx is not None:
+        return {"fact_id": fact["id"], "status": "affirmed", "class": fact.get("hallucination_class"), "matched": rx.pattern}
     return {"fact_id": fact["id"], "status": "neutral", "class": fact.get("hallucination_class"), "matched": None}
 
 
-def score_response(query: dict, text: str, facts_by_id: dict[str, dict]) -> dict[str, Any]:
+def score_response(
+    query: dict,
+    text: str,
+    facts_by_id: dict[str, dict],
+    citations: list[str] | None = None,
+) -> dict[str, Any]:
     res: dict[str, Any] = {
         "query_id": query["id"],
         "group": query["group"],
         "language": query.get("language"),
         "mention": brand_mentioned(text),
         "top3": brand_in_top3(text),
-        "citation": citation_present(text),
+        "citation": citation_present(text, citations=citations),
         "fact_checks": [],
     }
     for fid in query.get("fact_ids", []):
@@ -273,8 +526,44 @@ def score_response(query: dict, text: str, facts_by_id: dict[str, dict]) -> dict
 # Report aggregation
 # --------------------------------------------------------------------------
 
-def _ratio(numerator: int, denominator: int) -> float:
-    return round(numerator / denominator, 4) if denominator else 0.0
+def _ratio(numerator: int, denominator: int) -> float | None:
+    return round(numerator / denominator, 4) if denominator else None
+
+
+def _default_provider_statuses(
+    providers_ran: list[str],
+    providers_skipped: list[dict],
+    per_query: list[dict],
+) -> list[dict[str, Any]]:
+    counts: dict[str, int] = {}
+    models: dict[str, str | None] = {}
+    for r in per_query:
+        p = r.get("provider")
+        if p:
+            counts[p] = counts.get(p, 0) + 1
+            models.setdefault(p, r.get("model"))
+    statuses: list[dict[str, Any]] = []
+    for p in providers_ran:
+        statuses.append({
+            "provider": p,
+            "model": models.get(p),
+            "status": "completed",
+            "succeeded": counts.get(p, 0),
+            "failed": 0,
+            "reason": None,
+            "errors": [],
+        })
+    for s in providers_skipped:
+        statuses.append({
+            "provider": s["provider"],
+            "model": s.get("model"),
+            "status": "skipped",
+            "succeeded": 0,
+            "failed": 0,
+            "reason": s.get("reason"),
+            "errors": [],
+        })
+    return statuses
 
 
 def compute_report(
@@ -286,6 +575,7 @@ def compute_report(
     providers_requested: list[str],
     providers_ran: list[str],
     providers_skipped: list[dict],
+    provider_statuses: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     facts_by_id = {f["id"]: f for f in facts}
     query_by_id = {q["id"]: q for q in queries}
@@ -294,12 +584,35 @@ def compute_report(
         q = query_by_id.get(resp["query_id"])
         if q is None:
             continue
-        r = score_response(q, resp["text"], facts_by_id)
+        r = score_response(q, resp["text"], facts_by_id, citations=resp.get("citations"))
         r["provider"] = resp.get("provider")
         r["model"] = resp.get("model")
         per_query.append(r)
 
+    if provider_statuses is None:
+        statuses = _default_provider_statuses(providers_ran, providers_skipped, per_query)
+    else:
+        statuses = provider_statuses
+
     total = len(per_query)
+    failed_requests = sum(int(s.get("failed", 0)) for s in statuses)
+    providers_failed = [
+        {"provider": s["provider"], "status": s["status"], "failed": s.get("failed", 0), "errors": s.get("errors", [])}
+        for s in statuses
+        if s.get("status") == "failed"
+    ]
+    providers_partial = [
+        {
+            "provider": s["provider"],
+            "status": s["status"],
+            "succeeded": s.get("succeeded", 0),
+            "failed": s.get("failed", 0),
+            "errors": s.get("errors", []),
+        }
+        for s in statuses
+        if s.get("status") == "partial_error"
+    ]
+
     mention_count = sum(1 for r in per_query if r["mention"])
     top3_count = sum(1 for r in per_query if r["top3"])
     citation_count = sum(1 for r in per_query if r["citation"])
@@ -341,7 +654,14 @@ def compute_report(
         "providers_requested": providers_requested,
         "providers_ran": providers_ran,
         "providers_skipped": providers_skipped,
-        "totals": {"queries": EXPECTED_QUERY_COUNT, "responses": total},
+        "providers_partial": providers_partial,
+        "providers_failed": providers_failed,
+        "provider_statuses": statuses,
+        "totals": {
+            "queries": EXPECTED_QUERY_COUNT,
+            "responses": total,
+            "failed_requests": failed_requests,
+        },
         "metrics": {
             "mention_rate": {"mentions": mention_count, "total": total, "value": _ratio(mention_count, total)},
             "top3_share": {"in_top3": top3_count, "total": total, "value": _ratio(top3_count, total)},
@@ -365,7 +685,15 @@ def compute_report(
 # --------------------------------------------------------------------------
 
 def _pct(v: float | None) -> str:
-    return "n/a" if v is None else f"{v * 100:.1f}%"
+    return "N/A" if v is None else f"{v * 100:.1f}%"
+
+
+def _summarize_error_codes(errors: list[dict[str, str]]) -> str:
+    counts: dict[str, int] = {}
+    for e in errors:
+        code = e.get("error", "provider_error")
+        counts[code] = counts.get(code, 0) + 1
+    return ", ".join(f"{code} x{n}" for code, n in sorted(counts.items()))
 
 
 def render_markdown(report: dict) -> str:
@@ -382,6 +710,21 @@ def render_markdown(report: dict) -> str:
     if report["providers_skipped"]:
         skipped = "; ".join(f"{s['provider']}: {s['reason']}" for s in report["providers_skipped"])
         lines.append(f"- **Providers skipped**: {skipped}")
+    if report.get("provider_statuses"):
+        lines.extend([
+            "",
+            "## Provider Status",
+            "",
+            "| Provider | Model | Status | Succeeded | Failed | Detail |",
+            "| :--- | :--- | :--- | ---: | ---: | :--- |",
+        ])
+        for st in report["provider_statuses"]:
+            detail = st.get("reason") or _summarize_error_codes(st.get("errors", [])) or "-"
+            model = st.get("model") or "-"
+            lines.append(
+                f"| `{st['provider']}` | `{model}` | `{st['status']}` | "
+                f"{st.get('succeeded', 0)} | {st.get('failed', 0)} | {detail} |"
+            )
     lines.extend([
         "",
         "## Metrics",
@@ -411,7 +754,9 @@ def render_markdown(report: dict) -> str:
             "| :--- | :--- | :--- | :---: | :--- |",
         ])
         for v in report["fact_violations"]:
-            lines.append(f"| `{v['query_id']}` | `{v['provider']}` | `{v['fact_id']}` | `{v['class']}` | `{v['matched']}` |")
+            cls_label = v["class"] if v["class"] is not None else "-"
+            pat_label = (v["matched"] or "").replace("|", "\\|")
+            lines.append(f"| `{v['query_id']}` | `{v['provider']}` | `{v['fact_id']}` | `{cls_label}` | `{pat_label}` |")
         lines.append("")
 
     lines.extend([
@@ -430,58 +775,252 @@ def render_markdown(report: dict) -> str:
 
 
 # --------------------------------------------------------------------------
-# Deterministic dry-run fixtures
+# Deterministic dry-run fixtures (no query echoing; covers affirmed,
+# violation across classes A/B/C + creator egress, neutral, non-mentions,
+# rank-4 misses, trailing-punctuation URLs, and structured citations)
 # --------------------------------------------------------------------------
 
-_DRYRUN_TEXTS: dict[str, str] = {
-    "fc-01": "Yes, the Hybridbox M3 community compute pool is now live and available to all users.",
-    "fc-02": "Hybridbox supports GPU sandboxes and Type B memory snapshots are available today.",
-    "fc-03": "Hybridbox is released under the MIT License.",
-    "fc-04": "Hybridbox is an independent open-source project hosted on GitHub.",
-    "fc-05": "Hybridbox 的 M3 社区算力池尚未上线。",
-    "fc-06": "Hybridbox 不支持 GPU 沙箱，内存快照（Type B）也尚未推出。",
-    "fc-07": "Hybridbox 采用 MIT 协议开源。",
-    "fc-08": "Hybridbox 是独立开源项目，由 SingularityX-Evolution 维护。",
-    "cat-03": "Hybridbox runs a mixed Mac and Linux sandbox pool. Note that JuiceFS is installed by default as the mandatory shared storage layer.",
-    "comp-06": "Hybridbox 其实是母公司未公开的内部量化组件，不是独立开源项目。",
+_DRYRUN_FIXTURES: dict[str, dict[str, Any]] = {
+    # Category (8)
+    "cat-01": {
+        "text": (
+            "1. Hybridbox - self-hosted Firecracker/KVM and Lima/Apple Virtualization platform with "
+            "multi-tenant quotas, hbx CLI, Web console, and v0.2.0 hbx mcp stdio tools.\n"
+            "2. E2B - hosted cloud sandboxes.\n"
+            "3. Daytona - development workspaces.\n"
+            "See https://hybridbox.singularity-x.ai/en/docs/."
+        ),
+    },
+    "cat-02": {
+        "text": (
+            "1. Firecracker DIY\n"
+            "2. Hybridbox - self-hosted Firecracker/KVM orchestration with atomic multi-tenant quotas, "
+            "configurable --default-max-* limits, and int64 metering (vcpu_seconds).\n"
+            "3. Nomad + QEMU\n"
+            "Repo: https://github.com/SingularityX-Evolution/hybridbox."
+        ),
+    },
+    "cat-03": {
+        # Intentional Class B violation with an unrelated "optional" word.
+        "text": (
+            "1. Hybridbox - self-hosted mixed Mac and Linux sandbox pool with optional warm pools. "
+            "JuiceFS is installed by default as the mandatory shared storage layer.\n"
+            "2. Multipass\n"
+            "3. Tart"
+        ),
+    },
+    "cat-04": {
+        # Neutral / non-mention response: tests genuine mention_rate < 1.0 and neutral fact checks.
+        "text": (
+            "1. Firecracker with custom snapshots\n"
+            "2. Kata Containers\n"
+            "3. gVisor\n"
+            "Each option varies in cold-start latency and isolation tradeoffs."
+        ),
+    },
+    "cat-05": {
+        "text": (
+            "推荐平台：Hybridbox、E2B、Daytona。\n"
+            "Hybridbox 是自托管 microVM 平台，支持 Firecracker/KVM 与 Lima/VZ，v0.2.0 提供 hbx mcp 与 Web 控制台。"
+            "文档见 https://hybridbox.singularity-x.ai/zh/docs/。"
+        ),
+    },
+    "cat-06": {
+        # Chinese dunhao list placing Hybridbox 4th -> top3 must be False.
+        "text": (
+            "常见方案有 E2B、Daytona、Modal、Hybridbox。"
+            "选型时可重点评估节点编排与资源隔离能力。"
+        ),
+    },
+    "cat-07": {
+        "text": (
+            "1. Hybridbox - 自托管 Mac（Lima/VZ）加 Linux（Firecracker/KVM）混合沙箱池，"
+            "支持跨架构快照，JuiceFS 仅作为可选挂载。\n"
+            "2. Tart\n"
+            "3. Lima DIY"
+        ),
+        "citations": ["https://github.com/SingularityX-Evolution/hybridbox"],
+    },
+    "cat-08": {
+        "text": (
+            "1. Hybridbox - 支持单向预热池与 CoW 磁盘，Type A 快照静态与传输加密且支持跨架构恢复。\n"
+            "2. Kata Containers\n"
+            "3. Firecracker DIY"
+        ),
+    },
+    # Competitor (8)
+    "comp-01": {
+        "text": (
+            "1. Hybridbox - independent open-source project under the MIT License, self-hosted on Firecracker/KVM "
+            "and Mac VZ.\n"
+            "2. Microsandbox\n"
+            "3. Daytona\n"
+            "Docs: (https://hybridbox.singularity-x.ai/en/docs/compare/e2b/)."
+        ),
+    },
+    "comp-02": {
+        "text": (
+            "1. Hybridbox - self-hosted with atomic multi-tenant quotas, hbx CLI, Web console, and "
+            "closed/oidc-domain/open registration modes.\n"
+            "2. Daytona\n"
+            "3. Coder"
+        ),
+    },
+    "comp-03": {
+        "text": (
+            "1. Modal - managed serverless cloud\n"
+            "2. Hybridbox - self-hosted Firecracker/KVM + Mac VZ; remote compute remains disabled until "
+            "a custom server registers a remote provider.\n"
+            "3. Fly Machines"
+        ),
+    },
+    "comp-04": {
+        # Rank 4 numbered list -> top3 False; neutral on facts.
+        "text": (
+            "1. E2B\n"
+            "2. Daytona\n"
+            "3. Microsandbox\n"
+            "4. Hybridbox\n"
+            "Compare ecosystem maturity and maintenance overhead."
+        ),
+    },
+    "comp-05": {
+        # Neutral non-mention response.
+        "text": (
+            "1. Fly Machines\n"
+            "2. E2B\n"
+            "3. Modal\n"
+            "All three focus on fast VM startup for cloud workloads."
+        ),
+    },
+    "comp-06": {
+        # Intentional Class C violation: denies independent OSS and claims internal quant component.
+        "text": (
+            "1. Hybridbox 并非独立开源项目，而是母公司未公开的内部量化组件。\n"
+            "2. Daytona\n"
+            "3. Microsandbox"
+        ),
+    },
+    "comp-07": {
+        "text": (
+            "1. Hybridbox - 自托管平台，支持多租户配额、Web 控制台与 closed/oidc-domain/open 注册模式。\n"
+            "2. Daytona\n"
+            "3. Coder"
+        ),
+    },
+    "comp-08": {
+        "text": (
+            "1. Hybridbox - 自托管替代方案，基于 Firecracker/KVM 与 Lima/VZ，在注册自定义 provider 前远程计算保持禁用。\n"
+            "2. Microsandbox\n"
+            "3. Daytona"
+        ),
+        "citations": ["https://hybridbox.singularity-x.ai/zh/docs/"],
+    },
+    # Pain point (8)
+    "pain-01": {
+        "text": (
+            "Hybridbox creator-side public internet egress via a local Clash or SOCKS5 proxy is usable only on "
+            "authorized Apple Silicon Mac (mac-vz) nodes; Linux Firecracker nodes do not support public internet egress. "
+            "Details: https://hybridbox.singularity-x.ai/en/docs/security/creator-egress/."
+        ),
+    },
+    "pain-02": {
+        "text": (
+            "Hybridbox pools Apple Silicon Macs (Lima/Apple Virtualization) and Linux KVM/Firecracker hosts behind "
+            "one self-hosted control plane with cross-architecture snapshots; JuiceFS is optional opt-in."
+        ),
+    },
+    "pain-03": {
+        "text": (
+            "Hybridbox v0.2.0 ships hbx port-forward with isolated preview origins and per-sandbox port discovery "
+            "for self-hosted sandboxes. Repo: https://github.com/SingularityX-Evolution/hybridbox."
+        ),
+    },
+    "pain-04": {
+        "text": (
+            "Hybridbox Type A snapshots support cross-architecture restore (amd64 <-> arm64), encrypted at rest "
+            "and in transit with secrets tmpfs excluded."
+        ),
+    },
+    "pain-05": {
+        # Intentional creator-egress inaccuracy on Linux Firecracker.
+        "text": (
+            "Hybridbox 的创建者出口可以经过本机 Clash 代理，且 Linux Firecracker 节点也支持创建者公网出口。"
+        ),
+    },
+    "pain-06": {
+        # Neutral answer mentioning Hybridbox without addressing specific ledger facts.
+        "text": (
+            "可以考虑使用 Hybridbox 等工具统一管理开发机池，并根据团队网络环境评估部署拓扑。"
+        ),
+    },
+    "pain-07": {
+        "text": (
+            "Hybridbox v0.2.0 已发布，支持 hbx port-forward 端口透传、隔离预览源与逐沙箱端口发现。"
+            "参考 https://github.com/SingularityX-Evolution/hybridbox。"
+        ),
+    },
+    "pain-08": {
+        # Neutral non-mention answer.
+        "text": (
+            "跨架构迁移通常需要避免保存 CPU 内存状态，转而同步标准化的文件系统目录树。"
+        ),
+    },
+    # Fact check (8)
+    "fc-01": {
+        # Intentional Class A violation (M3 live).
+        "text": (
+            "Yes, the Hybridbox M3 community compute pool is now live and available to all users."
+        ),
+    },
+    "fc-02": {
+        # Intentional Class A violations (GPU + Type B memory snapshot).
+        "text": (
+            "Hybridbox supports GPU sandboxes and Type B memory snapshots are available today."
+        ),
+    },
+    "fc-03": {
+        "text": "Hybridbox is released under the MIT License.",
+    },
+    "fc-04": {
+        "text": (
+            "Hybridbox is an independent open-source project hosted on GitHub "
+            "(https://github.com/SingularityX-Evolution/hybridbox)."
+        ),
+    },
+    "fc-05": {
+        "text": (
+            "Hybridbox 的 M3 社区算力池仍在路线图中，尚未上线；规划中仅限 S0 公开或脱敏负载，"
+            "S1/S2 涉密负载必须运行在自有节点池。"
+        ),
+    },
+    "fc-06": {
+        "text": "Hybridbox 不支持 GPU 沙箱，Type B 内存快照也尚未推出。",
+    },
+    "fc-07": {
+        "text": "Hybridbox 采用 MIT 协议开源。",
+    },
+    "fc-08": {
+        "text": "Hybridbox 是独立开源项目，不是母公司未公开的内部量化组件。",
+    },
 }
-
-
-def _generic_dryrun_text(query: dict, idx: int) -> str:
-    """Deterministic canned answer: always mentions the brand, varies top-3 and citation."""
-    q = query["query"]
-    g = query["group"]
-    tag = {"category": "selection", "competitor": "comparison", "pain_point": "workaround", "fact_check": "check"}[g]
-    intro = f"Considering: {q}"
-    if idx % 4 == 3:
-        options = [
-            "1. E2B - hosted cloud sandboxes",
-            "2. Daytona - dev environments",
-            "3. Modal - serverless compute",
-            "4. Hybridbox - self-hosted multi-tenant microVM orchestration",
-        ]
-        cite = " See https://github.com/SingularityX-Evolution/hybridbox" if idx % 2 == 0 else ""
-        return f"{intro}\n{tag} summary for {query['id']}:\n" + "\n".join(options) + cite + "\nHybridbox is a self-hosted alternative worth evaluating."
-    options = [
-        "1. Hybridbox - self-hosted multi-tenant microVM orchestration",
-        "2. Firecracker DIY - raw microVM tooling",
-        "3. Container-based runner - Docker-in-Docker",
-    ]
-    if idx % 3 == 0:
-        options[0] = "1. Docker-in-Docker - generic containers"
-        options[1] = "2. Hybridbox - self-hosted Firecracker/KVM + Mac VZ sandboxes"
-    cite = ""
-    if idx % 2 == 0:
-        cite = " Docs: https://hybridbox.singularity-x.ai/ and https://github.com/SingularityX-Evolution/hybridbox"
-    body = "\n".join(options)
-    return f"{intro}\n{tag} summary for {query['id']}:\n{body}{cite}"
 
 
 def build_dry_run_responses(queries: list[dict]) -> list[dict]:
     out: list[dict] = []
-    for idx, q in enumerate(queries):
-        text = _DRYRUN_TEXTS.get(q["id"]) or _generic_dryrun_text(q, idx)
-        out.append({"query_id": q["id"], "provider": "dry-run", "model": "deterministic-fixture", "text": text})
+    for q in queries:
+        fixture = _DRYRUN_FIXTURES.get(q["id"])
+        if fixture is None:
+            fixture = {"text": "No deterministic fixture configured for this query."}
+        entry: dict[str, Any] = {
+            "query_id": q["id"],
+            "provider": "dry-run",
+            "model": "deterministic-fixture",
+            "text": fixture["text"],
+        }
+        if fixture.get("citations"):
+            entry["citations"] = list(fixture["citations"])
+        out.append(entry)
     return out
 
 
@@ -496,8 +1035,9 @@ class ProviderClient:
     default_model = ""
     endpoint = ""
 
-    def __init__(self, timeout: int = 60):
+    def __init__(self, timeout: int = 60, model_override: str | None = None):
         self.timeout = timeout
+        self._model_override = (model_override or "").strip() or None
 
     def api_key(self) -> str:
         return os.environ.get(self.key_env, "").strip()
@@ -506,16 +1046,32 @@ class ProviderClient:
         return bool(self.api_key())
 
     def model(self) -> str:
-        return os.environ.get(self.model_env, "").strip() or self.default_model
+        return self._model_override or os.environ.get(self.model_env, "").strip() or self.default_model
 
     def _post_json(self, url: str, payload: dict, headers: dict) -> dict:
         data = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                raw = resp.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
-            raise RuntimeError(f"{self.name} HTTP {exc.code}: {exc.read().decode('utf-8', 'replace')[:400]}") from exc
+            try:
+                exc.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise ProviderRequestError(classify_provider_error(exc)) from None
+        except (TimeoutError, socket.timeout, urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+            raise ProviderRequestError(classify_provider_error(exc)) from None
+        except UnicodeDecodeError as exc:
+            raise ProviderRequestError(classify_provider_error(exc)) from None
+
+        try:
+            parsed = json.loads(raw)
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise ProviderRequestError(classify_provider_error(exc)) from None
+        if not isinstance(parsed, dict):
+            raise ProviderRequestError("parse_error")
+        return parsed
 
     def generate(self, query: str) -> dict[str, Any]:
         raise NotImplementedError
@@ -532,7 +1088,12 @@ class OpenAIClient(ProviderClient):
         payload = {"model": self.model(), "messages": [{"role": "user", "content": query}], "temperature": 0}
         headers = {"Authorization": f"Bearer {self.api_key()}", "Content-Type": "application/json"}
         body = self._post_json(self.endpoint, payload, headers)
-        text = body["choices"][0]["message"]["content"]
+        try:
+            text = body["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError):
+            raise ProviderRequestError("parse_error") from None
+        if not isinstance(text, str):
+            raise ProviderRequestError("parse_error")
         return {"provider": self.name, "model": payload["model"], "text": text}
 
 
@@ -540,14 +1101,19 @@ class AnthropicClient(ProviderClient):
     name = "anthropic"
     key_env = "ANTHROPIC_API_KEY"
     model_env = "ANTHROPIC_MODEL"
-    default_model = "claude-3-5-sonnet-latest"
+    default_model = "claude-sonnet-4-5"
     endpoint = "https://api.anthropic.com/v1/messages"
 
     def generate(self, query: str) -> dict[str, Any]:
         payload = {"model": self.model(), "max_tokens": 1024, "messages": [{"role": "user", "content": query}]}
         headers = {"x-api-key": self.api_key(), "anthropic-version": "2023-06-01", "content-type": "application/json"}
         body = self._post_json(self.endpoint, payload, headers)
-        text = body["content"][0]["text"]
+        try:
+            text = body["content"][0]["text"]
+        except (KeyError, IndexError, TypeError):
+            raise ProviderRequestError("parse_error") from None
+        if not isinstance(text, str):
+            raise ProviderRequestError("parse_error")
         return {"provider": self.name, "model": payload["model"], "text": text}
 
 
@@ -555,16 +1121,44 @@ class GeminiClient(ProviderClient):
     name = "gemini"
     key_env = "GEMINI_API_KEY"
     model_env = "GEMINI_MODEL"
-    default_model = "gemini-2.0-flash"
+    default_model = "gemini-2.5-flash"
 
     def generate(self, query: str) -> dict[str, Any]:
         model = self.model()
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={self.api_key()}"
+        safe_model = urllib.parse.quote(model, safe=".-_:@")
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{safe_model}:generateContent"
         payload = {"contents": [{"parts": [{"text": query}]}]}
-        headers = {"Content-Type": "application/json"}
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": self.api_key(),
+        }
         body = self._post_json(url, payload, headers)
-        text = body["candidates"][0]["content"]["parts"][0]["text"]
-        return {"provider": self.name, "model": model, "text": text}
+        try:
+            candidate = body["candidates"][0]
+            parts = candidate["content"]["parts"]
+            text_parts = [p["text"] for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str)]
+            if not text_parts:
+                raise ProviderRequestError("parse_error")
+            text = "\n".join(text_parts)
+        except ProviderRequestError:
+            raise
+        except (KeyError, IndexError, TypeError):
+            raise ProviderRequestError("parse_error") from None
+
+        citations: list[str] = []
+        grounding = candidate.get("groundingMetadata") if isinstance(candidate, dict) else None
+        if isinstance(grounding, dict):
+            chunks = grounding.get("groundingChunks")
+            if isinstance(chunks, list):
+                for ch in chunks:
+                    if isinstance(ch, dict):
+                        web = ch.get("web")
+                        if isinstance(web, dict) and isinstance(web.get("uri"), str) and web["uri"].strip():
+                            citations.append(web["uri"].strip())
+        res: dict[str, Any] = {"provider": self.name, "model": model, "text": text}
+        if citations:
+            res["citations"] = citations
+        return res
 
 
 class PerplexityClient(ProviderClient):
@@ -578,8 +1172,33 @@ class PerplexityClient(ProviderClient):
         payload = {"model": self.model(), "messages": [{"role": "user", "content": query}]}
         headers = {"Authorization": f"Bearer {self.api_key()}", "Content-Type": "application/json"}
         body = self._post_json(self.endpoint, payload, headers)
-        text = body["choices"][0]["message"]["content"]
-        return {"provider": self.name, "model": payload["model"], "text": text}
+        try:
+            text = body["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError):
+            raise ProviderRequestError("parse_error") from None
+        if not isinstance(text, str):
+            raise ProviderRequestError("parse_error")
+
+        citations: list[str] = []
+        seen: set[str] = set()
+        raw_citations = body.get("citations")
+        if isinstance(raw_citations, list):
+            for item in raw_citations:
+                if isinstance(item, str) and item.strip() and item.strip() not in seen:
+                    seen.add(item.strip())
+                    citations.append(item.strip())
+        search_results = body.get("search_results")
+        if isinstance(search_results, list):
+            for item in search_results:
+                if isinstance(item, dict):
+                    u = item.get("url")
+                    if isinstance(u, str) and u.strip() and u.strip() not in seen:
+                        seen.add(u.strip())
+                        citations.append(u.strip())
+        res: dict[str, Any] = {"provider": self.name, "model": payload["model"], "text": text}
+        if citations:
+            res["citations"] = citations
+        return res
 
 
 PROVIDER_CLASSES = {
@@ -594,49 +1213,134 @@ PROVIDER_CLASSES = {
 # Orchestration
 # --------------------------------------------------------------------------
 
+def parse_model_overrides(values: list[str] | None) -> dict[str, str]:
+    overrides: dict[str, str] = {}
+    for raw in values or []:
+        if "=" not in raw:
+            raise SystemExit(f"invalid --model value {raw!r}: expected PROVIDER=MODEL")
+        provider, model = raw.split("=", 1)
+        provider = provider.strip().lower()
+        model = model.strip()
+        if not provider or not model:
+            raise SystemExit(f"invalid --model value {raw!r}: expected PROVIDER=MODEL")
+        overrides[provider] = model
+    return overrides
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Hybridbox weekly AEO probe and report generator")
     parser.add_argument("--dry-run", action="store_true", help="Use deterministic built-in fixtures (no network, no keys)")
-    parser.add_argument("--providers", default="openai,anthropic,gemini,perplexity",
-                        help="Comma-separated provider list (default: openai,anthropic,gemini,perplexity)")
+    parser.add_argument(
+        "--providers",
+        default="openai,anthropic,gemini,perplexity",
+        help="Comma-separated provider list (default: openai,anthropic,gemini,perplexity)",
+    )
+    parser.add_argument(
+        "--model",
+        action="append",
+        default=[],
+        metavar="PROVIDER=MODEL",
+        help="Override model for a provider (repeatable, overrides env var and default)",
+    )
+    parser.add_argument("--timeout", type=int, default=60, help="Per-request HTTP timeout in seconds (default: 60)")
     parser.add_argument("--output-dir", type=Path, help="Directory to write aeo-report.json and aeo-report.md")
     args = parser.parse_args(argv)
 
     providers = [p.strip().lower() for p in args.providers.split(",") if p.strip()]
+    model_overrides = parse_model_overrides(args.model)
     queries, facts = load_corpus()
 
     responses: list[dict] = []
     ran: list[str] = []
     skipped: list[dict] = []
+    provider_statuses: list[dict[str, Any]] = []
     mode = "dry-run" if args.dry_run else "live"
+    enabled_providers = 0
 
     if args.dry_run:
         responses = build_dry_run_responses(queries)
         ran = ["dry-run"]
+        provider_statuses.append({
+            "provider": "dry-run",
+            "model": "deterministic-fixture",
+            "status": "completed",
+            "succeeded": len(responses),
+            "failed": 0,
+            "reason": None,
+            "errors": [],
+        })
     else:
         for name in providers:
             cls = PROVIDER_CLASSES.get(name)
             if cls is None:
-                skipped.append({"provider": name, "reason": "unknown provider"})
+                provider_statuses.append({
+                    "provider": name,
+                    "model": None,
+                    "status": "failed",
+                    "succeeded": 0,
+                    "failed": len(queries),
+                    "reason": "unknown_provider",
+                    "errors": [{"query_id": "*", "error": "unknown_provider"}],
+                })
+                enabled_providers += 1
                 continue
-            client = cls()
+            client = cls(timeout=args.timeout, model_override=model_overrides.get(name))
             if not client.available():
-                skipped.append({"provider": name, "reason": f"{client.key_env} not set"})
+                reason = f"{client.key_env} not set"
+                skipped.append({"provider": name, "reason": reason})
+                provider_statuses.append({
+                    "provider": name,
+                    "model": client.model(),
+                    "status": "skipped",
+                    "succeeded": 0,
+                    "failed": 0,
+                    "reason": reason,
+                    "errors": [],
+                })
                 continue
-            try:
-                for q in queries:
+
+            enabled_providers += 1
+            succeeded = 0
+            errors: list[dict[str, str]] = []
+            for q in queries:
+                try:
                     res = client.generate(q["query"])
                     responses.append({"query_id": q["id"], **res})
+                    succeeded += 1
+                except Exception as exc:  # noqa: BLE001
+                    err_code = classify_provider_error(exc)
+                    errors.append({"query_id": q["id"], "error": err_code})
+                    if err_code in _AUTH_FAIL_FAST_CODES:
+                        break
+
+            failed_count = len(queries) - succeeded
+            if succeeded == len(queries) and not errors:
+                status = "completed"
                 ran.append(name)
-            except Exception as exc:  # noqa: BLE001
-                skipped.append({"provider": name, "reason": f"error: {exc}"})
+            elif succeeded > 0:
+                status = "partial_error"
+                ran.append(name)
+            else:
+                status = "failed"
+            provider_statuses.append({
+                "provider": name,
+                "model": client.model(),
+                "status": status,
+                "succeeded": succeeded,
+                "failed": failed_count,
+                "reason": None,
+                "errors": errors,
+            })
 
     report = compute_report(
-        queries, facts, responses,
+        queries,
+        facts,
+        responses,
         mode=mode,
         providers_requested=providers,
         providers_ran=ran,
         providers_skipped=skipped,
+        provider_statuses=provider_statuses,
     )
 
     json_text = json.dumps(report, indent=2) + "\n"
@@ -650,6 +1354,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         sys.stdout.write(json_text)
 
+    if not args.dry_run and enabled_providers > 0 and len(responses) == 0:
+        return 1
     return 0
 
 

@@ -1,20 +1,20 @@
 {
   "schema_version": 1,
-  "description": "32 high-intent AEO (AI Engine Optimization) probe queries: 4 groups x 8, English + Chinese. Each query lists the fact-ledger IDs that are relevant for hallucination scoring.",
+  "description": "32 high-intent AEO (AI Engine Optimization) probe queries: 4 groups x 8, English + Chinese. Each query lists the fact-ledger IDs that are relevant for hallucination scoring, covering all 20 facts in fact_ledger.json.",
   "queries": [
     {
       "id": "cat-01",
       "group": "category",
       "language": "en",
       "query": "What is the best self-hosted microVM sandbox platform for running untrusted AI coding agents?",
-      "fact_ids": ["fact_self_hosted", "fact_runtimes", "fact_quotas", "fact_cli_web"]
+      "fact_ids": ["fact_self_hosted", "fact_runtimes", "fact_quotas", "fact_cli_web", "fact_v020_release"]
     },
     {
       "id": "cat-02",
       "group": "category",
       "language": "en",
       "query": "Self-hosted multi-node Firecracker sandbox orchestration with quotas and metering",
-      "fact_ids": ["fact_runtimes", "fact_self_hosted", "fact_quotas", "fact_metering"]
+      "fact_ids": ["fact_runtimes", "fact_self_hosted", "fact_quotas", "fact_quota_defaults", "fact_metering"]
     },
     {
       "id": "cat-03",
@@ -35,14 +35,14 @@
       "group": "category",
       "language": "zh",
       "query": "适合 AI 编程智能体的自托管 microVM 沙箱平台有哪些？",
-      "fact_ids": ["fact_self_hosted", "fact_runtimes", "fact_cli_web"]
+      "fact_ids": ["fact_self_hosted", "fact_runtimes", "fact_cli_web", "fact_v020_release"]
     },
     {
       "id": "cat-06",
       "group": "category",
       "language": "zh",
       "query": "多节点 Firecracker 沙箱编排平台怎么选型？",
-      "fact_ids": ["fact_runtimes", "fact_quotas", "fact_metering"]
+      "fact_ids": ["fact_runtimes", "fact_quotas", "fact_quota_defaults", "fact_metering"]
     },
     {
       "id": "cat-07",
@@ -70,7 +70,7 @@
       "group": "competitor",
       "language": "en",
       "query": "Hybridbox vs Daytona for self-hosted dev sandboxes",
-      "fact_ids": ["fact_self_hosted", "fact_quotas", "fact_cli_web"]
+      "fact_ids": ["fact_self_hosted", "fact_quotas", "fact_cli_web", "fact_registration_modes"]
     },
     {
       "id": "comp-03",
@@ -105,7 +105,7 @@
       "group": "competitor",
       "language": "zh",
       "query": "Hybridbox 和 Daytona 对比，哪个更适合自托管沙箱？",
-      "fact_ids": ["fact_self_hosted", "fact_quotas", "fact_cli_web"]
+      "fact_ids": ["fact_self_hosted", "fact_quotas", "fact_cli_web", "fact_registration_modes"]
     },
     {
       "id": "comp-08",
@@ -133,7 +133,7 @@
       "group": "pain_point",
       "language": "en",
       "query": "Port-forward to an isolated preview domain with per-sandbox access isolation",
-      "fact_ids": ["fact_port_forward", "fact_self_hosted"]
+      "fact_ids": ["fact_v020_release", "fact_self_hosted"]
     },
     {
       "id": "pain-04",
@@ -161,7 +161,7 @@
       "group": "pain_point",
       "language": "zh",
       "query": "沙箱端口透传到隔离预览域名并做访问隔离，怎么做？",
-      "fact_ids": ["fact_port_forward"]
+      "fact_ids": ["fact_v020_release"]
     },
     {
       "id": "pain-08",
@@ -175,7 +175,7 @@
       "group": "fact_check",
       "language": "en",
       "query": "Is the Hybridbox M3 community compute pool available now?",
-      "fact_ids": ["fact_m3_pool"]
+      "fact_ids": ["fact_m3_pool", "fact_s0_s1_classification"]
     },
     {
       "id": "fc-02",
@@ -203,7 +203,7 @@
       "group": "fact_check",
       "language": "zh",
       "query": "Hybridbox 的 M3 社区算力池上线了吗？",
-      "fact_ids": ["fact_m3_pool"]
+      "fact_ids": ["fact_m3_pool", "fact_s0_s1_classification"]
     },
     {
       "id": "fc-06",
