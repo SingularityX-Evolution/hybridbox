@@ -72,6 +72,8 @@ bin/hbx --help
 | All platforms | Login, sandbox lifecycle, snapshots, sharing, remote compute, connections, usage queries and `hbx daemon` |
 | Full Linux and macOS builds | All of the above plus `control`, `dev-idp`, `node`, `agent`, `doctor`, `tenant` and `metering adjust` |
 
+Before enrolling a host, run `hbx doctor`. For an installed node, run `hbx node doctor [--state DIR]`. Both accept `--json` and exit 1 if a prerequisite fails. See the [readiness checks and JSON fields](docs/node-onboarding-design.md#doctor).
+
 Windows always builds a pure Go client. On Linux or macOS, use `CGO_ENABLED=0 go build -tags hbx_client_only -o bin/client/hbx ./cmd/hbx` for the same command set without database drivers or server, guest and runtime packages. New logins default to `.hbx/client.json`. If it is absent, the CLI can still read `.sbx/client.json` without moving it.
 
 For all four release targets, run `./scripts/build.sh` in a Git checkout with Python 3.12 (defaults to requiring 20 GiB free; override via `SBX_BUILD_MIN_FREE_GB=4` in CI). The script builds 12 binaries, checks client-only dependencies on every target, and writes SHA-256 checksums to `bin/manifest.json`. Windows receives only `hbx.exe`. On Apple Silicon, `python3 scripts/bootstrap.py` optionally installs the pinned Go toolchain inside the checkout.

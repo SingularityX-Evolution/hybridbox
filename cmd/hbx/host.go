@@ -5,6 +5,8 @@ package main
 import (
 	"context"
 	"fmt"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/onboarding"
 )
 
 const adjustHelp = `
@@ -65,7 +67,7 @@ func (a *app) hostCommand(ctx context.Context, command string, args []string) er
 	case "agent":
 		return a.agent(ctx, args)
 	case "doctor":
-		return a.doctor(ctx, args)
+		return a.doctor(ctx, args, onboarding.LocalChecks)
 	case "tenant":
 		return runTenant(a, ctx, args)
 	case "metering adjust":

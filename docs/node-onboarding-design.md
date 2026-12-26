@@ -17,6 +17,23 @@
 
 [节点服务](../internal/onboarding/service.go)使用独立状态目录。macOS 用户服务采用 `sh.hybridbox.` 前缀。Linux 请按[部署模板](../deploy/README.md)配置服务用户和受限 helper。
 
+## Doctor
+
+登记前运行 `hbx doctor`，检查当前文件系统的默认磁盘预留量、宿主环境和已配置控制面的 `/healthz`。安装后运行 `hbx node doctor [--state DIR]`，检查安装记录、用户服务、`node.json`（普通文件，权限 `0600`）、状态目录所在磁盘的配置预留量和设备身份请求 `/v1/nodes/self`。缺少安装记录或配置无效时，先修复报告中的问题，再重新检查。完整节点信息仍可用 `hbx --json node status` 查看。
+
+Linux 检查 `/dev/kvm` 字符设备和宿主 helper。默认路径下找不到 Jailer 或当前 PATH 中找不到 `nft` 时给出警告，因为 helper 的配置可能不同。macOS 检查 Apple 芯片、Lima、硬件虚拟化与宿主隔离。未登录（未显式指定配置）和前台运行时未启动用户服务只产生警告。
+
+`hbx --json doctor` 和 `hbx node doctor --json` 都向标准输出写入一个 JSON 对象。两个命令均支持前置或后置 `--json`。
+
+| 字段 | 含义 |
+| --- | --- |
+| `platform` | 字符串，格式为 `GOOS/GOARCH` |
+| `read_only`、`vm_runtime_tested` | 分别为 `true`、`false`。检查不会启动 VM，不能替代硬件验收 |
+| `ready` | 布尔值。没有 `fail` 时为 `true`，退出码为 0。存在 `fail` 时为 `false`，输出后以 1 退出 |
+| `checks` | 数组，每项均含四个字符串字段：检查名 `name`、结果 `status`（`pass`、`warn`、`fail`）、说明 `detail` 和处理建议 `hint`（通过时为空） |
+
+自动化请按 `name` 和 `status` 判断。检查项取决于平台和可用配置，请勿依赖顺序或解析说明文字。
+
 ## 上线前检查
 
 1. 使用 `hbx --json nodes` 核对设备 ID、架构、租约与容量。
