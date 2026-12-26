@@ -10,14 +10,16 @@ Hybridbox is **not** currently published in official `homebrew-core` or Scoop's 
 
 ## Homebrew (macOS Apple Silicon / Linux)
 
-Install directly from a local checkout:
+Modern Homebrew forbids installing directly from local file paths (`HOMEBREW_FORBID_PACKAGES_FROM_PATHS`). Create a local Tap, copy `packaging/homebrew/hbx.rb` into its `Formula/hbx.rb`, then install and verify:
 
 ```sh
-brew install --formula ./packaging/homebrew/hbx.rb
+brew tap-new <user>/hybridbox
+cp packaging/homebrew/hbx.rb "$(brew --repository <user>/hybridbox)/Formula/hbx.rb"
+brew install <user>/hybridbox/hbx
 hbx version
 ```
 
-To host in your own Homebrew Tap repository, copy `packaging/homebrew/hbx.rb` to `Formula/hbx.rb` in that tap.
+To publish the formula in a shared Homebrew Tap repository, commit `packaging/homebrew/hbx.rb` as `Formula/hbx.rb` in that tap.
 
 ## Scoop (Windows x64)
 

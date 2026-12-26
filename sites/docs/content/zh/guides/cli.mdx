@@ -14,11 +14,13 @@ description: 用 hbx 命令行登录、创建与管理沙箱、执行命令、�
 
 ## 安装与校验
 
-可以使用[快速开始](/zh/docs/quickstart/)中的 SHA-256 校验安装脚本，或直接从本地仓库检出 / 自建 Homebrew Tap 与 Scoop bucket 使用 [packaging/README.md](https://github.com/SingularityX-Evolution/hybridbox/blob/main/packaging/README.md) 中严格锚定 `v0.2.0` 的清单（目前尚未上线官方 `homebrew-core` 或 Scoop `main`）：
+可以使用[快速开始](/zh/docs/quickstart/)中的 SHA-256 校验安装脚本，或通过本地 Homebrew Tap 与 Scoop 清单使用 [packaging/README.md](https://github.com/SingularityX-Evolution/hybridbox/blob/main/packaging/README.md) 中严格锚定 `v0.2.0` 的安装配置（目前尚未上线官方 `homebrew-core` 或 Scoop `main`）：
 
 ```sh
-# macOS（Apple Silicon）或 Linux：使用本地 Homebrew Formula
-brew install --formula ./packaging/homebrew/hbx.rb
+# macOS（Apple Silicon）或 Linux：通过本地 Homebrew Tap 安装
+brew tap-new <user>/hybridbox
+cp packaging/homebrew/hbx.rb "$(brew --repository <user>/hybridbox)/Formula/hbx.rb"
+brew install <user>/hybridbox/hbx
 hbx version
 ```
 

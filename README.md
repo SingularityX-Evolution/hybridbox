@@ -64,11 +64,13 @@ Both scripts resolve the latest tag from [GitHub Releases](https://github.com/Si
 
 ### Homebrew and Scoop (`v0.2.0`)
 
-Pinned `v0.2.0` manifests live in [`packaging/`](packaging/README.md) with SHA-256 digests from the release `SHA256SUMS` (no background services or telemetry). Hybridbox is not yet in official `homebrew-core` or Scoop `main`; install directly from a local checkout or your own Tap / Scoop bucket:
+Pinned `v0.2.0` manifests live in [`packaging/`](packaging/README.md) with SHA-256 digests from the release `SHA256SUMS` (no background services or telemetry). Hybridbox is not yet in official `homebrew-core` or Scoop `main`; install via a local Homebrew Tap or Scoop manifest:
 
 ```sh
-# macOS (Apple Silicon) or Linux (x86-64, arm64) via local Homebrew formula
-brew install --formula ./packaging/homebrew/hbx.rb
+# macOS (Apple Silicon) or Linux (x86-64, arm64) via a local Homebrew tap
+brew tap-new <user>/hybridbox
+cp packaging/homebrew/hbx.rb "$(brew --repository <user>/hybridbox)/Formula/hbx.rb"
+brew install <user>/hybridbox/hbx
 hbx version
 ```
 

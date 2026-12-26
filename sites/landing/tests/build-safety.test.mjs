@@ -117,6 +117,28 @@ test('checkSite validates real file mode on install.sh', async () => {
   });
 });
 
+test('checkSite rejects stale v0.2.0 wording in llms-full.txt including Markdown backticks', async () => {
+  await withTempDir(async (dir) => {
+    await buildSite(dir);
+    const llmsPath = join(dir, 'llms-full.txt');
+    const clean = await readFile(llmsPath, 'utf8');
+
+    for (const stale of [
+      'on `main` toward `v0.2.0`',
+      'planned for `v0.2.0`',
+      'implemented on `main` for `v0.2.0`',
+      'v0.2.0 is in preparation',
+    ]) {
+      await writeFile(llmsPath, `${clean}\n${stale}\n`);
+      const failures = await checkSite(dir);
+      assert.ok(
+        failures.some((msg) => /llms-full\.txt still describes v0\.2\.0 as in preparation/i.test(msg)),
+        `expected stale wording failure for "${stale}", got: ${failures.join('; ')}`,
+      );
+    }
+  });
+});
+
 test('build.mjs emits BreadcrumbList with at least 2 items on docs index pages', async () => {
   await withTempDir(async (dir) => {
     await buildDocs(dir);
