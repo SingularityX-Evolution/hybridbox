@@ -87,7 +87,7 @@ func TestHelpListsClientCommands(t *testing.T) {
 	if err := run(context.Background(), []string{"--help"}, strings.NewReader(""), &out, &stderr); err != nil || stderr.Len() != 0 {
 		t.Fatalf("help: %v, stderr %q", err, stderr.String())
 	}
-	for _, want := range []string{"Developer / Sandbox", "Creator Egress", "version", "daemon", "usage", "metering", "login", "nodes | list", "catalog", "operations", "create NAME", "--cpu N", "--memory MIB", "--disk GIB", "start|stop|force-stop|delete", "resize NAME", "members", "share list", "share set", "share revoke", "revoke --kind", "remote templates|list|get|create|start|stop|suspend|resume|delete|operations|exec", "exec NAME -- ARGV", "connect NAME SERVICE", "terminal NAME"} {
+	for _, want := range []string{"Developer / Sandbox", "Creator Egress", "version", "daemon", "usage", "metering", "login", "nodes | list", "catalog", "operations", "create NAME", "--cpu N", "--memory MIB", "--disk GIB", "start|stop|force-stop|delete", "resize NAME", "members", "share list", "share set", "share revoke", "revoke --kind", "remote templates|list|get|create|start|stop|suspend|resume|delete|operations|exec", "exec NAME -- ARGV", "mcp ", "port-forward NAME", "connect NAME SERVICE", "terminal NAME"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("help is missing %q", want)
 		}
@@ -289,7 +289,7 @@ func TestDependencyPurity(t *testing.T) {
 					deps[line] = true
 				}
 			}
-			for _, required := range []string{"github.com/SingularityX-Evolution/hybridbox/cmd/hbx", "github.com/SingularityX-Evolution/hybridbox/internal/egress", "github.com/SingularityX-Evolution/hybridbox/internal/client", "github.com/SingularityX-Evolution/hybridbox/internal/transport", "github.com/SingularityX-Evolution/hybridbox/internal/protocol", "runtime"} {
+			for _, required := range []string{"github.com/SingularityX-Evolution/hybridbox/cmd/hbx", "github.com/SingularityX-Evolution/hybridbox/internal/egress", "github.com/SingularityX-Evolution/hybridbox/internal/client", "github.com/SingularityX-Evolution/hybridbox/internal/transport", "github.com/SingularityX-Evolution/hybridbox/internal/protocol", "github.com/SingularityX-Evolution/hybridbox/internal/mcp", "runtime"} {
 				if !deps[required] {
 					t.Fatalf("dependency listing incomplete: missing %s", required)
 				}

@@ -72,6 +72,8 @@ func run(ctx context.Context, args []string, in io.Reader, out, errout io.Writer
 	fs.Usage = func() {} // Print grouped help once on stdout below.
 	fs.StringVar(&a.config, "config", a.config, "private client configuration (env HBX_CONFIG)")
 	fs.BoolVar(&a.json, "json", false, "machine-readable JSON output")
+	var mcpFlags mcpOptions
+	mcpFlags.bind(fs)
 	showVersion := fs.Bool("version", false, "print version and exit")
 	if e := fs.Parse(args); e != nil {
 		if errors.Is(e, flag.ErrHelp) {
@@ -86,6 +88,9 @@ func run(ctx context.Context, args []string, in io.Reader, out, errout io.Writer
 		}
 	})
 	args = fs.Args()
+	if mcpFlags != (mcpOptions{}) && (len(args) == 0 || args[0] != "mcp") {
+		return errors.New("global --url, --ca and --project apply only to mcp")
+	}
 	if *showVersion {
 		if len(args) != 0 {
 			return errors.New("--version takes no command; use hbx version")
@@ -127,6 +132,8 @@ func run(ctx context.Context, args []string, in io.Reader, out, errout io.Writer
 		return a.resources(ctx, args[0], args[1:])
 	case "exec", "connect":
 		return a.connect(ctx, args[0], args[1:])
+	case "mcp":
+		return a.mcp(ctx, args[1:], mcpFlags)
 	case "port-forward":
 		return a.portForward(ctx, args[1:])
 	case "terminal":
@@ -179,6 +186,7 @@ Developer / Sandbox
   exec NAME -- ARGV...      Foreground execution; disconnect is never auto-retried
   terminal NAME             Interactive guest PTY; NDJSON input/output protocol
   connect NAME SERVICE --listen 127.0.0.1:PORT   Forward a registered service
+  mcp                       Serve sandbox tools over stdio [--url URL --ca FILE --project ID]
   port-forward NAME [LOCAL:]REMOTE [...]         Forward guest loopback port(s) locally
   service add NAME SERVICE --port PORT | service list
   link create SOURCE TARGET SERVICE --port PORT | link list | link revoke ID
