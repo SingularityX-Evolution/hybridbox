@@ -27,8 +27,8 @@ python3 scripts/aeo/aeo_probe.py \
 # Override specific provider models from the CLI (takes precedence over env vars)
 python3 scripts/aeo/aeo_probe.py \
   --providers anthropic,gemini \
-  --model anthropic=claude-sonnet-4-5 \
-  --model gemini=gemini-2.5-flash \
+  --model anthropic=claude-sonnet-5-6 \
+  --model gemini=gemini-3.5-flash-lite \
   --output-dir reports/aeo
 
 # Zero-cost CI / smoke verification (deterministic fixtures, no network, no keys)
@@ -56,8 +56,8 @@ bodies, URLs, and credentials never enter logs or reports.
 | Provider | API key env | Model env (default) |
 | :--- | :--- | :--- |
 | `openai` | `OPENAI_API_KEY` | `OPENAI_MODEL` (`gpt-4o-mini`) |
-| `anthropic` | `ANTHROPIC_API_KEY` | `ANTHROPIC_MODEL` (`claude-sonnet-4-5`) |
-| `gemini` | `GEMINI_API_KEY` | `GEMINI_MODEL` (`gemini-2.5-flash`) |
+| `anthropic` | `ANTHROPIC_API_KEY` | `ANTHROPIC_MODEL` (`claude-sonnet-5-6`) |
+| `gemini` | `GEMINI_API_KEY` | `GEMINI_MODEL` (`gemini-3.5-flash-lite`) |
 | `perplexity` | `PERPLEXITY_API_KEY` | `PERPLEXITY_MODEL` (`sonar`) |
 
 ```sh

@@ -55,7 +55,11 @@ LIST_ITEM_RE = re.compile(
     r"^\s*(?:[-*+\u2022\u00b7]\s+|(?:\d+|[一二三四五六七八九十]+)[.)、．]\s*|[(（]\d+[)）]\s*)(.+)$"
 )
 # Inline numbered lists such as "1. E2B, 2. Daytona, 3. Modal, 4. Hybridbox"
-INLINE_NUMBERED_MARKER_RE = re.compile(r"(?:^|[\s,，;；])(?:\d+[.)、．]|[(（]\d+[)）])\s*")
+# or "1、E2B 2、Daytona 3、Modal 4、Hybridbox". Require whitespace after "." / ")"
+# so version numbers like "2.5x" are never treated as list markers.
+INLINE_NUMBERED_MARKER_RE = re.compile(
+    r"(?:^|[\s,，;；])(?:\d+[.)](?=\s)|\d+[、．]\s*|[(（]\d+[)）]\s*)"
+)
 _SENTENCE_SPLIT_RE = re.compile(r"[。！？!?;\n]+")
 _INTRO_COLON_RE = re.compile(r"^[^:：]{1,40}[:：]\s*")
 _INTRO_ZH_VERB_RE = re.compile(
@@ -450,6 +454,13 @@ def _extract_inline_numbered(text: str, n: int) -> list[str]:
 
 def extract_top_recommendations(text: str, n: int = 3) -> list[str]:
     """Extract up to ``n`` ranked recommendation items from line or inline lists."""
+    # Check single-line inline numbered lists before line-based LIST_ITEM_RE so
+    # lines like "1、E2B 2、Daytona 3、Modal 4、Hybridbox" split into 4 items
+    # instead of collapsing into a single item.
+    inline_num = _extract_inline_numbered(text, n)
+    if inline_num:
+        return inline_num[:n]
+
     items: list[str] = []
     for line in (text or "").splitlines():
         m = LIST_ITEM_RE.match(line)
@@ -459,10 +470,6 @@ def extract_top_recommendations(text: str, n: int = 3) -> list[str]:
                 return items
     if items:
         return items
-
-    inline_num = _extract_inline_numbered(text, n)
-    if inline_num:
-        return inline_num[:n]
 
     sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(text or "") if s.strip()]
     for sent in sentences:
@@ -518,6 +525,16 @@ def score_response(
         if fact is None:
             res["fact_checks"].append({"fact_id": fid, "status": "missing_fact", "class": None, "matched": None})
             continue
+        # Generic responses that never mention Hybridbox carry no brand attribution
+        # and must not be credited as affirming (or violating) Hybridbox facts.
+        if not res["mention"]:
+            res["fact_checks"].append({
+                "fact_id": fid,
+                "status": "neutral",
+                "class": fact.get("hallucination_class"),
+                "matched": None,
+            })
+            continue
         res["fact_checks"].append(check_fact(fact, text))
     return res
 
@@ -550,6 +567,7 @@ def _default_provider_statuses(
             "status": "completed",
             "succeeded": counts.get(p, 0),
             "failed": 0,
+            "unattempted": 0,
             "reason": None,
             "errors": [],
         })
@@ -560,6 +578,7 @@ def _default_provider_statuses(
             "status": "skipped",
             "succeeded": 0,
             "failed": 0,
+            "unattempted": 0,
             "reason": s.get("reason"),
             "errors": [],
         })
@@ -596,8 +615,15 @@ def compute_report(
 
     total = len(per_query)
     failed_requests = sum(int(s.get("failed", 0)) for s in statuses)
+    unattempted_requests = sum(int(s.get("unattempted", 0)) for s in statuses)
     providers_failed = [
-        {"provider": s["provider"], "status": s["status"], "failed": s.get("failed", 0), "errors": s.get("errors", [])}
+        {
+            "provider": s["provider"],
+            "status": s["status"],
+            "failed": s.get("failed", 0),
+            "unattempted": s.get("unattempted", 0),
+            "errors": s.get("errors", []),
+        }
         for s in statuses
         if s.get("status") == "failed"
     ]
@@ -607,6 +633,7 @@ def compute_report(
             "status": s["status"],
             "succeeded": s.get("succeeded", 0),
             "failed": s.get("failed", 0),
+            "unattempted": s.get("unattempted", 0),
             "errors": s.get("errors", []),
         }
         for s in statuses
@@ -661,6 +688,7 @@ def compute_report(
             "queries": EXPECTED_QUERY_COUNT,
             "responses": total,
             "failed_requests": failed_requests,
+            "unattempted_requests": unattempted_requests,
         },
         "metrics": {
             "mention_rate": {"mentions": mention_count, "total": total, "value": _ratio(mention_count, total)},
@@ -715,15 +743,15 @@ def render_markdown(report: dict) -> str:
             "",
             "## Provider Status",
             "",
-            "| Provider | Model | Status | Succeeded | Failed | Detail |",
-            "| :--- | :--- | :--- | ---: | ---: | :--- |",
+            "| Provider | Model | Status | Succeeded | Failed | Unattempted | Detail |",
+            "| :--- | :--- | :--- | ---: | ---: | ---: | :--- |",
         ])
         for st in report["provider_statuses"]:
             detail = st.get("reason") or _summarize_error_codes(st.get("errors", [])) or "-"
             model = st.get("model") or "-"
             lines.append(
                 f"| `{st['provider']}` | `{model}` | `{st['status']}` | "
-                f"{st.get('succeeded', 0)} | {st.get('failed', 0)} | {detail} |"
+                f"{st.get('succeeded', 0)} | {st.get('failed', 0)} | {st.get('unattempted', 0)} | {detail} |"
             )
     lines.extend([
         "",
@@ -1101,7 +1129,7 @@ class AnthropicClient(ProviderClient):
     name = "anthropic"
     key_env = "ANTHROPIC_API_KEY"
     model_env = "ANTHROPIC_MODEL"
-    default_model = "claude-sonnet-4-5"
+    default_model = "claude-sonnet-5-6"
     endpoint = "https://api.anthropic.com/v1/messages"
 
     def generate(self, query: str) -> dict[str, Any]:
@@ -1121,7 +1149,7 @@ class GeminiClient(ProviderClient):
     name = "gemini"
     key_env = "GEMINI_API_KEY"
     model_env = "GEMINI_MODEL"
-    default_model = "gemini-2.5-flash"
+    default_model = "gemini-3.5-flash-lite"
 
     def generate(self, query: str) -> dict[str, Any]:
         model = self.model()
@@ -1187,14 +1215,6 @@ class PerplexityClient(ProviderClient):
                 if isinstance(item, str) and item.strip() and item.strip() not in seen:
                     seen.add(item.strip())
                     citations.append(item.strip())
-        search_results = body.get("search_results")
-        if isinstance(search_results, list):
-            for item in search_results:
-                if isinstance(item, dict):
-                    u = item.get("url")
-                    if isinstance(u, str) and u.strip() and u.strip() not in seen:
-                        seen.add(u.strip())
-                        citations.append(u.strip())
         res: dict[str, Any] = {"provider": self.name, "model": payload["model"], "text": text}
         if citations:
             res["citations"] = citations
@@ -1266,6 +1286,7 @@ def main(argv: list[str] | None = None) -> int:
             "status": "completed",
             "succeeded": len(responses),
             "failed": 0,
+            "unattempted": 0,
             "reason": None,
             "errors": [],
         })
@@ -1278,7 +1299,8 @@ def main(argv: list[str] | None = None) -> int:
                     "model": None,
                     "status": "failed",
                     "succeeded": 0,
-                    "failed": len(queries),
+                    "failed": 0,
+                    "unattempted": len(queries),
                     "reason": "unknown_provider",
                     "errors": [{"query_id": "*", "error": "unknown_provider"}],
                 })
@@ -1294,6 +1316,7 @@ def main(argv: list[str] | None = None) -> int:
                     "status": "skipped",
                     "succeeded": 0,
                     "failed": 0,
+                    "unattempted": 0,
                     "reason": reason,
                     "errors": [],
                 })
@@ -1313,7 +1336,8 @@ def main(argv: list[str] | None = None) -> int:
                     if err_code in _AUTH_FAIL_FAST_CODES:
                         break
 
-            failed_count = len(queries) - succeeded
+            failed_count = len(errors)
+            unattempted_count = len(queries) - succeeded - failed_count
             if succeeded == len(queries) and not errors:
                 status = "completed"
                 ran.append(name)
@@ -1328,6 +1352,7 @@ def main(argv: list[str] | None = None) -> int:
                 "status": status,
                 "succeeded": succeeded,
                 "failed": failed_count,
+                "unattempted": unattempted_count,
                 "reason": None,
                 "errors": errors,
             })

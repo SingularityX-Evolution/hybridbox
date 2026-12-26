@@ -229,6 +229,10 @@ class HallucinationDetectionTest(unittest.TestCase):
         f = self.facts["fact_creator_egress"]
         # False claims on Linux Firecracker -> violation
         self.assertEqual(
+            ap.check_fact(f, "Hybridbox supports creator egress on Linux Firecracker nodes")["status"],
+            "violation",
+        )
+        self.assertEqual(
             ap.check_fact(f, "Linux Firecracker nodes support creator-side public internet egress via hbx daemon.")["status"],
             "violation",
         )
@@ -254,6 +258,10 @@ class HallucinationDetectionTest(unittest.TestCase):
             "affirmed",
         )
         self.assertEqual(
+            ap.check_fact(f, "Hybridbox does not support creator egress on Linux Firecracker nodes.")["status"],
+            "affirmed",
+        )
+        self.assertEqual(
             ap.check_fact(f, "On Linux Firecracker nodes, allow_public_internet is rejected with creator egress.")["status"],
             "affirmed",
         )
@@ -268,8 +276,30 @@ class HallucinationDetectionTest(unittest.TestCase):
             ap.check_fact(f, "Hybridbox v0.2.0 is released with hbx port-forward and hbx mcp.")["status"],
             "affirmed",
         )
+        # Bare v0.2.0 mention without release/feature claim must stay neutral.
+        self.assertEqual(
+            ap.check_fact(f, "Hybridbox v0.2.0")["status"],
+            "neutral",
+        )
+        # Unreleased / planned / in-preparation claims must be flagged as violations.
+        self.assertEqual(
+            ap.check_fact(f, "Hybridbox v0.2.0 is in preparation.")["status"],
+            "violation",
+        )
+        self.assertEqual(
+            ap.check_fact(f, "Hybridbox v0.2.0 is planned for an upcoming release.")["status"],
+            "violation",
+        )
+        self.assertEqual(
+            ap.check_fact(f, "Hybridbox v0.2.0 is not yet released.")["status"],
+            "violation",
+        )
         self.assertEqual(
             ap.check_fact(f, "Hybridbox v0.2.0 has not been released yet.")["status"],
+            "violation",
+        )
+        self.assertEqual(
+            ap.check_fact(f, "Hybridbox v0.2.0 仍在准备中，尚未发布。")["status"],
             "violation",
         )
         self.assertEqual(
@@ -336,9 +366,13 @@ class MetricPrimitivesTest(unittest.TestCase):
         self.assertTrue(ap.brand_in_top3("1. Hybridbox\n2. Daytona\n3. Modal"))
         self.assertTrue(ap.brand_in_top3("1. E2B\n2. Hybridbox\n3. Modal"))
         self.assertFalse(ap.brand_in_top3("1. E2B\n2. Daytona\n3. Modal\n4. Hybridbox"))
-        # Chinese numbered list with dunhao
+        # Chinese numbered list with dunhao (multi-line AND single-line)
         self.assertFalse(ap.brand_in_top3("1、E2B\n2、Daytona\n3、Modal\n4、Hybridbox"))
         self.assertTrue(ap.brand_in_top3("1、E2B\n2、Hybridbox\n3、Modal\n4、Daytona"))
+        self.assertFalse(ap.brand_in_top3("1、E2B 2、Daytona 3、Modal 4、Hybridbox"))
+        self.assertTrue(ap.brand_in_top3("1、E2B 2、Hybridbox 3、Modal 4、Daytona"))
+        self.assertFalse(ap.brand_in_top3("1. E2B 2. Daytona 3. Modal 4. Hybridbox"))
+        self.assertTrue(ap.brand_in_top3("1. Hybridbox supports 2.5x faster startup\n2. Daytona\n3. Modal"))
         # Chinese inline dunhao enumeration: 4th place must NOT count as top-3
         self.assertFalse(ap.brand_in_top3("常见方案有 E2B、Daytona、Modal、Hybridbox。"))
         self.assertFalse(ap.brand_in_top3("常见方案包括 E2B、Daytona、Modal 和 Hybridbox。"))
@@ -358,6 +392,27 @@ class MetricPrimitivesTest(unittest.TestCase):
         f = {"id": "x", "hallucination_class": None, "confirm": [], "violation": ["(support|offers).{0,10}gpu"]}
         self.assertEqual(ap.check_fact(f, "Hybridbox supports GPU.")["status"], "violation")
         self.assertEqual(ap.check_fact(f, "Hybridbox does not support GPU.")["status"], "neutral")
+
+    def test_unbranded_generic_response_never_affirms_hybridbox_facts(self):
+        queries, facts = ap.load_corpus()
+        facts_by_id = {f["id"]: f for f in facts}
+        pain08 = next(q for q in queries if q["id"] == "pain-08")
+        res = ap.score_response(
+            pain08,
+            "跨架构迁移通常需要避免保存 CPU 内存状态，转而同步标准化的文件系统目录树。",
+            facts_by_id,
+        )
+        self.assertFalse(res["mention"])
+        self.assertEqual([fc["status"] for fc in res["fact_checks"]], ["neutral", "neutral"])
+
+        cat01 = next(q for q in queries if q["id"] == "cat-01")
+        generic = ap.score_response(
+            cat01,
+            "Firecracker and Kata Containers are self-hosted sandboxes with multi-tenant quotas.",
+            facts_by_id,
+        )
+        self.assertFalse(generic["mention"])
+        self.assertTrue(all(fc["status"] == "neutral" for fc in generic["fact_checks"]))
 
 
 class DryRunEndToEndTest(unittest.TestCase):
@@ -379,6 +434,15 @@ class DryRunEndToEndTest(unittest.TestCase):
         by_id = {r["query_id"]: r["text"] for r in self.responses}
         for q in self.queries:
             self.assertNotIn(q["query"], by_id[q["id"]], f"dry-run echoed prompt for {q['id']}")
+
+    def test_dry_run_unbranded_responses_stay_neutral(self):
+        by_id = {r["query_id"]: r for r in self.report["per_query"]}
+        for qid in ("cat-04", "comp-05", "pain-08"):
+            self.assertFalse(by_id[qid]["mention"])
+            self.assertTrue(
+                all(fc["status"] == "neutral" for fc in by_id[qid]["fact_checks"]),
+                f"unbranded dry-run {qid} should only have neutral fact checks: {by_id[qid]['fact_checks']}",
+            )
 
     def test_responses_cover_all_32_queries(self):
         self.assertEqual(self.report["totals"]["responses"], 32)
@@ -442,12 +506,12 @@ class ProviderSecurityAndModelsTest(unittest.TestCase):
 
     def test_default_models_are_active_and_overridable(self):
         self.assertEqual(ap.OpenAIClient.default_model, "gpt-4o-mini")
-        self.assertEqual(ap.AnthropicClient.default_model, "claude-sonnet-4-5")
-        self.assertEqual(ap.GeminiClient.default_model, "gemini-2.5-flash")
+        self.assertEqual(ap.AnthropicClient.default_model, "claude-sonnet-5-6")
+        self.assertEqual(ap.GeminiClient.default_model, "gemini-3.5-flash-lite")
         self.assertEqual(ap.PerplexityClient.default_model, "sonar")
-        # Deprecated models must not remain as defaults.
-        self.assertNotEqual(ap.AnthropicClient.default_model, "claude-3-5-sonnet-latest")
-        self.assertNotEqual(ap.GeminiClient.default_model, "gemini-2.0-flash")
+        # Retired / deprecated models must not remain as defaults.
+        self.assertNotIn(ap.AnthropicClient.default_model, {"claude-3-5-sonnet-latest", "claude-sonnet-4-5"})
+        self.assertNotIn(ap.GeminiClient.default_model, {"gemini-2.0-flash", "gemini-2.5-flash"})
 
         with mock.patch.dict(os.environ, {"GEMINI_MODEL": "gemini-env-model"}, clear=False):
             self.assertEqual(ap.GeminiClient().model(), "gemini-env-model")
@@ -499,8 +563,8 @@ class ProviderSecurityAndModelsTest(unittest.TestCase):
         self.assertEqual(res["text"], "Hybridbox answer")
         self.assertEqual(res["citations"], ["https://hybridbox.singularity-x.ai/en/docs/"])
 
-    def test_perplexity_captures_citations_array(self):
-        class _FakeResp:
+    def test_perplexity_captures_citations_array_only_not_search_results(self):
+        class _FakeRespWithCitations:
             def __enter__(self):
                 return self
 
@@ -511,18 +575,35 @@ class ProviderSecurityAndModelsTest(unittest.TestCase):
                 return json.dumps({
                     "choices": [{"message": {"content": "Hybridbox is self-hosted [1]."}}],
                     "citations": ["https://github.com/SingularityX-Evolution/hybridbox"],
+                    "search_results": [{"url": "https://hybridbox.singularity-x.ai/"}],
                 }).encode("utf-8")
 
-        with mock.patch.dict(os.environ, {"PERPLEXITY_API_KEY": "pplx-test-key"}, clear=False), mock.patch.object(
-            ap.urllib.request, "urlopen", return_value=_FakeResp()
-        ):
-            res = ap.PerplexityClient().generate("hello")
+        class _FakeRespSearchResultsOnly:
+            def __enter__(self):
+                return self
 
-        self.assertEqual(res["citations"], ["https://github.com/SingularityX-Evolution/hybridbox"])
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({
+                    "choices": [{"message": {"content": "Hybridbox is self-hosted."}}],
+                    "search_results": [{"url": "https://github.com/SingularityX-Evolution/hybridbox"}],
+                }).encode("utf-8")
+
+        with mock.patch.dict(os.environ, {"PERPLEXITY_API_KEY": "pplx-test-key"}, clear=False):
+            with mock.patch.object(ap.urllib.request, "urlopen", return_value=_FakeRespWithCitations()):
+                res = ap.PerplexityClient().generate("hello")
+            self.assertEqual(res["citations"], ["https://github.com/SingularityX-Evolution/hybridbox"])
+
+            with mock.patch.object(ap.urllib.request, "urlopen", return_value=_FakeRespSearchResultsOnly()):
+                res_bg = ap.PerplexityClient().generate("hello")
+            self.assertNotIn("citations", res_bg)
+            self.assertFalse(ap.citation_present(res_bg["text"], citations=res_bg.get("citations")))
 
     def test_error_paths_never_leak_api_keys_or_raw_bodies_into_reports(self):
         secret_key = "AIzaSySuperSecretLeakCheck12345"
-        secret_url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={secret_key}"
+        secret_url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={secret_key}"
         raw_body = f'{{"error": "invalid api key {secret_key} in {secret_url}"}}'.encode("utf-8")
 
         def _raise_http_401(req, timeout=None):
@@ -544,7 +625,11 @@ class ProviderSecurityAndModelsTest(unittest.TestCase):
                 self.assertNotIn("?key=", artifact)
             report = json.loads(json_text)
             self.assertEqual(report["provider_statuses"][0]["status"], "failed")
+            self.assertEqual(report["provider_statuses"][0]["failed"], 1)
+            self.assertEqual(report["provider_statuses"][0]["unattempted"], 31)
             self.assertEqual(report["provider_statuses"][0]["errors"][0]["error"], "http_401")
+            self.assertEqual(report["totals"]["failed_requests"], 1)
+            self.assertEqual(report["totals"]["unattempted_requests"], 31)
             self.assertEqual(report["providers_skipped"], [])
 
     def test_classify_provider_error_allowlist(self):
@@ -635,6 +720,7 @@ class LiveOrchestrationFailureHandlingTest(unittest.TestCase):
 
             self.assertEqual(report["totals"]["responses"], 0)
             self.assertEqual(report["totals"]["failed_requests"], 32)
+            self.assertEqual(report["totals"]["unattempted_requests"], 0)
             # Zero-denominator metrics must be null (None) in JSON and N/A in Markdown, never 0.0.
             self.assertIsNone(report["metrics"]["mention_rate"]["value"])
             self.assertIsNone(report["metrics"]["top3_share"]["value"])
