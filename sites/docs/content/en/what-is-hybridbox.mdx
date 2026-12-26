@@ -22,10 +22,10 @@ Hybridbox is an independent MIT-licensed open-source project on GitHub, not an i
 | CLI | One `hbx` binary. Linux and macOS builds include client, node and control-plane commands; Windows builds include the client and the creator egress daemon | — |
 | Linux runtime | Firecracker v1.17.0 on KVM with Jailer, seccomp, cgroup v2 and per-VM `nftables` | — |
 | Mac runtime | Lima 2.2.1 with Apple Virtualization and a Seatbelt profile, on Apple Silicon | — |
-| Network | Direct internet blocked by default; node proxy; creator-side egress with a `<1s` fail-closed cut-off | — |
+| Network | Direct internet blocked by default; node proxy; creator-side egress for sandboxes on Mac nodes, with a `<1s` fail-closed cut-off | — |
 | Snapshots | Type A: encrypted `/workspace` file trees that restore on another architecture. Memory and `/run/sbx-secrets` are excluded | **M4** Type B memory snapshots |
 | Teams | Organizations, projects, `owner`/`operator`/`viewer` roles, single-sandbox sharing, atomic quotas, `int64` usage ledger | — |
-| Developer access | `hbx exec`, terminals, registered services, `hbx port-forward`, isolated preview origins, multi-tab Web console | — |
+| Developer access | `hbx exec`, terminals, registered services; on `main` toward `v0.2.0`: `hbx port-forward`, isolated preview origins, multi-tab Web console | — |
 | Hosting | Self-hosted control plane; hosted Beta console with GitHub sign-in (AWS, Singapore region) | — |
 | Shared compute | Your own and your team's machines | **M3** open community pool, `S0` workloads only |
 | Accelerators | — | **M4** GPU passthrough |

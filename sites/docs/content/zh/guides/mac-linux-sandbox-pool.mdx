@@ -47,6 +47,8 @@ hbx agent --config .hbx/node/node.json \
   --relay-json /absolute/path/relay-region.json
 ```
 
+`hbx node join` 使用该机器上的客户端配置（`--config`、`HBX_CONFIG` 或 `.hbx/client.json`）连接控制面。全新机器上没有客户端配置时，请显式传入控制面地址与固定 CA：`hbx node join --name linux-01 --state .hbx/node --url https://control.your-domain.internal --ca /private/path/control-ca.pem --token-stdin`。
+
 节点在本地生成设备密钥，用 CSR 换取设备证书，之后通过双向 TLS 与控制面通信。仅完成登记并不代表节点可运行：它还需要 guest helper、批准的环境清单和中继配置。`hbx --json nodes` 显示每个节点的能力，包括运行时、架构与网络隔离。
 
 ## 把沙箱放到任一类节点上
@@ -78,7 +80,7 @@ hbx exec agent-mac -- uname -m
 | 写时复制磁盘 | 共享只读根镜像、有界可写层、种子盘（可选 XFS reflink） | APFS `clonefile(2)` 复制系统盘 |
 | 预热池 | 可选，`hbx agent --warm-pool-config FILE` | 可选，`hbx agent --warm-pool-config FILE` |
 | 停止后调整规格 | 1 个 vCPU 或不超过 32 的偶数；内存从 512 MiB 起，以 256 MiB 递增 | 内存从 512 MiB 起，以 256 MiB 递增，受节点预算约束 |
-| 创建者侧出网 | 支持，需关闭公网直连与 L4 白名单 | 支持 |
+| 创建者侧出网 | 无可用出网：`allow_public_internet` 与 L4 白名单会被拒绝（`400 unsafe_egress`），没有它们守护进程不放行任何目标 | 支持，策略中需设置 `allow_public_internet` 和/或 `l4_allowlist` |
 | Type A 快照 | 创建与恢复 | 创建与恢复，包括恢复 Linux 节点上的快照 |
 
 ## 在 Linux 与 Mac 之间迁移工作

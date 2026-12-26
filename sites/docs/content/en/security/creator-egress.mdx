@@ -3,7 +3,16 @@ title: Creator-side egress
 description: Send a Hybridbox sandbox's outbound HTTP/HTTPS traffic through hbx daemon on the creator's own machine. Proxy credentials never reach the compute node, and access fails closed in under one second with a 200ms heartbeat and a 650ms lease.
 ---
 
-**Creator-side egress lets a sandbox reach the internet through the machine of the person who created it, not through the compute node.** You run `hbx daemon` on your laptop or workstation. The sandbox's outbound HTTP/HTTPS traffic travels through an authorized encrypted tunnel to that daemon, which connects directly or through your own local proxy. Your proxy address and credentials never leave your machine, and if the daemon stops, the sandbox loses outbound access in under one second instead of falling back to the node's network.
+**Creator-side egress lets a sandbox reach the internet through the machine of the person who created it, not through the compute node.** You run `hbx daemon` on your laptop or workstation. The sandbox's outbound HTTP/HTTPS traffic travels through an authorized encrypted tunnel to that daemon, which connects directly or through your own local proxy. Your proxy address and credentials never leave your machine, and if the daemon stops, the sandbox loses outbound access in under one second instead of falling back to the node's network. Today it is usable on Apple Silicon Mac nodes; on Linux Firecracker nodes it grants no outbound access (see below).
+
+## Where it works today
+
+| Node | Status | What the network policy needs |
+| --- | --- | --- |
+| Apple Silicon Mac (`mac-vz`) | Works | `egress_mode: "creator"`, `egress_node_id`, and at least one destination grant: `allow_public_internet: true` (public hosts on ports 80 and 443) and/or `l4_allowlist` (exact public IP and port pairs) |
+| Linux Firecracker (`linux-firecracker`) | No usable outbound access | The control plane rejects `allow_public_internet` and `l4_allowlist` with creator egress (`400 unsafe_egress`), because Firecracker would turn them into host NAT rules that bypass the tunnel. With both off, `hbx daemon` refuses every destination |
+
+The tunnel only carries traffic; the sandbox's network policy decides which destinations the daemon will open ([internal/egress/policy.go](https://github.com/SingularityX-Evolution/hybridbox/blob/main/internal/egress/policy.go)). Setting only the mode and the node ID admits the sandbox to the tunnel but grants no destination.
 
 ## Why it exists
 
@@ -69,13 +78,14 @@ hbx daemon --node creator-laptop \
   --upstream-file ~/.hybridbox/upstream.txt
 ```
 
-3. Create the sandbox with a network policy that sets `egress_mode` to `"creator"` and `egress_node_id` to your daemon's node. Processes in the sandbox use `127.0.0.1:3128` as their HTTP and HTTPS proxy.
+3. Create the sandbox on a Mac node with a network policy that sets `egress_mode` to `"creator"`, `egress_node_id` to your daemon's node, and the destinations it may reach: `allow_public_internet: true` for public web hosts on ports 80 and 443, and/or an `l4_allowlist` of exact public IP and port pairs. Processes in the sandbox use `127.0.0.1:3128` as their HTTP and HTTPS proxy.
 
 ## Rules the control plane enforces
 
 - The compute node and the egress node must be different nodes, and the egress node must be a personal node of the sandbox owner in the same project, not a project-owned node.
 - `trusted_lab` sandboxes cannot use creator egress.
-- On Linux Firecracker nodes, a creator-egress sandbox cannot also request `allow_public_internet` or an L4 allowlist. Those settings become host NAT rules that would bypass the tunnel, so the control plane rejects the request with `400 unsafe_egress`. Mac nodes have no host NAT path to bypass.
+- On Linux Firecracker nodes, a creator-egress sandbox cannot also request `allow_public_internet` or an L4 allowlist. Those settings become host NAT rules that would bypass the tunnel, so the control plane rejects the request with `400 unsafe_egress`. Because the daemon then has no destination to allow, creator egress gives no outbound access on Linux nodes today.
+- On Mac nodes, the policy's `allow_public_internet` and `l4_allowlist` are enforced by `hbx daemon` at the far end of the tunnel; there is no host NAT path, and without either setting every destination is refused.
 - If the daemon's lease is not live when the sandbox is created or a grant is requested, the control plane refuses with `403 egress_denied`.
 
 ## Related pages

@@ -7,7 +7,7 @@ description: 用 hbx 命令行登录、创建与管理沙箱、执行命令、�
 
 | 构建 | 命令 |
 | --- | --- |
-| 所有构建（macOS、Linux、Windows） | 登录、沙箱生命周期、`exec`、`terminal`、快照、共享、服务、Link、`port-forward`、远程计算、`usage`、`metering summary` 与 `metering ledger`、`hbx daemon` |
+| 所有构建（macOS、Linux、Windows） | 登录、沙箱生命周期、`exec`、`terminal`、快照、共享、服务、Link、`port-forward`（位于 `main`，迈向 `v0.2.0`；`v0.1.0` 不包含）、远程计算、`usage`、`metering summary` 与 `metering ledger`、`hbx daemon` |
 | Linux 与 macOS 完整版 | 以上全部，另加 `control`、`dev-idp`、`node`、`agent`、`doctor`、`tenant` 与 `metering adjust` |
 
 `--config FILE`、`--json` 等全局参数放在子命令之前。未指定 `--config` 或 `HBX_CONFIG` 时，CLI 读取 `.hbx/client.json`。JSON 输出从不包含已保存的 token 或传输地址。
@@ -87,7 +87,7 @@ hbx port-forward dev-box 3000
 hbx port-forward dev-box 8080:3000 5432
 ```
 
-`port-forward` 需要 `use` 权限，只绑定回环地址，每个远端端口复用一份可续签的 5 分钟授权，并拒绝 `22`、`53`、`3128` 等保留 guest 端口。登记服务或 Link 不会替你启动应用，应用必须已在 guest 内监听。
+`port-forward` 位于迈向 `v0.2.0` 的 `main`，`v0.1.0` 发行版不包含它。它需要 `use` 权限，只绑定回环地址，每个远端端口复用一份可续签的 5 分钟授权，并拒绝 `22`、`53`、`3128` 等保留 guest 端口。登记服务或 Link 不会替你启动应用，应用必须已在 guest 内监听。
 
 ## 团队、配额与用量
 

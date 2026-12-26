@@ -82,7 +82,7 @@ bin/hbx --config CLIENT.json connect research web --listen 127.0.0.1:18080
 
 ## 临时端口转发
 
-`hbx port-forward SANDBOX [LOCAL:]REMOTE [...]` 无需登记服务即可转发 guest 端口。它需要 `use` 权限，每个远端端口复用一份可续签的 5 分钟授权，只绑定回环地址（默认 `127.0.0.1`），并自动发现 guest 内正在监听的端口。guest 端口 `22`、`53`、`3128` 与已配置的 vsock 转发会被拒绝。节点事件通道在线时，撤权会在 1 秒内关闭转发流；否则按有界轮询生效。
+位于迈向 `v0.2.0` 的 `main`，不属于 `v0.1.0` 发行版。`hbx port-forward SANDBOX [LOCAL:]REMOTE [...]` 无需登记服务即可转发 guest 端口。它需要 `use` 权限，每个远端端口复用一份可续签的 5 分钟授权，只绑定回环地址（默认 `127.0.0.1`），并自动发现 guest 内正在监听的端口。guest 端口 `22`、`53`、`3128` 与已配置的 vsock 转发会被拒绝。节点事件通道在线时，撤权会在 1 秒内关闭转发流；否则按有界轮询生效。
 
 ## Sandbox 间 Link
 

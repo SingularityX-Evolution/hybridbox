@@ -179,7 +179,7 @@ def pages(target=root):
         bundle = target / "hybridbox-pages.zip"
         with ZipFile(bundle, "w", ZIP_DEFLATED) as archive:
             for item in sorted(site.rglob("*")):
-                if item.is_file():
+                if item.is_file() and not item.name.startswith("."):
                     archive.write(item, item.relative_to(site).as_posix())
         with ZipFile(bundle) as archive:
             damaged = archive.testzip()

@@ -15,11 +15,11 @@ const scenarios = {
   research: {
     name: 'Coding · 编码与研究', kicker: '01 / CODING',
     title: ['工具留在 Sandbox，', '数据按需接进来。'],
-    description: 'VS Code Server、JupyterLab 或终端 ADE 运行在 Sandbox 内。研究进程读写自己的 Workspace，经 JuiceFS 访问共享数据；Git 与 LLM 请求按策略走统一网关。',
-    points: ['VS Code Server、JupyterLab 与终端 ADE 作为应用示例', 'Workspace 管理临时草稿与 Git 版本，Data 接入 JuiceFS', '依赖环境可选持久化，外部凭证通过受限服务访问'],
-    goal: '选择一个编码或研究任务，验证编辑入口、Git 版本、JuiceFS 数据访问，以及临时工作区与可选持久环境的生命周期。',
+    description: 'VS Code Server、JupyterLab 或终端 ADE 运行在 Sandbox 内。研究进程读写自己的 Workspace，经 FUSE 存储 访问共享数据；Git 与 LLM 请求按策略走统一网关。',
+    points: ['VS Code Server、JupyterLab 与终端 ADE 作为应用示例', 'Workspace 管理临时草稿与 Git 版本，Data 接入 FUSE 存储', '依赖环境可选持久化，外部凭证通过受限服务访问'],
+    goal: '选择一个编码或研究任务，验证编辑入口、Git 版本、FUSE 存储 数据访问，以及临时工作区与可选持久环境的生命周期。',
     startingPoint: '先选一个编码或研究任务，配置工具并接入需要的数据。目标是留下可复现的代码版本和实验记录，同时明确哪些临时文件可以回收。',
-    boundary: '应用名称为目标架构示例，尚未完成集成验收。本例使用临时工作区，下方研究工作流展示持久工作盘，可按任务选择。临时文件需要及时提交或导出；依赖持久化与 JuiceFS 吞吐应分别验证。',
+    boundary: '应用名称为目标架构示例，尚未完成集成验收。本例使用临时工作区，下方研究工作流展示持久工作盘，可按任务选择。临时文件需要及时提交或导出；依赖持久化与 FUSE 存储 吞吐应分别验证。',
   },
   team: {
     name: 'Computer Use · 桌面操作', kicker: '02 / COMPUTER USE',
@@ -183,8 +183,8 @@ setStep(0);
 const flowReadings = {
   research: {
     all: '应用运行在隔离 VM 里；数据访问与 API 请求分别连接存储和网关，Vault 留在 Sandbox 之外。',
-    data: '研究进程 → Workspace / JuiceFS 客户端 → 分布式存储。临时草稿留在工作区，版本交给 Git；样本与产物按项目权限读写。',
-    credentials: '平台校验工作负载身份 → Vault 提供限定权限 → 代理代用上游密钥，或向 JuiceFS 客户端发放受限凭证。发给进程的凭证仍可被进程读取。',
+    data: '研究进程 → Workspace / FUSE 存储 客户端 → 分布式存储。临时草稿留在工作区，版本交给 Git；样本与产物按项目权限读写。',
+    credentials: '平台校验工作负载身份 → Vault 提供限定权限 → 代理代用上游密钥，或向 FUSE 存储 客户端发放受限凭证。发给进程的凭证仍可被进程读取。',
     network: 'Git / LLM 请求 → 凭证代理与出口网关 → 指定公网 IP → 外部服务；Agent 间调用通过 tailcat 连接同项目获授权的 Sandbox。'
   },
   team: {
@@ -195,7 +195,7 @@ const flowReadings = {
   },
   agent: {
     all: 'Harness 在 Sandbox 执行，持久资产通过挂载使用，LLM 与其他 Agent 分别通过公网出口和内部服务网络访问。',
-    data: 'Harness → JuiceFS 挂载 → Memory / Knowledge / Skills。Snapshot 保存兼容环境的磁盘状态，分布式存储保留跨环境使用的资产。',
+    data: 'Harness → FUSE 存储 挂载 → Memory / Knowledge / Skills。Snapshot 保存兼容环境的磁盘状态，分布式存储保留跨环境使用的资产。',
     credentials: 'Harness 携带工作负载身份请求代理 → 代理按策略从 Vault 使用 LLM 密钥。配置只需保留 endpoint 和凭证引用；工具需要的本地令牌按范围下发。',
     network: 'LLM 请求 → API 代理 / 出口网关 → 固定公网 IP；Agent A → tailcat 服务网络 → Agent B，应用层可再适配 A2A / ANP。'
   }
@@ -294,7 +294,7 @@ $('#download-report').addEventListener('click', () => {
     '> 本报告由浏览器生成，仅用于产品流程演示。未创建 Sandbox，未挂载数据，未运行分析；不含真实结果或性能结果。', '',
     '## 工作环境', '',
     format('- 选定节点：{node}', { node: nodes[selectedNode].display }), '- 环境配方：research',
-    '- 数据接入：JuiceFS', '- 数据路径：/sample-data', '- 挂载方式：read-only（示例设置）',
+    '- 数据接入：FUSE 存储', '- 数据路径：/sample-data', '- 挂载方式：read-only（示例设置）',
     '- 任务入口：tasks/analyze.py', '- 产物路径：reports/run-summary.md', '',
     '## 实际验证时应记录', '',
     '- 代码版本、环境版本与数据范围', '- 实际节点、执行状态与退出码',
@@ -316,7 +316,7 @@ function renderChecklist() {
     { title: '适合从这里开始', items: [scenario.startingPoint] },
     { title: '节点的基本条件', items: selected.map((key) => nodes[key].requirement) },
     { title: '用一项真实工作验证', technical: true, items: [scenario.goal] },
-    { title: '设备与数据接入', technical: true, items: [...selected.map((key) => nodes[key].preparation), '使用数据挂载时，验证 guest 的 FUSE 支持，以及 JuiceFS 元数据和对象存储的可达性与权限。'] },
+    { title: '设备与数据接入', technical: true, items: [...selected.map((key) => nodes[key].preparation), '使用数据挂载时，验证 guest 的 FUSE 支持，以及 FUSE 存储 元数据和对象存储的可达性与权限。'] },
     { title: '首轮验证范围', technical: true, items: ['检查环境的实际运行节点、工作盘持久化、跨网访问、服务权限撤销和断线后的状态恢复。', scenario.boundary, '项目目前处于 MVP 设计阶段，尚未发布 CLI 或提供在线试用。该清单用于团队评估。'] }
   ];
   const summary = format('已有节点：{nodes} · 主要场景：{scenario}', {

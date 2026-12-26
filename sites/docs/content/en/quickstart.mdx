@@ -38,6 +38,17 @@ hbx control serve --client-id hybridbox-cli --state .hbx/control --listen 127.0.
 
 SQLite is the default for local use. Use PostgreSQL with `--database-config FILE` in production.
 
+To use snapshots later (step 5), also start the control plane with a snapshot store and a private key-encryption key, for example:
+
+```sh
+(umask 077 && openssl rand -hex 32 > .hbx/snapshot.kek)   # a 32-byte key in a private file
+hbx control serve --client-id hybridbox-cli --state .hbx/control --listen 127.0.0.1:8443 \
+  --issuer http://127.0.0.1:9000 --project demo --members alice=owner,bob=operator \
+  --snapshot-store-local-dir .hbx/snapshots --snapshot-kek-path .hbx/snapshot.kek
+```
+
+Without both, snapshot routes return `501 snapshots_unavailable`; with only one of them, the control plane refuses to start.
+
 ## 4. Sign in and look around
 
 ```sh
@@ -63,7 +74,7 @@ hbx snapshot create dev-box --name first --wait
 hbx stop dev-box --wait
 ```
 
-Use `--runtime mac-vz` on a Mac. The environment file must be one the node has approved. Stopping keeps the `/workspace` disk; `hbx delete` removes the compute and also keeps the work disk.
+Use `--runtime mac-vz` on a Mac. The environment file must be one the node has approved. `hbx snapshot create` needs the snapshot store and key from step 3; skip it otherwise. Stopping keeps the `/workspace` disk; `hbx delete` removes the compute and also keeps the work disk.
 
 ## 6. Clean up
 

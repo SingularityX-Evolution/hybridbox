@@ -42,7 +42,7 @@ The open community compute pool is roadmap milestone **M3** and does not exist y
 
 ## Other controls that limit exposure
 
-- **Creator-side egress** keeps upstream proxy credentials on the creator's machine and cuts off outbound access within one second if the creator disappears. See [Creator-side egress](/en/docs/security/creator-egress/).
+- **Creator-side egress** (Mac nodes) keeps upstream proxy credentials on the creator's machine and cuts off outbound access within one second if the creator disappears. See [Creator-side egress](/en/docs/security/creator-egress/).
 - **Warm pool VMs** are zero-tenant and offline while they wait, are assigned to exactly one sandbox and are destroyed with it, never reused.
 - **Port forwarding** binds only to loopback addresses on the client and rejects reserved guest ports such as `22`, `53` and `3128`.
 - **Preview origins** serve sandbox web apps from isolated `*.preview.hybridbox.singularity-x.ai` subdomains, separate from the console origin.

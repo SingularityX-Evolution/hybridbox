@@ -7,7 +7,7 @@ export const zh = {
   copy: '复制', simulation: '模拟演示', more: '更多', moreOutput: '显示全部', yes: '可以', no: '不可以', supported: '支持', unsupported: '不支持',
 
   h1: '共享一台电脑，用上整个集群。',
-  lead: '今天，Hybridbox 把你和团队自有的 Linux 与 Apple Silicon Mac 机器组成隔离的 Linux 微虚拟机沙箱池，供编程智能体使用——用一个 <code>hbx</code> 命令行和一个控制面自托管，或直接使用托管 Beta 控制台。开放的社区算力池在路线图中（M3）。每个沙箱只看得到你给它的文件，默认禁止直连公网。',
+  lead: '今天，Hybridbox 把你和团队自有的 Linux 与 Apple Silicon Mac 机器组成隔离的 Linux 微虚拟机沙箱池，供编程智能体使用——用一个 <code>hbx</code> 命令行和一个控制面自托管，或直接使用托管 Beta 控制台。开放的社区算力池在路线图中（M3），仅承载 <code>S0</code> 公开或脱敏任务。每个沙箱只看得到你给它的文件，默认禁止直连公网。',
   openConsole: '打开控制台', heroTry: '在线体验沙箱',
   partSecrets: '机密数据', partSeed: '种子盘', partWritable: '可写层', partRoot: '根镜像', partNode: '你的节点',
 
@@ -25,8 +25,8 @@ export const zh = {
   arch_snapshots: '快照',
   archGo_request: '追踪一次请求', archR_request0: '共五步，从你的终端到沙箱。', archWhat: '追踪路径', archRoute1: '一次请求', archRoute2: '出网流量', archRoute3: '一次快照', archApart: '展开层级',
 
-  netH: '用你自己的网络出网，不借用节点公网出口', netP: '沙箱默认不能直连公网，节点可按需提供受控代理。启用创建者出口后，Linux 或 Mac 节点上的沙箱会把 HTTP/HTTPS 流量加密回流到你的本机或本地代理（上游代理凭据绝不离开你的设备，断连也不会回落到节点）。<a href="https://hybridbox.singularity-x.ai/zh/docs/security/creator-egress/">了解创建者出口</a>',
-  netMoreInfo: '创建沙箱时指定 <code>egress_mode: "creator"</code>，并把 <code>egress_node_id</code> 设为你的本机。在 Linux Firecracker 节点上请保持 <code>allow_public_internet</code> 关闭，节点就无法绕过隧道。上游代理地址与凭据只留在你的设备上。',
+  netH: '用你自己的网络出网，不借用节点公网出口', netP: '沙箱默认不能直连公网，节点可按需提供受控代理。在 Apple Silicon Mac 节点上，创建者出口会把沙箱的 HTTP/HTTPS 流量加密回流到你的本机或本地代理（上游代理凭据绝不离开你的设备，断连也不会回落到节点）。<a href="https://hybridbox.singularity-x.ai/zh/docs/security/creator-egress/">了解创建者出口</a>',
+  netMoreInfo: '在 Mac 节点上创建沙箱，指定 <code>egress_mode: "creator"</code>、你的本机作为 <code>egress_node_id</code>，并授予目标策略（<code>allow_public_internet: true</code> 和/或 <code>l4_allowlist</code>）；否则守护进程拒绝全部目标。在 Linux Firecracker 节点上，这两项策略会被拒绝（<code>400 unsafe_egress</code>）以防绕过隧道，因此 Linux 节点目前不支持经创建者出口访问外网。上游代理地址与凭据只留在你的设备上。',
   netStop: '停掉 hbx daemon', netR0: '出口隧道已开启：沙箱经由你的本机访问外网。', netBox: 'Mac 节点上的沙箱', netLaptop: '你的本机', netWeb: '互联网',
   netRuler: 'hbx daemon 停止之后，以三分之一的真实速度播放', net200: '200 毫秒：应收到心跳', net650: '650 毫秒：授权作废', net1000: '1,000 毫秒内：全部关闭',
 
@@ -46,7 +46,7 @@ export const zh = {
 
   secH: '沙箱之间靠什么隔开', secP: '每个沙箱都是一台有自己 Linux 内核的虚拟机，外面还有几道墙。', secTable: 'Linux 节点和 Mac 节点上的隔离', secWall: '隔离',
   sec1: '机器', sec1l: 'Firecracker v1.17.0，基于 KVM', sec1m: 'Apple 虚拟化，经由 Lima 2.2.1', sec2: '进程', sec2l: 'Jailer，每个线程都有 seccomp', sec2m: '禁止联网的 Seatbelt 配置', sec3: '上限', sec3l: 'cgroup v2：CPU、内存、进程数、磁盘速度', sec3m: '固定的 vCPU、内存和磁盘大小', sec4: '网络', sec4l: '独立命名空间，nftables 默认拦截流量', sec4m: '只能走你允许的代理', sec6: '访问', sec6b: '托管控制台支持 GitHub 登录，自托管接入你的 OIDC 服务；节点使用双向 TLS，每次连接均需最长 5 分钟的签名授权',
-  secLimitH: '安全边界：它防不住什么', secLimitP: '谁控制了节点，谁就能读到上面正在运行的沙箱的内存和文件。公共或脱敏任务适合跑在共享节点上，机密代码、敏感数据与凭据请仅运行在你或组织可控的自有节点上。<a href="https://hybridbox.singularity-x.ai/zh/docs/security/threat-model/">阅读威胁模型</a>',
+  secLimitH: '安全边界：它防不住什么', secLimitP: '谁控制了节点，谁就能读到上面正在运行的沙箱的内存和文件。共享节点以及未来 M3 社区算力池仅承载 <code>S0</code> 公开或脱敏任务；机密代码、敏感数据与凭据（<code>S1</code>/<code>S2</code>）请仅运行在你或组织可控的自有节点上。<a href="https://hybridbox.singularity-x.ai/zh/docs/security/threat-model/">阅读威胁模型</a>',
 
   platH: '跨平台支持矩阵', platP: '同一个控制面可以同时使用 Linux 节点和 Mac 节点。Web 控制台在浏览器里打开。<a href="https://hybridbox.singularity-x.ai/zh/docs/guides/mac-linux-sandbox-pool/">搭建 Mac + Linux 沙箱池</a>', platTable: '支持的系统', platPart: '组件', platMac: 'macOS，Apple 芯片', plat1: 'hbx 和 hbx daemon', plat3: '节点',
 
@@ -78,7 +78,7 @@ export const live = {
     archTouch: 'Your tools sit at the top, portable snapshots at the bottom. Tap any component to inspect it, or trace a request across the stack.',
     archGo_request: 'Trace a request', archGo_network: 'Trace the network', archGo_snapshot: 'Trace a snapshot', archNext: 'Next step', archAgain: 'Start over',
     archR_request0: 'Five steps, from your terminal to the sandbox.', archR_request1: 'hbx sends your request and sign-in to the control plane.', archR_request2: 'It checks your role and quota, and records the request.', archR_request3: 'The node starts a machine, or takes a pre-warmed one from its pool.', archR_request4: 'The control plane signs a grant for this sandbox. It lasts up to 5 minutes.', archR_request5: 'hbx connects with the grant, directly or through a relay.',
-    archR_network0: 'Three steps, for a sandbox on a Linux or Mac node.', archR_network1: 'Outbound HTTP/HTTPS traffic can only enter the egress tunnel.', archR_network2: 'The tunnel ends at hbx daemon on your machine.', archR_network3: 'The daemon sends it on, through your network and proxy.',
+    archR_network0: 'Three steps, for a sandbox on a Mac node.', archR_network1: 'Outbound HTTP/HTTPS traffic can only enter the egress tunnel.', archR_network2: 'The tunnel ends at hbx daemon on your machine.', archR_network3: 'The daemon sends it on, through your network and proxy.',
     archR_snapshot0: 'Three steps, from Linux to a Mac.', archR_snapshot1: 'The files in /workspace are cut into pieces, compressed and encrypted.', archR_snapshot2: 'The pieces and a signed list go to the store.', archR_snapshot3: 'A new sandbox on a Mac opens them.',
 
     netStop: 'Stop hbx daemon', netStart: 'Start hbx daemon', netR0: 'Open. Outbound traffic leaves through your machine.', netR1: 'The control plane waits for the next heartbeat…', netR2: 'Closed. The sandbox runs on, without falling back to the node proxy.',
@@ -113,7 +113,7 @@ export const live = {
     archTouch: '最上层是你的工具，最下层是可迁移快照。轻触任意组件查看说明，或追踪一次请求，看看它如何从终端到达沙箱。',
     archGo_request: '追踪一次请求', archGo_network: '追踪出网流量', archGo_snapshot: '追踪一次快照', archNext: '下一步', archAgain: '从头再来',
     archR_request0: '共五步，从你的终端到沙箱。', archR_request1: 'hbx 把你的请求和登录身份发给控制面。', archR_request2: '控制面核对角色和配额，并记下这个请求。', archR_request3: '节点启动一台机器，或从预热池里领一台预热空机。', archR_request4: '控制面为这个沙箱签发授权，最长 5 分钟有效。', archR_request5: 'hbx 凭授权连上沙箱，直连或经过中继。',
-    archR_network0: '共三步，适用于 Linux 或 Mac 节点上的沙箱。', archR_network1: 'HTTP/HTTPS 出网流量只能进入出口隧道。', archR_network2: '隧道的另一头是你本机上的 hbx daemon。', archR_network3: 'hbx daemon 用你的网络和代理把流量发出去。',
+    archR_network0: '共三步，适用于 Mac 节点上的沙箱。', archR_network1: 'HTTP/HTTPS 出网流量只能进入出口隧道。', archR_network2: '隧道的另一头是你本机上的 hbx daemon。', archR_network3: 'hbx daemon 用你的网络和代理把流量发出去。',
     archR_snapshot0: '共三步，从 Linux 到 Mac。', archR_snapshot1: '/workspace 里的文件被切成数据块，压缩并加密。', archR_snapshot2: '数据块和一份签名清单送进存储。', archR_snapshot3: 'Mac 上的一个新沙箱打开它们。',
 
     netStop: '停掉 hbx daemon', netStart: '启动 hbx daemon', netR0: '出口隧道已开启：沙箱经由你的本机访问外网。', netR1: '控制面在等下一次心跳…', netR2: '已关闭。沙箱照常运行，不会回落到节点代理。',

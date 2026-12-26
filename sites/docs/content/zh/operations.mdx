@@ -34,7 +34,8 @@ hbx doctor
 | 已配置的外部挂载不可用 | 从 guest 探测挂载，并检查存储服务的凭据与连通性 |
 | 创建超时 | 用原幂等键找回操作，核对真实沙箱后再决定下一步 |
 | 快照接口返回 `501` | 在控制面配置快照存储与 `--snapshot-kek-path` |
-| 创建者出网被 `400 unsafe_egress` 拒绝 | 在 Linux Firecracker 上，从创建者出网策略中移除 `allow_public_internet` 与 L4 白名单 |
+| 创建者出网被 `400 unsafe_egress` 拒绝 | 沙箱位于 Linux Firecracker 节点，创建者出网在这里无法授予目标；请把它放到 Mac 节点，并设置 `allow_public_internet` 和/或 `l4_allowlist` |
+| 创建者出网已准入但所有请求都被拒绝 | 策略没有授予任何目标；在 Mac 节点上添加 `allow_public_internet: true` 和/或 `l4_allowlist` |
 
 ## 验证文档
 

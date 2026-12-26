@@ -4,9 +4,9 @@
 // pages with meta.json, and writes plain HTML pages that need no JavaScript,
 // plus a Markdown twin of every page (<page path>.md) for agents. Nothing here
 // downloads anything or depends on packages outside Node.js.
-import { readdir, readFile, mkdir, writeFile, copyFile } from 'node:fs/promises';
+import { lstat, readdir, readFile, mkdir, writeFile, copyFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { join, dirname, isAbsolute, parse, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const ORIGIN = 'https://hybridbox.singularity-x.ai';
@@ -57,21 +57,58 @@ export function mdUrlFor(lang, rel) {
   return rel === 'index' ? `/${lang}/docs/index.md` : `/${lang}/docs/${rel.replace(/\/index$/, '')}.md`;
 }
 
+const SAFE_SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+export function assertSafeSlug(slug, where = 'slug') {
+  if (typeof slug !== 'string' || !SAFE_SLUG.test(slug)) {
+    throw new Error(`${where}: invalid slug "${slug}"`);
+  }
+  return slug;
+}
+
+async function assertRegularFile(filePath) {
+  const st = await lstat(filePath);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(`refusing to read symlink or non-regular file: ${filePath}`);
+  }
+}
+
+async function assertRealDirectory(dirPath) {
+  const st = await lstat(dirPath);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`refusing to traverse symlink or non-directory: ${dirPath}`);
+  }
+}
+
 async function readTree(lang, dir = join(CONTENT, lang), prefix = '') {
-  const meta = JSON.parse(await readFile(join(dir, 'meta.json'), 'utf8'));
+  await assertRealDirectory(dir);
+  const metaPath = join(dir, 'meta.json');
+  await assertRegularFile(metaPath);
+  const meta = JSON.parse(await readFile(metaPath, 'utf8'));
   const entries = await readdir(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) {
+      throw new Error(`refusing symlink in docs content: ${join(dir, entry.name)}`);
+    }
+  }
   const names = new Set(entries.map((e) => e.isDirectory() ? e.name : e.name.replace(/\.mdx$/, '')));
   const items = [];
   const pages = [];
+  const seen = new Set();
   for (const name of meta.pages || []) {
-    if (!names.has(name)) throw new Error(`${join(dir, 'meta.json')}: missing navigation item ${name}`);
-    if (existsSync(join(dir, name, 'meta.json'))) {
+    assertSafeSlug(name, metaPath);
+    if (seen.has(name)) throw new Error(`${metaPath}: duplicate navigation item ${name}`);
+    seen.add(name);
+    if (!names.has(name)) throw new Error(`${metaPath}: missing navigation item ${name}`);
+    const childMeta = join(dir, name, 'meta.json');
+    if (existsSync(childMeta)) {
       const child = await readTree(lang, join(dir, name), `${prefix}${name}/`);
       items.push({ section: child.title, items: child.items });
       pages.push(...child.pages);
     } else {
       const rel = prefix + name;
       const file = join(dir, name + '.mdx');
+      await assertRegularFile(file);
       const raw = await readFile(file, 'utf8');
       const { data, body } = frontMatter(raw, file);
       const page = {
@@ -117,11 +154,33 @@ export function slugify(text) {
     .trim().replace(/\s+/g, '-').replace(/-+/g, '-') || 'section';
 }
 
+export function assertSafeHref(href) {
+  const trimmed = String(href).trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+    throw new Error(`unsafe link href: ${href}`);
+  }
+  if (trimmed.startsWith('/')) {
+    if (trimmed.startsWith('//')) throw new Error(`protocol-relative link href not allowed: ${href}`);
+    return trimmed;
+  }
+  if (trimmed.startsWith('#')) return trimmed;
+  const match = trimmed.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):/);
+  if (!match) throw new Error(`disallowed relative or schemeless link href: ${href}`);
+  const scheme = match[1].toLowerCase();
+  if (scheme !== 'https' && scheme !== 'http' && scheme !== 'mailto') {
+    throw new Error(`disallowed link protocol "${scheme}": ${href}`);
+  }
+  if ((scheme === 'http' || scheme === 'https') && !/^https?:\/\/[^\s]+$/i.test(trimmed)) {
+    throw new Error(`malformed HTTP(S) link href: ${href}`);
+  }
+  return trimmed;
+}
+
 export function inline(text) {
   const codes = [];
   let out = text.replace(/`([^`]+)`/g, (_, code) => { codes.push(`<code>${escapeHtml(code)}</code>`); return `\u0000${codes.length - 1}\u0000`; });
   out = escapeHtml(out);
-  out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, href) => `<a href="${href}">${label}</a>`);
+  out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, href) => `<a href="${assertSafeHref(href)}">${label}</a>`);
   out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   out = out.replace(/(^|[\s(])\*([^*\s][^*]*?)\*(?=[\s).,;:]|$)/g, '$1<em>$2</em>');
   return out.replace(/\u0000(\d+)\u0000/g, (_, n) => codes[Number(n)]);
@@ -222,7 +281,10 @@ function navHtml(items, current) {
 
 function breadcrumbs(page, tree) {
   const w = words(page.lang);
-  const crumbs = [{ name: w.docs, url: `/${page.lang}/docs/` }];
+  const crumbs = [
+    { name: w.home, url: `/${page.lang}/` },
+    { name: w.docs, url: `/${page.lang}/docs/` },
+  ];
   const parts = page.rel.split('/');
   if (parts.length > 1) {
     const section = tree.items.find((item) => item.section && item.items.some((child) => child.page && child.page.rel.startsWith(parts[0] + '/')));
@@ -246,11 +308,13 @@ function jsonLd(page, crumbs) {
       isPartOf: { '@id': `${ORIGIN}/#website` }, about: { '@id': `${ORIGIN}/#software` }, publisher: { '@id': `${ORIGIN}/#organization` },
       image: OG_IMAGE,
     },
-    {
-      '@type': 'BreadcrumbList',
-      itemListElement: crumbs.filter((c) => c.url).map((crumb, index) => ({ '@type': 'ListItem', position: index + 1, name: crumb.name, item: ORIGIN + crumb.url })),
-    },
   ];
+  const listItems = crumbs.filter((c) => c.url).map((crumb, index) => ({
+    '@type': 'ListItem', position: index + 1, name: crumb.name, item: ORIGIN + crumb.url,
+  }));
+  if (listItems.length >= 2) {
+    graph.push({ '@type': 'BreadcrumbList', itemListElement: listItems });
+  }
   return JSON.stringify({ '@context': 'https://schema.org', '@graph': graph }).replace(/</g, '\\u003c');
 }
 
@@ -324,29 +388,95 @@ ${toc.length > 1 ? `<aside class="toc" aria-label="${w.onPage}"><p>${w.onPage}</
 
 // ---------- build ----------
 
+export function resolveInsideRoot(root, ...segments) {
+  const outRoot = resolve(root);
+  const target = resolve(outRoot, ...segments);
+  const rel = relative(outRoot, target);
+  if (!rel || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) {
+    throw new Error(`output path escapes output root: ${target}`);
+  }
+  return target;
+}
+
+async function assertSafeOutputRoot(out) {
+  if (typeof out !== 'string' || !out.trim()) throw new Error('output directory must be a non-empty path');
+  const outRoot = resolve(out);
+  if (outRoot === parse(outRoot).root) throw new Error(`refusing to write docs to filesystem root: ${outRoot}`);
+  try {
+    const st = await lstat(outRoot);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`output root is a symlink or not a directory: ${outRoot}`);
+    }
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+  return outRoot;
+}
+
+async function assertNoSymlinkPath(outRoot, target) {
+  const rel = relative(outRoot, target);
+  if (!rel || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) {
+    throw new Error(`output path escapes output root: ${target}`);
+  }
+  let cursor = outRoot;
+  for (const part of rel.split(sep)) {
+    cursor = join(cursor, part);
+    try {
+      const st = await lstat(cursor);
+      if (st.isSymbolicLink()) throw new Error(`refusing to traverse or overwrite symlink: ${cursor}`);
+    } catch (err) {
+      if (err.code === 'ENOENT') break;
+      throw err;
+    }
+  }
+}
+
+async function safeWrite(outRoot, target, content) {
+  await assertNoSymlinkPath(outRoot, target);
+  await mkdir(dirname(target), { recursive: true });
+  await assertNoSymlinkPath(outRoot, target);
+  try {
+    const st = await lstat(target);
+    if (st.isSymbolicLink() || st.isDirectory()) throw new Error(`refusing to overwrite symlink or directory: ${target}`);
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+  await writeFile(target, content);
+}
+
 export async function buildDocs(out) {
+  const outRoot = await assertSafeOutputRoot(out);
+  await mkdir(outRoot, { recursive: true });
+  await assertRealDirectory(outRoot);
   const docs = await loadDocs();
   const written = [];
   for (const lang of LANGS) {
     const tree = docs[lang];
     for (const page of tree.pages) {
-      const htmlPath = join(out, page.url.slice(1), 'index.html');
-      await mkdir(dirname(htmlPath), { recursive: true });
-      await writeFile(htmlPath, renderPage(page, tree));
-      const mdPath = join(out, page.mdUrl.slice(1));
-      await mkdir(dirname(mdPath), { recursive: true });
-      await writeFile(mdPath, markdownTwin(page));
+      const htmlPath = resolveInsideRoot(outRoot, page.url.slice(1), 'index.html');
+      await safeWrite(outRoot, htmlPath, renderPage(page, tree));
+      const mdPath = resolveInsideRoot(outRoot, page.mdUrl.slice(1));
+      await safeWrite(outRoot, mdPath, markdownTwin(page));
       written.push(page);
     }
   }
-  await mkdir(join(out, 'docs-assets'), { recursive: true });
-  await copyFile(join(DOCS_ROOT, 'static', 'docs.css'), join(out, 'docs-assets', 'docs.css'));
+  const cssSource = join(DOCS_ROOT, 'static', 'docs.css');
+  await assertRegularFile(cssSource);
+  const cssTarget = resolveInsideRoot(outRoot, 'docs-assets', 'docs.css');
+  await assertNoSymlinkPath(outRoot, cssTarget);
+  await mkdir(dirname(cssTarget), { recursive: true });
+  await assertNoSymlinkPath(outRoot, cssTarget);
+  await copyFile(cssSource, cssTarget);
   return docs;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  const at = process.argv.indexOf('--out');
-  const out = at > 0 ? process.argv[at + 1] : join(DOCS_ROOT, 'out');
+if (process.argv[1] && resolve(fileURLToPath(import.meta.url)) === resolve(process.argv[1])) {
+  const args = process.argv.slice(2);
+  const at = args.indexOf('--out');
+  if (at >= 0 && (!args[at + 1] || args[at + 1].startsWith('-'))) {
+    throw new Error('--out requires a directory path');
+  }
+  const out = at >= 0 ? args[at + 1] : join(DOCS_ROOT, 'out');
   const docs = await buildDocs(out);
   console.log(`Wrote ${LANGS.map((l) => docs[l].pages.length).reduce((a, b) => a + b)} pages to ${out}`);
 }

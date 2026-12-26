@@ -7,7 +7,7 @@ description: Use the hbx command-line tool to sign in, create and manage sandbox
 
 | Build | Commands |
 | --- | --- |
-| Every build (macOS, Linux, Windows) | Sign-in, sandbox lifecycle, `exec`, `terminal`, snapshots, sharing, services, links, `port-forward`, remote compute, `usage`, `metering summary` and `metering ledger`, `hbx daemon` |
+| Every build (macOS, Linux, Windows) | Sign-in, sandbox lifecycle, `exec`, `terminal`, snapshots, sharing, services, links, `port-forward` (on `main`, toward `v0.2.0`; not in `v0.1.0`), remote compute, `usage`, `metering summary` and `metering ledger`, `hbx daemon` |
 | Full Linux and macOS builds | All of the above plus `control`, `dev-idp`, `node`, `agent`, `doctor`, `tenant` and `metering adjust` |
 
 Global flags such as `--config FILE` and `--json` go before the command. Without `--config` or `HBX_CONFIG`, the CLI reads `.hbx/client.json`. JSON output never includes saved tokens or transport addresses.
@@ -87,7 +87,7 @@ hbx port-forward dev-box 3000
 hbx port-forward dev-box 8080:3000 5432
 ```
 
-`port-forward` needs `use` permission, binds only to loopback addresses, reuses one renewable 5-minute grant per remote port and rejects reserved guest ports such as `22`, `53` and `3128`. Registering a service or link does not start the application; it must already listen inside the guest.
+`port-forward` is on `main` toward `v0.2.0`; the `v0.1.0` release does not include it. It needs `use` permission, binds only to loopback addresses, reuses one renewable 5-minute grant per remote port and rejects reserved guest ports such as `22`, `53` and `3128`. Registering a service or link does not start the application; it must already listen inside the guest.
 
 ## Teams, quotas and usage
 

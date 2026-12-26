@@ -8,10 +8,11 @@
 //   every file of dist/ unchanged, including install.sh and install.ps1
 //
 // Usage: node sites/landing/scripts/site.mjs [--out DIR] [--check]
-// --check builds into a temporary folder and validates the result.
-import { mkdir, readFile, readdir, rm, writeFile, copyFile, mkdtemp } from 'node:fs/promises';
+// --check builds into a temporary folder and validates the result (or validates
+// an existing --out directory without modifying or clearing it).
+import { lstat, mkdir, readFile, readdir, rm, writeFile, copyFile, mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, parse, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDocs, markdownTwin, escapeHtml, ORIGIN, REPO, CONSOLE, LANGS, OG_IMAGE } from '../../docs/scripts/build.mjs';
 import { zh } from '../dist/words.js';
@@ -19,6 +20,8 @@ import { zh } from '../dist/words.js';
 import { LANDING, DIST, STATIC, DEFAULT_OUT, TEXT, VERSION } from './site-config.mjs';
 
 export { LANDING, DIST, STATIC, DEFAULT_OUT, TEXT, VERSION };
+export const SITE_MARKER = '.hybridbox-site-out';
+const SITE_MARKER_BODY = 'hybridbox-site-output\n';
 
 const VOID = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'source', 'track', 'wbr']);
 const TAG = /<(\/?)([a-zA-Z][\w-]*)((?:[^<>"']|"[^"]*"|'[^']*')*)>/g;
@@ -177,7 +180,7 @@ Shipped (open source; v0.1.0 released 2026-12-23, plus main toward v0.2.0):
 - MIT license; one hbx CLI. Linux and macOS builds include client, node and control-plane commands; Windows builds include the client and the creator egress daemon.
 - Linux nodes: Firecracker v1.17.0 on KVM (amd64, arm64) with Jailer, seccomp, cgroup v2 and per-VM nftables.
 - Apple Silicon Mac nodes: Lima 2.2.1 with Apple Virtualization and a Seatbelt profile.
-- Creator-side egress: hbx daemon on the creator's machine carries sandbox HTTP/HTTPS egress; proxy credentials never reach the compute node; 200ms heartbeat and 650ms lease give a <1s fail-closed cut-off with no fallback to the node network (internal/egress/daemon.go:58-59).
+- Creator-side egress: usable for sandboxes on Apple Silicon Mac (mac-vz) nodes when the sandbox network policy grants allow_public_internet: true and/or an l4_allowlist (public IP:port pairs); hbx daemon runs on macOS, Linux and Windows and carries sandbox HTTP/HTTPS egress; proxy credentials never reach the compute node; 200ms heartbeat and 650ms lease give a <1s fail-closed cut-off with no fallback to the node network (internal/egress/daemon.go:58-59). On Linux Firecracker nodes, allow_public_internet and l4_allowlist are rejected with creator egress (400 unsafe_egress) to prevent host NAT bypass, and with both off the daemon denies every destination (no usable outbound access on Linux nodes today).
 - Type A encrypted /workspace snapshots that restore across architectures; memory and /run/sbx-secrets are excluded.
 - Organizations, projects, owner/operator/viewer RBAC, single-sandbox sharing, atomic quotas and an int64 usage ledger.
 - Copy-on-write disks and an optional one-way warm pool.
@@ -203,7 +206,7 @@ function llms(docs) {
 
 > MIT-licensed, self-hosted microVM sandboxes for AI coding agents. Pool the Linux (Firecracker) and Apple Silicon Mac machines your team owns under one control plane with a single hbx CLI.
 
-Hybridbox is an independent MIT-licensed open-source project on GitHub, not an internal or proprietary component. Shipped today: Linux Firecracker v1.17.0 and Apple Silicon Lima 2.2.1 nodes, creator-side egress with a <1s fail-closed cut-off, Type A encrypted /workspace snapshots, multi-tenant quotas and metering, and a hosted Beta console. Roadmap only: M3 community compute pool (S0 workloads only), M4 GPU passthrough and memory snapshots. Measured performance has not been published.
+Hybridbox is an independent MIT-licensed open-source project on GitHub, not an internal or proprietary component. Shipped today: Linux Firecracker v1.17.0 and Apple Silicon Lima 2.2.1 nodes, creator-side egress for Mac-node sandboxes with a <1s fail-closed cut-off, Type A encrypted /workspace snapshots, multi-tenant quotas and metering, and a hosted Beta console. Roadmap only: M3 community compute pool (S0 workloads only), M4 GPU passthrough and memory snapshots. Measured performance has not been published.
 
 ## Start here
 
@@ -265,46 +268,109 @@ const REDIRECTS = `# Old documentation paths go to the English documentation.
 /docs/* /en/docs/:splat 301
 `;
 
+async function prepareOutDir(out) {
+  if (typeof out !== 'string' || !out.trim()) throw new Error('output directory must be a non-empty path');
+  const target = resolve(out);
+  if (target === parse(target).root) throw new Error(`refusing to use filesystem root as output directory: ${target}`);
+  let st = null;
+  try {
+    st = await lstat(target);
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+  if (!st) {
+    await mkdir(target, { recursive: true });
+    const created = await lstat(target);
+    if (created.isSymbolicLink() || !created.isDirectory()) {
+      throw new Error(`output path is not a directory: ${target}`);
+    }
+    return target;
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`refusing to overwrite symlink or non-directory output path: ${target}`);
+  }
+  const entries = await readdir(target);
+  if (entries.length > 0) {
+    let managed = target === resolve(DEFAULT_OUT);
+    if (!managed && entries.includes(SITE_MARKER)) {
+      const markerPath = join(target, SITE_MARKER);
+      const markerStat = await lstat(markerPath);
+      if (markerStat.isFile() && !markerStat.isSymbolicLink()) {
+        managed = (await readFile(markerPath, 'utf8')) === SITE_MARKER_BODY;
+      }
+    }
+    if (!managed) {
+      throw new Error(`refusing to clear non-empty unmanaged directory: ${target} (use an empty directory, an existing site.mjs output directory, or omit --out)`);
+    }
+    for (const name of entries) {
+      await rm(join(target, name), { recursive: true, force: true });
+    }
+  }
+  return target;
+}
+
 export async function buildSite(out = DEFAULT_OUT) {
-  await rm(out, { recursive: true, force: true });
-  await mkdir(out, { recursive: true });
+  const target = await prepareOutDir(out);
+  await writeFile(join(target, SITE_MARKER), SITE_MARKER_BODY);
   // Every gateway file, byte for byte (installers included).
   for (const entry of await readdir(DIST, { withFileTypes: true })) {
-    if (entry.isFile() && !entry.name.startsWith('.')) await copyFile(join(DIST, entry.name), join(out, entry.name));
+    if (entry.isSymbolicLink()) throw new Error(`refusing to copy symlink from dist: ${entry.name}`);
+    if (entry.isFile() && !entry.name.startsWith('.')) await copyFile(join(DIST, entry.name), join(target, entry.name));
   }
   for (const entry of await readdir(STATIC, { withFileTypes: true })) {
-    if (entry.isFile() && !entry.name.startsWith('.')) await copyFile(join(STATIC, entry.name), join(out, entry.name));
+    if (entry.isSymbolicLink()) throw new Error(`refusing to copy symlink from static: ${entry.name}`);
+    if (entry.isFile() && !entry.name.startsWith('.')) await copyFile(join(STATIC, entry.name), join(target, entry.name));
   }
   const source = await readFile(join(DIST, 'index.html'), 'utf8');
   for (const lang of LANGS) {
-    await mkdir(join(out, lang), { recursive: true });
-    await writeFile(join(out, lang, 'index.html'), landingPage(source, lang));
+    await mkdir(join(target, lang), { recursive: true });
+    await writeFile(join(target, lang, 'index.html'), landingPage(source, lang));
   }
-  await writeFile(join(out, 'index.html'), landingPage(source, 'en', { root: true }));
-  const docs = await buildDocs(out);
-  await writeFile(join(out, '404.html'), notFoundPage());
-  await writeFile(join(out, 'robots.txt'), robots());
-  await writeFile(join(out, 'sitemap.xml'), sitemap(docs));
-  await writeFile(join(out, 'llms.txt'), llms(docs));
-  await writeFile(join(out, 'llms-full.txt'), llmsFull(docs));
-  await writeFile(join(out, '_redirects'), REDIRECTS);
-  await writeFile(join(out, '_headers'), headers(docs));
+  await writeFile(join(target, 'index.html'), landingPage(source, 'en', { root: true }));
+  const docs = await buildDocs(target);
+  await writeFile(join(target, '404.html'), notFoundPage());
+  await writeFile(join(target, 'robots.txt'), robots());
+  await writeFile(join(target, 'sitemap.xml'), sitemap(docs));
+  await writeFile(join(target, 'llms.txt'), llms(docs));
+  await writeFile(join(target, 'llms-full.txt'), llmsFull(docs));
+  await writeFile(join(target, '_redirects'), REDIRECTS);
+  await writeFile(join(target, '_headers'), headers(docs));
   return docs;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  const args = process.argv.slice(2);
+function parseOutArg(args) {
   const at = args.indexOf('--out');
+  if (at < 0) return null;
+  const value = args[at + 1];
+  if (!value || value.startsWith('-')) throw new Error('--out requires a directory path');
+  return value;
+}
+
+if (process.argv[1] && resolve(fileURLToPath(import.meta.url)) === resolve(process.argv[1])) {
+  const args = process.argv.slice(2);
+  const outArg = parseOutArg(args);
   if (args.includes('--check')) {
-    const out = at >= 0 ? args[at + 1] : await mkdtemp(join(tmpdir(), 'hybridbox-site-'));
-    await buildSite(out);
     const { checkSite } = await import('./check-site.mjs');
-    const failures = await checkSite(out);
-    if (at < 0) await rm(out, { recursive: true, force: true });
+    let failures;
+    if (outArg !== null) {
+      // Never clear or modify a caller-provided directory in --check mode.
+      const target = resolve(outArg);
+      const st = await lstat(target);
+      if (st.isSymbolicLink() || !st.isDirectory()) throw new Error(`--out is not a regular directory: ${target}`);
+      failures = await checkSite(target);
+    } else {
+      const tempOut = await mkdtemp(join(tmpdir(), 'hybridbox-site-'));
+      try {
+        await buildSite(tempOut);
+        failures = await checkSite(tempOut);
+      } finally {
+        await rm(tempOut, { recursive: true, force: true });
+      }
+    }
     if (failures.length) { console.error(failures.join('\n')); process.exit(1); }
     console.log('The published site passed every check.');
   } else {
-    const out = at >= 0 ? args[at + 1] : DEFAULT_OUT;
+    const out = outArg ?? DEFAULT_OUT;
     const docs = await buildSite(out);
     console.log(`Built ${out}: landing pages in ${LANGS.length} languages and ${LANGS.map((l) => docs[l].pages.length).reduce((a, b) => a + b)} documentation pages.`);
   }

@@ -15,6 +15,8 @@ hbx agent --config .hbx/node/node.json --helper /absolute/path/sbx-guest-helper-
   --relay-json /absolute/path/relay-region.json
 ```
 
+`hbx node join` 使用该机器上的客户端配置（`--config`、`HBX_CONFIG` 或 `.hbx/client.json`）连接控制面。全新机器上没有客户端配置时，请显式传入控制面地址与固定 CA：`hbx node join --name linux-01 --state .hbx/node --url https://control.your-domain.internal --ca /private/path/control-ca.pem --token-stdin`。
+
 加入后，节点还需要运行时目录、guest helper、批准的环境清单与中继配置。控制台与 `hbx --json nodes` 显示真实能力；隔离、镜像摘要或运行时条件不满足时，节点会明确报告失败，而不是假装就绪。在托管 Beta 控制台上，配对命令会以签名、固定版本的下载替你完成这些步骤。
 
 ## Apple Silicon Mac 节点

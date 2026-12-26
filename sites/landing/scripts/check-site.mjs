@@ -56,8 +56,13 @@ export async function checkSite(out) {
     const [a, b] = await Promise.all([readFile(join(DIST, name)), readFile(join(out, name))]);
     if (sha(a) !== sha(b)) fail(`${name} differs from sites/landing/dist/${name}`);
   }
-  const shMode = (await stat(join(out, 'install.sh'))).size;
-  if (!shMode) fail('install.sh is empty');
+  const [distShStat, outShStat] = await Promise.all([stat(join(DIST, 'install.sh')), stat(join(out, 'install.sh'))]);
+  if (!outShStat.size) fail('install.sh is empty');
+  const distMode = distShStat.mode & 0o777;
+  const outMode = outShStat.mode & 0o777;
+  if (process.platform !== 'win32' && ((outMode & 0o111) === 0 || outMode !== distMode)) {
+    fail(`install.sh mode is ${outMode.toString(8)}, expected executable mode ${distMode.toString(8)}`);
+  }
 
   const docs = await loadDocs();
   const docPages = LANGS.flatMap((lang) => docs[lang].pages);
@@ -160,6 +165,14 @@ export async function checkSite(out) {
       if (!/hreflang="en"/.test(html) || !/hreflang="zh"/.test(html) || !/hreflang="x-default"/.test(html)) fail(`${rel}: hreflang`);
       if ((html.match(/<script/g) || []).length !== (html.match(/<script type="application\/ld\+json">/g) || []).length) fail(`${rel}: executable script on a docs page`);
       if (!/<h1>/.test(html) || !/<meta property="og:image"/.test(html)) fail(`${rel}: h1 or og:image`);
+      const ld = attrOf(html, /<script type="application\/ld\+json">([\s\S]*?)<\/script>/);
+      try {
+        const graph = JSON.parse(ld)['@graph'] || [];
+        const crumbNode = graph.find((node) => node['@type'] === 'BreadcrumbList');
+        if (crumbNode && (!Array.isArray(crumbNode.itemListElement) || crumbNode.itemListElement.length < 2)) {
+          fail(`${rel}: BreadcrumbList must have at least 2 items`);
+        }
+      } catch { fail(`${rel}: JSON-LD does not parse`); }
     }
   }
   // Markdown twins exist for every page

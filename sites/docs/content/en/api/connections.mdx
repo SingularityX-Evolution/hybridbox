@@ -51,7 +51,7 @@ hbx connect dev-box web --listen 127.0.0.1:18080
 
 ## Ad-hoc port forwarding
 
-`hbx port-forward SANDBOX [LOCAL:]REMOTE [...]` forwards guest ports without registering a service. It needs `use` permission, reuses one renewable 5-minute grant per remote port, binds only to loopback addresses (`127.0.0.1` by default) and discovers listening guest ports automatically. Guest ports `22`, `53` and `3128` and configured vsock forwards are rejected. When the node's event channel is connected, revocation closes forwarded streams in under one second; otherwise bounded polling applies.
+Available on `main` toward `v0.2.0`; not part of the `v0.1.0` release. `hbx port-forward SANDBOX [LOCAL:]REMOTE [...]` forwards guest ports without registering a service. It needs `use` permission, reuses one renewable 5-minute grant per remote port, binds only to loopback addresses (`127.0.0.1` by default) and discovers listening guest ports automatically. Guest ports `22`, `53` and `3128` and configured vsock forwards are rejected. When the node's event channel is connected, revocation closes forwarded streams in under one second; otherwise bounded polling applies.
 
 ## Links between sandboxes
 

@@ -7,6 +7,6 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "site": "node ../landing/scripts/site.mjs",
-    "check:content": "node scripts/check-content.mjs && node ../landing/scripts/site.mjs --check"
+    "check:content": "node scripts/check-content.mjs && node --test ../landing/tests/build-safety.test.mjs && node ../landing/scripts/site.mjs --check"
   }
 }

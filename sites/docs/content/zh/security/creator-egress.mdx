@@ -3,7 +3,16 @@ title: 创建者侧出网
 description: 让 Hybridbox 沙箱的出站 HTTP/HTTPS 流量经由创建者本机上的 hbx daemon 出网。代理凭据永不到达计算节点，200ms 心跳与 650ms 租约保证 1 秒内 Fail-Closed 断流。
 ---
 
-**创建者侧出网让沙箱经由创建者本人的机器访问互联网，而不是经由计算节点。** 你在笔记本或工作站上运行 `hbx daemon`。沙箱的出站 HTTP/HTTPS 流量通过经过授权的加密隧道到达这个守护进程，由它直连或经你自己的本地代理转发。代理地址与凭据从不离开你的机器；守护进程一旦停止，沙箱会在 1 秒内失去出网能力，而不是回落到节点网络。
+**创建者侧出网让沙箱经由创建者本人的机器访问互联网，而不是经由计算节点。** 你在笔记本或工作站上运行 `hbx daemon`。沙箱的出站 HTTP/HTTPS 流量通过经过授权的加密隧道到达这个守护进程，由它直连或经你自己的本地代理转发。代理地址与凭据从不离开你的机器；守护进程一旦停止，沙箱会在 1 秒内失去出网能力，而不是回落到节点网络。目前它在 Apple Silicon Mac 节点上可用；在 Linux Firecracker 节点上不提供任何出网能力（见下文）。
+
+## 当前在哪些节点上可用
+
+| 节点 | 状态 | 网络策略需要什么 |
+| --- | --- | --- |
+| Apple Silicon Mac（`mac-vz`） | 可用 | `egress_mode: "creator"`、`egress_node_id`，并至少授予一种目标：`allow_public_internet: true`（80 与 443 端口上的公网主机）和/或 `l4_allowlist`（精确的公网 IP 与端口） |
+| Linux Firecracker（`linux-firecracker`） | 无可用出网 | 使用创建者出网时，控制面会以 `400 unsafe_egress` 拒绝 `allow_public_internet` 与 `l4_allowlist`，因为 Firecracker 会把它们变成绕过隧道的宿主 NAT 规则；两者都关闭时，`hbx daemon` 拒绝所有目标 |
+
+隧道只负责承载流量；守护进程放行哪些目标由沙箱的网络策略决定（[internal/egress/policy.go](https://github.com/SingularityX-Evolution/hybridbox/blob/main/internal/egress/policy.go)）。只设置模式与节点 ID，沙箱能进入隧道，但没有任何可访问的目标。
 
 ## 为什么需要它
 
@@ -69,13 +78,14 @@ hbx daemon --node creator-laptop \
   --upstream-file ~/.hybridbox/upstream.txt
 ```
 
-3. 创建沙箱时，在网络策略中把 `egress_mode` 设为 `"creator"`，把 `egress_node_id` 设为你的守护进程节点。沙箱内的进程以 `127.0.0.1:3128` 作为 HTTP 与 HTTPS 代理。
+3. 在 Mac 节点上创建沙箱，网络策略中把 `egress_mode` 设为 `"creator"`，把 `egress_node_id` 设为你的守护进程节点，并写明允许访问的目标：`allow_public_internet: true` 放行 80 与 443 端口上的公网主机，和/或用 `l4_allowlist` 列出精确的公网 IP 与端口。沙箱内的进程以 `127.0.0.1:3128` 作为 HTTP 与 HTTPS 代理。
 
 ## 控制面强制执行的规则
 
 - 计算节点与出网节点必须是不同节点，出网节点必须是同一项目中该沙箱所有者的个人节点，而不是项目共享节点。
 - `trusted_lab` 沙箱不能使用创建者出网。
-- 在 Linux Firecracker 节点上，使用创建者出网的沙箱不能同时请求 `allow_public_internet` 或 L4 白名单。这些设置会成为绕过隧道的宿主 NAT 规则，控制面会以 `400 unsafe_egress` 拒绝。Mac 节点没有可被绕过的宿主 NAT 路径。
+- 在 Linux Firecracker 节点上，使用创建者出网的沙箱不能同时请求 `allow_public_internet` 或 L4 白名单。这些设置会成为绕过隧道的宿主 NAT 规则，控制面会以 `400 unsafe_egress` 拒绝。由于守护进程此时没有可放行的目标，创建者出网目前在 Linux 节点上不提供任何出网能力。
+- 在 Mac 节点上，策略中的 `allow_public_internet` 与 `l4_allowlist` 由隧道另一端的 `hbx daemon` 执行；不存在宿主 NAT 路径，两者都未设置时所有目标都会被拒绝。
 - 创建沙箱或申请授权时，如果守护进程租约不在有效期内，控制面返回 `403 egress_denied`。
 
 ## 相关页面

@@ -47,6 +47,8 @@ hbx agent --config .hbx/node/node.json \
   --relay-json /absolute/path/relay-region.json
 ```
 
+`hbx node join` reaches the control plane with the client configuration on that machine (`--config`, `HBX_CONFIG` or `.hbx/client.json`). On a fresh machine without one, pass the control-plane origin and its pinned CA explicitly: `hbx node join --name linux-01 --state .hbx/node --url https://control.your-domain.internal --ca /private/path/control-ca.pem --token-stdin`.
+
 The node generates its own device key, exchanges a CSR for a device certificate and then talks to the control plane over mutual TLS. Enrollment alone does not make a node runnable: it also needs the guest helper, an approved environment list and a relay configuration. `hbx --json nodes` shows each node's capabilities, including runtime, architecture and network isolation.
 
 ## Place sandboxes on either kind of node
@@ -78,7 +80,7 @@ The environment file must be one the node has approved. Firecracker environments
 | Copy-on-write disks | Shared read-only root image, bounded writable layer, seed disk (optional XFS reflink) | APFS `clonefile(2)` copy of the system disk |
 | Warm pool | Optional, `hbx agent --warm-pool-config FILE` | Optional, `hbx agent --warm-pool-config FILE` |
 | Resize after stop | 1 vCPU or an even count up to 32; RAM from 512 MiB in 256 MiB steps | RAM from 512 MiB in 256 MiB steps, within the node's budget |
-| Creator-side egress | Yes, with public internet and L4 allowlists left off | Yes |
+| Creator-side egress | No usable outbound access: `allow_public_internet` and L4 allowlists are rejected (`400 unsafe_egress`), and without them the daemon allows no destination | Yes, with `allow_public_internet` and/or an `l4_allowlist` in the policy |
 | Type A snapshots | Create and restore | Create and restore, including restore of a Linux node's snapshot |
 
 ## Move work between Linux and Mac

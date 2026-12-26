@@ -34,7 +34,8 @@ A control plane that serves remote nodes needs matching DNS or IP names in its c
 | A configured external mount is unavailable | Probe the mount from the guest and check credentials and connectivity of the storage service |
 | Create timed out | Recover the operation with the original idempotency key and check the real sandbox before doing anything else |
 | Snapshot routes return `501` | Configure a snapshot store and `--snapshot-kek-path` on the control plane |
-| Creator egress refused with `400 unsafe_egress` | On Linux Firecracker, remove `allow_public_internet` and L4 allowlists from a creator-egress policy |
+| Creator egress refused with `400 unsafe_egress` | The sandbox is on a Linux Firecracker node, where creator egress cannot grant destinations; place it on a Mac node with `allow_public_internet` and/or an `l4_allowlist` |
+| Creator egress admitted but every request is refused | The policy grants no destination; on a Mac node add `allow_public_internet: true` and/or an `l4_allowlist` |
 
 ## Verifying the documentation
 

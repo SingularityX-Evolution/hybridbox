@@ -24,7 +24,7 @@ This release is being prepared on `main`; the tag has not been published yet. It
 
 - The documentation site no longer uses Next.js. A zero-dependency generator (`sites/docs/scripts/build.mjs`) writes static pages, and `node sites/landing/scripts/site.mjs` merges them with the landing page into one folder for static hosting. `npm run check:content` validates sources and the published output.
 - The documentation was rewritten against `main`: removed stale wording about internal storage and identity setups, added the snapshot routes (`GET /v1/snapshots` and related), tenancy, metering and egress routes, and an authoritative shipped-vs-roadmap page.
-- Landing page title, description and subtitle state the product category first; creator egress is described for both Linux and Mac nodes; documentation links stay on `hybridbox.singularity-x.ai`.
+- Landing page title, description and subtitle state the product category first; creator egress documents its Mac-node requirement and destination policy rules accurately; documentation links stay on `hybridbox.singularity-x.ai`.
 - New landing page. The gateway and the console bridge serve its files by exact name, with the right types for fonts and images. Tests compare both lists with `sites/landing/dist`.
 - The Web console has a new layout: an icon rail, a grouped sandbox list and the opened sandbox beside it with terminal, files, storage and activity. Computers use the same pattern: a compact list and the opened computer with its capacity, sandboxes, checks and technical details. All existing functions, permissions and safety checks remain.
 - The console and the sign-in page no longer use the landing page stylesheet. They share `prefs.js`, `theme.css` and `favicon.svg` from `sites/console`.

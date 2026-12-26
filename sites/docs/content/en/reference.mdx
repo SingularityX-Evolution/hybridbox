@@ -13,7 +13,7 @@ This page is the authoritative list of what Hybridbox does today and what is pla
 | One `hbx` CLI; full build on Linux and macOS, client build on Windows | `v0.1.0` | `cmd/hbx` | `hbx --help` on each platform |
 | Linux nodes: Firecracker v1.17.0 on KVM, `amd64` and `arm64` | `v0.1.0` | `internal/runtime/firecracker` | Hardware acceptance on a KVM host (`docs/hybridbox-verification.md`) |
 | Apple Silicon nodes: Lima 2.2.1 with Apple Virtualization | `v0.1.0` | `internal/runtime/macvz` | Acceptance scripts in `scripts/acceptance/mac-vz` |
-| Creator-side egress, `200ms` heartbeat, `650ms` lease, `<1s` fail-closed | `v0.1.0` | `internal/egress/daemon.go:58-59`, `internal/control/egress_hook.go` | `go test ./internal/egress ./internal/control` |
+| Creator-side egress on Apple Silicon Mac nodes, `200ms` heartbeat, `650ms` lease, `<1s` fail-closed (no usable outbound access on Linux Firecracker nodes) | `v0.1.0` | `internal/egress/daemon.go:58-59`, `internal/control/egress_hook.go` | `go test ./internal/egress ./internal/control` |
 | Type A encrypted `/workspace` snapshots, cross-architecture restore | `v0.1.0` | `internal/snapshot`, `internal/control/snapshot_manager.go` | `scripts/acceptance/m2_cross_platform_snapshot.py` |
 | Organizations, projects, RBAC, atomic quotas, `int64` usage ledger | `v0.1.0` | `internal/control/tenant_impl.go`, `quota_impl.go`, `metering_impl.go` | `go test ./internal/control`, PostgreSQL 17 CI job |
 | Copy-on-write disks and one-way warm pool | `v0.1.0` | `internal/warmpool`, runtime packages | `hbx node warm-pool status --node ID` |

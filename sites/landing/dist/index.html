@@ -34,7 +34,7 @@
 <section class="hero" id="top">
   <div class="hero-words">
     <h1 data-t="h1">Share one computer. Use a whole cluster.</h1>
-    <p data-t="lead">Today, Hybridbox pools the Linux and Apple Silicon Mac machines you and your team own into isolated Linux microVM sandboxes for coding agents—self-hosted with one <code>hbx</code> CLI and one control plane, or through the hosted Beta console. An open community compute pool is on the roadmap (M3). Every sandbox sees only the files you give it, with direct internet blocked by default.</p>
+    <p data-t="lead">Today, Hybridbox pools the Linux and Apple Silicon Mac machines you and your team own into isolated Linux microVM sandboxes for coding agents—self-hosted with one <code>hbx</code> CLI and one control plane, or through the hosted Beta console. An open community compute pool (limited to <code>S0</code> public or sanitized workloads) is on the roadmap (M3). Every sandbox sees only the files you give it, with direct internet blocked by default.</p>
     <div class="install">
       <div class="pick os needs-script" role="group" aria-label="Operating system" data-ta="osLabel"><button type="button" data-os="sh" aria-pressed="true">macOS, Linux</button><button type="button" data-os="ps" aria-pressed="false">Windows</button></div>
       <div class="command"><code tabindex="0" data-install>curl -fsSL https://<span>hybridbox.singularity-x.ai/install.sh | sh</span></code><button type="button" class="needs-script" data-copy><span data-t="copy">Copy</span></button></div>
@@ -166,8 +166,8 @@ $ hbx delete research --wait</span></code></pre>
   <div class="split">
     <div class="words">
       <h2 id="network-h" data-t="netH">Use your own network—not the node’s exit</h2>
-      <p data-t="netP">Direct internet access is blocked by default; a node may provide a controlled proxy. With creator egress, a sandbox on a Linux or Mac node tunnels outbound HTTP/HTTPS traffic through your own machine or its local proxy—upstream proxy credentials never leave your device, and a disconnect never falls back to the node. <a href="https://hybridbox.singularity-x.ai/en/docs/security/creator-egress/">How creator egress works</a></p>
-      <details class="info"><summary data-t="more">More</summary><p data-t="netMoreInfo">Create the sandbox with <code>egress_mode: "creator"</code> and your machine as <code>egress_node_id</code>. On Linux Firecracker nodes, leave <code>allow_public_internet</code> off so the node cannot bypass the tunnel. Upstream proxy addresses and credentials stay strictly on your device.</p></details>
+      <p data-t="netP">Direct internet access is blocked by default; a node may provide a controlled proxy. On Apple Silicon Mac nodes, creator egress tunnels a sandbox’s outbound HTTP/HTTPS traffic through your own machine or its local proxy—upstream proxy credentials never leave your device, and a disconnect never falls back to the node. <a href="https://hybridbox.singularity-x.ai/en/docs/security/creator-egress/">How creator egress works</a></p>
+      <details class="info"><summary data-t="more">More</summary><p data-t="netMoreInfo">Create the sandbox on a Mac node with <code>egress_mode: "creator"</code>, your machine as <code>egress_node_id</code>, and destination rules (<code>allow_public_internet: true</code> and/or an <code>l4_allowlist</code>); without them the daemon denies every destination. On Linux Firecracker nodes, those destination flags are rejected (<code>400 unsafe_egress</code>) to prevent host NAT bypass, so creator egress grants no outbound access on Linux today. Upstream proxy addresses and credentials stay strictly on your device.</p></details>
     </div>
     <div class="panel">
       <div class="do needs-script"><button type="button" class="key" data-act="stop" data-t="netStop">Stop hbx daemon</button></div>
@@ -362,7 +362,7 @@ NEGATIVE BALANCE     false</span></code></pre>
   </div>
   <div class="limit">
     <h3 data-t="secLimitH">What this does not protect you from</h3>
-    <p data-t="secLimitP">Whoever controls a node can read the memory and files of the sandboxes running on it. Use shared or community nodes for public or sanitized workloads, and keep confidential code and secrets on nodes you or your organization control. <a href="https://hybridbox.singularity-x.ai/en/docs/security/threat-model/">Read the threat model</a></p>
+    <p data-t="secLimitP">Whoever controls a node can read the memory and files of the sandboxes running on it. Shared nodes—and the future M3 community compute pool—are only for <code>S0</code> public or sanitized workloads; keep confidential code and secrets (<code>S1</code>/<code>S2</code>) on nodes you or your organization control. <a href="https://hybridbox.singularity-x.ai/en/docs/security/threat-model/">Read the threat model</a></p>
   </div>
 </section>
 

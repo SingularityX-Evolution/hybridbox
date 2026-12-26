@@ -10,5 +10,5 @@
 - [Creator-side egress](https://hybridbox.singularity-x.ai/en/docs/security/creator-egress/)
 - [Threat model](https://hybridbox.singularity-x.ai/en/docs/security/threat-model/)
 
-Shipped: Linux Firecracker v1.17.0 and Apple Silicon Lima 2.2.1 nodes, one hbx CLI, creator-side egress (<1s fail-closed), Type A /workspace snapshots, multi-tenant quotas, hosted Beta console.
+Shipped: Linux Firecracker v1.17.0 and Apple Silicon Lima 2.2.1 nodes, one hbx CLI, creator-side egress for Mac-node sandboxes (<1s fail-closed), Type A /workspace snapshots, multi-tenant quotas, hosted Beta console.
 Roadmap only (not available): M3 community compute pool (S0 workloads only), M4 GPU passthrough and memory snapshots. Measured performance: not yet published.

@@ -13,7 +13,7 @@ description: Hybridbox 每项能力的已上线或路线图状态、首次出现
 | 一个 `hbx` CLI；Linux 与 macOS 为完整版，Windows 为客户端版 | `v0.1.0` | `cmd/hbx` | 在各平台运行 `hbx --help` |
 | Linux 节点：KVM 上的 Firecracker v1.17.0，`amd64` 与 `arm64` | `v0.1.0` | `internal/runtime/firecracker` | 在 KVM 主机上做硬件验收（`docs/hybridbox-verification.md`） |
 | Apple Silicon 节点：Lima 2.2.1 + Apple Virtualization | `v0.1.0` | `internal/runtime/macvz` | `scripts/acceptance/mac-vz` 中的验收脚本 |
-| 创建者侧出网，`200ms` 心跳、`650ms` 租约、`<1s` Fail-Closed | `v0.1.0` | `internal/egress/daemon.go:58-59`、`internal/control/egress_hook.go` | `go test ./internal/egress ./internal/control` |
+| Apple Silicon Mac 节点上的创建者侧出网，`200ms` 心跳、`650ms` 租约、`<1s` Fail-Closed（Linux Firecracker 节点上无可用出网） | `v0.1.0` | `internal/egress/daemon.go:58-59`、`internal/control/egress_hook.go` | `go test ./internal/egress ./internal/control` |
 | Type A 加密 `/workspace` 快照，跨架构恢复 | `v0.1.0` | `internal/snapshot`、`internal/control/snapshot_manager.go` | `scripts/acceptance/m2_cross_platform_snapshot.py` |
 | 组织、项目、RBAC、原子配额、`int64` 用量账本 | `v0.1.0` | `internal/control/tenant_impl.go`、`quota_impl.go`、`metering_impl.go` | `go test ./internal/control` 与 PostgreSQL 17 CI 任务 |
 | 写时复制磁盘与单向预热池 | `v0.1.0` | `internal/warmpool` 与运行时包 | `hbx node warm-pool status --node ID` |
