@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestStdio(t *testing.T) {
@@ -48,5 +50,67 @@ func TestStdio(t *testing.T) {
 	}
 	if !strings.Contains(lines[0], `"id":9007199254740993`) || !strings.Contains(lines[0], `"capabilities":{"tools":{}}`) || !strings.Contains(lines[1], `"id":"abc"`) {
 		t.Fatal(out.String())
+	}
+}
+
+func TestServeCancelDuringRead(t *testing.T) {
+	r, w := io.Pipe()
+	defer r.Close()
+	defer w.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- (Server{}).Serve(ctx, r, io.Discard) }()
+	// A partial line synchronizes with Scan without closing either end.
+	if _, err := io.WriteString(w, "{"); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Serve returned %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Serve still waiting for stdin after cancellation")
+	}
+}
+
+func TestServeReadError(t *testing.T) {
+	r, w := io.Pipe()
+	defer r.Close()
+	want := errors.New("read failed")
+	if err := w.CloseWithError(want); err != nil {
+		t.Fatal(err)
+	}
+	if err := (Server{}).Serve(context.Background(), r, io.Discard); !errors.Is(err, want) {
+		t.Fatalf("Serve returned %v", err)
+	}
+}
+
+func TestEmptyToolsAndNullArguments(t *testing.T) {
+	var s Server
+	ctx := context.Background()
+	list := s.handle(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	raw, err := json.Marshal(list.Result)
+	if err != nil || string(raw) != `{"tools":[]}` {
+		t.Fatalf("empty list: %s, %v", raw, err)
+	}
+	calls := 0
+	s.Tools = []Tool{{Name: "noop", Call: func(_ context.Context, args json.RawMessage) (any, error) {
+		calls++
+		if string(args) != "{}" {
+			t.Fatalf("arguments = %q", args)
+		}
+		return true, nil
+	}}}
+	for _, params := range []string{`{"name":"noop"}`, `{"name":"noop","arguments":null}`, `{"name":"noop","arguments":{}}`} {
+		reply := s.handle(ctx, []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":`+params+`}`))
+		if reply.Error != nil {
+			t.Fatal(reply.Error)
+		}
+	}
+	if calls != 3 {
+		t.Fatalf("got %d calls", calls)
 	}
 }

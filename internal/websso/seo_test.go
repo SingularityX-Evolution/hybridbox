@@ -21,11 +21,13 @@ func TestAppSiteIsolation(t *testing.T) {
 		t.Cleanup(s.Close)
 		f.s = s
 		for _, method := range []string{"GET", "HEAD"} {
-			w := f.request(method, "/?code=private", nil, nil)
-			if w.Code != 301 || w.Header().Get("Location") != target {
-				t.Fatalf("redirect: %d %v", w.Code, w.Header())
+			for _, path := range []string{"/?code=private", "/index.html", "/index.html?code=private"} {
+				w := f.request(method, path, nil, nil)
+				if w.Code != 301 || w.Header().Get("Location") != target {
+					t.Fatalf("%s %s redirect: %d %v", method, path, w.Code, w.Header())
+				}
 			}
-			w = f.request(method, "/robots.txt", nil, nil)
+			w := f.request(method, "/robots.txt", nil, nil)
 			if w.Code != 200 || w.Header().Get("Content-Type") != "text/plain; charset=utf-8" || (method == "GET" && w.Body.String() != "User-agent: *\nDisallow: /\n") || (method == "HEAD" && w.Body.Len() != 0) {
 				t.Fatalf("robots: %v %q", w, w.Body.String())
 			}

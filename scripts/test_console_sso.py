@@ -82,7 +82,7 @@ class SSOTests(unittest.TestCase):
                 app = console_sso.SSOConsole(self.path, self.path / 'sso.json')
             self.addCleanup(app.shutdown)
             self.assertEqual(app.public_site_url, expected)
-        for site in ('https://app.example.test/', 'http://site.test', 'https://user@site.test'):
+        for site in (False, 0, [], {}, None, 'https://app.example.test/', 'http://site.test', 'https://user@site.test'):
             save(self.path / 'sso.json', dict(cfg, public_site_url=site))
             with self.assertRaisesRegex(ValueError, 'public_site_url'):
                 console_sso.SSOConsole(self.path, self.path / 'sso.json')

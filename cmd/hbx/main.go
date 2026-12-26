@@ -82,13 +82,17 @@ func run(ctx context.Context, args []string, in io.Reader, out, errout io.Writer
 		return e
 	}
 	a.implicitConfig = os.Getenv("HBX_CONFIG") == ""
+	var hasMCPFlags bool
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "config" {
+		switch f.Name {
+		case "config":
 			a.implicitConfig = false
+		case "url", "ca", "project":
+			hasMCPFlags = true
 		}
 	})
 	args = fs.Args()
-	if mcpFlags != (mcpOptions{}) && (len(args) == 0 || args[0] != "mcp") {
+	if hasMCPFlags && (len(args) == 0 || args[0] != "mcp") {
 		return errors.New("global --url, --ca and --project apply only to mcp")
 	}
 	if *showVersion {

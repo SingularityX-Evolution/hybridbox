@@ -44,26 +44,57 @@ type rpcError struct {
 }
 
 // Serve processes calls in order. Only JSON-RPC responses go to out.
+// The caller owns in and should close it after cancellation to release
+// a reader still blocked in Read.
 func (s Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
-	scanner := bufio.NewScanner(in)
-	scanner.Buffer(make([]byte, 4096), 4<<20)
+	type input struct {
+		line []byte
+		err  error
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	lines := make(chan input)
+	go func() {
+		defer close(lines)
+		scanner := bufio.NewScanner(in)
+		scanner.Buffer(make([]byte, 4096), 4<<20)
+		for ctx.Err() == nil && scanner.Scan() {
+			line := bytes.TrimSpace(scanner.Bytes())
+			if len(line) == 0 {
+				continue
+			}
+			select {
+			case lines <- input{line: bytes.Clone(line)}:
+			case <-ctx.Done():
+				return
+			}
+		}
+		if err := scanner.Err(); err != nil {
+			select {
+			case lines <- input{err: err}:
+			case <-ctx.Done():
+			}
+		}
+	}()
 	enc := json.NewEncoder(out)
-	for scanner.Scan() {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		reply := s.handle(ctx, line)
-		if reply != nil {
-			if err := enc.Encode(reply); err != nil {
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case msg, ok := <-lines:
+			if err := ctx.Err(); err != nil {
 				return err
+			}
+			if !ok || msg.err != nil {
+				return msg.err
+			}
+			if reply := s.handle(ctx, msg.line); reply != nil {
+				if err := enc.Encode(reply); err != nil {
+					return err
+				}
 			}
 		}
 	}
-	return scanner.Err()
 }
 
 func (s Server) handle(ctx context.Context, line []byte) *response {
@@ -111,7 +142,11 @@ func (s Server) handle(ctx context.Context, line []byte) *response {
 	case "ping":
 		reply.Result = struct{}{}
 	case "tools/list":
-		reply.Result = map[string]any{"tools": s.Tools}
+		tools := s.Tools
+		if tools == nil {
+			tools = []Tool{}
+		}
+		reply.Result = map[string]any{"tools": tools}
 	case "tools/call":
 		var p struct {
 			Name      string          `json:"name"`
@@ -120,7 +155,7 @@ func (s Server) handle(ctx context.Context, line []byte) *response {
 		if json.Unmarshal(req.Params, &p) != nil || p.Name == "" {
 			return fail(-32602, "Expected tool name and arguments")
 		}
-		if p.Arguments == nil {
+		if len(p.Arguments) == 0 || bytes.Equal(p.Arguments, []byte("null")) {
 			p.Arguments = json.RawMessage("{}")
 		}
 		if p.Arguments[0] != '{' {

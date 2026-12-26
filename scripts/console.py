@@ -950,7 +950,7 @@ class Handler(BaseHTTPRequestHandler):
             parsed = urlsplit(self.path)
             path = parsed.path
             if not post and getattr(sso, 'public_site_url', None):
-                if path == '/':
+                if path in ('/', '/index.html'):
                     return self.respond(301, b'', 'text/plain; charset=utf-8', location=sso.public_site_url)
                 if path == '/robots.txt':
                     return self.respond(200, b'User-agent: *\nDisallow: /\n', 'text/plain; charset=utf-8')

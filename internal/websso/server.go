@@ -667,7 +667,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	// Keep single-origin installations serving the landing page locally.
 	if strings.HasPrefix(strings.ToLower(s.origin.Hostname()), "app.") {
 		switch r.URL.Path {
-		case "/":
+		case "/", "/index.html":
 			http.Redirect(w, r, s.cfg.PublicSiteURL, http.StatusMovedPermanently)
 			return
 		case "/robots.txt":

@@ -6,7 +6,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -147,5 +149,81 @@ func TestMCPExecText(t *testing.T) {
 	b, _ := json.Marshal(out)
 	if err != nil || string(b) != `{"exit_code":7,"stderr":"err","stdout":"ok\n"}` {
 		t.Fatalf("%s %v", b, err)
+	}
+}
+
+func TestMCPImplicitConfigOnlyUsesHome(t *testing.T) {
+	home, cwd := t.TempDir(), t.TempDir()
+	t.Chdir(cwd)
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HBX_CONFIG", "")
+	cfgPath := remoteCLIConfig(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("contacted the checkout's control URL")
+		fmt.Fprint(w, "[]")
+	})
+	cfg, err := client.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func() string {
+		var out, stderr strings.Builder
+		err := run(context.Background(), []string{"mcp"}, strings.NewReader(mcpCall("list_sandboxes", "{}")), &out, &stderr)
+		if err != nil || stderr.Len() != 0 {
+			t.Fatalf("run: %v, stderr %s", err, stderr.String())
+		}
+		return out.String()
+	}
+	for _, dir := range []string{".sbx", ".hbx"} {
+		if err := client.Save(filepath.Join(cwd, dir, "client.json"), cfg); err != nil {
+			t.Fatal(err)
+		}
+		if out := call(); !strings.Contains(out, "cannot load private client configuration") {
+			t.Fatalf("unexpected output with %s in cwd: %s", dir, out)
+		}
+	}
+	// Legacy home logins still work. A current login takes precedence.
+	for _, dir := range []string{".sbx", ".hbx"} {
+		path := remoteCLIConfig(t, func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, `[{"id":"sbx-one","name":"home%s"}]`, dir)
+		})
+		user, err := client.Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := client.Save(filepath.Join(home, dir, "client.json"), user); err != nil {
+			t.Fatal(err)
+		}
+		if out := call(); !strings.Contains(out, "home"+dir) {
+			t.Fatalf("expected home %s: %s", dir, out)
+		}
+	}
+}
+
+func TestMCPRejectsMissingOrRelativeHome(t *testing.T) {
+	t.Setenv("HBX_CONFIG", "")
+	for _, home := range []string{"", "."} {
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		err := run(context.Background(), []string{"mcp"}, strings.NewReader(""), io.Discard, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "home directory") {
+			t.Fatalf("home %q: %v", home, err)
+		}
+		if _, _, err := callRemoteCLI("explicit", []string{"mcp"}, ""); err != nil {
+			t.Fatalf("explicit config: %v", err)
+		}
+	}
+}
+
+func TestMCPFlagScopeAndProject(t *testing.T) {
+	for _, flag := range []string{"--url=", "--ca=", "--project=", "--project=valid"} {
+		if _, _, err := callRemoteCLI("unused", []string{flag, "version"}, ""); err == nil || !strings.Contains(err.Error(), "only to mcp") {
+			t.Fatalf("global %s: %v", flag, err)
+		}
+	}
+	for _, args := range [][]string{{"--project", "../other", "mcp"}, {"mcp", "--project", "invalid project"}} {
+		if out, _, err := callRemoteCLI("unused", args, ""); err == nil || !strings.Contains(err.Error(), "invalid --project") || out != "" {
+			t.Fatalf("%v: %v, %s", args, err, out)
+		}
 	}
 }

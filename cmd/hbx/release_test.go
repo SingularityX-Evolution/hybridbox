@@ -53,3 +53,54 @@ func TestReleaseClassification(t *testing.T) {
 		}
 	}
 }
+
+// Exercise the workflow's remote flag check with an exact release ID. No
+// GitHub credentials or live releases are needed for these cases.
+func TestReleaseLatestVerification(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("requires python3")
+	}
+	data, err := os.ReadFile("../../.github/workflows/release.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, after, ok := strings.Cut(string(data), "release = json.loads(proc.stdout)\n")
+	check, _, end := strings.Cut(after, "remote_assets = {")
+	if !ok || !end {
+		t.Fatal("remote release classification check missing")
+	}
+	const fixture = `
+import json, subprocess, sys, textwrap
+from unittest.mock import patch
+check = textwrap.dedent(sys.stdin.read())
+for tag, pre, latest, valid in [
+    ("v1.0.0", False, True, True),
+    ("v1.0.0-rc.1", True, False, True),
+    ("v1.0.0-rc.1", True, True, False),
+    ("v1.0.0-rc.1", True, None, False),
+    ("v1.0.0-rc.1", False, False, False),
+]:
+    release = {"id": "release-id", "isPrerelease": pre}
+    result = json.dumps({"data": {"node": {"isLatest": latest}}})
+    with patch.object(subprocess, "check_output", return_value=result) as gh:
+        try:
+            exec(check)
+        except SystemExit:
+            assert not valid, tag
+        else:
+            assert valid, (tag, latest)
+        if pre:
+            gh.assert_called_once()
+            args = gh.call_args[0][0]
+            assert args[:3] == ["gh", "api", "graphql"] and "id=release-id" in args
+            assert any("isLatest" in arg for arg in args)
+        else:
+            gh.assert_not_called()
+`
+	cmd := exec.Command(python, "-I", "-c", fixture)
+	cmd.Stdin = strings.NewReader(check)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("remote classification: %v\n%s", err, out)
+	}
+}
