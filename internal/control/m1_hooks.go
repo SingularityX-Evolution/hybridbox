@@ -54,6 +54,9 @@ var (
 )
 
 func (cfg *Config) configureM1() error {
+	if err := cfg.ValidateAdmissionLimits(); err != nil {
+		return err
+	}
 	if cfg.MaxOrgsPerUser < 0 {
 		return errors.New("max-orgs-per-user must be non-negative")
 	}

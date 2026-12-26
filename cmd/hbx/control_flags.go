@@ -21,6 +21,15 @@ func applyM1ControlFlags(fs *flag.FlagSet) func(*control.Config) error {
 	maxOrgs := fs.Int("max-orgs-per-user", 0, "maximum active teams per user (0 disables self-service creation)")
 	mode := fs.String("registration-mode", string(protocol.RegistrationClosed), "closed, oidc-domain or open")
 	domains := fs.String("registration-domains", "", "comma-separated OIDC domains")
+	registrationRPS := fs.Float64("registration-rps", 0, "global registrations and team creations per second (0 unlimited)")
+	registrationBurst := fs.Int("registration-burst", 0, "registration burst (defaults to 1 when rate enabled)")
+	subjectRPS := fs.Float64("registration-subject-rps", 0, "registrations and team creations per OIDC subject per second (0 unlimited)")
+	subjectBurst := fs.Int("registration-subject-burst", 0, "per-subject registration burst (defaults to 1 when rate enabled)")
+	maxOpen := fs.Int("max-open-registrations", 0, "personal organization ceiling for open registration, including disabled accounts (0 unlimited)")
+	maxCreates := fs.Int("max-inflight-sandbox-creates", 0, "concurrent sandbox create requests (0 unlimited)")
+	maxUserCreates := fs.Int("max-inflight-sandbox-creates-per-user", 0, "concurrent sandbox create requests per OIDC subject (0 unlimited)")
+	createRPS := fs.Float64("sandbox-create-rps", 0, "global sandbox create requests per second (0 unlimited)")
+	createBurst := fs.Int("sandbox-create-burst", 0, "sandbox create burst (defaults to 1 when rate enabled)")
 	var q protocol.QuotaSpec
 	fs.IntVar(&q.MaxActiveSandboxes, "default-max-sandboxes", 0, "default active sandbox limit")
 	fs.IntVar(&q.MaxActiveVCPU, "default-max-vcpu", 0, "default active vCPU limit")
@@ -30,6 +39,14 @@ func applyM1ControlFlags(fs *flag.FlagSet) func(*control.Config) error {
 	return func(cfg *control.Config) error {
 		if *maxOrgs < 0 {
 			return errors.New("max-orgs-per-user must be non-negative")
+		}
+		cfg.RegistrationRPS, cfg.RegistrationBurst = *registrationRPS, *registrationBurst
+		cfg.RegistrationSubjectRPS, cfg.RegistrationSubjectBurst = *subjectRPS, *subjectBurst
+		cfg.MaxOpenRegistrations = *maxOpen
+		cfg.MaxInflightSandboxCreates, cfg.MaxInflightSandboxCreatesPerUser = *maxCreates, *maxUserCreates
+		cfg.SandboxCreateRPS, cfg.SandboxCreateBurst = *createRPS, *createBurst
+		if err := cfg.ValidateAdmissionLimits(); err != nil {
+			return err
 		}
 		cfg.MaxOrgsPerUser = *maxOrgs
 		cfg.ExtraClientIDs = extraClientIDs

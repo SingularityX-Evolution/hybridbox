@@ -219,6 +219,18 @@ func (d *tenantDirectory) register(a actor, requested string) (protocol.ProjectM
 		if requested != "" {
 			return tenantDenied()
 		}
+		// Server.mu and the store's exclusive writer lock serialize this
+		// transaction with every other registration. Disabled personal
+		// organizations still count, so closing one cannot recycle a slot.
+		if limit := d.s.cfg.MaxOpenRegistrations; limit > 0 && d.s.cfg.RegistrationMode == protocol.RegistrationOpen {
+			var count int
+			if err := tx.QueryRow("SELECT COUNT(*) FROM organizations WHERE personal=1").Scan(&count); err != nil {
+				return databaseUnavailable()
+			}
+			if count >= limit {
+				return &apiError{status: 429, code: "registration_capacity_reached", msg: "open registration is full, please try again later or request a team invitation", retryAfter: 60}
+			}
+		}
 		org, id := protocol.NewID("org"), protocol.NewID("project")
 		now := d.s.now().UTC().Truncate(time.Millisecond)
 		m = protocol.ProjectMember{Subject: a.subject, Role: "owner", AddedBy: a.subject, AddedAt: now, OrgID: org, ProjectID: id}
@@ -269,6 +281,13 @@ func (d *tenantDirectory) AuthorizeActor(q querier, r *http.Request, a *actor, r
 	}
 	if q != d.s.store.db {
 		return tenantDenied()
+	}
+	// GET identity can also provision a personal project. Charge only
+	// this fallback, never a returning member or an already charged POST.
+	if !explicit && d.canRegister(*a) {
+		if err := d.s.admitRegistration(a.subject); err != nil {
+			return err
+		}
 	}
 	m, err := d.register(*a, requested)
 	if err != nil {
