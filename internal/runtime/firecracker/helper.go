@@ -196,12 +196,13 @@ func (h Helper) Handle(ctx context.Context, q Request) Response {
 		r.Error = e.Error()
 		return r
 	}
-	unlock, e := runtimeutil.Lock(h.Config.StateDir)
-	if e != nil {
-		r.Error = e.Error()
-		return r
-	}
-	defer unlock()
+	return h.dispatch(ctx, q)
+}
+
+// dispatch runs only after fixed host policy and request preflight.
+func (h Helper) dispatch(ctx context.Context, q Request) Response {
+	var r Response
+	var e error
 	if q.Action == "cow" {
 		r.CoW, e = h.resolveCoW(q.CoW)
 		if e == nil && r.CoW != protocol.CoWModeCopy {
@@ -245,6 +246,16 @@ func (h Helper) Handle(ctx context.Context, q Request) Response {
 		r.Error = "validated guest helper SHA256 is required"
 		return r
 	}
+	ids := []string{id}
+	if q.Action == "claim-blank" {
+		ids = append(ids, q.Sandbox.ID)
+	}
+	unlock, e := h.lockSandboxes(ctx, ids...)
+	if e != nil {
+		r.Error = e.Error()
+		return r
+	}
+	defer unlock()
 	var rec fcRecord
 	if q.Action == "create" || q.Action == "start" || q.Action == "endpoint" {
 		if err := h.checkLocalStop(id, q.Action != "endpoint"); err != nil {
@@ -358,7 +369,12 @@ func (h *Helper) resizeStopped(ctx context.Context, rec fcRecord, q Request) (pr
 		err = h.validateNetwork(sized.NetworkPolicy)
 	}
 	if err == nil {
-		err = h.admit(sized)
+		var unlock func()
+		unlock, err = runtimeutil.Lock(h.Config.StateDir)
+		if err == nil {
+			defer unlock()
+			err = h.admit(sized)
+		}
 	}
 	if err != nil {
 		return state, fmt.Errorf("%w: %v", protocol.ErrResizeRejected, err)
@@ -455,7 +471,19 @@ func (h *Helper) create(ctx context.Context, s protocol.Sandbox) (fcRecord, erro
 	if e := h.approvedImage(s.Environment.Kernel, s.Environment.KernelSHA256); e != nil {
 		return r, e
 	}
-	entries, _ := os.ReadDir(filepath.Join(h.Config.StateDir, "instances"))
+	// Allocate the subnet, workspace and record atomically, after hashing.
+	if e := os.MkdirAll(h.Config.StateDir, 0700); e != nil {
+		return r, e
+	}
+	unlock, err := runtimeutil.Lock(h.Config.StateDir)
+	if err != nil {
+		return r, err
+	}
+	defer unlock()
+	entries, err := os.ReadDir(filepath.Join(h.Config.StateDir, "instances"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return r, err
+	}
 	count := 0
 	for _, x := range entries {
 		o, e := h.read(x.Name())
@@ -481,12 +509,22 @@ func (h *Helper) create(ctx context.Context, s protocol.Sandbox) (fcRecord, erro
 		return r, e
 	}
 	r = fcRecord{CoW: h.mode, Blank: h.blank, Sandbox: s, Name: runtimeutil.ShortID("s", s.ID)}
-	if e := os.MkdirAll(h.dir(s.ID), 0700); e != nil {
-		return r, e
-	}
 	_, guest, _ := networkNames(r.Name)
 	r.Endpoint = protocol.GuestEndpoint{Address: net.JoinHostPort(guest, "2222"), User: "sbx", PrivateKeyPath: filepath.Join(h.dir(s.ID), "user_key"), KnownHostsPath: filepath.Join(h.dir(s.ID), "known_hosts")}
-	return r, h.save(r)
+	// A failed record write must not leave an empty directory that breaks
+	// every subsequent capacity scan.
+	if err = os.MkdirAll(filepath.Dir(h.dir(s.ID)), 0700); err != nil {
+		return r, err
+	}
+	stage, err := os.MkdirTemp(h.Config.StateDir, ".create-")
+	if err != nil {
+		return r, err
+	}
+	defer os.RemoveAll(stage)
+	if err = runtimeutil.AtomicJSON(filepath.Join(stage, "record.json"), r); err != nil {
+		return r, err
+	}
+	return r, os.Rename(stage, h.dir(s.ID))
 }
 func (h *Helper) ensureKeys(ctx context.Context, r fcRecord) error {
 	if r.Origin != "" {
@@ -793,7 +831,7 @@ func (h *Helper) start(ctx context.Context, r fcRecord) (state protocol.RuntimeS
 	bootstrap := r
 	bootstrap.HelperSHA256 = ""
 	// Once an existing VMM is being validated or a new launch is being
-	// prepared, every failed return must contain it before releasing .lock.
+	// prepared, every failed return must contain it before releasing the sandbox lock.
 	state, e := h.vmmState(ctx, bootstrap)
 	cleanup := e == nil && (state.State == "running" || state.State == "notstarted")
 	defer func() {
@@ -826,9 +864,6 @@ func (h *Helper) start(ctx context.Context, r fcRecord) (state protocol.RuntimeS
 	if e = h.validateNetwork(r.Sandbox.NetworkPolicy); e != nil {
 		return state, e
 	}
-	if e = h.admit(r.Sandbox); e != nil {
-		return state, e
-	}
 	if e = h.ensureKeys(ctx, r); e != nil {
 		return state, e
 	}
@@ -848,9 +883,15 @@ func (h *Helper) start(ctx context.Context, r fcRecord) (state protocol.RuntimeS
 			return state, err
 		}
 	}
-	if e = h.prepareDisks(ctx, r); e != nil {
+	reservation, e := h.allocateDisks(ctx, r)
+	if e != nil {
 		return state, e
 	}
+	defer func() {
+		if reservation != nil {
+			reservation.Close()
+		}
+	}()
 	if e = h.setupNetwork(ctx, r); e != nil {
 		return state, e
 	}
@@ -909,6 +950,9 @@ func (h *Helper) start(ctx context.Context, r fcRecord) (state protocol.RuntimeS
 	if e = h.verifyCgroup(r); e != nil {
 		return state, e
 	}
+	// From this point capacity can verify the live VMM in its cgroup.
+	reservation.Close()
+	reservation = nil
 	for _, c := range h.bootCalls(r) {
 		if e = API(ctx, socket, "PUT", c.path, c.body, nil); e != nil {
 			return state, e
@@ -1013,7 +1057,9 @@ func (h *Helper) inspect(ctx context.Context, r fcRecord) (protocol.RuntimeState
 	if r.HelperSHA256 != "" {
 		command += "; " + runtimeutil.HelperDigestCommand
 	}
-	b, e := h.ssh(ctx, r, command)
+	probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	b, e := h.ssh(probe, r, command)
 	if e != nil {
 		s.Reason = "guest identity/workspace/helper not ready"
 		return s, nil
@@ -1190,53 +1236,90 @@ func processHasID(cmd []byte, id string) bool {
 	}
 	return false
 }
+
+// x86 Firecracker exits on i8042 reset (reboot=k), not ACPI S5.
+// ARM guests use PSCI SYSTEM_OFF. Both paths run the systemd shutdown units.
+func shutdownCommand(arch string) string {
+	if arch == "amd64" {
+		return "sync && sudo systemctl reboot --no-block"
+	}
+	return "sync && sudo systemctl poweroff --no-block"
+}
+
 func (h *Helper) stop(ctx context.Context, r fcRecord, force bool) (protocol.RuntimeState, error) {
-	ctx, cancel := h.watchPanic(ctx, r.Sandbox.ID)
-	defer cancel()
 	if r.Deleted {
 		return protocol.RuntimeState{ID: r.Sandbox.ID, State: "deleted"}, nil
 	}
 	if force {
-		outcome, err := h.panicStop(ctx, r, false)
-		if err != nil {
-			return protocol.RuntimeState{ID: r.Sandbox.ID, State: "unknown"}, err
+		return h.forceStop(ctx, r)
+	}
+	return h.gracefulStop(ctx, r, 45*time.Second)
+}
+
+func (h *Helper) forceStop(ctx context.Context, r fcRecord) (protocol.RuntimeState, error) {
+	outcome, err := h.panicStop(ctx, r, false)
+	if err != nil {
+		return protocol.RuntimeState{ID: r.Sandbox.ID, State: "unknown"}, err
+	}
+	return protocol.RuntimeState{ID: r.Sandbox.ID, State: "stopped", Unclean: r.Unclean || outcome == "isolated"}, nil
+}
+
+func (h *Helper) gracefulStop(parent context.Context, r fcRecord, grace time.Duration) (protocol.RuntimeState, error) {
+	ctx, cancel := h.watchPanic(parent, r.Sandbox.ID)
+	defer cancel()
+	state := protocol.RuntimeState{ID: r.Sandbox.ID, State: "unknown", Unclean: r.Unclean}
+	_, err := h.process(r)
+	if errors.Is(err, os.ErrNotExist) {
+		// Never declare a responding API stopped if ownership is uncertain.
+		if current, checkErr := h.vmmState(ctx, r); checkErr != nil || current.State != "stopped" {
+			return state, errors.Join(errors.New("cannot confirm stopped VMM"), checkErr)
 		}
-		return protocol.RuntimeState{ID: r.Sandbox.ID, State: "stopped", Unclean: r.Unclean || outcome == "isolated"}, nil
-	}
-	s, e := h.vmmState(ctx, r)
-	if e == nil && s.State == "stopped" {
-		return s, h.retireGroup(r)
-	}
-	if e = h.checkLocalStop(r.Sandbox.ID, false); e != nil {
-		return s, e
-	}
-	if _, e = h.ssh(ctx, r, "sudo systemctl poweroff --no-block"); e != nil {
-		return s, e
-	}
-	deadline := time.Now().Add(45 * time.Second)
-	for {
-		if e = h.checkLocalStop(r.Sandbox.ID, false); e != nil {
-			return s, e
+	} else if err != nil {
+		return state, err
+	} else {
+		if err = h.checkLocalStop(r.Sandbox.ID, false); err != nil {
+			return state, err
 		}
-		if _, e = h.process(r); e != nil {
-			if errors.Is(e, os.ErrNotExist) {
+		deadline, done := context.WithTimeout(ctx, grace)
+		defer done()
+		// SSH may close while systemd stops sshd. Only process exit confirms
+		// shutdown. A wedged guest cannot extend the grace window via SSH.
+		_, sshErr := h.ssh(deadline, r, shutdownCommand(r.Sandbox.Environment.Arch))
+		for {
+			if err = ctx.Err(); err != nil {
+				return state, err
+			}
+			if err = h.checkLocalStop(r.Sandbox.ID, false); err != nil {
+				return state, err
+			}
+			_, err = h.process(r)
+			if errors.Is(err, os.ErrNotExist) {
 				break
 			}
-			return s, e
+			if err != nil {
+				return state, err
+			}
+			if deadline.Err() != nil {
+				forced, forceErr := h.forceStop(ctx, r)
+				if forceErr != nil {
+					return forced, errors.Join(errors.New("graceful shutdown timed out"), sshErr, forceErr)
+				}
+				return forced, nil
+			}
+			select {
+			case <-deadline.Done():
+			case <-time.After(100 * time.Millisecond):
+			}
 		}
-		if time.Now().After(deadline) {
-			return s, errors.New("graceful shutdown timed out; use explicit force if desired")
-		}
-		select {
-		case <-ctx.Done():
-			return s, ctx.Err()
-		case <-time.After(100 * time.Millisecond):
-		}
+		r.Unclean = false
+		state.Unclean = false
 	}
-	r.Unclean = false
-	err := errors.Join(h.retireGroup(r), h.save(r))
-	return protocol.RuntimeState{ID: r.Sandbox.ID, State: "stopped"}, err
+	state.State = "stopped"
+	cleanup, finish := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer finish()
+	return state, errors.Join(h.teardownNetwork(cleanup, r), h.removeVsock(r), h.retireGroup(cleanup, r), h.save(r))
 }
+
 func (h *Helper) delete(ctx context.Context, r fcRecord) error {
 	if r.Deleted {
 		return nil
@@ -1246,7 +1329,7 @@ func (h *Helper) delete(ctx context.Context, r fcRecord) error {
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return e
 	}
-	if err := errors.Join(h.teardownNetwork(ctx, r), h.removeVsock(r), h.retireGroup(r)); err != nil {
+	if err := errors.Join(h.teardownNetwork(ctx, r), h.removeVsock(r), h.retireGroup(ctx, r)); err != nil {
 		return err
 	}
 	if e := os.RemoveAll(filepath.Dir(h.root(r))); e != nil {

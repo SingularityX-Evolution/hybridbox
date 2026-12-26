@@ -44,7 +44,7 @@ function load(overrides = {}) {
   const source = fs.readFileSync(__dirname + '/app.js', 'utf8').replace(/\nboot\(\);\s*$/, '\n');
   vm.runInContext(fs.readFileSync(__dirname + '/i18n.js', 'utf8'), context);
   vm.runInContext(fs.readFileSync(__dirname + '/work.js', 'utf8'), context);
-  vm.runInContext(source + '\nglobalThis.testing={openCreate,openNodePair,retryNodePair,nodePair,nodePairCommand,activeNodePairCommand,parseSupportedTargets,selectNodePlatform,sessionPlatformLabel,nodeDisplayState,nodeOnline,nodeRuntimeReady,nodeAccessReady,usableNode,setNodePairSession,renderNodePair,renderNodePending,approveNodePair,cancelNodePair,closeNodePair,pollNodePair,app,sendInput,connectTerminal,disposeTerminal,stopTerminal,encodeBytes,decodeBytes,bytes,canWrite,isOwner,canManageLimits,quotaLabel,renderMetrics,renderAdminControls,openLimits,saveLimits,showSSO,safeAvatarURL,formatIdentityName,discoverLogin,clearPrivateState,renderSandboxes,filteredSandboxes,routeFromSearch,applyInitialRoute,loginLocation,redirectToLogin,refresh,clampSidecarWidth,sidecarWidthMax,applySidecarWidth,syncSplitLayout,setSidecarWidth,setSidecarCollapsed,toggleSidecarCollapsed,resizeSidecarByKey,initSidecarLayout,fitTerminal,closeFilePreview,filteredFileEntries,parentDirectory,renderFiles,renderDetail,browse,changeTab,node:document.getElementById,setAPI:fn=>{api=fn;}};', context);
+  vm.runInContext(source + '\nglobalThis.testing={nodeCreation,computerParts,renderComputer,openCreate,openNodePair,retryNodePair,nodePair,nodePairCommand,activeNodePairCommand,parseSupportedTargets,selectNodePlatform,sessionPlatformLabel,nodeDisplayState,nodeOnline,nodeRuntimeReady,nodeAccessReady,usableNode,setNodePairSession,renderNodePair,renderNodePending,approveNodePair,cancelNodePair,closeNodePair,pollNodePair,app,sendInput,connectTerminal,disposeTerminal,stopTerminal,encodeBytes,decodeBytes,bytes,canWrite,isOwner,canManageLimits,quotaLabel,renderMetrics,renderAdminControls,openLimits,saveLimits,showSSO,safeAvatarURL,formatIdentityName,discoverLogin,clearPrivateState,renderSandboxes,filteredSandboxes,routeFromSearch,applyInitialRoute,loginLocation,redirectToLogin,refresh,clampSidecarWidth,sidecarWidthMax,applySidecarWidth,syncSplitLayout,setSidecarWidth,setSidecarCollapsed,toggleSidecarCollapsed,resizeSidecarByKey,initSidecarLayout,fitTerminal,closeFilePreview,filteredFileEntries,parentDirectory,renderFiles,renderDetail,browse,changeTab,node:document.getElementById,setAPI:fn=>{api=fn;}};', context);
   vm.runInContext('Object.assign(testing, {renderNodes:(...args)=>renderNodes(...args),renderOperations:(...args)=>renderOperations(...args),checkMounts:(...args)=>checkMounts(...args),openShares:(...args)=>openShares(...args),closeShares:(...args)=>closeShares(...args),saveShare:(...args)=>saveShare(...args),revokeShare:(...args)=>revokeShare(...args),canAccess:(...args)=>canAccess(...args),lifecycle:(...args)=>lifecycle(...args),applySession:(...args)=>applySession(...args),switchWorkspace:(...args)=>switchWorkspace(...args),setWorkspaceMenuOpen:(...args)=>setWorkspaceMenuOpen(...args),openTeamDialog:(...args)=>openTeamDialog(...args),submitTeamCreate:(...args)=>submitTeamCreate(...args),slugifyWorkspaceName:(...args)=>slugifyWorkspaceName(...args),validWorkspaceSlug:(...args)=>validWorkspaceSlug(...args),changeView:(...args)=>changeView(...args),loadMembersView:(...args)=>loadMembersView(...args),loadMembersList:(...args)=>loadMembersList(...args),loadInvitesList:(...args)=>loadInvitesList(...args),updateMemberRole:(...args)=>updateMemberRole(...args),removeMember:(...args)=>removeMember(...args),createInvite:(...args)=>createInvite(...args),revokeInvite:(...args)=>revokeInvite(...args),clearLatestInvite:(...args)=>clearLatestInvite(...args),inviteFromSearch:(...args)=>inviteFromSearch(...args),hasInviteSearchParam:(...args)=>hasInviteSearchParam(...args),openInviteAccept:(...args)=>openInviteAccept(...args),acceptInvite:(...args)=>acceptInvite(...args),dismissInviteAccept:(...args)=>dismissInviteAccept(...args),refreshWorkspaceTelemetry:(...args)=>refreshWorkspaceTelemetry(...args),extractQuotaRows:(...args)=>extractQuotaRows(...args),extractMeteringSummary:(...args)=>extractMeteringSummary(...args),reconcileSessionFromServer:(...args)=>reconcileSessionFromServer(...args),isProjectScopedAPI:(...args)=>isProjectScopedAPI(...args),api:(...args)=>api(...args),clampListWidth:(...args)=>clampListWidth(...args),applyListWidth:(...args)=>applyListWidth(...args),setListWidth:(...args)=>setListWidth(...args),setListCollapsed:(...args)=>setListCollapsed(...args),toggleListCollapsed:(...args)=>toggleListCollapsed(...args),resizeListByKey:(...args)=>resizeListByKey(...args),initListLayout:(...args)=>initListLayout(...args),cancelFileRequest:(...args)=>cancelFileRequest(...args),observedProjectQuotaFloor:(...args)=>observedProjectQuotaFloor(...args),reconcileProjectQuotaUsage:(...args)=>reconcileProjectQuotaUsage(...args),renderControlPlaneQuotas:(...args)=>renderControlPlaneQuotas(...args),renderMembersTelemetry:(...args)=>renderMembersTelemetry(...args),renderInvites:(...args)=>renderInvites(...args),terminalScreenReaderEnabled:(...args)=>terminalScreenReaderEnabled(...args),setTerminalScreenReader:(...args)=>setTerminalScreenReader(...args),setupTerminal:(...args)=>setupTerminal(...args),select:(...args)=>select(...args),hbxWorkbench,openPreviewTab:(...args)=>openPreviewTab(...args),openPreviewNewWindow:(...args)=>openPreviewNewWindow(...args),safePreviewURL:(...args)=>safePreviewURL(...args),validatePreviewPort:(...args)=>validatePreviewPort(...args),normalizePreviewPath:(...args)=>normalizePreviewPath(...args),sandboxPorts:(...args)=>sandboxPorts(...args),renderPorts:(...args)=>renderPorts(...args),setCenterMenuOpen:(...args)=>setCenterMenuOpen(...args),membersState,invitesState,pendingInvite});', context);
   return Object.assign(context.testing, {document, stored});
 }
@@ -108,6 +108,65 @@ test('Linux creation does not bypass project-node readiness and access checks', 
   assert.equal(ui.usableNode(node), true);
   node.lease_epoch = 3; assert.equal(ui.usableNode(node), false);
 });
+for (const [runtime, arch] of [['linux-firecracker', 'amd64'], ['linux-firecracker', 'arm64'], ['mac-vz', 'arm64']]) {
+  test(`managed ${runtime}/${arch} can probe before creation and must reverify a new lease`, async () => {
+    const ui = load({crypto: {randomUUID: () => 'managed-create'}}); onboardingOwner(ui);
+    const node = linuxNode(arch, {owner_kind: 'project', creation: null, access_lease_epoch: 0, lease_epoch: 2,
+      status: {phase: 'ready', platform: runtime === 'mac-vz' ? 'darwin' : 'linux', arch}});
+    if (runtime === 'mac-vz') node.capabilities = [{runtime, arch, available: true, network_isolation: true}];
+    ui.app.data = {nodes: [node], sandboxes: [], operations: [], storage: []};
+    const drawer = () => {
+      ui.renderComputer(node);
+      const action = name => ui.node('computer-actions').children.find(button => button.id === `node-${name}-${node.id}`);
+      assert.equal(action('probe').disabled, false);
+      return action('create');
+    };
+    assert.equal(ui.nodeRuntimeReady(node), true);
+    assert.equal(ui.nodeCreation(node), null);
+    assert.equal(drawer().disabled, true);
+    if (runtime === 'linux-firecracker') {
+      assert.equal(String(ui.computerParts(node).runtime), runtime + ' · ' + arch);
+      const offline = node.capabilities.map(c => ({...c, available: false}));
+      assert.equal(String(ui.computerParts({...node, capabilities: offline}).runtime), runtime + ' · ' + arch);
+    }
+    ui.renderMetrics(); assert.equal(ui.node('create-open').disabled, true);
+    const session = () => {
+      const enrollment = {...node}; delete enrollment.creation;
+      return pairingSession({state: 'enrolled', node_id: node.id, node: enrollment});
+    };
+    assert.equal(ui.nodeCreation(session().node).runtime, runtime);
+    ui.setNodePairSession(session(), true); ui.node('node-dialog').showModal();
+    assert.equal(ui.node('node-pair-create').disabled, true);
+    const probes = [], creates = [];
+    ui.setAPI(async (path, body) => {
+      if (path === '/api/sandboxes') creates.push(body);
+      if (path === '/api/enrollment-sessions/pair-test') return session();
+      if (path === '/api/state') return ui.app.data;
+      if (path !== '/api/nodes/' + node.id + '/probe' || !body) throw Error(path);
+      probes.push(node.lease_epoch);
+      node.access_verified_at = new Date().toISOString(); node.access_lease_epoch = node.lease_epoch;
+      assert.equal(ui.usableNode(node), false);
+      node.creation = {runtime, arch}; return {ok: true};
+    });
+    await ui.pollNodePair();
+    assert.deepEqual(probes, [2]); assert.equal(ui.nodePair.probeError, '');
+    assert.equal(drawer().disabled, false); assert.equal(ui.node('node-pair-create').disabled, false);
+    ui.openCreate(node.id); assert.equal(ui.node('create-submit').disabled, false);
+    ui.app.data.nodes.push(linuxNode(arch, {id: 'another'}));
+    node.lease_epoch++;
+    await ui.node('create-form').events.get('submit')({preventDefault() {}});
+    assert.equal(creates.length, 0);
+    node.creation = null; ui.renderMetrics();
+    assert.equal(drawer().disabled, true); assert.equal(ui.node('create-submit').disabled, true);
+    assert.equal(ui.node('node-pair-create').disabled, true);
+    await ui.pollNodePair(); assert.deepEqual(probes, [2, 3]);
+    assert.equal(ui.usableNode(node), true);
+    node.lease = {epoch: 4}; assert.equal(ui.usableNode(node), false);
+    assert.equal(drawer().disabled, true);
+    ui.closeNodePair();
+  });
+}
+
 test('create dialog selects the approved node runtime and architecture', () => {
   const ui = load({crypto: {randomUUID: () => 'create-regression-request'}}); onboardingOwner(ui);
   ui.app.data = {nodes: [linuxNode('arm64'), linuxNode('amd64'), linuxNode('arm64', {id: 'unapproved', creation: null})]};

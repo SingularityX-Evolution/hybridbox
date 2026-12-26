@@ -71,6 +71,22 @@ fields in addition to the installation paths, UIDs and resource budgets.
   KVM boot and stop before enabling service. Cross-compilation cannot
   confirm the kernel's filters, device controls or namespace teardown.
 
+## Stop and concurrency
+
+On x86, normal stop syncs the guest and requests a systemd reboot.
+The kernel's `reboot=k` resets the i8042 controller and Firecracker exits.
+On ARM the guest powers off through PSCI. If the verified VMM is still
+alive after 45 seconds, the helper uses the forced containment path and
+records an unclean stop. Check the operation result before reusing disks.
+
+Upgrade the Linux CLI and host helper together after quiescing older
+helpers. Both take the same per-sandbox flock for lifecycle changes.
+Blank claims take both IDs in lexical order. Disk writers serialize
+preallocation and shared template creation separately. The catalog
+`.lock` comes last and protects inventory and admission. Capacity probes
+only try the launch reservation nonblocking, so they can count resources
+while a VM starts without waiting for disk preparation or guest SSH.
+
 ## Owner controls
 
 Run as root on the Linux host or as the Lima owner on macOS. No node

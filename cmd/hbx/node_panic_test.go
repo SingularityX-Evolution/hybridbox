@@ -13,8 +13,10 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/firecracker"
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/macvz"
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
 )
@@ -230,5 +232,32 @@ func TestEmergencyRejectsAmbiguousTargets(t *testing.T) {
 		if err := run(context.Background(), append([]string{"node"}, args...), strings.NewReader(""), &out, &out); err == nil {
 			t.Fatal(args)
 		}
+	}
+}
+
+func TestEmergencyFirecrackerWaitsOnlyForItsSandbox(t *testing.T) {
+	root := t.TempDir()
+	h := &firecracker.Helper{Config: firecracker.HostConfig{StateDir: root}}
+	n := emergencyNode{root, "hybridbox/firecracker/v1", h}
+	unlock, err := h.LockSandbox(t.Context(), "one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Millisecond)
+	defer cancel()
+	if _, err = n.act(ctx, "one", false, false); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	release, err := runtimeutil.Lock(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	ctx, cancel = context.WithTimeout(t.Context(), 400*time.Millisecond)
+	defer cancel()
+	// Validation of a missing target is immediate even with both locks held.
+	if _, err = n.act(ctx, "two", false, false); err == nil || !strings.Contains(err.Error(), "instance directory") {
+		t.Fatal(err)
 	}
 }

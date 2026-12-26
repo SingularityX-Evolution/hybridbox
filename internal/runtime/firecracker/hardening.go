@@ -120,7 +120,7 @@ type bootCall struct {
 func (h *Helper) bootCalls(r fcRecord) []bootCall {
 	console := "console=ttyS0 reboot=k panic=1 pci=off"
 	if r.Sandbox.Environment.Arch == "arm64" {
-		console = "console=ttyAMA0 reboot=k panic=1"
+		console = "console=ttyAMA0 panic=1"
 	}
 	args := console + " root=/dev/vda rw ip=172.30.0.2::172.30.0.1:255.255.255.252:sbx:eth0:off"
 	if r.overlay() {

@@ -101,23 +101,38 @@ async function api(path, body, options = {}) {
 function current() { return (app.data?.sandboxes || []).find((s) => s.id === app.selected); }
 function nodeFor(id) { return (app.data?.nodes || []).find((n) => n.id === id); }
 function nodeOnline(node) { return node && (typeof node.online === 'boolean' ? node.online : Number.isFinite(Date.parse(node.last_seen)) && Date.now() - Date.parse(node.last_seen) < 30000); }
+// The enrollment API reports capabilities before the catalog can approve a recipe.
+function nodeRuntimes(node) {
+  const platform = node?.status?.platform || node?.platform, arch = node?.status?.arch || node?.arch;
+  const native = platform === 'linux' ? 'linux-firecracker' : platform === 'darwin' ? 'mac-vz' : '';
+  return (node?.capabilities || []).map(c => c.runtime === 'mac-vz' && !c.arch && !Object.hasOwn(node, 'creation') ? {...c, arch: 'arm64'} : c)
+    .filter(c => (!native || native === c.runtime) && (!arch || arch === c.arch) &&
+      (c.runtime === 'mac-vz' && c.arch === 'arm64' || c.runtime === 'linux-firecracker' && ['amd64', 'arm64'].includes(c.arch)));
+}
+function availableRuntime(c) { return c.available === true && c.network_isolation === true; }
 function nodeCreation(node) {
-  const capabilities = (node?.capabilities || []).filter(c => c.available && c.network_isolation);
+  const capabilities = nodeRuntimes(node).filter(availableRuntime);
+  // An explicit null from /api/state is authoritative, even after a successful probe.
   if (node && Object.prototype.hasOwnProperty.call(node, 'creation')) {
     const choice = node.creation;
-    const supported = choice && (choice.runtime === 'mac-vz' && choice.arch === 'arm64' || choice.runtime === 'linux-firecracker' && ['arm64', 'amd64'].includes(choice.arch));
-    return supported && capabilities.some(c => c.runtime === choice.runtime && c.arch === choice.arch) ? choice : null;
+    return choice && capabilities.some(c => c.runtime === choice.runtime && c.arch === choice.arch) ? choice : null;
   }
-  const legacy = capabilities.find(c => c.runtime === 'mac-vz');
-  return legacy ? {runtime: legacy.runtime, arch: legacy.arch || 'arm64'} : null;
+  return capabilities.length === 1 ? {runtime: capabilities[0].runtime, arch: capabilities[0].arch} : null;
 }
 function nodeRuntimeReady(node) {
   const localRecipes = node?.owner_kind !== 'project' && node?.status?.phase === 'notready' && node?.status?.reason === 'node recipes are locally managed';
-  return nodeOnline(node) && !node.revoked && Boolean(nodeCreation(node)) &&
-    (node.owner_kind === 'project' ? node.status?.phase === 'ready' : !node.status || node.status.phase === 'ready' || localRecipes);
+  return Boolean(nodeOnline(node) && !node.revoked && nodeRuntimes(node).some(availableRuntime) &&
+    (node.owner_kind === 'project' ? node.status?.phase === 'ready' : !node.status || node.status.phase === 'ready' || localRecipes));
 }
-function nodeAccessReady(node) { return node.owner_kind !== 'project' || Date.parse(node.access_verified_at) > 0 && node.access_lease_epoch > 0 && (!node.lease_epoch || node.access_lease_epoch === node.lease_epoch); }
-function usableNode(node) { return nodeRuntimeReady(node) && nodeAccessReady(node); }
+function nodeAccessReady(node) {
+  if (node.owner_kind !== 'project') return true;
+  const epoch = node.access_lease_epoch;
+  return Date.parse(node.access_verified_at) > 0 && Number.isSafeInteger(epoch) && epoch > 0 &&
+    (node.lease_epoch == null || epoch === node.lease_epoch) && (!node.lease || epoch === node.lease.epoch);
+}
+function nodeVerified(node) { return nodeRuntimeReady(node) && nodeAccessReady(node); }
+function usableNode(node) { return nodeVerified(node) && Boolean(nodeCreation(node)); }
+function canSubmitCreate() { return canWrite() && app.connected && usableNode(nodeFor($('vm-node').value)); }
 function pending(sandbox) { return app.busy.has(sandbox.id) || (app.data?.operations || []).some((op) => op.sandbox_id === sandbox.id && !finalOperations.has(lower(op.state))); }
 function isProjectBlocked() { return app.workspaceTransitioning || app.workspaceSwitching || app.reconcilingSession || app.identityPendingSync || app.selfMutationInFlight > 0; }
 function canWrite() { return app.authorized && !isProjectBlocked() && (app.authMode !== 'sso' || ['owner', 'operator'].includes(app.user?.role)); }
@@ -486,7 +501,8 @@ function renderMetrics() {
   }
   text('metric-storage', data.storage.length); text('metric-storage-label', t('list.sources', {n: data.storage.length}));
   if (!currentWorkspace() && !app.workspaces.length) text('project-label', live`${data.project || 'default'} · ${app.authMode === 'sso' ? t('workspace.shared') : t('workspace.local')}`);
-  $('create-open').disabled = !canWrite() || !app.connected || !data.nodes.some(usableNode); $('create-submit').disabled = app.createSubmitting || $('create-open').disabled; renderAdminControls();
+  $('create-open').disabled = !canWrite() || !app.connected || !data.nodes.some(usableNode); $('create-submit').disabled = app.createSubmitting || !canSubmitCreate(); renderAdminControls();
+  if ($('node-dialog').open && nodePair.session?.node) renderNodePair();
 }
 // The name that the row shows. An id is searched by owners only.
 function shownOwner(sandbox) { const name = sandbox.owner ? personName(sandbox.owner) : ''; return name === sandbox.owner ? '' : name; }
@@ -1253,7 +1269,8 @@ function renderNodes() {
   if (opened) renderComputer(opened);
 }
 function computerParts(node) {
-  const limits = node.status?.limits || node.limits || {}, capacity = node.status?.capacity || {}, recipe = nodeCreation(node) || node.capabilities?.[0];
+  const limits = node.status?.limits || node.limits || {}, capacity = node.status?.capacity || {}, runtimes = nodeRuntimes(node);
+  const recipe = nodeCreation(node) || runtimes.find(availableRuntime) || runtimes.find(c => c.available === true) || runtimes[0];
   return {limits, capacity, state: nodeDisplayState(node), runtime: recipe ? live`${runtimeLabel(recipe.runtime)} · ${recipe.arch}` : '',
     cpu: [`${capacity.allocated_vcpu ?? 0} / ${limits.max_vcpu ?? '—'}`, capacity.allocated_vcpu || 0, limits.max_vcpu],
     memory: [`${formatGiB(capacity.allocated_memory_mib || 0)} / ${formatGiB(limits.max_memory_mib)} GiB`, capacity.allocated_memory_mib || 0, limits.max_memory_mib]};
@@ -1448,7 +1465,7 @@ function pairFeedback(message) { text('node-pair-feedback', message || ''); $('n
 function closeNodePair() { clearTimeout(nodePair.timer); nodePair.timer = null; $('node-dialog').close(); $('node-add-open').focus(); }
 function scheduleNodePair() {
   clearTimeout(nodePair.timer);
-  if (!$('node-dialog').open || !isOwner() || !nodePair.session || nodePair.bootstrapUnavailable || nodePair.sessionUnavailable || ['expired', 'cancelled'].includes(nodePair.session?.state) || nodePair.session?.node && usableNode(nodePair.session.node)) return;
+  if (!$('node-dialog').open || !isOwner() || !nodePair.session || nodePair.bootstrapUnavailable || nodePair.sessionUnavailable || ['expired', 'cancelled'].includes(nodePair.session?.state) || nodeVerified(nodePair.session.node)) return;
   nodePair.timer = setTimeout(() => { if (typeof document.visibilityState === 'string' && document.visibilityState === 'hidden') scheduleNodePair(); else void pollNodePair(); }, 2000);
   nodePair.timer.unref?.();
 }
@@ -1526,13 +1543,18 @@ async function pollNodePair() {
   try {
     const value = await api(`/api/enrollment-sessions/${id}`);
     if (request !== nodePair.request || nodePair.session?.id !== id) return;
-    if (value.node && usableNode(value.node)) nodePair.probeError = '';
+    if (nodeVerified(value.node)) nodePair.probeError = '';
     setNodePairSession(value); pairError(nodePair.probeError);
-    const node = value.node;
-    if (node && nodeRuntimeReady(node) && !nodeAccessReady(node) && nodePair.probeAttempt !== node.id && !nodePair.busy) {
-      nodePair.probeAttempt = node.id; nodePair.busy = true; renderNodePair();
-      try { await api(`/api/nodes/${node.id}/probe`, {}); if (request === nodePair.request) { setNodePairSession(await api(`/api/enrollment-sessions/${id}`)); await refresh(); } }
-      catch (error) { if (request === nodePair.request) { nodePair.probeError = t('pair.accessFailed', {error: errorText(error)}); pairError(nodePair.probeError); } }
+    const node = value.node, attempt = node && [node.id, node.lease_epoch ?? node.lease?.epoch].join('/');
+    if (node && nodeRuntimeReady(node) && !nodeAccessReady(node) && nodePair.probeAttempt !== attempt && !nodePair.busy) {
+      nodePair.probeAttempt = attempt; nodePair.busy = true; renderNodePair();
+      try {
+        await api(`/api/nodes/${node.id}/probe`, {});
+        if (request !== nodePair.request || nodePair.session?.id !== id) return;
+        const updated = await api(`/api/enrollment-sessions/${id}`);
+        if (request !== nodePair.request || nodePair.session?.id !== id) return;
+        setNodePairSession(updated); await refresh();
+      } catch (error) { if (request === nodePair.request) { nodePair.probeError = t('pair.accessFailed', {error: errorText(error)}); pairError(nodePair.probeError); } }
       finally { if (request === nodePair.request) { nodePair.busy = false; renderNodePair(); } }
     }
   } catch (error) { if (request === nodePair.request) pairError(errorText(error)); }
@@ -1555,7 +1577,7 @@ function renderNodeClaims(session) {
 }
 function renderNodePair() {
   const session = nodePair.session, state = session?.state, approved = ['approved', 'enrolled'].includes(state), finished = ['cancelled', 'expired'].includes(state), node = session?.node;
-  const ready = Boolean(node && usableNode(node));
+  const ready = nodeVerified(node);
   const unavailable = nodePair.bootstrapUnavailable || nodePair.sessionUnavailable || nodePair.missingSession;
   text('node-pair-project', live`${app.user?.project || t('workspace.current')} · ${t('workspace.shared')}`);
   renderNodePlatforms(approved, finished);
@@ -1584,7 +1606,8 @@ function renderNodePair() {
   const showRetry = (approved && !ready) || nodePair.bootstrapUnavailable || nodePair.sessionUnavailable || (!session && !nodePair.missingSession && !nodePair.busy);
   $('node-pair-retry').hidden = !showRetry; $('node-pair-retry').disabled = nodePair.busy;
   $('node-pair-new').hidden = !finished && !nodePair.missingSession; $('node-pair-new').disabled = nodePair.busy;
-  $('node-pair-create').hidden = !ready; $('node-pair-create').disabled = !ready || nodePair.busy || !app.connected;
+  $('node-pair-create').hidden = !ready;
+  $('node-pair-create').disabled = !ready || nodePair.busy || !app.connected || !canWrite() || !usableNode(nodeFor(node.id)) || !nodeCreation(node);
   text('node-pair-done', ready || finished || unavailable ? t('common.close') : t('node.later'));
   if (finished) { text('node-result-title', state === 'expired' ? t('pair.expired') : t('pair.cancelled')); text('node-result-description', t('pair.finished.help')); $('node-install-progress').replaceChildren(); text('node-result-detail', ''); }
   else if (approved) {
@@ -1677,6 +1700,7 @@ function openCreate(nodeID) {
   $('vm-node').replaceChildren(); for (const node of app.data.nodes.filter(usableNode)) { const choice = nodeCreation(node); const option = el('option', '', `${node.name} · ${choice.runtime} / ${choice.arch}`); option.value = node.id; $('vm-node').append(option); }
   if (nodeID && app.data.nodes.some(node => node.id === nodeID && usableNode(node))) $('vm-node').value = nodeID;
   $('create-cpu').value = '2'; $('create-ram').value = '2048'; showSizing('create', creationSizing());
+  $('create-submit').disabled = app.createSubmitting || !canSubmitCreate();
   app.createRequest = crypto.randomUUID(); app.createFingerprint = null; $('create-error').hidden = true; $('create-dialog').showModal(); $('vm-name').focus();
 }
 
@@ -2602,13 +2626,13 @@ document.addEventListener?.('click', event => { if (app.centerMenuOpen && !$('ce
 document.addEventListener?.('keydown', event => { if (event.key === 'Escape' && app.centerMenuOpen) { event.preventDefault(); setCenterMenuOpen(false, {focus: true}); } });
 $('mount-refresh').addEventListener('click', checkMounts); $('files-refresh').addEventListener('click', () => browse(app.files.get(app.selected)?.path || '/workspace')); document.querySelectorAll('[data-root]').forEach(button => button.addEventListener('click', () => browse(button.dataset.root))); $('preview-close').addEventListener('click', () => closeFilePreview({focus: true})); $('preview-back').addEventListener('click', () => closeFilePreview({focus: true})); $('files-up').addEventListener('click', () => { const path = parentDirectory(app.files.get(app.selected)); if (path) void browse(path); }); $('file-search').addEventListener('input', () => { const record = app.files.get(app.selected); if (record) renderFiles(record); });
 $('create-open').addEventListener('click', () => openCreate());
-$('vm-node').addEventListener('change', () => showSizing('create', creationSizing()));
+$('vm-node').addEventListener('change', () => { showSizing('create', creationSizing()); $('create-submit').disabled = app.createSubmitting || !canSubmitCreate(); });
 $('create-close').addEventListener('click', () => $('create-dialog').close()); $('create-cancel').addEventListener('click', () => $('create-dialog').close()); $('create-dialog').addEventListener('cancel', event => { if (app.createSubmitting) event.preventDefault(); });
 $('create-form').addEventListener('submit', async event => {
-  event.preventDefault(); const button = $('create-submit'); if (button.disabled || !canWrite() || !app.connected) return; button.disabled = true; app.createSubmitting = true; $('create-close').disabled = true; $('create-cancel').disabled = true; text('create-submit', t('common.sending')); $('create-error').hidden = true;
+  event.preventDefault(); const button = $('create-submit'); if (button.disabled || !canSubmitCreate()) return; button.disabled = true; app.createSubmitting = true; $('create-close').disabled = true; $('create-cancel').disabled = true; text('create-submit', t('common.sending')); $('create-error').hidden = true;
   try { const name = $('vm-name').value.trim(); const nodeID = $('vm-node').value; const sizing = readSizing('create', creationSizing()); const fingerprint = JSON.stringify([name, nodeID, sizing]); if (app.createFingerprint && app.createFingerprint !== fingerprint) app.createRequest = crypto.randomUUID(); app.createFingerprint = fingerprint; const operation = await api('/api/sandboxes', {name, node_id: nodeID, ...sizing, request_id: app.createRequest}); $('create-dialog').close(); $('vm-name').value = ''; changeView('sandboxes'); toast(t('toast.creating', {name})); await refresh(); if (operation.sandbox_id && app.data.sandboxes.some(s => s.id === operation.sandbox_id)) select(operation.sandbox_id); }
   catch (error) { text('create-error', errorText(error)); $('create-error').hidden = false; }
-  finally { app.createSubmitting = false; $('create-close').disabled = false; $('create-cancel').disabled = false; button.disabled = !canWrite() || !app.connected; text('create-submit', t('create.submit')); }
+  finally { app.createSubmitting = false; $('create-close').disabled = false; $('create-cancel').disabled = false; button.disabled = !canSubmitCreate(); text('create-submit', t('create.submit')); }
 });
 $('resize-cancel').addEventListener('click', () => $('resize-dialog').close());
 $('resize-dialog').addEventListener('cancel', event => { if (resizing.submitting) event.preventDefault(); });

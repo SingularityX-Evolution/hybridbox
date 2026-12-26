@@ -146,7 +146,7 @@ func TestPanicUsesAllCgroupMembersDespiteDamagedPIDFile(t *testing.T) {
 
 func TestPanicRefusesForeignMembersButContinuesCleanup(t *testing.T) {
 	j := newJailFixture(t, "77\n41\n78\n42\n")
-	if err := j.retireGroup(j.r); err == nil {
+	if err := j.retireGroup(t.Context(), j.r); err == nil {
 		t.Fatal("retired populated group")
 	}
 	if _, err := j.PanicStopLocked(context.Background(), j.r.Sandbox.ID, true); !errors.Is(err, errForeignPID) {
@@ -254,7 +254,7 @@ func TestGracefulFirecrackerStopYieldsToPanic(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			done := make(chan error, 1)
-			unlock, err := runtimeutil.Lock(j.Config.StateDir)
+			unlock, err := j.LockSandbox(ctx, j.r.Sandbox.ID)
 			if err != nil {
 				t.Fatal(err)
 			}

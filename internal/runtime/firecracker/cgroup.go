@@ -1,6 +1,7 @@
 package firecracker
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -8,6 +9,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
@@ -144,33 +147,62 @@ func (h *Helper) groupPIDs(r fcRecord) ([]string, error) {
 	path := filepath.Join(dir, "cgroup.procs")
 	if h.kernel.cgroups == "" {
 		if err := SecurePath(path); err != nil {
+			if errors.Is(err, os.ErrNotExist) && groupGone(dir) {
+				return nil, nil
+			}
 			return nil, fmt.Errorf("cannot trust cgroup.procs: %v", err)
 		}
 	}
 	b, err := os.ReadFile(path)
 	if err != nil {
+		if (errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENODEV)) && groupGone(dir) {
+			return nil, nil
+		}
 		return nil, fmt.Errorf("cannot read cgroup.procs: %v", err)
 	}
 	return strings.Fields(string(b)), nil
 }
 
-// Caller has confirmed process exit under .lock. rmdir also fails if a
-// new task arrives between reading cgroup.procs and removing the child.
-func (h *Helper) retireGroup(r fcRecord) error {
-	pids, err := h.groupPIDs(r)
-	if err != nil {
-		return err
+// Capacity can race retirement between Lstat and reading cgroup.procs.
+// A missing control file inside a surviving group must still fail closed.
+func groupGone(dir string) bool {
+	_, err := os.Lstat(dir)
+	return errors.Is(err, os.ErrNotExist)
+}
+
+// Recheck membership before every rmdir. Only a verified empty cgroup
+// returning EBUSY is eligible for the bounded kernfs retirement delay.
+func (h *Helper) retireGroup(ctx context.Context, r fcRecord) error {
+	remove := os.Remove
+	if h.kernel.rmdir != nil {
+		remove = h.kernel.rmdir
 	}
-	if len(pids) != 0 {
-		return errors.New("VM cgroup remains populated")
-	}
-	if pids != nil {
-		remove := os.Remove
-		if h.kernel.rmdir != nil {
-			remove = h.kernel.rmdir
+	delays := [...]time.Duration{20, 50, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100}
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if err := remove(h.group(r)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("retire VM cgroup: %w", err)
+		pids, err := h.groupPIDs(r)
+		if err != nil {
+			return err
+		}
+		if len(pids) != 0 {
+			return errors.New("VM cgroup remains populated")
+		}
+		if pids == nil {
+			break
+		}
+		err = remove(h.group(r))
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		if !errors.Is(err, syscall.EBUSY) || attempt == len(delays) {
+			return fmt.Errorf("retire VM cgroup %s after %d attempts: %w", r.Name, attempt+1, err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delays[attempt] * time.Millisecond):
 		}
 	}
 	if err := os.Remove(h.pidPath(r)); err != nil && !errors.Is(err, os.ErrNotExist) {

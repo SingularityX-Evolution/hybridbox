@@ -510,14 +510,22 @@ class Console:
         supported = {('mac-vz', 'arm64'), ('linux-firecracker', 'arm64'), ('linux-firecracker', 'amd64')}
         choices = [c for c in ((node or {}).get('capabilities') or [])
                    if (c.get('runtime'), c.get('arch')) in supported and
-                   c.get('available') and c.get('network_isolation')]
+                   c.get('available') is True and c.get('network_isolation') is True]
         if not node or not online(node) or len(choices) != 1:
             raise APIError(409, 'node_unavailable', '需要在线且运行时、架构和网络隔离已验证的计算节点')
         if node.get('owner_kind') == 'project':
-            lease = node.get('lease') or {}
+            # Keep capabilities visible for probing, but never authorize a stale lease.
+            epoch = node.get('access_lease_epoch')
+            lease = node.get('lease')
+            try:
+                verified = datetime.datetime.fromisoformat((node.get('access_verified_at') or '').replace('Z', '+00:00'))
+                verified = verified > datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+            except (AttributeError, TypeError, ValueError):
+                verified = False
             if ((node.get('status') or {}).get('phase') != 'ready' or
-                    not node.get('access_verified_at') or node.get('access_lease_epoch', 0) < 1 or
-                    (lease and node.get('access_lease_epoch') != lease.get('epoch'))):
+                    not verified or type(epoch) is not int or epoch < 1 or
+                    node.get('lease_epoch', epoch) != epoch or
+                    (lease is not None and (not isinstance(lease, dict) or lease.get('epoch') != epoch))):
                 raise APIError(409, 'node_unavailable', '目标节点运行时或授权连接尚未就绪，请在计算节点中完成检查')
         return choices[0]
 

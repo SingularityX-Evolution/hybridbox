@@ -233,6 +233,19 @@ func (n emergencyNode) act(ctx context.Context, id string, drain, destroy bool) 
 	if drain {
 		return n.LocalState(ctx, id)
 	}
+	// Linux recovery shares the helper's per-sandbox lock. Never wait for
+	// it while holding the catalog lock.
+	if h, ok := n.emergencyRuntime.(*firecracker.Helper); ok {
+		unlock, err := h.LockSandbox(ctx, id)
+		if err != nil {
+			return "", err
+		}
+		defer unlock()
+		if err := validateTarget(filepath.Join(n.root, "instances", id), id); err != nil {
+			return "", err
+		}
+		return h.PanicStopLocked(ctx, id, destroy)
+	}
 	// Use the same lock as runtimeutil.Lock with a bounded wait. An
 	// interrupted agent must not hang the emergency CLI indefinitely.
 	lock, err := os.OpenFile(filepath.Join(n.root, ".lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)

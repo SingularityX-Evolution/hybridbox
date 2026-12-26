@@ -66,6 +66,15 @@ func (h *Helper) capacity(exclude string) (protocol.NodeCapacity, error) {
 	return h.measureCapacity(exclude, false)
 }
 func (h *Helper) measureCapacity(exclude string, tenant bool) (protocol.NodeCapacity, error) {
+	unlock, err := runtimeutil.Lock(h.Config.StateDir)
+	if err != nil {
+		return protocol.NodeCapacity{}, err
+	}
+	defer unlock()
+	return h.measureLocked(exclude, tenant)
+}
+
+func (h *Helper) measureLocked(exclude string, tenant bool) (protocol.NodeCapacity, error) {
 	c, err := runtimeutil.HostCapacity(runtimeutil.ExistingCapacityPath(h.Config.StateDir))
 	if err != nil {
 		return c, err
@@ -90,6 +99,16 @@ func (h *Helper) measureCapacity(exclude string, tenant bool) (protocol.NodeCapa
 		// The scheduler can reclaim pool CPU and RAM. Host admission and
 		// replenishment must still include every live blank.
 		if r.Deleted || r.Sandbox.ID == exclude || tenant && r.Blank {
+			continue
+		}
+		reserved, err := h.launchReserved(r.Sandbox.ID)
+		if err != nil {
+			return c, err
+		}
+		if reserved {
+			c.ReservedVMs++
+			c.ReservedVCPU += r.Sandbox.Resources.VCPU
+			c.ReservedMemoryMiB += r.Sandbox.Resources.MemoryMiB
 			continue
 		}
 		if _, err = h.process(r); err == nil {
@@ -129,9 +148,9 @@ func checkAdmission(limits protocol.NodeLimits, perVM protocol.VMLimits, c proto
 	if !perVM.Allows(r) || r.VCPU > 1 && r.VCPU%2 != 0 {
 		return errors.New("sandbox exceeds configured Firecracker resource budget or vCPU topology")
 	}
-	if c.RunningVMs+1 > limits.MaxVMs ||
-		c.AllocatedVCPU+r.VCPU > min(c.TotalVCPU, limits.MaxVCPU) ||
-		c.AllocatedMemoryMiB+r.MemoryMiB > min(c.TotalMemoryMiB, limits.MaxMemoryMiB) {
+	if c.RunningVMs+c.ReservedVMs+1 > limits.MaxVMs ||
+		c.AllocatedVCPU+c.ReservedVCPU+r.VCPU > min(c.TotalVCPU, limits.MaxVCPU) ||
+		c.AllocatedMemoryMiB+c.ReservedMemoryMiB+r.MemoryMiB > min(c.TotalMemoryMiB, limits.MaxMemoryMiB) {
 		return errors.New("target node Firecracker CPU, memory or VM budget reached")
 	}
 	if c.CommittedDiskBytes+additionalDisk > int64(limits.MaxDiskGiB)*runtimeutil.GiB ||
@@ -141,8 +160,9 @@ func checkAdmission(limits protocol.NodeLimits, perVM protocol.VMLimits, c proto
 	return nil
 }
 
+// Caller holds the catalog lock.
 func (h *Helper) admit(r protocol.Sandbox) error {
-	c, err := h.capacity(r.ID)
+	c, err := h.measureLocked(r.ID, false)
 	if err != nil {
 		return err
 	}

@@ -180,7 +180,7 @@ func (h *Helper) LocalState(_ context.Context, id string) (string, error) {
 	return "running", nil
 }
 
-// PanicStopLocked requires the local runtime's exclusive .lock.
+// PanicStopLocked requires the exclusive lock returned by LockSandbox.
 func (h *Helper) PanicStopLocked(ctx context.Context, id string, destroy bool) (string, error) {
 	r, err := h.read(id)
 	if err != nil {
@@ -201,7 +201,7 @@ func (h *Helper) panicStop(ctx context.Context, r fcRecord, destroy bool) (strin
 	// Attempt both isolation steps even on ownership or signal errors.
 	err := errors.Join(killErr, h.teardownNetwork(cleanup, r), h.removeVsock(r))
 	if killErr == nil {
-		err = errors.Join(err, h.retireGroup(r))
+		err = errors.Join(err, h.retireGroup(cleanup, r))
 	}
 	if live {
 		r.Unclean = true
@@ -245,6 +245,11 @@ func (h *Helper) destroyWorkspace(r fcRecord) error {
 	if !protocol.ValidID(r.Sandbox.WorkDiskID) {
 		return errors.New("invalid workspace ID")
 	}
+	unlock, err := runtimeutil.Lock(h.Config.StateDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	path := filepath.Join(h.Config.StateDir, "workdisks", r.Sandbox.WorkDiskID+".ext4")
 	link := filepath.Join(h.root(r), "workspace.ext4")
 	work, err := os.Lstat(path)

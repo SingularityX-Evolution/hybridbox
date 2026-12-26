@@ -103,6 +103,15 @@ func (h *Helper) workPath(id string) string {
 }
 
 func (h *Helper) workspaceExists(ctx context.Context, id string) (bool, error) {
+	unlock, err := runtimeutil.Lock(h.Config.StateDir)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	return h.workspaceExistsLocked(ctx, id)
+}
+
+func (h *Helper) workspaceExistsLocked(ctx context.Context, id string) (bool, error) {
 	for _, path := range []string{h.workPath(id), h.workPath(id) + ".shared"} {
 		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 			return err == nil, err
@@ -145,6 +154,39 @@ func (h *Helper) discardBlank(ctx context.Context, r fcRecord) error {
 	if !r.Blank || r.Origin != "" || r.Sandbox.ID != r.Sandbox.WorkDiskID {
 		return errors.New("not an owned blank")
 	}
+	unlock, err := runtimeutil.Lock(h.Config.StateDir)
+	if err != nil {
+		return err
+	}
+	err = h.exclusiveBlank(r)
+	unlock()
+	if err != nil {
+		return err
+	}
+	if _, err := h.panicStop(ctx, r, false); err != nil {
+		return err
+	}
+	if err := h.delete(ctx, r); err != nil {
+		return err
+	}
+	unlock, err = runtimeutil.Lock(h.Config.StateDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err = h.exclusiveBlank(r); err != nil {
+		return err
+	}
+	work := h.workPath(r.Sandbox.WorkDiskID)
+	for _, path := range []string{work, work + ".shared"} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return os.RemoveAll(h.dir(r.Sandbox.ID))
+}
+
+func (h *Helper) exclusiveBlank(r fcRecord) error {
 	entries, err := os.ReadDir(filepath.Join(h.Config.StateDir, "instances"))
 	if err != nil {
 		return err
@@ -158,19 +200,7 @@ func (h *Helper) discardBlank(ctx context.Context, r fcRecord) error {
 			return errors.New("cannot prove exclusive blank ownership")
 		}
 	}
-	if _, err := h.panicStop(ctx, r, false); err != nil {
-		return err
-	}
-	if err := h.delete(ctx, r); err != nil {
-		return err
-	}
-	work := h.workPath(r.Sandbox.WorkDiskID)
-	for _, path := range []string{work, work + ".shared"} {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-	}
-	return os.RemoveAll(h.dir(r.Sandbox.ID))
+	return nil
 }
 
 // The VMM, cgroup, namespace and jail retain their original machine name.
@@ -237,6 +267,19 @@ func (h *Helper) claimBlank(ctx context.Context, r fcRecord, q Request) (protoco
 	if err = runtimeutil.AtomicWrite(filepath.Join(stage, "network.ready"), marker, 0600); err != nil {
 		return zero, err
 	}
+	// Recheck the destination and source under the catalog lock after
+	// guest key rotation. Admission can have allocated this workspace.
+	unlock, err := runtimeutil.Lock(h.Config.StateDir)
+	if err != nil {
+		return zero, err
+	}
+	defer unlock()
+	if err = h.checkLocalStop(old, true); err != nil {
+		return zero, err
+	}
+	if exists, err := h.workspaceExistsLocked(ctx, s.WorkDiskID); err != nil || exists {
+		return zero, errors.Join(errors.New("workspace unavailable"), err)
+	}
 	if err = h.checkLocalStop(s.ID, true); err != nil {
 		return zero, err
 	}
@@ -279,54 +322,104 @@ func (h *Helper) claimBlank(ctx context.Context, r fcRecord, q Request) (protoco
 // Never adopt a blank that survived a previous node process. Complete
 // interrupted publication cleanup without touching the assigned jail.
 func (h *Helper) sweepBlanks(ctx context.Context) error {
+	blanks, err := h.blankIDs()
+	if err != nil {
+		return err
+	}
+	for _, id := range blanks {
+		if err = h.sweepBlank(ctx, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (h *Helper) blankIDs() ([]string, error) {
+	unlock, err := runtimeutil.Lock(h.Config.StateDir)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	entries, err := os.ReadDir(filepath.Join(h.Config.StateDir, "instances"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for _, entry := range entries {
+		r, err := h.read(entry.Name())
+		if err != nil {
+			return nil, err
+		}
+		if r.Blank {
+			ids = append(ids, entry.Name())
+		}
+	}
+	return ids, nil
+}
+
+func (h *Helper) sweepBlank(ctx context.Context, id string) error {
+	release, err := h.LockSandbox(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer release()
+	r, err := h.read(id)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	var blanks []fcRecord
-	assigned := map[string]fcRecord{}
-	for _, e := range entries {
-		r, err := h.read(e.Name())
-		if err != nil {
-			return err
-		}
-		if r.Blank {
-			blanks = append(blanks, r)
-		} else {
-			assigned[r.Name] = r
-		}
+	if !r.Blank {
+		return nil
 	}
-	for _, r := range blanks {
-		if tenant, ok := assigned[r.Name]; ok {
-			if tenant.Origin != r.Sandbox.ID {
-				return errors.New("ambiguous pool ownership")
-			}
-			// Publication may have completed before obsolete links were removed.
-			for _, suffix := range []string{"", ".shared"} {
-				old := h.workPath(r.Sandbox.WorkDiskID) + suffix
-				if info, e := os.Lstat(old); e == nil {
-					current, e := os.Lstat(h.workPath(tenant.Sandbox.WorkDiskID) + suffix)
-					if e != nil || !os.SameFile(info, current) {
-						return errors.New("unverified obsolete workspace link")
-					}
-					if e = os.Remove(old); e != nil {
-						return e
-					}
-				} else if !errors.Is(e, os.ErrNotExist) {
-					return e
-				}
-			}
-			if err = os.RemoveAll(h.dir(r.Sandbox.ID)); err != nil {
-				return err
-			}
+	published, err := h.cleanupPublishedBlank(r)
+	if err != nil || published {
+		return err
+	}
+	return h.discardBlank(ctx, r)
+}
+
+func (h *Helper) cleanupPublishedBlank(r fcRecord) (bool, error) {
+	unlock, err := runtimeutil.Lock(h.Config.StateDir)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	entries, err := os.ReadDir(filepath.Join(h.Config.StateDir, "instances"))
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range entries {
+		tenant, err := h.read(entry.Name())
+		if err != nil {
+			return false, err
+		}
+		if tenant.Blank || tenant.Name != r.Name {
 			continue
 		}
-		if err = h.discardBlank(ctx, r); err != nil {
-			return err
+		if tenant.Origin != r.Sandbox.ID {
+			return false, errors.New("ambiguous pool ownership")
 		}
+		// Publication may have completed before obsolete links were removed.
+		for _, suffix := range []string{"", ".shared"} {
+			old := h.workPath(r.Sandbox.WorkDiskID) + suffix
+			if info, e := os.Lstat(old); e == nil {
+				current, e := os.Lstat(h.workPath(tenant.Sandbox.WorkDiskID) + suffix)
+				if e != nil || !os.SameFile(info, current) {
+					return false, errors.New("unverified obsolete workspace link")
+				}
+				if e = os.Remove(old); e != nil {
+					return false, e
+				}
+			} else if !errors.Is(e, os.ErrNotExist) {
+				return false, e
+			}
+		}
+		return true, os.RemoveAll(h.dir(r.Sandbox.ID))
 	}
-	return nil
+	return false, nil
 }

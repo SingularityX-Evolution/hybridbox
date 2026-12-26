@@ -141,6 +141,30 @@ class LinuxConsoleTest(ServiceFixture):
         self.assert_api('node_unavailable', self.app.create, self.body())
         self.assert_no_allocation()
 
+    def test_state_keeps_managed_capabilities_but_requires_current_access_for_creation(self):
+        for runtime, arch in [('linux-firecracker', 'amd64'), ('linux-firecracker', 'arm64'), ('mac-vz', 'arm64')]:
+            with self.subTest(runtime=runtime, arch=arch):
+                recipe = {**self.recipe, 'arch': arch, 'image': 'https://images.example/rootfs.ext4',
+                          'kernel': 'https://images.example/vmlinux', 'helper_path': ''}
+                caps = [{'runtime': runtime, 'arch': arch, 'available': True, 'network_isolation': True}]
+                if runtime == 'linux-firecracker':
+                    caps.insert(0, {'runtime': 'mac-vz', 'arch': arch, 'available': False})
+                self.node.update(owner_kind='project', owner='enterprise', capabilities=caps,
+                                 status={'phase': 'ready', 'environments': [recipe]},
+                                 access_verified_at=self.node['last_seen'], lease_epoch=2, access_lease_epoch=0)
+                for epoch in (0, 1, 2):
+                    self.node['access_lease_epoch'] = epoch
+                    view = self.app.snapshot()['nodes'][0]
+                    self.assertEqual(view['capabilities'], caps)
+                    if epoch < 2:
+                        self.assertIsNone(view['creation'])
+                        self.assert_api('node_unavailable', self.app.create, self.body())
+                        self.assert_no_allocation()
+                    else:
+                        self.assertEqual(view['creation'], {'runtime': runtime, 'arch': arch, 'environment_id': recipe['id']})
+                self.node['access_verified_at'] = '0001-01-01T00:00:00Z'
+                self.assertIsNone(self.app.snapshot()['nodes'][0]['creation'])
+
     def test_shared_linux_node_uses_advertised_https_kernel_and_image(self):
         recipe = {**self.recipe, 'image': 'https://images.example/rootfs.ext4',
                   'kernel': 'https://images.example/vmlinux'}
