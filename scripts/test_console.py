@@ -160,6 +160,17 @@ class HTTPTest(HTTPFixture):
                          '/login/%2e%2e/config.json', '/login/vendor/private', '/brand.css/secret'):
                 self.assertIsNone(console.static_asset(path, enterprise))
 
+    def test_app_site_and_page_indexing(self):
+        self.server.sso = SimpleNamespace(public_site_url='https://www.example.test/')
+        status, headers, body = self.request(path='/?code=private')
+        self.assertEqual((status, headers['Location'], body), (301, 'https://www.example.test/', b''))
+        status, headers, body = self.request(path='/robots.txt')
+        self.assertEqual((status, headers['Content-Type'], body),
+                         (200, 'text/plain; charset=utf-8', b'User-agent: *\nDisallow: /\n'))
+        for path in ('/login', '/login/', '/console/', '/console/index.html?tab=files'):
+            status, headers, _ = self.request(path=path)
+            self.assertEqual((status, headers['X-Robots-Tag']), (200, 'noindex, nofollow'))
+
     def test_landing_assets_match_dist(self):
         unserved = {'index.html', 'brand.css', 'install.sh', 'install.ps1'}
         entries = [item for item in console.LANDING.iterdir() if item.name != '.DS_Store']

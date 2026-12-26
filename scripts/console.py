@@ -873,7 +873,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass  # Never log credentials, commands, output or bootstrap token.
 
-    def respond(self, status, value, content_type='application/json; charset=utf-8', cookie=None):
+    def respond(self, status, value, content_type='application/json; charset=utf-8', cookie=None, location=None):
         raw = json.dumps(value, ensure_ascii=False).encode() if isinstance(value, (dict, list)) else value
         self.send_response(status)
         self.send_header('Content-Type', content_type)
@@ -883,6 +883,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('X-Frame-Options', 'DENY')
         self.send_header('Referrer-Policy', 'no-referrer')
         self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        if self.path.partition('?')[0] in ('/login', '/login/', '/console', '/console/', '/console/index.html'):
+            self.send_header('X-Robots-Tag', 'noindex, nofollow')
+        if location:
+            self.send_header('Location', location)
         if cookie:
             self.send_header('Set-Cookie', cookie)
         self.end_headers()
@@ -945,6 +949,11 @@ class Handler(BaseHTTPRequestHandler):
             self.validate_origin(required=post)
             parsed = urlsplit(self.path)
             path = parsed.path
+            if not post and getattr(sso, 'public_site_url', None):
+                if path == '/':
+                    return self.respond(301, b'', 'text/plain; charset=utf-8', location=sso.public_site_url)
+                if path == '/robots.txt':
+                    return self.respond(200, b'User-agent: *\nDisallow: /\n', 'text/plain; charset=utf-8')
             asset = static_asset(path, bool(sso))
             event_route = re.fullmatch(r'/api/terminals/(term-[a-f0-9]{32})/events', path)
             if parsed.query and (post or not (event_route or asset)):

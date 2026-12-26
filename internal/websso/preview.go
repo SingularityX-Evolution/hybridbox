@@ -1183,6 +1183,7 @@ func addVaryToken(header http.Header, token string) {
 }
 
 func (s *Server) servePreviewHTTP(w http.ResponseWriter, r *http.Request, pool *previewPool, port int) {
+	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 	previewHost := r.Host
 	previewScheme := s.previewScheme()
 	targetURL := &url.URL{
@@ -1210,7 +1211,7 @@ func (s *Server) servePreviewHTTP(w http.ResponseWriter, r *http.Request, pool *
 		ModifyResponse: func(resp *http.Response) error {
 			sanitizeUpstreamSetCookies(resp.Header)
 			resp.Header.Del("X-Frame-Options")
-			resp.Header.Set("X-Robots-Tag", "noindex, nofollow")
+			resp.Header.Del("X-Robots-Tag")
 			addVaryToken(resp.Header, "Cookie")
 			if loc := resp.Header.Get("Location"); loc != "" {
 				resp.Header.Set("Location", rewriteLocalhostLocation(loc, previewScheme, previewHost, port))
@@ -1351,6 +1352,8 @@ func (s *Server) servePreviewWS(w http.ResponseWriter, r *http.Request, parent *
 	resp.Header.Set("X-Robots-Tag", "noindex, nofollow")
 
 	if resp.StatusCode != http.StatusSwitchingProtocols {
+		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+		resp.Header.Del("X-Robots-Tag")
 		hopByHop := map[string]bool{
 			"connection":          true,
 			"keep-alive":          true,

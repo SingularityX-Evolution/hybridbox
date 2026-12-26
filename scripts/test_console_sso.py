@@ -72,6 +72,21 @@ class SSOTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_app_public_site_config(self):
+        self.assertIsNone(self.app.public_site_url)
+        cfg = dict(self.app.config, public_origin='https://app.example.test')
+        for site, expected in [('', 'https://hybridbox.singularity-x.ai/'),
+                               ('https://www.example.test', 'https://www.example.test/')]:
+            save(self.path / 'sso.json', dict(cfg, public_site_url=site))
+            with patch('console_sso.ssl.create_default_context', return_value=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)):
+                app = console_sso.SSOConsole(self.path, self.path / 'sso.json')
+            self.addCleanup(app.shutdown)
+            self.assertEqual(app.public_site_url, expected)
+        for site in ('https://app.example.test/', 'http://site.test', 'https://user@site.test'):
+            save(self.path / 'sso.json', dict(cfg, public_site_url=site))
+            with self.assertRaisesRegex(ValueError, 'public_site_url'):
+                console_sso.SSOConsole(self.path, self.path / 'sso.json')
+
     def test_two_users_get_distinct_cli_configs_and_no_demo_fallback(self):
         for name in self.tokens:
             status, value = self.request(user=name)
