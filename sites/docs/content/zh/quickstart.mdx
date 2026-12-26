@@ -74,23 +74,30 @@ hbx --config .hbx/client.json --json list
 
 ## 5. 接入节点并创建沙箱
 
-在带 KVM 的 Linux 机器或 Apple Silicon Mac 上把它登记为节点（见[节点纳管与运行时](/zh/docs/guides/nodes/)），然后创建并使用沙箱：
+在带 KVM 的 Linux 机器或 Apple Silicon Mac 上把它登记为节点（见[节点纳管与运行时](/zh/docs/guides/nodes/)）。首先创建沙箱并在其中执行命令：
 
 ```sh
 hbx create dev-box --node NODE --runtime linux-firecracker \
   --environment /absolute/path/env.json --cpu 2 --memory 2048 --disk 4 --wait
 hbx exec dev-box -- uname -a
 hbx exec dev-box --stdin -- tar xf - -C /workspace < project.tar
-hbx stop dev-box --wait
 ```
 
-在 Mac 上使用 `--runtime mac-vz`。环境文件必须是该节点已批准的环境。停止会保留 `/workspace` 工作盘；`hbx delete` 删除计算，同样保留工作盘。
+在 Mac 上使用 `--runtime mac-vz`。环境文件必须是该节点已批准的环境。
 
-**可选——创建 `/workspace` 快照**（仅在第 3 步使用方式 B 配置了快照存储与 KEK 时执行）：
+**可选——创建 `/workspace` 快照**（须在沙箱处于 `running` 状态时执行，且仅适用于第 3 步使用方式 B 配置了快照存储与 KEK 的控制面）：
 
 ```sh
 hbx snapshot create dev-box --name first --wait
 ```
+
+完成后停止沙箱：
+
+```sh
+hbx stop dev-box --wait
+```
+
+停止会保留 `/workspace` 工作盘；`hbx delete` 删除计算，同样保留工作盘。
 
 ## 6. 清理
 

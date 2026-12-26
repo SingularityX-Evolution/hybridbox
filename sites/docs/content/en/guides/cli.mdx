@@ -10,7 +10,7 @@ description: Use the hbx command-line tool to sign in, create and manage sandbox
 | Every build (macOS, Linux, Windows) | Sign-in, sandbox lifecycle, `exec`, `terminal`, snapshots, sharing, services, links, `port-forward` and `mcp` (implemented on `main` for `v0.2.0`; not in `v0.1.0`), remote compute, `usage`, `metering summary` and `metering ledger`, `hbx daemon` |
 | Full Linux and macOS builds | All of the above plus `control`, `dev-idp`, `node`, `agent`, `doctor`, `tenant` and `metering adjust` |
 
-Global flags such as `--config FILE` and `--json` go before the command. Without `--config` or `HBX_CONFIG`, the CLI reads `.hbx/client.json`. JSON output never includes saved tokens or transport addresses.
+Global flags such as `--config FILE` and `--json` go before the command. Without `--config` or `HBX_CONFIG`, the CLI reads `.hbx/client.json`. Exception: `hbx mcp` never implicitly reads `.hbx/client.json` from the current working directory; by default it reads only `~/.hbx/client.json` in your home directory (falling back to `~/.sbx/client.json`), or an explicit `--config` / `HBX_CONFIG`. JSON output never includes saved tokens or transport addresses.
 
 ## Sign in
 

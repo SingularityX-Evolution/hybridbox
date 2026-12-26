@@ -74,23 +74,30 @@ hbx --config .hbx/client.json --json list
 
 ## 5. Add a node and create a sandbox
 
-On a Linux machine with KVM or an Apple Silicon Mac, enroll it as a node (see [Node enrollment and runtimes](/en/docs/guides/nodes/)), then create and use a sandbox:
+On a Linux machine with KVM or an Apple Silicon Mac, enroll it as a node (see [Node enrollment and runtimes](/en/docs/guides/nodes/)). First, create a sandbox and run commands inside it:
 
 ```sh
 hbx create dev-box --node NODE --runtime linux-firecracker \
   --environment /absolute/path/env.json --cpu 2 --memory 2048 --disk 4 --wait
 hbx exec dev-box -- uname -a
 hbx exec dev-box --stdin -- tar xf - -C /workspace < project.tar
-hbx stop dev-box --wait
 ```
 
-Use `--runtime mac-vz` on a Mac. The environment file must be one the node has approved. Stopping keeps the `/workspace` disk; `hbx delete` removes the compute and also keeps the work disk.
+Use `--runtime mac-vz` on a Mac. The environment file must be one the node has approved.
 
-**Optional — take a `/workspace` snapshot** (run only if you started the control plane with snapshot storage and a KEK in step 3, Option B):
+**Optional — take a `/workspace` snapshot** (run while the sandbox is still `running`, and only if you started the control plane with snapshot storage and a KEK in step 3, Option B):
 
 ```sh
 hbx snapshot create dev-box --name first --wait
 ```
+
+Finally, stop the sandbox when you are done:
+
+```sh
+hbx stop dev-box --wait
+```
+
+Stopping keeps the `/workspace` disk; `hbx delete` removes the compute and also keeps the work disk.
 
 ## 6. Clean up
 
