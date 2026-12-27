@@ -16,7 +16,7 @@ Exit codes distinguish runtime failure (`1`), usage (`2`), authentication or aut
 
 ## Install and verify
 
-Install `hbx` with the SHA-256 verified scripts in [Quickstart](/en/docs/quickstart/), or use the pinned `v0.2.0` manifests in [packaging/README.md](https://github.com/SingularityX-Evolution/hybridbox/blob/main/packaging/README.md) via a local Homebrew Tap or Scoop bucket (Hybridbox is not yet in official `homebrew-core` or Scoop `main`):
+Install `hbx` with the SHA-256 verified scripts in [Quickstart](/en/docs/quickstart/), or use the pinned `v0.3.0` manifests in [packaging/README.md](https://github.com/SingularityX-Evolution/hybridbox/blob/main/packaging/README.md) via a local Homebrew Tap or Scoop bucket (Hybridbox is not yet in official `homebrew-core` or Scoop `main`):
 
 ```sh
 # macOS (Apple Silicon) or Linux via a local Homebrew tap
@@ -32,7 +32,7 @@ scoop install .\packaging\scoop\hbx.json
 hbx version
 ```
 
-These manifests install `v0.2.0`, which lacks `hbx ssh` and `hbx mcp init`. Check `hbx version` first. In `v0.3.0`, generate completions with `hbx completion zsh` or substitute `bash`, `fish` or `powershell`. Use `hbx update --check` to check for updates. `hbx update` verifies the binary against the release’s `SHA256SUMS` before replacement.
+Check that `hbx version` reports `v0.3.0`. Generate completions with `hbx completion zsh` or substitute `bash`, `fish` or `powershell`. Use `hbx update --check` to check for updates. `hbx update` verifies the binary against the release’s `SHA256SUMS` before replacement.
 
 ## Sign in
 

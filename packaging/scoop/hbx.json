@@ -1,12 +1,12 @@
 {
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Self-hosted microVM sandbox CLI for AI coding agents and developers (Windows pure-Go client and creator egress daemon)",
   "homepage": "https://hybridbox.singularity-x.ai/",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/SingularityX-Evolution/hybridbox/releases/download/v0.2.0/hbx-windows-amd64.exe#/hbx.exe",
-      "hash": "5190d5680c6ecf569e0e2656496c294bcc8642555be46fe48764176cfa330a61"
+      "url": "https://github.com/SingularityX-Evolution/hybridbox/releases/download/v0.3.0/hbx-windows-amd64.exe#/hbx.exe",
+      "hash": "7df430200f82db8ba0fa0c4ff1e516c02dd94b7055db40f4c39f8907f04b7a06"
     }
   },
   "bin": "hbx.exe",
