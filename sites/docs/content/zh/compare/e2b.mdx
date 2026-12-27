@@ -36,9 +36,21 @@ description: Hybridbox 与 E2B 在 AI 编程 Agent 沙箱上的坦诚对比：�
 | 出站网络 | 由沙箱平台提供受控的互联网访问 | 默认禁止；节点代理；或在 Mac 节点上经创建者本机的创建者侧出网，`<1s` Fail-Closed 断流 |
 | 团队与配额 | 托管服务上的团队账号 | 组织、项目、`owner`/`operator`/`viewer`、单沙箱共享、原子配额、`int64` 账本 |
 | 许可 | 开源部分为 Apache-2.0 | MIT |
-| 实测性能 | 见 E2B 自己的发布 | **Measured performance: not yet published（尚未发布实测性能）** |
+| 实测性能 | 本次未测 E2B | 下表列出 Hybridbox 两台主机的数据 |
 
-**Measured performance: not yet published（尚未发布实测性能）。** Hybridbox 尚未发布真实硬件基准结果。仓库包含基准脚本 [scripts/benchmarks/m2_benchmark.py](https://github.com/SingularityX-Evolution/hybridbox/blob/main/scripts/benchmarks/m2_benchmark.py)，它把 `simulated` 证据与 `hardware` 证据分开记录。仓库中目前只有 `--mode simulated` 的运行；设计文档中的数字是目标值，不是实测值。
+## Hybridbox 启动实测 · 2026-12-27
+
+每个有数据的项目各测三次，计时从本地运行时发起创建或领取，到实例确认就绪。每台 VM 配置 2 vCPU 和 2 GiB 内存。Linux 使用 Debian 13 嵌套 KVM 和 Firecracker v1.17.0，Mac 使用 M3 Ultra 和 Lima 2.2.1。
+
+| 耗时 (p50 / p95, ms) | KVM, amd64 | Apple VZ, arm64 |
+| --- | --- | --- |
+| 完整复制冷启动 | 20038.86 / 20041.34 | 56119.76 / 56680.19 |
+| CoW 冷启动 | 12413.41 / 12809.94 | 21784.29 / 24355.52 |
+| 预热池领取 | 2041.85 / 2068.00 | N/A |
+
+Linux 的 CoW 路径使用另行构建的内核和镜像。Mac 使用已制备的模板，测试工具在注册时移开了 Lima 新建的系统盘。Linux 预热领取 p95 超过 1.5 秒目标，CoW 的中位耗时降幅也未达到 50% 目标。Mac 两次预热均超时，未发生领取（N/A）。三次采样的 p95 仅供参考，本次未测 E2B 或客户端端到端耗时。
+
+[方法、原始样本和校验报告](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/benchmarks/v0.2-hardware/README.md)记录了采样限制。[scripts/benchmarks/m2_benchmark.py](https://github.com/SingularityX-Evolution/hybridbox/blob/main/scripts/benchmarks/m2_benchmark.py) 以 `--mode hardware` 校验 Linux 启动与快照数据及双向恢复。Mac 启动数据单列。
 
 ## 选择前先回答这几个问题
 
