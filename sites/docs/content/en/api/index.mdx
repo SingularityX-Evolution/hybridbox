@@ -62,7 +62,7 @@ There is no `GET /v1/sandboxes/{id}`: clients resolve an ID or name from the lis
 | GET | `/v1/snapshots/{id}` | Snapshot owner, or view permission on its source sandbox | `200 Snapshot` |
 | DELETE | `/v1/snapshots/{id}` | Snapshot owner / project owner | Snapshot deleted |
 
-Restore by creating a sandbox with `from_snapshot_id` (`hbx create --from-snapshot`). Without a configured store and key, snapshot routes return `501 snapshots_unavailable`. Chunk transfer uses short-lived presigned tickets under `/v1/snapshot-objects/`, used by nodes rather than by clients.
+Restore by creating a sandbox with `from_snapshot_id` (`hbx create --egress offline --from-snapshot SNAPSHOT_ID`). Without a configured store and key, snapshot routes return `501 snapshots_unavailable`. Chunk transfer uses short-lived presigned tickets under `/v1/snapshot-objects/`, used by nodes rather than by clients.
 
 ## Tenancy, metering and egress routes
 
@@ -100,7 +100,7 @@ Control-plane errors are a top-level object:
 
 | HTTP status | Meaning and typical codes |
 | --- | --- |
-| 400 | Invalid input: invalid_request, invalid_environment, invalid_action, invalid_mount, unsafe_egress |
+| 400 | Invalid input: invalid_request, invalid_environment, invalid_action, invalid_mount, egress_choice_required, unsafe_egress |
 | 401 | Missing or invalid authentication: unauthorized |
 | 403 | Permission or enrollment failure: forbidden, invalid_enrollment, access_revoked, egress_denied |
 | 404 | Unknown route, or an object that does not exist or is not visible: not_found |

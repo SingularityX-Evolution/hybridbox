@@ -6,6 +6,8 @@
 
 The vision is the project's headline: *share one computer, use a whole cluster*. Today that means your own and your team's machines. An open community compute pool (milestone **M3**, limited to `S0` public or sanitized workloads) and GPU passthrough with memory snapshots (milestone **M4**) are on the roadmap and are not available yet. Hybridbox is an independent open-source project, not an internal or proprietary component.
 
+**[v0.3.0 · 2026-12-27](CHANGELOG.md#030---2026-12-27)** adds [sandbox SSH](docs/ssh-access.md) with `hbx ssh`, [agent setup](skills/hybridbox/SKILL.md) with `hbx mcp init` for five clients, and configurable limits on registration and sandbox creation. With one eligible node and environment, `hbx create dev --egress offline --wait` works without a local manifest. See the [Linux and Apple Silicon startup measurements](docs/benchmarks/v0.2-hardware/README.md) for CoW and warm-pool timings.
+
 **Documentation:** [hybridbox.singularity-x.ai/en/docs/](https://hybridbox.singularity-x.ai/en/docs/) · [中文文档](https://hybridbox.singularity-x.ai/zh/docs/) · [llms.txt](https://hybridbox.singularity-x.ai/llms.txt)
 
 **Start here:** [What is Hybridbox?](https://hybridbox.singularity-x.ai/en/docs/what-is-hybridbox/) · [Self-hosted E2B alternative](https://hybridbox.singularity-x.ai/en/docs/compare/e2b/) · [Mac + Linux sandbox pool](https://hybridbox.singularity-x.ai/en/docs/guides/mac-linux-sandbox-pool/) · [Creator-side egress](https://hybridbox.singularity-x.ai/en/docs/security/creator-egress/) · [Threat model](https://hybridbox.singularity-x.ai/en/docs/security/threat-model/)
@@ -60,11 +62,11 @@ On Windows x64, run this in PowerShell. The default location is `%LOCALAPPDATA%\
 irm https://hybridbox.singularity-x.ai/install.ps1 | iex
 ```
 
-Both scripts resolve the latest tag from [GitHub Releases](https://github.com/SingularityX-Evolution/hybridbox/releases) (currently `v0.2.0`), check the binary against that tag’s `SHA256SUMS` before installation, then run `hbx version`. Set `HBX_VERSION` to pin a published tag or `HBX_INSTALL_DIR` to choose the installation directory. For the source examples below, replace `bin/hbx` with `hbx` if using the installed CLI.
+Both scripts resolve the latest tag from [GitHub Releases](https://github.com/SingularityX-Evolution/hybridbox/releases), check the binary against that tag’s `SHA256SUMS` before installation, then run `hbx version`. Set `HBX_VERSION` to pin a published tag or `HBX_INSTALL_DIR` to choose the installation directory. For the source examples below, replace `bin/hbx` with `hbx` if using the installed CLI.
 
 ### Homebrew and Scoop (`v0.2.0`)
 
-Pinned `v0.2.0` manifests live in [`packaging/`](packaging/README.md) with SHA-256 digests from the release `SHA256SUMS` (no background services or telemetry). Hybridbox is not yet in official `homebrew-core` or Scoop `main`; install via a local Homebrew Tap or Scoop manifest:
+These packages do not include the new SSH and MCP setup commands. Pinned `v0.2.0` manifests live in [`packaging/`](packaging/README.md) with SHA-256 digests from the release `SHA256SUMS` (no background services or telemetry). Hybridbox is not yet in official `homebrew-core` or Scoop `main`; install via a local Homebrew Tap or Scoop manifest:
 
 ```sh
 # macOS (Apple Silicon) or Linux (x86-64, arm64) via a local Homebrew tap
@@ -96,7 +98,7 @@ bin/hbx --help
 | All platforms | Login, sandbox lifecycle, snapshots, sharing, remote compute, connections, usage queries and `hbx daemon` |
 | Full Linux and macOS builds | All of the above plus `control`, `dev-idp`, `node`, `agent`, `doctor`, `tenant` and `metering adjust` |
 
-Windows always builds a pure Go client. On Linux or macOS, use `CGO_ENABLED=0 go build -tags hbx_client_only -o bin/client/hbx ./cmd/hbx` for the same command set without database drivers or server, guest and runtime packages. New logins default to `.hbx/client.json`. If it is absent, the CLI can still read `.sbx/client.json` without moving it.
+Windows always builds a pure Go client. On Linux or macOS, use `CGO_ENABLED=0 go build -tags hbx_client_only -o bin/client/hbx ./cmd/hbx` for the same command set without database drivers or server, guest and runtime packages. New logins default to `~/.hbx/client.json`. Override it with `--config FILE` or `HBX_CONFIG` (the flag wins). For compatibility the CLI also checks `.hbx/client.json` and `.sbx/client.json` in the working directory, then `~/.sbx/client.json`. MCP stdio skips the working directory.
 
 For all four release targets, run `./scripts/build.sh` in a Git checkout with Python 3.12 (defaults to requiring 20 GiB free; override via `SBX_BUILD_MIN_FREE_GB=4` in CI). The script builds 12 binaries, checks client-only dependencies on every target, and writes SHA-256 checksums to `bin/manifest.json`. Windows receives only `hbx.exe`. On Apple Silicon, `python3 scripts/bootstrap.py` optionally installs the pinned Go toolchain inside the checkout.
 

@@ -1,16 +1,18 @@
 ---
 title: CLI guide
-description: Use the hbx command-line tool to sign in, create and manage sandboxes, run commands, open terminals, take snapshots, share sandboxes, forward ports and query usage.
+description: Sign in, select a project, create sandboxes, configure SSH and MCP clients, run commands and manage snapshots, sharing, port forwarding and usage with hbx.
 ---
 
-`hbx` is the single command-line tool for Hybridbox. Run `hbx --help` to see the commands in your build.
+`hbx` is the single command-line tool for Hybridbox. Run `hbx --help` to see the commands in your build. This guide covers `v0.3.0` (2026-12-27).
 
 | Build | Commands |
 | --- | --- |
-| Every build (macOS, Linux, Windows) | Sign-in, sandbox lifecycle, `exec`, `terminal`, snapshots, sharing, services, links, `port-forward` and `mcp` (shipped in `v0.2.0`, released 2026-12-27; not in superseded `v0.1.0`), remote compute, `usage`, `metering summary` and `metering ledger`, `hbx daemon` |
+| Every build (macOS, Linux, Windows) | Sign-in, sandbox lifecycle, `exec`, `terminal`, snapshots, sharing, services, links, `port-forward`, `ssh`, `mcp` and `mcp init`, remote compute, `usage`, `metering summary` and `metering ledger`, `hbx daemon` |
 | Full Linux and macOS builds | All of the above plus `control`, `dev-idp`, `node`, `agent`, `doctor`, `tenant` and `metering adjust` |
 
-Global flags such as `--config FILE` and `--json` go before the command. Without `--config` or `HBX_CONFIG`, the CLI reads `.hbx/client.json`. Exception: `hbx mcp` never implicitly reads `.hbx/client.json` from the current working directory; by default it reads only `~/.hbx/client.json` in your home directory (falling back to `~/.sbx/client.json`), or an explicit `--config` / `HBX_CONFIG`. JSON output never includes saved tokens or transport addresses.
+Place global flags on either side of the command before `--`. The aliases `ls`, `rm` and `forward` stand for `list`, `delete` and `port-forward`. Piped inspection commands emit JSON automatically. Use `-o text` to opt out or `--json` for explicit script output.
+
+Exit codes distinguish runtime failure (`1`), usage (`2`), authentication or authorization (`3`), missing resources (`4`), conflict or quota (`5`) and transient failure (`75`). Guest commands pass through their own exit status.
 
 ## Install and verify
 
@@ -30,7 +32,13 @@ scoop install .\packaging\scoop\hbx.json
 hbx version
 ```
 
+These manifests install `v0.2.0`, which lacks `hbx ssh` and `hbx mcp init`. Check `hbx version` first. In `v0.3.0`, generate completions with `hbx completion zsh` or substitute `bash`, `fish` or `powershell`. Use `hbx update --check` to check for updates. `hbx update` verifies the binary against the release’s `SHA256SUMS` before replacement.
+
 ## Sign in
+
+Run `hbx login` to discover the issuer through `GET /v1/discovery` and save your login to `~/.hbx/client.json`. Check identity and config path with `hbx whoami`, list projects with `hbx project list`, switch with `hbx project use ID_OR_NAME` and clear the active login with `hbx logout`.
+
+For self-hosting, you can specify a separate file as below. Set `HBX_CONFIG` to that file for subsequent examples. `--config` takes precedence over `HBX_CONFIG`. Default reads try the home config first, then the working directory’s `.hbx/client.json` and `.sbx/client.json`, then `~/.sbx/client.json`. MCP stdio skips both working-directory fallbacks. JSON output omits saved login tokens and transport addresses.
 
 ```sh
 hbx --config CLIENT.json login --url https://control.your-domain.internal \
@@ -43,6 +51,10 @@ hbx --config CLIENT.json operations
 Login uses the OIDC authorization code flow with S256 PKCE on a random loopback port. It verifies state, nonce, issuer, audience and signature, then saves the token in a mode-`0600` file. Do not paste the token or the login URL into documents or shared logs.
 
 ## Create, stop, start, resize and delete
+
+Check `hbx catalog` first. With one eligible node and environment, `hbx create dev-box --egress offline --wait` infers both without a local `env.json`. Otherwise pass `--node NODE --env-id ENV_ID` or supply a manifest as below. Specify an egress mode on create and restore.
+
+Create, start, stop and delete wait up to five minutes by default. Use `--no-wait` to return an operation ID immediately. Scripted sandbox and snapshot deletion require `--yes`.
 
 ```sh
 hbx create dev-box --egress offline --node NODE --runtime mac-vz --environment ENV.json \
@@ -70,6 +82,24 @@ hbx terminal dev-box --cols 100 --rows 30
 ```
 
 `exec` sends a structured argv, working directory, environment, stdin (up to 4 MiB) and timeout; there is no shell-string endpoint. `hbx terminal` speaks NDJSON on stdin and stdout, not a raw TTY: input events are `{"type":"input","data":"BASE64"}`, `{"type":"resize","cols":100,"rows":30}` and `{"type":"close"}`; output events are `ready`, `output` and `exit`. An active terminal renews its 5-minute grant in place. Five minutes without input or output closes it.
+
+## Connect with SSH
+
+You need an active login, sandbox `use` permission, local OpenSSH and an Ed25519 key. The guest requires an updated helper, OpenSSH server and a pinned host key.
+
+```sh
+hbx ssh key add dev-box --key ~/.ssh/id_ed25519.pub
+hbx ssh key list dev-box
+hbx ssh dev-box -- uname -a
+hbx ssh config dev-box --alias dev-shell --write
+ssh dev-shell
+```
+
+The node manages `authorized_keys` per user and starts a separate `sshd -i` for each connection. The alias uses `hbx ssh-proxy` and supports `scp`, `sftp` and `rsync`. SSH forwarding is disabled. Removing the local alias leaves access intact. Revoke the key with `hbx ssh key remove dev-box --id KEY_ID`. See [SSH access](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/ssh-access.md).
+
+## Configure an MCP client
+
+Preview the path and command with `hbx mcp init codex --dry-run`. After reviewing them, run `hbx mcp init codex` and restart the client. Substitute `claude`, `cursor`, `opencode` or `antigravity` for `codex` as needed. See the [MIT-licensed agent skill](https://github.com/SingularityX-Evolution/hybridbox/blob/main/skills/hybridbox/SKILL.md) for automation examples.
 
 ## Snapshots
 

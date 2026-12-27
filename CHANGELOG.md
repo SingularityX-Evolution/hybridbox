@@ -6,7 +6,35 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-- Require an explicit exit on sandbox creation and restore. Add tunnel-only public web access on Firecracker, managed relay profiles, local subscriptions, SOCKS5 CONNECT and stopped-instance migration. See [egress setup](docs/egress-choice.md).
+## [0.3.0] - 2026-12-27
+
+### Runtime & Startup Performance
+
+- Linux Firecracker binds the kernel `fs-verity` digest of a sealed root image to its approved SHA-256 after the first full check. Mutable images still require a full read. On Linux KVM, median CoW startup was **4.57s** versus 9.50s for a full copy (**-51.85%**). Ready-pool claims took **1.17s p50 / 1.23s p95**.
+- Apple Silicon nodes now wait for Lima startup to finish before replacing the bootstrap key and verifying the blank VM. Ready-pool claims took **456.89ms p50 / 582.84ms p95**.
+- [Hardware results](docs/benchmarks/v0.2-hardware/README.md) show `m2_benchmark.py --mode hardware` returned exit 0 on both hosts. Each path ran three times with preverified Linux images or a prepared Mac template. Claims exclude pool prefill. Linux missed the 500ms stretch target.
+
+### CLI Tier 1 UX & Agent Ergonomics
+
+- Put global flags before or after the command up to `--`. Use `ls`, `rm` and `forward` as aliases for `list`, `delete` and `port-forward`. Piped inspection commands default to JSON. [Exit codes](cmd/hbx/README.md) distinguish usage, access, missing resources, conflicts and transient failures.
+- Default logins use `~/.hbx/client.json`. Check or switch context with `hbx whoami`, `hbx project use` and `hbx logout`. Login can discover the issuer through `GET /v1/discovery`.
+- With one eligible node and environment, `hbx create dev --egress offline --wait` needs no local `env.json`. Create, start, stop and delete wait by default. Generate shell completions with `hbx completion` and upgrade with `hbx update`, which checks the binary against the release’s `SHA256SUMS`.
+- `hbx mcp init` configures Claude Code, Codex, Cursor, OpenCode and Antigravity. The [MIT-licensed agent skill](skills/hybridbox/SKILL.md) covers setup and automation.
+
+### Independent Sandbox SSH
+
+- `hbx ssh key add` manages per-user `authorized_keys` in one step. Each connection runs an independent `sshd -i` without exposing port 22 or changing management keys. Use `hbx ssh` directly or `hbx ssh config` with `hbx ssh-proxy` for native `ssh`, `scp`, `sftp` and `rsync`. See [SSH access](docs/ssh-access.md) for prerequisites and forwarding restrictions.
+- Revocation normally closes live streams in `<1s` with event delivery. Grant issuance tolerates up to 5s of cross-host clock skew. Expiry and SSH confirmation deadlines remain strict.
+
+### Control Plane Public-Beta Hardening & AEO Tooling
+
+- G3 adds configurable open-registration caps and rate limits, plus global rate and global/per-user concurrency limits on sandbox creation. No database schema changes are required.
+- Fixed first-run Linux node package probes and graceful Firecracker shutdown on Linux `amd64`. In-flight launches now count toward admission.
+- [Weekly AEO probes](scripts/aeo/README.md) score responses to 32 English and Chinese queries against 20 reference facts and produce JSON and Markdown reports.
+
+### Egress and relay discovery
+
+- Creation and restore require an explicit egress choice, including in MCP. Choose a creator daemon, a managed relay or offline mode. Firecracker supports tunnel-only public web access. Added local proxy subscriptions, SOCKS5 CONNECT and migration for stopped instances. The gateway can optionally publish a public DERP map from verified onboarding metadata. See [egress setup](docs/egress-choice.md).
 
 ## [0.2.0] — 2026-12-27
 

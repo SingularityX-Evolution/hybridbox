@@ -21,13 +21,18 @@ The control plane first records the desired state and an operation; the node age
     "image_sha256": "REPLACE_WITH_VERIFIED_64_CHARACTER_LOWERCASE_SHA256"
   },
   "resources": { "vcpu": 2, "memory_mib": 2048, "disk_gib": 4 },
+  "network_policy": { "egress_mode": "disabled" },
   "trusted_lab": false
 }
 ```
 
+The control plane defaults to `--egress-choice enforce`. Supply `network_policy` with an explicit `egress_mode` on creation, including restores with `from_snapshot_id`. Omitting the policy returns `400 egress_choice_required`. The example uses `disabled`, equivalent to CLI `--egress offline`.
+
+Linux Firecracker and Apple Silicon Mac nodes support [creator-side egress](/en/docs/security/creator-egress/). For tunnel access to public TCP ports 80 and 443, set `egress_mode: "creator"`, the daemon’s `egress_node_id` and `proxy_public_web: true`. For a managed relay, use `egress_mode: "relay"` and also supply `egress_profile_id`.
+
 `runtime` is `mac-vz` or `linux-firecracker`. Firecracker environments also need `kernel` and `kernel_sha256`. The environment refers to files on the node, never a download URL, and the node's allowlist must approve the same environment. Resources start at 1 vCPU, 256 MiB of memory and a 1 GiB work disk at the protocol level; nodes apply their own budgets.
 
-Optional `mounts` reference storage profiles; targets must be under `/data/` with no path traversal, and a required mount that fails keeps the sandbox from becoming ready. Optional `from_snapshot_id` restores a Type A snapshot into the new work disk. Optional `network_policy` sets egress, for example creator-side egress. A mismatch with the node's capabilities, architecture or isolation returns `409 capability_mismatch`.
+Optional `mounts` reference storage profiles; targets must be under `/data/` with no path traversal, and a required mount that fails keeps the sandbox from becoming ready. Optional `from_snapshot_id` restores a Type A snapshot into the new work disk. A mismatch with the node's capabilities, architecture or isolation returns `409 capability_mismatch`.
 
 Do not send server-assigned fields such as `id`, `owner`, `work_disk_id`, `revision`, `generation`, `boot_id`, `desired`, `observed`, `readiness` or `access`. A new sandbox starts with revision and generation 1, desired `running`, observed `provisioning` and readiness `notready`.
 

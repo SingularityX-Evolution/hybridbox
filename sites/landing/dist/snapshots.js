@@ -99,7 +99,7 @@ export function startSnapshots(root, picture) {
   const steps = [
     () => { ids = []; print(screen, 'hbx snapshot create research --name before-refactor --wait'); return 'ready'; },
     () => { ids = ['snap-' + hex()]; print(screen, 'hbx snapshot create research --name before-refactor --wait', made(ids[0], 'before-refactor')); return 'stored'; },
-    () => { print(screen, 'hbx create research-mac --node mac-mini --runtime mac-vz \\\n    --environment env-mac.json --from-snapshot ' + ids[0] + ' --wait\n$ hbx exec research-mac -- ls /workspace/shop', 'cart.py\ntest_cart.py'); return 'restored'; },
+    () => { print(screen, 'hbx create research-mac --egress offline --node mac-mini --runtime mac-vz \\\n    --environment env-mac.json --from-snapshot ' + ids[0] + ' --wait\n$ hbx exec research-mac -- ls /workspace/shop', 'cart.py\ntest_cart.py'); return 'restored'; },
     () => { print(screen, 'hbx exec research --stdin --cwd /workspace/shop -- git apply < refactor.patch'); return 'changed'; },
     () => {
       const next = 'snap-' + hex(), box = 'sbx-' + hex();

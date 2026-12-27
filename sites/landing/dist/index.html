@@ -114,7 +114,7 @@
     </div>
     <div class="console">
       <div class="console-bar"><span data-t="simulation">Simulation</span><button type="button" data-more-output hidden data-t="moreOutput">Show all</button></div>
-      <pre tabindex="0" data-console><code><span class="line cmd">$ hbx create research --node studio \
+      <pre tabindex="0" data-console><code><span class="line cmd">$ hbx create research --egress offline --node studio \
     --runtime linux-firecracker --environment env.json \
     --cpu 2 --memory 2048 --disk 4 --wait
 $ hbx exec research --stdin -- tar xf - -C /workspace &lt; shop.tar
@@ -166,15 +166,15 @@ $ hbx delete research --wait</span></code></pre>
   <div class="split">
     <div class="words">
       <h2 id="network-h" data-t="netH">Use your own network—not the node’s exit</h2>
-      <p data-t="netP">Direct internet access is blocked by default; a node may provide a controlled proxy. On Apple Silicon Mac nodes, creator egress tunnels a sandbox’s outbound HTTP/HTTPS traffic through your own machine or its local proxy—upstream proxy credentials never leave your device, and a disconnect never falls back to the node. <a href="https://hybridbox.singularity-x.ai/en/docs/security/creator-egress/">How creator egress works</a></p>
-      <details class="info"><summary data-t="more">More</summary><p data-t="netMoreInfo">Create the sandbox on a Mac node with <code>egress_mode: "creator"</code>, your machine as <code>egress_node_id</code>, and destination rules (<code>allow_public_internet: true</code> and/or an <code>l4_allowlist</code>); without them the daemon denies every destination. On Linux Firecracker nodes, those destination flags are rejected (<code>400 unsafe_egress</code>) to prevent host NAT bypass, so creator egress grants no outbound access on Linux today. Upstream proxy addresses and credentials stay strictly on your device.</p></details>
+      <p data-t="netP">Linux Firecracker and Mac VZ nodes support creator egress. Run <code>hbx daemon</code> on your machine to route sandbox HTTP/HTTPS traffic through your network or local proxy. Proxy credentials stay on your machine. If the tunnel closes, traffic stops. <a href="https://hybridbox.singularity-x.ai/en/docs/security/creator-egress/">How creator egress works</a></p>
+      <details class="info"><summary data-t="more">More</summary><p data-t="netMoreInfo">Choose an exit on create or restore. Use <code>--egress creator</code> for your daemon, <code>--egress clash --clash-file FILE</code> for a new relay profile, <code>--egress relay --egress-profile ID</code> to reuse one, or <code>--egress offline</code> for no outbound access. Select a daemon with <code>--egress-node ID</code> if several are available. For public web access the CLI sets <code>proxy_public_web: true</code> on the tunnel for TCP ports 80 and 443.</p></details>
     </div>
     <div class="panel">
       <div class="do needs-script"><button type="button" class="key" data-act="stop" data-t="netStop">Stop hbx daemon</button></div>
       <p class="result" data-result role="status" data-t="netR0">Open. Outbound traffic leaves through your machine.</p>
       <div class="console">
         <div class="console-bar"><span data-t="simulation">Simulation</span></div>
-        <pre tabindex="0" data-console><code><span class="line cmd">$ hbx exec research-mac -- \
+        <pre tabindex="0" data-console><code><span class="line cmd">$ hbx exec web -- \
     curl -sS -o /dev/null -w '%{http_code}\n' https://pypi.org/</span>
 <span class="line out">200</span></code></pre>
       </div>
@@ -188,7 +188,7 @@ $ hbx delete research --wait</span></code></pre>
     </div>
     <noscript><img class="still" loading="lazy" src="still-network-on.webp" alt=""></noscript>
     <div class="tags">
-      <button type="button" class="tag" data-tag="box" data-t="netBox">Sandbox on a Mac node</button>
+      <button type="button" class="tag" data-tag="box" data-t="netBox">Sandbox</button>
       <button type="button" class="tag" data-tag="laptop" data-t="netLaptop">Your machine</button>
       <button type="button" class="tag" data-tag="web" data-t="netWeb">The internet</button>
     </div>
@@ -395,8 +395,8 @@ NEGATIVE BALANCE     false</span></code></pre>
   <ol class="first">
     <li><h3 data-t="start1">Sign in</h3><pre tabindex="0"><code>hbx login --url https://control.your-domain.internal \
   --issuer https://idp.your-domain.internal --ca ca.pem</code></pre></li>
-    <li><h3 data-t="start3">Create a sandbox</h3><p data-t="start3Note">Use an <code>env.json</code> manifest approved by the target node (Linux Firecracker requires <code>kernel</code> and <code>kernel_sha256</code>; see <a href="https://hybridbox.singularity-x.ai/en/docs/api/lifecycle/">the lifecycle API</a>).</p><pre tabindex="0"><code>hbx nodes
-hbx create research --node studio \
+    <li><h3 data-t="start3">Create a sandbox</h3><p data-t="start3Note">Replace <code>studio</code> with your node ID and use its approved <code>env.json</code> manifest (Linux Firecracker requires <code>kernel</code> and <code>kernel_sha256</code>; see <a href="https://hybridbox.singularity-x.ai/en/docs/api/lifecycle/">the lifecycle API</a>).</p><pre tabindex="0"><code>hbx nodes
+hbx create research --egress offline --node studio \
   --runtime linux-firecracker --environment env.json --wait</code></pre></li>
     <li><h3 data-t="start4">Run something in it</h3><pre tabindex="0"><code>hbx exec research --stdin -- tar xf - -C /workspace &lt; shop.tar
 hbx exec research --cwd /workspace/shop -- python3 -m unittest</code></pre></li>

@@ -127,7 +127,7 @@ export function startUse(root, picture) {
     create() {
       const f = form(), node = NODES[f.node];
       box = { ...f, id: 'sbx-' + hex(), revision: 0 };
-      operationOutput(`hbx create research --node ${f.node} \\\n    --runtime ${node.runtime} --environment env.json \\\n    --cpu ${f.cpu} --memory ${f.memory} --disk ${f.disk} --wait`, operation('create'));
+      operationOutput(`hbx create research --egress offline --node ${f.node} \\\n    --runtime ${node.runtime} --environment env.json \\\n    --cpu ${f.cpu} --memory ${f.memory} --disk ${f.disk} --wait`, operation('create'));
       picture.set({ mac: node.mac, exists: true, running: true, kept: false, parcel: false, files: 0, changes: 0 });
       mark();
       return [1700, 'running', 'rCreated', f];
@@ -224,7 +224,7 @@ export function startUse(root, picture) {
   });
   function showForm() {
     const f = form();
-    print(screen, `hbx create research --node ${f.node} \\\n    --runtime ${NODES[f.node].runtime} --environment env.json \\\n    --cpu ${f.cpu} --memory ${f.memory} --disk ${f.disk} --wait`);
+    print(screen, `hbx create research --egress offline --node ${f.node} \\\n    --runtime ${NODES[f.node].runtime} --environment env.json \\\n    --cpu ${f.cpu} --memory ${f.memory} --disk ${f.disk} --wait`);
   }
   showForm();
   onLanguage(paint);
