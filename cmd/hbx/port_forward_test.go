@@ -114,6 +114,8 @@ func TestPortForwardInitialGrantAndRenewalClassification(t *testing.T) {
 		func(g *protocol.Grant) { g.ServiceID = "svc-a" },
 		func(g *protocol.Grant) { g.TargetSandboxID = "sbx-other" },
 		func(g *protocol.Grant) { g.SourcePeerKey = "other-peer" },
+		func(g *protocol.Grant) { g.IssuedAt = now.Add(5*time.Second + time.Millisecond) },
+		func(g *protocol.Grant) { g.ExpiresAt = now },
 		func(g *protocol.Grant) { g.ExpiresAt = now.Add(6 * time.Minute) },
 	} {
 		g := grant

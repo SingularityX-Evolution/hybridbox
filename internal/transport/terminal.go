@@ -256,16 +256,16 @@ func terminalGrant(signed protocol.SignedGrant, now time.Time) (protocol.Grant, 
 		return g, errors.New("invalid terminal grant signature")
 	}
 	if err := json.Unmarshal(raw, &g); err != nil {
-		return g, err
+		return g, errors.New("invalid terminal grant payload")
 	}
 	canonical, err := json.Marshal(g)
 	if err != nil || !bytes.Equal(raw, canonical) {
 		return g, errors.New("noncanonical terminal grant payload")
 	}
-	if g.Action != "exec" || g.LinkID != "" || g.ServiceID != "" || g.SourceSandboxID != "" || g.SourceNodeID != "" || g.SourceGeneration != 0 || g.SourceLeaseEpoch != 0 || g.ProbeNonce != "" || !protocol.ValidID(g.ID) || g.Actor == "" || g.Project == "" || !ValidPeerKey(g.SourcePeerKey) || !protocol.ValidID(g.TargetNodeID) || !protocol.ValidID(g.TargetSandboxID) || g.TargetGeneration < 1 || g.TargetLeaseEpoch < 0 || g.PolicyRevision < 0 || g.IssuedAt.IsZero() || g.IssuedAt.After(now) || !g.ExpiresAt.After(now) || g.ExpiresAt.Sub(g.IssuedAt) > authz.MaxGrantTTL {
-		return g, errors.New("invalid or expired terminal grant")
+	if g.Action != "exec" || g.LinkID != "" || g.ServiceID != "" || g.SourceSandboxID != "" || g.SourceNodeID != "" || g.SourceGeneration != 0 || g.SourceLeaseEpoch != 0 || g.ProbeNonce != "" || !protocol.ValidID(g.ID) || g.Actor == "" || g.Project == "" || !ValidPeerKey(g.SourcePeerKey) || !protocol.ValidID(g.TargetNodeID) || !protocol.ValidID(g.TargetSandboxID) || g.TargetGeneration < 1 || g.TargetLeaseEpoch < 0 || g.PolicyRevision < 0 {
+		return g, errors.New("invalid terminal grant scope")
 	}
-	return g, nil
+	return g, authz.ValidateGrantTime(g, now)
 }
 
 func validateTerminalRenewal(old, next protocol.Grant, now time.Time) error {

@@ -84,6 +84,7 @@ func TestTerminalInitialGrantBindsSandboxPeerAndLifetime(t *testing.T) {
 		func(g *protocol.Grant) { g.TargetSandboxID = "sbx-other" },
 		func(g *protocol.Grant) { g.SourcePeerKey = "other-peer" },
 		func(g *protocol.Grant) { g.Project = "other-project" },
+		func(g *protocol.Grant) { g.IssuedAt = now.Add(5*time.Second + time.Millisecond) },
 		func(g *protocol.Grant) { g.ExpiresAt = now.Add(6 * time.Minute) },
 		func(g *protocol.Grant) { g.ExpiresAt = now.Add(-time.Second) },
 		func(g *protocol.Grant) { g.SourceNodeID = "node-source" },

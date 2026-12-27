@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/authz"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
 )
@@ -106,7 +107,7 @@ func (s *Server) probeNode(ctx context.Context, token string, identity Identity,
 	}
 	var grant protocol.Grant
 	payload, err := base64.RawURLEncoding.DecodeString(connection.Grant.Payload)
-	if err != nil || json.Unmarshal(payload, &grant) != nil || grant.Actor != identity.Subject || grant.Project != identity.Project || grant.TargetNodeID != nodeID || grant.SourcePeerKey != peer.PeerKey() || grant.ProbeNonce != nonce || grant.Action != "node-probe" || grant.TargetLeaseEpoch < 1 || grant.SourceLeaseEpoch != 0 || grant.TargetSandboxID != "" || grant.SourceSandboxID != "" || grant.SourceNodeID != "" || grant.ServiceID != "" || grant.LinkID != "" || grant.TargetGeneration != 0 || grant.SourceGeneration != 0 || !protocol.ValidID(grant.ID) || grant.PolicyRevision < 1 || grant.IssuedAt.After(s.now().Add(5*time.Second)) || !s.now().Before(grant.ExpiresAt) || !grant.ExpiresAt.After(grant.IssuedAt) || grant.ExpiresAt.Sub(grant.IssuedAt) > 15*time.Second {
+	if err != nil || json.Unmarshal(payload, &grant) != nil || grant.Actor != identity.Subject || grant.Project != identity.Project || grant.TargetNodeID != nodeID || grant.SourcePeerKey != peer.PeerKey() || grant.ProbeNonce != nonce || grant.Action != "node-probe" || grant.TargetLeaseEpoch < 1 || grant.SourceLeaseEpoch != 0 || grant.TargetSandboxID != "" || grant.SourceSandboxID != "" || grant.SourceNodeID != "" || grant.ServiceID != "" || grant.LinkID != "" || grant.TargetGeneration != 0 || grant.SourceGeneration != 0 || !protocol.ValidID(grant.ID) || grant.PolicyRevision < 1 || authz.ValidateGrantTime(grant, s.now()) != nil || grant.ExpiresAt.Sub(grant.IssuedAt) > 15*time.Second {
 		return errors.New("node probe grant mismatch")
 	}
 	peer.SetAddress(connection.Address)

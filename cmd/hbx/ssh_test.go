@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -15,13 +16,61 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/authz"
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/tailscale/tailcat"
 	"golang.org/x/crypto/ssh"
 	"tailscale.com/types/key"
 )
+
+func TestSSHProxyGrantClockDiagnostics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		node := tailcat.NewPrivateKey()
+		peer := key.NewNode().Public().String()
+		b := protocol.SSHBinding{
+			Subject: "alice", Project: "test", SandboxID: "sbx-a", NodeID: "node-a",
+			NodePeerKey: node.Private.Public().String(), BootID: "boot-a", Generation: 1,
+			HostKeySHA256: "SHA256:" + strings.Repeat("A", 43), KeyRevision: 1, Profile: protocol.SSHShell,
+		}
+		c := protocol.Connection{Address: string(node.Public.Addr()), SSH: &b}
+		now := time.Now().UTC()
+		g := protocol.Grant{
+			ID: "grant-a", Actor: b.Subject, Project: b.Project, SourcePeerKey: peer,
+			TargetNodeID: b.NodeID, TargetSandboxID: b.SandboxID, TargetGeneration: b.Generation,
+			Action: protocol.ActionSSHTunnel, TargetBootID: b.BootID, PolicyRevision: 1,
+			SSHProfile: b.Profile, SSHKeyRevision: b.KeyRevision, SSHHostKeySHA256: b.HostKeySHA256,
+			IssuedAt: now.Add(5 * time.Second), ExpiresAt: now.Add(time.Minute),
+		}
+		check := func(g protocol.Grant) error {
+			raw, err := json.Marshal(g)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.Grant = protocol.SignedGrant{Payload: base64.RawURLEncoding.EncodeToString(raw), Signature: strings.Repeat("A", 86)}
+			_, err = sshProxyGrant(c, b, peer)
+			return err
+		}
+		if err := check(g); err != nil {
+			t.Fatal(err)
+		}
+		g.IssuedAt = g.IssuedAt.Add(time.Millisecond)
+		if err := check(g); !errors.Is(err, authz.ErrGrantClockSkew) || !strings.Contains(err.Error(), "check system clock") {
+			t.Fatalf("missing clock diagnostic: %v", err)
+		}
+		g.IssuedAt, g.ExpiresAt = now.Add(-time.Minute), now
+		if err := check(g); !errors.Is(err, authz.ErrGrantExpired) {
+			t.Fatalf("missing expiry diagnostic: %v", err)
+		}
+		g.ExpiresAt, g.Actor = now.Add(time.Minute), "other"
+		if err := check(g); err == nil || err.Error() != "SSH grant scope mismatch" {
+			t.Fatalf("wrong scope diagnostic: %v", err)
+		}
+	})
+}
 
 func localSSHFixture(t *testing.T, root string, seed byte) sshLocal {
 	k, _ := ssh.NewPublicKey(ed25519.NewKeyFromSeed(bytes.Repeat([]byte{seed}, 32)).Public())

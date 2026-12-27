@@ -660,28 +660,28 @@ func portForwardGrant(signed protocol.SignedGrant, now time.Time) (protocol.Gran
 func parseRenewableGrant(signed protocol.SignedGrant, now time.Time, action string) (protocol.Grant, error) {
 	var g protocol.Grant
 	if len(signed.Payload) > 16384 || len(signed.Signature) != 86 {
-		return g, errors.New("invalid port-forward grant size")
+		return g, errors.New("invalid renewable grant size")
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(signed.Payload)
 	if err != nil || len(raw) > 16384 {
-		return g, errors.New("invalid port-forward grant payload")
+		return g, errors.New("invalid renewable grant payload")
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(signed.Signature)
 	if err != nil || len(sig) != 64 {
-		return g, errors.New("invalid port-forward grant signature")
+		return g, errors.New("invalid renewable grant signature")
 	}
 	if err := json.Unmarshal(raw, &g); err != nil {
-		return g, err
+		return g, errors.New("invalid renewable grant payload")
 	}
 	canonical, err := json.Marshal(g)
 	if err != nil || !bytes.Equal(raw, canonical) {
-		return g, errors.New("noncanonical port-forward grant payload")
+		return g, errors.New("noncanonical renewable grant payload")
 	}
 	pf := action == "port-forward" && !g.HasSSHScope() && g.TargetPort >= 1 && g.TargetPort <= 65535 && !protocol.IsReservedGuestPort(g.TargetPort)
-	if g.Action != action || (!pf && !g.ValidSSHScope()) || g.LinkID != "" || g.ServiceID != "" || g.SourceSandboxID != "" || g.SourceNodeID != "" || g.SourceGeneration != 0 || g.SourceLeaseEpoch != 0 || g.ProbeNonce != "" || !protocol.ValidID(g.ID) || g.Actor == "" || g.Project == "" || !ValidPeerKey(g.SourcePeerKey) || !protocol.ValidID(g.TargetNodeID) || !protocol.ValidID(g.TargetSandboxID) || g.TargetGeneration < 1 || g.TargetLeaseEpoch < 0 || g.PolicyRevision < 0 || g.IssuedAt.IsZero() || g.IssuedAt.After(now) || !g.ExpiresAt.After(now) || g.ExpiresAt.Sub(g.IssuedAt) > authz.MaxGrantTTL {
-		return g, errors.New("invalid or expired port-forward grant")
+	if g.Action != action || (!pf && !g.ValidSSHScope()) || g.LinkID != "" || g.ServiceID != "" || g.SourceSandboxID != "" || g.SourceNodeID != "" || g.SourceGeneration != 0 || g.SourceLeaseEpoch != 0 || g.ProbeNonce != "" || !protocol.ValidID(g.ID) || g.Actor == "" || g.Project == "" || !ValidPeerKey(g.SourcePeerKey) || !protocol.ValidID(g.TargetNodeID) || !protocol.ValidID(g.TargetSandboxID) || g.TargetGeneration < 1 || g.TargetLeaseEpoch < 0 || g.PolicyRevision < 0 {
+		return g, errors.New("invalid renewable grant scope")
 	}
-	return g, nil
+	return g, authz.ValidateGrantTime(g, now)
 }
 
 func validatePortForwardRenewal(old, next protocol.Grant, now time.Time) error {
