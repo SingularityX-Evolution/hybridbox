@@ -1678,6 +1678,22 @@ def validate_collector_transcript_and_provenance(
     }
 
 
+def _is_host_only_go_file(text: str) -> bool:
+    """True when the //go:build constraint before `package` is a pure conjunction requiring !windows and !hbx_client_only."""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("package "):
+            break
+        if not stripped.startswith("//go:build "):
+            continue
+        expr = stripped[len("//go:build "):]
+        if "||" in expr:
+            return False
+        terms = {term.strip().strip("()").strip() for term in expr.split("&&")}
+        return {"!windows", "!hbx_client_only"} <= terms
+    return False
+
+
 def validate_hbx_four_platform_purity(
     repo_root: pathlib.Path,
     *,
@@ -1698,7 +1714,7 @@ def validate_hbx_four_platform_purity(
             if go_file.name.endswith("_test.go"):
                 continue
             text = go_file.read_text(encoding="utf-8")
-            if text.startswith("//go:build !windows && !hbx_client_only\n"):
+            if _is_host_only_go_file(text):
                 continue
             for module in HBX_FORBIDDEN_EXTERNAL:
                 if f'"{module}"' in text or f'"{module}/' in text:

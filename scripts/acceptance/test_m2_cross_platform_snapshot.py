@@ -424,6 +424,29 @@ class M2CrossPlatformSnapshotAcceptanceTest(unittest.TestCase):
             )
             self.assertFalse(rep_stale["overall_passed"])
 
+    def test_hbx_host_only_go_build_header_is_parsed_regardless_of_order_and_leading_comments(self):
+        forbidden_import = 'import _ "modernc.org/sqlite"\n'
+        cases = {
+            "leading_comment_reordered": "// Copyright header\n\n//go:build !hbx_client_only && !windows\n\npackage main\n\n" + forbidden_import,
+            "plain_conjunction": "//go:build !windows && !hbx_client_only\n\npackage main\n\n" + forbidden_import,
+        }
+        for name, source in cases.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                hbx_dir = pathlib.Path(tmp) / "cmd" / "hbx"
+                hbx_dir.mkdir(parents=True)
+                (hbx_dir / "host.go").write_text(source, encoding="utf-8")
+                result = acc.validate_hbx_four_platform_purity(pathlib.Path(tmp))
+                self.assertEqual([e for e in result["errors"] if "imports forbidden" in e], [])
+
+        # A disjunction does not guarantee host-only, so the forbidden import must still be reported.
+        with tempfile.TemporaryDirectory() as tmp:
+            hbx_dir = pathlib.Path(tmp) / "cmd" / "hbx"
+            hbx_dir.mkdir(parents=True)
+            (hbx_dir / "either.go").write_text(
+                "//go:build !windows || !hbx_client_only\n\npackage main\n\n" + forbidden_import, encoding="utf-8")
+            result = acc.validate_hbx_four_platform_purity(pathlib.Path(tmp))
+            self.assertTrue(any("either.go imports forbidden modernc.org/sqlite" in e for e in result["errors"]), result["errors"])
+
     def test_hbx_purity_rejects_head_drift_dirty_tree_and_tampered_windows_binary_on_disk(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
