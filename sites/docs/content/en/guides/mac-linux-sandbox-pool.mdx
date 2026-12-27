@@ -96,6 +96,18 @@ hbx create agent-mac-2 --egress offline --node mac-mini --runtime mac-vz \
 
 Snapshots exclude memory, running programs, system changes outside `/workspace`, runtime secrets in `/run/sbx-secrets` and external mounts. Binaries compiled for one architecture still need to be rebuilt on the other. The control plane needs a snapshot store (`--snapshot-store-local-dir` or S3-compatible storage) and a private `--snapshot-kek-path`; without them, snapshot routes return `501 snapshots_unavailable`.
 
+## Measurements on two hosts · 2026-12-27
+
+The hosts ran nested KVM (Debian 13) and Apple Virtualization (M3 Ultra). Each reported pair summarizes three runs. Times cover the local runtime call through readiness. CoW used a rebuilt Linux image and kernel, a prepared Mac template and a Lima registration workaround. Linux claim timing excludes prefill. Mac prefill timed out before a claim (N/A).
+
+| Latency (p50 / p95, ms) | KVM, amd64 | Apple VZ, arm64 |
+| --- | --- | --- |
+| Full copy | 20038.86 / 20041.34 | 56119.76 / 56680.19 |
+| CoW cold start | 12413.41 / 12809.94 | 21784.29 / 24355.52 |
+| Warm claim | 2041.85 / 2068.00 | N/A |
+
+After rewriting one 1 MiB file in a 20 MiB workspace, new encrypted chunks represented 5.00% of logical bytes on Linux and 5.00% on Mac. In both directions the restored tree matched the source SHA-256 on a fresh scan. A test marker in `/run/sbx-secrets` stayed out of the restored workspace. [Methods, samples and gate results](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/benchmarks/v0.2-hardware/README.md).
+
 ## Platform support
 
 | Part | macOS, Apple Silicon | Linux, x86-64 | Linux, arm64 | Windows, x64 |

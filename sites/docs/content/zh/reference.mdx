@@ -37,7 +37,7 @@ description: Hybridbox 每项能力的已上线或路线图状态、首次出现
 
 ## 性能
 
-Measured performance: not yet published（尚未发布实测性能）。基准脚本 [scripts/benchmarks/m2_benchmark.py](https://github.com/SingularityX-Evolution/hybridbox/blob/main/scripts/benchmarks/m2_benchmark.py) 把 `--mode simulated` 与 `--mode hardware` 分开。仓库中只有模拟运行。脚本中的通过阈值是目标值：写时复制创建的 p50 比完整复制至少快 50%、预热池领取 p95 低于 1.5 秒、5% 改动后的增量快照上传量低于完整大小的 15%。在发布硬件结果之前，它们都不是实测值。
+2026-12-27 的[实测记录与方法](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/benchmarks/v0.2-hardware/README.md)列出 Linux KVM 和 Apple Silicon 上的原始样本、校验结果与未达标项。每条已测路径仅采样三次，Mac 预热领取缺测。脚本 `m2_benchmark.py --mode hardware` 的目标为 CoW 冷启动 p50 比完整复制降低至少 50%，预热领取 p95 低于 1.5 秒，改动 5% 后新增上传字节低于工作区逻辑大小的 15%。
 
 ## 选择验证范围
 

@@ -96,6 +96,18 @@ hbx create agent-mac-2 --egress offline --node mac-mini --runtime mac-vz \
 
 快照不包含内存、运行中的程序、`/workspace` 之外的系统改动、`/run/sbx-secrets` 中的运行时密钥以及外部挂载。为某一架构编译的二进制仍需在另一架构上重新构建。控制面需要配置快照存储（`--snapshot-store-local-dir` 或兼容 S3 的存储）与私有的 `--snapshot-kek-path`；未配置时快照接口返回 `501 snapshots_unavailable`。
 
+## 两台主机上的实测结果 · 2026-12-27
+
+在 Debian 13 嵌套 KVM 和 M3 Ultra 上，每个有数据的项目各测三次。以下为本地运行时到就绪的耗时。CoW 使用定制 Linux 镜像和内核，以及预先制备的 Mac 模板和 Lima 注册兼容步骤。Linux 的预热时间另计。Mac 预热超时，未测到领取延迟（N/A）。
+
+| 耗时 (p50 / p95, ms) | KVM, amd64 | Apple VZ, arm64 |
+| --- | --- | --- |
+| 完整复制冷启动 | 20038.86 / 20041.34 | 56119.76 / 56680.19 |
+| CoW 冷启动 | 12413.41 / 12809.94 | 21784.29 / 24355.52 |
+| 预热池领取 | 2041.85 / 2068.00 | N/A |
+
+在 20 MiB 工作区中改写一个 1 MiB 文件，Linux 和 Mac 新上传的加密块分别占工作区逻辑大小的 5.00% 和 5.00%。双向恢复后，重新读取的文件树 SHA-256 均与各自源端相同，测试标记没有从 `/run/sbx-secrets` 进入目标工作区。[方法、原始样本和校验报告](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/benchmarks/v0.2-hardware/README.md)。
+
 ## 平台支持
 
 | 组件 | macOS，Apple Silicon | Linux，x86-64 | Linux，arm64 | Windows，x64 |

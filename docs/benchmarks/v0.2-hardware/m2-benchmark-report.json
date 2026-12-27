@@ -1,0 +1,141 @@
+{
+  "schema_version": 2,
+  "generated_at": "2026-12-27T08:49:25.910192+00:00",
+  "measurement_mode": "hardware",
+  "is_hardware_measurement": true,
+  "host_metadata": {
+    "runtime": "linux-firecracker",
+    "arch": "amd64",
+    "os": "Debian 13",
+    "logical_cpus": 30,
+    "memory_kib": 237087236,
+    "virtualization": "KVM (nested), Firecracker v1.17.0",
+    "filesystem": "ext4",
+    "measured_on": "2026-12-27",
+    "commit": "479ac079c8621ec7f958b3b549ebe2419dd2c39c",
+    "guest_vcpus": 2,
+    "guest_memory_mib": 2048,
+    "guest_workspace_gib": 1,
+    "method": "Local runtime adapters, three sequential samples per path. See README for image and registration differences.",
+    "cow_mode": "overlay-ro with rebuilt guest kernel and seed image"
+  },
+  "startup_comparison": {
+    "runtime": "linux-firecracker",
+    "cold_full_copy": {
+      "count": 3,
+      "min_ms": 19319.46,
+      "mean_ms": 19799.98,
+      "p50_ms": 20038.86,
+      "p95_ms": 20041.34,
+      "max_ms": 20041.62
+    },
+    "cow_cold_start": {
+      "count": 3,
+      "min_ms": 12399.94,
+      "mean_ms": 12555.78,
+      "p50_ms": 12413.41,
+      "p95_ms": 12809.94,
+      "max_ms": 12854.0
+    },
+    "warm_pool_claim": {
+      "count": 3,
+      "min_ms": 1915.15,
+      "mean_ms": 2009.3,
+      "p50_ms": 2041.85,
+      "p95_ms": 2068.0,
+      "max_ms": 2070.91
+    },
+    "cow_vs_full_copy_p50_reduction_pct": 38.05,
+    "gates": {
+      "cow_reduction_min_pct": 50.0,
+      "cow_reduction_passed": false,
+      "warm_pool_p95_max_ms": 1500.0,
+      "warm_pool_p95_passed": false,
+      "runtime_target_ms": 500.0,
+      "runtime_target_passed": false
+    },
+    "passed": false
+  },
+  "snapshot_dedup": {
+    "mutation_ratio_pct": 5.0,
+    "mutation_numerator": 1048576,
+    "mutation_denominator": 20971520,
+    "full_snapshot": {
+      "logical_bytes": 20971520,
+      "uploaded_bytes": 20974408,
+      "chunk_count": 22
+    },
+    "incremental_snapshot": {
+      "logical_bytes": 20971520,
+      "new_uploaded_bytes": 1048715,
+      "reused_bytes": 19925693,
+      "reused_chunk_count": 21,
+      "new_chunk_count": 1
+    },
+    "new_upload_ratio_pct": 5.0,
+    "dedup_savings_pct": 95.0,
+    "gates": {
+      "incremental_upload_max_pct": 15.0,
+      "upload_ratio_passed": true,
+      "five_percent_band_enforced": true,
+      "five_percent_band_passed": true,
+      "passed": true
+    },
+    "passed": true
+  },
+  "cross_arch_restore": {
+    "source": {
+      "runtime": "linux-firecracker",
+      "arch": "amd64"
+    },
+    "target": {
+      "runtime": "mac-vz",
+      "arch": "arm64"
+    },
+    "entry_count_source": 20,
+    "entry_count_restored": 20,
+    "source_tree_sha256": "41e96ad7a50ce9cbe6e2e6d256cf44c732dd033d5c40251bff2671d6f80038ae",
+    "restored_tree_sha256": "41e96ad7a50ce9cbe6e2e6d256cf44c732dd033d5c40251bff2671d6f80038ae",
+    "secrets_excluded": true,
+    "mismatches": [],
+    "passed": true
+  },
+  "cross_arch_restores": [
+    {
+      "source": {
+        "runtime": "linux-firecracker",
+        "arch": "amd64"
+      },
+      "target": {
+        "runtime": "mac-vz",
+        "arch": "arm64"
+      },
+      "entry_count_source": 20,
+      "entry_count_restored": 20,
+      "source_tree_sha256": "41e96ad7a50ce9cbe6e2e6d256cf44c732dd033d5c40251bff2671d6f80038ae",
+      "restored_tree_sha256": "41e96ad7a50ce9cbe6e2e6d256cf44c732dd033d5c40251bff2671d6f80038ae",
+      "secrets_excluded": true,
+      "mismatches": [],
+      "passed": true
+    },
+    {
+      "source": {
+        "runtime": "mac-vz",
+        "arch": "arm64"
+      },
+      "target": {
+        "runtime": "linux-firecracker",
+        "arch": "amd64"
+      },
+      "entry_count_source": 20,
+      "entry_count_restored": 20,
+      "source_tree_sha256": "1d9b865806913086b550db65e1bdded65cec6bae3edd9f33212eaaf96c049ea8",
+      "restored_tree_sha256": "1d9b865806913086b550db65e1bdded65cec6bae3edd9f33212eaaf96c049ea8",
+      "secrets_excluded": true,
+      "mismatches": [],
+      "passed": true
+    }
+  ],
+  "bidirectional_restore_passed": true,
+  "overall_passed": false
+}
