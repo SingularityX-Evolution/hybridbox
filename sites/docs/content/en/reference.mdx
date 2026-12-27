@@ -37,7 +37,7 @@ This page is the authoritative list of what Hybridbox does today and what is pla
 
 ## Performance
 
-Measured performance: not yet published. The benchmark harness [scripts/benchmarks/m2_benchmark.py](https://github.com/SingularityX-Evolution/hybridbox/blob/main/scripts/benchmarks/m2_benchmark.py) separates `--mode simulated` from `--mode hardware`. Only simulated runs exist in the repository. Its pass thresholds — copy-on-write creation at least 50% faster than a full copy at p50, warm-pool claims under 1.5 s at p95, and an incremental snapshot after a 5% change uploading under 15% of the full size — are targets, not measurements, until hardware results are published.
+The 2026-12-27 [hardware results and methodology](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/benchmarks/v0.2-hardware/README.md) include raw samples and gate results for Linux KVM and Apple Silicon. Each measured path has three observations. Mac warm claims were unavailable. The targets in `m2_benchmark.py --mode hardware` are a reduction of at least 50% in median CoW startup time versus full copy, warm claim p95 below 1.5 s and new uploads under 15% of logical workspace bytes after a 5% change.
 
 ## Choose what to verify
 

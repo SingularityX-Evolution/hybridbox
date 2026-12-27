@@ -30,6 +30,6 @@ The published folder combines the landing page and these documents; see [the lan
 
 - Check API pages against `internal/control` handlers and `internal/protocol` types, and CLI examples against `cmd/hbx`, on the same commit.
 - Mark every capability as shipped or roadmap. M3 (community pool, `S0` only) and M4 (GPU passthrough, memory snapshots) are roadmap.
-- Benchmark thresholds are targets until hardware results are published. Write "Measured performance: not yet published" instead of a number.
+- Cite the [hardware archive](../../docs/benchmarks/v0.2-hardware/README.md) for measured results. Keep targets separate from observations and state sample counts, runtime and test date.
 - Use placeholders such as `control.your-domain.internal`; never real tokens, start links or private hosts.
 - Link pages as `/en/docs/<path>/` or `/zh/docs/<path>/`, always within the same language.

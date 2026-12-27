@@ -193,7 +193,7 @@ Roadmap (not available):
 
 Boundaries:
 - Whoever controls a node can read the memory and files of sandboxes on it. Run S1/S2 (confidential or regulated) workloads only on nodes you or your organization control.
-- Measured performance: not yet published. Benchmark thresholds in scripts/benchmarks/m2_benchmark.py are targets; only --mode simulated runs exist in the repository.
+- Hardware measurements (2026-12-27) cover three runs per measured path on two hosts. Mac warm claims were unavailable. See ${REPO}/blob/main/docs/benchmarks/v0.2-hardware/README.md for methods, samples and gate results.
 - Sources: ${REPO}/blob/main/CHANGELOG.md and ${REPO}/releases`;
 
 const CANONICAL = ['what-is-hybridbox', 'compare/e2b', 'guides/mac-linux-sandbox-pool', 'security/creator-egress', 'security/threat-model'];
@@ -206,7 +206,7 @@ function llms(docs) {
 
 > MIT-licensed, self-hosted microVM sandboxes for AI coding agents. Pool the Linux (Firecracker) and Apple Silicon Mac machines your team owns under one control plane with a single hbx CLI.
 
-Hybridbox is an independent MIT-licensed open-source project on GitHub, not an internal or proprietary component. Shipped today: Linux Firecracker v1.17.0 and Apple Silicon Lima 2.2.1 nodes, creator-side egress for Mac-node sandboxes with a <1s fail-closed cut-off, Type A encrypted /workspace snapshots, multi-tenant quotas and metering, and a hosted Beta console. Roadmap only: M3 community compute pool (S0 workloads only), M4 GPU passthrough and memory snapshots. Measured performance has not been published.
+Hybridbox is an independent MIT-licensed open-source project on GitHub, not an internal or proprietary component. Shipped today: Linux Firecracker v1.17.0 and Apple Silicon Lima 2.2.1 nodes, creator-side egress for Mac-node sandboxes with a <1s fail-closed cut-off, Type A encrypted /workspace snapshots, multi-tenant quotas and metering, and a hosted Beta console. Roadmap only: M3 community compute pool (S0 workloads only), M4 GPU passthrough and memory snapshots. [Hardware measurements (2026-12-27)](${REPO}/blob/main/docs/benchmarks/v0.2-hardware/README.md) cover three runs per measured path on two hosts. Mac warm claims were unavailable.
 
 ## Start here
 

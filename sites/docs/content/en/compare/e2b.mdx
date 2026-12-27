@@ -36,9 +36,21 @@ This matrix is qualitative. It describes how each system is built, not how fast 
 | Outbound network | Internet access from the sandbox platform, with controls | Blocked by default; node proxy; or, on Mac nodes, creator-side egress through the creator's machine with `<1s` fail-closed cut-off |
 | Teams and quotas | Team accounts on the managed service | Organizations, projects, `owner`/`operator`/`viewer`, single-sandbox sharing, atomic quotas, `int64` ledger |
 | License | Apache-2.0 for the open-source parts | MIT |
-| Measured performance | See E2B's own publications | **Measured performance: not yet published** |
+| Measured performance | E2B was outside this test | Two Hybridbox hosts measured below |
 
-**Measured performance: not yet published.** Hybridbox has not published hardware benchmark results. The repository includes the benchmark harness, [scripts/benchmarks/m2_benchmark.py](https://github.com/SingularityX-Evolution/hybridbox/blob/main/scripts/benchmarks/m2_benchmark.py), which separates `simulated` evidence from `hardware` evidence. Only `--mode simulated` runs exist in the repository today; numbers in design documents are targets, not measurements.
+## Hybridbox startup measurements · 2026-12-27
+
+Each reported pair summarizes three runs. Timing starts at the local runtime create or claim call and ends when the VM reports ready. Each VM had 2 vCPUs and 2 GiB of RAM. The Linux host ran Firecracker v1.17.0 under nested KVM on Debian 13. The M3 Ultra used Lima 2.2.1 and Apple Virtualization.
+
+| Latency (p50 / p95, ms) | KVM, amd64 | Apple VZ, arm64 |
+| --- | --- | --- |
+| Full copy | 20038.86 / 20041.34 | 56119.76 / 56680.19 |
+| CoW cold start | 12413.41 / 12809.94 | 21784.29 / 24355.52 |
+| Warm claim | 2041.85 / 2068.00 | N/A |
+
+Linux CoW needed a rebuilt kernel and guest image. On Mac, the harness used a prepared template and moved aside the initial disk Lima created during registration. Linux missed both the 50% median reduction target and the 1.5 s warm-claim p95 target. On Mac, prefill timed out twice before a claim could be issued (N/A). With three observations, p95 is descriptive only. The study covers neither E2B nor end-to-end client latency.
+
+[Methods, samples and gate results](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/benchmarks/v0.2-hardware/README.md) include the Linux report and both restores validated with [scripts/benchmarks/m2_benchmark.py](https://github.com/SingularityX-Evolution/hybridbox/blob/main/scripts/benchmarks/m2_benchmark.py) in `--mode hardware`, plus the partial Mac data.
 
 ## Questions to ask before you choose
 

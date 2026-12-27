@@ -17,6 +17,24 @@ const CANONICAL = ['what-is-hybridbox', 'compare/e2b', 'guides/mac-linux-sandbox
 const failures = [];
 let count = 0;
 
+// Check both translations against the archive, including the missing Mac claim.
+const archive = join(REPO_ROOT, 'docs/benchmarks/v0.2-hardware');
+const linux = JSON.parse(await readFile(join(archive, 'm2-benchmark-report.json'), 'utf8'));
+const mac = JSON.parse(await readFile(join(archive, 'mac-vz/partial-evidence.json'), 'utf8'));
+for (const report of [linux, mac]) {
+  assert.equal(report.measurement_mode, 'hardware');
+  assert.equal(report.is_hardware_measurement, true);
+}
+assert.equal(linux.startup_comparison.runtime, 'linux-firecracker');
+assert.equal(mac.host_metadata.runtime, 'mac-vz');
+assert.ok(mac.missing.warm_pool_claim);
+function pair(sample) {
+  assert.equal(sample.count, 3);
+  return `${sample.p50_ms.toFixed(2)} / ${sample.p95_ms.toFixed(2)}`;
+}
+const timingRows = ['cold_full_copy', 'cow_cold_start', 'warm_pool_claim'].map((key) =>
+  `${pair(linux.startup_comparison[key])} | ${key === 'warm_pool_claim' ? 'N/A' : pair(mac.startup_summary[key])}`);
+
 for (const lang of LANGS) {
   for (const page of docs[lang].pages) {
     count++;
@@ -51,7 +69,12 @@ for (const lang of LANGS) {
   const what = get('what-is-hybridbox'), e2b = get('compare/e2b'), egress = get('security/creator-egress'), threat = get('security/threat-model');
   if (lang === 'en') assert.ok(what.includes('Hybridbox is an independent MIT-licensed open-source project on GitHub, not an internal or proprietary component.'), 'identity statement');
   for (const text of ['v0.1.0', 'v0.2.0', 'M3', 'M4']) if (!what.includes(text)) failures.push(`${lang}/what-is-hybridbox: missing ${text}`);
-  if (!e2b.includes('Measured performance: not yet published')) failures.push(`${lang}/compare/e2b: missing the performance disclaimer`);
+  for (const rel of ['compare/e2b', 'guides/mac-linux-sandbox-pool']) {
+    const body = get(rel);
+    for (const text of ['2026-12-27', 'docs/benchmarks/v0.2-hardware/README.md', 'p50', 'p95', ...timingRows]) {
+      if (!body.includes(text)) failures.push(`${lang}/${rel}: missing hardware evidence reference ${text}`);
+    }
+  }
   if (!e2b.includes('scripts/benchmarks/m2_benchmark.py')) failures.push(`${lang}/compare/e2b: missing the benchmark script link`);
   for (const text of ['200ms', '650ms', '<1s', 'internal/egress/daemon.go:58-59']) if (!egress.includes(text)) failures.push(`${lang}/security/creator-egress: missing ${text}`);
   for (const text of ['S0', 'S1', 'S2', 'M3']) if (!threat.includes(text)) failures.push(`${lang}/security/threat-model: missing ${text}`);

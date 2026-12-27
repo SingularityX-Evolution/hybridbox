@@ -103,7 +103,7 @@ export async function checkSite(out) {
   }
   const full = await read('llms-full.txt');
   if (/<html|<!doctype/i.test(full)) fail('llms-full.txt is HTML');
-  for (const text of ['Shipped', 'Roadmap', 'M3', 'M4', 'v0.1.0', `v${VERSION}`, '2026-12-27', 'superseded', 'Firecracker v1.17.0', 'Lima 2.2.1', 'Measured performance: not yet published', 'not an internal or proprietary component']) {
+  for (const text of ['Shipped', 'Roadmap', 'M3', 'M4', 'v0.1.0', `v${VERSION}`, '2026-12-27', 'superseded', 'Firecracker v1.17.0', 'Lima 2.2.1', 'docs/benchmarks/v0.2-hardware/README.md', 'not an internal or proprietary component']) {
     if (!full.includes(text)) fail(`llms-full.txt lacks "${text}"`);
   }
   if (/\bin preparation\b|\btoward\s+`?v0\.2\.0`?|\bplanned\s+for\s+`?v0\.2\.0`?|\bon\s+`?main`?\s+for\s+`?v0\.2\.0`?/i.test(full)) {
