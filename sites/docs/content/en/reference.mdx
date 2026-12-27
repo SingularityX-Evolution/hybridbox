@@ -7,7 +7,7 @@ This page is the authoritative list of what Hybridbox does today and what is pla
 
 ## Shipped
 
-`v0.2.0` was released on 2026-12-27 (including `hbx port-forward` and `hbx mcp`) and supersedes `v0.1.0` (2026-12-23).
+`v0.3.0` (2026-12-27) adds independent SSH access and client setup commands alongside the port forwarding and stdio MCP server introduced in `v0.2.0`.
 
 | Capability | Since | Source | How to verify |
 | --- | --- | --- | --- |
@@ -15,7 +15,7 @@ This page is the authoritative list of what Hybridbox does today and what is pla
 | One `hbx` CLI; full build on Linux and macOS, client build on Windows | `v0.1.0` | `cmd/hbx` | `hbx --help` on each platform |
 | Linux nodes: Firecracker v1.17.0 on KVM, `amd64` and `arm64` | `v0.1.0` | `internal/runtime/firecracker` | Hardware acceptance on a KVM host (`docs/hybridbox-verification.md`) |
 | Apple Silicon nodes: Lima 2.2.1 with Apple Virtualization | `v0.1.0` | `internal/runtime/macvz` | Acceptance scripts in `scripts/acceptance/mac-vz` |
-| Creator-side egress on Apple Silicon Mac nodes, `200ms` heartbeat, `650ms` lease, `<1s` fail-closed (no usable outbound access on Linux Firecracker nodes) | `v0.1.0` | `internal/egress/daemon.go:58-59`, `internal/control/egress_hook.go` | `go test ./internal/egress ./internal/control` |
+| Creator-side egress on Apple Silicon Mac nodes, `200ms` heartbeat, `650ms` lease, `<1s` fail-closed | `v0.1.0` | `internal/egress/daemon.go:58-59`, `internal/control/egress_hook.go` | `go test ./internal/egress ./internal/control` |
 | Type A encrypted `/workspace` snapshots, cross-architecture restore | `v0.1.0` | `internal/snapshot`, `internal/control/snapshot_manager.go` | `scripts/acceptance/m2_cross_platform_snapshot.py` |
 | Organizations, projects, RBAC, atomic quotas, `int64` usage ledger | `v0.1.0` | `internal/control/tenant_impl.go`, `quota_impl.go`, `metering_impl.go` | `go test ./internal/control`, PostgreSQL 17 CI job |
 | Copy-on-write disks and one-way warm pool | `v0.1.0` | `internal/warmpool`, runtime packages | `hbx node warm-pool status --node ID` |
@@ -26,6 +26,12 @@ This page is the authoritative list of what Hybridbox does today and what is pla
 | Stdio MCP server (`hbx mcp`) for agent tools | `v0.2.0` | `cmd/hbx/mcp.go`, `internal/mcp/server.go` | `go test ./cmd/hbx ./internal/mcp` |
 | Isolated preview origins on `*.preview.hybridbox.singularity-x.ai` and a multi-tab console | `v0.2.0` | `internal/websso/preview.go`, `sites/console` | `go test ./internal/websso` |
 | Same-domain bilingual docs, `llms.txt` and `llms-full.txt` | `v0.2.0` | `sites/docs`, `sites/landing/scripts/site.mjs` | `npm run check:content` in `sites/docs` |
+| Linux image verification improvements and Lima warm-pool key timing fix | `v0.3.0` | `internal/runtime` | Hardware results below |
+| Automatic selection of a unique environment, piped JSON and login discovery | `v0.3.0` | `cmd/hbx` | `hbx catalog`, `hbx ls --json`, `GET /v1/discovery` |
+| Independent `hbx ssh` access and per-user public keys | `v0.3.0` | `docs/ssh-access.md` | `hbx ssh key list SANDBOX` |
+| `hbx mcp init` configuration for five clients | `v0.3.0` | `cmd/hbx/mcp_init.go` | `hbx mcp init codex --dry-run` |
+| Tunnel-only web egress on Linux and explicit egress choice on create and restore | `v0.3.0` | `docs/egress-choice.md` | [Creator-side egress](/en/docs/security/creator-egress/) |
+| Open registration limits and sandbox creation rate and concurrency limits | `v0.3.0` | `internal/control/admission.go` | `hbx control serve --help` |
 
 ## Roadmap
 

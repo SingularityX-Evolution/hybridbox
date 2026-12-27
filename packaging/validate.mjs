@@ -187,7 +187,11 @@ export function validatePackaging({
   let targetVersion = expectedVersion;
   if (!targetVersion) {
     const docsPkg = JSON.parse(readFileSync(join(REPO_ROOT, 'sites', 'docs', 'package.json'), 'utf8'));
-    targetVersion = docsPkg.version;
+    // Keep manifests pinned to published checksums while the next tag is being prepared.
+    targetVersion = docsPkg.packagingVersion ?? docsPkg.version;
+    if (typeof targetVersion !== 'string' || !SEMVER_RE.test(targetVersion)) {
+      failures.push('Invalid packaging version in sites/docs/package.json');
+    }
   }
 
   const brewResult = validateHomebrewContent(brewRaw, { expectedVersion: targetVersion, label: brewPath });

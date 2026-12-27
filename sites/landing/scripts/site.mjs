@@ -176,18 +176,21 @@ function sitemap(docs) {
 
 const hardwareSummary = 'cover three runs per path with preverified Linux images and a prepared Mac template. Claim times exclude prefill. On Linux KVM and Apple Silicon respectively, CoW cut median startup by 51.85% and 57.11%. Ready-pool claim p95 was 1234.41 ms and 582.84 ms. Both hosts passed the hardware gates. Linux missed the 500 ms stretch target.';
 
+const releaseSummary = `v${VERSION} (${RELEASE_DATE}) adds independent sandbox SSH (hbx ssh), five-client MCP setup (hbx mcp init), automatic JSON for piped inspection commands, startup improvements and configurable registration and sandbox creation limits.`;
+
 export const FACTS = `Hybridbox is an independent MIT-licensed open-source project on GitHub (${REPO}), not an internal or proprietary component. It runs AI coding agents and developer workloads in self-hosted microVM sandboxes on Linux and Apple Silicon Mac machines that you or your team own, managed by one control plane and one hbx CLI.
 
-Shipped (open source; v${VERSION} released ${RELEASE_DATE}, superseding v0.1.0 released 2026-12-23):
+Shipped (open source):
+- ${releaseSummary}
 - MIT license; one hbx CLI. Linux and macOS builds include client, node and control-plane commands; Windows builds include the client and the creator egress daemon.
 - Linux nodes: Firecracker v1.17.0 on KVM (amd64, arm64) with Jailer, seccomp, cgroup v2 and per-VM nftables.
 - Apple Silicon Mac nodes: Lima 2.2.1 with Apple Virtualization and a Seatbelt profile.
-- Creator-side egress: usable for sandboxes on Apple Silicon Mac (mac-vz) nodes when the sandbox network policy grants allow_public_internet: true and/or an l4_allowlist (public IP:port pairs); hbx daemon runs on macOS, Linux and Windows and carries sandbox HTTP/HTTPS egress; proxy credentials never reach the compute node; 200ms heartbeat and 650ms lease give a <1s fail-closed cut-off with no fallback to the node network (internal/egress/daemon.go:58-59). On Linux Firecracker nodes, allow_public_internet and l4_allowlist are rejected with creator egress (400 unsafe_egress) to prevent host NAT bypass, and with both off the daemon denies every destination (no usable outbound access on Linux nodes today).
+- Creator-side web egress on Linux Firecracker and Apple Silicon Mac nodes requires an authorized daemon and proxy_public_web for public TCP ports 80 and 443. A 200ms heartbeat and 650ms lease give a <1s fail-closed cut-off (internal/egress/daemon.go:58-59). Select an explicit exit on create or restore, including offline mode for workloads without network access.
 - Type A encrypted /workspace snapshots that restore across architectures; memory and /run/sbx-secrets are excluded.
 - Organizations, projects, owner/operator/viewer RBAC, single-sandbox sharing, atomic quotas and an int64 usage ledger.
 - Copy-on-write disks and an optional one-way warm pool.
-- hbx port-forward, hbx mcp (stdio MCP server for agent tools), isolated preview origins on *.preview.hybridbox.singularity-x.ai and a multi-tab bilingual Web console (shipped in v${VERSION} on ${RELEASE_DATE}; not in superseded v0.1.0).
-- Hosted Beta console with GitHub sign-in at ${CONSOLE} (shipped in v${VERSION}).
+- hbx port-forward, hbx mcp (stdio MCP server for agent tools), isolated preview origins on *.preview.hybridbox.singularity-x.ai and a multi-tab bilingual Web console (introduced in v0.2.0, absent from superseded v0.1.0).
+- Hosted Beta console with GitHub sign-in at ${CONSOLE} (introduced in v0.2.0).
 
 Roadmap (not available):
 - M3: an open community compute pool, limited to S0 public or sanitized workloads.
@@ -208,7 +211,9 @@ function llms(docs) {
 
 > MIT-licensed, self-hosted microVM sandboxes for AI coding agents. Pool the Linux (Firecracker) and Apple Silicon Mac machines your team owns under one control plane with a single hbx CLI.
 
-Hybridbox is an independent MIT-licensed open-source project on GitHub, not an internal or proprietary component. Shipped today: Linux Firecracker v1.17.0 and Apple Silicon Lima 2.2.1 nodes, creator-side egress for Mac-node sandboxes with a <1s fail-closed cut-off, Type A encrypted /workspace snapshots, multi-tenant quotas and metering, and a hosted Beta console. Roadmap only: M3 community compute pool (S0 workloads only), M4 GPU passthrough and memory snapshots. [Hardware measurements (2026-12-27)](${REPO}/blob/main/docs/benchmarks/v0.2-hardware/README.md) ${hardwareSummary}
+Hybridbox is an independent MIT-licensed open-source project on GitHub, not an internal or proprietary component. Shipped today: Linux Firecracker v1.17.0 and Apple Silicon Lima 2.2.1 nodes, creator-side web egress on both runtimes with a <1s fail-closed cut-off, Type A encrypted /workspace snapshots, multi-tenant quotas and metering, and a hosted Beta console. Roadmap only: M3 community compute pool (S0 workloads only), M4 GPU passthrough and memory snapshots. [Hardware measurements (2026-12-27)](${REPO}/blob/main/docs/benchmarks/v0.2-hardware/README.md) ${hardwareSummary}
+
+${releaseSummary}
 
 ## Start here
 

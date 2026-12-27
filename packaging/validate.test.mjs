@@ -14,11 +14,20 @@ import {
 } from './validate.mjs';
 import { VERSION as SITE_VERSION } from '../sites/landing/scripts/site-config.mjs';
 
-test('checked-in Homebrew and Scoop manifests pass validation and match site VERSION', () => {
-  const result = validatePackaging({ expectedVersion: SITE_VERSION });
+const PACKAGE_VERSION = '0.2.0';
+
+test('checked-in manifests match the published package pin during release preparation', () => {
+  assert.equal(SITE_VERSION, '0.3.0');
+  const result = validatePackaging();
   assert.deepEqual(result.failures, []);
-  assert.equal(result.version, SITE_VERSION);
-  assert.equal(result.version, '0.2.0');
+  assert.equal(result.version, PACKAGE_VERSION);
+});
+
+test('both manifests reject an explicit version that lacks published checksums', () => {
+  const { failures } = validatePackaging({ expectedVersion: SITE_VERSION, runRubyCheck: false });
+  for (const path of [DEFAULT_BREW_PATH, DEFAULT_SCOOP_PATH]) {
+    assert.ok(failures.some((message) => message.includes(path) && message.includes('does not match expected')));
+  }
 });
 
 test('validateScoopContent rejects malformed JSON, bad SHA-256, version drift, and post_install hooks', () => {
@@ -52,22 +61,22 @@ test('validateHomebrewContent rejects bad SHA-256, missing target, duplicate has
 
   const badSha = raw.replace(/[0-9a-f]{64}/, 'not-a-valid-sha');
   assert.ok(
-    validateHomebrewContent(badSha, { expectedVersion: SITE_VERSION }).failures.some((m) => /invalid 64-hex/i.test(m)),
+    validateHomebrewContent(badSha, { expectedVersion: PACKAGE_VERSION }).failures.some((m) => /invalid 64-hex/i.test(m)),
   );
 
   const missingArmLinux = raw.replace(/hbx-linux-arm64/g, 'hbx-linux-riscv64');
   assert.ok(
-    validateHomebrewContent(missingArmLinux, { expectedVersion: SITE_VERSION }).failures.some((m) => /missing.*hbx-linux-arm64/i.test(m)),
+    validateHomebrewContent(missingArmLinux, { expectedVersion: PACKAGE_VERSION }).failures.some((m) => /missing.*hbx-linux-arm64/i.test(m)),
   );
 
   const withService = raw.replace('  def install', '  service do\n    run [opt_bin/"hbx"]\n  end\n\n  def install');
   assert.ok(
-    validateHomebrewContent(withService, { expectedVersion: SITE_VERSION }).failures.some((m) => /disallowed service block/i.test(m)),
+    validateHomebrewContent(withService, { expectedVersion: PACKAGE_VERSION }).failures.some((m) => /disallowed service block/i.test(m)),
   );
 
   const dupHash = raw.replaceAll('a258395750974f8b942107f690c92204f5ddc5ec86e602b87e935da86616f9e0', '9c0973a8c1a6c2410e5f14ce9338d9b29dea4c42bf3f3c196498bacd002da57f');
   assert.ok(
-    validateHomebrewContent(dupHash, { expectedVersion: SITE_VERSION }).failures.some((m) => /must not share identical SHA-256/i.test(m)),
+    validateHomebrewContent(dupHash, { expectedVersion: PACKAGE_VERSION }).failures.some((m) => /must not share identical SHA-256/i.test(m)),
   );
 });
 

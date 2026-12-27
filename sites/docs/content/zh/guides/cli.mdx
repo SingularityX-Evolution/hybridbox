@@ -1,16 +1,18 @@
 ---
 title: CLI 指南
-description: 用 hbx 命令行登录、创建与管理沙箱、执行命令、打开终端、创建快照、共享沙箱、转发端口并查询用量。
+description: 用 hbx 登录，选择项目，创建沙箱，配置 SSH 与 MCP 客户端，执行命令，管理快照、共享、端口转发与用量。
 ---
 
-`hbx` 是 Hybridbox 唯一的命令行工具。运行 `hbx --help` 查看当前构建提供的命令。
+`hbx` 是 Hybridbox 唯一的命令行工具。运行 `hbx --help` 查看当前构建提供的命令。本页以 `v0.3.0`（2026-12-27）为准。
 
 | 构建 | 命令 |
 | --- | --- |
-| 所有构建（macOS、Linux、Windows） | 登录、沙箱生命周期、`exec`、`terminal`、快照、共享、服务、Link、`port-forward` 与 `mcp`（已随 2026-12-27 发布的 `v0.2.0` 正式提供；已标记 superseded 的 `v0.1.0` 不含）、远程计算、`usage`、`metering summary` 与 `metering ledger`、`hbx daemon` |
+| 所有构建（macOS、Linux、Windows） | 登录、沙箱生命周期、`exec`、`terminal`、快照、共享、服务、Link、`port-forward`、`ssh`、`mcp` 与 `mcp init`、远程计算、`usage`、`metering summary` 与 `metering ledger`、`hbx daemon` |
 | Linux 与 macOS 完整版 | 以上全部，另加 `control`、`dev-idp`、`node`、`agent`、`doctor`、`tenant` 与 `metering adjust` |
 
-`--config FILE`、`--json` 等全局参数放在子命令之前。未指定 `--config` 或 `HBX_CONFIG` 时，CLI 读取 `.hbx/client.json`。例外：`hbx mcp` 不会隐式读取当前工作目录的 `.hbx/client.json`，而是默认仅读取用户主目录 `~/.hbx/client.json`（兼容 `~/.sbx/client.json`），或显式指定的 `--config` / `HBX_CONFIG`。JSON 输出从不包含已保存的 token 或传输地址。
+在 `--` 分隔符前，全局参数可以放在子命令前后。`ls`、`rm`、`forward` 分别是 `list`、`delete`、`port-forward` 的别名。查询命令接入管道时自动输出 JSON，可用 `-o text` 关闭。脚本可显式传入 `--json`。
+
+退出码 `1` 表示运行失败，`2` 表示用法错误，`3` 表示认证或授权失败，`4` 表示资源不存在，`5` 表示冲突或超出配额，`75` 表示临时故障。沙箱内命令的退出码原样返回。
 
 ## 安装与校验
 
@@ -30,7 +32,13 @@ scoop install .\packaging\scoop\hbx.json
 hbx version
 ```
 
+上述清单只安装 `v0.2.0`，不含 `hbx ssh` 和 `hbx mcp init`。先用 `hbx version` 核对版本。在 `v0.3.0` 中，`hbx completion zsh` 可生成补全脚本，也支持 `bash`、`fish` 和 `powershell`。`hbx update --check` 检查更新，`hbx update` 对照发行版的 `SHA256SUMS` 校验后再替换程序。
+
 ## 登录
+
+运行 `hbx login` 默认通过 `GET /v1/discovery` 查找登录服务，配置写入 `~/.hbx/client.json`。用 `hbx whoami` 核对身份与配置路径，`hbx project list` 查看项目，`hbx project use ID_OR_NAME` 切换项目，`hbx logout` 清除当前登录。
+
+自托管时可显式指定配置。下文示例使用默认登录，若使用独立文件，请先设置 `HBX_CONFIG` 指向它。`--config` 优先于 `HBX_CONFIG`。默认读取主目录配置，找不到时依次尝试当前目录的 `.hbx/client.json`、`.sbx/client.json` 和主目录的 `~/.sbx/client.json`。MCP stdio 跳过当前目录。JSON 输出不会包含已保存的登录令牌或传输地址。
 
 ```sh
 hbx --config CLIENT.json login --url https://control.your-domain.internal \
@@ -43,6 +51,10 @@ hbx --config CLIENT.json operations
 登录使用 OIDC 授权码流程与 S256 PKCE，在随机回环端口接收回调，校验 state、nonce、issuer、audience 与签名，然后把 token 保存到模式 `0600` 的文件。不要把 token 或登录链接粘贴到文档或共享日志中。
 
 ## 创建、停止、启动、调整规格与删除
+
+先运行 `hbx catalog`。只有一个符合条件的节点和环境时，`hbx create dev-box --egress offline --wait` 会自动选择，无需本地 `env.json`。有多个选项时可指定 `--node NODE --env-id ENV_ID`，也可以像下例一样传入完整配置。创建与恢复均需选择出口。
+
+创建、启动、停止和删除默认最多等待五分钟。用 `--no-wait` 立即返回操作 ID。脚本删除沙箱或快照时需要显式传入 `--yes`。
 
 ```sh
 hbx create dev-box --egress offline --node NODE --runtime mac-vz --environment ENV.json \
@@ -70,6 +82,24 @@ hbx terminal dev-box --cols 100 --rows 30
 ```
 
 `exec` 发送结构化的 argv、工作目录、环境变量、stdin（最大 4 MiB）与超时；没有 shell 字符串入口。`hbx terminal` 在 stdin 与 stdout 上使用 NDJSON，而不是原始 TTY：输入事件为 `{"type":"input","data":"BASE64"}`、`{"type":"resize","cols":100,"rows":30}` 与 `{"type":"close"}`；输出事件为 `ready`、`output` 与 `exit`。活跃终端会原地续签 5 分钟授权；连续 5 分钟没有输入或输出即关闭。
+
+## 通过 SSH 连接沙箱
+
+需要有效登录、沙箱 `use` 权限、本地 OpenSSH 和 Ed25519 密钥。来宾系统须具备新版 helper、OpenSSH 服务端与已固定的主机公钥。
+
+```sh
+hbx ssh key add dev-box --key ~/.ssh/id_ed25519.pub
+hbx ssh key list dev-box
+hbx ssh dev-box -- uname -a
+hbx ssh config dev-box --alias dev-shell --write
+ssh dev-shell
+```
+
+添加公钥后，节点按用户管理 `authorized_keys`，每条连接独立启动 `sshd -i`。本地别名通过 `hbx ssh-proxy` 支持 `scp`、`sftp` 与 `rsync`。SSH 转发已禁用。删除本地别名不会撤权，撤销公钥请用 `hbx ssh key remove dev-box --id KEY_ID`。详见 [SSH 接入说明](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/ssh-access.md)。
+
+## 配置 MCP 客户端
+
+运行 `hbx mcp init codex --dry-run` 预览目标路径与命令，确认后执行 `hbx mcp init codex` 并重启客户端。也可将 `codex` 替换为 `claude`、`cursor`、`opencode` 或 `antigravity`。自动化示例见 [MIT 许可的 Agent 技能](https://github.com/SingularityX-Evolution/hybridbox/blob/main/skills/hybridbox/SKILL.md)。
 
 ## 快照
 
