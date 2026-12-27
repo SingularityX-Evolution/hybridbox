@@ -13,4 +13,4 @@
 Shipped: Linux Firecracker v1.17.0 and Apple Silicon Lima 2.2.1 nodes, one hbx CLI, creator-side egress for Mac-node sandboxes (<1s fail-closed), Type A /workspace snapshots, multi-tenant quotas, hosted Beta console.
 Roadmap only (not available): M3 community compute pool (S0 workloads only), M4 GPU passthrough and memory snapshots.
 
-[Hybridbox hardware measurements, 2026-12-27](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/benchmarks/v0.2-hardware/README.md) cover two hosts with three runs per measured path. Mac warm claims were unavailable.
+[Hybridbox hardware measurements, 2026-12-27](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/benchmarks/v0.2-hardware/README.md) cover three runs per path with preverified Linux images and a prepared Mac template. Claim times exclude prefill. On Linux KVM and Apple Silicon respectively, CoW cut median startup by 51.85% and 57.11%. Ready-pool claim p95 was 1234.41 ms and 582.84 ms. Both hosts passed the hardware gates. Linux missed the 500 ms stretch target.

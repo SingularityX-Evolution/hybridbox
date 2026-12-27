@@ -98,15 +98,15 @@ hbx create agent-mac-2 --egress offline --node mac-mini --runtime mac-vz \
 
 ## 两台主机上的实测结果 · 2026-12-27
 
-在 Debian 13 嵌套 KVM 和 M3 Ultra 上，每个有数据的项目各测三次。以下为本地运行时到就绪的耗时。CoW 使用定制 Linux 镜像和内核，以及预先制备的 Mac 模板和 Lima 注册兼容步骤。Linux 的预热时间另计。Mac 预热超时，未测到领取延迟（N/A）。
+每条路径各测三次，从本地运行时调用计时到确认就绪。Debian 13 嵌套 KVM 主机使用预先校验的 fs-verity 镜像，ext4 存储由内存支持。M3 Ultra 的 CoW 路径使用预制 APFS 模板。预热领取要求池内已有空白 VM。填充时间另计，Linux 为 4.89 至 5.17 秒，Mac 为 22.77 至 25.78 秒。
 
 | 耗时 (p50 / p95, ms) | KVM, amd64 | Apple VZ, arm64 |
 | --- | --- | --- |
-| 完整复制冷启动 | 20038.86 / 20041.34 | 56119.76 / 56680.19 |
-| CoW 冷启动 | 12413.41 / 12809.94 | 21784.29 / 24355.52 |
-| 预热池领取 | 2041.85 / 2068.00 | N/A |
+| 完整复制冷启动 | 9496.42 / 16820.02 | 56298.95 / 59665.94 |
+| CoW 冷启动 | 4572.95 / 6350.68 | 24148.39 / 27560.95 |
+| 预热池领取 | 1167.35 / 1234.41 | 456.89 / 582.84 |
 
-在 20 MiB 工作区中改写一个 1 MiB 文件，Linux 和 Mac 新上传的加密块分别占工作区逻辑大小的 5.00% 和 5.00%。双向恢复后，重新读取的文件树 SHA-256 均与各自源端相同，测试标记没有从 `/run/sbx-secrets` 进入目标工作区。[方法、原始样本和校验报告](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/benchmarks/v0.2-hardware/README.md)。
+在 20 MiB 工作区中改写一个 1 MiB 文件，两端各三轮新增上传的加密块均占工作区逻辑大小的 5.00%。双向共六次恢复后重新扫描，文件树 SHA-256 均与源端一致，`/run/sbx-secrets` 中的测试标记均未出现在目标工作区。[方法、原始样本和校验报告](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/benchmarks/v0.2-hardware/README.md)。
 
 ## 平台支持
 

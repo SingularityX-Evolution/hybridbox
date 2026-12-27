@@ -1,0 +1,209 @@
+{
+  "schema_version": 2,
+  "generated_at": "2026-12-27T11:06:17.773912+00:00",
+  "measurement_mode": "hardware",
+  "is_hardware_measurement": true,
+  "host_metadata": {
+    "runtime": "mac-vz",
+    "arch": "arm64",
+    "os": "macOS 15.6.1",
+    "logical_cpus": 32,
+    "memory_kib": 536870912,
+    "virtualization": "Apple M3 Ultra, Apple Virtualization, Lima 2.2.1",
+    "filesystem": "APFS",
+    "measured_on": "2026-12-27",
+    "commit": "6002606839f33a3a9d71a2ec653ffbcbfa961df7",
+    "guest_vcpus": 2,
+    "guest_memory_mib": 2048,
+    "guest_workspace_gib": 1,
+    "cow_mode": "APFS reflink, prepared template, native registration",
+    "method": "Local adapters, three sequential runs per path. Runtime commit identifies the resulting source. See README for instrumentation, preconditions and build differences."
+  },
+  "startup_comparison": {
+    "runtime": "mac-vz",
+    "cold_full_copy": {
+      "count": 3,
+      "min_ms": 56240.92,
+      "mean_ms": 57526.64,
+      "p50_ms": 56298.95,
+      "p95_ms": 59665.94,
+      "max_ms": 60040.06
+    },
+    "cow_cold_start": {
+      "count": 3,
+      "min_ms": 23102.53,
+      "mean_ms": 25063.68,
+      "p50_ms": 24148.39,
+      "p95_ms": 27560.95,
+      "max_ms": 27940.12
+    },
+    "warm_pool_claim": {
+      "count": 3,
+      "min_ms": 363.85,
+      "mean_ms": 472.53,
+      "p50_ms": 456.89,
+      "p95_ms": 582.84,
+      "max_ms": 596.84
+    },
+    "cow_vs_full_copy_p50_reduction_pct": 57.11,
+    "gates": {
+      "cow_reduction_min_pct": 50.0,
+      "cow_reduction_passed": true,
+      "warm_pool_p95_max_ms": 1500.0,
+      "warm_pool_p95_passed": true,
+      "runtime_target_ms": 1500.0,
+      "runtime_target_passed": true
+    },
+    "passed": true
+  },
+  "snapshot_dedup": {
+    "mutation_ratio_pct": 5.0,
+    "mutation_numerator": 1048576,
+    "mutation_denominator": 20971520,
+    "full_snapshot": {
+      "logical_bytes": 20971520,
+      "uploaded_bytes": 20974516,
+      "chunk_count": 24
+    },
+    "incremental_snapshot": {
+      "logical_bytes": 20971520,
+      "new_uploaded_bytes": 1048715,
+      "reused_bytes": 19925801,
+      "reused_chunk_count": 23,
+      "new_chunk_count": 1
+    },
+    "new_upload_ratio_pct": 5.0,
+    "dedup_savings_pct": 95.0,
+    "gates": {
+      "incremental_upload_max_pct": 15.0,
+      "upload_ratio_passed": true,
+      "five_percent_band_enforced": true,
+      "five_percent_band_passed": true,
+      "passed": true
+    },
+    "passed": true
+  },
+  "cross_arch_restore": {
+    "source": {
+      "runtime": "linux-firecracker",
+      "arch": "amd64"
+    },
+    "target": {
+      "runtime": "mac-vz",
+      "arch": "arm64"
+    },
+    "entry_count_source": 20,
+    "entry_count_restored": 20,
+    "source_tree_sha256": "9ae161b4994d9057557dc0284fe079f5d14682fb26714181d58e871d06e3fd06",
+    "restored_tree_sha256": "9ae161b4994d9057557dc0284fe079f5d14682fb26714181d58e871d06e3fd06",
+    "secrets_excluded": true,
+    "mismatches": [],
+    "passed": true
+  },
+  "cross_arch_restores": [
+    {
+      "source": {
+        "runtime": "linux-firecracker",
+        "arch": "amd64"
+      },
+      "target": {
+        "runtime": "mac-vz",
+        "arch": "arm64"
+      },
+      "entry_count_source": 20,
+      "entry_count_restored": 20,
+      "source_tree_sha256": "9ae161b4994d9057557dc0284fe079f5d14682fb26714181d58e871d06e3fd06",
+      "restored_tree_sha256": "9ae161b4994d9057557dc0284fe079f5d14682fb26714181d58e871d06e3fd06",
+      "secrets_excluded": true,
+      "mismatches": [],
+      "passed": true
+    },
+    {
+      "source": {
+        "runtime": "mac-vz",
+        "arch": "arm64"
+      },
+      "target": {
+        "runtime": "linux-firecracker",
+        "arch": "amd64"
+      },
+      "entry_count_source": 20,
+      "entry_count_restored": 20,
+      "source_tree_sha256": "88e4bb06ed928f0b19f2fe4d9c4df62765bb9739d78b692900122deb655df44e",
+      "restored_tree_sha256": "88e4bb06ed928f0b19f2fe4d9c4df62765bb9739d78b692900122deb655df44e",
+      "secrets_excluded": true,
+      "mismatches": [],
+      "passed": true
+    },
+    {
+      "source": {
+        "runtime": "linux-firecracker",
+        "arch": "amd64"
+      },
+      "target": {
+        "runtime": "mac-vz",
+        "arch": "arm64"
+      },
+      "entry_count_source": 20,
+      "entry_count_restored": 20,
+      "source_tree_sha256": "7128a32c1211f90685275a64e0e306f7a916725761842e9643a0c6eaa2d253f8",
+      "restored_tree_sha256": "7128a32c1211f90685275a64e0e306f7a916725761842e9643a0c6eaa2d253f8",
+      "secrets_excluded": true,
+      "mismatches": [],
+      "passed": true
+    },
+    {
+      "source": {
+        "runtime": "mac-vz",
+        "arch": "arm64"
+      },
+      "target": {
+        "runtime": "linux-firecracker",
+        "arch": "amd64"
+      },
+      "entry_count_source": 20,
+      "entry_count_restored": 20,
+      "source_tree_sha256": "5ab9a027930e6ed4e3baedc4a5d562e19d6d7c1b73145c87ac23bf2ac4d34c4c",
+      "restored_tree_sha256": "5ab9a027930e6ed4e3baedc4a5d562e19d6d7c1b73145c87ac23bf2ac4d34c4c",
+      "secrets_excluded": true,
+      "mismatches": [],
+      "passed": true
+    },
+    {
+      "source": {
+        "runtime": "linux-firecracker",
+        "arch": "amd64"
+      },
+      "target": {
+        "runtime": "mac-vz",
+        "arch": "arm64"
+      },
+      "entry_count_source": 20,
+      "entry_count_restored": 20,
+      "source_tree_sha256": "e9bf2f37f292c1b80a48761561b5a0042db4cab2078b2a1885dfd49d7f9fd87a",
+      "restored_tree_sha256": "e9bf2f37f292c1b80a48761561b5a0042db4cab2078b2a1885dfd49d7f9fd87a",
+      "secrets_excluded": true,
+      "mismatches": [],
+      "passed": true
+    },
+    {
+      "source": {
+        "runtime": "mac-vz",
+        "arch": "arm64"
+      },
+      "target": {
+        "runtime": "linux-firecracker",
+        "arch": "amd64"
+      },
+      "entry_count_source": 20,
+      "entry_count_restored": 20,
+      "source_tree_sha256": "36900e773906b0a99d684cc6640e102328dea663038d2ecbe275a512a4662cb8",
+      "restored_tree_sha256": "36900e773906b0a99d684cc6640e102328dea663038d2ecbe275a512a4662cb8",
+      "secrets_excluded": true,
+      "mismatches": [],
+      "passed": true
+    }
+  ],
+  "bidirectional_restore_passed": true,
+  "overall_passed": true
+}

@@ -40,17 +40,17 @@ description: Hybridbox 与 E2B 在 AI 编程 Agent 沙箱上的坦诚对比：�
 
 ## Hybridbox 启动实测 · 2026-12-27
 
-每个有数据的项目各测三次，计时从本地运行时发起创建或领取，到实例确认就绪。每台 VM 配置 2 vCPU 和 2 GiB 内存。Linux 使用 Debian 13 嵌套 KVM 和 Firecracker v1.17.0，Mac 使用 M3 Ultra 和 Lima 2.2.1。
+每条路径各测三次，计时从本地运行时发起创建或领取，到实例确认就绪。每台 VM 配置 2 vCPU 和 2 GiB 内存。Linux 使用 Debian 13 嵌套 KVM 和 Firecracker v1.17.0，Mac 使用 M3 Ultra 和 Lima 2.2.1。
 
 | 耗时 (p50 / p95, ms) | KVM, amd64 | Apple VZ, arm64 |
 | --- | --- | --- |
-| 完整复制冷启动 | 20038.86 / 20041.34 | 56119.76 / 56680.19 |
-| CoW 冷启动 | 12413.41 / 12809.94 | 21784.29 / 24355.52 |
-| 预热池领取 | 2041.85 / 2068.00 | N/A |
+| 完整复制冷启动 | 9496.42 / 16820.02 | 56298.95 / 59665.94 |
+| CoW 冷启动 | 4572.95 / 6350.68 | 24148.39 / 27560.95 |
+| 预热池领取 | 1167.35 / 1234.41 | 456.89 / 582.84 |
 
-Linux 的 CoW 路径使用另行构建的内核和镜像。Mac 使用已制备的模板，测试工具在注册时移开了 Lima 新建的系统盘。Linux 预热领取 p95 超过 1.5 秒目标，CoW 的中位耗时降幅也未达到 50% 目标。Mac 两次预热均超时，未发生领取（N/A）。三次采样的 p95 仅供参考，本次未测 E2B 或客户端端到端耗时。
+Linux KVM 和 Apple Silicon 的 CoW 冷启动中位耗时分别比完整复制降低 51.85% 和 57.11%，预热领取 p95 分别为 1234.41 ms 和 582.84 ms。两端均通过硬件基准校验，Linux 未达到 500 ms 的进阶目标。Linux 两条冷启动路径均使用预先校验的 fs-verity 镜像，ext4 回环设备由内存支持。Mac 的 CoW 路径使用预制 APFS 模板。领取耗时不含预热填充。三次采样的 p95 仅供参考，本次未测 E2B 或客户端端到端耗时。
 
-[方法、原始样本和校验报告](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/benchmarks/v0.2-hardware/README.md)记录了采样限制。[scripts/benchmarks/m2_benchmark.py](https://github.com/SingularityX-Evolution/hybridbox/blob/main/scripts/benchmarks/m2_benchmark.py) 以 `--mode hardware` 校验 Linux 启动与快照数据及双向恢复。Mac 启动数据单列。
+[方法和原始样本](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/benchmarks/v0.2-hardware/README.md)包含两份 [scripts/benchmarks/m2_benchmark.py](https://github.com/SingularityX-Evolution/hybridbox/blob/main/scripts/benchmarks/m2_benchmark.py) 以 `--mode hardware` 生成的报告，以及六次跨架构恢复校验结果。
 
 ## 选择前先回答这几个问题
 
