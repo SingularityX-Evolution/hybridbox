@@ -392,9 +392,11 @@ func TestNativeFilesServerCloseCancelsActiveRead(t *testing.T) {
 }
 
 func TestOpenFilesRejectsUnboundGrantAndIncompleteResponse(t *testing.T) {
-	for _, mode := range []string{"valid", "actor", "project", "sandbox", "peer", "action", "generation", "expired", "future", "policy", "source", "trailing", "oversized"} {
+	for _, mode := range []string{"valid", "at-skew-limit", "over-skew-limit", "actor", "project", "sandbox", "peer", "action", "generation", "expired", "future", "policy", "source", "trailing", "oversized"} {
 		t.Run(mode, func(t *testing.T) {
 			f := setup(t)
+			now := time.Now().UTC()
+			f.s.now = func() time.Time { return now }
 			control := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != "POST" || r.URL.Path != "/v1/connections" || r.Header.Get("Authorization") != "Bearer existing-token" {
 					t.Error("invalid grant request")
@@ -403,9 +405,12 @@ func TestOpenFilesRejectsUnboundGrantAndIncompleteResponse(t *testing.T) {
 				if json.NewDecoder(r.Body).Decode(&req) != nil || req.SandboxID != "sbx-test" || req.Action != "exec" || req.SourcePeerKey == "" {
 					t.Error("invalid grant body")
 				}
-				now := time.Now()
 				g := protocol.Grant{ID: "grant-test", Actor: "alice", Project: "test-project", TargetSandboxID: "sbx-test", SourcePeerKey: req.SourcePeerKey, Action: "exec", TargetGeneration: 1, TargetNodeID: "node-test", PolicyRevision: 1, IssuedAt: now, ExpiresAt: now.Add(time.Minute)}
 				switch mode {
+				case "at-skew-limit":
+					g.IssuedAt = now.Add(5 * time.Second)
+				case "over-skew-limit":
+					g.IssuedAt = now.Add(5*time.Second + time.Millisecond)
 				case "actor":
 					g.Actor = "bob"
 				case "project":
@@ -446,7 +451,7 @@ func TestOpenFilesRejectsUnboundGrantAndIncompleteResponse(t *testing.T) {
 			if client != nil {
 				defer client.Close()
 			}
-			if mode == "valid" {
+			if mode == "valid" || mode == "at-skew-limit" {
 				if err != nil || client == nil {
 					t.Fatal("valid grant rejected")
 				}

@@ -22,6 +22,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/authz"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
 )
@@ -925,10 +926,7 @@ func (s *Server) openPreviewTransport(ctx context.Context, token string, identit
 		!protocol.ValidID(grant.TargetNodeID) ||
 		!protocol.ValidID(grant.ID) ||
 		grant.PolicyRevision < 1 ||
-		grant.IssuedAt.After(s.now().Add(30*time.Second)) ||
-		!s.now().Before(grant.ExpiresAt) ||
-		grant.ExpiresAt.Sub(grant.IssuedAt) > 5*time.Minute ||
-		!grant.ExpiresAt.After(grant.IssuedAt) {
+		authz.ValidateGrantTime(grant, s.now()) != nil {
 		return nil, errors.New("port-forward grant mismatch")
 	}
 	peer.SetAddress(connection.Address)

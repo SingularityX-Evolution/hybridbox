@@ -19,6 +19,31 @@ import (
 
 const MaxGrantTTL = 5 * time.Minute
 
+// MaxGrantClockSkew bounds how far a receiver's clock may lag the issuer.
+// Five seconds covers ordinary drift and stays below the 30s renewal lead
+// for a full-length grant. Never add this allowance to a deadline or TTL.
+const MaxGrantClockSkew = 5 * time.Second
+
+var (
+	ErrGrantClockSkew = errors.New("grant timestamp outside allowed clock skew (check system clock)")
+	ErrGrantExpired   = errors.New("grant expired (check system clock and reconnect)")
+)
+
+// ValidateGrantTime checks the signed interval against a receiver's clock.
+// It does not authenticate the grant. Only issuance has a skew allowance.
+func ValidateGrantTime(g protocol.Grant, now time.Time) error {
+	if g.IssuedAt.IsZero() || !g.ExpiresAt.After(g.IssuedAt) || g.ExpiresAt.Sub(g.IssuedAt) > MaxGrantTTL {
+		return errors.New("grant lifetime exceeds five minutes or is invalid")
+	}
+	if g.IssuedAt.After(now.Add(MaxGrantClockSkew)) {
+		return ErrGrantClockSkew
+	}
+	if !now.Before(g.ExpiresAt) {
+		return ErrGrantExpired
+	}
+	return nil
+}
+
 var peerKeyPattern = regexp.MustCompile(`^nodekey:[0-9a-f]{64}$`)
 
 // Sign serializes a versioned struct, rather than signing caller-supplied JSON.
@@ -71,11 +96,8 @@ func validate(g protocol.Grant, now time.Time) error {
 	if g.Action != "node-probe" && (!protocol.ValidID(g.TargetSandboxID) || g.TargetGeneration < 1 || g.ProbeNonce != "") {
 		return errors.New("sandbox grant identity is incomplete")
 	}
-	if g.IssuedAt.IsZero() || !g.ExpiresAt.After(g.IssuedAt) || g.ExpiresAt.Sub(g.IssuedAt) > MaxGrantTTL {
-		return errors.New("grant lifetime exceeds five minutes or is invalid")
-	}
-	if g.IssuedAt.After(now) || !now.Before(g.ExpiresAt) {
-		return errors.New("grant is not currently valid")
+	if err := ValidateGrantTime(g, now); err != nil {
+		return err
 	}
 	if g.Action != protocol.ActionSSHTunnel && g.HasSSHScope() {
 		return errors.New("unexpected SSH scope")

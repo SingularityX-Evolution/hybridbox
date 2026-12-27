@@ -39,7 +39,10 @@ func sshProxyGrant(conn protocol.Connection, b protocol.SSHBinding, peer string)
 		return protocol.Grant{}, e
 	}
 	g, e := transport.SSHGrant(conn.Grant, time.Now())
-	if e != nil || g.SourcePeerKey != peer || g.TargetSandboxID != b.SandboxID || g.Project != b.Project || g.TargetNodeID != b.NodeID || g.Actor != b.Subject || g.TargetBootID != b.BootID || g.TargetGeneration != b.Generation || g.TargetLeaseEpoch != b.LeaseEpoch || g.SSHProfile != b.Profile || g.SSHHostKeySHA256 != b.HostKeySHA256 || g.SSHKeyRevision != b.KeyRevision {
+	if e != nil {
+		return protocol.Grant{}, e
+	}
+	if g.SourcePeerKey != peer || g.TargetSandboxID != b.SandboxID || g.Project != b.Project || g.TargetNodeID != b.NodeID || g.Actor != b.Subject || g.TargetBootID != b.BootID || g.TargetGeneration != b.Generation || g.TargetLeaseEpoch != b.LeaseEpoch || g.SSHProfile != b.Profile || g.SSHHostKeySHA256 != b.HostKeySHA256 || g.SSHKeyRevision != b.KeyRevision {
 		return protocol.Grant{}, errors.New("SSH grant scope mismatch")
 	}
 	return g, nil

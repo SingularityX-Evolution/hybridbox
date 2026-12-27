@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/authz"
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
@@ -315,10 +316,10 @@ func initialPortForwardGrant(signed protocol.SignedGrant, sandbox, peer, project
 		return g, errors.New("invalid port-forward grant")
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(signed.Payload)
-	if err != nil || json.Unmarshal(raw, &g) != nil || !protocol.ValidID(g.ID) || g.Actor == "" || g.Project == "" || g.Project != project || g.TargetSandboxID != sandbox || g.SourcePeerKey != peer || g.Action != "port-forward" || g.ServiceID != "" || g.TargetPort != port || protocol.IsReservedGuestPort(g.TargetPort) || g.LinkID != "" || g.SourceNodeID != "" || g.SourceSandboxID != "" || g.SourceGeneration != 0 || g.TargetGeneration < 1 || !protocol.ValidID(g.TargetNodeID) || g.PolicyRevision < 1 || g.IssuedAt.After(now.Add(30*time.Second)) || !now.Before(g.ExpiresAt) || g.ExpiresAt.Sub(g.IssuedAt) > 5*time.Minute || !g.ExpiresAt.After(g.IssuedAt) {
-		return g, errors.New("port-forward grant scope or lifetime mismatch")
+	if err != nil || json.Unmarshal(raw, &g) != nil || !protocol.ValidID(g.ID) || g.Actor == "" || g.Project == "" || g.Project != project || g.TargetSandboxID != sandbox || g.SourcePeerKey != peer || g.Action != "port-forward" || g.ServiceID != "" || g.TargetPort != port || protocol.IsReservedGuestPort(g.TargetPort) || g.LinkID != "" || g.SourceNodeID != "" || g.SourceSandboxID != "" || g.SourceGeneration != 0 || g.TargetGeneration < 1 || !protocol.ValidID(g.TargetNodeID) || g.PolicyRevision < 1 {
+		return g, errors.New("port-forward grant scope mismatch")
 	}
-	return g, nil
+	return g, authz.ValidateGrantTime(g, now)
 }
 
 func renewPortForwardGrant(ctx context.Context, c *client.Client, grant protocol.Grant) (protocol.SignedGrant, error) {

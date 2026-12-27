@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/authz"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
 	"github.com/coder/websocket"
@@ -411,7 +412,7 @@ func (s *Server) openTerminal(ctx context.Context, token string, identity Identi
 	// signature; these checks bind the local deadline and requested target too.
 	var grant protocol.Grant
 	payload, err := base64.RawURLEncoding.DecodeString(connection.Grant.Payload)
-	if err != nil || len(connection.Grant.Payload) > 16384 || len(connection.Grant.Signature) != 86 || json.Unmarshal(payload, &grant) != nil || grant.Actor != identity.Subject || grant.Project != identity.Project || grant.TargetSandboxID != id || grant.SourcePeerKey != peer.PeerKey() || grant.Action != "exec" || grant.ServiceID != "" || grant.LinkID != "" || grant.SourceNodeID != "" || grant.SourceSandboxID != "" || grant.SourceGeneration != 0 || grant.TargetGeneration < 1 || !protocol.ValidID(grant.TargetNodeID) || !protocol.ValidID(grant.ID) || grant.PolicyRevision < 1 || grant.IssuedAt.After(s.now().Add(30*time.Second)) || !s.now().Before(grant.ExpiresAt) || grant.ExpiresAt.Sub(grant.IssuedAt) > 5*time.Minute || !grant.ExpiresAt.After(grant.IssuedAt) {
+	if err != nil || len(connection.Grant.Payload) > 16384 || len(connection.Grant.Signature) != 86 || json.Unmarshal(payload, &grant) != nil || grant.Actor != identity.Subject || grant.Project != identity.Project || grant.TargetSandboxID != id || grant.SourcePeerKey != peer.PeerKey() || grant.Action != "exec" || grant.ServiceID != "" || grant.LinkID != "" || grant.SourceNodeID != "" || grant.SourceSandboxID != "" || grant.SourceGeneration != 0 || grant.TargetGeneration < 1 || !protocol.ValidID(grant.TargetNodeID) || !protocol.ValidID(grant.ID) || grant.PolicyRevision < 1 || authz.ValidateGrantTime(grant, s.now()) != nil {
 		return nil, time.Time{}, errors.New("terminal grant mismatch")
 	}
 	peer.SetAddress(connection.Address)

@@ -4,10 +4,12 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
-	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"errors"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
 func validGrant(now time.Time) protocol.Grant {
@@ -51,9 +53,48 @@ func TestGrantTimeAndIdentityBounds(t *testing.T) {
 	}
 	g := validGrant(now)
 	signed, _ := Sign(priv, g)
-	for _, when := range []time.Time{now.Add(-time.Nanosecond), g.ExpiresAt, g.ExpiresAt.Add(time.Second)} {
+	for _, when := range []time.Time{now.Add(-MaxGrantClockSkew - time.Nanosecond), g.ExpiresAt, g.ExpiresAt.Add(time.Second)} {
 		if _, err := Verify(pub, signed, when); err == nil {
 			t.Fatal("invalid time accepted")
+		}
+	}
+}
+
+func TestGrantClockSkew(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1700000000, 0).UTC()
+	for _, delta := range []time.Duration{85 * time.Millisecond, 154 * time.Millisecond, 5 * time.Second, 5001 * time.Millisecond, 30 * time.Second} {
+		t.Run(delta.String(), func(t *testing.T) {
+			g := validGrant(now.Add(delta))
+			g.ExpiresAt = g.IssuedAt.Add(5 * time.Minute)
+			signed, err := Sign(priv, g)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := Verify(pub, signed, now)
+			if delta > 5*time.Second {
+				if !errors.Is(err, ErrGrantClockSkew) {
+					t.Fatalf("expected a clock error, got %v", err)
+				}
+			} else if err != nil || got != g {
+				t.Fatalf("grant rejected or modified: %v", err)
+			}
+			if _, err := Verify(pub, signed, g.ExpiresAt.Add(-time.Nanosecond)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Verify(pub, signed, g.ExpiresAt); !errors.Is(err, ErrGrantExpired) {
+				t.Fatalf("expiry must be exclusive: %v", err)
+			}
+		})
+	}
+	g := validGrant(now.Add(85 * time.Millisecond))
+	for _, ttl := range []time.Duration{-time.Nanosecond, 0, 5*time.Minute + time.Nanosecond} {
+		g.ExpiresAt = g.IssuedAt.Add(ttl)
+		if _, err := Sign(priv, g); err == nil {
+			t.Errorf("signed grant with TTL %v", ttl)
 		}
 	}
 }

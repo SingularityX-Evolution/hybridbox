@@ -10,6 +10,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/authz"
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
@@ -114,10 +115,10 @@ func initialTerminalGrant(signed protocol.SignedGrant, sandbox, peer, project st
 		return g, errors.New("invalid terminal grant")
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(signed.Payload)
-	if err != nil || json.Unmarshal(raw, &g) != nil || !protocol.ValidID(g.ID) || g.Actor == "" || g.Project == "" || g.Project != project || g.TargetSandboxID != sandbox || g.SourcePeerKey != peer || g.Action != "exec" || g.ServiceID != "" || g.LinkID != "" || g.SourceNodeID != "" || g.SourceSandboxID != "" || g.SourceGeneration != 0 || g.TargetGeneration < 1 || !protocol.ValidID(g.TargetNodeID) || g.PolicyRevision < 1 || g.IssuedAt.After(now.Add(30*time.Second)) || !now.Before(g.ExpiresAt) || g.ExpiresAt.Sub(g.IssuedAt) > 5*time.Minute || !g.ExpiresAt.After(g.IssuedAt) {
-		return g, errors.New("terminal grant scope or lifetime mismatch")
+	if err != nil || json.Unmarshal(raw, &g) != nil || !protocol.ValidID(g.ID) || g.Actor == "" || g.Project == "" || g.Project != project || g.TargetSandboxID != sandbox || g.SourcePeerKey != peer || g.Action != "exec" || g.ServiceID != "" || g.LinkID != "" || g.SourceNodeID != "" || g.SourceSandboxID != "" || g.SourceGeneration != 0 || g.TargetGeneration < 1 || !protocol.ValidID(g.TargetNodeID) || g.PolicyRevision < 1 {
+		return g, errors.New("terminal grant scope mismatch")
 	}
-	return g, nil
+	return g, authz.ValidateGrantTime(g, now)
 }
 
 func renewTerminalGrant(ctx context.Context, c *client.Client, grant protocol.Grant) (protocol.SignedGrant, error) {
