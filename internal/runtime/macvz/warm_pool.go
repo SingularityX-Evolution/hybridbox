@@ -3,6 +3,7 @@ package macvz
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -12,6 +13,42 @@ import (
 )
 
 var _ protocol.WarmPoolRuntime = (*Adapter)(nil)
+
+// Run only after limactl start and helper installation succeed. The next
+// inspect reconnects with the sole remaining key before the pool sees a VM.
+const finishBlankCommand = `set -eu
+test ! -e /etc/hybridbox/sandbox-id
+test ! -e /run/hybridbox-blank
+test ! -e /run/hybridbox-blank.consumed
+mountpoint -q /workspace
+umask 077
+key=$(mktemp /home/sbx/.ssh/.blank.XXXXXXXX)
+trap 'rm -f "$key"' EXIT
+cat > "$key"
+test -s "$key"
+mv -f "$key" /home/sbx/.ssh/authorized_keys
+sudo -n touch /run/hybridbox-blank`
+
+func (a *Adapter) finishBlank(ctx context.Context, r record) error {
+	pub, err := os.ReadFile(filepath.Join(r.Dir, "user_key.pub"))
+	key := runtimeutil.WarmKey(string(pub))
+	if err != nil || key == "" || !r.Blank || r.Origin != "" {
+		return errors.New("invalid blank management key or binding")
+	}
+	if _, err = a.ssh(ctx, r, []byte(key+"\n"), finishBlankCommand); err != nil {
+		return fmt.Errorf("finalize blank identity: %w", err)
+	}
+	// A persistent bootstrap connection must not survive into a claim.
+	socket := filepath.Join(a.home(), r.Name, "ssh.sock")
+	if _, err = os.Lstat(socket); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = a.run.Run(ctx, nil, nil, "ssh", "-F", "/dev/null", "-S", socket, "-O", "exit", "sbx@127.0.0.1")
+	return err
+}
 
 func (a *Adapter) WarmPoolStatus(context.Context) protocol.WarmPoolStatus { return a.pool.Status() }
 func (a *Adapter) Close() error                                           { return a.pool.Close() }
@@ -165,8 +202,8 @@ func (a *Adapter) claim(ctx context.Context, vm warmpool.VM, s protocol.Sandbox)
 	if exists, err := a.workspaceExistsLocked(ctx, s.WorkDiskID); err != nil || exists {
 		return zero, errors.Join(errors.New("target disk unavailable"), err)
 	}
-	state, err := a.inspect(ctx, r)
-	if err != nil || !state.Ready || state.BootID != vm.BootID {
+	state, err := a.limaState(ctx, r)
+	if err != nil || state.State != "running" {
 		return zero, errors.New("blank no longer ready")
 	}
 	temp, err := os.MkdirTemp(a.cfg.StateDir, ".claim-")
@@ -179,10 +216,12 @@ func (a *Adapter) claim(ctx context.Context, vm warmpool.VM, s protocol.Sandbox)
 	}
 	old := r.Dir
 	r.Origin, r.Sandbox, r.Dir, r.Blank = vm.Blank.ID, s, temp, false
-	state, err = a.inspect(ctx, r)
-	if err != nil || !state.Ready || state.BootID != vm.BootID {
+	state, err = a.limaState(ctx, r)
+	if err != nil || state.State != "running" {
 		return zero, errors.New("claimed identity not verified")
 	}
+	// RotateWarmKeys verified the new pin, identity, boot, workspace and helper.
+	state.Ready, state.BootID = true, vm.BootID
 	if err = a.checkLocalStop(s.ID, true); err != nil {
 		return zero, err
 	}

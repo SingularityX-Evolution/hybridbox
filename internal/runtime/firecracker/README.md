@@ -50,6 +50,14 @@ fields in addition to the installation paths, UIDs and resource budgets.
   each sandbox writable delta with preallocated bounds under `io.max` /
   `disk_rate`, and enable XFS `FICLONE` only on verified XFS block devices
   with CoW-aware capacity accounting.
+* To avoid rereading large immutable images on every launch, the operator
+  can seal the final image with SHA-256 fs-verity on a supporting volume.
+  Sealing is irreversible for that file. Keep a separate build artifact.
+  The first launch still checks the entire file against the recipe SHA-256.
+  The helper stores this mapping under `state_dir/verified-images` and
+  checks the kernel's verity digest on each use. Ordinary images, unsupported
+  algorithms and missing or mismatched mappings use full verification.
+  The helper never enables verity or changes filesystem features itself.
 * For M2 one-way Warm Pool buckets, idle pooled microVMs must remain
   zero-tenant and offline under default-drop `nftables` until claimed.
   Any claimed, failed, or stopped microVM is destroyed and never recycled

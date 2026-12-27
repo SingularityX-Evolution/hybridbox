@@ -37,7 +37,7 @@ description: Hybridbox 每项能力的已上线或路线图状态、首次出现
 
 ## 性能
 
-2026-12-27 的[实测记录与方法](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/benchmarks/v0.2-hardware/README.md)列出 Linux KVM 和 Apple Silicon 上的原始样本、校验结果与未达标项。每条已测路径仅采样三次，Mac 预热领取缺测。脚本 `m2_benchmark.py --mode hardware` 的目标为 CoW 冷启动 p50 比完整复制降低至少 50%，预热领取 p95 低于 1.5 秒，改动 5% 后新增上传字节低于工作区逻辑大小的 15%。
+2026-12-27 的[硬件实测与原始样本](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/benchmarks/v0.2-hardware/README.md)覆盖两台主机，每条路径各三次。Linux 基础镜像已校验，Mac 模板已制备，领取耗时不含预热填充。Linux KVM 和 Apple Silicon 的 CoW 冷启动中位耗时分别比完整复制降低 51.85% 和 57.11%，预热领取 p95 分别为 1234.41 ms 和 582.84 ms。两端均通过硬件基准校验，Linux 未达到 500 ms 的进阶目标。 `m2_benchmark.py --mode hardware` 的目标为 CoW 冷启动中位耗时比完整复制降低至少 50%，预热领取 p95 低于 1.5 秒，改动 5% 后新增上传字节低于工作区逻辑大小的 15%。
 
 ## 选择验证范围
 

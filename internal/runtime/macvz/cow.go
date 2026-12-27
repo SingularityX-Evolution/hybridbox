@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
@@ -171,6 +172,37 @@ func (a *Adapter) seal(ctx context.Context, r record, key string) error {
 		return err
 	}
 	return runtimeutil.SyncDir(filepath.Dir(dest))
+}
+
+// Lima 2.2.1 can provision the system disk during create. Only the call
+// that just registered a new directory may discard that unused disk. On
+// retry, cloneGolden still refuses every occupied destination.
+func (a *Adapter) removeRegistrationDisk(ctx context.Context, r record) error {
+	if !r.ClonePending || r.DiskOrigin != "" || r.Origin != "" || r.Builder || r.SourceLabel == "" {
+		return errors.New("invalid clone registration")
+	}
+	dir := filepath.Join(a.home(), r.Name)
+	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+		return errors.New("invalid Lima registration directory")
+	}
+	path := filepath.Join(dir, "disk")
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || !info.Mode().IsRegular() || info.Size() != 5*gib || info.Mode().Perm() != 0600 {
+		return errors.New("unexpected Lima registration disk")
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Nlink != 1 || int(st.Uid) != os.Geteuid() {
+		return errors.New("unowned or shared Lima registration disk")
+	}
+	if err = a.stopped(ctx, r); err != nil {
+		return err
+	}
+	if current, err := os.Lstat(path); err != nil || !os.SameFile(info, current) {
+		return errors.New("Lima registration disk changed")
+	}
+	return os.Remove(path)
 }
 
 func (a *Adapter) cloneGolden(ctx context.Context, r record) (err error) {

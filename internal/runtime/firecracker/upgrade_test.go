@@ -22,6 +22,7 @@ type upgradeRunner struct {
 	machines, uploads int
 	failUpload        bool
 	calls             []string
+	proof             string
 }
 
 func (r *upgradeRunner) Run(_ context.Context, _ []string, input []byte, name string, args ...string) ([]byte, error) {
@@ -55,6 +56,10 @@ func (r *upgradeRunner) Run(_ context.Context, _ []string, input []byte, name st
 			break
 		}
 		r.model, r.want = req.Sandbox, req.HelperSHA256
+		if r.proof != "" {
+			resp.VerifiedHelperSHA256 = r.proof
+			resp.State.Ready = true
+		}
 	case "inspect":
 		resp.State.Ready = r.installed != "" && r.installed == r.want
 	case "endpoint":
@@ -63,6 +68,59 @@ func (r *upgradeRunner) Run(_ context.Context, _ []string, input []byte, name st
 		return nil, errors.New("unexpected action")
 	}
 	return json.Marshal(resp)
+}
+
+func TestSeededStartupRequiresMatchingDigestEvidence(t *testing.T) {
+	s := upgradeFixture(t)
+	helper, err := runtimeutil.LoadGuestHelper(s.Environment.HelperPath, s.Environment.Arch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, proof := range []string{"", strings.Repeat("a", 64), helper.SHA256} {
+		r := &upgradeRunner{proof: proof}
+		a := New(Config{Runner: r})
+		a.cow.Store(protocol.CoWModeOverlayRO)
+		state, err := a.Create(t.Context(), s)
+		if err != nil || !state.Ready {
+			t.Fatal(state, err)
+		}
+		if proof == helper.SHA256 {
+			if len(r.calls) != 1 {
+				t.Fatal("matching proof required a second SSH connection")
+			}
+		} else if r.uploads != 1 || r.installed != helper.SHA256 {
+			t.Fatal("skipped upgrade without a verified digest")
+		}
+	}
+}
+
+func TestImageBindingFailsClosedWithoutVerity(t *testing.T) {
+	h := Helper{Config: HostConfig{StateDir: t.TempDir()}}
+	path := filepath.Join(h.Config.StateDir, "base")
+	original := ImageDigest([]byte("base"))
+	if err := os.WriteFile(path, []byte("edit"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if verityDigest(f) != "" {
+		t.Fatal("ordinary mutable file has verity identity")
+	}
+	if err := runtimeutil.AtomicWrite(filepath.Join(h.Config.StateDir, "verified-images", original), []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.verifyImage(f, original, verityDigest(f)); err == nil {
+		t.Fatal("accepted stale binding for mutable file")
+	}
+	if _, err := f.Seek(0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.verifyImage(f, original, strings.Repeat("b", 64)); err == nil {
+		t.Fatal("accepted binding for another sealed image")
+	}
 }
 
 func upgradeFixture(t *testing.T) protocol.Sandbox {

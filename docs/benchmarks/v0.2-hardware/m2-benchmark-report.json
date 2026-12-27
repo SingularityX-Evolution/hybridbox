@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "generated_at": "2026-12-27T08:49:25.910192+00:00",
+  "generated_at": "2026-12-27T11:06:17.567045+00:00",
   "measurement_mode": "hardware",
   "is_hardware_measurement": true,
   "host_metadata": {
@@ -10,51 +10,51 @@
     "logical_cpus": 30,
     "memory_kib": 237087236,
     "virtualization": "KVM (nested), Firecracker v1.17.0",
-    "filesystem": "ext4",
+    "filesystem": "ext4 loop device on tmpfs, both base images sealed with fs-verity and verified before sampling",
     "measured_on": "2026-12-27",
-    "commit": "479ac079c8621ec7f958b3b549ebe2419dd2c39c",
+    "commit": "6002606839f33a3a9d71a2ec653ffbcbfa961df7",
     "guest_vcpus": 2,
     "guest_memory_mib": 2048,
     "guest_workspace_gib": 1,
-    "method": "Local runtime adapters, three sequential samples per path. See README for image and registration differences.",
-    "cow_mode": "overlay-ro with rebuilt guest kernel and seed image"
+    "method": "Local adapters, three sequential runs per path. Runtime commit identifies the resulting source. See README for instrumentation, preconditions and build differences.",
+    "cow_mode": "overlay-ro, prepared seed image and kernel"
   },
   "startup_comparison": {
     "runtime": "linux-firecracker",
     "cold_full_copy": {
       "count": 3,
-      "min_ms": 19319.46,
-      "mean_ms": 19799.98,
-      "p50_ms": 20038.86,
-      "p95_ms": 20041.34,
-      "max_ms": 20041.62
+      "min_ms": 9200.6,
+      "mean_ms": 12110.26,
+      "p50_ms": 9496.42,
+      "p95_ms": 16820.02,
+      "max_ms": 17633.75
     },
     "cow_cold_start": {
       "count": 3,
-      "min_ms": 12399.94,
-      "mean_ms": 12555.78,
-      "p50_ms": 12413.41,
-      "p95_ms": 12809.94,
-      "max_ms": 12854.0
+      "min_ms": 4495.97,
+      "mean_ms": 5205.71,
+      "p50_ms": 4572.95,
+      "p95_ms": 6350.68,
+      "max_ms": 6548.2
     },
     "warm_pool_claim": {
       "count": 3,
-      "min_ms": 1915.15,
-      "mean_ms": 2009.3,
-      "p50_ms": 2041.85,
-      "p95_ms": 2068.0,
-      "max_ms": 2070.91
+      "min_ms": 1129.63,
+      "mean_ms": 1179.62,
+      "p50_ms": 1167.35,
+      "p95_ms": 1234.41,
+      "max_ms": 1241.87
     },
-    "cow_vs_full_copy_p50_reduction_pct": 38.05,
+    "cow_vs_full_copy_p50_reduction_pct": 51.85,
     "gates": {
       "cow_reduction_min_pct": 50.0,
-      "cow_reduction_passed": false,
+      "cow_reduction_passed": true,
       "warm_pool_p95_max_ms": 1500.0,
-      "warm_pool_p95_passed": false,
+      "warm_pool_p95_passed": true,
       "runtime_target_ms": 500.0,
       "runtime_target_passed": false
     },
-    "passed": false
+    "passed": true
   },
   "snapshot_dedup": {
     "mutation_ratio_pct": 5.0,
@@ -62,14 +62,14 @@
     "mutation_denominator": 20971520,
     "full_snapshot": {
       "logical_bytes": 20971520,
-      "uploaded_bytes": 20974408,
-      "chunk_count": 22
+      "uploaded_bytes": 20974462,
+      "chunk_count": 23
     },
     "incremental_snapshot": {
       "logical_bytes": 20971520,
       "new_uploaded_bytes": 1048715,
-      "reused_bytes": 19925693,
-      "reused_chunk_count": 21,
+      "reused_bytes": 19925747,
+      "reused_chunk_count": 22,
       "new_chunk_count": 1
     },
     "new_upload_ratio_pct": 5.0,
@@ -94,8 +94,8 @@
     },
     "entry_count_source": 20,
     "entry_count_restored": 20,
-    "source_tree_sha256": "41e96ad7a50ce9cbe6e2e6d256cf44c732dd033d5c40251bff2671d6f80038ae",
-    "restored_tree_sha256": "41e96ad7a50ce9cbe6e2e6d256cf44c732dd033d5c40251bff2671d6f80038ae",
+    "source_tree_sha256": "9ae161b4994d9057557dc0284fe079f5d14682fb26714181d58e871d06e3fd06",
+    "restored_tree_sha256": "9ae161b4994d9057557dc0284fe079f5d14682fb26714181d58e871d06e3fd06",
     "secrets_excluded": true,
     "mismatches": [],
     "passed": true
@@ -112,8 +112,8 @@
       },
       "entry_count_source": 20,
       "entry_count_restored": 20,
-      "source_tree_sha256": "41e96ad7a50ce9cbe6e2e6d256cf44c732dd033d5c40251bff2671d6f80038ae",
-      "restored_tree_sha256": "41e96ad7a50ce9cbe6e2e6d256cf44c732dd033d5c40251bff2671d6f80038ae",
+      "source_tree_sha256": "9ae161b4994d9057557dc0284fe079f5d14682fb26714181d58e871d06e3fd06",
+      "restored_tree_sha256": "9ae161b4994d9057557dc0284fe079f5d14682fb26714181d58e871d06e3fd06",
       "secrets_excluded": true,
       "mismatches": [],
       "passed": true
@@ -129,13 +129,81 @@
       },
       "entry_count_source": 20,
       "entry_count_restored": 20,
-      "source_tree_sha256": "1d9b865806913086b550db65e1bdded65cec6bae3edd9f33212eaaf96c049ea8",
-      "restored_tree_sha256": "1d9b865806913086b550db65e1bdded65cec6bae3edd9f33212eaaf96c049ea8",
+      "source_tree_sha256": "88e4bb06ed928f0b19f2fe4d9c4df62765bb9739d78b692900122deb655df44e",
+      "restored_tree_sha256": "88e4bb06ed928f0b19f2fe4d9c4df62765bb9739d78b692900122deb655df44e",
+      "secrets_excluded": true,
+      "mismatches": [],
+      "passed": true
+    },
+    {
+      "source": {
+        "runtime": "linux-firecracker",
+        "arch": "amd64"
+      },
+      "target": {
+        "runtime": "mac-vz",
+        "arch": "arm64"
+      },
+      "entry_count_source": 20,
+      "entry_count_restored": 20,
+      "source_tree_sha256": "7128a32c1211f90685275a64e0e306f7a916725761842e9643a0c6eaa2d253f8",
+      "restored_tree_sha256": "7128a32c1211f90685275a64e0e306f7a916725761842e9643a0c6eaa2d253f8",
+      "secrets_excluded": true,
+      "mismatches": [],
+      "passed": true
+    },
+    {
+      "source": {
+        "runtime": "mac-vz",
+        "arch": "arm64"
+      },
+      "target": {
+        "runtime": "linux-firecracker",
+        "arch": "amd64"
+      },
+      "entry_count_source": 20,
+      "entry_count_restored": 20,
+      "source_tree_sha256": "5ab9a027930e6ed4e3baedc4a5d562e19d6d7c1b73145c87ac23bf2ac4d34c4c",
+      "restored_tree_sha256": "5ab9a027930e6ed4e3baedc4a5d562e19d6d7c1b73145c87ac23bf2ac4d34c4c",
+      "secrets_excluded": true,
+      "mismatches": [],
+      "passed": true
+    },
+    {
+      "source": {
+        "runtime": "linux-firecracker",
+        "arch": "amd64"
+      },
+      "target": {
+        "runtime": "mac-vz",
+        "arch": "arm64"
+      },
+      "entry_count_source": 20,
+      "entry_count_restored": 20,
+      "source_tree_sha256": "e9bf2f37f292c1b80a48761561b5a0042db4cab2078b2a1885dfd49d7f9fd87a",
+      "restored_tree_sha256": "e9bf2f37f292c1b80a48761561b5a0042db4cab2078b2a1885dfd49d7f9fd87a",
+      "secrets_excluded": true,
+      "mismatches": [],
+      "passed": true
+    },
+    {
+      "source": {
+        "runtime": "mac-vz",
+        "arch": "arm64"
+      },
+      "target": {
+        "runtime": "linux-firecracker",
+        "arch": "amd64"
+      },
+      "entry_count_source": 20,
+      "entry_count_restored": 20,
+      "source_tree_sha256": "36900e773906b0a99d684cc6640e102328dea663038d2ecbe275a512a4662cb8",
+      "restored_tree_sha256": "36900e773906b0a99d684cc6640e102328dea663038d2ecbe275a512a4662cb8",
       "secrets_excluded": true,
       "mismatches": [],
       "passed": true
     }
   ],
   "bidirectional_restore_passed": true,
-  "overall_passed": false
+  "overall_passed": true
 }

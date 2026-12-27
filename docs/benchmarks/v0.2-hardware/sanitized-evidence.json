@@ -8,45 +8,91 @@
     "logical_cpus": 30,
     "memory_kib": 237087236,
     "virtualization": "KVM (nested), Firecracker v1.17.0",
-    "filesystem": "ext4",
+    "filesystem": "ext4 loop device on tmpfs, both base images sealed with fs-verity and verified before sampling",
     "measured_on": "2026-12-27",
-    "commit": "479ac079c8621ec7f958b3b549ebe2419dd2c39c",
+    "commit": "6002606839f33a3a9d71a2ec653ffbcbfa961df7",
     "guest_vcpus": 2,
     "guest_memory_mib": 2048,
     "guest_workspace_gib": 1,
-    "method": "Local runtime adapters, three sequential samples per path. See README for image and registration differences.",
-    "cow_mode": "overlay-ro with rebuilt guest kernel and seed image"
+    "method": "Local adapters, three sequential runs per path. Runtime commit identifies the resulting source. See README for instrumentation, preconditions and build differences.",
+    "cow_mode": "overlay-ro, prepared seed image and kernel"
   },
   "startup_samples_ms": {
     "cold_full_copy": [
-      20038.857,
-      19319.464,
-      20041.621
+      17633.751,
+      9496.418,
+      9200.601
     ],
     "cow_cold_start": [
-      12399.938,
-      12854,
-      12413.413
+      6548.205,
+      4495.971,
+      4572.946
     ],
     "warm_pool_claim": [
-      2041.851,
-      1915.147,
-      2070.91
+      1241.866,
+      1167.353,
+      1129.634
     ]
   },
+  "prefill_samples_ms": [
+    5169.675,
+    5136.412,
+    4890.633
+  ],
   "snapshot_dedup": {
-    "full_chunk_count": 22,
+    "full_chunk_count": 23,
     "full_logical_bytes": 20971520,
-    "full_uploaded_bytes": 20974408,
+    "full_uploaded_bytes": 20974462,
     "incremental_logical_bytes": 20971520,
-    "incremental_reused_bytes": 19925693,
+    "incremental_reused_bytes": 19925747,
     "incremental_uploaded_bytes": 1048715,
     "mutation_denominator": 20971520,
     "mutation_numerator": 1048576,
     "mutation_ratio_pct": 5,
     "new_chunk_count": 1,
-    "reused_chunk_count": 21
+    "reused_chunk_count": 22
   },
+  "snapshot_dedup_rounds": [
+    {
+      "full_chunk_count": 23,
+      "full_logical_bytes": 20971520,
+      "full_uploaded_bytes": 20974462,
+      "incremental_logical_bytes": 20971520,
+      "incremental_reused_bytes": 19925747,
+      "incremental_uploaded_bytes": 1048715,
+      "mutation_denominator": 20971520,
+      "mutation_numerator": 1048576,
+      "mutation_ratio_pct": 5,
+      "new_chunk_count": 1,
+      "reused_chunk_count": 22
+    },
+    {
+      "full_chunk_count": 25,
+      "full_logical_bytes": 20971520,
+      "full_uploaded_bytes": 20974575,
+      "incremental_logical_bytes": 20971520,
+      "incremental_reused_bytes": 19925860,
+      "incremental_uploaded_bytes": 1048715,
+      "mutation_denominator": 20971520,
+      "mutation_numerator": 1048576,
+      "mutation_ratio_pct": 5,
+      "new_chunk_count": 1,
+      "reused_chunk_count": 24
+    },
+    {
+      "full_chunk_count": 23,
+      "full_logical_bytes": 20971520,
+      "full_uploaded_bytes": 20974462,
+      "incremental_logical_bytes": 20971520,
+      "incremental_reused_bytes": 19925747,
+      "incremental_uploaded_bytes": 1048715,
+      "mutation_denominator": 20971520,
+      "mutation_numerator": 1048576,
+      "mutation_ratio_pct": 5,
+      "new_chunk_count": 1,
+      "reused_chunk_count": 22
+    }
+  ],
   "cross_arch_restores": [
     {
       "source_runtime": "linux-firecracker",
@@ -54,415 +100,51 @@
       "target_runtime": "mac-vz",
       "target_arch": "arm64",
       "source_entries": [
-        {
-          "path": "block-00",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360633163039866,
-          "chunk_digests": [
-            "b3efc3ec4fccd28a3516c825773eb0e616879235b188974988e8884ea30cc935"
-          ]
-        },
-        {
-          "path": "block-01",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629865040063,
-          "chunk_digests": [
-            "8cf49be3a9fd1dcaf11f593539eba29d397a09572e6561480815963f0bcfad17"
-          ]
-        },
-        {
-          "path": "block-02",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629876040062,
-          "chunk_digests": [
-            "590141ebabfab078206bdc033125a6e3c9933a83933f47978388a6927b153246"
-          ]
-        },
-        {
-          "path": "block-03",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629886040061,
-          "chunk_digests": [
-            "02f815b0b4e2d46ee4c28281102acdc8c6523e1ce1ca4c9e5f45c80910d05311"
-          ]
-        },
-        {
-          "path": "block-04",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629897040061,
-          "chunk_digests": [
-            "2e00885768764182c79c2bd6ba83b2dc967936d35b398bde863bfdafb3b76e46"
-          ]
-        },
-        {
-          "path": "block-05",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629908040060,
-          "chunk_digests": [
-            "3e12803ecad553a3e1bc8cf2e5aa1884b65610d28043a13479df719a230c7275"
-          ]
-        },
-        {
-          "path": "block-06",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629918040059,
-          "chunk_digests": [
-            "3d10379fc9e110a3a2b7d183238b8dae991ee066d04e09fbcd78b62716983380",
-            "cca8ff6348ab2938715d554804f0e10a968b3e673c73f8cb7441685ec39b91ab"
-          ]
-        },
-        {
-          "path": "block-07",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629927040059,
-          "chunk_digests": [
-            "78d3b8b5846002f0dd9d2b87117b28d5e2cce90b3c51dd1755dcd766bf186647"
-          ]
-        },
-        {
-          "path": "block-08",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629935040058,
-          "chunk_digests": [
-            "4ca66937814cb8e6ec97a85c31f19553c6c4aa9b5291e582f43f800fd2b22b2c"
-          ]
-        },
-        {
-          "path": "block-09",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629942040058,
-          "chunk_digests": [
-            "844f64adf9b01be527460d399573ef40a50fdf734bbd6ddc51383aa59a82a898"
-          ]
-        },
-        {
-          "path": "block-10",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629949040058,
-          "chunk_digests": [
-            "4ecda13e016d76fd1f35e894c69a228f6c0ff8f5d6e771e2598b29be9ad82fa4"
-          ]
-        },
-        {
-          "path": "block-11",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629956040057,
-          "chunk_digests": [
-            "fde14052205b855f3d93e208041b8a703916599ebd96ab37dd115e08e081885b"
-          ]
-        },
-        {
-          "path": "block-12",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629963040057,
-          "chunk_digests": [
-            "6e722ee0e41c67b6d88f7748e330643d7f6d784d1f54fbfef9e45fd7f8173651"
-          ]
-        },
-        {
-          "path": "block-13",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629970040056,
-          "chunk_digests": [
-            "60db4a046299784c6c8909db3dcf6d3c692969d214fd4988ea0b8f5fa5e856de"
-          ]
-        },
-        {
-          "path": "block-14",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629977040056,
-          "chunk_digests": [
-            "27b2333b7127246d0126c1aeae8bcc7657ea0b0a51c39c56a0077b53c7122a84"
-          ]
-        },
-        {
-          "path": "block-15",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629983040056,
-          "chunk_digests": [
-            "4b62423c6fb7236db03f70a1ee62f1b4bb388c7c6c8c1ff5af798c72272c8f7e"
-          ]
-        },
-        {
-          "path": "block-16",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629990040055,
-          "chunk_digests": [
-            "86fe40192cdb7537a07600ae628980661c7fe4c848a856851707d7421e45983f"
-          ]
-        },
-        {
-          "path": "block-17",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629996040055,
-          "chunk_digests": [
-            "bddcc92898477b0535cd2373c1f6e08e01c5e4629659d9818bcfac44257763ef"
-          ]
-        },
-        {
-          "path": "block-18",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360630002040054,
-          "chunk_digests": [
-            "ef854ff1e69a356f4c86a22bbde84a2aea6f537240003e090a9af2a9363c7584",
-            "2e432ecf922326a3732997839e61454c1616c7efdf802cfcaf91828cda436da1"
-          ]
-        },
-        {
-          "path": "block-19",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360630008040054,
-          "chunk_digests": [
-            "f0bc4dca7f4397ab26b25cd338121dd40220e6b17c49145b2605adb3d86073a1"
-          ]
-        }
+        {"path": "block-00", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368992977403253, "chunk_digests": ["761a51d199b06b969331daa1ca63867c7cd54c9896ea52033daa578716f437c7"]},
+        {"path": "block-01", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368990958403373, "chunk_digests": ["70bcde5b04055577ad617c2ef2d8478243573e4fff9b9a11c6ec0affa5004e08"]},
+        {"path": "block-02", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368990970403373, "chunk_digests": ["2f9f05f56facb33bebb9da71316dec1d27cd649c4310f70b69db6c123872d12f", "4e8b74d724798174afb0a9c454eedf2b74ceea048951069e75bab6fff7b2a336"]},
+        {"path": "block-03", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368990987403372, "chunk_digests": ["63e4c1dfe5264c5277019f0698be68407ed9aaca131c160dd2d2dfaa493cb81c"]},
+        {"path": "block-04", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991006403371, "chunk_digests": ["f51bfb1101562e7fcea2465ece5ede5cb37cbe76ac4cb78f5c073a0a2ee67f17"]},
+        {"path": "block-05", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991023403370, "chunk_digests": ["36c5adf7398e823d509f8b5184506031ffc7c6cc1a04abb13e087924320f5af2"]},
+        {"path": "block-06", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991037403369, "chunk_digests": ["deb24b8153c42baa229789f320942adf1660cd36d77c22a56fac5baa55cccd9d"]},
+        {"path": "block-07", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991050403368, "chunk_digests": ["cc4b8b4f5287a1d75535649dfb010847ae007a6a886555f5f0d7222087933d96"]},
+        {"path": "block-08", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991061403367, "chunk_digests": ["6956c58864189f129d8f141866deaf24171fc84a6fd67c364a71fa1117e61ed2"]},
+        {"path": "block-09", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991071403367, "chunk_digests": ["64f8ae0b0f9c4d994778d65f523cafdf83fa0cd40410b7d30651603f666d873e"]},
+        {"path": "block-10", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991079403366, "chunk_digests": ["a62a2c682c6e8a0b8444c9ca4a1789c4c95cf8606c1bf682b280881379aeba9e"]},
+        {"path": "block-11", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991087403366, "chunk_digests": ["b757975329a1765c1f42a6d0c8226ab47f90cc83bed4d9cbdeb9dc44ddf68d4e"]},
+        {"path": "block-12", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991094403365, "chunk_digests": ["d1320dc56a73763a6a9a90ea604de7e1778d27b014593df8284ae9abf6a539b7"]},
+        {"path": "block-13", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991101403365, "chunk_digests": ["46eac776ca10348a3569c7f9108034fd2adb0bdd5c65a5b96288de2d15a26982", "30008535ba6c11202e0741f804b76b5360dd2b71a614a8bc3de73e4a7b32bc68"]},
+        {"path": "block-14", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991108403365, "chunk_digests": ["6a179a4027c56f4c4083e04a9675749222d1c459a02e906a4cf58f4da5c8878e"]},
+        {"path": "block-15", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991115403364, "chunk_digests": ["8a16bd9d320998a9ccf97d758f6f823c78e297b6ba79f671011c47976ef6a225", "25b4078931aa9eb1846e2359abfdfbc0f40333f0c805ede2ae57151dbbe13d15"]},
+        {"path": "block-16", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991121403364, "chunk_digests": ["553fc4e57f5c7b2b1ebeb4b01bd8277616c03d2053d211f36a3791d31ae43570"]},
+        {"path": "block-17", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991127403363, "chunk_digests": ["d060ce65978b6e20e118dc39cae418b43f1c50f20f97f813f3f14dde4ed167df"]},
+        {"path": "block-18", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991133403363, "chunk_digests": ["195e8451b25beed6384749e4676d6d51a2d437a1ae8551b3175f5a2c3d05784c"]},
+        {"path": "block-19", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991139403363, "chunk_digests": ["b23a597c8b6f0278e53443af8646c82bf9ffac1de34d258046536cfbb6144d2e"]}
       ],
       "restored_entries": [
-        {
-          "path": "block-00",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360633163039866,
-          "chunk_digests": [
-            "b3efc3ec4fccd28a3516c825773eb0e616879235b188974988e8884ea30cc935"
-          ]
-        },
-        {
-          "path": "block-01",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629865040063,
-          "chunk_digests": [
-            "8cf49be3a9fd1dcaf11f593539eba29d397a09572e6561480815963f0bcfad17"
-          ]
-        },
-        {
-          "path": "block-02",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629876040062,
-          "chunk_digests": [
-            "590141ebabfab078206bdc033125a6e3c9933a83933f47978388a6927b153246"
-          ]
-        },
-        {
-          "path": "block-03",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629886040061,
-          "chunk_digests": [
-            "02f815b0b4e2d46ee4c28281102acdc8c6523e1ce1ca4c9e5f45c80910d05311"
-          ]
-        },
-        {
-          "path": "block-04",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629897040061,
-          "chunk_digests": [
-            "2e00885768764182c79c2bd6ba83b2dc967936d35b398bde863bfdafb3b76e46"
-          ]
-        },
-        {
-          "path": "block-05",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629908040060,
-          "chunk_digests": [
-            "3e12803ecad553a3e1bc8cf2e5aa1884b65610d28043a13479df719a230c7275"
-          ]
-        },
-        {
-          "path": "block-06",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629918040059,
-          "chunk_digests": [
-            "3d10379fc9e110a3a2b7d183238b8dae991ee066d04e09fbcd78b62716983380",
-            "cca8ff6348ab2938715d554804f0e10a968b3e673c73f8cb7441685ec39b91ab"
-          ]
-        },
-        {
-          "path": "block-07",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629927040059,
-          "chunk_digests": [
-            "78d3b8b5846002f0dd9d2b87117b28d5e2cce90b3c51dd1755dcd766bf186647"
-          ]
-        },
-        {
-          "path": "block-08",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629935040058,
-          "chunk_digests": [
-            "4ca66937814cb8e6ec97a85c31f19553c6c4aa9b5291e582f43f800fd2b22b2c"
-          ]
-        },
-        {
-          "path": "block-09",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629942040058,
-          "chunk_digests": [
-            "844f64adf9b01be527460d399573ef40a50fdf734bbd6ddc51383aa59a82a898"
-          ]
-        },
-        {
-          "path": "block-10",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629949040058,
-          "chunk_digests": [
-            "4ecda13e016d76fd1f35e894c69a228f6c0ff8f5d6e771e2598b29be9ad82fa4"
-          ]
-        },
-        {
-          "path": "block-11",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629956040057,
-          "chunk_digests": [
-            "fde14052205b855f3d93e208041b8a703916599ebd96ab37dd115e08e081885b"
-          ]
-        },
-        {
-          "path": "block-12",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629963040057,
-          "chunk_digests": [
-            "6e722ee0e41c67b6d88f7748e330643d7f6d784d1f54fbfef9e45fd7f8173651"
-          ]
-        },
-        {
-          "path": "block-13",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629970040056,
-          "chunk_digests": [
-            "60db4a046299784c6c8909db3dcf6d3c692969d214fd4988ea0b8f5fa5e856de"
-          ]
-        },
-        {
-          "path": "block-14",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629977040056,
-          "chunk_digests": [
-            "27b2333b7127246d0126c1aeae8bcc7657ea0b0a51c39c56a0077b53c7122a84"
-          ]
-        },
-        {
-          "path": "block-15",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629983040056,
-          "chunk_digests": [
-            "4b62423c6fb7236db03f70a1ee62f1b4bb388c7c6c8c1ff5af798c72272c8f7e"
-          ]
-        },
-        {
-          "path": "block-16",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629990040055,
-          "chunk_digests": [
-            "86fe40192cdb7537a07600ae628980661c7fe4c848a856851707d7421e45983f"
-          ]
-        },
-        {
-          "path": "block-17",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360629996040055,
-          "chunk_digests": [
-            "bddcc92898477b0535cd2373c1f6e08e01c5e4629659d9818bcfac44257763ef"
-          ]
-        },
-        {
-          "path": "block-18",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360630002040054,
-          "chunk_digests": [
-            "ef854ff1e69a356f4c86a22bbde84a2aea6f537240003e090a9af2a9363c7584",
-            "2e432ecf922326a3732997839e61454c1616c7efdf802cfcaf91828cda436da1"
-          ]
-        },
-        {
-          "path": "block-19",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360630008040054,
-          "chunk_digests": [
-            "f0bc4dca7f4397ab26b25cd338121dd40220e6b17c49145b2605adb3d86073a1"
-          ]
-        }
+        {"path": "block-00", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368992977403253, "chunk_digests": ["761a51d199b06b969331daa1ca63867c7cd54c9896ea52033daa578716f437c7"]},
+        {"path": "block-01", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368990958403373, "chunk_digests": ["70bcde5b04055577ad617c2ef2d8478243573e4fff9b9a11c6ec0affa5004e08"]},
+        {"path": "block-02", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368990970403373, "chunk_digests": ["2f9f05f56facb33bebb9da71316dec1d27cd649c4310f70b69db6c123872d12f", "4e8b74d724798174afb0a9c454eedf2b74ceea048951069e75bab6fff7b2a336"]},
+        {"path": "block-03", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368990987403372, "chunk_digests": ["63e4c1dfe5264c5277019f0698be68407ed9aaca131c160dd2d2dfaa493cb81c"]},
+        {"path": "block-04", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991006403371, "chunk_digests": ["f51bfb1101562e7fcea2465ece5ede5cb37cbe76ac4cb78f5c073a0a2ee67f17"]},
+        {"path": "block-05", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991023403370, "chunk_digests": ["36c5adf7398e823d509f8b5184506031ffc7c6cc1a04abb13e087924320f5af2"]},
+        {"path": "block-06", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991037403369, "chunk_digests": ["deb24b8153c42baa229789f320942adf1660cd36d77c22a56fac5baa55cccd9d"]},
+        {"path": "block-07", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991050403368, "chunk_digests": ["cc4b8b4f5287a1d75535649dfb010847ae007a6a886555f5f0d7222087933d96"]},
+        {"path": "block-08", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991061403367, "chunk_digests": ["6956c58864189f129d8f141866deaf24171fc84a6fd67c364a71fa1117e61ed2"]},
+        {"path": "block-09", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991071403367, "chunk_digests": ["64f8ae0b0f9c4d994778d65f523cafdf83fa0cd40410b7d30651603f666d873e"]},
+        {"path": "block-10", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991079403366, "chunk_digests": ["a62a2c682c6e8a0b8444c9ca4a1789c4c95cf8606c1bf682b280881379aeba9e"]},
+        {"path": "block-11", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991087403366, "chunk_digests": ["b757975329a1765c1f42a6d0c8226ab47f90cc83bed4d9cbdeb9dc44ddf68d4e"]},
+        {"path": "block-12", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991094403365, "chunk_digests": ["d1320dc56a73763a6a9a90ea604de7e1778d27b014593df8284ae9abf6a539b7"]},
+        {"path": "block-13", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991101403365, "chunk_digests": ["46eac776ca10348a3569c7f9108034fd2adb0bdd5c65a5b96288de2d15a26982", "30008535ba6c11202e0741f804b76b5360dd2b71a614a8bc3de73e4a7b32bc68"]},
+        {"path": "block-14", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991108403365, "chunk_digests": ["6a179a4027c56f4c4083e04a9675749222d1c459a02e906a4cf58f4da5c8878e"]},
+        {"path": "block-15", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991115403364, "chunk_digests": ["8a16bd9d320998a9ccf97d758f6f823c78e297b6ba79f671011c47976ef6a225", "25b4078931aa9eb1846e2359abfdfbc0f40333f0c805ede2ae57151dbbe13d15"]},
+        {"path": "block-16", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991121403364, "chunk_digests": ["553fc4e57f5c7b2b1ebeb4b01bd8277616c03d2053d211f36a3791d31ae43570"]},
+        {"path": "block-17", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991127403363, "chunk_digests": ["d060ce65978b6e20e118dc39cae418b43f1c50f20f97f813f3f14dde4ed167df"]},
+        {"path": "block-18", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991133403363, "chunk_digests": ["195e8451b25beed6384749e4676d6d51a2d437a1ae8551b3175f5a2c3d05784c"]},
+        {"path": "block-19", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368991139403363, "chunk_digests": ["b23a597c8b6f0278e53443af8646c82bf9ffac1de34d258046536cfbb6144d2e"]}
       ],
       "secrets_excluded": true,
-      "expected_tree_sha256": "41e96ad7a50ce9cbe6e2e6d256cf44c732dd033d5c40251bff2671d6f80038ae"
+      "expected_tree_sha256": "9ae161b4994d9057557dc0284fe079f5d14682fb26714181d58e871d06e3fd06"
     },
     {
       "source_runtime": "mac-vz",
@@ -470,413 +152,259 @@
       "target_runtime": "linux-firecracker",
       "target_arch": "amd64",
       "source_entries": [
-        {
-          "path": "block-00",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360916115000006,
-          "chunk_digests": [
-            "f91764f3bcd1023a9c74efc5223d5ffedbe133a4c8d0caf369a5e15164717d7e"
-          ]
-        },
-        {
-          "path": "block-01",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915709000005,
-          "chunk_digests": [
-            "68060627757e9a59926b62cd7f6cfe58561d049f3d934d60f37859635d4dee16"
-          ]
-        },
-        {
-          "path": "block-02",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915712000005,
-          "chunk_digests": [
-            "323222855ee17cba2c09f38ef3856e9a5559e4a607216d884c2f18c3f6433560"
-          ]
-        },
-        {
-          "path": "block-03",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915714000005,
-          "chunk_digests": [
-            "99c1b61ef86cce2aa6f600ce98dcbe06c8d64243dcb147ca02d928a6327d06cd"
-          ]
-        },
-        {
-          "path": "block-04",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915717000005,
-          "chunk_digests": [
-            "f5a616cb3b5be241c8c75bfadb2982bf725b9d0d7cdc1b5eb4abbfaf55e569eb"
-          ]
-        },
-        {
-          "path": "block-05",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915720000005,
-          "chunk_digests": [
-            "fc244273f7682d7b6533d507ab7f8482ff8434e3ed2bae06520f31159e5b4ee6"
-          ]
-        },
-        {
-          "path": "block-06",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915722000005,
-          "chunk_digests": [
-            "8ab7db508636624996f507176479b9ac88ee09ecebb30577695460a93d44fe6f"
-          ]
-        },
-        {
-          "path": "block-07",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915725000005,
-          "chunk_digests": [
-            "5a89e01f408e8881322296b95e20c1da8b99a3d695c5d0ee7961d5e8b69a5331"
-          ]
-        },
-        {
-          "path": "block-08",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915727000005,
-          "chunk_digests": [
-            "bce989d93d6f75cb371397de6dae31518dfdc03dc22c9e8651e3f90bd46f9720"
-          ]
-        },
-        {
-          "path": "block-09",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915730000005,
-          "chunk_digests": [
-            "acc5461202613f1d5d98cffb924d712d45d470a9bc5c0428cc7b59a11a1bcf5a"
-          ]
-        },
-        {
-          "path": "block-10",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915733000005,
-          "chunk_digests": [
-            "f513a9dcafea22c2915de666f79a8ac940cb2d8644c419ed8162818fce64710c"
-          ]
-        },
-        {
-          "path": "block-11",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915736000005,
-          "chunk_digests": [
-            "d7d1a1f74a7a05827b6b505e31f27e7346a616cb34353348dbc304184c936620"
-          ]
-        },
-        {
-          "path": "block-12",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915739000005,
-          "chunk_digests": [
-            "bb0f7684cbdfae722a0f044d7e8536a1c077a73bf740315c81c7586a1deae68d",
-            "5556cc5c0637c6f283879f77b77808cdca47d8595bce78400785c06ae70f4d16"
-          ]
-        },
-        {
-          "path": "block-13",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915741000005,
-          "chunk_digests": [
-            "82c5be8422cc47c389e249e76f9a3aaf3774a9c3a8f93bbddb85e1465ba366d2"
-          ]
-        },
-        {
-          "path": "block-14",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915743000005,
-          "chunk_digests": [
-            "76af7b4c6f54a69f0dae3d96d3a633d9aad1c4273368cd9f8fd41cb8366946ab"
-          ]
-        },
-        {
-          "path": "block-15",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915746000005,
-          "chunk_digests": [
-            "5f31e94ffe107698a90213abacb30bb25b4d5044142ab43dfe3595ea3b16f067"
-          ]
-        },
-        {
-          "path": "block-16",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915749000005,
-          "chunk_digests": [
-            "840295339ca41d456ef3d7c59bf582f7b6e3d4907070a3f96e33bdba46556b37"
-          ]
-        },
-        {
-          "path": "block-17",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915751000005,
-          "chunk_digests": [
-            "64afc62d3cbb7ebc71f149468f4939e9d3d22a5ae861da4a409447ef9b71eb0e"
-          ]
-        },
-        {
-          "path": "block-18",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915754000005,
-          "chunk_digests": [
-            "a7ba45087cde8738391a6c73c45de7c0e19591c3a7c7e7475a4878d011c25ade"
-          ]
-        },
-        {
-          "path": "block-19",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915757000005,
-          "chunk_digests": [
-            "df278b04b696609eafe96445fcdcd84e73e46b217d32e5ac3d28e3f63428306c"
-          ]
-        }
+        {"path": "block-00", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368804394000021, "chunk_digests": ["85c1c033a4b39b0acbcc93ad9b31ca5cb54f62cb0ec062eceac51bf09280ff0d"]},
+        {"path": "block-01", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803954000021, "chunk_digests": ["01178b50a1e4521ad5f81c08f8e073d1fc85112972aecadb25ee8758c85c3203"]},
+        {"path": "block-02", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803957000021, "chunk_digests": ["7b288f35d2fbb33c89e6be93823053d66e6eb3db3d1a88a8bb316a86a8bfcc02", "b362acdbdbb35d22f7e52b8e67a5a81c195c9e99652f50445a86b9a69ab465b3"]},
+        {"path": "block-03", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803960000021, "chunk_digests": ["aebadc29b162c31fc0eef042dff5ce66f39dccd293ff8dfebbee4fdcb9e97612"]},
+        {"path": "block-04", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803963000021, "chunk_digests": ["93ad74e74db707c0dec486816af01ac6cd4f5fcfca483bfa7ff5382de423235d", "b9c63adf67b022188697cfdfd61d56978d50bf8cba23b2c4b3bfe2d5c023c1a9"]},
+        {"path": "block-05", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803966000021, "chunk_digests": ["939efaeac7f39264b3de5c0f5d6de24921b3aed9a6e9d933e08f91a7b64e7dba", "aa6209df65075a5eaca9e459204d8bf2bfa3649841326a314cffdf169ef92db1"]},
+        {"path": "block-06", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803969000021, "chunk_digests": ["cb2fb83b1279dc04f1ea2d8b58cf29963c9fa31464ef1463aaf1e726c65eff51"]},
+        {"path": "block-07", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803971000021, "chunk_digests": ["87432dc94876da698af8e51d568ceff5fb546cee18920bbf1904223c46d99810"]},
+        {"path": "block-08", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803974000021, "chunk_digests": ["87b5793e2618bb6da6c975df9ff0f9fde887664fe3fd1af1ec3db56c98da35d6", "fd04649e9d07b2236a33c9f84ef23f9adebf7b08c83b23fa23188658e84a010a"]},
+        {"path": "block-09", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803977000021, "chunk_digests": ["492973726691c9fd55b37fa212cd6be0954451ed38c02cd2e3127b5cb3d813ab"]},
+        {"path": "block-10", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803980000021, "chunk_digests": ["75c14c5547898fa7d439c3af6e163990ec1bd9f728ce6224bbc4979115991e3e"]},
+        {"path": "block-11", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803982000021, "chunk_digests": ["cfb2e09b26dd02e5ae1e7426ced3a4967db135ef9cdc80929b8b14f13d6660bf"]},
+        {"path": "block-12", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803985000021, "chunk_digests": ["26c1b6a64545d0182a63d49b5336b8b5cae3857400e58e1c900db077bed4ef99"]},
+        {"path": "block-13", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803988000021, "chunk_digests": ["25d5242a00734b79e4d7f20764abe9cdc094ab9f05751dbf25f862c45d59015c"]},
+        {"path": "block-14", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803990000021, "chunk_digests": ["73cb7d0f9da96b9e6ebd33e1578380c86fa005d4af919e056b649b60cf3dcdc4"]},
+        {"path": "block-15", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803993000021, "chunk_digests": ["b723da254d9eea9a26c8d20a2c5def4b0be68fcb5c5b2f2dad496cec3b9f5143"]},
+        {"path": "block-16", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803996000021, "chunk_digests": ["71cb2ad83ad18b626cb3cbd3ffc01b6004602250a2b2e4a2aa6a79155b712fd0"]},
+        {"path": "block-17", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803998000021, "chunk_digests": ["f9ba8269ba22b5e2065038052262277107223aca1a646c92721d11deba33d10b"]},
+        {"path": "block-18", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368804001000021, "chunk_digests": ["fdf9fa597256d83e81c3ee23460ca72c7356448547e9423e5eb2c22b44df376d"]},
+        {"path": "block-19", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368804004000021, "chunk_digests": ["457f52af3c4724b50801b996ab177218d95a96b560d8d466eca53a20a465e47c"]}
       ],
       "restored_entries": [
-        {
-          "path": "block-00",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360916115000006,
-          "chunk_digests": [
-            "f91764f3bcd1023a9c74efc5223d5ffedbe133a4c8d0caf369a5e15164717d7e"
-          ]
-        },
-        {
-          "path": "block-01",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915709000005,
-          "chunk_digests": [
-            "68060627757e9a59926b62cd7f6cfe58561d049f3d934d60f37859635d4dee16"
-          ]
-        },
-        {
-          "path": "block-02",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915712000005,
-          "chunk_digests": [
-            "323222855ee17cba2c09f38ef3856e9a5559e4a607216d884c2f18c3f6433560"
-          ]
-        },
-        {
-          "path": "block-03",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915714000005,
-          "chunk_digests": [
-            "99c1b61ef86cce2aa6f600ce98dcbe06c8d64243dcb147ca02d928a6327d06cd"
-          ]
-        },
-        {
-          "path": "block-04",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915717000005,
-          "chunk_digests": [
-            "f5a616cb3b5be241c8c75bfadb2982bf725b9d0d7cdc1b5eb4abbfaf55e569eb"
-          ]
-        },
-        {
-          "path": "block-05",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915720000005,
-          "chunk_digests": [
-            "fc244273f7682d7b6533d507ab7f8482ff8434e3ed2bae06520f31159e5b4ee6"
-          ]
-        },
-        {
-          "path": "block-06",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915722000005,
-          "chunk_digests": [
-            "8ab7db508636624996f507176479b9ac88ee09ecebb30577695460a93d44fe6f"
-          ]
-        },
-        {
-          "path": "block-07",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915725000005,
-          "chunk_digests": [
-            "5a89e01f408e8881322296b95e20c1da8b99a3d695c5d0ee7961d5e8b69a5331"
-          ]
-        },
-        {
-          "path": "block-08",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915727000005,
-          "chunk_digests": [
-            "bce989d93d6f75cb371397de6dae31518dfdc03dc22c9e8651e3f90bd46f9720"
-          ]
-        },
-        {
-          "path": "block-09",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915730000005,
-          "chunk_digests": [
-            "acc5461202613f1d5d98cffb924d712d45d470a9bc5c0428cc7b59a11a1bcf5a"
-          ]
-        },
-        {
-          "path": "block-10",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915733000005,
-          "chunk_digests": [
-            "f513a9dcafea22c2915de666f79a8ac940cb2d8644c419ed8162818fce64710c"
-          ]
-        },
-        {
-          "path": "block-11",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915736000005,
-          "chunk_digests": [
-            "d7d1a1f74a7a05827b6b505e31f27e7346a616cb34353348dbc304184c936620"
-          ]
-        },
-        {
-          "path": "block-12",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915739000005,
-          "chunk_digests": [
-            "bb0f7684cbdfae722a0f044d7e8536a1c077a73bf740315c81c7586a1deae68d",
-            "5556cc5c0637c6f283879f77b77808cdca47d8595bce78400785c06ae70f4d16"
-          ]
-        },
-        {
-          "path": "block-13",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915741000005,
-          "chunk_digests": [
-            "82c5be8422cc47c389e249e76f9a3aaf3774a9c3a8f93bbddb85e1465ba366d2"
-          ]
-        },
-        {
-          "path": "block-14",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915743000005,
-          "chunk_digests": [
-            "76af7b4c6f54a69f0dae3d96d3a633d9aad1c4273368cd9f8fd41cb8366946ab"
-          ]
-        },
-        {
-          "path": "block-15",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915746000005,
-          "chunk_digests": [
-            "5f31e94ffe107698a90213abacb30bb25b4d5044142ab43dfe3595ea3b16f067"
-          ]
-        },
-        {
-          "path": "block-16",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915749000005,
-          "chunk_digests": [
-            "840295339ca41d456ef3d7c59bf582f7b6e3d4907070a3f96e33bdba46556b37"
-          ]
-        },
-        {
-          "path": "block-17",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915751000005,
-          "chunk_digests": [
-            "64afc62d3cbb7ebc71f149468f4939e9d3d22a5ae861da4a409447ef9b71eb0e"
-          ]
-        },
-        {
-          "path": "block-18",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915754000005,
-          "chunk_digests": [
-            "a7ba45087cde8738391a6c73c45de7c0e19591c3a7c7e7475a4878d011c25ade"
-          ]
-        },
-        {
-          "path": "block-19",
-          "type": "file",
-          "mode": 436,
-          "size": 1048576,
-          "mod_time_ns": 1798360915757000005,
-          "chunk_digests": [
-            "df278b04b696609eafe96445fcdcd84e73e46b217d32e5ac3d28e3f63428306c"
-          ]
-        }
+        {"path": "block-00", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368804394000021, "chunk_digests": ["85c1c033a4b39b0acbcc93ad9b31ca5cb54f62cb0ec062eceac51bf09280ff0d"]},
+        {"path": "block-01", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803954000021, "chunk_digests": ["01178b50a1e4521ad5f81c08f8e073d1fc85112972aecadb25ee8758c85c3203"]},
+        {"path": "block-02", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803957000021, "chunk_digests": ["7b288f35d2fbb33c89e6be93823053d66e6eb3db3d1a88a8bb316a86a8bfcc02", "b362acdbdbb35d22f7e52b8e67a5a81c195c9e99652f50445a86b9a69ab465b3"]},
+        {"path": "block-03", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803960000021, "chunk_digests": ["aebadc29b162c31fc0eef042dff5ce66f39dccd293ff8dfebbee4fdcb9e97612"]},
+        {"path": "block-04", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803963000021, "chunk_digests": ["93ad74e74db707c0dec486816af01ac6cd4f5fcfca483bfa7ff5382de423235d", "b9c63adf67b022188697cfdfd61d56978d50bf8cba23b2c4b3bfe2d5c023c1a9"]},
+        {"path": "block-05", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803966000021, "chunk_digests": ["939efaeac7f39264b3de5c0f5d6de24921b3aed9a6e9d933e08f91a7b64e7dba", "aa6209df65075a5eaca9e459204d8bf2bfa3649841326a314cffdf169ef92db1"]},
+        {"path": "block-06", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803969000021, "chunk_digests": ["cb2fb83b1279dc04f1ea2d8b58cf29963c9fa31464ef1463aaf1e726c65eff51"]},
+        {"path": "block-07", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803971000021, "chunk_digests": ["87432dc94876da698af8e51d568ceff5fb546cee18920bbf1904223c46d99810"]},
+        {"path": "block-08", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803974000021, "chunk_digests": ["87b5793e2618bb6da6c975df9ff0f9fde887664fe3fd1af1ec3db56c98da35d6", "fd04649e9d07b2236a33c9f84ef23f9adebf7b08c83b23fa23188658e84a010a"]},
+        {"path": "block-09", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803977000021, "chunk_digests": ["492973726691c9fd55b37fa212cd6be0954451ed38c02cd2e3127b5cb3d813ab"]},
+        {"path": "block-10", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803980000021, "chunk_digests": ["75c14c5547898fa7d439c3af6e163990ec1bd9f728ce6224bbc4979115991e3e"]},
+        {"path": "block-11", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803982000021, "chunk_digests": ["cfb2e09b26dd02e5ae1e7426ced3a4967db135ef9cdc80929b8b14f13d6660bf"]},
+        {"path": "block-12", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803985000021, "chunk_digests": ["26c1b6a64545d0182a63d49b5336b8b5cae3857400e58e1c900db077bed4ef99"]},
+        {"path": "block-13", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803988000021, "chunk_digests": ["25d5242a00734b79e4d7f20764abe9cdc094ab9f05751dbf25f862c45d59015c"]},
+        {"path": "block-14", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803990000021, "chunk_digests": ["73cb7d0f9da96b9e6ebd33e1578380c86fa005d4af919e056b649b60cf3dcdc4"]},
+        {"path": "block-15", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803993000021, "chunk_digests": ["b723da254d9eea9a26c8d20a2c5def4b0be68fcb5c5b2f2dad496cec3b9f5143"]},
+        {"path": "block-16", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803996000021, "chunk_digests": ["71cb2ad83ad18b626cb3cbd3ffc01b6004602250a2b2e4a2aa6a79155b712fd0"]},
+        {"path": "block-17", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368803998000021, "chunk_digests": ["f9ba8269ba22b5e2065038052262277107223aca1a646c92721d11deba33d10b"]},
+        {"path": "block-18", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368804001000021, "chunk_digests": ["fdf9fa597256d83e81c3ee23460ca72c7356448547e9423e5eb2c22b44df376d"]},
+        {"path": "block-19", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368804004000021, "chunk_digests": ["457f52af3c4724b50801b996ab177218d95a96b560d8d466eca53a20a465e47c"]}
       ],
       "secrets_excluded": true,
-      "expected_tree_sha256": "1d9b865806913086b550db65e1bdded65cec6bae3edd9f33212eaaf96c049ea8"
+      "expected_tree_sha256": "88e4bb06ed928f0b19f2fe4d9c4df62765bb9739d78b692900122deb655df44e"
+    },
+    {
+      "source_runtime": "linux-firecracker",
+      "source_arch": "amd64",
+      "target_runtime": "mac-vz",
+      "target_arch": "arm64",
+      "source_entries": [
+        {"path": "block-00", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369005672098513, "chunk_digests": ["f9ff36d70eac5a4b1f8cc40af5c8084bde2258b00b7953553d5a56f53153763c"]},
+        {"path": "block-01", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003472098644, "chunk_digests": ["903f525dbd8c7e4baa73a073fd99e3b374917055a729d44b9cc1047fa3531894"]},
+        {"path": "block-02", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003485098643, "chunk_digests": ["55d327ce3126d47239e5961b1201cdd785c7ad51a9340a2e804f0a48c3684095", "66bd1914d439d3fe385e512a92e107e897f3641b481b65f362d8465192efe155"]},
+        {"path": "block-03", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003497098643, "chunk_digests": ["e6f5d74a1753f1591eb94cc3d950170ab20637a1808da3f1ba7d16d2e91159a3"]},
+        {"path": "block-04", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003508098642, "chunk_digests": ["978deb1cc5d598e7e17099e3a1ad79dd355f832f8de9ef8c986509aa395f662b"]},
+        {"path": "block-05", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003518098642, "chunk_digests": ["a74fb7b048a6302424ab60ffb753b0e50b5e2e2d6d6becb1b86e79fc67fa99c6"]},
+        {"path": "block-06", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003527098641, "chunk_digests": ["ef9f37a58e53660e79be1a251eae44214eb6e377ca12e6042a7154c5f018bede"]},
+        {"path": "block-07", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003535098641, "chunk_digests": ["38e9558f09bd42589069beaace5c3c674f778a1e2edb54d3052d5b5ea5daee81"]},
+        {"path": "block-08", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003543098640, "chunk_digests": ["e8e0c0c3c5920f464a98df0b55d0af68b35ea4a13fa2ada0c06743ba7fae3d5f"]},
+        {"path": "block-09", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003550098640, "chunk_digests": ["be347894b01e77ea9236ce8562552e385bfc53c615a16e6551e16430c7b410cb"]},
+        {"path": "block-10", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003557098639, "chunk_digests": ["c8dbe27e6e91085c3a29ee4e7aedf0146d7536c5c4cb79b7bc85d4b768d53751", "d8f626e382339b2725a919390497065503bbb2b678cece637be3b19fa0291600"]},
+        {"path": "block-11", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003565098639, "chunk_digests": ["fa7c2505b5f402f1bc5fd9f959e497e8f04eaeab8db7a667173825e22e0b06b7"]},
+        {"path": "block-12", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003572098638, "chunk_digests": ["d642277e0ce74981b87d9892a83fbd93b78b0c8eea096e4bf5a2a00a3869caac"]},
+        {"path": "block-13", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003579098638, "chunk_digests": ["a186ae6cc51c7f97b3d212dd28d2e675fff71f63c19af817ea55636122ea3d98"]},
+        {"path": "block-14", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003586098637, "chunk_digests": ["0fcacca4329a40b4a5f4ef064704a57257520cd6cf05f9b9a2845524bf24d556"]},
+        {"path": "block-15", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003593098637, "chunk_digests": ["0850f706fc1b2ece42c73d8420bab4cbd78064ce923519b3ac28fd476ec0f227", "0babde876b2561ac53cddb108683a3d2762686416939acc0b8a1c07d6085cb00"]},
+        {"path": "block-16", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003599098637, "chunk_digests": ["061b5c610be8fa6f02b70500e9ccf98fa5f249a219d705e945ebc728d61e9d75"]},
+        {"path": "block-17", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003605098636, "chunk_digests": ["ade5e5091538479472c2b12eb704d1a5e68fe55ed0db7e3bba009c1029ae7edc"]},
+        {"path": "block-18", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003611098636, "chunk_digests": ["b8dcd1964ab70f53c3e77a202d5937f270c540452a9f50b2754e1a7e9fe5cf51"]},
+        {"path": "block-19", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003617098636, "chunk_digests": ["6891f865b71e6367db8a7fd3b216b77b7f020ea885105ba64b9272a6b97599de", "e00d3d13babbc20eb7c9f18d340b3813f38d7e4ca7bf68af96fa615aba025d6a", "ec854989a51497260ddf44716870882b3f3144357cc2d1fa8e91036770bca5d3"]}
+      ],
+      "restored_entries": [
+        {"path": "block-00", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369005672098513, "chunk_digests": ["f9ff36d70eac5a4b1f8cc40af5c8084bde2258b00b7953553d5a56f53153763c"]},
+        {"path": "block-01", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003472098644, "chunk_digests": ["903f525dbd8c7e4baa73a073fd99e3b374917055a729d44b9cc1047fa3531894"]},
+        {"path": "block-02", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003485098643, "chunk_digests": ["55d327ce3126d47239e5961b1201cdd785c7ad51a9340a2e804f0a48c3684095", "66bd1914d439d3fe385e512a92e107e897f3641b481b65f362d8465192efe155"]},
+        {"path": "block-03", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003497098643, "chunk_digests": ["e6f5d74a1753f1591eb94cc3d950170ab20637a1808da3f1ba7d16d2e91159a3"]},
+        {"path": "block-04", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003508098642, "chunk_digests": ["978deb1cc5d598e7e17099e3a1ad79dd355f832f8de9ef8c986509aa395f662b"]},
+        {"path": "block-05", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003518098642, "chunk_digests": ["a74fb7b048a6302424ab60ffb753b0e50b5e2e2d6d6becb1b86e79fc67fa99c6"]},
+        {"path": "block-06", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003527098641, "chunk_digests": ["ef9f37a58e53660e79be1a251eae44214eb6e377ca12e6042a7154c5f018bede"]},
+        {"path": "block-07", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003535098641, "chunk_digests": ["38e9558f09bd42589069beaace5c3c674f778a1e2edb54d3052d5b5ea5daee81"]},
+        {"path": "block-08", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003543098640, "chunk_digests": ["e8e0c0c3c5920f464a98df0b55d0af68b35ea4a13fa2ada0c06743ba7fae3d5f"]},
+        {"path": "block-09", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003550098640, "chunk_digests": ["be347894b01e77ea9236ce8562552e385bfc53c615a16e6551e16430c7b410cb"]},
+        {"path": "block-10", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003557098639, "chunk_digests": ["c8dbe27e6e91085c3a29ee4e7aedf0146d7536c5c4cb79b7bc85d4b768d53751", "d8f626e382339b2725a919390497065503bbb2b678cece637be3b19fa0291600"]},
+        {"path": "block-11", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003565098639, "chunk_digests": ["fa7c2505b5f402f1bc5fd9f959e497e8f04eaeab8db7a667173825e22e0b06b7"]},
+        {"path": "block-12", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003572098638, "chunk_digests": ["d642277e0ce74981b87d9892a83fbd93b78b0c8eea096e4bf5a2a00a3869caac"]},
+        {"path": "block-13", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003579098638, "chunk_digests": ["a186ae6cc51c7f97b3d212dd28d2e675fff71f63c19af817ea55636122ea3d98"]},
+        {"path": "block-14", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003586098637, "chunk_digests": ["0fcacca4329a40b4a5f4ef064704a57257520cd6cf05f9b9a2845524bf24d556"]},
+        {"path": "block-15", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003593098637, "chunk_digests": ["0850f706fc1b2ece42c73d8420bab4cbd78064ce923519b3ac28fd476ec0f227", "0babde876b2561ac53cddb108683a3d2762686416939acc0b8a1c07d6085cb00"]},
+        {"path": "block-16", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003599098637, "chunk_digests": ["061b5c610be8fa6f02b70500e9ccf98fa5f249a219d705e945ebc728d61e9d75"]},
+        {"path": "block-17", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003605098636, "chunk_digests": ["ade5e5091538479472c2b12eb704d1a5e68fe55ed0db7e3bba009c1029ae7edc"]},
+        {"path": "block-18", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003611098636, "chunk_digests": ["b8dcd1964ab70f53c3e77a202d5937f270c540452a9f50b2754e1a7e9fe5cf51"]},
+        {"path": "block-19", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369003617098636, "chunk_digests": ["6891f865b71e6367db8a7fd3b216b77b7f020ea885105ba64b9272a6b97599de", "e00d3d13babbc20eb7c9f18d340b3813f38d7e4ca7bf68af96fa615aba025d6a", "ec854989a51497260ddf44716870882b3f3144357cc2d1fa8e91036770bca5d3"]}
+      ],
+      "secrets_excluded": true,
+      "expected_tree_sha256": "7128a32c1211f90685275a64e0e306f7a916725761842e9643a0c6eaa2d253f8"
+    },
+    {
+      "source_runtime": "mac-vz",
+      "source_arch": "arm64",
+      "target_runtime": "linux-firecracker",
+      "target_arch": "amd64",
+      "source_entries": [
+        {"path": "block-00", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862499000021, "chunk_digests": ["115d93f9e08a905e23d795264f7ab463250c0c3704a39d14cc022e01c0e115e6", "0f627e62ea2ee3e734d42d1ea90e3d5b0d22c8c2999fbdb983d795d148df22a1"]},
+        {"path": "block-01", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862046000021, "chunk_digests": ["46884e6a63c394afcc09568d009ae0fb615136431bee56d8f47cf4cd631a12e4"]},
+        {"path": "block-02", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862048000021, "chunk_digests": ["6dc5ef0d01d1e643587ca388775b379625cf01f1eb35c05b780b5904857072cc"]},
+        {"path": "block-03", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862051000021, "chunk_digests": ["e88f8da3db437189ae1c37ff727f82cb5235eb07e7ca58ba32a85d64d249a036"]},
+        {"path": "block-04", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862054000021, "chunk_digests": ["57c4e452911d441542fa3d0f72f818149e41362cd9a4c4cffa9f4f78f70585b1"]},
+        {"path": "block-05", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862056000021, "chunk_digests": ["c16e45069ebea76d0c8fdcefb38330aec78aa2eaee0ddf072f9866fe8d9d52ef"]},
+        {"path": "block-06", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862059000021, "chunk_digests": ["b5730ed9b67034564882b8c5cb1596c302c39233aa5124ba49a7ff517137f62e", "22d0c7bc72b0160be7acfb84293b31bc5d7649ee2e63971514aba8c08dea259c"]},
+        {"path": "block-07", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862061000021, "chunk_digests": ["82c5b9f88bcabd752425a3ee7cf57f786958fa14c8db41872ea026c01719072a"]},
+        {"path": "block-08", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862064000021, "chunk_digests": ["dfeaf7b0087b67505d36a5bfe40a976f850a7991b644450d95c92f6b86f3be1d"]},
+        {"path": "block-09", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862066000021, "chunk_digests": ["715e42bd9c7cae200c6b47f7b422b2f80c939eb0453470be0747e3aa35a36e52"]},
+        {"path": "block-10", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862069000021, "chunk_digests": ["27aff721f724c6b39f25c6cce5da4df1c1899d34d5cb1fef048180f094b27a4a"]},
+        {"path": "block-11", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862071000021, "chunk_digests": ["e7ca2399f425d4955c580a83cf664ab8671987697ab8fe77512d685bf254955f"]},
+        {"path": "block-12", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862074000021, "chunk_digests": ["8af1f354caec20269df5aeb9e08c15debd32a424696d34c2ced8c53c963d5eb9", "a5ff9cb91ed62f2b4809e7e635aefd5b0c909b32d2a4d661449377bca634bc39"]},
+        {"path": "block-13", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862076000021, "chunk_digests": ["71eebb85df91c837453b9e2da01ed2c103296ff02bfcf5b114a8d0dae952e180"]},
+        {"path": "block-14", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862079000021, "chunk_digests": ["7878b07229d0a5d7e03e1f4c6ab03eb7040a4a5e803b9ba961141b1be4582b86"]},
+        {"path": "block-15", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862081000021, "chunk_digests": ["0ccc76ac28d9161e440f98f72a247f38fd6a55b9cd78a38cb8f2d34f25f489c6"]},
+        {"path": "block-16", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862084000021, "chunk_digests": ["fd121c346a001090ec21289d6178e153e222ec9f19a174debfaad06f132541f8"]},
+        {"path": "block-17", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862086000021, "chunk_digests": ["42b1e34df6a23ab735948f535f8763490c81a63565a52efbb4fe0751f50c95be"]},
+        {"path": "block-18", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862089000021, "chunk_digests": ["664165050608062431771783580329d32c3d959af6e5eb30d9b755752578bcc4"]},
+        {"path": "block-19", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862091000021, "chunk_digests": ["898ac7afda74ad77d425c3c7260fa9218453b3ae0bb65bd973c77eb48908c78a"]}
+      ],
+      "restored_entries": [
+        {"path": "block-00", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862499000021, "chunk_digests": ["115d93f9e08a905e23d795264f7ab463250c0c3704a39d14cc022e01c0e115e6", "0f627e62ea2ee3e734d42d1ea90e3d5b0d22c8c2999fbdb983d795d148df22a1"]},
+        {"path": "block-01", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862046000021, "chunk_digests": ["46884e6a63c394afcc09568d009ae0fb615136431bee56d8f47cf4cd631a12e4"]},
+        {"path": "block-02", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862048000021, "chunk_digests": ["6dc5ef0d01d1e643587ca388775b379625cf01f1eb35c05b780b5904857072cc"]},
+        {"path": "block-03", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862051000021, "chunk_digests": ["e88f8da3db437189ae1c37ff727f82cb5235eb07e7ca58ba32a85d64d249a036"]},
+        {"path": "block-04", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862054000021, "chunk_digests": ["57c4e452911d441542fa3d0f72f818149e41362cd9a4c4cffa9f4f78f70585b1"]},
+        {"path": "block-05", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862056000021, "chunk_digests": ["c16e45069ebea76d0c8fdcefb38330aec78aa2eaee0ddf072f9866fe8d9d52ef"]},
+        {"path": "block-06", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862059000021, "chunk_digests": ["b5730ed9b67034564882b8c5cb1596c302c39233aa5124ba49a7ff517137f62e", "22d0c7bc72b0160be7acfb84293b31bc5d7649ee2e63971514aba8c08dea259c"]},
+        {"path": "block-07", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862061000021, "chunk_digests": ["82c5b9f88bcabd752425a3ee7cf57f786958fa14c8db41872ea026c01719072a"]},
+        {"path": "block-08", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862064000021, "chunk_digests": ["dfeaf7b0087b67505d36a5bfe40a976f850a7991b644450d95c92f6b86f3be1d"]},
+        {"path": "block-09", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862066000021, "chunk_digests": ["715e42bd9c7cae200c6b47f7b422b2f80c939eb0453470be0747e3aa35a36e52"]},
+        {"path": "block-10", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862069000021, "chunk_digests": ["27aff721f724c6b39f25c6cce5da4df1c1899d34d5cb1fef048180f094b27a4a"]},
+        {"path": "block-11", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862071000021, "chunk_digests": ["e7ca2399f425d4955c580a83cf664ab8671987697ab8fe77512d685bf254955f"]},
+        {"path": "block-12", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862074000021, "chunk_digests": ["8af1f354caec20269df5aeb9e08c15debd32a424696d34c2ced8c53c963d5eb9", "a5ff9cb91ed62f2b4809e7e635aefd5b0c909b32d2a4d661449377bca634bc39"]},
+        {"path": "block-13", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862076000021, "chunk_digests": ["71eebb85df91c837453b9e2da01ed2c103296ff02bfcf5b114a8d0dae952e180"]},
+        {"path": "block-14", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862079000021, "chunk_digests": ["7878b07229d0a5d7e03e1f4c6ab03eb7040a4a5e803b9ba961141b1be4582b86"]},
+        {"path": "block-15", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862081000021, "chunk_digests": ["0ccc76ac28d9161e440f98f72a247f38fd6a55b9cd78a38cb8f2d34f25f489c6"]},
+        {"path": "block-16", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862084000021, "chunk_digests": ["fd121c346a001090ec21289d6178e153e222ec9f19a174debfaad06f132541f8"]},
+        {"path": "block-17", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862086000021, "chunk_digests": ["42b1e34df6a23ab735948f535f8763490c81a63565a52efbb4fe0751f50c95be"]},
+        {"path": "block-18", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862089000021, "chunk_digests": ["664165050608062431771783580329d32c3d959af6e5eb30d9b755752578bcc4"]},
+        {"path": "block-19", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368862091000021, "chunk_digests": ["898ac7afda74ad77d425c3c7260fa9218453b3ae0bb65bd973c77eb48908c78a"]}
+      ],
+      "secrets_excluded": true,
+      "expected_tree_sha256": "5ab9a027930e6ed4e3baedc4a5d562e19d6d7c1b73145c87ac23bf2ac4d34c4c"
+    },
+    {
+      "source_runtime": "linux-firecracker",
+      "source_arch": "amd64",
+      "target_runtime": "mac-vz",
+      "target_arch": "arm64",
+      "source_entries": [
+        {"path": "block-00", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369018418904824, "chunk_digests": ["df643e3ea7704b645f57879fb1bafc7802a49d84df3f5fdd4a5ec4f72e90dcc3"]},
+        {"path": "block-01", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016280904951, "chunk_digests": ["8d25373e52e1b94d076aa6f813d976e7267f855f06ec1a7509b3e1bb09556066"]},
+        {"path": "block-02", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016294904950, "chunk_digests": ["1f38b6ebac8d5ece9a295332131e527b630662cbd001255f1e9c8e6fc37ee0a3"]},
+        {"path": "block-03", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016307904949, "chunk_digests": ["38ade710cf8c07f9294c0112aa80a760ec261d503fdd2e7121fe0a46fa807c20"]},
+        {"path": "block-04", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016320904949, "chunk_digests": ["606290f3eae3f03f98e44a4c21ed543d30672676945ea07b3f505ec98495685d"]},
+        {"path": "block-05", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016332904948, "chunk_digests": ["51e7b2aed6a892ad30abdd712a518150539dd850723aec20f42feeae627ee043"]},
+        {"path": "block-06", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016342904947, "chunk_digests": ["595e5b1381469ceee671def1d2d8031e5a177f095f1ccb9887162060f9461ac5", "f82f43b2ff3f840b9934d33c94db57ff9e90ddb28e1b0b9f6d6b9fe2c5b4fc00"]},
+        {"path": "block-07", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016352904947, "chunk_digests": ["603b4353667fee4efce3ef3915f2b4a8c202022ccf6918e282d44df6b7fee198"]},
+        {"path": "block-08", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016361904946, "chunk_digests": ["bd4298de8b364994a445921b6a983846382857440e5fd043343711618883a5de"]},
+        {"path": "block-09", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016369904946, "chunk_digests": ["76c8ed1f076a56693916f4e5d3b6a11cdefd8ecbf40ce10944709492e1067912"]},
+        {"path": "block-10", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016377904945, "chunk_digests": ["3964cf85ff18e6adbfa29e5b405641bc960e6cf8d768be1e07639b5218c5f5c0"]},
+        {"path": "block-11", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016384904945, "chunk_digests": ["aab869ed99fd4f13812122a3154e1a60445343b195afea123d46c17c2dfcb898"]},
+        {"path": "block-12", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016391904944, "chunk_digests": ["a7f650804a4eec8533ad3955d8fcaf0032d85d673d94e299d5879dcaf93e7eb4", "ce566df4715615aa49e1db48daa61ec82f6c530753329b1a7ae27a955b09bfc6"]},
+        {"path": "block-13", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016398904944, "chunk_digests": ["78462ea817f8dae3de876421fbf101507620d508ca8cfcfc71d449a064093b11"]},
+        {"path": "block-14", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016404904944, "chunk_digests": ["7e04bb7bcaca29148015269e2fc238d965a39e19e0c9edfac227d57d455b520f"]},
+        {"path": "block-15", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016410904943, "chunk_digests": ["298e8186056ecf156e046a30276c2e764f53726c48ae8c8776fd7217bb75265c"]},
+        {"path": "block-16", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016416904943, "chunk_digests": ["588b361b281c8f70f6d6044386c0c569fbbbdafc50f632633a2dcd12e744d264"]},
+        {"path": "block-17", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016422904942, "chunk_digests": ["d6dc33753df52ba0031cc8e566cbaf8b5dd04965a8e044f7162e980ae2d50607"]},
+        {"path": "block-18", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016428904942, "chunk_digests": ["01d968938f7b0c23a7f0ce4a01a286f849932ff4f1f3e4549e368e0b98035d5f"]},
+        {"path": "block-19", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016434904942, "chunk_digests": ["54c24094e167faba9043efaf3c667e5b82d3e2f52c9d00494320380128efb224", "d013bc64c489e5910fa532006e60201d95f1db57a5c9cbc171e278c52a204993"]}
+      ],
+      "restored_entries": [
+        {"path": "block-00", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369018418904824, "chunk_digests": ["df643e3ea7704b645f57879fb1bafc7802a49d84df3f5fdd4a5ec4f72e90dcc3"]},
+        {"path": "block-01", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016280904951, "chunk_digests": ["8d25373e52e1b94d076aa6f813d976e7267f855f06ec1a7509b3e1bb09556066"]},
+        {"path": "block-02", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016294904950, "chunk_digests": ["1f38b6ebac8d5ece9a295332131e527b630662cbd001255f1e9c8e6fc37ee0a3"]},
+        {"path": "block-03", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016307904949, "chunk_digests": ["38ade710cf8c07f9294c0112aa80a760ec261d503fdd2e7121fe0a46fa807c20"]},
+        {"path": "block-04", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016320904949, "chunk_digests": ["606290f3eae3f03f98e44a4c21ed543d30672676945ea07b3f505ec98495685d"]},
+        {"path": "block-05", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016332904948, "chunk_digests": ["51e7b2aed6a892ad30abdd712a518150539dd850723aec20f42feeae627ee043"]},
+        {"path": "block-06", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016342904947, "chunk_digests": ["595e5b1381469ceee671def1d2d8031e5a177f095f1ccb9887162060f9461ac5", "f82f43b2ff3f840b9934d33c94db57ff9e90ddb28e1b0b9f6d6b9fe2c5b4fc00"]},
+        {"path": "block-07", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016352904947, "chunk_digests": ["603b4353667fee4efce3ef3915f2b4a8c202022ccf6918e282d44df6b7fee198"]},
+        {"path": "block-08", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016361904946, "chunk_digests": ["bd4298de8b364994a445921b6a983846382857440e5fd043343711618883a5de"]},
+        {"path": "block-09", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016369904946, "chunk_digests": ["76c8ed1f076a56693916f4e5d3b6a11cdefd8ecbf40ce10944709492e1067912"]},
+        {"path": "block-10", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016377904945, "chunk_digests": ["3964cf85ff18e6adbfa29e5b405641bc960e6cf8d768be1e07639b5218c5f5c0"]},
+        {"path": "block-11", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016384904945, "chunk_digests": ["aab869ed99fd4f13812122a3154e1a60445343b195afea123d46c17c2dfcb898"]},
+        {"path": "block-12", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016391904944, "chunk_digests": ["a7f650804a4eec8533ad3955d8fcaf0032d85d673d94e299d5879dcaf93e7eb4", "ce566df4715615aa49e1db48daa61ec82f6c530753329b1a7ae27a955b09bfc6"]},
+        {"path": "block-13", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016398904944, "chunk_digests": ["78462ea817f8dae3de876421fbf101507620d508ca8cfcfc71d449a064093b11"]},
+        {"path": "block-14", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016404904944, "chunk_digests": ["7e04bb7bcaca29148015269e2fc238d965a39e19e0c9edfac227d57d455b520f"]},
+        {"path": "block-15", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016410904943, "chunk_digests": ["298e8186056ecf156e046a30276c2e764f53726c48ae8c8776fd7217bb75265c"]},
+        {"path": "block-16", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016416904943, "chunk_digests": ["588b361b281c8f70f6d6044386c0c569fbbbdafc50f632633a2dcd12e744d264"]},
+        {"path": "block-17", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016422904942, "chunk_digests": ["d6dc33753df52ba0031cc8e566cbaf8b5dd04965a8e044f7162e980ae2d50607"]},
+        {"path": "block-18", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016428904942, "chunk_digests": ["01d968938f7b0c23a7f0ce4a01a286f849932ff4f1f3e4549e368e0b98035d5f"]},
+        {"path": "block-19", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798369016434904942, "chunk_digests": ["54c24094e167faba9043efaf3c667e5b82d3e2f52c9d00494320380128efb224", "d013bc64c489e5910fa532006e60201d95f1db57a5c9cbc171e278c52a204993"]}
+      ],
+      "secrets_excluded": true,
+      "expected_tree_sha256": "e9bf2f37f292c1b80a48761561b5a0042db4cab2078b2a1885dfd49d7f9fd87a"
+    },
+    {
+      "source_runtime": "mac-vz",
+      "source_arch": "arm64",
+      "target_runtime": "linux-firecracker",
+      "target_arch": "amd64",
+      "source_entries": [
+        {"path": "block-00", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368920000000022, "chunk_digests": ["978aafd30886f740bae57b6ea162c0f03aae3a3612ac84fd171a1748e6c22daa"]},
+        {"path": "block-01", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919493000021, "chunk_digests": ["2efa7683397260562721f1e4dabba1b492b86bb6bbaea7df624d3e56bbab504f"]},
+        {"path": "block-02", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919496000021, "chunk_digests": ["7d78c837ee59ac9a6bd5d044012780a17cbb3bc8d6180dc959f0581077259cd1"]},
+        {"path": "block-03", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919498000021, "chunk_digests": ["ed2e59f2d697da4b447f4abbb38a6ec7fff4040ab9071d8186b174a178dacb68"]},
+        {"path": "block-04", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919501000021, "chunk_digests": ["002c78947360317a30e01ee9fd87435e73b78ddfbac07e85eaae66846a0c53fb"]},
+        {"path": "block-05", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919504000021, "chunk_digests": ["c004737f9df471e68619cf62fb4a75c5f0a89e06a23352c639512f8dd150b363"]},
+        {"path": "block-06", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919507000021, "chunk_digests": ["b1f6fbb5c37e69a7ef80f59bd36701c5df91325c2415c6ed698103cb6039c825"]},
+        {"path": "block-07", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919510000021, "chunk_digests": ["7f70aa2e4a903f9e90a55ebc0867df66053ab4fd5f183914ac7c59c1d8c52432"]},
+        {"path": "block-08", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919512000021, "chunk_digests": ["9c9ce78ffc1484bda72af8ef30ba3c21daded6d6591a3958c39a0fe67d5b6395"]},
+        {"path": "block-09", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919515000021, "chunk_digests": ["e0e1965e1ab42d5dc69093b3226bfe41f5cf416559b3fd3a1c063a33b0e332af"]},
+        {"path": "block-10", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919518000021, "chunk_digests": ["9049faf7b4bcd52e09a3410e45a3144ac86d075b1a8150d25c748b4104f53f4d"]},
+        {"path": "block-11", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919521000021, "chunk_digests": ["8b30b64d0fcf8d4a5f9a39aacb356242e53736da1bae7766a17c71e9045c7f73"]},
+        {"path": "block-12", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919523000021, "chunk_digests": ["d35282f9abd9562bbb4beb454acc4ce6778b68112b7924f4894cc8f29178c443"]},
+        {"path": "block-13", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919526000021, "chunk_digests": ["58be90d7fe7c857baa36191f03126e93977be591826b015a523963117ba64ac7", "b7d5cda33272587685d325beb7b951e6c407e6e0c6c36ce9784aff3b3c51a059"]},
+        {"path": "block-14", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919529000021, "chunk_digests": ["67063a0bc7717fc7bea6477595591527fb8c2944ddd38c54ccb7494e1c560dfd"]},
+        {"path": "block-15", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919531000021, "chunk_digests": ["11805df24106f8302f92e74f5cb5a64e8d7bad6fb7e35b8ec26f5bb650a2e318"]},
+        {"path": "block-16", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919534000021, "chunk_digests": ["09d7350ecb5152e225ee420f7eecf2e182923278e0e6f27446e41d3cd0361f91", "b69d24aa6b9e3a67f7fa7e652804695a25a8f857970adc7a8fdcf82fced7992a"]},
+        {"path": "block-17", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919537000021, "chunk_digests": ["4cf9aaa37c86da9dbf7dbb34c3c275875ba9c7a54ddac70614df60743a8fe219"]},
+        {"path": "block-18", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919539000021, "chunk_digests": ["201620ef23cd91dd491507680ebfc6f9d3ec4eaf66c39b75f2bccca57a42e360"]},
+        {"path": "block-19", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919542000021, "chunk_digests": ["3d9cad20190b130924d3165f4c4b32a97e34b519d2459bc0fa8bef1a8f25f895"]}
+      ],
+      "restored_entries": [
+        {"path": "block-00", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368920000000022, "chunk_digests": ["978aafd30886f740bae57b6ea162c0f03aae3a3612ac84fd171a1748e6c22daa"]},
+        {"path": "block-01", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919493000021, "chunk_digests": ["2efa7683397260562721f1e4dabba1b492b86bb6bbaea7df624d3e56bbab504f"]},
+        {"path": "block-02", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919496000021, "chunk_digests": ["7d78c837ee59ac9a6bd5d044012780a17cbb3bc8d6180dc959f0581077259cd1"]},
+        {"path": "block-03", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919498000021, "chunk_digests": ["ed2e59f2d697da4b447f4abbb38a6ec7fff4040ab9071d8186b174a178dacb68"]},
+        {"path": "block-04", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919501000021, "chunk_digests": ["002c78947360317a30e01ee9fd87435e73b78ddfbac07e85eaae66846a0c53fb"]},
+        {"path": "block-05", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919504000021, "chunk_digests": ["c004737f9df471e68619cf62fb4a75c5f0a89e06a23352c639512f8dd150b363"]},
+        {"path": "block-06", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919507000021, "chunk_digests": ["b1f6fbb5c37e69a7ef80f59bd36701c5df91325c2415c6ed698103cb6039c825"]},
+        {"path": "block-07", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919510000021, "chunk_digests": ["7f70aa2e4a903f9e90a55ebc0867df66053ab4fd5f183914ac7c59c1d8c52432"]},
+        {"path": "block-08", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919512000021, "chunk_digests": ["9c9ce78ffc1484bda72af8ef30ba3c21daded6d6591a3958c39a0fe67d5b6395"]},
+        {"path": "block-09", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919515000021, "chunk_digests": ["e0e1965e1ab42d5dc69093b3226bfe41f5cf416559b3fd3a1c063a33b0e332af"]},
+        {"path": "block-10", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919518000021, "chunk_digests": ["9049faf7b4bcd52e09a3410e45a3144ac86d075b1a8150d25c748b4104f53f4d"]},
+        {"path": "block-11", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919521000021, "chunk_digests": ["8b30b64d0fcf8d4a5f9a39aacb356242e53736da1bae7766a17c71e9045c7f73"]},
+        {"path": "block-12", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919523000021, "chunk_digests": ["d35282f9abd9562bbb4beb454acc4ce6778b68112b7924f4894cc8f29178c443"]},
+        {"path": "block-13", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919526000021, "chunk_digests": ["58be90d7fe7c857baa36191f03126e93977be591826b015a523963117ba64ac7", "b7d5cda33272587685d325beb7b951e6c407e6e0c6c36ce9784aff3b3c51a059"]},
+        {"path": "block-14", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919529000021, "chunk_digests": ["67063a0bc7717fc7bea6477595591527fb8c2944ddd38c54ccb7494e1c560dfd"]},
+        {"path": "block-15", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919531000021, "chunk_digests": ["11805df24106f8302f92e74f5cb5a64e8d7bad6fb7e35b8ec26f5bb650a2e318"]},
+        {"path": "block-16", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919534000021, "chunk_digests": ["09d7350ecb5152e225ee420f7eecf2e182923278e0e6f27446e41d3cd0361f91", "b69d24aa6b9e3a67f7fa7e652804695a25a8f857970adc7a8fdcf82fced7992a"]},
+        {"path": "block-17", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919537000021, "chunk_digests": ["4cf9aaa37c86da9dbf7dbb34c3c275875ba9c7a54ddac70614df60743a8fe219"]},
+        {"path": "block-18", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919539000021, "chunk_digests": ["201620ef23cd91dd491507680ebfc6f9d3ec4eaf66c39b75f2bccca57a42e360"]},
+        {"path": "block-19", "type": "file", "mode": 436, "size": 1048576, "mod_time_ns": 1798368919542000021, "chunk_digests": ["3d9cad20190b130924d3165f4c4b32a97e34b519d2459bc0fa8bef1a8f25f895"]}
+      ],
+      "secrets_excluded": true,
+      "expected_tree_sha256": "36900e773906b0a99d684cc6640e102328dea663038d2ecbe275a512a4662cb8"
     }
   ]
 }

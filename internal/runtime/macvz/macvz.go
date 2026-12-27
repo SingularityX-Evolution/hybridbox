@@ -526,6 +526,9 @@ func (a *Adapter) start(ctx context.Context, r record, helper runtimeutil.GuestH
 		if r.ClonePending {
 			// Register only the stopped machine first. Lima must not create or
 			// format a workspace before both template clones are in place.
+			if _, err := os.Lstat(filepath.Join(a.home(), r.Name)); !errors.Is(err, os.ErrNotExist) {
+				return protocol.RuntimeState{}, errors.New("clone registration requires a new instance directory")
+			}
 			var initial map[string]any
 			if e = json.Unmarshal(template, &initial); e != nil {
 				return protocol.RuntimeState{}, e
@@ -538,6 +541,11 @@ func (a *Adapter) start(ctx context.Context, r record, helper runtimeutil.GuestH
 		}
 		if _, e = a.lima(ctx, "create", "--name", r.Name, path); e != nil {
 			return protocol.RuntimeState{}, e
+		}
+		if r.ClonePending {
+			if e = a.removeRegistrationDisk(ctx, r); e != nil {
+				return protocol.RuntimeState{}, e
+			}
 		}
 	} else if e != nil {
 		return protocol.RuntimeState{}, e
@@ -597,6 +605,11 @@ func (a *Adapter) start(ctx context.Context, r record, helper runtimeutil.GuestH
 		}
 	} else if e = runtimeutil.InstallGuestHelper(ctx, a.run, a.endpoint(r), helper); e != nil {
 		return protocol.RuntimeState{}, e
+	}
+	if r.Blank {
+		if e = a.finishBlank(ctx, r); e != nil {
+			return protocol.RuntimeState{}, e
+		}
 	}
 	r.Unclean = false
 	if e = a.write(r); e != nil {
@@ -693,8 +706,9 @@ printf '%%s\n' '%s' > /etc/hybridbox/environment-id
 systemctl reload ssh.service
 `, base64.StdEncoding.EncodeToString(host), base64.StdEncoding.EncodeToString(pub), int64(r.Sandbox.Resources.DiskGiB)<<30, r.Disk, r.Disk, r.Sandbox.ID, r.Sandbox.Environment.ID)
 	if r.Blank {
-		script = strings.Replace(script, ">> /home/sbx/.ssh/authorized_keys", "> /home/sbx/.ssh/authorized_keys", 1)
-		script = strings.Replace(script, fmt.Sprintf("printf '%%s\\n' '%s' > /etc/hybridbox/sandbox-id", r.Sandbox.ID), "test ! -e /etc/hybridbox/sandbox-id\nchown sbx:sbx /workspace\ntouch /run/hybridbox-blank", 1)
+		// Lima still needs its bootstrap key to establish ControlMaster.
+		// finishBlank removes it before publishing the one-shot marker.
+		script = strings.Replace(script, fmt.Sprintf("printf '%%s\\n' '%s' > /etc/hybridbox/sandbox-id", r.Sandbox.ID), "test ! -e /etc/hybridbox/sandbox-id\nchown sbx:sbx /workspace", 1)
 	}
 	if r.Origin != "" {
 		// The new host key only exists inside the claimed guest.

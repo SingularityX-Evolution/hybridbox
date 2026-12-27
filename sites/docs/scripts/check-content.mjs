@@ -6,6 +6,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadDocs, LANGS, DOCS_ROOT, renderMarkdown } from './build.mjs';
 import { problems } from './rules.mjs';
+import { FACTS } from '../../landing/scripts/site.mjs';
 
 const REPO_ROOT = join(DOCS_ROOT, '..', '..');
 const docs = await loadDocs();
@@ -17,23 +18,29 @@ const CANONICAL = ['what-is-hybridbox', 'compare/e2b', 'guides/mac-linux-sandbox
 const failures = [];
 let count = 0;
 
-// Check both translations against the archive, including the missing Mac claim.
+// Keep the bilingual tables and discovery summaries tied to the hardware reports.
 const archive = join(REPO_ROOT, 'docs/benchmarks/v0.2-hardware');
 const linux = JSON.parse(await readFile(join(archive, 'm2-benchmark-report.json'), 'utf8'));
-const mac = JSON.parse(await readFile(join(archive, 'mac-vz/partial-evidence.json'), 'utf8'));
+const mac = JSON.parse(await readFile(join(archive, 'mac-vz/m2-benchmark-report.json'), 'utf8'));
 for (const report of [linux, mac]) {
   assert.equal(report.measurement_mode, 'hardware');
   assert.equal(report.is_hardware_measurement, true);
 }
 assert.equal(linux.startup_comparison.runtime, 'linux-firecracker');
-assert.equal(mac.host_metadata.runtime, 'mac-vz');
-assert.ok(mac.missing.warm_pool_claim);
+assert.equal(mac.startup_comparison.runtime, 'mac-vz');
 function pair(sample) {
   assert.equal(sample.count, 3);
   return `${sample.p50_ms.toFixed(2)} / ${sample.p95_ms.toFixed(2)}`;
 }
 const timingRows = ['cold_full_copy', 'cow_cold_start', 'warm_pool_claim'].map((key) =>
-  `${pair(linux.startup_comparison[key])} | ${key === 'warm_pool_claim' ? 'N/A' : pair(mac.startup_summary[key])}`);
+  `${pair(linux.startup_comparison[key])} | ${pair(mac.startup_comparison[key])}`);
+const summaries = [FACTS, await readFile(join(REPO_ROOT, 'llms.txt'), 'utf8'),
+  ...LANGS.map(lang => docs[lang].pages.find(p => p.rel === 'reference').body)];
+for (const { startup_comparison: result } of [linux, mac]) {
+  for (const text of [`${result.cow_vs_full_copy_p50_reduction_pct.toFixed(2)}%`, `${result.warm_pool_claim.p95_ms.toFixed(2)} ms`]) {
+    for (const summary of summaries) assert.ok(summary.includes(text), `Missing hardware summary value ${text}`);
+  }
+}
 
 for (const lang of LANGS) {
   for (const page of docs[lang].pages) {
@@ -83,7 +90,7 @@ for (const lang of LANGS) {
 }
 
 // The README of this folder and the repository-level files follow the same rules.
-for (const file of ['sites/docs/README.md', 'README.md', 'CHANGELOG.md', 'llms.txt']) {
+for (const file of ['sites/docs/README.md', 'README.md', 'CHANGELOG.md', 'llms.txt', 'docs/benchmarks/v0.2-hardware/README.md']) {
   if (!existsSync(join(REPO_ROOT, file))) { failures.push(`${file}: missing`); continue; }
   failures.push(...problems(await readFile(join(REPO_ROOT, file), 'utf8'), file));
 }

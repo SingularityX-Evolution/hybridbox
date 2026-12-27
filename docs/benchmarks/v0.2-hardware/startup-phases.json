@@ -1,0 +1,876 @@
+{
+  "units": "ms. All samples in run order. See README for overlaps and clock boundaries.",
+  "linux-firecracker": {
+    "before_diagnostic": [
+      {
+        "path": "cow",
+        "total_ms": 13741.943,
+        "guest_boot_clock_ms": {
+          "userspace_at": 1404.105,
+          "hybridbox-seed_active_at": 3575.434,
+          "hybridbox-seed_duration": 242.266,
+          "ssh_active_at": 3714.241,
+          "ssh_duration": 43.022,
+          "sbx-workspace_active_at": 3286.841,
+          "sbx-workspace_duration": 83.105,
+          "systemd-networkd_active_at": 2838.122,
+          "systemd-networkd_duration": 108.477
+        },
+        "post_sample_endpoint_exec_approx_ms": 579,
+        "create_phases_ms": {
+          "image_check": 6054.336,
+          "kernel_check": 109.103,
+          "admission_and_record": 2.021,
+          "keys": 27.252,
+          "seed_stage": 3.66,
+          "disk_setup": 277.969,
+          "network": 84.024,
+          "jail_prep": 53.876,
+          "jailer": 25.92,
+          "api_ready_wait": 102.555,
+          "configure": 5.378,
+          "start_action": 30.774,
+          "boot_to_ready": 6481.919,
+          "within_boot": {
+            "poll_sleep": 3001.794,
+            "ssh_attempts": [
+              2056.787,
+              17.526,
+              14.374,
+              1383.004
+            ]
+          },
+          "ssh-probe": 413.031
+        }
+      },
+      {
+        "path": "warm",
+        "total_ms": 2427.566,
+        "prefill_ms": 12833.998,
+        "guest_boot_clock_ms": {
+          "userspace_at": 1409.365,
+          "hybridbox-seed_active_at": 3546.213,
+          "hybridbox-seed_duration": 275.071,
+          "ssh_active_at": 3700.038,
+          "ssh_duration": 74.863,
+          "sbx-workspace_active_at": 3223.791,
+          "sbx-workspace_duration": 92.742,
+          "systemd-networkd_active_at": 2873.14,
+          "systemd-networkd_duration": 146.948
+        },
+        "post_sample_endpoint_exec_approx_ms": 592,
+        "prefill_phases_ms": {
+          "image_check": 5163.562,
+          "kernel_check": 85.063,
+          "admission_and_record": 1.838,
+          "keys": 27.581,
+          "seed_stage": 3.661,
+          "disk_setup": 301.084,
+          "network": 116.554,
+          "jail_prep": 2.164,
+          "jailer": 33.24,
+          "api_ready_wait": 102.619,
+          "configure": 6.156,
+          "start_action": 37.808,
+          "boot_to_ready": 6405.261,
+          "within_boot": {
+            "poll_sleep": 3002.412,
+            "ssh_attempts": [
+              2052.149,
+              13.843,
+              15.323,
+              1314.176
+            ]
+          },
+          "ssh-blank": 422.654
+        },
+        "claim_phases_ms": {
+          "ssh-blank": 561.261,
+          "ssh-keygen": 13.415,
+          "ssh-rotate": 672.489,
+          "ssh-digest": 557.25,
+          "ssh-probe": 556.833
+        }
+      },
+      {
+        "path": "copy",
+        "total_ms": 19898.072,
+        "guest_boot_clock_ms": {
+          "userspace_at": 1284.124,
+          "ssh_active_at": 3588.599,
+          "ssh_duration": 70.306,
+          "sbx-workspace_active_at": 3087.636,
+          "sbx-workspace_duration": 100.264,
+          "systemd-networkd_active_at": 2704.91,
+          "systemd-networkd_duration": 102.777
+        },
+        "post_sample_endpoint_exec_approx_ms": 601,
+        "create_phases_ms": {
+          "image_check": 6440.614,
+          "kernel_check": 85.869,
+          "admission_and_record": 2.104,
+          "keys": 28.928,
+          "seed_stage": 0.021,
+          "disk_setup": 5347.289,
+          "network": 104.113,
+          "jail_prep": 1.456,
+          "jailer": 28.295,
+          "api_ready_wait": 102.793,
+          "configure": 4.241,
+          "start_action": 28.372,
+          "boot_to_ready": 6373.251,
+          "within_boot": {
+            "poll_sleep": 3002.09,
+            "ssh_attempts": [
+              2064.829,
+              15.0,
+              15.987,
+              1263.856
+            ]
+          },
+          "ssh-upload": 686.826,
+          "ssh-probe": 554.959
+        }
+      }
+    ],
+    "after": [
+      {
+        "path": "copy",
+        "total_ms": 17633.751,
+        "guest_boot_clock_ms": {
+          "userspace_at": 867.92,
+          "ssh_active_at": 2309.43,
+          "ssh_duration": 65.016,
+          "sbx-workspace_active_at": 1847.694,
+          "sbx-workspace_duration": 29.263,
+          "systemd-networkd_active_at": 1771.542,
+          "systemd-networkd_duration": 119.364
+        },
+        "post_sample_endpoint_exec_approx_ms": 513,
+        "create_phases_ms": {
+          "image_check": 0.632,
+          "kernel_check": 158.925,
+          "admission_and_record": 3.522,
+          "keys": 26.89,
+          "seed_stage": 0.03,
+          "disk_setup": 12150.743,
+          "network": 94.533,
+          "jail_prep": 1.549,
+          "jailer": 21.516,
+          "api_ready_wait": 12.053,
+          "configure": 4.15,
+          "start_action": 29.842,
+          "boot_to_ready": 3940.275,
+          "within_boot": {
+            "poll_sleep": 1357.66,
+            "ssh_attempts": [
+              1041.411,
+              13.712,
+              13.378,
+              13.631,
+              13.62,
+              13.391,
+              13.559,
+              13.647,
+              13.475,
+              1419.735
+            ]
+          },
+          "ssh-upload": 569.198,
+          "ssh-probe": 516.324
+        }
+      },
+      {
+        "path": "cow",
+        "total_ms": 6548.205,
+        "guest_boot_clock_ms": {
+          "userspace_at": 1162.452,
+          "hybridbox-seed_active_at": 3762.501,
+          "hybridbox-seed_duration": 594.385,
+          "ssh_active_at": 4207.684,
+          "ssh_duration": 49.512,
+          "sbx-workspace_active_at": 3155.408,
+          "sbx-workspace_duration": 42.756,
+          "systemd-networkd_active_at": 2457.977,
+          "systemd-networkd_duration": 189.6
+        },
+        "post_sample_endpoint_exec_approx_ms": 779,
+        "create_phases_ms": {
+          "image_check": 0.695,
+          "kernel_check": 151.121,
+          "admission_and_record": 1.828,
+          "keys": 27.168,
+          "seed_stage": 3.65,
+          "disk_setup": 195.562,
+          "network": 104.346,
+          "jail_prep": 1.73,
+          "jailer": 33.532,
+          "api_ready_wait": 12.056,
+          "configure": 5.439,
+          "start_action": 32.201,
+          "boot_to_ready": 5938.919,
+          "within_boot": {
+            "poll_sleep": 2717.146,
+            "ssh_attempts": [
+              1037.674,
+              14.265,
+              14.818,
+              14.005,
+              13.639,
+              15.325,
+              14.123,
+              13.442,
+              15.494,
+              14.302,
+              13.817,
+              35.576,
+              14.343,
+              86.915,
+              14.238,
+              16.324,
+              14.099,
+              37.513,
+              1521.906
+            ]
+          }
+        }
+      },
+      {
+        "path": "warm",
+        "total_ms": 1241.866,
+        "prefill_ms": 5169.675,
+        "guest_boot_clock_ms": {
+          "userspace_at": 903.318,
+          "hybridbox-seed_active_at": 2059.302,
+          "hybridbox-seed_duration": 201.608,
+          "ssh_active_at": 2803.786,
+          "ssh_duration": 24.588,
+          "sbx-workspace_active_at": 1835.395,
+          "sbx-workspace_duration": 33.184,
+          "systemd-networkd_active_at": 1642.08,
+          "systemd-networkd_duration": 35.905
+        },
+        "post_sample_endpoint_exec_approx_ms": 498,
+        "prefill_phases_ms": {
+          "image_check": 0.128,
+          "kernel_check": 133.83,
+          "admission_and_record": 1.696,
+          "keys": 27.001,
+          "seed_stage": 4.271,
+          "disk_setup": 232.918,
+          "network": 103.741,
+          "jail_prep": 1.677,
+          "jailer": 56.044,
+          "api_ready_wait": 12.2,
+          "configure": 5.193,
+          "start_action": 31.644,
+          "boot_to_ready": 4463.633,
+          "within_boot": {
+            "poll_sleep": 1811.597,
+            "ssh_attempts": [
+              1025.941,
+              13.533,
+              13.6,
+              13.526,
+              14.476,
+              13.478,
+              13.542,
+              13.462,
+              13.351,
+              13.666,
+              13.295,
+              13.754,
+              1462.381
+            ]
+          }
+        },
+        "claim_phases_ms": {
+          "ssh-keygen": 13.519,
+          "ssh-rotate": 579.861,
+          "ssh-probe": 583.779
+        }
+      },
+      {
+        "path": "copy",
+        "total_ms": 9496.418,
+        "guest_boot_clock_ms": {
+          "userspace_at": 897.418,
+          "ssh_active_at": 2755.233,
+          "ssh_duration": 24.944,
+          "sbx-workspace_active_at": 1800.237,
+          "sbx-workspace_duration": 26.368,
+          "systemd-networkd_active_at": 1661.212,
+          "systemd-networkd_duration": 81.078
+        },
+        "post_sample_endpoint_exec_approx_ms": 510,
+        "create_phases_ms": {
+          "image_check": 0.139,
+          "kernel_check": 135.539,
+          "admission_and_record": 1.769,
+          "keys": 26.926,
+          "seed_stage": 0.022,
+          "disk_setup": 3954.384,
+          "network": 104.487,
+          "jail_prep": 1.441,
+          "jailer": 51.484,
+          "api_ready_wait": 12.142,
+          "configure": 4.039,
+          "start_action": 30.236,
+          "boot_to_ready": 4050.48,
+          "within_boot": {
+            "poll_sleep": 1660.242,
+            "ssh_attempts": [
+              1040.672,
+              13.652,
+              13.694,
+              13.479,
+              13.516,
+              13.551,
+              13.859,
+              13.567,
+              13.526,
+              13.386,
+              13.743,
+              1198.742
+            ]
+          },
+          "ssh-upload": 601.28,
+          "ssh-probe": 423.925
+        }
+      },
+      {
+        "path": "cow",
+        "total_ms": 4495.971,
+        "guest_boot_clock_ms": {
+          "userspace_at": 1010.819,
+          "hybridbox-seed_active_at": 2198.062,
+          "hybridbox-seed_duration": 183.962,
+          "ssh_active_at": 2508.146,
+          "ssh_duration": 36.912,
+          "sbx-workspace_active_at": 1990.277,
+          "sbx-workspace_duration": 39.556,
+          "systemd-networkd_active_at": 1884.478,
+          "systemd-networkd_duration": 104.263
+        },
+        "post_sample_endpoint_exec_approx_ms": 413,
+        "create_phases_ms": {
+          "image_check": 0.135,
+          "kernel_check": 135.294,
+          "admission_and_record": 2.175,
+          "keys": 20.445,
+          "seed_stage": 3.523,
+          "disk_setup": 226.738,
+          "network": 98.293,
+          "jail_prep": 1.551,
+          "jailer": 39.179,
+          "api_ready_wait": 12.043,
+          "configure": 5.712,
+          "start_action": 32.535,
+          "boot_to_ready": 3864.763,
+          "within_boot": {
+            "poll_sleep": 1508.85,
+            "ssh_attempts": [
+              1033.025,
+              13.513,
+              15.289,
+              13.843,
+              13.496,
+              14.23,
+              13.541,
+              13.804,
+              13.569,
+              13.727,
+              1184.756
+            ]
+          }
+        }
+      },
+      {
+        "path": "warm",
+        "total_ms": 1167.353,
+        "prefill_ms": 5136.412,
+        "guest_boot_clock_ms": {
+          "userspace_at": 1012.847,
+          "hybridbox-seed_active_at": 2228.795,
+          "hybridbox-seed_duration": 192.688,
+          "ssh_active_at": 2915.441,
+          "ssh_duration": 22.112,
+          "sbx-workspace_active_at": 2003.789,
+          "sbx-workspace_duration": 32.531,
+          "systemd-networkd_active_at": 1888.954,
+          "systemd-networkd_duration": 117.177
+        },
+        "post_sample_endpoint_exec_approx_ms": 589,
+        "prefill_phases_ms": {
+          "image_check": 0.167,
+          "kernel_check": 135.759,
+          "admission_and_record": 1.808,
+          "keys": 15.259,
+          "seed_stage": 3.673,
+          "disk_setup": 231.279,
+          "network": 104.839,
+          "jail_prep": 1.61,
+          "jailer": 61.674,
+          "api_ready_wait": 12.359,
+          "configure": 5.249,
+          "start_action": 32.088,
+          "boot_to_ready": 4438.302,
+          "within_boot": {
+            "poll_sleep": 1811.323,
+            "ssh_attempts": [
+              1045.872,
+              13.552,
+              13.559,
+              13.304,
+              14.111,
+              13.372,
+              13.738,
+              14.627,
+              13.648,
+              13.612,
+              13.543,
+              13.65,
+              1416.84
+            ]
+          }
+        },
+        "claim_phases_ms": {
+          "ssh-keygen": 13.34,
+          "ssh-rotate": 524.848,
+          "ssh-probe": 567.667
+        }
+      },
+      {
+        "path": "copy",
+        "total_ms": 9200.601,
+        "guest_boot_clock_ms": {
+          "userspace_at": 850.39,
+          "ssh_active_at": 2333.825,
+          "ssh_duration": 176.561,
+          "sbx-workspace_active_at": 1785.509,
+          "sbx-workspace_duration": 28.7,
+          "systemd-networkd_active_at": 1682.229,
+          "systemd-networkd_duration": 104.051
+        },
+        "post_sample_endpoint_exec_approx_ms": 586,
+        "create_phases_ms": {
+          "image_check": 0.125,
+          "kernel_check": 136.198,
+          "admission_and_record": 2.209,
+          "keys": 26.576,
+          "seed_stage": 0.022,
+          "disk_setup": 3932.786,
+          "network": 106.909,
+          "jail_prep": 1.579,
+          "jailer": 40.29,
+          "api_ready_wait": 12.198,
+          "configure": 4.523,
+          "start_action": 29.752,
+          "boot_to_ready": 3679.437,
+          "within_boot": {
+            "poll_sleep": 1358.667,
+            "ssh_attempts": [
+              1032.674,
+              13.626,
+              13.582,
+              13.453,
+              13.631,
+              13.579,
+              13.959,
+              13.537,
+              13.444,
+              1166.567
+            ]
+          },
+          "ssh-upload": 582.258,
+          "ssh-probe": 548.852
+        }
+      },
+      {
+        "path": "cow",
+        "total_ms": 4572.946,
+        "guest_boot_clock_ms": {
+          "userspace_at": 949.066,
+          "hybridbox-seed_active_at": 2225.642,
+          "hybridbox-seed_duration": 266.708,
+          "ssh_active_at": 2415.256,
+          "ssh_duration": 31.023,
+          "sbx-workspace_active_at": 1937.119,
+          "sbx-workspace_duration": 38.995,
+          "systemd-networkd_active_at": 1777.99,
+          "systemd-networkd_duration": 73.588
+        },
+        "post_sample_endpoint_exec_approx_ms": 417,
+        "create_phases_ms": {
+          "image_check": 0.15,
+          "kernel_check": 130.683,
+          "admission_and_record": 1.852,
+          "keys": 26.034,
+          "seed_stage": 4.161,
+          "disk_setup": 257.278,
+          "network": 104.038,
+          "jail_prep": 1.737,
+          "jailer": 49.77,
+          "api_ready_wait": 12.086,
+          "configure": 4.857,
+          "start_action": 32.173,
+          "boot_to_ready": 3891.191,
+          "within_boot": {
+            "poll_sleep": 1358.446,
+            "ssh_attempts": [
+              1029.495,
+              14.058,
+              14.161,
+              13.469,
+              13.388,
+              13.368,
+              13.428,
+              14.069,
+              13.476,
+              1382.545
+            ]
+          }
+        }
+      },
+      {
+        "path": "warm",
+        "total_ms": 1129.634,
+        "prefill_ms": 4890.633,
+        "guest_boot_clock_ms": {
+          "userspace_at": 991.763,
+          "hybridbox-seed_active_at": 2232.264,
+          "hybridbox-seed_duration": 186.99,
+          "ssh_active_at": 2862.116,
+          "ssh_duration": 23.902,
+          "sbx-workspace_active_at": 2019.719,
+          "sbx-workspace_duration": 32.934,
+          "systemd-networkd_active_at": 1900.995,
+          "systemd-networkd_duration": 106.153
+        },
+        "post_sample_endpoint_exec_approx_ms": 517,
+        "prefill_phases_ms": {
+          "image_check": 0.132,
+          "kernel_check": 131.048,
+          "admission_and_record": 2.007,
+          "keys": 26.579,
+          "seed_stage": 3.502,
+          "disk_setup": 189.497,
+          "network": 103.65,
+          "jail_prep": 1.515,
+          "jailer": 58.637,
+          "api_ready_wait": 12.227,
+          "configure": 5.278,
+          "start_action": 31.972,
+          "boot_to_ready": 4229.276,
+          "within_boot": {
+            "poll_sleep": 1811.639,
+            "ssh_attempts": [
+              1029.674,
+              13.632,
+              13.404,
+              13.588,
+              13.579,
+              13.708,
+              13.455,
+              13.574,
+              13.482,
+              5.828,
+              13.658,
+              13.43,
+              1229.701
+            ]
+          }
+        },
+        "claim_phases_ms": {
+          "ssh-keygen": 13.282,
+          "ssh-rotate": 514.473,
+          "ssh-probe": 538.401
+        }
+      }
+    ]
+  },
+  "mac-vz": {
+    "before_diagnostic": [
+      {
+        "path": "warmcopy",
+        "total_ms": 525.397,
+        "prefill_ms": 55905.119,
+        "guest_boot_clock_ms": {
+          "userspace_at": 1635.433,
+          "ssh_active_at": 11371.992,
+          "ssh_duration": 20.86,
+          "systemd-networkd_active_at": 3089.691,
+          "systemd-networkd_duration": 14.072
+        },
+        "post_sample_endpoint_exec_approx_ms": 103,
+        "prefill_phases_ms": {
+          "limactl---version": 22.102,
+          "seatbelt_check": 10.225,
+          "limactl-list": 80.331,
+          "ssh-keygen": 16.239,
+          "limactl-disk": 26.299,
+          "limactl-create": 8151.245,
+          "seatbelt_lima_start": 47277.345,
+          "ssh-upload": 140.998,
+          "ssh-blank": 80.85,
+          "create_end_to_start_approx": 71
+        },
+        "claim_phases_ms": {
+          "limactl---version": 24.148,
+          "seatbelt_check": 9.862,
+          "limactl-list": 53.696,
+          "ssh-blank": 82.942,
+          "ssh-keygen": 6.965,
+          "ssh-rotate": 112.192,
+          "ssh-digest": 90.717,
+          "ssh-probe": 98.986
+        }
+      }
+    ],
+    "after": [
+      {
+        "path": "copy",
+        "total_ms": 56240.92,
+        "guest_boot_clock_ms": {
+          "userspace_at": 1625.374,
+          "ssh_active_at": 11644.262,
+          "ssh_duration": 23.423,
+          "systemd-networkd_active_at": 3367.42,
+          "systemd-networkd_duration": 20.027
+        },
+        "post_sample_endpoint_exec_approx_ms": 103,
+        "create_phases_ms": {
+          "limactl---version": 22.927,
+          "seatbelt_check": 9.947,
+          "limactl-list": 119.601,
+          "ssh-keygen": 19.56,
+          "limactl-disk": 28.662,
+          "limactl-create": 7900.744,
+          "seatbelt_lima_start": 47811.223,
+          "ssh-upload": 145.467,
+          "ssh-probe": 94.301,
+          "create_end_to_start_approx": 5
+        }
+      },
+      {
+        "path": "cow",
+        "total_ms": 24148.393,
+        "guest_boot_clock_ms": {
+          "userspace_at": 1647.658,
+          "ssh_active_at": 11245.576,
+          "ssh_duration": 35.114,
+          "systemd-networkd_active_at": 2968.804,
+          "systemd-networkd_duration": 17.123
+        },
+        "post_sample_endpoint_exec_approx_ms": 114,
+        "create_phases_ms": {
+          "limactl---version": 47.254,
+          "seatbelt_check": 20.33,
+          "limactl-list": 272.511,
+          "ssh-keygen": 17.039,
+          "limactl-create": 9169.097,
+          "seatbelt_lima_start": 14088.968,
+          "ssh-digest": 173.504,
+          "ssh-probe": 131.667,
+          "create_end_to_start_approx": 274
+        }
+      },
+      {
+        "path": "warm",
+        "total_ms": 363.854,
+        "prefill_ms": 22772.277,
+        "guest_boot_clock_ms": {
+          "userspace_at": 1629.083,
+          "ssh_active_at": 10171.135,
+          "ssh_duration": 30.626,
+          "systemd-networkd_active_at": 2945.014,
+          "systemd-networkd_duration": 17.519
+        },
+        "post_sample_endpoint_exec_approx_ms": 102,
+        "prefill_phases_ms": {
+          "limactl-list": 252.811,
+          "limactl---version": 57.401,
+          "seatbelt_check": 24.504,
+          "ssh-keygen": 20.693,
+          "limactl-create": 9070.537,
+          "seatbelt_lima_start": 12813.268,
+          "ssh-digest": 90.487,
+          "finalize_blank": 93.475,
+          "close_bootstrap_master": 8.533,
+          "ssh-blank": 82.366,
+          "create_end_to_start_approx": 235
+        },
+        "claim_phases_ms": {
+          "limactl---version": 22.039,
+          "seatbelt_check": 10.543,
+          "limactl-list": 53.084,
+          "ssh-keygen": 9.993,
+          "ssh-rotate": 124.979,
+          "ssh-probe": 92.848
+        }
+      },
+      {
+        "path": "copy",
+        "total_ms": 56298.949,
+        "guest_boot_clock_ms": {
+          "userspace_at": 1627.731,
+          "ssh_active_at": 11351.09,
+          "ssh_duration": 21.913,
+          "systemd-networkd_active_at": 3229.646,
+          "systemd-networkd_duration": 14.073
+        },
+        "post_sample_endpoint_exec_approx_ms": 118,
+        "create_phases_ms": {
+          "limactl---version": 22.647,
+          "seatbelt_check": 9.426,
+          "limactl-list": 131.085,
+          "ssh-keygen": 16.907,
+          "limactl-disk": 30.323,
+          "limactl-create": 8193.127,
+          "seatbelt_lima_start": 47435.987,
+          "ssh-upload": 152.279,
+          "ssh-probe": 104.73,
+          "create_end_to_start_approx": 146
+        }
+      },
+      {
+        "path": "cow",
+        "total_ms": 23102.527,
+        "guest_boot_clock_ms": {
+          "userspace_at": 1656.106,
+          "ssh_active_at": 11047.212,
+          "ssh_duration": 36.525,
+          "systemd-networkd_active_at": 3147.786,
+          "systemd-networkd_duration": 19.148
+        },
+        "post_sample_endpoint_exec_approx_ms": 102,
+        "create_phases_ms": {
+          "limactl---version": 52.66,
+          "seatbelt_check": 23.222,
+          "limactl-list": 250.039,
+          "ssh-keygen": 13.061,
+          "limactl-create": 8503.418,
+          "seatbelt_lima_start": 13834.047,
+          "ssh-digest": 103.745,
+          "ssh-probe": 98.401,
+          "create_end_to_start_approx": 272
+        }
+      },
+      {
+        "path": "warm",
+        "total_ms": 596.836,
+        "prefill_ms": 24508.46,
+        "guest_boot_clock_ms": {
+          "userspace_at": 1689.102,
+          "ssh_active_at": 10621.856,
+          "ssh_duration": 37.321,
+          "systemd-networkd_active_at": 3372.555,
+          "systemd-networkd_duration": 21.812
+        },
+        "post_sample_endpoint_exec_approx_ms": 102,
+        "prefill_phases_ms": {
+          "limactl-list": 285.938,
+          "limactl---version": 56.185,
+          "seatbelt_check": 24.591,
+          "ssh-keygen": 15.755,
+          "limactl-create": 9856.179,
+          "seatbelt_lima_start": 13700.508,
+          "ssh-digest": 94.907,
+          "finalize_blank": 97.308,
+          "close_bootstrap_master": 9.681,
+          "ssh-blank": 122.125,
+          "create_end_to_start_approx": 251
+        },
+        "claim_phases_ms": {
+          "limactl---version": 30.475,
+          "seatbelt_check": 13.066,
+          "limactl-list": 66.42,
+          "ssh-keygen": 25.737,
+          "ssh-rotate": 179.351,
+          "ssh-probe": 104.548
+        }
+      },
+      {
+        "path": "copy",
+        "total_ms": 60040.055,
+        "guest_boot_clock_ms": {
+          "userspace_at": 1617.798,
+          "ssh_active_at": 11195.451,
+          "ssh_duration": 20.877,
+          "systemd-networkd_active_at": 3343.622,
+          "systemd-networkd_duration": 17.223
+        },
+        "post_sample_endpoint_exec_approx_ms": 95,
+        "create_phases_ms": {
+          "limactl---version": 29.396,
+          "seatbelt_check": 13.642,
+          "limactl-list": 144.948,
+          "ssh-keygen": 44.28,
+          "limactl-disk": 50.738,
+          "limactl-create": 11613.071,
+          "seatbelt_lima_start": 47646.092,
+          "ssh-upload": 171.752,
+          "ssh-probe": 101.946,
+          "create_end_to_start_approx": 16
+        }
+      },
+      {
+        "path": "cow",
+        "total_ms": 27940.125,
+        "guest_boot_clock_ms": {
+          "userspace_at": 1655.272,
+          "ssh_active_at": 11459.805,
+          "ssh_duration": 39.452,
+          "systemd-networkd_active_at": 3268.219,
+          "systemd-networkd_duration": 17.901
+        },
+        "post_sample_endpoint_exec_approx_ms": 100,
+        "create_phases_ms": {
+          "limactl---version": 56.824,
+          "seatbelt_check": 23.434,
+          "limactl-list": 222.861,
+          "ssh-keygen": 49.505,
+          "limactl-create": 11950.26,
+          "seatbelt_lima_start": 14973.636,
+          "ssh-digest": 89.302,
+          "ssh-probe": 81.108,
+          "create_end_to_start_approx": 374
+        }
+      },
+      {
+        "path": "warm",
+        "total_ms": 456.892,
+        "prefill_ms": 25777.136,
+        "guest_boot_clock_ms": {
+          "userspace_at": 1666.355,
+          "ssh_active_at": 10456.268,
+          "ssh_duration": 39.916,
+          "systemd-networkd_active_at": 3237.014,
+          "systemd-networkd_duration": 18.524
+        },
+        "post_sample_endpoint_exec_approx_ms": 93,
+        "prefill_phases_ms": {
+          "limactl-list": 302.01,
+          "limactl---version": 52.833,
+          "seatbelt_check": 23.444,
+          "ssh-keygen": 16.354,
+          "limactl-create": 10498.75,
+          "seatbelt_lima_start": 13887.161,
+          "ssh-digest": 92.706,
+          "finalize_blank": 104.055,
+          "close_bootstrap_master": 11.556,
+          "ssh-blank": 103.532,
+          "create_end_to_start_approx": 666
+        },
+        "claim_phases_ms": {
+          "limactl---version": 27.878,
+          "seatbelt_check": 10.36,
+          "limactl-list": 68.311,
+          "ssh-keygen": 14.67,
+          "ssh-rotate": 163.689,
+          "ssh-probe": 92.864
+        }
+      }
+    ]
+  }
+}

@@ -44,13 +44,13 @@ Each reported pair summarizes three runs. Timing starts at the local runtime cre
 
 | Latency (p50 / p95, ms) | KVM, amd64 | Apple VZ, arm64 |
 | --- | --- | --- |
-| Full copy | 20038.86 / 20041.34 | 56119.76 / 56680.19 |
-| CoW cold start | 12413.41 / 12809.94 | 21784.29 / 24355.52 |
-| Warm claim | 2041.85 / 2068.00 | N/A |
+| Full copy | 9496.42 / 16820.02 | 56298.95 / 59665.94 |
+| CoW cold start | 4572.95 / 6350.68 | 24148.39 / 27560.95 |
+| Warm claim | 1167.35 / 1234.41 | 456.89 / 582.84 |
 
-Linux CoW needed a rebuilt kernel and guest image. On Mac, the harness used a prepared template and moved aside the initial disk Lima created during registration. Linux missed both the 50% median reduction target and the 1.5 s warm-claim p95 target. On Mac, prefill timed out twice before a claim could be issued (N/A). With three observations, p95 is descriptive only. The study covers neither E2B nor end-to-end client latency.
+On Linux KVM and Apple Silicon respectively, CoW cut median startup by 51.85% and 57.11%. Ready-pool claim p95 was 1234.41 ms and 582.84 ms. Both hosts passed the hardware gates. Linux missed the 500 ms stretch target. Both Linux paths used preverified fs-verity images on an ext4 loop device backed by memory. Mac used a prepared APFS template for CoW. Claims exclude prefill. With three observations, p95 is descriptive only. This study did not measure E2B or end-to-end client latency.
 
-[Methods, samples and gate results](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/benchmarks/v0.2-hardware/README.md) include the Linux report and both restores validated with [scripts/benchmarks/m2_benchmark.py](https://github.com/SingularityX-Evolution/hybridbox/blob/main/scripts/benchmarks/m2_benchmark.py) in `--mode hardware`, plus the partial Mac data.
+[Methods and raw samples](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/benchmarks/v0.2-hardware/README.md) include both reports from [scripts/benchmarks/m2_benchmark.py](https://github.com/SingularityX-Evolution/hybridbox/blob/main/scripts/benchmarks/m2_benchmark.py) in `--mode hardware` and six verified cross-architecture restores.
 
 ## Questions to ask before you choose
 
