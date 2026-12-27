@@ -16,7 +16,7 @@ description: 用 hbx 登录，选择项目，创建沙箱，配置 SSH 与 MCP �
 
 ## 安装与校验
 
-可以使用[快速开始](/zh/docs/quickstart/)中的 SHA-256 校验安装脚本，或通过本地 Homebrew Tap 与 Scoop 清单使用 [packaging/README.md](https://github.com/SingularityX-Evolution/hybridbox/blob/main/packaging/README.md) 中严格锚定 `v0.2.0` 的安装配置（目前尚未上线官方 `homebrew-core` 或 Scoop `main`）：
+可以使用[快速开始](/zh/docs/quickstart/)中的 SHA-256 校验安装脚本，或通过本地 Homebrew Tap 与 Scoop 清单使用 [packaging/README.md](https://github.com/SingularityX-Evolution/hybridbox/blob/main/packaging/README.md) 中指定的 `v0.3.0` 安装配置（目前尚未上线官方 `homebrew-core` 或 Scoop `main`）：
 
 ```sh
 # macOS（Apple Silicon）或 Linux：通过本地 Homebrew Tap 安装
@@ -32,7 +32,7 @@ scoop install .\packaging\scoop\hbx.json
 hbx version
 ```
 
-上述清单只安装 `v0.2.0`，不含 `hbx ssh` 和 `hbx mcp init`。先用 `hbx version` 核对版本。在 `v0.3.0` 中，`hbx completion zsh` 可生成补全脚本，也支持 `bash`、`fish` 和 `powershell`。`hbx update --check` 检查更新，`hbx update` 对照发行版的 `SHA256SUMS` 校验后再替换程序。
+运行 `hbx version` 确认版本为 `v0.3.0`。`hbx completion zsh` 可生成补全脚本，也支持 `bash`、`fish` 和 `powershell`。`hbx update --check` 检查更新，`hbx update` 对照发行版的 `SHA256SUMS` 校验后再替换程序。
 
 ## 登录
 

@@ -64,9 +64,9 @@ irm https://hybridbox.singularity-x.ai/install.ps1 | iex
 
 Both scripts resolve the latest tag from [GitHub Releases](https://github.com/SingularityX-Evolution/hybridbox/releases), check the binary against that tag’s `SHA256SUMS` before installation, then run `hbx version`. Set `HBX_VERSION` to pin a published tag or `HBX_INSTALL_DIR` to choose the installation directory. For the source examples below, replace `bin/hbx` with `hbx` if using the installed CLI.
 
-### Homebrew and Scoop (`v0.2.0`)
+### Homebrew and Scoop (`v0.3.0`)
 
-These packages do not include the new SSH and MCP setup commands. Pinned `v0.2.0` manifests live in [`packaging/`](packaging/README.md) with SHA-256 digests from the release `SHA256SUMS` (no background services or telemetry). Hybridbox is not yet in official `homebrew-core` or Scoop `main`; install via a local Homebrew Tap or Scoop manifest:
+Pinned `v0.3.0` manifests live in [`packaging/`](packaging/README.md) with SHA-256 digests from the release `SHA256SUMS` (no background services or telemetry). Hybridbox is not yet in official `homebrew-core` or Scoop `main`; install via a local Homebrew Tap or Scoop manifest:
 
 ```sh
 # macOS (Apple Silicon) or Linux (x86-64, arm64) via a local Homebrew tap

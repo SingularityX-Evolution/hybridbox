@@ -6,7 +6,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadDocs, LANGS, DOCS_ROOT, renderMarkdown } from './build.mjs';
 import { problems } from './rules.mjs';
-import { FACTS } from '../../landing/scripts/site.mjs';
+import { FACTS, VERSION } from '../../landing/scripts/site.mjs';
 
 const REPO_ROOT = join(DOCS_ROOT, '..', '..');
 const docs = await loadDocs();
@@ -86,6 +86,10 @@ for (const lang of LANGS) {
   for (const text of ['200ms', '650ms', '<1s', 'internal/egress/daemon.go:68-69', '#L68-L69', 'proxy_public_web: true']) if (!egress.includes(text)) failures.push(`${lang}/security/creator-egress: missing ${text}`);
   for (const text of ['S0', 'S1', 'S2', 'M3']) if (!threat.includes(text)) failures.push(`${lang}/security/threat-model: missing ${text}`);
   if (lang === 'en' && !threat.includes('Whoever controls a node can read the memory and files of sandboxes on it')) failures.push('en/security/threat-model: missing the node-owner statement');
+  const packageLine = get('guides/cli').split('\n').find(line => line.includes('[packaging/README.md]'));
+  if (!packageLine?.includes(`\`v${VERSION}\``)) {
+    failures.push(`${lang}/guides/cli: expected package manifests for v${VERSION}`);
+  }
   const lifecycle = get('api/lifecycle');
   const createExample = lifecycle.match(/```json\s+([\s\S]*?)```/);
   if (!createExample || JSON.parse(createExample[1]).network_policy?.egress_mode !== 'disabled') {
