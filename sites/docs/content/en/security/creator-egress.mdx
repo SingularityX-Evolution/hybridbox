@@ -37,11 +37,11 @@ By default a Hybridbox sandbox has no direct internet access. A node can offer a
 | --- | --- | --- |
 | `HeartbeatInterval` | `200ms` | `hbx daemon` renews its egress lease five times a second |
 | `NodeTimeout` | `650ms` | A lease that is not renewed within 650 ms marks the daemon offline; new grants and re-checks are refused |
-| Grant check timeout | `240ms` | A grant check that does not answer in time is refused, not allowed |
+| Grant check timeout | `400ms` | A grant check that does not answer in time is refused, not allowed |
 | Lease epoch | Monotonic | Restarting or reconnecting the daemon advances the epoch, so old grants stop working |
 | Connection binding | `sandbox_id` + `generation` + source peer key | Stopping, revoking or restarting the sandbox closes its tunnels |
 
-The first two values are defined in the source at [internal/egress/daemon.go:58-59](https://github.com/SingularityX-Evolution/hybridbox/blob/main/internal/egress/daemon.go#L58-L59):
+The first two values are defined in the source at [internal/egress/daemon.go:68-69](https://github.com/SingularityX-Evolution/hybridbox/blob/main/internal/egress/daemon.go#L68-L69):
 
 ```go
 HeartbeatInterval = 200 * time.Millisecond

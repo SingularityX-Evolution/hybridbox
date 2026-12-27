@@ -33,9 +33,14 @@ description: 创建、启停、删除计算、幂等恢复及 Unknown 的处理�
       "read_only": true
     }
   ],
+  "network_policy": { "egress_mode": "disabled" },
   "trusted_lab": false
 }
 ```
+
+控制面默认启用 `--egress-choice enforce`。创建沙箱或用 `from_snapshot_id` 恢复时，必须显式提供 `network_policy` 并选择 `egress_mode`。省略策略会返回 `400 egress_choice_required`。上例的 `disabled` 对应 CLI 的 `--egress offline`。
+
+Linux Firecracker 与 Apple Silicon Mac 节点均支持[创建者侧出网](/zh/docs/security/creator-egress/)。通过隧道访问公网 TCP 端口 80 和 443 时，设置 `egress_mode: "creator"`、守护进程的 `egress_node_id` 和 `proxy_public_web: true`。托管中继使用 `egress_mode: "relay"`，还需提供 `egress_profile_id`。
 
 runtime 只能为 `mac-vz` 或 `linux-firecracker`。Firecracker 还要求 environment 中的 kernel 路径及 kernel_sha256。环境文件是受控节点路径，不是任意下载 URL。节点白名单必须批准同一个环境。
 

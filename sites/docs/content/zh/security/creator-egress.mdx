@@ -37,11 +37,11 @@ Hybridbox 沙箱默认不能直连公网。节点可以提供受控代理，但�
 | --- | --- | --- |
 | `HeartbeatInterval` | `200ms` | `hbx daemon` 每秒续租五次 |
 | `NodeTimeout` | `650ms` | 650 毫秒内未续租即判定守护进程离线，拒绝新授权与复核 |
-| 授权复核超时 | `240ms` | 复核未及时应答即拒绝，而非放行 |
+| 授权复核超时 | `400ms` | 复核未及时应答即拒绝，而非放行 |
 | 租约纪元 | 单调递增 | 守护进程重启或重连会推进纪元，旧授权随之失效 |
 | 连接绑定 | `sandbox_id` + `generation` + 源 peer key | 沙箱停止、撤权或重启都会关闭其隧道 |
 
-前两个数值定义在源码 [internal/egress/daemon.go:58-59](https://github.com/SingularityX-Evolution/hybridbox/blob/main/internal/egress/daemon.go#L58-L59)：
+前两个数值定义在源码 [internal/egress/daemon.go:68-69](https://github.com/SingularityX-Evolution/hybridbox/blob/main/internal/egress/daemon.go#L68-L69)：
 
 ```go
 HeartbeatInterval = 200 * time.Millisecond

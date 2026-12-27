@@ -66,7 +66,7 @@ description: 控制面 API 的方法与路径，以及各层接口的职责。
 | GET | `/v1/snapshots/{id}` | 快照所有者，或对源沙箱有查看权限 | `200 Snapshot` |
 | DELETE | `/v1/snapshots/{id}` | 快照所有者 / 项目 owner | 快照已删除 |
 
-恢复时以 `from_snapshot_id` 创建新沙箱（`hbx create --from-snapshot`）。未配置快照存储与密钥时，快照接口返回 `501 snapshots_unavailable`。数据块传输使用 `/v1/snapshot-objects/` 下的短期预签名票据，由节点而非客户端调用。
+恢复时以 `from_snapshot_id` 创建新沙箱（`hbx create --egress offline --from-snapshot SNAPSHOT_ID`）。未配置快照存储与密钥时，快照接口返回 `501 snapshots_unavailable`。数据块传输使用 `/v1/snapshot-objects/` 下的短期预签名票据，由节点而非客户端调用。
 
 ## 租户、计量与出网接口
 
@@ -112,7 +112,7 @@ Go 控制面错误体是顶层对象：
 
 | HTTP 状态 | 含义与典型 code |
 | --- | --- |
-| 400 | 无效输入：invalid_request、invalid_environment、invalid_action、invalid_mount、unsafe_egress |
+| 400 | 无效输入：invalid_request、invalid_environment、invalid_action、invalid_mount、egress_choice_required、unsafe_egress |
 | 401 | 认证缺失或验证失败：unauthorized |
 | 403 | 权限或登记失败：forbidden、invalid_enrollment、access_revoked、egress_denied |
 | 404 | 路由不存在、对象不存在或不可见：not_found |

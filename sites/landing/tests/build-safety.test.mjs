@@ -83,6 +83,12 @@ test('buildSite succeeds for new, empty, and marker-managed directories and writ
       assert.ok(match, `${file} missing JSON-LD`);
       const app = JSON.parse(match[1])['@graph'].find((node) => node['@type'] === 'SoftwareApplication');
       assert.equal(app?.softwareVersion, VERSION);
+      for (const flag of ['--egress creator', '--egress clash', '--egress relay', '--egress offline', 'proxy_public_web: true']) {
+        assert.ok(html.includes(flag), `${file} missing ${flag}`);
+      }
+      const creates = html.match(/hbx create [^<\n]+/g) || [];
+      assert.ok(creates.length >= 2, `${file} missing sandbox demo or quickstart`);
+      for (const command of creates) assert.match(command, /--egress offline\b/, file);
     }
 
     const pages = ['index', 'reference', 'what-is-hybridbox', 'guides/cli'];

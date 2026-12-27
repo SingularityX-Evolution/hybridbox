@@ -185,7 +185,7 @@ Shipped (open source):
 - MIT license; one hbx CLI. Linux and macOS builds include client, node and control-plane commands; Windows builds include the client and the creator egress daemon.
 - Linux nodes: Firecracker v1.17.0 on KVM (amd64, arm64) with Jailer, seccomp, cgroup v2 and per-VM nftables.
 - Apple Silicon Mac nodes: Lima 2.2.1 with Apple Virtualization and a Seatbelt profile.
-- Creator-side web egress on Linux Firecracker and Apple Silicon Mac nodes requires an authorized daemon and proxy_public_web for public TCP ports 80 and 443. A 200ms heartbeat and 650ms lease give a <1s fail-closed cut-off (internal/egress/daemon.go:58-59). Select an explicit exit on create or restore, including offline mode for workloads without network access.
+- Linux Firecracker and Mac VZ nodes support creator egress. For public TCP ports 80 and 443 the tunnel requires an authorized daemon and proxy_public_web: true. A 200ms heartbeat and 650ms lease give a <1s fail-closed cut-off (internal/egress/daemon.go:68-69). Create and restore require an explicit network_policy by default. In the CLI choose --egress creator, clash, relay or offline.
 - Type A encrypted /workspace snapshots that restore across architectures; memory and /run/sbx-secrets are excluded.
 - Organizations, projects, owner/operator/viewer RBAC, single-sandbox sharing, atomic quotas and an int64 usage ledger.
 - Copy-on-write disks and an optional one-way warm pool.
