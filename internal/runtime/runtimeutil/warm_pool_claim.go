@@ -5,9 +5,11 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
@@ -40,7 +42,18 @@ func RotateWarmKeys(ctx context.Context, run Runner, ep protocol.GuestEndpoint, 
 	ssh := func(ep protocol.GuestEndpoint, input []byte, cmd string) ([]byte, error) {
 		return run.Run(ctx, nil, input, "ssh", "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ForwardAgent=no", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=yes", "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UserKnownHostsFile="+ep.KnownHostsPath, "-i", ep.PrivateKeyPath, "-p", port, "sbx@"+host, cmd)
 	}
-	out, err := ssh(ep, body, "sudo -n /usr/local/bin/sbx-guest-helper")
+	// Run all blank checks on the original pinned connection, before the
+	// helper sees the request. Only validated UUID and hex values enter the
+	// command. The checksum reads the pipe, leaving SSH stdin for the helper.
+	command := fmt.Sprintf(`set -e
+test -f /run/hybridbox-blank
+test ! -e /etc/hybridbox/sandbox-id
+test "$(cat /proc/sys/kernel/random/boot_id)" = '%s'
+mountpoint -q /workspace
+test -x /usr/local/bin/sbx-guest-helper
+printf '%%s  /usr/local/bin/sbx-guest-helper\n' '%s' | /usr/bin/sha256sum --check --status -
+exec sudo -n /usr/local/bin/sbx-guest-helper`, boot, digest)
+	out, err := ssh(ep, body, command)
 	var reply struct {
 		Error     string `json:"error"`
 		SandboxID string `json:"sandbox_id"`
@@ -63,10 +76,17 @@ func RotateWarmKeys(ctx context.Context, run Runner, ep protocol.GuestEndpoint, 
 	if err = AtomicWrite(ep.KnownHostsPath, []byte("["+host+"]:"+port+" "+pin), 0600); err != nil {
 		return err
 	}
+	// Verify identity, mount and helper on the same fresh SSH connection.
+	// Only connection failures during sshd reload are retryable.
+	command = "set -e; cat /etc/hybridbox/sandbox-id /proc/sys/kernel/random/boot_id; mountpoint -q /workspace; test -x /usr/local/bin/sbx-guest-helper; " + HelperDigestCommand
 	for i := 0; i < 5; i++ {
-		out, err = ssh(ep, nil, HelperDigestCommand)
-		if err == nil && CheckHelperDigest(out, digest) == nil {
-			return nil
+		out, err = ssh(ep, nil, command)
+		if err == nil {
+			fields := strings.Fields(string(out))
+			if len(fields) != 4 || fields[0] != id || fields[1] != boot {
+				return errors.New("claimed identity not verified")
+			}
+			return CheckHelperDigest([]byte(strings.Join(fields[2:], " ")), digest)
 		}
 		select {
 		case <-ctx.Done():

@@ -1,14 +1,32 @@
 package firecracker
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
+
+// FS_IOC_MEASURE_VERITY fills a variable-length digest after the header.
+// Ordinary files and unsupported algorithms always use full verification.
+func verityDigest(f *os.File) string {
+	var result struct {
+		header unix.FsverityDigest
+		digest [sha256.Size]byte
+	}
+	result.header.Size = sha256.Size
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, f.Fd(), unix.FS_IOC_MEASURE_VERITY, uintptr(unsafe.Pointer(&result)))
+	if errno != 0 || result.header.Algorithm != unix.FS_VERITY_HASH_ALG_SHA256 || result.header.Size != sha256.Size {
+		return ""
+	}
+	return hex.EncodeToString(result.digest[:])
+}
 
 func blockDevice(path string) (string, error) {
 	var st unix.Stat_t

@@ -223,8 +223,8 @@ func (h *Helper) claimBlank(ctx context.Context, r fcRecord, q Request) (protoco
 	if exists, err := h.workspaceExists(ctx, s.WorkDiskID); err != nil || exists {
 		return zero, errors.Join(errors.New("workspace unavailable"), err)
 	}
-	state, err := h.inspect(ctx, r)
-	if err != nil || !state.Ready || state.BootID != q.BootID {
+	state, err := h.vmmState(ctx, r)
+	if err != nil || state.State != "running" {
 		return zero, errors.New("blank no longer ready")
 	}
 	stage, err := os.MkdirTemp(h.Config.StateDir, ".claim-")
@@ -243,10 +243,12 @@ func (h *Helper) claimBlank(ctx context.Context, r fcRecord, q Request) (protoco
 	r.Sandbox, r.Origin, r.Blank, r.SeedSHA = s, old, false, ""
 	r.Endpoint.PrivateKeyPath = filepath.Join(stage, "user_key")
 	r.Endpoint.KnownHostsPath = filepath.Join(stage, "known_hosts")
-	state, err = h.inspect(ctx, r)
-	if err != nil || !state.Ready || state.BootID != q.BootID {
+	state, err = h.vmmState(ctx, r)
+	if err != nil || state.State != "running" {
 		return zero, errors.New("claimed identity not verified")
 	}
+	// RotateWarmKeys verified the new pin, identity, boot, workspace and helper.
+	state.Ready, state.BootID = true, q.BootID
 	for _, path := range []string{r.Endpoint.PrivateKeyPath, r.Endpoint.KnownHostsPath} {
 		if err = os.Chown(path, h.Config.AgentUID, -1); err != nil {
 			return zero, err

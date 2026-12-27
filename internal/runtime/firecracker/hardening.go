@@ -132,7 +132,9 @@ func (h *Helper) bootCalls(r fcRecord) []bootCall {
 	if effectiveArch(r.Sandbox.Environment.Arch) == "arm64" {
 		console = "console=ttyAMA0 panic=1"
 	}
-	args := console + " root=/dev/vda rw ip=172.30.0.2::172.30.0.1:255.255.255.252:sbx:eth0:off"
+	// Avoid synchronous serial writes for routine boot messages. Kernel
+	// diagnostics remain in the guest ring buffer.
+	args := console + " quiet root=/dev/vda rw ip=172.30.0.2::172.30.0.1:255.255.255.252:sbx:eth0:off"
 	if r.overlay() {
 		args = strings.Replace(args, "/dev/vda rw", "/dev/vda ro init=/sbin/hybridbox-init", 1)
 		if r.Origin == "" {

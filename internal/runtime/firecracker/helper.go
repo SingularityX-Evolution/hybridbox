@@ -302,6 +302,10 @@ func (h Helper) dispatch(ctx context.Context, q Request) Response {
 		// opaque metadata; the unprivileged adapter uploads its validated bytes.
 		if rec, e = h.prepareHelperUpdate(rec, q); e == nil {
 			r.State, e = h.start(ctx, rec, &reservation)
+			if e == nil && rec.overlay() && r.State.Ready {
+				r.VerifiedHelperSHA256 = rec.HelperSHA256
+				break
+			}
 		}
 		r.State.Ready = false
 		r.State.Reason = "guest helper must be installed and digest-verified by node"
@@ -442,7 +446,37 @@ func (h *Helper) approvedImage(path, hash string) error {
 	if e = SecurePath(path); e != nil {
 		return e
 	}
-	return runtimeutil.VerifyFile(path, hash)
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return h.verifyImage(f, hash, verityDigest(f))
+}
+
+// fs-verity seals file contents and checks blocks on read. Its descriptor
+// digest is NOT the recipe's SHA-256. Bind the two only after hashing that
+// same open file and keep the binding in the root-only helper state.
+func (h *Helper) verifyImage(f *os.File, hash, seal string) error {
+	if !runtimeutil.ValidSHA(seal) || !runtimeutil.ValidSHA(hash) {
+		return runtimeutil.VerifyOpenFile(f, hash)
+	}
+	path := filepath.Join(h.Config.StateDir, "verified-images", seal)
+	if SecurePath(path) == nil {
+		if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() && info.Size() == 64 {
+			if data, err := os.ReadFile(path); err == nil && string(data) == hash {
+				return nil
+			}
+		}
+	}
+	if err := runtimeutil.VerifyOpenFile(f, hash); err != nil {
+		return err
+	}
+	// A missing binding costs one full verification on the next boot.
+	if os.MkdirAll(filepath.Dir(path), 0700) == nil && SecurePath(filepath.Dir(path)) == nil {
+		_ = runtimeutil.AtomicWrite(path, []byte(hash), 0600)
+	}
+	return nil
 }
 func (h *Helper) create(ctx context.Context, s protocol.Sandbox, reservation *launchReservation) (fcRecord, error) {
 	var r fcRecord
@@ -835,11 +869,12 @@ func (h *Helper) start(ctx context.Context, r fcRecord, reservation *launchReser
 	if r.Deleted {
 		return protocol.RuntimeState{}, errors.New("compute deleted")
 	}
-	// The rootfs contains a bootstrap helper. Wait for SSH/workspace before
-	// allowing the node to install the desired helper; inspect still requires
-	// that desired digest for every normal readiness observation.
+	// Check the seed image's bundled helper in the first pinned SSH probe.
+	// A different digest still needs the node's normal install and recheck.
 	bootstrap := r
-	bootstrap.HelperSHA256 = ""
+	if !r.overlay() {
+		bootstrap.HelperSHA256 = ""
+	}
 	// Once an existing VMM is being validated or a new launch is being
 	// prepared, every failed return must contain it before releasing the sandbox lock.
 	state, e := h.vmmState(ctx, bootstrap)
@@ -952,7 +987,7 @@ func (h *Helper) start(ctx context.Context, r fcRecord, reservation *launchReser
 			select {
 			case <-ctx.Done():
 				return state, ctx.Err()
-			case <-time.After(100 * time.Millisecond):
+			case <-time.After(10 * time.Millisecond):
 			}
 		}
 	}
@@ -986,7 +1021,7 @@ func (h *Helper) start(ctx context.Context, r fcRecord, reservation *launchReser
 			return state, err
 		}
 		state, e = h.inspect(ctx, bootstrap)
-		if e == nil && state.Ready {
+		if e == nil && (state.Ready || state.BootID != "" && state.Reason == helperMismatch) {
 			r.Unclean = false
 			return state, h.save(r)
 		}
@@ -996,7 +1031,7 @@ func (h *Helper) start(ctx context.Context, r fcRecord, reservation *launchReser
 		select {
 		case <-ctx.Done():
 			return state, ctx.Err()
-		case <-time.After(time.Second):
+		case <-time.After(150 * time.Millisecond):
 		}
 	}
 }
@@ -1051,6 +1086,9 @@ func (h *Helper) vmmState(ctx context.Context, r fcRecord) (protocol.RuntimeStat
 	s.State = normalizeVMMState(info.State)
 	return s, nil
 }
+
+const helperMismatch = "guest helper upgrade is not verified"
+
 func (h *Helper) inspect(ctx context.Context, r fcRecord) (protocol.RuntimeState, error) {
 	s, err := h.vmmState(ctx, r)
 	if err != nil || s.State != "running" {
@@ -1081,12 +1119,12 @@ func (h *Helper) inspect(ctx context.Context, r fcRecord) (protocol.RuntimeState
 		s.Reason = "guest identity mismatch"
 		return s, nil
 	}
+	s.BootID = parts[1]
 	if r.HelperSHA256 != "" && runtimeutil.CheckHelperDigest([]byte(strings.Join(parts[2:], " ")), r.HelperSHA256) != nil {
-		s.Reason = "guest helper upgrade is not verified"
+		s.Reason = helperMismatch
 		return s, nil
 	}
 	s.Ready = true
-	s.BootID = parts[1]
 	return s, nil
 }
 func normalizeVMMState(s string) string {

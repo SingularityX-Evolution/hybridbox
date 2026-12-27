@@ -26,7 +26,9 @@ func testSSHKey(tag string) string {
 
 type vzWarmRunner struct {
 	state, vm, digest, id string
-	reject                bool
+	reject, finalized     bool
+	probes                int
+	badProof              string
 }
 
 func (f *vzWarmRunner) Run(_ context.Context, _ []string, in []byte, bin string, args ...string) ([]byte, error) {
@@ -38,10 +40,23 @@ func (f *vzWarmRunner) Run(_ context.Context, _ []string, in []byte, bin string,
 		}
 		return nil, os.WriteFile(cmd+".pub", []byte(testSSHKey("n")), 0600)
 	case "ssh":
+		if cmd == finishBlankCommand {
+			if string(in) != testSSHKey("o")+"\n" || f.reject {
+				return nil, errors.New("bad finalization")
+			}
+			f.finalized = true
+			return nil, nil
+		}
+		f.probes++
 		if len(in) > 0 {
 			var req guest.Request
 			if err := json.Unmarshal(in, &req); err != nil || req.Action != "claim-warm-vm" || req.WarmClaim == nil || len(req.WarmClaim.Entropy) != 64 || req.WarmClaim.AuthorizedKey != testSSHKey("n") || req.BootID != testBoot {
 				return nil, errors.New("bad claim")
+			}
+			for _, check := range []string{"test -f /run/hybridbox-blank", "test ! -e /etc/hybridbox/sandbox-id", "mountpoint -q /workspace", testBoot, f.digest, "sha256sum --check --status -"} {
+				if !strings.Contains(cmd, check) || !strings.HasSuffix(cmd, "exec sudo -n /usr/local/bin/sbx-guest-helper") {
+					return nil, errors.New("unverified handoff")
+				}
 			}
 			if f.reject {
 				return nil, errors.New("guest rejected")
@@ -50,8 +65,8 @@ func (f *vzWarmRunner) Run(_ context.Context, _ []string, in []byte, bin string,
 			return json.Marshal(guest.Reply{HostKey: testSSHKey("h"), SandboxID: f.id, BootID: testBoot})
 		}
 		digest := f.digest + "  /usr/local/bin/sbx-guest-helper\n"
-		if cmd == runtimeutil.HelperDigestCommand {
-			return []byte(digest), nil
+		if f.badProof != "" {
+			return []byte(f.badProof), nil
 		}
 		if strings.Contains(cmd, "hybridbox-blank") {
 			return []byte("blank\n" + testBoot + "\n" + digest), nil
@@ -112,8 +127,13 @@ func TestWarmTemplateClaimAndRestart(t *testing.T) {
 		a, f, r, s := warmFixture(t)
 		f.reject = reject
 		cfg, err := a.template(r)
-		if err != nil || !strings.Contains(string(cfg), "touch /run/hybridbox-blank") || strings.Contains(string(cfg), r.Sandbox.ID) || strings.Contains(string(cfg), "\u003e\u003e /home/sbx/.ssh/authorized_keys") {
-			t.Fatal("invalid blank script", err, string(cfg))
+		var template struct{ Provision []struct{ Script string } }
+		if err != nil || json.Unmarshal(cfg, &template) != nil || len(template.Provision) != 2 {
+			t.Fatal("invalid blank template", err)
+		}
+		script := template.Provision[1].Script
+		if strings.Contains(script, "touch /run/hybridbox-blank") || strings.Contains(script, r.Sandbox.ID) || !strings.Contains(script, ">> /home/sbx/.ssh/authorized_keys") {
+			t.Fatal("blank exposed before Lima startup completed")
 		}
 		result, err := a.claim(t.Context(), warmpool.VM{Blank: r.Sandbox, BootID: testBoot}, s)
 		if reject {
@@ -125,7 +145,7 @@ func TestWarmTemplateClaimAndRestart(t *testing.T) {
 			}
 			continue
 		}
-		if err != nil || !result.Ready || result.ID != s.ID || result.BootID != testBoot {
+		if err != nil || !result.Ready || result.ID != s.ID || result.BootID != testBoot || f.probes != 2 {
 			t.Fatal(result, err)
 		}
 		claimed, err := a.read(s.ID)
@@ -142,6 +162,81 @@ func TestWarmTemplateClaimAndRestart(t *testing.T) {
 		if err = a.discard(t.Context(), s); err == nil {
 			t.Fatal("discarded tenant")
 		}
+	}
+}
+
+func TestBlankManagementKeyFinalization(t *testing.T) {
+	a, f, r, _ := warmFixture(t)
+	f.reject = true
+	if a.finishBlank(t.Context(), r) == nil || f.finalized {
+		t.Fatal("ignored guest key replacement failure")
+	}
+	f.reject = false
+	if err := a.finishBlank(t.Context(), r); err != nil || !f.finalized {
+		t.Fatal("missing single-key finalization", err)
+	}
+	r.Blank = false
+	if a.finishBlank(t.Context(), r) == nil {
+		t.Fatal("finalized assigned machine")
+	}
+}
+
+func TestWarmClaimRejectsInvalidReconnectionProof(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin runtime")
+	}
+	for _, field := range []int{0, 1, 2, 3} {
+		a, f, r, s := warmFixture(t)
+		fields := []string{s.ID, testBoot, f.digest, "/usr/local/bin/sbx-guest-helper"}
+		fields[field] = "wrong"
+		f.badProof = strings.Join(fields, " ")
+		if _, err := a.claim(t.Context(), warmpool.VM{Blank: r.Sandbox, BootID: testBoot}, s); err == nil || f.probes != 2 {
+			t.Fatal("invalid proof accepted or retried", field, err)
+		}
+		if _, err := os.Lstat(a.recPath(s.ID)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("published unverified claim")
+		}
+	}
+}
+
+func TestRegistrationDiskRequiresNewStoppedClone(t *testing.T) {
+	a, f, r, _ := warmFixture(t)
+	r.ClonePending, r.SourceLabel = true, "template"
+	path := filepath.Join(a.home(), r.Name, "disk")
+	if err := runtimeutil.AtomicWrite(path, []byte("existing"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.state = "Stopped"
+	if a.removeRegistrationDisk(t.Context(), r) == nil {
+		t.Fatal("unexpected disk removed")
+	}
+	if err := os.Truncate(path, 5*gib); err != nil {
+		t.Fatal(err)
+	}
+	f.state = "Running"
+	if a.removeRegistrationDisk(t.Context(), r) == nil {
+		t.Fatal("live disk removed")
+	}
+	f.state = "Stopped"
+	r.DiskOrigin = "retained"
+	if a.removeRegistrationDisk(t.Context(), r) == nil {
+		t.Fatal("retained disk removed")
+	}
+	r.DiskOrigin = ""
+	if err := os.Link(path, path+".link"); err != nil {
+		t.Fatal(err)
+	}
+	if a.removeRegistrationDisk(t.Context(), r) == nil {
+		t.Fatal("shared disk removed")
+	}
+	if err := os.Remove(path + ".link"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.removeRegistrationDisk(t.Context(), r); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("unused registration disk survived")
 	}
 }
 

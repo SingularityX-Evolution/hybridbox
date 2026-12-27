@@ -11,7 +11,7 @@ PY
 mkdir -p "$out/source"; tar -xJf "$src" -C "$out/source" --strip-components=1
 cd "$out/source"
 case "$(uname -m)" in x86_64) make x86_64_defconfig; artifact=vmlinux;; aarch64) make defconfig; artifact=arch/arm64/boot/Image;; *) exit 2;; esac
-scripts/config --enable NAMESPACES --enable NET_NS --enable VSOCKETS --enable VIRTIO_VSOCKETS
+scripts/config --enable NAMESPACES --enable NET_NS --enable VSOCKETS --enable VIRTIO_VSOCKETS --enable OVERLAY_FS
 scripts/config --enable VIRTIO_MMIO --enable VIRTIO_BLK --enable VIRTIO_NET --enable EXT4_FS --enable FUSE_FS --enable IP_PNP --enable DEVTMPFS --enable DEVTMPFS_MOUNT --enable SERIAL_8250_CONSOLE --enable SERIAL_AMBA_PL011_CONSOLE --disable MODULES
 make olddefconfig
 make -j2

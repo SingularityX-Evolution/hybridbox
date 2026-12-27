@@ -43,14 +43,15 @@ type Request struct {
 	RecoveryOnly   bool                 `json:"recovery_only,omitempty"`
 }
 type Response struct {
-	WorkspaceExists bool                   `json:"workspace_exists,omitempty"`
-	CoW             protocol.CoWMode       `json:"cow,omitempty"`
-	Capacity        protocol.NodeCapacity  `json:"capacity,omitempty"`
-	State           protocol.RuntimeState  `json:"state"`
-	Endpoint        protocol.GuestEndpoint `json:"endpoint"`
-	Capability      protocol.Capability    `json:"capability"`
-	Error           string                 `json:"error,omitempty"`
-	ResizeRejected  bool                   `json:"resize_rejected,omitempty"`
+	VerifiedHelperSHA256 string                 `json:"verified_helper_sha256,omitempty"`
+	WorkspaceExists      bool                   `json:"workspace_exists,omitempty"`
+	CoW                  protocol.CoWMode       `json:"cow,omitempty"`
+	Capacity             protocol.NodeCapacity  `json:"capacity,omitempty"`
+	State                protocol.RuntimeState  `json:"state"`
+	Endpoint             protocol.GuestEndpoint `json:"endpoint"`
+	Capability           protocol.Capability    `json:"capability"`
+	Error                string                 `json:"error,omitempty"`
+	ResizeRejected       bool                   `json:"resize_rejected,omitempty"`
 }
 
 func New(c Config) *Adapter {
@@ -145,6 +146,11 @@ func (a *Adapter) start(ctx context.Context, action string, s protocol.Sandbox, 
 	q.ID, q.Sandbox, q.HelperSHA256 = s.ID, s, helper.SHA256
 	q.Blank = blank
 	r, e := a.call(ctx, q)
+	seeded := q.CoW == protocol.CoWModeOverlayRO || q.CoW == protocol.CoWModeReflink
+	if e == nil && seeded && r.VerifiedHelperSHA256 == helper.SHA256 && r.State.ID == s.ID &&
+		r.State.State == "running" && r.State.Ready && r.State.BootID != "" {
+		return r.State, nil
+	}
 	r.State.Ready = false
 	if e != nil {
 		return r.State, e
@@ -152,8 +158,8 @@ func (a *Adapter) start(ctx context.Context, action string, s protocol.Sandbox, 
 	if r.State.State != "running" {
 		return r.State, fmt.Errorf("guest did not reach running state for helper installation")
 	}
-	if q.CoW == protocol.CoWModeOverlayRO || q.CoW == protocol.CoWModeReflink {
-		// Seed-enabled images may already include the approved binary.
+	if seeded {
+		// Older host helpers do not include digest evidence in create/start.
 		if state, err := a.Inspect(ctx, s.ID); err == nil && state.Ready && state.ID == s.ID && state.BootID == r.State.BootID {
 			return state, nil
 		}

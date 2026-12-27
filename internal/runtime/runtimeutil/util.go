@@ -71,6 +71,15 @@ func VerifyFile(path, want string) error {
 		return e
 	}
 	defer f.Close()
+	return VerifyOpenFile(f, want)
+}
+
+// VerifyOpenFile hashes the same descriptor whose identity the caller checked.
+// The caller supplies a newly opened file and retains ownership of it.
+func VerifyOpenFile(f *os.File, want string) error {
+	if !ValidSHA(want) {
+		return errors.New("a lowercase SHA256 digest is required")
+	}
 	s, e := f.Stat()
 	if e != nil {
 		return e
