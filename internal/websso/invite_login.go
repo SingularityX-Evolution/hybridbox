@@ -14,11 +14,11 @@ import (
 
 const inviteCookie = "__Host-sbx-invite"
 
-// Pending consent has no session or bridge privileges. Both bearer tokens
+// Pending consent has no session or bridge privileges. All credentials
 // stay server-side in the bounded, expiring login transaction table.
 type inviteLogin struct {
-	token, raw string
-	id         *oidc.IDToken
+	token, raw, refresh string
+	id                  *oidc.IDToken
 }
 
 var invitePage = template.Must(template.New("invite").Parse(`<!doctype html>
@@ -31,7 +31,7 @@ var invitePage = template.Must(template.New("invite").Parse(`<!doctype html>
 <button type="submit">Accept and join</button> <a href="/login">Cancel</a>
 </form></main></html>`))
 
-func (s *Server) promptInvite(w http.ResponseWriter, next, raw string, id *oidc.IDToken) bool {
+func (s *Server) promptInvite(w http.ResponseWriter, next, raw, refresh string, id *oidc.IDToken) bool {
 	u, err := url.Parse(next)
 	if err != nil || !u.Query().Has("invite") {
 		return false
@@ -53,7 +53,7 @@ func (s *Server) promptInvite(w http.ResponseWriter, next, raw string, id *oidc.
 		return true
 	}
 	s.transactions[state] = transaction{binding: binding, next: safeNext(u.String()),
-		expires: s.now().Add(5 * time.Minute), invite: &inviteLogin{token, raw, id}}
+		expires: s.now().Add(5 * time.Minute), invite: &inviteLogin{token, raw, refresh, id}}
 	s.mu.Unlock()
 	cookie(w, inviteCookie, binding, 300)
 	// Send the origin for the same-origin form POST, never the callback
@@ -105,5 +105,5 @@ func (s *Server) confirmInvite(w http.ResponseWriter, r *http.Request) {
 		fail(w, 503, "invalid invitation response")
 		return
 	}
-	s.finishLogin(w, r, tx.next, inv.raw, inv.id, accepted.Project)
+	s.finishLogin(w, r, tx.next, inv.raw, inv.refresh, inv.id, accepted.Project)
 }

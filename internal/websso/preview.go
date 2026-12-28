@@ -235,7 +235,7 @@ type previewTransport interface {
 	Close() error
 }
 
-type previewDialer func(ctx context.Context, token string, identity Identity, sandboxID string, generation int64, port int, onClosed func()) (previewTransport, error)
+type previewDialer func(ctx context.Context, current streamToken, identity Identity, sandboxID string, generation int64, port int, onClosed func()) (previewTransport, error)
 
 type previewPool struct {
 	key       previewPoolKey
@@ -344,7 +344,7 @@ func (s *Server) previewTicketRoute(w http.ResponseWriter, r *http.Request, v *s
 	// Enforce live access.Use authorization and running+ready sandbox state.
 	checkCtx, stopCheck := context.WithTimeout(r.Context(), s.terminalPolicy.checkTimeout)
 	defer stopCheck()
-	if accessErr := s.checkSandboxUse(checkCtx, v.token, identity.Project, sandboxID); accessErr != nil {
+	if accessErr := s.checkSandboxUse(checkCtx, s.token(v), identity.Project, sandboxID); accessErr != nil {
 		if errors.Is(accessErr, errDenied) {
 			fail(w, 403, "sandbox use permission required")
 		} else {
@@ -352,7 +352,7 @@ func (s *Server) previewTicketRoute(w http.ResponseWriter, r *http.Request, v *s
 		}
 		return true
 	}
-	sb, found, sbErr := s.lookupSandbox(checkCtx, v.token, identity.Project, sandboxID)
+	sb, found, sbErr := s.lookupSandbox(checkCtx, s.token(v), identity.Project, sandboxID)
 	if sbErr != nil {
 		if errors.Is(sbErr, errDenied) {
 			fail(w, 403, "sandbox access denied")
@@ -491,19 +491,28 @@ func (s *Server) servePreview(w http.ResponseWriter, r *http.Request, port int, 
 		return
 	}
 
-	ps, parent, token, ident := s.lookupPreviewSession(r, port, sandboxID)
+	ps, parent, ident := s.lookupPreviewSession(r, port, sandboxID)
 	if ps == nil || parent == nil {
 		s.handlePreviewUnauthenticated(w, r, port, sandboxID)
 		return
 	}
 
+	token, err := s.sessionToken(r.Context(), parent)
+	if err != nil {
+		if errors.Is(err, errDenied) {
+			s.handlePreviewUnauthenticated(w, r, port, sandboxID)
+		} else {
+			fail(w, 503, "preview authorization unavailable")
+		}
+		return
+	}
 	if err := s.revalidatePreviewSession(r.Context(), ps, parent, token, ident); err != nil {
 		s.invalidatePreviewSession(ps)
 		s.handlePreviewUnauthenticated(w, r, port, sandboxID)
 		return
 	}
 
-	pool, err := s.getPreviewPool(r.Context(), parent, token, ident, ps.sandboxID, ps.generation, ps.port)
+	pool, err := s.getPreviewPool(r.Context(), parent, ident, ps.sandboxID, ps.generation, ps.port)
 	if err != nil {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
@@ -612,17 +621,17 @@ func (s *Server) servePreviewAuth(w http.ResponseWriter, r *http.Request, port i
 	http.Redirect(w, r, tk.path, http.StatusSeeOther)
 }
 
-func (s *Server) lookupPreviewSession(r *http.Request, port int, sandboxID string) (*previewSession, *session, string, Identity) {
+func (s *Server) lookupPreviewSession(r *http.Request, port int, sandboxID string) (*previewSession, *session, Identity) {
 	c, err := r.Cookie(s.previewCookieName())
 	if err != nil || c.Value == "" {
-		return nil, nil, "", Identity{}
+		return nil, nil, Identity{}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
 	ps := s.previewSessions[c.Value]
 	if ps == nil {
-		return nil, nil, "", Identity{}
+		return nil, nil, Identity{}
 	}
 	parent := s.sessions[ps.parentID]
 	if parent == nil || !now.Before(ps.expires) || !now.Before(parent.expires) ||
@@ -632,9 +641,9 @@ func (s *Server) lookupPreviewSession(r *http.Request, port int, sandboxID strin
 		if parent != nil {
 			delete(parent.previewSessions, c.Value)
 		}
-		return nil, nil, "", Identity{}
+		return nil, nil, Identity{}
 	}
-	return ps, parent, parent.token, parent.identity
+	return ps, parent, parent.identity
 }
 
 func (s *Server) revalidatePreviewSession(ctx context.Context, ps *previewSession, parent *session, token string, ident Identity) error {
@@ -723,7 +732,7 @@ type trackedPreviewWS struct {
 	conns []net.Conn
 }
 
-func (s *Server) getPreviewPool(ctx context.Context, parent *session, token string, ident Identity, sandboxID string, generation int64, port int) (*previewPool, error) {
+func (s *Server) getPreviewPool(ctx context.Context, parent *session, ident Identity, sandboxID string, generation int64, port int) (*previewPool, error) {
 	key := previewPoolKey{sandboxID: sandboxID, generation: generation, port: port}
 	for {
 		var stalePools []*previewPool
@@ -811,7 +820,7 @@ func (s *Server) getPreviewPool(ctx context.Context, parent *session, token stri
 		}
 
 		dialCtx, cancel := context.WithTimeout(ctx, previewDialTimeout)
-		tr, err := s.dialPreview(dialCtx, token, ident, sandboxID, generation, port, func() {
+		tr, err := s.dialPreview(dialCtx, s.streamToken(parent), ident, sandboxID, generation, port, func() {
 			s.retirePreviewPool(parent, key, pool)
 		})
 		cancel()
@@ -873,7 +882,11 @@ func (s *Server) retirePreviewPool(parent *session, key previewPoolKey, pool *pr
 	pool.close()
 }
 
-func (s *Server) openPreviewTransport(ctx context.Context, token string, identity Identity, sandboxID string, generation int64, port int, onClosed func()) (previewTransport, error) {
+func (s *Server) openPreviewTransport(ctx context.Context, current streamToken, identity Identity, sandboxID string, generation int64, port int, onClosed func()) (previewTransport, error) {
+	token, err := current(ctx)
+	if err != nil {
+		return nil, err
+	}
 	peer := transport.NewClient("")
 	success := false
 	defer func() {
@@ -946,7 +959,11 @@ func (s *Server) openPreviewTransport(ctx context.Context, token string, identit
 		func() {
 			defer close(owned.done)
 			err = pfSession.Maintain(maintainCtx, func(checkCtx context.Context) (protocol.SignedGrant, error) {
-				return s.renewPortForwardGrant(checkCtx, token, grant)
+				latest, err := current(checkCtx)
+				if err != nil {
+					return protocol.SignedGrant{}, err
+				}
+				return s.renewPortForwardGrant(checkCtx, latest, grant)
 			})
 		}()
 		if err != nil && maintainCtx.Err() == nil && onClosed != nil {

@@ -34,7 +34,7 @@ type terminalStream interface {
 
 // The dialer is private and initialized only to openTerminal in production.
 // Tests replace the node stream, never the browser or control authentication.
-type terminalDialer func(context.Context, string, Identity, string, protocol.TerminalRequest) (terminalStream, time.Time, error)
+type terminalDialer func(context.Context, streamToken, Identity, string, protocol.TerminalRequest) (terminalStream, time.Time, error)
 
 type terminalPolicy struct {
 	openTimeout, writeTimeout, checkInterval, checkTimeout, idleTimeout time.Duration
@@ -89,7 +89,13 @@ func (s *Server) terminalStream(w http.ResponseWriter, r *http.Request) {
 		fail(w, 401, "SSO login required")
 		return
 	}
-	ctx, cancel := context.WithDeadline(r.Context(), v.expires)
+	s.mu.Lock()
+	end := v.absoluteExpires
+	if end.IsZero() || s.cfg.SessionIdleTTLSeconds == 0 {
+		end = v.expires
+	}
+	s.mu.Unlock()
+	ctx, cancel := context.WithDeadline(r.Context(), end)
 	defer cancel()
 	bound, unregister, ok := s.registerTerminal(v, cancel)
 	if !ok {
@@ -123,7 +129,7 @@ func (s *Server) terminalStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	checkCtx, stopCheck := context.WithTimeout(ctx, s.terminalPolicy.checkTimeout)
-	identity, err := s.identity(checkCtx, v.token, bound.Project)
+	identity, err := s.streamIdentity(checkCtx, v, bound.Project)
 	stopCheck()
 	if identity.Subject != "" && identity.Subject != bound.Subject {
 		s.remove(v.id)
@@ -144,7 +150,7 @@ func (s *Server) terminalStream(w http.ResponseWriter, r *http.Request) {
 	go func() { defer workers.Done(); s.watchTerminalIdentity(ctx, v, bound, cancel) }()
 	defer func() { cancel(); workers.Wait() }()
 	connectTimer := time.AfterFunc(15*time.Second, cancel)
-	stream, expires, err := s.dialTerminal(ctx, v.token, identity, id, request)
+	stream, expires, err := s.dialTerminal(ctx, s.streamToken(v), identity, id, request)
 	onTime := connectTimer.Stop()
 	if err != nil || stream == nil || !onTime || ctx.Err() != nil {
 		if stream != nil {
@@ -179,7 +185,7 @@ func (s *Server) terminalStream(w http.ResponseWriter, r *http.Request) {
 			if readTerminalJSON(ctx, c, &message) != nil || message.ValidateInput() != nil {
 				return
 			}
-			if ctx.Err() != nil || !s.now().Before(v.expires) {
+			if ctx.Err() != nil || !s.now().Before(s.expiry(v)) {
 				return
 			}
 			stopWrite := time.AfterFunc(s.terminalPolicy.writeTimeout, func() { cancel(); _ = stream.Close() })
@@ -274,6 +280,14 @@ func (a *terminalActivity) watch(ctx context.Context, timeout time.Duration, can
 	}
 }
 
+func (s *Server) streamIdentity(ctx context.Context, v *session, project string) (Identity, error) {
+	token, err := s.sessionToken(ctx, v)
+	if err != nil {
+		return Identity{}, err
+	}
+	return s.identity(ctx, token, project)
+}
+
 func (s *Server) watchTerminalIdentity(ctx context.Context, v *session, bound Identity, cancel context.CancelFunc) {
 	ticker := time.NewTicker(s.terminalPolicy.checkInterval)
 	defer ticker.Stop()
@@ -283,13 +297,13 @@ func (s *Server) watchTerminalIdentity(ctx context.Context, v *session, bound Id
 			return
 		case <-ticker.C:
 			checkCtx, stop := context.WithTimeout(ctx, s.terminalPolicy.checkTimeout)
-			identity, err := s.identity(checkCtx, v.token, bound.Project)
+			identity, err := s.streamIdentity(checkCtx, v, bound.Project)
 			stop()
 			if identity.Subject != "" && identity.Subject != bound.Subject {
 				s.remove(v.id)
 				return
 			}
-			if err != nil || identity != bound || !s.now().Before(v.expires) {
+			if err != nil || identity != bound || !s.now().Before(s.expiry(v)) {
 				cancel()
 				return
 			}
@@ -381,7 +395,11 @@ func (t *ownedTerminal) Close() error {
 	return nil
 }
 
-func (s *Server) openTerminal(ctx context.Context, token string, identity Identity, id string, request protocol.TerminalRequest) (terminalStream, time.Time, error) {
+func (s *Server) openTerminal(ctx context.Context, current streamToken, identity Identity, id string, request protocol.TerminalRequest) (terminalStream, time.Time, error) {
+	token, err := current(ctx)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
 	peer := transport.NewClient("")
 	success := false
 	defer func() {
@@ -429,7 +447,11 @@ func (s *Server) openTerminal(ctx context.Context, token string, identity Identi
 	go func() {
 		defer close(owned.done)
 		_ = transport.MaintainTerminalAuthorization(renewCtx, stream, connection.Grant, func(checkCtx context.Context) (protocol.SignedGrant, error) {
-			return s.renewTerminalGrant(checkCtx, token, grant)
+			latest, err := current(checkCtx)
+			if err != nil {
+				return protocol.SignedGrant{}, err
+			}
+			return s.renewTerminalGrant(checkCtx, latest, grant)
 		})
 	}()
 	success = true

@@ -5,14 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
 var (
-	errProjectDenied  = fmt.Errorf("%w: project unavailable", errDenied)
-	errBindingChanged = errors.New("session binding changed")
+	errControlUnauthorized = fmt.Errorf("%w: control rejected bearer", errDenied)
+	errProjectDenied       = fmt.Errorf("%w: project unavailable", errDenied)
+	errBindingChanged      = errors.New("session binding changed")
 )
 
 type sessionView struct {
@@ -29,12 +31,91 @@ func (v *session) payload(view sessionView) map[string]any {
 }
 
 func (s *Server) sessionPayload(v *session, view sessionView) map[string]any {
+	s.mu.Lock()
 	payload := v.payload(view)
+	s.mu.Unlock()
 	payload["preview_enabled"] = s.cfg.PreviewBaseDomain != ""
 	if s.cfg.PreviewBaseDomain != "" {
 		payload["preview_base_domain"] = s.cfg.PreviewBaseDomain
 	}
 	return payload
+}
+
+// Account for a same-browser replacement before applying either limit.
+// On restore (incoming == nil), enforce the same bound on older snapshots.
+// Caller holds Server.mu or is still initializing the gateway.
+func (s *Server) sessionVictims(incoming *session, previous string) []*session {
+	now := s.now()
+	var victims []*session
+	groups := make(map[string][]*session)
+	limit := maxSessionsPerSubject
+	if incoming != nil {
+		limit--
+	}
+	for _, v := range s.sessions {
+		if !now.Before(v.expires) {
+			victims = append(victims, v)
+			continue
+		}
+		sub := v.identity.Subject
+		if incoming != nil {
+			if sub != incoming.identity.Subject {
+				continue
+			}
+			if equal(previous, v.id) {
+				victims = append(victims, v)
+				continue
+			}
+		}
+		groups[sub] = append(groups[sub], v)
+	}
+	for _, group := range groups {
+		if len(group) <= limit {
+			continue
+		}
+		slices.SortFunc(group, func(a, b *session) int {
+			if order := a.lastActive.Compare(b.lastActive); order != 0 {
+				return order
+			}
+			if order := a.created.Compare(b.created); order != 0 {
+				return order
+			}
+			return strings.Compare(a.id, b.id)
+		})
+		victims = append(victims, group[:len(group)-limit]...)
+	}
+	return victims
+}
+
+// Commit admission and eviction together. A failed write must not strand a
+// valid browser or cancel any of its capabilities.
+func (s *Server) admitSession(v *session, previous string) string {
+	s.mu.Lock()
+	victims := s.sessionVictims(v, previous)
+	if s.closing || !s.now().Before(v.idExpires) || len(s.sessions)-len(victims) >= maxSessions {
+		s.mu.Unlock()
+		return "capacity"
+	}
+	for _, old := range victims {
+		delete(s.sessions, old.id)
+	}
+	s.sessions[v.id] = v
+	if s.saveSessions() != nil {
+		delete(s.sessions, v.id)
+		for _, old := range victims {
+			s.sessions[old.id] = old
+		}
+		s.mu.Unlock()
+		return "storage"
+	}
+	for _, old := range victims {
+		old.cancelBridge()
+	}
+	s.mu.Unlock()
+	for _, old := range victims {
+		s.retireSession(old)
+	}
+	return ""
 }
 
 // The browser may assert its expected workspace, never select it by header.
@@ -85,6 +166,10 @@ func (s *Server) bindSession(v *session, previous *Identity, next sessionView) e
 		return errDenied
 	}
 	v.identity, v.workspaces, v.canCreateTeam = next.Identity, next.Workspaces, next.CanCreateTeam
+	var saveErr error
+	if current != next.Identity {
+		saveErr = s.commitBinding()
+	}
 	if current != next.Identity || v.bridgeCtx == nil {
 		v.cancelBridge()
 		v.bridgeCtx, v.bridgeCancel = context.WithCancel(context.Background())
@@ -127,14 +212,26 @@ func (s *Server) bindSession(v *session, previous *Identity, next sessionView) e
 	for _, pool := range previewPools {
 		pool.close()
 	}
-	return nil
+	return saveErr
+}
+
+func (s *Server) lookupSessionIdentity(ctx context.Context, v *session, token, project string) (sessionView, error) {
+	view, err := s.lookupIdentity(ctx, token, project)
+	if errors.Is(err, errControlUnauthorized) && s.staleBearer(v, token) {
+		return sessionView{}, errRefreshUnavailable
+	}
+	return view, err
 }
 
 func (s *Server) refreshSession(ctx context.Context, v *session) (sessionView, bool, error) {
+	token, err := s.sessionToken(ctx, v)
+	if err != nil {
+		return sessionView{}, false, err
+	}
 	s.mu.Lock()
 	previous := v.identity
 	s.mu.Unlock()
-	view, err := s.lookupIdentity(ctx, v.token, previous.Project)
+	view, err := s.lookupSessionIdentity(ctx, v, token, previous.Project)
 	if view.Subject != "" && view.Subject != previous.Subject {
 		return view, false, errDenied
 	}
@@ -142,7 +239,7 @@ func (s *Server) refreshSession(ctx context.Context, v *session) (sessionView, b
 	if fallback {
 		// No longer a member of this project. Re-resolve an authorized default,
 		// but never execute the original project operation against the fallback.
-		view, err = s.lookupIdentity(ctx, v.token, "")
+		view, err = s.lookupSessionIdentity(ctx, v, token, "")
 	}
 	if err != nil {
 		return view, false, err
@@ -164,7 +261,7 @@ func (s *Server) sessionError(w http.ResponseWriter, v *session, err error) {
 }
 
 func (s *Server) switchWorkspace(w http.ResponseWriter, r *http.Request, v *session, previous Identity, project string) (sessionView, bool) {
-	next, err := s.lookupIdentity(r.Context(), v.token, project)
+	next, err := s.lookupSessionIdentity(r.Context(), v, s.token(v), project)
 	if next.Subject != "" && next.Subject != previous.Subject {
 		err = errDenied
 	}

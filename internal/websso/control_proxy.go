@@ -36,7 +36,7 @@ func (s *Server) privateOnboarding(w http.ResponseWriter, r *http.Request, v *se
 		fail(w, 404, "enrollment endpoint not found")
 		return true
 	}
-	s.proxyControlJSON(w, r, "/v1/enrollment-sessions"+path, v.token, identity.Project)
+	s.proxyControlJSON(w, r, "/v1/enrollment-sessions"+path, s.token(v), identity.Project)
 	return true
 }
 

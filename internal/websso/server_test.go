@@ -31,10 +31,13 @@ type fixture struct {
 	mu                  sync.Mutex
 	claims              map[string]any
 	nonce, challenge    string
+	issueRefresh        bool
+	refreshHandler      http.HandlerFunc
 	tokens              map[string]string
 	revoked             map[string]bool
 	closed              []string
 	forwarded           http.Header
+	observeBridge       func(*http.Request)
 	controlStatus       int
 	controlCalls        int
 	controlRole         string
@@ -62,6 +65,17 @@ func setup(t *testing.T, avatarOrigins ...string) *fixture {
 			respond(w, 200, jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &key.PublicKey, KeyID: "test", Algorithm: "RS256", Use: "sig"}}})
 		case "/token":
 			_ = r.ParseForm()
+			if r.Form.Get("grant_type") == "refresh_token" {
+				f.mu.Lock()
+				handler := f.refreshHandler
+				f.mu.Unlock()
+				if handler == nil {
+					w.WriteHeader(400)
+					return
+				}
+				handler(w, r)
+				return
+			}
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			sum := sha256.Sum256([]byte(r.Form.Get("code_verifier")))
@@ -77,7 +91,11 @@ func setup(t *testing.T, avatarOrigins ...string) *fixture {
 			signed, _ := f.signer.Sign(b)
 			token, _ := signed.CompactSerialize()
 			f.tokens[token] = r.Form.Get("code")
-			respond(w, 200, map[string]any{"access_token": "unused", "token_type": "Bearer", "id_token": token})
+			result := map[string]any{"access_token": "unused", "token_type": "Bearer", "id_token": token}
+			if f.issueRefresh {
+				result["refresh_token"] = "fixture-initial-" + r.Form.Get("code")
+			}
+			respond(w, 200, result)
 		default:
 			http.NotFound(w, r)
 		}
@@ -126,6 +144,9 @@ func setup(t *testing.T, avatarOrigins ...string) *fixture {
 			return
 		}
 		f.forwarded = r.Header.Clone()
+		if f.observeBridge != nil {
+			f.observeBridge(r)
+		}
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
 		respond(w, 200, map[string]bool{"ok": true})
 	}))

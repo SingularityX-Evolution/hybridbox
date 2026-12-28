@@ -31,12 +31,14 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
+	"golang.org/x/sync/singleflight"
 )
 
 const transactionCookie = "__Host-sbx-transaction"
 const sessionCookie = "__Host-sbx-session"
 const maxTransactions = 256
 const maxSessions = 256
+const maxSessionsPerSubject = 16
 
 type Config struct {
 	PublicDERPHost          string `json:"public_derp_host,omitempty"`
@@ -55,6 +57,10 @@ type Config struct {
 	ControlURL              string `json:"control_url"`
 	ControlCAFile           string `json:"control_ca_file"`
 	SessionTTLSeconds       int    `json:"session_ttl_seconds"`
+	SessionIdleTTLSeconds   int    `json:"session_idle_ttl_seconds,omitempty"`
+	SessionStorePath        string `json:"session_store_path,omitempty"`
+	SessionStoreKeyFile     string `json:"session_store_key_file,omitempty"`
+	DisableOfflineAccess    bool   `json:"disable_offline_access,omitempty"`
 
 	// AllowedAvatarOrigins adds HTTPS origins to the console's same-origin avatar policy.
 	AllowedAvatarOrigins []string `json:"allowed_avatar_origins,omitempty"`
@@ -81,14 +87,17 @@ type transaction struct {
 	expires                        time.Time
 }
 type session struct {
-	active          sync.RWMutex
-	id, csrf, token string
-	// Project binding and workspace metadata are protected by Server.mu.
-	identity      Identity
-	workspaces    []protocol.Workspace
-	canCreateTeam bool
-	profile       displayProfile
-	expires       time.Time
+	active   sync.RWMutex
+	id, csrf string
+	refresh  singleflight.Group
+	// Credentials, deadlines and workspace bindings are protected by Server.mu.
+	token, refreshToken, pendingID, bridgeID                    string
+	created, lastActive, absoluteExpires, idExpires, retryAfter time.Time
+	identity                                                    Identity
+	workspaces                                                  []protocol.Workspace
+	canCreateTeam                                               bool
+	profile                                                     displayProfile
+	expires                                                     time.Time
 	// One cancellation scope for all proxied requests on this binding.
 	bridgeCtx    context.Context
 	bridgeCancel context.CancelFunc
@@ -112,6 +121,10 @@ type Server struct {
 	cfg                                     Config
 	origin, upstream                        *url.URL
 	oauth                                   oauth2.Config
+	refreshOAuth                            oauth2.Config
+	store                                   *sessionStore
+	closing                                 bool
+	refreshes, retiring                     sync.WaitGroup
 	verifier                                *oidc.IDTokenVerifier
 	oidcClient, controlClient, bridgeClient *http.Client
 	proxy                                   *httputil.ReverseProxy
@@ -239,8 +252,11 @@ func newServer(ctx context.Context, c Config, oidcClient *http.Client) (*Server,
 	if c.SessionTTLSeconds == 0 {
 		c.SessionTTLSeconds = 3600
 	}
-	if c.SessionTTLSeconds < 60 || c.SessionTTLSeconds > 3600 {
-		return nil, errors.New("session TTL must be 60..3600 seconds")
+	if c.SessionTTLSeconds < 60 || c.SessionTTLSeconds > 30*86400 {
+		return nil, errors.New("session TTL must be 60..2592000 seconds")
+	}
+	if idle := c.SessionIdleTTLSeconds; idle != 0 && (idle < 60 || idle > c.SessionTTLSeconds) {
+		return nil, errors.New("session idle TTL must be 60 seconds through the session TTL")
 	}
 	pem, e := os.ReadFile(c.ControlCAFile)
 	if e != nil {
@@ -281,8 +297,27 @@ func newServer(ctx context.Context, c Config, oidcClient *http.Client) (*Server,
 			return nil, errors.New("OIDC endpoints must use HTTPS")
 		}
 	}
-	s.verifier = provider.Verifier(&oidc.Config{ClientID: c.ClientID})
+	s.verifier = provider.Verifier(&oidc.Config{ClientID: c.ClientID, Now: func() time.Time { return s.now() }})
 	s.oauth = oauth2.Config{ClientID: c.ClientID, ClientSecret: c.ClientSecret, Endpoint: provider.Endpoint(), RedirectURL: c.PublicOrigin + "/auth/callback", Scopes: []string{oidc.ScopeOpenID, "profile", "email"}}
+	if !c.DisableOfflineAccess {
+		s.oauth.Scopes = append(s.oauth.Scopes, "offline_access")
+	}
+	// Never auto-probe a second authentication method with a one-use grant,
+	// including the first request after a restart (empty OAuth style cache).
+	var metadata struct {
+		Methods []string `json:"token_endpoint_auth_methods_supported"`
+	}
+	if e = provider.Claims(&metadata); e != nil {
+		return nil, errors.New("invalid OIDC metadata")
+	}
+	s.refreshOAuth = oauth2.Config{ClientID: c.ClientID, ClientSecret: c.ClientSecret, Endpoint: provider.Endpoint()}
+	s.refreshOAuth.Endpoint.AuthStyle = oauth2.AuthStyleInHeader
+	if slices.Contains(metadata.Methods, "client_secret_post") && !slices.Contains(metadata.Methods, "client_secret_basic") {
+		s.refreshOAuth.Endpoint.AuthStyle = oauth2.AuthStyleInParams
+	}
+	if e = s.loadSessions(); e != nil {
+		return nil, e
+	}
 	s.proxy = &httputil.ReverseProxy{Rewrite: func(p *httputil.ProxyRequest) {
 		p.SetURL(s.upstream)
 		p.Out.Host = s.upstream.Host
@@ -297,13 +332,20 @@ func newServer(ctx context.Context, c Config, oidcClient *http.Client) (*Server,
 		p.Out.Header.Set("X-Sbx-Bridge-Key", s.cfg.BridgeKey)
 		if binding, ok := p.In.Context().Value(sessionContextKey{}).(bridgeBinding); ok {
 			v := binding.session
-			p.Out.Header.Set("Authorization", "Bearer "+v.token)
+			p.Out.Header.Set("Authorization", "Bearer "+binding.token)
 			p.Out.Header.Set("X-HBX-Project", binding.project)
-			p.Out.Header.Set("X-Sbx-Session", v.id)
+			p.Out.Header.Set("X-Sbx-Session", binding.bridgeID)
 			p.Out.Header.Set("X-CSRF-Token", v.csrf)
 			p.Out.Header.Set("X-Sbx-CSRF", v.csrf)
 		}
 	}, ModifyResponse: func(r *http.Response) error {
+		if r.StatusCode == http.StatusUnauthorized && r.Request != nil {
+			binding, ok := r.Request.Context().Value(sessionContextKey{}).(bridgeBinding)
+			if ok && s.staleBearer(binding.session, binding.token) {
+				// An expired bridge generation cannot invalidate the browser.
+				return errRefreshUnavailable
+			}
+		}
 		// Safari does not consistently expand HTTPS 'self' to its WSS origin.
 		if policy := r.Header.Get("Content-Security-Policy"); policy != "" {
 			policy = strings.Replace(policy, "connect-src 'self';", "connect-src 'self' wss://"+s.origin.Host+";", 1)
@@ -323,15 +365,21 @@ func newServer(ctx context.Context, c Config, oidcClient *http.Client) (*Server,
 			return errors.New("unexpected bridge redirect")
 		}
 		return nil
-	}, ErrorHandler: func(w http.ResponseWriter, r *http.Request, e error) { fail(w, 502, "bridge unavailable") }, Transport: &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext, ResponseHeaderTimeout: 90 * time.Second}}
+	}, ErrorHandler: func(w http.ResponseWriter, r *http.Request, e error) {
+		if errors.Is(e, errRefreshUnavailable) {
+			fail(w, 503, "identity verification unavailable")
+			return
+		}
+		fail(w, 502, "bridge unavailable")
+	}, Transport: &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext, ResponseHeaderTimeout: 90 * time.Second}}
 	go s.janitor()
 	return s, nil
 }
 
 type sessionContextKey struct{}
 type bridgeBinding struct {
-	session *session
-	project string
+	session                  *session
+	project, token, bridgeID string
 }
 
 func (s *Server) ListenAddress() string { return s.cfg.Listen }
@@ -340,6 +388,13 @@ func (s *Server) Close() {
 	s.closeOnce.Do(func() {
 		close(s.stop)
 		s.mu.Lock()
+		s.closing = true
+		s.mu.Unlock()
+		// Finish any single-use grant before detaching the persisted sessions.
+		s.refreshes.Wait()
+		s.mu.Lock()
+		// Checkpoint LRU timestamps without rewriting the snapshot on every poll.
+		_ = s.saveSessions()
 		old := s.sessions
 		for _, v := range old {
 			v.cancelBridge()
@@ -358,8 +413,12 @@ func (s *Server) Close() {
 		<-s.done
 		for _, v := range old {
 			v.active.Lock()
-			s.closeBackend(v.id)
+			s.closeBackend(v.bridgeID)
 			v.active.Unlock()
+		}
+		s.retiring.Wait()
+		if s.store != nil {
+			s.store.close()
 		}
 	})
 }
@@ -591,6 +650,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/auth/logout" {
 		v := s.getSession(r)
 		if v == nil {
+			if r.Method == http.MethodPost && r.URL.Path == "/auth/logout" && r.Header.Get("Origin") == s.cfg.PublicOrigin {
+				cookie(w, sessionCookie, "", -1)
+			}
 			fail(w, 401, "SSO login required")
 			return
 		}
@@ -605,8 +667,12 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 				fail(w, 405, "POST required")
 				return
 			}
-			s.remove(v.id)
+			err := s.remove(v.id)
 			cookie(w, sessionCookie, "", -1)
+			if err != nil {
+				fail(w, 503, "session storage unavailable")
+				return
+			}
 			respond(w, 200, map[string]bool{"ok": true})
 			return
 		}
@@ -617,6 +683,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			s.sessionError(w, v, err)
 			return
 		}
+		s.slideSession(w, v)
 		identity := view.Identity
 		if !checkProjectHeader(w, r, identity.Project) {
 			return
@@ -640,10 +707,17 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		defer v.active.RUnlock()
 		s.mu.Lock()
 		current := s.sessions[v.id] == v && v.identity == identity
+		// The control lookup may have consumed the remaining safety margin.
+		nearExpiry := v.refreshToken != "" && v.idExpires.Sub(s.now()) <= idTokenMargin
 		bridgeCtx := v.bridgeCtx
+		binding := bridgeBinding{v, identity.Project, v.token, v.bridgeID}
 		s.mu.Unlock()
 		if !current {
 			fail(w, 403, "session binding changed")
+			return
+		}
+		if nearExpiry {
+			fail(w, 503, "identity verification unavailable")
 			return
 		}
 		if s.privateOnboarding(w, r, v, identity) {
@@ -664,7 +738,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		stop := context.AfterFunc(r.Context(), cancel)
 		defer stop()
-		s.proxy.ServeHTTP(w, r.WithContext(context.WithValue(ctx, sessionContextKey{}, bridgeBinding{v, identity.Project})))
+		s.proxy.ServeHTTP(w, r.WithContext(context.WithValue(ctx, sessionContextKey{}, binding)))
 		return
 	}
 	if r.Method != "GET" && r.Method != "HEAD" {
@@ -733,6 +807,7 @@ func (s *Server) pageSession(w http.ResponseWriter, r *http.Request) (bool, stri
 		cookie(w, sessionCookie, "", -1)
 		return false, "denied"
 	}
+	s.slideSession(w, v)
 	return true, ""
 }
 
@@ -876,7 +951,7 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		redirectLogin(w, r, tx.next, "failed")
 		return
 	}
-	if len(raw) > 16384 {
+	if len(raw) > maxTokenBytes {
 		s.logCallback("id_token", "oversized")
 		redirectLogin(w, r, tx.next, "failed")
 		return
@@ -904,13 +979,17 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 	}
 	// An unscoped identity lookup may provision a personal organization.
 	// Complete an invitation first, only with the user's explicit consent.
-	if s.promptInvite(w, tx.next, raw, id) {
+	refresh := token.RefreshToken
+	if s.cfg.DisableOfflineAccess || len(refresh) > maxTokenBytes {
+		refresh = ""
+	}
+	if s.promptInvite(w, tx.next, raw, refresh, id) {
 		return
 	}
-	s.finishLogin(w, r, tx.next, raw, id, "")
+	s.finishLogin(w, r, tx.next, raw, refresh, id, "")
 }
 
-func (s *Server) finishLogin(w http.ResponseWriter, r *http.Request, next, raw string, id *oidc.IDToken, project string) {
+func (s *Server) finishLogin(w http.ResponseWriter, r *http.Request, next, raw, refresh string, id *oidc.IDToken, project string) {
 	identity, e := s.lookupIdentity(r.Context(), raw, project)
 	if e != nil && !errors.Is(e, errDenied) {
 		s.logCallback("identity", callbackErrorClass(e, "unavailable"))
@@ -926,25 +1005,31 @@ func (s *Server) finishLogin(w http.ResponseWriter, r *http.Request, next, raw s
 		redirectLogin(w, r, next, "denied")
 		return
 	}
-	expires := s.now().Add(time.Duration(s.cfg.SessionTTLSeconds) * time.Second)
-	if id.Expiry.Before(expires) {
-		expires = id.Expiry
+	now := s.now()
+	absolute := now.Add(time.Duration(s.cfg.SessionTTLSeconds) * time.Second)
+	if refresh == "" && id.Expiry.Before(absolute) {
+		absolute = id.Expiry
 	}
-	v := &session{id: random(), csrf: random(), token: raw, identity: identity.Identity, workspaces: identity.Workspaces, canCreateTeam: identity.CanCreateTeam, profile: s.verifiedProfile(id), expires: expires}
-	s.mu.Lock()
-	if len(s.sessions) >= maxSessions {
-		s.mu.Unlock()
-		s.logCallback("session", "capacity")
+	v := &session{
+		id: random(), csrf: random(), token: raw, refreshToken: refresh, idExpires: id.Expiry,
+		identity: identity.Identity, workspaces: identity.Workspaces, canCreateTeam: identity.CanCreateTeam,
+		profile: s.verifiedProfile(id), created: now, lastActive: now, absoluteExpires: absolute,
+		expires: s.deadline(now, absolute),
+	}
+	v.bridgeID = v.id
+	if refresh != "" || s.store != nil {
+		v.bridgeID = random()
+	}
+	var previous string
+	if old, err := r.Cookie(sessionCookie); err == nil {
+		previous = old.Value
+	}
+	if failure := s.admitSession(v, previous); failure != "" {
+		s.logCallback("session", failure)
 		redirectLogin(w, r, next, "unavailable")
 		return
 	}
-	s.sessions[v.id] = v
-	s.mu.Unlock()
-	// Rotate an existing browser session after a successful login.
-	if old, e := r.Cookie(sessionCookie); e == nil {
-		s.remove(old.Value)
-	}
-	cookie(w, sessionCookie, v.id, max(1, int(expires.Sub(s.now()).Seconds())))
+	s.sessionCookie(w, v.id, s.expiry(v))
 	s.logCallback("complete", "success")
 	http.Redirect(w, r, next, http.StatusSeeOther)
 }
@@ -1025,7 +1110,7 @@ func (s *Server) lookupIdentity(ctx context.Context, token, project string) (ses
 	defer res.Body.Close()
 	switch res.StatusCode {
 	case 401:
-		return view, errDenied
+		return view, errControlUnauthorized
 	case 403:
 		return view, errProjectDenied
 	case 200:
@@ -1061,30 +1146,40 @@ func (s *Server) getSession(r *http.Request) *session {
 	}
 	s.mu.Lock()
 	v := s.sessions[c.Value]
+	expired := v != nil && !s.now().Before(v.expires)
 	s.mu.Unlock()
-	if v != nil && !s.now().Before(v.expires) {
+	if expired {
 		s.remove(v.id)
 		return nil
 	}
 	return v
 }
-func (s *Server) remove(id string) {
+func (s *Server) remove(id string) error {
+	var err error
 	s.mu.Lock()
 	v, ok := s.sessions[id]
 	delete(s.sessions, id)
 	if ok {
 		v.cancelBridge()
+		err = s.commitBinding()
 	}
 	s.mu.Unlock()
 	if ok {
-		s.cancelTerminals(v)
-		s.cancelFiles(v)
-		s.cancelPreviews(v)
-		v.active.Lock()
-		defer v.active.Unlock()
-		s.closeBackend(id)
+		s.retireSession(v)
 	}
+	return err
 }
+
+// The caller has detached v and cancelled its bridge under Server.mu.
+func (s *Server) retireSession(v *session) {
+	s.cancelTerminals(v)
+	s.cancelFiles(v)
+	s.cancelPreviews(v)
+	v.active.Lock()
+	defer v.active.Unlock()
+	s.closeBackend(v.bridgeID)
+}
+
 func (s *Server) closeBackend(id string) {
 	req, e := http.NewRequest("POST", s.cfg.Upstream+"/internal/session/close", nil)
 	if e != nil {

@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- The [Web SSO gateway](docs/web-console.md#sso-长会话) supports optional encrypted restart recovery, bounded idle and absolute lifetimes, and per-session OIDC refresh. The default browser lifetime remains one hour.
+
 ## [0.3.0] - 2026-12-27
 
 ### Runtime & Startup Performance

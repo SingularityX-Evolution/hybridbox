@@ -87,6 +87,67 @@ class SSOTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'public_site_url'):
                 console_sso.SSOConsole(self.path, self.path / 'sso.json')
 
+    def test_long_session_config_and_fresh_bridge_generation(self):
+        directory = self.path.resolve() / 'runtime'
+        cfg = dict(self.app.config, session_runtime_dir=str(directory), session_ttl_seconds=604800)
+        save(self.path / 'sso.json', cfg)
+
+        def start():
+            with patch('console_sso.ssl.create_default_context', return_value=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)):
+                app = console_sso.SSOConsole(self.path, self.path / 'sso.json')
+            self.addCleanup(app.shutdown)
+            app.verify = Mock(return_value=self.users['alice'])
+            return app
+
+        app = start()
+        self.assertEqual(app.ttl, 604800)
+        self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+        headers = self.headers()
+        first = app.authenticate(headers)
+        self.assertLess(first.expires, time.time() + 601)
+        self.assertEqual(first.config_path.parent.parent, directory)
+        app.close_request(headers)
+        self.assertFalse(first.config_path.exists())
+        new = dict(headers, Authorization='Bearer ' + token('alice', time.time() + 3600))
+        with self.assertRaises(console.APIError):
+            app.authenticate(new)
+        new['X-Sbx-Session'] = 'b' * 43
+        second = app.authenticate(new)
+        self.assertGreater(second.expires, first.expires)
+        self.assertEqual(second.csrf, first.csrf)
+        app.shutdown()
+        self.assertFalse(second.config_path.exists())
+        restarted = start()
+        self.assertEqual(restarted.authenticate(new).user, first.user)
+        for ttl in (59, 2592001, True):
+            save(self.path / 'sso.json', dict(cfg, session_ttl_seconds=ttl))
+            with self.assertRaisesRegex(ValueError, 'lifetime'):
+                start()
+        link = self.path.resolve() / 'link'
+        link.symlink_to(directory)
+        save(self.path / 'sso.json', dict(cfg, session_runtime_dir=str(link)))
+        with self.assertRaisesRegex(ValueError, 'runtime directory'):
+            start()
+
+    def test_bridge_capacity_allows_full_generation_overlap(self):
+        headers = self.headers()
+        limit = console_sso.MAX_BRIDGE_SESSIONS
+        self.assertGreaterEqual(limit, 2 * 256)
+        # Keep the previous generation alive while all 256 browser sessions rotate.
+        with patch.object(console_sso, 'UserConsole') as console_class:
+            console_class.return_value.expires = time.time() + 600
+            for index in range(limit):
+                headers['X-Sbx-Session'] = f'{index:043d}'
+                self.app.authenticate(headers)
+            self.assertEqual(len(self.app.sessions), limit)
+            headers['X-Sbx-Session'] = f'{limit:043d}'
+            with self.assertRaises(console_sso.APIError) as raised:
+                self.app.authenticate(headers)
+            self.assertEqual((raised.exception.status, raised.exception.code), (503, 'session_limit'))
+            self.app.close(f'{0:043d}')
+            self.app.authenticate(headers)
+            self.assertEqual(len(self.app.sessions), limit)
+
     def test_two_users_get_distinct_cli_configs_and_no_demo_fallback(self):
         for name in self.tokens:
             status, value = self.request(user=name)

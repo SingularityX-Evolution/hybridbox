@@ -112,7 +112,7 @@ func (s *Server) workspaceAPI(w http.ResponseWriter, r *http.Request, v *session
 	case path == "/api/workspaces/metering" && r.Method == "GET":
 		target = "/v1/metering/summary"
 	case path == "/api/workspaces/quotas" && r.Method == "GET":
-		s.workspaceQuotas(w, r, v.token, project)
+		s.workspaceQuotas(w, r, s.token(v), project)
 		return true
 	default:
 		fail(w, 404, "workspace endpoint not found")
@@ -131,7 +131,7 @@ func (s *Server) workspaceAPI(w http.ResponseWriter, r *http.Request, v *session
 			return true
 		}
 	}
-	status, data := s.controlJSON(r, target, v.token, project, body)
+	status, data := s.controlJSON(r, target, s.token(v), project, body)
 	if status != expected || data == nil {
 		workspaceError(w, status, data)
 		return true
