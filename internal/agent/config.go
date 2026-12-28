@@ -37,6 +37,9 @@ type Config struct {
 	EgressPolicy                                                         *EgressPolicy
 	Limits                                                               *protocol.NodeLimits
 	PublishedEnvironments                                                []protocol.Environment
+
+	// Legacy runtime overrides must never set Limits, which enables managed leases.
+	MaxVMs, MaxDiskGiB int
 }
 
 func LoadConfig(path string) (Config, error) {

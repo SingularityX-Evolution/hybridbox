@@ -175,6 +175,14 @@ func (a *app) node(ctx context.Context, args []string) error {
 	return a.print(map[string]string{"node_id": cfg.NodeID, "config": filepath.Join(dir, "node.json"), "project": cfg.Project})
 }
 func (a *app) agent(ctx context.Context, args []string) error {
+	cfg, err := a.agentConfig(args)
+	if err != nil {
+		return err
+	}
+	return agent.Run(ctx, cfg)
+}
+
+func (a *app) agentConfig(args []string) (agent.Config, error) {
 	fs := a.flags("agent")
 	warmConfig := fs.String("warm-pool-config", "", "node warm pool bucket array JSON file")
 	cowMode := fs.String("cow-mode", "", "auto, overlay-ro, reflink or copy")
@@ -190,25 +198,39 @@ func (a *app) agent(ctx context.Context, args []string) error {
 	hostStorage := fs.String("host-storage", "", "private node-owned read-only host dataset policy JSON")
 	egressPolicy := fs.String("egress-policy", "", "private controlled HTTP/HTTPS egress policy JSON")
 	vsock := fs.String("vsock-endpoints", "", "private Mac host endpoint key to Unix socket map")
+	maxVMs := fs.Int("max-vms", 0, "concurrent VMs (0 uses platform default, Mac 2, maximum 1024). Positive values conflict with --unlimited-vms and --limits-file")
+	maxDisk := fs.Int("max-disk-gib", 0, "total node disk budget in GiB (0 uses platform default, Mac 20, maximum 1048576). Positive values conflict with --limits-file")
 	vmCPU := fs.Int("max-vcpu-per-vm", 0, "per-VM vCPU cap; zero uses node default")
 	vmMem := fs.Int("max-memory-mib-per-vm", 0, "per-VM memory cap; zero uses node default")
 	vmDisk := fs.Int("max-disk-gib-per-vm", 0, "per-VM disk cap; zero uses node default")
 	hostHelper := fs.String("host-helper", "", "privileged Firecracker host helper binary")
 	lima := fs.String("lima", "", "Lima 2.2.1 executable")
-	unlimitedVMs := fs.Bool("unlimited-vms", false, "remove the Mac node instance-count cap; retains per-VM resource and isolation checks")
+	unlimitedVMs := fs.Bool("unlimited-vms", false, "raise the unmanaged Mac VM cap to 1024, retaining disk, per-VM and isolation checks")
 	relay := fs.String("relay-json", "", "DERP region JSON file")
 	derpMap := fs.String("derp-map", "", "explicit DERP map URL")
 	lab := fs.Bool("allow-trusted-lab", false, "allow explicitly unisolated lab sandboxes")
 	poll := fs.Duration("poll", 10*time.Second, "control synchronization interval")
 	if e := parse(fs, args); e != nil {
-		return e
+		return agent.Config{}, e
 	}
 	if *cowMode != "" && !protocol.ValidCoWMode(protocol.CoWMode(*cowMode)) {
-		return errors.New("invalid --cow-mode")
+		return agent.Config{}, errors.New("invalid --cow-mode")
+	}
+	switch {
+	case *maxVMs < 0 || *maxVMs > 1024:
+		return agent.Config{}, usageError("--max-vms must be between 0 and 1024")
+	case *maxDisk < 0 || *maxDisk > 1024*1024:
+		return agent.Config{}, usageError("--max-disk-gib must be between 0 and 1048576")
+	case *maxVMs > 0 && *unlimitedVMs:
+		return agent.Config{}, usageError("--max-vms cannot be combined with --unlimited-vms")
+	case *limitsFile != "" && (*maxVMs > 0 || *maxDisk > 0):
+		return agent.Config{}, usageError("positive --max-vms or --max-disk-gib cannot be combined with --limits-file")
+	case *maxDisk > 0 && *vmDisk > *maxDisk:
+		return agent.Config{}, usageError("--max-disk-gib-per-vm cannot exceed --max-disk-gib")
 	}
 	cfg, e := agent.LoadConfig(*path)
 	if e != nil {
-		return e
+		return agent.Config{}, e
 	}
 	cfg.WarmPoolConfig, cfg.CoWMode = *warmConfig, protocol.CoWMode(*cowMode)
 	cfg.HelperPath = *helper
@@ -227,6 +249,7 @@ func (a *app) agent(ctx context.Context, args []string) error {
 	cfg.VMLimits = protocol.VMLimits{MaxVCPUPerVM: *vmCPU, MaxMemoryMiBPerVM: *vmMem, MaxDiskGiBPerVM: *vmDisk}
 	cfg.HostHelperPath = *hostHelper
 	cfg.LimaBinary = *lima
+	cfg.MaxVMs, cfg.MaxDiskGiB = *maxVMs, *maxDisk
 	cfg.UnlimitedVMs = *unlimitedVMs
 	cfg.DERPMapURL = *derpMap
 	cfg.PollInterval = *poll
@@ -234,9 +257,9 @@ func (a *app) agent(ctx context.Context, args []string) error {
 	if *relay != "" {
 		var region tailcfg.DERPRegion
 		if e = readJSON(*relay, &region); e != nil {
-			return e
+			return agent.Config{}, e
 		}
 		cfg.DERPRegion = &region
 	}
-	return agent.Run(ctx, cfg)
+	return cfg, nil
 }

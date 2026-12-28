@@ -28,7 +28,8 @@ import (
 
 type Config struct {
 	StateDir, LimaBinary, HostStorageFile string
-	MaxVMs, MaxVCPU, MaxMemoryMiB         int
+	MaxVMs, MaxDiskGiB                    int
+	MaxVCPU, MaxMemoryMiB                 int
 	VMLimits                              protocol.VMLimits
 	VsockEndpointKeys                     []string
 	// UnlimitedVMs removes only the node's instance-count budget. Ownership,
@@ -69,9 +70,6 @@ type allocationReservation struct {
 func New(c Config) *Adapter {
 	if c.LimaBinary == "" {
 		c.LimaBinary = "limactl"
-	}
-	if c.MaxVMs == 0 {
-		c.MaxVMs = 2
 	}
 	r := c.Runner
 	if r == nil {
@@ -281,7 +279,9 @@ func (a *Adapter) create(ctx context.Context, s protocol.Sandbox, blank, builder
 		}
 		r.Disk, r.DiskOrigin, r.SourceLabel = old.Disk, old.diskID(), old.SourceLabel
 	}
-	if a.cfg.NodeLimits == nil && !a.cfg.UnlimitedVMs && count >= a.cfg.MaxVMs {
+	// The legacy default also caps stopped records. Explicit concurrency
+	// limits use the locked running + reserved count in admitLocked below.
+	if a.cfg.NodeLimits == nil && !a.cfg.UnlimitedVMs && a.cfg.MaxVMs == 0 && count >= a.limits().MaxVMs {
 		return protocol.RuntimeState{}, errors.New("VM budget reached")
 	}
 	if e := a.admitLocked(ctx, s, r.allocationBytes(true)); e != nil {
@@ -965,7 +965,12 @@ func (a *Adapter) limits() protocol.NodeLimits {
 	}
 	limits := protocol.DefaultNodeLimits()
 	limits.MaxVCPU, limits.MaxMemoryMiB = 1024, 16*1024*1024
-	limits.MaxVMs = a.cfg.MaxVMs
+	if a.cfg.MaxVMs != 0 {
+		limits.MaxVMs = a.cfg.MaxVMs
+	}
+	if a.cfg.MaxDiskGiB != 0 {
+		limits.MaxDiskGiB = a.cfg.MaxDiskGiB
+	}
 	if a.cfg.UnlimitedVMs {
 		limits.MaxVMs = 1024
 	}

@@ -89,6 +89,20 @@ type agent struct {
 	activeResizeRecoveryOnly bool
 }
 
+func (c Config) macVZConfig() macvz.Config {
+	keys := make([]string, 0, len(c.VsockEndpoints))
+	for key := range c.VsockEndpoints {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	return macvz.Config{
+		StateDir: filepath.Join(c.RuntimeStateDir, "mac"), LimaBinary: c.LimaBinary,
+		MaxVMs: c.MaxVMs, MaxDiskGiB: c.MaxDiskGiB, UnlimitedVMs: c.UnlimitedVMs,
+		NodeLimits: c.Limits, VMLimits: c.VMLimits, VsockEndpointKeys: keys,
+		AccountingRoot: c.StateDir, HostStorageFile: c.HostStorageFile,
+	}
+}
+
 func Run(parent context.Context, c Config) (returnErr error) {
 	c, recipes, endpoints, err := normalize(c)
 	if err != nil {
@@ -130,14 +144,12 @@ func Run(parent context.Context, c Config) (returnErr error) {
 		return err
 	}
 	defer cc.Close()
-	keys := make([]string, 0, len(c.VsockEndpoints))
-	for key := range c.VsockEndpoints {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
 	a := &agent{cfg: c, control: cc, recipes: recipes, endpoints: endpoints, public: ed25519.PublicKey(pub), journal: j, journalDir: jdir, runtimes: map[string]protocol.Runtime{
-		"mac-vz":            macvz.New(macvz.Config{StateDir: filepath.Join(c.RuntimeStateDir, "mac"), LimaBinary: c.LimaBinary, UnlimitedVMs: c.UnlimitedVMs, VMLimits: c.VMLimits, VsockEndpointKeys: keys, NodeLimits: c.Limits, AccountingRoot: c.StateDir, HostStorageFile: c.HostStorageFile}),
-		"linux-firecracker": firecracker.New(firecracker.Config{StateDir: filepath.Join(c.RuntimeStateDir, "firecracker"), HelperBinary: c.HostHelperPath, NodeLimits: c.Limits, VMLimits: c.VMLimits}),
+		"mac-vz": macvz.New(c.macVZConfig()),
+		"linux-firecracker": firecracker.New(firecracker.Config{
+			StateDir: filepath.Join(c.RuntimeStateDir, "firecracker"), HelperBinary: c.HostHelperPath,
+			MaxVMs: c.MaxVMs, MaxDiskGiB: c.MaxDiskGiB, NodeLimits: c.Limits, VMLimits: c.VMLimits,
+		}),
 	}, guest: func(e protocol.GuestEndpoint) guestAPI { return guest.NewSSH(e) }, sshPool: guest.NewSSHPool(), forwards: map[string]*storage.ForwardSet{}, forwardBoot: map[string]string{}, prepared: map[string]string{}, local: map[string]observed{}, pending: map[string]protocol.OperationResult{}, observations: map[string]protocol.Observation{}, eventsWake: make(chan struct{}, 1)}
 	defer a.sshPool.Close()
 	if c.Limits != nil {

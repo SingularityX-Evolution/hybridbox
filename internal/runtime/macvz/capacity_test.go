@@ -573,3 +573,80 @@ func TestCloneGrowthChargesTemplateOnce(t *testing.T) {
 		t.Fatal("clone growth drained the pool")
 	}
 }
+
+func TestNodeCapacityOverrides(t *testing.T) {
+	managed := protocol.DefaultNodeLimits()
+	managed.MaxVMs, managed.MaxDiskGiB = 1, 12
+	for _, tc := range []struct {
+		name      string
+		cfg       Config
+		vms, disk int
+	}{
+		{"defaults", Config{}, 2, 20},
+		{"count", Config{MaxVMs: 3}, 3, 20},
+		{"disk", Config{MaxDiskGiB: 30}, 2, 30},
+		{"both", Config{MaxVMs: 6, MaxDiskGiB: 40}, 6, 40},
+		{"unlimited", Config{UnlimitedVMs: true}, 1024, 20},
+		{"unlimited with disk", Config{UnlimitedVMs: true, MaxDiskGiB: 40}, 1024, 40},
+		{"managed", Config{NodeLimits: &managed, UnlimitedVMs: true, MaxDiskGiB: 40}, 1, 12},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.cfg.Runner, tc.cfg.StateDir = &fakeRunner{}, t.TempDir()
+			tc.cfg.VMLimits.MaxDiskGiBPerVM = 4
+			a := New(tc.cfg)
+			l := a.limits()
+			if l.MaxVMs != tc.vms || l.MaxDiskGiB != tc.disk || a.vmLimits().MaxDiskGiBPerVM != 4 {
+				t.Fatal(l, a.vmLimits())
+			}
+			if runtime.GOOS == "darwin" {
+				cap := a.Probe(t.Context())
+				if cap.ResourceLimits == nil || *cap.ResourceLimits != l {
+					t.Fatalf("probe limits differ: %+v", cap)
+				}
+			}
+			s := protocol.Sandbox{Resources: protocol.Resources{VCPU: 1, MemoryMiB: 512, DiskGiB: 1}}
+			c := protocol.NodeCapacity{RunningVMs: tc.vms - 1, DiskFreeBytes: 128 * gib,
+				CommittedDiskBytes: int64(tc.disk-7) * gib, ReservedDiskBytes: gib}
+			if err := checkAdmission(l, c, s, true); err != nil {
+				t.Fatalf("at both limits: %v", err)
+			}
+			c.ReservedVMs++
+			if err := checkAdmission(l, c, s, true); err == nil || !strings.Contains(err.Error(), "VM budget") {
+				t.Fatalf("VM above limit: %v", err)
+			}
+			c.ReservedVMs--
+			c.ReservedDiskBytes++
+			if err := checkAdmission(l, c, s, true); err == nil || !strings.Contains(err.Error(), "managed disk budget") {
+				t.Fatalf("one byte above limit: %v", err)
+			}
+		})
+	}
+}
+
+func TestExplicitConcurrencyReleasesStoppedSlotButKeepsDisk(t *testing.T) {
+	a, runner, first := managedFixture(t)
+	a.cfg.NodeLimits = nil
+	a.cfg.MaxVMs, a.cfg.MaxDiskGiB = 1, 40
+	ctx := t.Context()
+	if _, err := a.Create(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	second := first
+	second.ID, second.Name, second.WorkDiskID = "sb-two", "two", "disk-two"
+	if _, err := a.Create(ctx, second); err == nil || !strings.Contains(err.Error(), "VM budget") {
+		t.Fatalf("running VM did not consume the slot: %v", err)
+	}
+	if _, err := a.Stop(ctx, first.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	a.cfg.MaxDiskGiB = 6 // Fits the new VM alone, but the first workspace remains.
+	if _, err := a.Create(ctx, second); err == nil || !strings.Contains(err.Error(), "managed disk budget") {
+		t.Fatalf("stopped VM disk not charged: %v", err)
+	}
+	a.cfg.MaxDiskGiB = 40
+	admitted := errors.New("reached host allocation")
+	runner.onMutation = func(string) error { return admitted }
+	if _, err := a.Create(ctx, second); !errors.Is(err, admitted) {
+		t.Fatalf("stopped VM still occupied slot: %v", err)
+	}
+}
