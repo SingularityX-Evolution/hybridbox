@@ -43,6 +43,8 @@ func ValidateAddress(address, peer string) error {
 }
 
 type Config struct {
+	SSHConfirmPolicy SSHConfirmPolicy
+
 	ConfirmSSH     func(context.Context, protocol.SSHConfirmRequest) (protocol.SSHConfirmReply, error)
 	DialSSH        func(context.Context, protocol.Sandbox, protocol.Grant, protocol.SSHProjection) (net.Conn, error)
 	NodeID         string
@@ -69,6 +71,8 @@ type Config struct {
 
 type Server struct {
 	confirming      bool
+	sshCancel       context.CancelFunc
+	sshStops        []sshStop
 	sshStreams      map[net.Conn]*sshGuard
 	cfg             Config
 	tail            *tailcat.Server
@@ -248,6 +252,9 @@ func (s *Server) Revoke(id string) {
 	var cancels []context.CancelFunc
 	for c, g := range s.active {
 		if g.ID == id || g.LinkID == id {
+			if h := s.sshStreams[c]; h != nil {
+				h.stop(sshDenied)
+			}
 			conns = append(conns, c)
 			if pf, ok := s.portStreams[c]; ok && pf.cancel != nil {
 				cancels = append(cancels, pf.cancel)
@@ -270,6 +277,9 @@ func (s *Server) CloseActiveStreams() {
 	conns := make([]net.Conn, 0, len(s.active))
 	var cancels []context.CancelFunc
 	for c := range s.active {
+		if h := s.sshStreams[c]; h != nil {
+			h.stop(sshDenied)
+		}
 		conns = append(conns, c)
 		if pf, ok := s.portStreams[c]; ok && pf.cancel != nil {
 			cancels = append(cancels, pf.cancel)
@@ -379,6 +389,10 @@ func (s *Server) handleWithPeer(parent context.Context, c net.Conn, peer string)
 		_ = writeFrame(c, response{Error: "authorization denied", Denied: true})
 		return
 	}
+	if g.Action == protocol.ActionSSHTunnel && h.StreamID == sshStatusRequest && h.Renew != nil {
+		_ = writeFrame(c, s.sshStatus(g, peer, h))
+		return
+	}
 	sb, svc, err := s.validate(parent, g, peer)
 	if err != nil {
 		denied := !errors.Is(err, ErrPortForwardTemporaryUnavailable)
@@ -416,7 +430,11 @@ func (s *Server) handleWithPeer(parent context.Context, c net.Conn, peer string)
 	}
 	s.mu.Lock()
 	if s.closed || s.revoked[g.ID] || s.revoked[g.LinkID] {
+		denied := !s.closed && g.Action == protocol.ActionSSHTunnel
 		s.mu.Unlock()
+		if denied && ctx.Err() == nil {
+			_ = writeFrame(c, response{Error: "authorization denied", Denied: true})
+		}
 		return
 	}
 	if s.active == nil {
@@ -440,9 +458,9 @@ func (s *Server) handleWithPeer(parent context.Context, c net.Conn, peer string)
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
+		s.removeSSHLocked(c)
 		delete(s.active, c)
 		delete(s.portStreams, c)
-		delete(s.sshStreams, c)
 		s.mu.Unlock()
 	}()
 	if g.Action == protocol.ActionSSHTunnel {
@@ -519,6 +537,7 @@ func (s *Server) handleWithPeer(parent context.Context, c net.Conn, peer string)
 }
 
 type response struct {
+	SSHStatus       string               `json:"ssh_status,omitempty"`
 	OK              bool                 `json:"ok,omitempty"`
 	TerminalRenewal bool                 `json:"terminal_renewal,omitempty"`
 	StreamRenewal   bool                 `json:"stream_renewal,omitempty"`

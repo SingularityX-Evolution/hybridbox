@@ -2,12 +2,12 @@ package transport
 
 import (
 	"context"
-	"errors"
 	"io"
 	"net"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
@@ -15,8 +15,9 @@ import (
 
 func TestSSHStreamConfirmation(t *testing.T) {
 	for _, mode := range []string{"deny", "in-flight", "partition", "lease", "revoke", "stop", "renew"} {
-		t.Run(mode, func(t *testing.T) {
+		check := func(t *testing.T) {
 			s, g, priv, _, _ := portForwardTestFixture(t, time.Minute)
+			s.cfg.SSHConfirmPolicy = testSSHPolicy(t)
 			sb := testState()
 			sb.BootID = "boot-one"
 			s.cfg.Lookup = policyServer(sb).cfg.Lookup
@@ -47,7 +48,7 @@ func TestSSHStreamConfirmation(t *testing.T) {
 					return protocol.SSHConfirmReply{}, ctx.Err()
 				}
 				if mode == "partition" && n > 1 {
-					return protocol.SSHConfirmReply{}, errors.New("partition")
+					return protocol.SSHConfirmReply{}, context.DeadlineExceeded
 				}
 				res := protocol.SSHConfirmReply{Nonce: r.Nonce, Allowed: map[string]protocol.SSHPermit{}}
 				if mode != "deny" {
@@ -69,20 +70,18 @@ func TestSSHStreamConfirmation(t *testing.T) {
 				go func() { defer b.Close(); _, _ = io.Copy(b, b) }()
 				return a, nil
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 			defer cancel()
 			server, client := net.Pipe()
 			defer client.Close()
-			client.SetDeadline(time.Now().Add(2 * time.Second))
+			client.SetDeadline(time.Now().Add(5 * time.Second))
 			go s.handleWithPeer(ctx, server, g.SourcePeerKey)
 			start := time.Now()
 			if e := writeFrame(client, protocol.ConnectHeader{Grant: signPortForwardGrant(t, priv, g), StreamID: "stream-one"}); e != nil {
 				t.Fatal(e)
 			}
 			if mode == "in-flight" {
-				for calls.Load() == 0 && time.Since(start) < time.Second {
-					time.Sleep(time.Millisecond)
-				}
+				synctest.Wait()
 				s.CloseActiveStreams()
 			}
 			var r response
@@ -98,6 +97,7 @@ func TestSSHStreamConfirmation(t *testing.T) {
 			}
 			<-dialed
 			if mode == "renew" {
+				time.Sleep(time.Millisecond) // advance the fake issuer clock
 				next := g
 				next.IssuedAt = time.Now()
 				next.ExpiresAt = next.IssuedAt.Add(2 * time.Minute)
@@ -130,10 +130,11 @@ func TestSSHStreamConfirmation(t *testing.T) {
 				t.Fatal("stream remained open")
 			}
 			elapsed := time.Since(start)
-			if elapsed >= time.Second || mode == "partition" && elapsed < 650*time.Millisecond || mode == "lease" && elapsed > 500*time.Millisecond {
+			if mode == "partition" && elapsed != 4*time.Second || mode != "partition" && elapsed >= time.Second || mode == "lease" && elapsed != 150*time.Millisecond {
 				t.Fatalf("unexpected disconnect %v", elapsed)
 			}
-		})
+		}
+		t.Run(mode, func(t *testing.T) { synctest.Test(t, check) })
 	}
 }
 

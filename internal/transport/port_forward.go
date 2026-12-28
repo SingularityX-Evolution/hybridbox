@@ -294,10 +294,19 @@ func (c *Client) openRenewable(ctx context.Context, signed protocol.SignedGrant,
 	var r response
 	if err := readFrame(conn, &r); err != nil {
 		conn.Close()
+		if g.Action == protocol.ActionSSHTunnel {
+			return nil, c.sshDisconnect(ctx, signed, streamID, err)
+		}
 		return nil, err
 	}
 	if !r.OK {
 		conn.Close()
+		if g.Action == protocol.ActionSSHTunnel && r.SSHStatus != "" {
+			return nil, sshDiagnostic(r.SSHStatus, ErrSSHDenied)
+		}
+		if g.Action == protocol.ActionSSHTunnel && r.Denied {
+			return nil, ErrSSHDenied
+		}
 		return nil, errors.New(g.Action + " connection denied: " + r.Error)
 	}
 	if err := conn.SetDeadline(g.ExpiresAt); err != nil {
