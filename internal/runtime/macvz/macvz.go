@@ -876,6 +876,9 @@ func (a *Adapter) inspect(ctx context.Context, r record) (protocol.RuntimeState,
 		state.Reason = "guest identity mismatch"
 		return state, nil
 	}
+	if r.HelperSHA256 != "" && runtimeutil.ValidSHA(lines[2]) {
+		state.ExpectedHelperSHA256, state.MeasuredHelperSHA256 = r.HelperSHA256, lines[2]
+	}
 	if r.HelperSHA256 != "" && runtimeutil.CheckHelperDigest([]byte(strings.Join(lines[2:], " ")), r.HelperSHA256) != nil {
 		state.Reason = "guest helper upgrade is not verified"
 		return state, nil

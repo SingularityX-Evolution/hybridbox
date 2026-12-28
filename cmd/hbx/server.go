@@ -30,6 +30,7 @@ func (a *app) control(ctx context.Context, args []string) error {
 	state := fs.String("state", ".hbx/control", "private state directory")
 	output := fs.String("output", "", "new backup directory")
 	input := fs.String("input", "", "completed private logical backup directory")
+	updatePolicy := fs.String("update-policy-file", "", "read-only advisory version policy JSON")
 	databaseConfig := fs.String("database-config", "", "private PostgreSQL JSON connection file; omitted means SQLite")
 	sourceDatabaseConfig := fs.String("source-database-config", "", "migration/verification source connection file; omitted means existing SQLite")
 	listen := fs.String("listen", "127.0.0.1:8443", "TLS listen address")
@@ -166,6 +167,7 @@ func (a *app) control(ctx context.Context, args []string) error {
 	if e = configureRemoteProvider(&cfg, *remoteProvider); e != nil {
 		return e
 	}
+	cfg.UpdatePolicyFile = *updatePolicy
 	cfg.DatabaseConfigFile = *databaseConfig
 	if *names != "" {
 		cfg.ServerNames = strings.Split(*names, ",")

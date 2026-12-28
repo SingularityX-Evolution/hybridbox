@@ -40,7 +40,7 @@ async function fixture(browser, {role = 'owner', width = 1440, height = 900, loc
   const access = {view: true, use: !view, manage: !view, share: !view, delete: !view};
   const world = {
     errors: [], outside: [], posts: [], frames: [], failCreate: null, down: false,
-    state: {project, nodes: [node('node-1', 'studio-mac'), node('node-2', 'attic-pc', {online: false, last_seen: earlier(7200), creation: null})], storage: [], limits: {max_vms: 8, can_manage: role === 'owner'},
+    state: {project, nodes: [node('node-1', 'studio-mac', {version_summary: {running_version: 'v1.3.0', recommended_version: 'v1.4.0', state: 'security', drain_deadline: '2027-02-28T00:00:00Z'}}), node('node-2', 'attic-pc', {online: false, last_seen: earlier(7200), creation: null})], storage: [], limits: {max_vms: 8, can_manage: role === 'owner'},
       sandboxes: [box('sbx-run', 'research', 'running', {access}), box('sbx-stop', 'docs-build', 'stopped', {access}), box('sbx-lost', 'batch-eval', 'unknown', {access, reason: 'RuntimeInspectionUnavailable'}), box('sbx-far', 'old-demo', 'running', {access, node_id: 'node-2'})],
       operations: [operation('op-6cebec5ca8a48a660295722e', 'sbx-run', 'start', 'succeeded'), operation('op-7f3bfc6246866865abe1b33e', 'sbx-lost', 'start', 'unknown', {error: 'RuntimeInspectionUnavailable'}), operation('op-b1cb47c79175c2759f16c5ef', 'sbx-stop', 'start', 'failed', {error: 'LifecycleOrReadinessFailed'})]},
   };
@@ -52,6 +52,7 @@ async function fixture(browser, {role = 'owner', width = 1440, height = 900, loc
     'GET /auth/config': () => [200, {mode: 'sso', login_url: '/auth/login', provider_name: 'GitHub'}],
     'GET /api/session': () => [200, {csrf: 'fixture-csrf', user: {subject: 'user-1', preferred_username: 'chenyu', role, project}, workspaces: [{project_id: project, slug: 'studio', name: 'Studio', personal: false, role}], can_create_team: true}],
     'GET /api/state': () => [200, world.state],
+    'GET /api/egress/nodes': () => [200, []],
     'GET /api/members': () => [200, members],
     'GET /api/workspaces/members': () => [200, {members}],
     'GET /api/workspaces/invites': () => [200, {invites: []}],
@@ -202,9 +203,10 @@ const checks = {
   async 'create: pattern, request, server refusal in the chosen language'(browser) {
     const {page, world} = await fixture(browser, {locale: 'en-US'}); await world.open(); await page.locator('#create-open').click();
     for (const [value, valid] of [['Bad Name', false], ['-x', false], ['ok-2', true]]) { await page.locator('#vm-name').fill(value); assert.equal(await page.locator('#vm-name').evaluate(input => input.checkValidity()), valid, value); }
+    await page.locator('#exit-offline').check();
     world.failCreate = [409, {error: {code: 'name_exists', message: '实例名称已存在'}}]; await page.locator('#create-submit').click(); await page.locator('#create-error').waitFor(); assert.doesNotMatch(await page.locator('#create-error').innerText(), /[\u4e00-\u9fff]/);
     world.failCreate = null; await page.locator('#create-submit').click(); await page.waitForFunction(() => !document.getElementById('create-dialog').open);
-    const sent = world.posts.filter(post => post.key === 'POST /api/sandboxes').map(post => post.body); assert.equal(sent.length, 2); assert.deepEqual({...sent[0], request_id: ''}, {name: 'ok-2', node_id: 'node-1', vcpu: 2, memory_mib: 2048, request_id: ''}); assert.equal(sent[0].request_id, sent[1].request_id, 'the same request keeps its id');
+    const sent = world.posts.filter(post => post.key === 'POST /api/sandboxes').map(post => post.body); assert.equal(sent.length, 2); assert.deepEqual({...sent[0], request_id: ''}, {name: 'ok-2', node_id: 'node-1', egress: {mode: 'offline'}, vcpu: 2, memory_mib: 2048, request_id: ''}); assert.equal(sent[0].request_id, sent[1].request_id, 'the same request keeps its id');
     return [page, world];
   },
   async 'stop is one request; a role change can be undone; removal asks first'(browser) {
@@ -303,6 +305,19 @@ checks['share by keyboard: save and undo keep the focus in the dialog'] = async 
   await undo.focus(); await page.keyboard.press('Enter'); await page.waitForFunction(() => document.querySelector('#share-list select').value === 'use'); await page.waitForTimeout(200); assert.ok(await inside(), 'after undo');
   assert.deepEqual(world.posts.map(post => post.body), [{subject: 'user-2', permission: 'view'}, {subject: 'user-2', permission: 'use'}]); return [page, world];
 };
+checks['node version advice stays read-only and switches languages'] = async browser => {
+  const {page, world} = await fixture(browser);
+  await world.open(); await page.locator('.rail [data-view="nodes"]').click();
+  const stamp = page.locator('#node-cards [data-id="node-1"] .version-stamp');
+  assert.match(await stamp.innerText(), /v1\.3\.0 → v1\.4\.0 · 待安全修复/);
+  await page.locator('[data-computer="node-1"]').click();
+  assert.match(await page.locator('#computer-body').innerText(), /2027-02-28T00:00:00Z/);
+  await page.evaluate(() => window.hbxPrefs.setLang('en'));
+  assert.match(await page.locator('#computer-body').innerText(), /Security fix needed/);
+  assert.equal(world.posts.length, 0);
+  return [page, world];
+};
+
 checks['a page that could not load says only that'] = async browser => {
   for (const [locale, wrong] of [['zh-CN', /操作记录|重复提交/], ['en-US', /Check Activity|send it again/]]) {
     const {page, world} = await fixture(browser, {locale}); await world.open(); world.down = true; await page.locator('#refresh').click(); await page.locator('[role="alert"]').filter({visible: true}).first().waitFor();

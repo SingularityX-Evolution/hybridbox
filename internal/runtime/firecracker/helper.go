@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/SingularityX-Evolution/hybridbox/internal/component"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
 	"io"
@@ -25,6 +26,7 @@ import (
 // HostConfig is loaded from a root-owned fixed path by sbx-host-helper. Neither
 // root state nor executable paths can be supplied in node requests.
 type HostConfig struct {
+	RootUpdateMode component.Mode `json:"root_update_mode,omitempty"`
 	protocol.VMLimits
 	SeccompLevel        *int                 `json:"seccomp_level,omitempty"`
 	SeccompFilter       string               `json:"seccomp_filter,omitempty"`
@@ -311,6 +313,8 @@ func (h Helper) dispatch(ctx context.Context, q Request) Response {
 		r.State.Reason = "guest helper must be installed and digest-verified by node"
 	case "inspect":
 		r.State, e = h.inspect(ctx, rec)
+		r.ExpectedHelperSHA256 = r.State.ExpectedHelperSHA256
+		r.MeasuredHelperSHA256 = r.State.MeasuredHelperSHA256
 	case "resize":
 		r.State, e = h.resizeStopped(ctx, rec, q)
 		r.ResizeRejected = errors.Is(e, protocol.ErrResizeRejected)
@@ -1120,6 +1124,9 @@ func (h *Helper) inspect(ctx context.Context, r fcRecord) (protocol.RuntimeState
 		return s, nil
 	}
 	s.BootID = parts[1]
+	if r.HelperSHA256 != "" && runtimeutil.ValidSHA(parts[2]) {
+		s.ExpectedHelperSHA256, s.MeasuredHelperSHA256 = r.HelperSHA256, parts[2]
+	}
 	if r.HelperSHA256 != "" && runtimeutil.CheckHelperDigest([]byte(strings.Join(parts[2:], " ")), r.HelperSHA256) != nil {
 		s.Reason = helperMismatch
 		return s, nil

@@ -56,7 +56,7 @@ func (a *app) doctor(ctx context.Context, args []string) error {
 		}
 	}
 	if cfg, e := a.loadConfig(); e == nil {
-		c, e := client.New(cfg)
+		c, e := client.NewCLI(cfg, version)
 		if e != nil {
 			result["control"] = "configuration invalid"
 		} else {

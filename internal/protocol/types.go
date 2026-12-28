@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"regexp"
 	"time"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/component"
 )
 
 const Version = "v1"
@@ -34,6 +36,8 @@ type Capability struct {
 	ResourceLimits   *NodeLimits       `json:"resource_limits,omitempty"`
 }
 type Node struct {
+	VersionSummary *component.Summary `json:"version_summary,omitempty"`
+
 	Role             NodeRole         `json:"role,omitempty"`
 	ComputeQuota     *int             `json:"compute_quota,omitempty"`
 	OrgID            string           `json:"org_id,omitempty"`
@@ -171,6 +175,11 @@ type Command struct {
 	ResizeRecoveryOnly bool                    `json:"resize_recovery_only,omitempty"`
 }
 type RuntimeState struct {
+	// Local measurements only. Keep legacy observation and operation JSON unchanged.
+	ExpectedHelperSHA256 string           `json:"-"`
+	MeasuredHelperSHA256 string           `json:"-"`
+	HelperBuild          *component.Build `json:"-"`
+
 	ID      string `json:"id"`
 	State   string `json:"state"`
 	Ready   bool   `json:"ready"`
@@ -314,6 +323,9 @@ type Observation struct {
 	Workload   *WorkloadObservation `json:"workload,omitempty"`
 }
 type Desired struct {
+	SupportsComponentStatusV1 bool  `json:"supports_component_status_v1,omitempty"`
+	UpdatePolicyRevision      int64 `json:"update_policy_revision,omitempty"`
+
 	SupportsSSHAccessV1      bool                 `json:"supports_ssh_access_v1,omitempty"`
 	SSHTargets               []string             `json:"ssh_targets,omitempty"`
 	Processes                []ProcessCommand     `json:"processes,omitempty"`

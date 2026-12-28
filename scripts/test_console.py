@@ -16,6 +16,20 @@ from unittest.mock import Mock, patch
 import console
 
 
+class VersionProjection(unittest.TestCase):
+    def test_only_public_summary(self):
+        for old in ('dev', 'wp1a-v2', 'v1.0.0-dirty', 'v1.2', 'v1.2.03', None):
+            self.assertEqual(console.node_versions({'status': {'agent_version': old}})['running_version'], 'unknown')
+        info = {'running_version': 'v1.2.0', 'recommended_version': 'v1.3.0', 'state': 'security',
+                'digest_prefix': 'ad00' * 3, 'drain_deadline': '2027-05-01T01:02:03Z'}
+        self.assertEqual(console.node_versions({'version_summary': info | {'key': 'secret', 'effective_update_mode': 'off'}}), info)
+        safe = console.public_node({'version_summary': info, 'status': {'agent_version': '/private/file',
+                                                                       'effective_update_mode': 'auto-minor'},
+                                    'component_status': {'token': 'secret'}})
+        self.assertEqual(safe, {'status': {'agent_version': 'unknown'}, 'version_summary': info})
+        self.assertNotIn('drain_deadline', console.node_versions({'version_summary': {'drain_deadline': 'tomorrow'}}))
+
+
 class Fixture(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()

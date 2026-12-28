@@ -12,12 +12,16 @@ import (
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
+	"github.com/SingularityX-Evolution/hybridbox/internal/component"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
 	"tailscale.com/tailcfg"
 )
 
 type Config struct {
+	Build                                                                component.Build
+	DelegateUpdates                                                      bool
+	UpdateMode                                                           component.Mode
 	WarmPoolConfig                                                       string
 	CoWMode                                                              protocol.CoWMode
 	StateDir                                                             string
@@ -225,6 +229,15 @@ func normalize(c Config) (Config, map[string]protocol.Environment, map[string][]
 				return fail(errors.New("invalid storage endpoint catalog"))
 			}
 		}
+	}
+	if c.DelegateUpdates && c.Limits == nil {
+		return fail(errors.New("update delegation requires a leased project node"))
+	}
+	if c.UpdateMode, err = component.LocalMode(c.UpdateMode, c.DelegateUpdates, false); err != nil {
+		return fail(err)
+	}
+	if c.Build.Version == "" {
+		c.Build = component.RuntimeBuild("dev", "component_status_v1")
 	}
 	return c, recipes, endpoints, nil
 }

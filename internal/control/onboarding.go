@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/component"
 	"github.com/SingularityX-Evolution/hybridbox/internal/onboarding"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
@@ -515,9 +516,11 @@ func bindAgentKernels(node protocol.Node, out *protocol.Desired) {
 }
 
 func publicNode(n protocol.Node) protocol.Node {
+	n.VersionSummary = nil
 	n.Address, n.PeerKey = "", ""
 	if n.Status != nil {
 		status := *n.Status
+		status.AgentVersion = component.Version(status.AgentVersion)
 		status.WarmPool = nil
 		status.Environments = append([]protocol.Environment{}, status.Environments...)
 		for i := range status.Environments {

@@ -9,6 +9,8 @@ import (
 	"syscall"
 )
 
+var version = "dev"
+
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer cancel()
@@ -50,7 +52,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "unsupported guest helper invocation")
 		os.Exit(1)
 	}
-	if err := guest.ServeHelper(ctx, os.Stdin, os.Stdout); err != nil {
+	if err := guest.ServeVersionedHelper(ctx, os.Stdin, os.Stdout, version); err != nil {
 		fmt.Fprintln(os.Stderr, "invalid guest helper request")
 		os.Exit(1)
 	}

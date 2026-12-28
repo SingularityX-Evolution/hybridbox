@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/authz"
@@ -232,6 +233,7 @@ func (h creatorPolicy) register(w http.ResponseWriter, r *http.Request, a actor)
 			return egressDenied()
 		}
 	}
+	var epoch int64
 	var out egress.NodeStatus
 	err := h.s.tx(func(tx *storeTx) error {
 		n, err := get[protocol.Node](tx, "node", req.NodeID)
@@ -318,11 +320,15 @@ func (h creatorPolicy) register(w http.ResponseWriter, r *http.Request, a actor)
 		if err = put(tx, "node", n.ID, n); err != nil {
 			return err
 		}
+		epoch = l.Epoch
 		out = h.status(n, l)
 		return nil
 	})
 	if err != nil {
 		return err
+	}
+	if h.s.componentEnabled() {
+		w.Header().Set("X-HBX-Egress-Epoch", strconv.FormatInt(epoch, 10))
 	}
 	write(w, 200, out)
 	return nil

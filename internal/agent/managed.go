@@ -125,7 +125,7 @@ func (a *agent) nodeStatus(ctx context.Context) *protocol.NodeStatus {
 	if a.cfg.Limits != nil {
 		limits = *a.cfg.Limits
 	}
-	s := &protocol.NodeStatus{Platform: runtime.GOOS, Arch: runtime.GOARCH, AgentVersion: "wp1a-v2", Phase: "ready",
+	s := &protocol.NodeStatus{Platform: runtime.GOOS, Arch: runtime.GOARCH, AgentVersion: a.cfg.Build.Version, Phase: "ready",
 		Limits: limits, Environments: a.cfg.PublishedEnvironments, CheckedAt: time.Now()}
 	for _, c := range a.capabilities {
 		if c.Runtime != native || !c.Available || !c.NetworkIsolation || c.Topology == nil {

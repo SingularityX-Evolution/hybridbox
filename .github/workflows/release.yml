@@ -46,6 +46,7 @@ jobs:
       - name: Build 12 release binaries and check four-platform hbx client purity
         env:
           SBX_BUILD_MIN_FREE_GB: '4'
+          HBX_RELEASE_TAG: ${{ github.ref_name }}
         run: ./scripts/build.sh
 
       - name: Smoke test the release CLI

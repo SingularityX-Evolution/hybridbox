@@ -19,6 +19,7 @@ import (
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/agent/sshconfirm"
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
+	"github.com/SingularityX-Evolution/hybridbox/internal/component"
 	"github.com/SingularityX-Evolution/hybridbox/internal/guest"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/firecracker"
@@ -44,6 +45,8 @@ type observed struct {
 	State                protocol.RuntimeState
 }
 type agent struct {
+	reporter           client.Reporter
+	digest             func() string
 	cfg                Config
 	control            *client.Client
 	recipes            map[string]protocol.Environment
@@ -145,7 +148,7 @@ func Run(parent context.Context, c Config) (returnErr error) {
 		return err
 	}
 	defer cc.Close()
-	a := &agent{cfg: c, control: cc, recipes: recipes, endpoints: endpoints, public: ed25519.PublicKey(pub), journal: j, journalDir: jdir, runtimes: map[string]protocol.Runtime{
+	a := &agent{digest: component.PinExecutable(), cfg: c, control: cc, recipes: recipes, endpoints: endpoints, public: ed25519.PublicKey(pub), journal: j, journalDir: jdir, runtimes: map[string]protocol.Runtime{
 		"mac-vz": macvz.New(c.macVZConfig()),
 		"linux-firecracker": firecracker.New(firecracker.Config{
 			StateDir: filepath.Join(c.RuntimeStateDir, "firecracker"), HelperBinary: c.HostHelperPath,
@@ -742,6 +745,9 @@ func (a *agent) sync(ctx context.Context) error {
 				a.transport.Revoke(l.ID)
 			}
 		}
+	}
+	if d.SupportsComponentStatusV1 && a.digest != nil {
+		a.reporter.Try(ctx, a.cfg.Client, a.sendComponents)
 	}
 	return nil
 }

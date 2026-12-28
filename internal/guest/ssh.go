@@ -205,14 +205,19 @@ func (s *SSH) Run(ctx context.Context, r protocol.ExecRequest) (protocol.ExecRes
 	return *reply.Result, nil
 }
 func (s *SSH) Ready(ctx context.Context) (string, error) {
+	r, err := s.ReadyInfo(ctx)
+	return r.BootID, err
+}
+
+func (s *SSH) ReadyInfo(ctx context.Context) (Reply, error) {
 	r, err := s.Call(ctx, Request{Action: "ready"})
 	if err != nil {
-		return "", err
+		return Reply{}, err
 	}
 	if r.BootID == "" {
-		return "", errors.New("guest boot identity missing")
+		return Reply{}, errors.New("guest boot identity missing")
 	}
-	return r.BootID, nil
+	return r, nil
 }
 func (s *SSH) ListPorts(ctx context.Context) ([]protocol.ListeningPort, error) {
 	r, err := s.Call(ctx, Request{Action: "list-ports"})

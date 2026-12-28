@@ -17,6 +17,7 @@ import (
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/agent"
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
+	"github.com/SingularityX-Evolution/hybridbox/internal/component"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"tailscale.com/tailcfg"
 )
@@ -111,7 +112,7 @@ func (a *app) node(ctx context.Context, args []string) error {
 	cfg.NodeID = ""
 	cfg.CertFile = ""
 	cfg.KeyFile = ""
-	c, e := client.New(cfg)
+	c, e := client.NewCLI(cfg, version)
 	if e != nil {
 		return e
 	}
@@ -184,6 +185,8 @@ func (a *app) agent(ctx context.Context, args []string) error {
 
 func (a *app) agentConfig(args []string) (agent.Config, error) {
 	fs := a.flags("agent")
+	updateMode := fs.String("update-mode", os.Getenv("HBX_UPDATE_MODE"), "local preference: off, notify, security-only or auto-minor (advisory only)")
+	delegated := fs.Bool("delegate-updates", false, "explicitly delegate project node updates (default preference security-only)")
 	warmConfig := fs.String("warm-pool-config", "", "node warm pool bucket array JSON file")
 	cowMode := fs.String("cow-mode", "", "auto, overlay-ro, reflink or copy")
 	path := fs.String("config", a.config, "enrolled node.json")
@@ -232,6 +235,8 @@ func (a *app) agentConfig(args []string) (agent.Config, error) {
 	if e != nil {
 		return agent.Config{}, e
 	}
+	cfg.Build = component.RuntimeBuild(version, "component_status_v1", "ssh_access_v1", "revocation_events", "listening_ports")
+	cfg.UpdateMode, cfg.DelegateUpdates = component.Mode(*updateMode), *delegated
 	cfg.WarmPoolConfig, cfg.CoWMode = *warmConfig, protocol.CoWMode(*cowMode)
 	cfg.HelperPath = *helper
 	cfg.JuiceFSPath = *juice

@@ -229,6 +229,7 @@ func serveStream(parent context.Context, c Config, wire net.Conn) error {
 // Start both frame loops immediately after admission. The bounded pipe
 // backpressures guest data until material and DNS checks have succeeded.
 func servePreparedStream(parent context.Context, c Config, wire net.Conn, prepare func(context.Context, *Config) error) error {
+	defer countStream(parent)()
 	ctx, cancel := context.WithCancel(parent)
 	app, local := net.Pipe()
 	done := make(chan struct{})

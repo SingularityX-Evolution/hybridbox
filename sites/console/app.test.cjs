@@ -84,6 +84,45 @@ function linuxNode(arch, overrides = {}) {
       {runtime: 'linux-firecracker', arch, available: true, network_isolation: true}],
     creation: {runtime: 'linux-firecracker', arch, environment_id: 'ubuntu-24-04-' + arch}, ...overrides};
 }
+test('node version changes invalidate rows and details without changing admission', () => {
+  const ui = load(); onboardingOwner(ui);
+  const node = linuxNode('amd64', {status: {phase: 'ready', agent_version: 'wp1a-v2'}});
+  ui.app.data = {nodes: [node], sandboxes: [], operations: []};
+  ui.app.computer = node.id; ui.node('computer-dialog').open = true;
+  ui.renderNodes();
+  assert.doesNotMatch(treeText(ui.node('node-cards')), /wp1a/);
+  for (const [state, label] of [['available', '有更新'], ['security', '待安全修复'], ['compatibility', '兼容观测'], ['current', '最新']]) {
+    node.version_summary = {running_version: 'v1.1.0', recommended_version: 'v1.2.0', state, drain_deadline: '2027-02-28T01:02:03Z', would_block: state === 'compatibility'};
+    ui.renderNodes();
+    assert.match(treeText(ui.node('node-cards')), /v1\.1\.0 → v1\.2\.0/);
+    assert.ok(treeText(ui.node('node-cards')).includes(label));
+    assert.ok(treeText(ui.node('computer-body')).includes(label));
+    assert.match(treeText(ui.node('computer-body')), /2027-02-28T01:02:03Z/);
+    assert.equal(ui.usableNode(node), true);
+  }
+});
+test('node details only show a safe digest and advisory for a known release', () => {
+  const ui = load(); onboardingOwner(ui);
+  const node = linuxNode('amd64', {status: {phase: 'ready', agent_version: 'v1.0.0'}});
+  ui.app.data = {nodes: [node], sandboxes: [], operations: []};
+  ui.app.computer = node.id; ui.node('computer-dialog').open = true;
+  function details(running_version, digest_prefix, would_block) {
+    node.version_summary = {running_version, digest_prefix, would_block, state: 'compatibility'};
+    ui.renderNodes();
+    return treeText(ui.node('computer-body'));
+  }
+  const digest = 'abcdef012345';
+  const good = details('v1.2.3-rc.1', digest, true);
+  assert.match(good, /SHA-256 前缀/);
+  assert.match(good, /abcdef012345/);
+  assert.match(good, /仅观测/);
+  for (const value of ['unknown', '', null, 'dev', 'wp1a-v2', 'v1.2.03', 'v1.2.3-rc.01', 'v1.2.3-dirty']) {
+    assert.doesNotMatch(details(value, digest, true), /SHA-256 前缀|abcdef012345|仅观测/);
+  }
+  for (const value of ['private/path', 'abcdef01234', 'abcdef0123456', 'ABCDEF012345', 123456789012, [digest]]) {
+    assert.doesNotMatch(details('v1.2.3', value, 'true'), /SHA-256 前缀|仅观测/);
+  }
+});
 test('approved Linux nodes enable creation for both supported architectures', () => {
   const ui = load(); onboardingOwner(ui);
   ui.app.data = {nodes: [linuxNode('arm64'), linuxNode('amd64')], sandboxes: [], storage: []};

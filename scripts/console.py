@@ -196,6 +196,53 @@ def request_key(body):
     return 'web-' + key
 
 
+def node_versions(node):
+    """Keep raw component reports and local update preferences out of /api/state."""
+    summary = node.get('version_summary')
+    summary = summary if isinstance(summary, dict) else {}
+
+    def release(value):
+        if (not isinstance(value, str) or len(value) > 96 or 'dirty' in value.lower()
+                or re.search(r'-[0-9]+-g[0-9a-f]+$', value)):
+            return None
+        number = r'(?:0|[1-9][0-9]*)'
+        part = rf'(?:{number}|[0-9]*[a-zA-Z-][a-zA-Z0-9-]*)'
+        return value if re.fullmatch(rf'v{number}\.{number}\.{number}(?:-{part}(?:\.{part})*)?', value) else None
+
+    current = release(summary.get('running_version', (node.get('status') or {}).get('agent_version')))
+    state = summary.get('state')
+    states = ('current', 'available', 'security', 'compatibility')
+    result = {'running_version': current or 'unknown', 'state': state if current and state in states else 'unknown'}
+    target = release(summary.get('recommended_version'))
+    if target:
+        result['recommended_version'] = target
+    digest = summary.get('digest_prefix')
+    if current and isinstance(digest, str) and re.fullmatch('[0-9a-f]{12}', digest):
+        result['digest_prefix'] = digest
+    deadline = summary.get('drain_deadline')
+    if isinstance(deadline, str) and len(deadline) == 20:
+        try:
+            datetime.datetime.strptime(deadline, '%Y-%m-%dT%H:%M:%SZ')
+            result['drain_deadline'] = deadline
+        except ValueError:
+            pass
+    if current and summary.get('would_block') is True:
+        result['would_block'] = True
+    return result
+
+
+def public_node(node):
+    private = {'address', 'peer_key', 'component_status', 'effective_update_mode', 'guest_helpers',
+               'update_policy', 'version_summary'}
+    result = {k: v for k, v in node.items() if k not in private}
+    result['version_summary'] = node_versions(node)
+    if isinstance(node.get('status'), dict):
+        result['status'] = {k: v for k, v in node['status'].items() if k not in private}
+        if 'agent_version' in result['status']:
+            result['status']['agent_version'] = node_versions({'status': node['status']})['running_version']
+    return result
+
+
 def online(node):
     try:
         seen = datetime.datetime.fromisoformat(node['last_seen'].replace('Z', '+00:00'))
@@ -317,7 +364,7 @@ class Console:
                 recipe = sandbox.get('environment', {})
                 sandbox['environment'] = {k: recipe[k] for k in ('id', 'arch') if k in recipe}
                 sandbox['listening_ports'] = self.sandbox_listening_ports(sandbox)
-            safe_nodes = [{k: v for k, v in node.items() if k not in ('address', 'peer_key')}
+            safe_nodes = [public_node(node)
                           | {'online': online(node), 'transport_connected': bool(node.get('peer_key') and node.get('address')),
                              'creation': self.creation_choice(lab, node)} for node in nodes]
             profiles = [{k: v for k, v in profile.items() if k != 'secret_ref'}

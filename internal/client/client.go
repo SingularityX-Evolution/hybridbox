@@ -38,8 +38,11 @@ type Config struct {
 	KeyFile     string `json:"key_file,omitempty"`
 }
 type Client struct {
-	cfg  Config
-	http *http.Client
+	cliVersion string
+	// OnRegistration is installed only by the daemon before its first call.
+	OnRegistration func(*url.URL, any, string)
+	cfg            Config
+	http           *http.Client
 }
 type Error struct {
 	Status        int
@@ -220,6 +223,11 @@ func (c *Client) Do(ctx context.Context, method, path string, body, out any, ide
 	if e != nil {
 		return e
 	}
+	if c.cliVersion != "" {
+		r.Header.Set("X-HBX-Client-Role", "cli")
+		r.Header.Set("X-HBX-Client-Version", c.cliVersion)
+		r.Header.Set("X-HBX-Client-Protocol", protocol.Version)
+	}
 	if c.cfg.Project != "" && c.cfg.KeyFile == "" {
 		r.Header.Set("X-HBX-Project", c.cfg.Project)
 	}
@@ -257,6 +265,9 @@ func (c *Client) Do(ctx context.Context, method, path string, body, out any, ide
 		if e = json.Unmarshal(raw, out); e != nil {
 			return errors.New("invalid control JSON response")
 		}
+	}
+	if c.OnRegistration != nil && method == "POST" && r.URL.Path == "/v1/egress/nodes" {
+		c.OnRegistration(r.URL, body, resp.Header.Get("X-HBX-Egress-Epoch"))
 	}
 	return nil
 }

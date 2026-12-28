@@ -363,6 +363,10 @@ meter:is(:-moz-meter-optimum, :-moz-meter-sub-optimum, :-moz-meter-sub-sub-optim
 meter::-webkit-meter-optimum-value, meter::-webkit-meter-suboptimum-value, meter::-webkit-meter-even-less-good-value { background: var(--text); }
 
 /* Computers */
+.row.computer .row-state { flex-direction: column; align-items: flex-start; min-width: 0; padding-block: 4px; }
+.version-stamp { max-width: 100%; font-size: var(--fs-1); color: var(--text-2); overflow-wrap: anywhere; }
+.version-stamp:is([data-state="security"], [data-state="compatibility"]) { font-weight: 600; color: var(--text); }
+.node-version { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; overflow-wrap: anywhere; }
 .row.computer { grid-template: "name state node load note act" minmax(42px, auto) / minmax(120px, 1fr) 160px 170px minmax(270px, 1.4fr) minmax(120px, 1.3fr) 28px; }
 .row-load { grid-area: load; display: grid; grid-template-columns: 1fr 1fr; gap: 0 20px; padding: 7px 0; }
 .bars { display: grid; gap: 9px; margin-bottom: 9px; }

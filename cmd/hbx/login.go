@@ -79,7 +79,7 @@ func (a *app) login(ctx context.Context, args []string) error {
 		}
 		*ca = path
 	}
-	discovery, err := client.New(client.Config{URL: *server, CAFile: *ca, SystemRoots: *ca == ""})
+	discovery, err := client.NewCLI(client.Config{URL: *server, CAFile: *ca, SystemRoots: *ca == ""}, version)
 	if err != nil {
 		return usageError(err.Error())
 	}
@@ -224,7 +224,7 @@ func (a *app) login(ctx context.Context, args []string) error {
 		return &cliError{3, errors.New("OIDC identity or nonce verification failed")}
 	}
 	saved := client.Config{URL: *server, CAFile: *ca, SystemRoots: *ca == "", Issuer: *issuer, ClientID: *clientID, Token: raw}
-	c, e := client.New(saved)
+	c, e := client.NewCLI(saved, version)
 	if e != nil {
 		return e
 	}

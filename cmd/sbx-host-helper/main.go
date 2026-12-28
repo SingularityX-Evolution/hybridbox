@@ -6,11 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/SingularityX-Evolution/hybridbox/internal/component"
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/firecracker"
 	"io"
 	"os"
 	"time"
 )
+
+var version = "dev"
 
 func main() {
 	_ = os.Setenv("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
@@ -48,6 +51,13 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	r := (&firecracker.Helper{Config: cfg}).Handle(ctx, q)
+	if q.Action == "probe" && r.Error == "" {
+		r.Build = component.RuntimeBuild(version, "probe")
+		r.ArtifactSHA256 = component.PinExecutable()()
+		// Invalid local preferences disable privileged updates without
+		// changing VM operations or inheriting the agent's setting.
+		r.RootUpdateMode, _ = component.LocalMode(cfg.RootUpdateMode, false, true)
+	}
 	if e = json.NewEncoder(os.Stdout).Encode(r); e != nil {
 		os.Exit(1)
 	}
