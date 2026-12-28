@@ -59,6 +59,8 @@ func (a *app) daemonKeyPath(node string) (string, error) {
 
 func runDaemon(a *app, ctx context.Context, args []string) error {
 	fs := a.flags("daemon")
+	supervise := fs.Bool("supervise", false, "run the stable creator daemon supervisor")
+	a.updateGlobals(fs)
 	// flag's parser echoes unrecognized arguments, which may contain a URL.
 	fs.SetOutput(io.Discard)
 	sub := fs.String("clash-subscription-file", "", "private file containing one HTTPS subscription URL")
@@ -84,6 +86,12 @@ func runDaemon(a *app, ctx context.Context, args []string) error {
 			return err
 		}
 		return usageError("invalid daemon options; see hbx daemon --help")
+	}
+	if *supervise {
+		if fs.NArg() != 0 {
+			return usageError("unexpected supervised daemon arguments")
+		}
+		return a.updateV2(ctx, updateOptions{daemon: true, watchdog: true}, daemonOptions(fs))
 	}
 	var explicitProxy, explicitSubscription bool
 	fs.Visit(func(f *flag.Flag) {
@@ -138,6 +146,17 @@ func runDaemon(a *app, ctx context.Context, args []string) error {
 		KeyPath: keyPath,
 		Ready:   func(status egress.NodeStatus) { _ = a.print(status) },
 	}
+	if nonce := os.Getenv(childNonce); nonce != "" {
+		if *managed {
+			return errors.New("supervision is limited to creator egress")
+		}
+		var stop context.CancelFunc
+		ctx, stop = context.WithCancel(ctx)
+		defer stop()
+		if err = connectSupervisor(ctx, stop, &d, nonce, a.in, a.out); err != nil {
+			return err
+		}
+	}
 	if *sub != "" {
 		raw, err := client.ReadPrivateFile(*sub, 4096)
 		if err != nil {
@@ -157,4 +176,19 @@ func commaList(raw string) []string {
 		}
 	}
 	return result
+}
+
+// The flag parser stops at -- and preserves option values that look like
+// flags. Rebuild only explicitly supplied daemon options. supervise passes
+// the resolved config separately and owns all human-facing output.
+func daemonOptions(fs *flag.FlagSet) []string {
+	var args []string
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "supervise", "config", "json", "o", "output", "q", "quiet":
+			return
+		}
+		args = append(args, "--"+f.Name+"="+f.Value.String())
+	})
+	return args
 }

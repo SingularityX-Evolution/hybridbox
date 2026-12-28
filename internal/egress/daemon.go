@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
@@ -89,6 +90,152 @@ type Daemon struct {
 	Region     *tailcfg.DERPRegion
 	Upstream   *Upstream
 	Ready      func(NodeStatus)
+	// Accepted runs only after the authenticated heartbeat response passed
+	// all existing validation. The observer must not block heartbeats.
+	Accepted func(instance string)
+	drain    drainGate
+}
+
+type DrainStats struct {
+	ActiveStreams     int       `json:"active_streams"`
+	PendingHandshakes int       `json:"pending_handshakes"`
+	Draining          bool      `json:"draining"`
+	LastIdleAt        time.Time `json:"last_idle_at"`
+}
+
+type drainGate struct {
+	mu      sync.Mutex
+	now     func() time.Time
+	stats   DrainStats
+	streams map[<-chan struct{}]net.Conn
+	pending map[*context.CancelFunc]struct{}
+}
+
+func (g *drainGate) clock() time.Time {
+	if g.now != nil {
+		return g.now()
+	}
+	return time.Now()
+}
+func (g *drainGate) changed() {
+	g.stats.ActiveStreams = len(g.streams)
+	g.stats.PendingHandshakes = len(g.pending)
+	if len(g.streams)+len(g.pending) == 0 {
+		g.stats.LastIdleAt = g.clock()
+	} else {
+		g.stats.LastIdleAt = time.Time{}
+	}
+}
+func (d *Daemon) DrainStats() DrainStats {
+	g := &d.drain
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.stats
+}
+func (d *Daemon) StartDrain() {
+	g := &d.drain
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.stats.Draining = true
+}
+func (d *Daemon) CancelDrain() {
+	g := &d.drain
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.stats.Draining = false
+}
+func (g *drainGate) idle(interval time.Duration) bool {
+	return !g.stats.LastIdleAt.IsZero() && g.clock().Sub(g.stats.LastIdleAt) >= interval
+}
+func (d *Daemon) IdleFor(interval time.Duration) bool {
+	g := &d.drain
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.idle(interval)
+}
+
+// DrainIfIdle closes the admission race without ever cordoning a busy daemon.
+func (d *Daemon) DrainIfIdle(interval time.Duration) bool {
+	g := &d.drain
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.idle(interval) {
+		return false
+	}
+	g.stats.Draining = true
+	return true
+}
+func (d *Daemon) ForceCloseActive() {
+	g := &d.drain
+	g.mu.Lock()
+	g.stats.Draining = true
+	var wires []net.Conn
+	for _, c := range g.streams {
+		wires = append(wires, c)
+	}
+	for cancel := range g.pending {
+		(*cancel)()
+	}
+	g.mu.Unlock()
+	for _, c := range wires {
+		_ = c.Close()
+	}
+}
+
+// Transport validates new connections with the server context, and performs
+// periodic rechecks with the exact stream context passed to handle. A reused
+// grant is not proof of stream identity.
+func (d *Daemon) admit(ctx context.Context, grant protocol.Grant) (protocol.Sandbox, error) {
+	g := &d.drain
+	g.mu.Lock()
+	if _, ok := g.streams[ctx.Done()]; ok {
+		g.mu.Unlock()
+		return d.authorizedSandbox(ctx, grant)
+	}
+	if g.stats.Draining {
+		g.mu.Unlock()
+		return protocol.Sandbox{}, errUnavailable
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	if g.pending == nil {
+		g.pending = make(map[*context.CancelFunc]struct{})
+	}
+	g.pending[&cancel] = struct{}{}
+	g.changed()
+	g.mu.Unlock()
+	defer cancel()
+	sb, err := d.authorizedSandbox(ctx, grant)
+	g.mu.Lock()
+	delete(g.pending, &cancel)
+	g.changed()
+	if g.stats.Draining || ctx.Err() != nil {
+		err = errUnavailable
+	}
+	g.mu.Unlock()
+	return sb, err
+}
+
+func (g *drainGate) attach(ctx context.Context, wire net.Conn) (func(), error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.stats.Draining || ctx.Err() != nil {
+		return nil, errUnavailable
+	}
+	if g.streams == nil {
+		g.streams = make(map[<-chan struct{}]net.Conn)
+	}
+	key := ctx.Done()
+	if _, ok := g.streams[key]; ok {
+		return nil, errUnavailable
+	}
+	g.streams[key] = wire
+	g.changed()
+	return func() {
+		g.mu.Lock()
+		delete(g.streams, key)
+		g.changed()
+		g.mu.Unlock()
+	}, nil
 }
 
 func (d *Daemon) mode() protocol.EgressMode {
@@ -190,6 +337,11 @@ func (d *Daemon) handle(ctx context.Context, b protocol.Sandbox, g protocol.Gran
 		g.SourceNodeID != b.NodeID || g.TargetNodeID != d.NodeID || g.Actor != b.Owner {
 		return errUnavailable
 	}
+	release, err := d.drain.attach(ctx, wire)
+	if err != nil {
+		return err
+	}
+	defer release()
 	ctx, cancel := context.WithDeadline(ctx, g.ExpiresAt)
 	defer cancel()
 	// Independent of transport's one-second recheck and of guest traffic.
@@ -240,7 +392,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 	srv, err := transport.NewServer(ctx, transport.Config{
 		NodeID: d.NodeID, KeyPath: d.KeyPath, DERPMapURL: d.DERPMapURL, Region: d.Region,
-		GrantPublicKey: pub, Lookup: d.lookup, Authorize: d.authorize, AuthorizeEgress: d.authorizedSandbox, Egress: d.handle,
+		GrantPublicKey: pub, Lookup: d.lookup, Authorize: d.authorize, AuthorizeEgress: d.admit, Egress: d.handle,
 	})
 	if err != nil {
 		return errors.New("creator transport unavailable")
@@ -266,6 +418,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 		d.proof = "?instance_id=" + req.InstanceID + "&lease_epoch=" + strconv.FormatInt(lease.Epoch, 10)
 		req.ProxyKind = "managed"
 	}
+	d.drain.mu.Lock()
+	d.drain.changed()
+	d.drain.mu.Unlock()
 	failed := make(chan error, 1)
 	go func() { failed <- srv.Run(ctx) }()
 	tick := time.NewTicker(HeartbeatInterval)
@@ -288,6 +443,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 			out.Status.Mode != d.mode() || out.Status.Reason != "" {
 			cancel()
 			return errUnavailable
+		}
+		if d.Accepted != nil {
+			d.Accepted(req.InstanceID)
 		}
 		if first && d.Ready != nil {
 			d.Ready(out)
