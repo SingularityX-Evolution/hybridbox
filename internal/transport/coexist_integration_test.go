@@ -26,18 +26,26 @@ import (
 // Direct UDP masks the duplicate DERP registration. Run in a separate
 // process so magicsock reads the debug knob at startup and other tests
 // remain free to exercise direct paths.
-func TestCreatorTransportCoexistence(t *testing.T) {
+func relayOnly(t *testing.T) bool {
+	t.Helper()
 	if os.Getenv("HBX_TEST_COEXIST") != "1" {
-		child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCreatorTransportCoexistence$", "-test.timeout=60s")
+		child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$", "-test.timeout=60s")
 		child.Env = append(os.Environ(), "HBX_TEST_COEXIST=1", "IN_TS_TEST=true", "TS_DEBUG_NEVER_DIRECT_UDP=true")
 		if output, err := child.CombinedOutput(); err != nil {
 			t.Fatalf("relay-only coexistence: %v\n%s", err, output)
 		}
-		return
+		return false
 	}
 	netcheck.HookStartCaptivePortalDetection.SetForTest(func(context.Context, *netcheck.Client, *tailcfg.DERPMap, tailcfg.DERPRegionID, func(bool)) (<-chan struct{}, func()) {
 		return syncs.ClosedChan(), func() {}
 	})
+	return true
+}
+
+func TestCreatorTransportCoexistence(t *testing.T) {
+	if !relayOnly(t) {
+		return
+	}
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)

@@ -109,7 +109,7 @@ func NewServer(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, err
 	}
 	effectiveRegion := CloneDERPRegion(cfg.Region, cfg.DisableSTUN)
-	t, listener, err := newNodeTransport(ctx, k, effectiveRegion, cfg.DERPMapURL)
+	t, listener, effectiveRegion, err := newNodeTransport(ctx, k, effectiveRegion, cfg.DERPMapURL)
 	if err != nil {
 		return nil, fmt.Errorf("start encrypted transport: %w", err)
 	}
@@ -177,8 +177,8 @@ func (s *Server) Client(address string) *Client {
 	return s.ClientForLease(address, 0)
 }
 
-// ClientForLease scopes creator peer reuse to the verified target lease.
-// Zero is reserved for non-creator clients.
+// ClientForLease scopes outbound peer reuse to the verified target lease.
+// Zero denotes a legacy peer without a managed lease.
 func (s *Server) ClientForLease(address string, epoch int64) *Client {
 	c := clientWithKey(address, key.NodePrivate{}, s.cfg.DERPMapURL)
 	life, cancel := context.WithCancel(s.tail.life)
@@ -367,12 +367,13 @@ func (s *Server) validate(ctx context.Context, g protocol.Grant, peer string) (p
 	return sb, svc, nil
 }
 func (s *Server) handle(parent context.Context, c net.Conn) {
-	peer := s.tail.inboundKey(c.RemoteAddr())
-	if peer == "" {
+	peer := s.tail.acceptPeer(c.RemoteAddr())
+	if peer == nil {
 		_ = c.Close()
 		return
 	}
-	s.handleWithPeer(parent, c, peer)
+	defer s.tail.endStream(peer)
+	s.handleWithPeer(parent, c, peer.node.Key().String())
 }
 
 func (s *Server) handleWithPeer(parent context.Context, c net.Conn, peer string) {
@@ -785,11 +786,7 @@ func (c *Client) open(ctx context.Context, h protocol.ConnectHeader) (net.Conn, 
 	var closed <-chan struct{}
 	if c.shared != nil {
 		closed = c.shared.life.Done()
-		dial, cancel := context.WithCancel(ctx)
-		stop := context.AfterFunc(c.shared.life, cancel)
-		conn, err = c.shared.dial(dial, c.tail)
-		stop()
-		cancel()
+		conn, err = c.shared.dial(ctx, c.tail)
 	} else {
 		conn, err = c.tail.DialTCPPort(ctx, port)
 	}

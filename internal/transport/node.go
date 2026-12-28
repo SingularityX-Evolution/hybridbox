@@ -17,6 +17,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/tailscale/tailcat"
 	"github.com/tailscale/wireguard-go/device"
@@ -36,6 +37,7 @@ import (
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
 	"tailscale.com/types/netmap"
+	"tailscale.com/types/nettype"
 	"tailscale.com/types/views"
 	"tailscale.com/wgengine"
 	"tailscale.com/wgengine/filter"
@@ -56,6 +58,8 @@ type nodeTransport struct {
 
 	// Serialize peer updates separately from the lookups made by WireGuard.
 	update    sync.Mutex
+	inbound   int // guarded by update
+	notify    chan struct{}
 	nextID    tailcfg.NodeID
 	regions   map[tailcfg.DERPRegionID]*tailcfg.DERPRegion
 	mu        sync.RWMutex
@@ -68,9 +72,12 @@ type nodePeer struct {
 	psk  tailcat.PresharedKey
 	// Inbound peers use our listener PSK. Outbound peers use the destination
 	// PSK and may never initiate connections to our listener.
-	ready   chan struct{} // outbound only, closed on authenticated DERP ack
-	epoch   int64
-	handles map[*nodeDialer]struct{} // guarded by update
+	ready     chan struct{} // outbound only, closed on authenticated DERP ack
+	resetting bool          // suppress stale WireGuard config during rearm, guarded by mu
+	active    int           // established inbound streams, guarded by update
+	lastSeen  time.Time     // last inbound announcement or stream close, guarded by update
+	epoch     int64
+	handles   map[*nodeDialer]struct{} // guarded by update
 }
 
 func nodeIP(k key.NodePublic) netip.Addr {
@@ -103,22 +110,56 @@ func transportNode(id tailcfg.NodeID, pub key.NodePublic, dk key.DiscoPublic, re
 	}).View()
 }
 
-func newNodeTransport(ctx context.Context, k *tailcat.PrivateKey, region *tailcfg.DERPRegion, mapURL string) (*nodeTransport, net.Listener, error) {
+func validRegion(r *tailcfg.DERPRegion) bool {
+	return r != nil && r.RegionID > 0 && len(r.Nodes) > 0 && !slices.Contains(r.Nodes, nil)
+}
+
+// Expand shuffles nodes before selecting a region. Validate the map before
+// entering tailcat, including cached responses, under the same startup bound.
+func expandRegion(ctx context.Context, ci *tailcat.ConnInfo, url string, server bool) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	opts := []any{tailcat.DERPMapURL(url)}
+	if server {
+		opts = append(opts, tailcat.ExpandForServer)
+	}
+	dm, err := tailcat.FetchDERPMap(ctx, opts...)
+	if err != nil {
+		return err
+	}
+	if dm == nil || len(dm.Regions) == 0 {
+		return errors.New("empty relay map")
+	}
+	for id, r := range dm.Regions {
+		if !validRegion(r) || r.RegionID != id {
+			return errors.New("invalid relay map region")
+		}
+	}
+	if err := ci.Expand(ctx, dm); err != nil {
+		return err
+	}
+	if len(ci.Region) != 1 || !validRegion(ci.Region[0]) {
+		return errors.New("invalid selected relay region")
+	}
+	return nil
+}
+
+func newNodeTransport(ctx context.Context, k *tailcat.PrivateKey, region *tailcfg.DERPRegion, mapURL string) (*nodeTransport, net.Listener, *tailcfg.DERPRegion, error) {
 	if region == nil {
 		ci := tailcat.ConnInfo{RegionID: -1}
-		if err := ci.Expand(ctx, tailcat.ExpandForServer, tailcat.DERPMapURL(mapURL)); err != nil {
-			return nil, nil, err
+		if err := expandRegion(ctx, &ci, mapURL, true); err != nil {
+			return nil, nil, nil, err
 		}
 		region = ci.Region[0]
 	}
-	if region.RegionID <= 0 {
-		return nil, nil, errors.New("missing relay region ID")
+	if !validRegion(region) {
+		return nil, nil, nil, errors.New("invalid relay region or nodes")
 	}
 	pub := k.Private.Public()
 	dk := nodeDisco(k.Private)
 	ci := tailcat.ConnInfo{ServerPublic: tailcat.NodePublic{NodePublic: pub}, ServerDiscoPublic: tailcat.DiscoPublic{DiscoPublic: dk.Public()}, PresharedKey: k.Public.PresharedKey, Region: []*tailcfg.DERPRegion{region}}
 	n := &nodeTransport{
-		sys: tsd.NewSystem(), self: transportNode(1, pub, dk.Public(), region.RegionID),
+		notify: make(chan struct{}, 1), sys: tsd.NewSystem(), self: transportNode(1, pub, dk.Public(), region.RegionID),
 		disco: dk, psk: ci.PresharedKey, address: string(ci.Addr()),
 		nextID: 1, peers: make(map[netip.Addr]*nodePeer),
 		regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{region.RegionID: region},
@@ -127,9 +168,10 @@ func newNodeTransport(ctx context.Context, k *tailcat.PrivateKey, region *tailcf
 	ln, err := n.start(k.Private)
 	if err != nil {
 		n.Close()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return n, ln, nil
+	go n.maintainPeers()
+	return n, ln, region.Clone(), nil
 }
 
 func (n *nodeTransport) start(priv key.NodePrivate) (net.Listener, error) {
@@ -163,6 +205,7 @@ func (n *nodeTransport) start(priv key.NodePrivate) (net.Listener, error) {
 	ns.ProcessLocalIPs = true
 	// Only the bound in-stack socket can accept TCP. Never forward to the host.
 	ns.GetTCPHandlerForFlow = func(src, dst netip.AddrPort) (func(net.Conn), bool) { return nil, true }
+	ns.GetUDPHandlerForFlow = func(netip.AddrPort, netip.AddrPort) (func(nettype.ConnPacketConn), bool) { return nil, true }
 	sys.Tun.Get().Start()
 	local := n.self.Addresses().At(0)
 	var nets netipx.IPSetBuilder
@@ -178,6 +221,9 @@ func (n *nodeTransport) start(priv key.NodePrivate) (net.Listener, error) {
 	mc.SetPrivateKey(priv)
 	mc.SetDERPMap(&tailcfg.DERPMap{Regions: n.regions})
 	mc.SetNetworkMap(n.self, nil)
+	// An unmeasurable home must still be selected before a dial adds
+	// another relay to the fallback set.
+	mc.ForceSetNearestDERP(n.self.HomeDERP())
 	eng.SetSelfNode(n.self)
 	ns.UpdateNetstackIPs(&netmap.NetworkMap{NodeKey: n.self.Key(), SelfNode: n.self})
 	mc.SetNetworkUp(true)
@@ -232,20 +278,83 @@ func (n *nodeTransport) peer(ip netip.Addr) *nodePeer {
 }
 
 func (n *nodeTransport) peerConfig(k key.NodePublic) (wgcfg.PeerConfig, bool) {
-	p := n.peer(nodeIP(k))
-	if p == nil || p.node.Key() != k {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	p := n.peers[nodeIP(k)]
+	if p == nil || p.resetting || p.node.Key() != k {
 		return wgcfg.PeerConfig{}, false
 	}
 	return wgcfg.PeerConfig{AllowedIPs: []netip.Prefix{p.node.Addresses().At(0)}, PresharedKey: device.NoisePresharedKey(p.psk)}, true
 }
 
-func (n *nodeTransport) inboundKey(addr net.Addr) string {
-	if a, ok := addr.(*net.TCPAddr); ok {
-		if p := n.peer(a.AddrPort().Addr()); p != nil && p.ready == nil {
-			return p.node.Key().String()
+// Allow time for the WireGuard handshake and first TCP accept. Active
+// sessions are never evicted, even when there is no application traffic.
+const (
+	inboundIdleTTL  = 90 * time.Second
+	maxInboundPeers = 4096
+)
+
+func (n *nodeTransport) acceptPeer(addr net.Addr) *nodePeer {
+	a, ok := addr.(*net.TCPAddr)
+	if !ok {
+		return nil
+	}
+	n.update.Lock()
+	defer n.update.Unlock()
+	p := n.peer(a.AddrPort().Addr())
+	if p == nil || p.ready != nil || n.life.Err() != nil {
+		return nil
+	}
+	p.active++
+	return p
+}
+
+func (n *nodeTransport) endStream(p *nodePeer) {
+	n.update.Lock()
+	defer n.update.Unlock()
+	p.active--
+	p.lastSeen = time.Now()
+}
+
+// Only update mutates membership. Do not hold mu across engine callbacks.
+func (n *nodeTransport) reapInbound(now time.Time) {
+	n.update.Lock()
+	defer n.update.Unlock()
+	if n.life.Err() != nil {
+		return
+	}
+	for _, p := range n.peers {
+		if p.ready == nil && p.active == 0 && now.Sub(p.lastSeen) >= inboundIdleTTL {
+			n.removePeer(p)
 		}
 	}
-	return ""
+}
+
+func (n *nodeTransport) maintainPeers() {
+	tick := time.NewTicker(inboundIdleTTL / 6)
+	defer tick.Stop()
+	for {
+		select {
+		case <-n.life.Done():
+			return
+		case now := <-tick.C:
+			n.reapInbound(now)
+		case <-n.notify:
+			// Coalesce endpoint churn. A single worker advertises only to current
+			// handles and live inbound streams, never to historical idle keys.
+			n.update.Lock()
+			var peers []tailcfg.NodeView
+			for _, p := range n.peers {
+				if p.active > 0 || p.ready != nil {
+					peers = append(peers, p.node)
+				}
+			}
+			n.update.Unlock()
+			for _, peer := range peers {
+				n.advertise(peer)
+			}
+		}
+	}
 }
 
 func (n *nodeTransport) receive(region tailcfg.DERPRegionID, src key.NodePublic, pkt []byte) bool {
@@ -253,14 +362,14 @@ func (n *nodeTransport) receive(region tailcfg.DERPRegionID, src key.NodePublic,
 		return false
 	}
 	if tailcat.IsMeowedPacket(pkt) {
-		if p := n.peer(nodeIP(src)); p != nil && p.node.Key() == src && p.ready != nil && p.node.HomeDERP() == region {
-			n.mu.Lock()
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if p := n.peers[nodeIP(src)]; p != nil && p.node.Key() == src && p.ready != nil && p.node.HomeDERP() == region {
 			select {
 			case <-p.ready:
 			default:
 				close(p.ready)
 			}
-			n.mu.Unlock()
 		}
 	} else if claimed, dk, ok := tailcat.ParseMeowPing(pkt); ok && claimed == src && region == n.self.HomeDERP() {
 		// Do not re-enter magicsock from its read callback.
@@ -290,8 +399,9 @@ func (n *nodeTransport) onStatus(st *wgengine.Status, err error) {
 		return
 	}
 	n.endpoints = eps
-	for _, p := range n.peers {
-		go n.advertise(p.node)
+	select {
+	case n.notify <- struct{}{}:
+	default:
 	}
 }
 

@@ -320,7 +320,7 @@ func TestEgressEncryptedRevocationAndDaemonKill(t *testing.T) {
 			t.Fatal("compute gained sandbox lookup")
 		}
 		if peer == nil {
-			peer = source.Client(conn.Address)
+			peer = source.ClientForLease(conn.Address, g.TargetLeaseEpoch)
 			defer peer.Close()
 		}
 		path := filepath.Join(dir, action+".sock")

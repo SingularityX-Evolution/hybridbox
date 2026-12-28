@@ -52,11 +52,11 @@ func (d *nodeDialer) acquire(ctx context.Context, c *tailcat.Client) (*nodePeer,
 		return nil, errors.New("invalid transport destination")
 	}
 	if len(ci.Region) == 0 && c.DERPMapURL != "" {
-		if err := ci.Expand(ctx, tailcat.DERPMapURL(c.DERPMapURL)); err != nil {
+		if err := expandRegion(ctx, &ci, c.DERPMapURL, false); err != nil {
 			return nil, err
 		}
 	}
-	if len(ci.Region) != 1 || len(ci.Region[0].Nodes) == 0 {
+	if len(ci.Region) != 1 || !validRegion(ci.Region[0]) {
 		return nil, errors.New("missing or ambiguous destination region")
 	}
 	d.peer, err = d.n.addPeer(ci.ServerPublic.NodePublic, ci.ServerDiscoPublic.DiscoPublic, ci.PresharedKey, ci.Region[0], d)
@@ -96,7 +96,7 @@ func (n *nodeTransport) regionFor(r *tailcfg.DERPRegion) tailcfg.DERPRegionID {
 	}
 	n.regions = maps.Clone(n.regions)
 	n.regions[id] = remote
-	n.sys.MagicSock.Get().SetDERPMap(&tailcfg.DERPMap{Regions: n.regions})
+	n.sys.MagicSock.Get().SetDERPMapWithoutReSTUN(&tailcfg.DERPMap{Regions: n.regions})
 	return id
 }
 
@@ -111,12 +111,16 @@ func (n *nodeTransport) addPeer(k key.NodePublic, dk key.DiscoPublic, psk tailca
 		return nil, errors.New("invalid peer")
 	}
 	p := n.peer(ip)
-	// A new authenticated creator lease replaces the old session for all
+	// A new authenticated target lease replaces the old session for all
 	// sandboxes, even if the advertised key and address did not change.
-	if p != nil && p.node.Key() == k && d != nil && p.epoch > 0 && d.epoch > p.epoch {
+	if p != nil && p.node.Key() == k && d != nil && p.ready != nil && d.epoch > p.epoch {
 		for handle := range p.handles {
 			handle.cancel()
 		}
+		n.removePeer(p)
+		p = nil
+	}
+	if p != nil && remote != nil && p.node.Key() == k && p.ready == nil && p.active == 0 && time.Since(p.lastSeen) >= inboundIdleTTL {
 		n.removePeer(p)
 		p = nil
 	}
@@ -130,6 +134,8 @@ func (n *nodeTransport) addPeer(k key.NodePublic, dk key.DiscoPublic, psk tailca
 				return nil, errors.New("conflicting peer lease or region")
 			}
 			p.handles[d] = struct{}{}
+		} else {
+			p.lastSeen = time.Now()
 		}
 		return p, nil
 	}
@@ -140,6 +146,12 @@ func (n *nodeTransport) addPeer(k key.NodePublic, dk key.DiscoPublic, psk tailca
 		p.ready = make(chan struct{})
 		p.epoch = d.epoch
 		p.handles = map[*nodeDialer]struct{}{d: {}}
+	} else {
+		if n.inbound >= maxInboundPeers {
+			return nil, errors.New("inbound peer limit reached")
+		}
+		n.inbound++
+		p.lastSeen = time.Now()
 	}
 	n.nextID++
 	p.node = transportNode(n.nextID, k, dk, region)
@@ -164,6 +176,9 @@ func (n *nodeTransport) release(p *nodePeer, d *nodeDialer) {
 func (n *nodeTransport) removePeer(p *nodePeer) {
 	n.mu.Lock()
 	delete(n.peers, nodeIP(p.node.Key()))
+	if p.ready == nil {
+		n.inbound--
+	}
 	id := p.node.HomeDERP()
 	drop := id != n.self.HomeDERP()
 	if drop {
@@ -180,55 +195,122 @@ func (n *nodeTransport) removePeer(p *nodePeer) {
 	if drop {
 		n.regions = maps.Clone(n.regions)
 		delete(n.regions, id)
-		n.sys.MagicSock.Get().SetDERPMap(&tailcfg.DERPMap{Regions: n.regions})
+		n.sys.MagicSock.Get().SetDERPMapWithoutReSTUN(&tailcfg.DERPMap{Regions: n.regions})
 	}
 }
 
-// As in tailcat.Client.Ping, retry only the idempotent peer announcement,
-// never a grant or an operation. The caller's shorter deadline still wins.
-func (d *nodeDialer) up(ctx context.Context, c *tailcat.Client) (tailcfg.NodeView, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+// up runs only pre-grant operations. A restarted legacy target can retain
+// its keys and address but forget our registration. Give a cached path a
+// short first attempt, then share one renewed handshake across all handles.
+// Never replay the application header or extend the caller's deadline.
+func (d *nodeDialer) up(ctx context.Context, c *tailcat.Client, attempt func(context.Context, *nodePeer) error) error {
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	p, err := d.acquire(ctx, c)
+	stop := context.AfterFunc(d.life, cancel)
+	defer stop()
+	// Map expansion and announcements share the original setup budget.
+	setup, finishSetup := context.WithTimeout(ctx, 10*time.Second)
+	defer finishSetup()
+	p, err := d.acquire(setup, c)
 	if err != nil {
-		return tailcfg.NodeView{}, err
+		return err
 	}
+	d.n.mu.RLock()
+	ready := p.ready
+	d.n.mu.RUnlock()
 	select {
-	case <-p.ready:
-		return p.node, nil
+	case <-ready:
+		first, finish := context.WithTimeout(setup, 750*time.Millisecond)
+		err = attempt(first, p)
+		finish()
+		if err == nil || setup.Err() != nil || d.life.Err() != nil {
+			return err
+		}
+		ready, err = d.rearm(p, ready)
+		if err != nil {
+			return err
+		}
 	default:
 	}
+	if err := d.announce(setup, p, ready); err != nil {
+		return err
+	}
+	return attempt(ctx, p)
+}
+
+// rearm serializes with lease replacement and last-handle close. Only the
+// first failed attempt for a given ready channel may invalidate its session.
+func (d *nodeDialer) rearm(p *nodePeer, old chan struct{}) (chan struct{}, error) {
+	n := d.n
+	n.update.Lock()
+	defer n.update.Unlock()
+	k := p.node.Key()
+	ip := nodeIP(k)
+	if d.life.Err() != nil || n.peer(ip) != p {
+		return nil, net.ErrClosed
+	}
+	if p.ready != old {
+		return p.ready, nil
+	}
+	n.mu.Lock()
+	p.ready = make(chan struct{})
+	// The previous session may still have sockets whose FIN was lost on
+	// restart. Forget only the cached WireGuard session, retaining routes,
+	// TCP sockets, peer bindings and handles. A scheduled rekey alone may
+	// be throttled until after the caller's deadline.
+	p.resetting = true
+	n.mu.Unlock()
+	n.sys.Engine.Get().SyncDevicePeer(k)
+	n.mu.Lock()
+	p.resetting = false
+	n.mu.Unlock()
+	return p.ready, nil
+}
+
+func (d *nodeDialer) announce(ctx context.Context, p *nodePeer, ready <-chan struct{}) error {
 	pkt := tailcat.EncodeMeowPing(d.n.self.Key(), d.n.self.DiscoKey())
 	retry := time.NewTicker(time.Second)
 	defer retry.Stop()
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		d.n.sys.MagicSock.Get().SendDERPPacketTo(p.node.Key(), p.node.HomeDERP(), pkt)
 		select {
-		case <-p.ready:
+		case <-ready:
 			go d.n.advertise(p.node)
-			return p.node, nil
-		case <-d.life.Done():
-			return tailcfg.NodeView{}, net.ErrClosed
+			return nil
 		case <-ctx.Done():
-			return tailcfg.NodeView{}, ctx.Err()
+			return ctx.Err()
 		case <-retry.C:
 		}
 	}
 }
 
 func (d *nodeDialer) dial(ctx context.Context, c *tailcat.Client) (net.Conn, error) {
-	dst, err := d.up(ctx, c)
-	if err != nil {
-		return nil, err
-	}
-	return d.n.stack.DialContextTCP(ctx, netip.AddrPortFrom(nodeIP(dst.Key()), port))
+	var conn net.Conn
+	err := d.up(ctx, c, func(ctx context.Context, p *nodePeer) error {
+		tcp, err := d.n.stack.DialContextTCP(ctx, netip.AddrPortFrom(nodeIP(p.node.Key()), port))
+		if err != nil {
+			return err
+		}
+		conn = tcp
+		return nil
+	})
+	return conn, err
 }
 
 func (d *nodeDialer) ping(ctx context.Context, c *tailcat.Client) (*ipnstate.PingResult, error) {
-	dst, err := d.up(ctx, c)
-	if err != nil {
-		return nil, err
-	}
+	var res *ipnstate.PingResult
+	err := d.up(ctx, c, func(ctx context.Context, p *nodePeer) error {
+		var err error
+		res, err = d.pingPeer(ctx, p.node)
+		return err
+	})
+	return res, err
+}
+
+func (d *nodeDialer) pingPeer(ctx context.Context, dst tailcfg.NodeView) (*ipnstate.PingResult, error) {
 	ch := make(chan *ipnstate.PingResult, 1)
 	d.n.sys.MagicSock.Get().Ping(dst, new(ipnstate.PingResult), 0, func(r *ipnstate.PingResult) {
 		select {
