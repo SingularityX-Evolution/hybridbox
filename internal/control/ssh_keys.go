@@ -76,7 +76,7 @@ func (s *Server) revokeSSH(tx *storeTx, id, subject string) error {
 			}
 		}
 	}
-	s.revocations.MarkTx(tx)
+	// revokeGrant already wakes revocation watchers for actual live grants.
 	return bumpPolicy(tx)
 }
 
@@ -111,6 +111,7 @@ func (s *Server) disableSSH(tx *storeTx, b protocol.Sandbox, subject string) err
 	if e = put(tx, sshKeysKind, b.ID, k); e != nil {
 		return e
 	}
+	s.markSSHChange(tx, b)
 	if err := s.revokeSSH(tx, b.ID, subject); err != nil {
 		return err
 	}
@@ -287,6 +288,7 @@ func (s *Server) sshRoute(w http.ResponseWriter, r *http.Request, a actor, id, p
 			if e := put(tx, sshKeysKind, id, sets); e != nil {
 				return e
 			}
+			s.markSSHChange(tx, b)
 			if e := s.revokeSSH(tx, id, sub); e != nil {
 				return e
 			}

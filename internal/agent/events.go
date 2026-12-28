@@ -12,13 +12,13 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
-func (a *agent) eventsPath(after uint64, timeoutMS int) string {
+func (a *agent) eventsPath(after, sshAfter uint64, timeoutMS int) string {
 	base := a.leasePath("/v1/nodes/self/events")
 	sep := "?"
 	if strings.Contains(base, "?") {
 		sep = "&"
 	}
-	return fmt.Sprintf("%s%safter=%d&timeout_ms=%d", base, sep, after, timeoutMS)
+	return fmt.Sprintf("%s%safter=%d&timeout_ms=%d&ssh_after=%d", base, sep, after, timeoutMS, sshAfter)
 }
 
 func (a *agent) revocationEventsSupported() bool {
@@ -58,7 +58,7 @@ func triggerSync(syncNow chan<- struct{}) {
 // and activates automatically in-process once an upgraded control plane
 // advertises the capability.
 func (a *agent) watchRevocationEvents(ctx context.Context, syncNow chan<- struct{}) {
-	var seq uint64
+	var seq, sshSeq uint64
 	backoff := 200 * time.Millisecond
 	mismatchBase := a.eventsMismatchBase
 	if mismatchBase <= 0 {
@@ -101,8 +101,11 @@ func (a *agent) watchRevocationEvents(ctx context.Context, syncNow chan<- struct
 			}
 		}
 		reqCtx, cancel := context.WithTimeout(ctx, reqTimeout)
-		var ev protocol.NodeEvents
-		err := a.control.Do(reqCtx, "GET", a.eventsPath(seq, timeoutMS), nil, &ev, "")
+		var ev struct {
+			protocol.NodeEvents
+			SSHSeq *uint64 `json:"ssh_seq,omitempty"`
+		}
+		err := a.control.Do(reqCtx, "GET", a.eventsPath(seq, sshSeq, timeoutMS), nil, &ev, "")
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
@@ -166,6 +169,10 @@ func (a *agent) watchRevocationEvents(ctx context.Context, syncNow chan<- struct
 		}
 		// Apply received revocations BEFORE advancing cursor seq.
 		applied := a.applyImmediateRevocations(ev.RevokedGrants, ev.RevokedLinks)
+		if ev.SSHSeq != nil && *ev.SSHSeq != sshSeq {
+			sshSeq = *ev.SSHSeq
+			triggerSync(a.sshDirty)
+		}
 		restarted := ev.Seq < seq
 		if restarted || ev.Seq > seq {
 			seq = ev.Seq

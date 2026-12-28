@@ -170,11 +170,17 @@ func (a *app) create(ctx context.Context, args []string) error {
 		return e
 	}
 	b.NetworkPolicy = policy
+	if wait.wait && !wait.skip {
+		a.waitProgress("allocating sandbox %s", name)
+	}
 	var op protocol.Operation
 	if e = c.Do(ctx, "POST", "/v1/sandboxes", b, &op, *idem); e != nil {
 		return fmt.Errorf("create request %s: %w", *idem, e)
 	}
-	return a.finishOperation(ctx, c, op, wait)
+	if wait.wait && !wait.skip {
+		return a.waitCreate(ctx, c, op, name, wait.timeout)
+	}
+	return a.print(op)
 }
 func (a *app) action(ctx context.Context, action string, args []string) error {
 	fs := a.flags(action)

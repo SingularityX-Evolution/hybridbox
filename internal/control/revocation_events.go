@@ -17,11 +17,54 @@ import (
 // control transaction commits grant/link revocations. It uses its own mutex so
 // waiting HTTP requests never hold Server.mu.
 type revocationBroker struct {
-	mu        sync.Mutex
-	seq       uint64
-	ch        chan struct{}
-	closed    bool
-	pendingTx map[*storeTx]bool
+	mu         sync.Mutex
+	seq        uint64
+	ch         chan struct{}
+	closed     bool
+	pendingTx  map[*storeTx]bool
+	pendingSSH map[*storeTx]map[sshNode]bool
+	ssh        map[sshNode]*sshCursor
+}
+
+// SSH changes are hints, scoped independently of the global revocation
+// sequence. Keep one cursor per node, never keys, subjects or event history.
+type sshNode struct{ project, id string }
+type sshCursor struct {
+	seq uint64
+	ch  chan struct{}
+}
+
+func (s *Server) markSSHChange(tx *storeTx, box protocol.Sandbox) {
+	if box.Desired != "running" || box.Observed != "running" || box.Readiness != "ready" || box.BootID == "" || box.AccessRevoked {
+		return
+	}
+	b := &s.revocations
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.pendingSSH == nil {
+		b.pendingSSH = make(map[*storeTx]map[sshNode]bool)
+	}
+	if b.pendingSSH[tx] == nil {
+		b.pendingSSH[tx] = make(map[sshNode]bool)
+	}
+	b.pendingSSH[tx][sshNode{s.projectOf(box.Project), box.NodeID}] = true
+}
+
+func (b *revocationBroker) sshCursorLocked(node sshNode) *sshCursor {
+	if b.ssh == nil {
+		b.ssh = make(map[sshNode]*sshCursor)
+	}
+	if b.ssh[node] == nil {
+		b.ssh[node] = &sshCursor{ch: make(chan struct{})}
+	}
+	return b.ssh[node]
+}
+
+func (b *revocationBroker) sshSnapshot(node sshNode) (uint64, <-chan struct{}) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	c := b.sshCursorLocked(node)
+	return c.seq, c.ch
 }
 
 func (b *revocationBroker) initLocked() {
@@ -42,6 +85,7 @@ func (b *revocationBroker) MarkTx(tx *storeTx) {
 func (b *revocationBroker) ClearTx(tx *storeTx) {
 	b.mu.Lock()
 	delete(b.pendingTx, tx)
+	delete(b.pendingSSH, tx)
 	b.mu.Unlock()
 }
 
@@ -49,6 +93,16 @@ func (b *revocationBroker) CommitTx(tx *storeTx) {
 	b.mu.Lock()
 	shouldBroadcast := b.pendingTx[tx]
 	delete(b.pendingTx, tx)
+	targets := b.pendingSSH[tx]
+	delete(b.pendingSSH, tx)
+	if !b.closed {
+		for node := range targets {
+			c := b.sshCursorLocked(node)
+			c.seq++
+			close(c.ch)
+			c.ch = make(chan struct{})
+		}
+	}
 	if !shouldBroadcast || b.closed {
 		b.mu.Unlock()
 		return
@@ -197,6 +251,13 @@ func isNodeAuthOrLeaseError(err error) bool {
 	return errors.As(err, &ae) && ae.status >= 400 && ae.status < 500
 }
 
+// Only clients supplying ssh_after opt into the optional cursor. Older
+// controls ignore the query parameter and older agents retain the original wire format.
+type nodeEvents struct {
+	protocol.NodeEvents
+	SSHSeq *uint64 `json:"ssh_seq,omitempty"`
+}
+
 // serveNodeEvents implements GET /v1/nodes/self/events?after=SEQ&timeout_ms=MS
 // without holding Server.mu while waiting. On any revocation commit, waiting
 // nodes wake immediately and receive node/project-scoped live revocations.
@@ -209,6 +270,15 @@ func (s *Server) serveNodeEvents(w http.ResponseWriter, r *http.Request, a actor
 			return
 		}
 		after = v
+	}
+	sshAfter, wantsSSH := uint64(0), r.URL.Query().Has("ssh_after")
+	if wantsSSH {
+		v, err := strconv.ParseUint(r.URL.Query().Get("ssh_after"), 10, 64)
+		if err != nil {
+			writeError(w, fail(400, "invalid_request", "invalid SSH event sequence"))
+			return
+		}
+		sshAfter = v
 	}
 	timeout := 20 * time.Second
 	if raw := r.URL.Query().Get("timeout_ms"); raw != "" {
@@ -266,91 +336,62 @@ func (s *Server) serveNodeEvents(w http.ResponseWriter, r *http.Request, a actor
 		}, nil
 	}
 
-	readInitial := func() (protocol.NodeEvents, uint64, <-chan struct{}, bool, error) {
+	// Reauthorize and sample both cursors under Server.mu, including on
+	// timeout. A commit racing the timer cannot advance an unseen cursor.
+	var waitCh, sshCh <-chan struct{}
+	readEvents := func(waited bool) (nodeEvents, error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		cur := a
-		if err := s.authorizeIdentity(r, &cur, ""); err != nil {
-			return protocol.NodeEvents{}, 0, nil, false, err
+		ev := nodeEvents{NodeEvents: protocol.NodeEvents{Seq: after}}
+		err := s.authorizeIdentity(r, &cur, "")
+		if err == nil {
+			instance, epoch := leaseRequestProof(r)
+			_, err = s.checkNodeLease(*cur.node, instance, epoch)
 		}
-		instance, epoch := leaseRequestProof(r)
-		if _, err := s.checkNodeLease(*cur.node, instance, epoch); err != nil {
-			return protocol.NodeEvents{}, 0, nil, false, err
-		}
-		seq, waitCh, closed := s.revocations.Snapshot()
-		if closed {
-			return protocol.NodeEvents{Seq: seq}, seq, waitCh, true, nil
-		}
-		// Only wait when client is already caught up (seq == after). Both
-		// seq > after (missed events) and seq < after (control plane restart)
-		// return immediately so the agent never stalls or skips revocations.
-		if seq == after {
-			return protocol.NodeEvents{Seq: after}, seq, waitCh, false, nil
-		}
-		ev, err := buildEventsLocked(cur, seq)
 		if err != nil {
-			return protocol.NodeEvents{}, 0, nil, false, err
-		}
-		return ev, seq, waitCh, false, nil
-	}
-
-	readAfterWait := func() (protocol.NodeEvents, error) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		cur := a
-		if err := s.authorizeIdentity(r, &cur, ""); err != nil {
-			if isNodeAuthOrLeaseError(err) {
-				// Node was revoked or project disabled while waiting: emit
-				// minimal stop-streams signal with zero cross-tenant data.
-				return protocol.NodeEvents{Seq: after, StopStreams: true}, nil
+			if waited && isNodeAuthOrLeaseError(err) {
+				// Fail closed with no tenant data after lease or identity loss.
+				ev.StopStreams = true
+				return ev, nil
 			}
-			return protocol.NodeEvents{}, err
+			return ev, err
 		}
-		instance, epoch := leaseRequestProof(r)
-		if _, err := s.checkNodeLease(*cur.node, instance, epoch); err != nil {
-			if isNodeAuthOrLeaseError(err) {
-				// Lease expired or rotated while waiting: immediately stop streams.
-				return protocol.NodeEvents{Seq: after, StopStreams: true}, nil
+		seq, ch, closed := s.revocations.Snapshot()
+		if closed {
+			return ev, nil
+		}
+		if wantsSSH && s.online(*cur.node) {
+			current, changed := s.revocations.sshSnapshot(sshNode{cur.project, cur.node.ID})
+			sshCh = changed
+			if current != sshAfter {
+				ev.SSHSeq = &current
 			}
-			return protocol.NodeEvents{}, err
 		}
-		// Re-check sequence under Server.mu so a commit racing with timer.C
-		// always delivers the full revocation payload instead of advancing seq
-		// with an empty timeout response.
-		seq, _, closed := s.revocations.Snapshot()
-		if closed || seq == after {
-			return protocol.NodeEvents{Seq: after}, nil
+		if seq != after {
+			// A lower sequence also requires a snapshot after a restart.
+			ev.NodeEvents, err = buildEventsLocked(cur, seq)
+		} else if ev.SSHSeq == nil && !waited {
+			waitCh = ch
 		}
-		return buildEventsLocked(cur, seq)
+		return ev, err
 	}
-
-	ev, seq, waitCh, closed, err := readInitial()
+	ev, err := readEvents(false)
+	if err == nil && waitCh != nil {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-waitCh:
+		case <-sshCh:
+		case <-timer.C:
+		case <-r.Context().Done():
+			return
+		}
+		ev, err = readEvents(true)
+	}
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	if closed || seq != after {
-		write(w, http.StatusOK, ev)
-		return
-	}
-
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case <-waitCh:
-		ev, err = readAfterWait()
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		write(w, http.StatusOK, ev)
-	case <-timer.C:
-		ev, err = readAfterWait()
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		write(w, http.StatusOK, ev)
-	case <-r.Context().Done():
-	}
+	write(w, http.StatusOK, ev)
 }

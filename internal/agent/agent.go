@@ -75,6 +75,8 @@ type agent struct {
 	resCursor          string
 	obsCursor          string
 	eventsWake         chan struct{}
+	sshDirty           chan struct{}
+	sshWake            chan struct{}
 	eventsTimeoutMS    int
 	eventsMismatchBase time.Duration
 	activeID           string
@@ -220,15 +222,22 @@ func Run(parent context.Context, c Config) (returnErr error) {
 			returnErr = cleanupErr
 		}
 	}()
+	return a.syncLoop(ctx, wake, failures, time.Second)
+}
+
+func (a *agent) syncLoop(ctx context.Context, wake chan<- struct{}, failures <-chan error, sshInterval time.Duration) error {
 	syncNow := make(chan struct{}, 1)
 	if a.transport != nil {
+		a.sshDirty = make(chan struct{}, 1)
+		a.sshWake = make(chan struct{}, 1)
 		go a.watchRevocationEvents(ctx, syncNow)
-		go a.syncSSH(ctx)
+		go a.syncSSH(ctx, sshInterval)
 	}
-	tick := time.NewTicker(c.PollInterval)
+	tick := time.NewTicker(a.cfg.PollInterval)
 	defer tick.Stop()
+	var refreshSSH bool
 	for {
-		err = a.sync(ctx)
+		err := a.sync(ctx)
 		if err != nil {
 			var api *client.Error
 			if errors.As(err, &api) && api.Status >= 400 && api.Status < 500 {
@@ -240,6 +249,12 @@ func Run(parent context.Context, c Config) (returnErr error) {
 			}
 			a.expirePolicy()
 		}
+		if refreshSSH && err == nil {
+			// The first key creates an SSH target. Refresh the authoritative
+			// commands snapshot before waking the single SSH cache owner.
+			triggerSync(a.sshWake)
+			refreshSSH = false
+		}
 		select {
 		case wake <- struct{}{}:
 		default:
@@ -250,6 +265,20 @@ func Run(parent context.Context, c Config) (returnErr error) {
 		case err = <-failures:
 			return err
 		case <-syncNow:
+		case <-a.sshDirty:
+			// Bound coalescing even under continuous writes. A change during
+			// sync remains queued for the next pass. Never block revocations.
+			refreshSSH = true
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-syncNow:
+			case <-time.After(20 * time.Millisecond):
+			}
+			select {
+			case <-a.sshDirty:
+			default:
+			}
 		case <-tick.C:
 		}
 	}
