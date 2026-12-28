@@ -65,8 +65,8 @@ func setupTerminal(t *testing.T) *terminalFixture {
 	f := &terminalFixture{fixture: setup(t), streams: make(chan *testTerminal, 8), grantTTL: time.Minute}
 	f.cookie, f.csrf = f.login("alice")
 	f.s.terminalPolicy.checkInterval = time.Hour // tests enable short explicit renewals where needed.
-	f.s.dialTerminal = func(ctx context.Context, token string, identity Identity, id string, req protocol.TerminalRequest) (terminalStream, time.Time, error) {
-		if token == "" || identity.Subject != "alice" || id != "sbx-test" || req.Validate() != nil {
+	f.s.dialTerminal = func(ctx context.Context, current streamToken, identity Identity, id string, req protocol.TerminalRequest) (terminalStream, time.Time, error) {
+		if token, err := current(ctx); err != nil || token == "" || identity.Subject != "alice" || id != "sbx-test" || req.Validate() != nil {
 			return nil, time.Time{}, errors.New("invalid authenticated dial")
 		}
 		f.dials.Add(1)
@@ -279,7 +279,7 @@ func TestTerminalGrantRequestUsesAuthenticatedPinnedControl(t *testing.T) {
 	defer control.Close()
 	f.s.cfg.ControlURL = control.URL
 	f.s.controlClient = control.Client()
-	stream, _, err := f.s.openTerminal(context.Background(), "verified-test-token", Identity{Subject: "alice", Role: "operator", Project: "test-project"}, "sbx-test", protocol.TerminalRequest{Cols: 80, Rows: 24})
+	stream, _, err := f.s.openTerminal(context.Background(), fixedToken("verified-test-token"), Identity{Subject: "alice", Role: "operator", Project: "test-project"}, "sbx-test", protocol.TerminalRequest{Cols: 80, Rows: 24})
 	if stream != nil || err == nil {
 		t.Fatal("invalid grant accepted")
 	}
@@ -319,7 +319,7 @@ func TestTerminalRenewalUsesOriginalGrantAndSessionToken(t *testing.T) {
 
 func TestTerminalOldNodeReportsRequiredUpgrade(t *testing.T) {
 	f := setupTerminal(t)
-	f.s.dialTerminal = func(context.Context, string, Identity, string, protocol.TerminalRequest) (terminalStream, time.Time, error) {
+	f.s.dialTerminal = func(context.Context, streamToken, Identity, string, protocol.TerminalRequest) (terminalStream, time.Time, error) {
 		return nil, time.Time{}, errTerminalRenewalUnsupported
 	}
 	c, _, err := f.dial(f.cookie, f.s.cfg.PublicOrigin, "")
@@ -658,4 +658,8 @@ func TestTransportClientDrainTCPSafeOnNilAndUnusedClient(t *testing.T) {
 	if err := unused.DrainTCP(ctx); err != nil {
 		t.Fatalf("unused client DrainTCP returned error: %v", err)
 	}
+}
+
+func fixedToken(token string) streamToken {
+	return func(context.Context) (string, error) { return token, nil }
 }

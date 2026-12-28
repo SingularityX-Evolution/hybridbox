@@ -111,7 +111,7 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request, v *session, ident
 		return
 	}
 	checkCtx, stopCheck := context.WithTimeout(r.Context(), s.terminalPolicy.checkTimeout)
-	accessErr := s.checkSandboxUse(checkCtx, v.token, identity.Project, id)
+	accessErr := s.checkSandboxUse(checkCtx, s.token(v), identity.Project, id)
 	stopCheck()
 	if accessErr != nil {
 		s.mu.Lock()
@@ -131,8 +131,8 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request, v *session, ident
 		return
 	}
 	deadline := s.now().Add(fileRequestTimeout)
-	if v.expires.Before(deadline) {
-		deadline = v.expires
+	if end := s.expiry(v); end.Before(deadline) {
+		deadline = end
 	}
 	ctx, cancel := context.WithDeadline(r.Context(), deadline)
 	defer cancel()
@@ -274,7 +274,7 @@ func (s *Server) filePeer(ctx context.Context, v *session, identity Identity, id
 		return peer, nil
 	}
 	openCtx, stop := context.WithTimeout(ctx, fileDialTimeout)
-	client, expires, err := s.dialFiles(openCtx, v.token, identity, id)
+	client, expires, err := s.dialFiles(openCtx, s.token(v), identity, id)
 	openErr := openCtx.Err()
 	stop()
 	if err != nil || openErr != nil {
@@ -283,8 +283,8 @@ func (s *Server) filePeer(ctx context.Context, v *session, identity Identity, id
 		}
 		return nil, errors.New("file connection unavailable")
 	}
-	if v.expires.Before(expires) {
-		expires = v.expires
+	if end := s.expiry(v); end.Before(expires) {
+		expires = end
 	}
 	if client == nil || ctx.Err() != nil || !s.now().Before(expires) || expires.Sub(s.now()) > 5*time.Minute {
 		if client != nil {

@@ -239,7 +239,7 @@ func setupPreview(t *testing.T, previewBaseDomain string) *previewFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.s.dialPreview = func(ctx context.Context, token string, ident Identity, sandboxID string, generation int64, port int, onClosed func()) (previewTransport, error) {
+	f.s.dialPreview = func(ctx context.Context, current streamToken, ident Identity, sandboxID string, generation int64, port int, onClosed func()) (previewTransport, error) {
 		f.dialCount.Add(1)
 		f.mu.Lock()
 		addr := f.upstreamAddr
@@ -784,7 +784,7 @@ func TestOwnedPreviewTransportRenewalDenialNoDeadlockAndClosesWS(t *testing.T) {
 	}
 	s.sessions[parent.id] = parent
 
-	pool, err := s.getPreviewPool(context.Background(), parent, parent.token, ident, "sbx-one", 3, 3000)
+	pool, err := s.getPreviewPool(context.Background(), parent, ident, "sbx-one", 3, 3000)
 	if err != nil {
 		t.Fatalf("getPreviewPool with real openPreviewTransport failed: %v", err)
 	}

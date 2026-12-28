@@ -2,6 +2,47 @@
 
 [本地桥](../scripts/console.py)通过已登录的开发客户端访问控制面。Web SSO 部署使用独立的 [OIDC 网关](../internal/websso/server.go)。登录页和控制台共用控制台目录中的 `prefs.js`、`theme.css` 和 `favicon.svg`，不使用[入口页](../sites/landing/README.md)的样式。
 
+## SSO 长会话
+
+浏览器只保存随机的 `__Host-sbx-session`（`Secure`、`HttpOnly`、`SameSite=Lax`）。Go 网关处理 OIDC 回调、邀请确认、项目切换和退出。它按会话合并并发刷新，每次通过控制面复核当前项目和角色。Python 桥接收回环请求中的短期 ID 令牌、独立的桥端标识和项目，复核身份后创建临时 CLI 配置。桥端标识在令牌轮换和网关恢复时更换。刷新凭据仅由网关保管。
+
+### 七天配置
+
+在现有 `websso.json` 中加入或更新以下字段。示例使用固定七天期限，适用于单机 Linux 网关。
+
+```json
+{
+  "session_ttl_seconds": 604800,
+  "session_idle_ttl_seconds": 0,
+  "session_store_path": "/var/lib/hybridbox/web-sessions/browser.bin",
+  "session_store_key_file": "/etc/hybridbox/web-session.key"
+}
+```
+
+- `session_ttl_seconds` 从登录时起计算，默认 3600，范围 60 至 2592000 秒。无刷新凭据时还受 ID 令牌期限约束。不支持 `offline_access` 的提供方可以设置 `disable_offline_access` 为 `true`。
+- 如需空闲超时，可以把 `session_idle_ttl_seconds` 设为 60 至绝对期限之间的秒数。成功通过身份复核的页面和 API 请求（包括轮询）才会延长空闲期限。每累计空闲期限的十分之一或 60 秒（取较短值）更新快照和 Cookie，始终受登录时的绝对期限限制。终端和预览连接自身不延长浏览器会话。
+- 两个存储字段同时省略时只保存在内存。启用时使用独立、稳定的 32 字节原始随机密钥文件，权限 `0600`，通过安全渠道预置。密钥与快照分开管控，禁止放进仓库、命令行参数或日志。路径必须是无符号链接的绝对路径。快照专用目录由网关用户拥有，权限 `0700`，文件 `0600`。使用支持目录锁、原子替换和同步写入的本地文件系统。
+- 在 `console-sso.json` 设 `session_ttl_seconds` 为 `604800`，并建议将 `session_runtime_dir` 设为 `/run/hybridbox-console-sessions`。预置由桥端用户拥有的专用 `0700` 内存目录，例如使用 systemd 的 `RuntimeDirectory` 和 `RuntimeDirectoryMode=0700`。桥端 CLI 的 `client.json` 包含短期 ID 令牌，权限 `0600`，有效期受该令牌限制。原有默认路径是状态目录下的 `console-sessions`。切换目录前先正常停止旧桥，确认旧缓存已清理。桥端重启后由网关下次请求重建缓存。
+
+在 Dex 现有 `expiry` 中保留短 ID 令牌和其他设置，给刷新凭据设置明确的上限，保留每次轮换。确认 Dex 的存储跨重启保留。此策略作用于同一 Dex 的其他客户端，变更前需一并评估。参见 [Dex 令牌期限](https://dexidp.io/docs/configuration/tokens/)和 [GitHub 连接器](https://dexidp.io/docs/connectors/github/)。
+
+```yaml
+expiry:
+  idTokens: 1h
+  refreshTokens:
+    validIfNotUsedFor: 168h
+    absoluteLifetime: 168h
+    disableRotation: false
+```
+
+### 重启与失效
+
+网关在 ID 令牌到期前五分钟内或到期后的首次请求尝试续期。刷新成功后校验签名、签发方、受众、期限及原主体。授权永久失效时删除会话，API 返回 401。暂时无法刷新时仍可用未过期的原令牌，已过期则返回 503 并保留会话。若提供方已消费授权但响应丢失，下一次交换可能被拒绝，此时需要重新登录。
+
+网关最多保留 256 个会话，AES-256-GCM 快照上限 32 MiB，每次原子替换。单个快照目录只允许一个网关进程，切换时需等旧进程释放锁。恢复时剔除过期条目，重新校验实时权限。登录事务、预览授权和活动连接不会跨重启恢复。首次从纯内存模式切换时，现有用户需要重新登录。
+
+快照认证失败会阻止启动。保留现场，核对密钥、来源、签发方、客户端及控制面配置。不要回放旧备份，旧数据可能含有已退出的会话和已轮换的凭据。若撤销或轮换无法写入，网关尝试删除过期快照并报告存储错误。删除也失败时，修复存储并隔离旧快照后再启动。
+
 ## 本地实验室
 
 在 Apple 芯片 Mac 上准备 Lima、构建产物与[镜像](../images/README.md)。将 `SBX_ENVIRONMENT` 指向 `scripts/prepare-mac.py` 生成的单个环境 JSON 文件。以下命令启动本地实验室，后续在控制台创建实例会分配实际的 VM 和磁盘。

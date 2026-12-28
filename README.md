@@ -24,7 +24,7 @@ Design notes in this repository: [架构总览](docs/hybridbox-architecture.md) 
   </picture>
 </p>
 
-Developers use `hbx` or the Web console to request sandboxes. The control plane (`hbx control serve`) checks permissions and quotas, then the selected node (`hbx agent`) starts the VM. A short-lived grant authorizes a direct connection or a DERP relay. For creator-side egress, run `hbx daemon` on your workstation. See the [architecture overview](docs/hybridbox-architecture.md) for the full lifecycle.
+Developers use `hbx` or the Web console to request sandboxes. The control plane (`hbx control serve`) checks permissions and quotas, then the selected node (`hbx agent`) starts the VM. A short-lived grant authorizes a direct connection or a DERP relay. For creator-side egress, run `hbx daemon` on your workstation. See the [architecture overview](docs/hybridbox-architecture.md) for the full lifecycle. The [Web SSO guide](docs/web-console.md#sso-长会话) covers bounded browser sessions, server-side OIDC refresh and encrypted restart recovery.
 
 ### Core Capabilities
 

@@ -29,7 +29,9 @@ func (v *session) payload(view sessionView) map[string]any {
 }
 
 func (s *Server) sessionPayload(v *session, view sessionView) map[string]any {
+	s.mu.Lock()
 	payload := v.payload(view)
+	s.mu.Unlock()
 	payload["preview_enabled"] = s.cfg.PreviewBaseDomain != ""
 	if s.cfg.PreviewBaseDomain != "" {
 		payload["preview_base_domain"] = s.cfg.PreviewBaseDomain
@@ -85,6 +87,10 @@ func (s *Server) bindSession(v *session, previous *Identity, next sessionView) e
 		return errDenied
 	}
 	v.identity, v.workspaces, v.canCreateTeam = next.Identity, next.Workspaces, next.CanCreateTeam
+	var saveErr error
+	if current != next.Identity {
+		saveErr = s.commitBinding()
+	}
 	if current != next.Identity || v.bridgeCtx == nil {
 		v.cancelBridge()
 		v.bridgeCtx, v.bridgeCancel = context.WithCancel(context.Background())
@@ -127,14 +133,18 @@ func (s *Server) bindSession(v *session, previous *Identity, next sessionView) e
 	for _, pool := range previewPools {
 		pool.close()
 	}
-	return nil
+	return saveErr
 }
 
 func (s *Server) refreshSession(ctx context.Context, v *session) (sessionView, bool, error) {
+	token, err := s.sessionToken(ctx, v)
+	if err != nil {
+		return sessionView{}, false, err
+	}
 	s.mu.Lock()
 	previous := v.identity
 	s.mu.Unlock()
-	view, err := s.lookupIdentity(ctx, v.token, previous.Project)
+	view, err := s.lookupIdentity(ctx, token, previous.Project)
 	if view.Subject != "" && view.Subject != previous.Subject {
 		return view, false, errDenied
 	}
@@ -142,7 +152,7 @@ func (s *Server) refreshSession(ctx context.Context, v *session) (sessionView, b
 	if fallback {
 		// No longer a member of this project. Re-resolve an authorized default,
 		// but never execute the original project operation against the fallback.
-		view, err = s.lookupIdentity(ctx, v.token, "")
+		view, err = s.lookupIdentity(ctx, token, "")
 	}
 	if err != nil {
 		return view, false, err
@@ -164,7 +174,7 @@ func (s *Server) sessionError(w http.ResponseWriter, v *session, err error) {
 }
 
 func (s *Server) switchWorkspace(w http.ResponseWriter, r *http.Request, v *session, previous Identity, project string) (sessionView, bool) {
-	next, err := s.lookupIdentity(r.Context(), v.token, project)
+	next, err := s.lookupIdentity(r.Context(), s.token(v), project)
 	if next.Subject != "" && next.Subject != previous.Subject {
 		err = errDenied
 	}

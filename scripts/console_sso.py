@@ -179,20 +179,28 @@ class SSOConsole:
         if len(cfg['bridge_key']) < 32:
             raise ValueError('Bridge key must contain at least 32 characters')
         ttl = cfg.get('session_ttl_seconds', 3600)
-        if type(ttl) is not int or not 60 <= ttl <= 28800:
-            raise ValueError('Session lifetime must be 60–28800 seconds')
+        if type(ttl) is not int or not 60 <= ttl <= 2592000:
+            raise ValueError('Session lifetime must be 60–2592000 seconds')
         self.ttl = ttl
         context = ssl.create_default_context(cafile=cfg['control_ca_file'])
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
                         urllib.request.HTTPSHandler(context=context), NoRedirect())
-        self.sessions_path = self.state / 'console-sessions'
+        # A gateway ID represents exactly one verified bearer generation.
+        # Keep CLI material short-lived, preferably in a private tmpfs directory.
+        runtime = cfg.get('session_runtime_dir')
+        if runtime is not None and (not isinstance(runtime, str) or not Path(runtime).is_absolute()
+                                    or Path(runtime).resolve() != Path(runtime)):
+            raise ValueError('Session runtime directory must be an absolute path without symlinks')
+        self.sessions_path = Path(runtime) if runtime else self.state / 'console-sessions'
         self.sessions_path.mkdir(mode=0o700, exist_ok=True)
-        if self.sessions_path.is_symlink() or self.sessions_path.stat().st_mode & 0o077:
+        info = self.sessions_path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != os.geteuid():
             raise ValueError('Console session directory must be private')
-        # No session survives a bridge restart; remove only our precisely named files.
+        # Browser state lives in the gateway. Rebuild this cache on demand.
         for directory in self.sessions_path.iterdir():
             if re.fullmatch(r'[a-f0-9]{64}', directory.name) and directory.is_dir() and not directory.is_symlink():
                 (directory / 'client.json').unlink(missing_ok=True)
+                (directory / 'client.json.tmp').unlink(missing_ok=True)
                 if not any(directory.iterdir()):
                     directory.rmdir()
         self.sessions = {}

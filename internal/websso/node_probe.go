@@ -52,12 +52,12 @@ func (s *Server) privateNodeProbe(w http.ResponseWriter, r *http.Request, v *ses
 	s.mu.Unlock()
 	defer func() { s.mu.Lock(); s.nodeProbes--; s.mu.Unlock() }()
 	deadline := s.now().Add(15 * time.Second)
-	if v.expires.Before(deadline) {
-		deadline = v.expires
+	if end := s.expiry(v); end.Before(deadline) {
+		deadline = end
 	}
 	ctx, cancel := context.WithDeadline(r.Context(), deadline)
 	defer cancel()
-	if err := s.probeNode(ctx, v.token, identity, id); err != nil {
+	if err := s.probeNode(ctx, s.token(v), identity, id); err != nil {
 		fail(w, 503, "未能完成到节点的授权连接，请检查目标机器网络与 relay 后重试")
 		return true
 	}

@@ -39,7 +39,7 @@ func (s *Server) sharing(w http.ResponseWriter, r *http.Request, v *session, pro
 			return true
 		}
 	}
-	s.proxyControlJSON(w, r, "/v1/"+strings.TrimPrefix(path, "/api/"), v.token, project)
+	s.proxyControlJSON(w, r, "/v1/"+strings.TrimPrefix(path, "/api/"), s.token(v), project)
 	return true
 }
 

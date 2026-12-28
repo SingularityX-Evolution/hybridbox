@@ -187,6 +187,8 @@ func TestInviteLoginAtCapacity(t *testing.T) {
 	}))
 	defer issuer.Close()
 	f.claims = map[string]any{"iss": issuer.URL}
+	f.issueRefresh = true
+	f.s.cfg.SessionTTLSeconds = 604800
 	f.s.verifier = oidc.NewVerifier(issuer.URL, oidc.NewRemoteKeySet(t.Context(), issuer.URL+"/jwks"), &oidc.Config{ClientID: "client"})
 	backend, err := control.New(control.Config{StateDir: t.TempDir(), Issuer: issuer.URL, ClientID: "client",
 		Project: "root", Members: map[string]string{"admin": "owner"}, RegistrationMode: protocol.RegistrationOpen, MaxOpenRegistrations: 1})
@@ -227,7 +229,7 @@ func TestInviteLoginAtCapacity(t *testing.T) {
 		page := callback(sub, redirect.Query().Get("next"))
 		binding := findCookie(page, inviteCookie)
 		match := regexp.MustCompile(`name="state" value="([^"]+)"`).FindStringSubmatch(page.Body.String())
-		if page.Code != 200 || page.Header().Get("Referrer-Policy") != "origin" || binding == nil || findCookie(page, sessionCookie) != nil || len(match) != 2 || strings.Contains(page.Body.String(), invite.Token) {
+		if page.Code != 200 || page.Header().Get("Referrer-Policy") != "origin" || binding == nil || findCookie(page, sessionCookie) != nil || len(match) != 2 || strings.Contains(page.Body.String(), invite.Token) || strings.Contains(page.Body.String(), "fixture-initial-") {
 			t.Fatal("expected consent without a project session or exposed invitation", page.Code)
 		}
 		confirm := func(state string) *httptest.ResponseRecorder {
@@ -247,6 +249,9 @@ func TestInviteLoginAtCapacity(t *testing.T) {
 		c := findCookie(w, sessionCookie)
 		if w.Code != 303 || c == nil || w.Header().Get("Location") != "/console/?tab=members" {
 			t.Fatal("invited login failed", w.Code)
+		}
+		if c.MaxAge < 604798 || f.s.sessions[c.Value].refreshToken != "fixture-initial-"+sub {
+			t.Fatal("invitation lost refresh grant")
 		}
 		if confirm(match[1]).Code != 403 {
 			t.Fatal("replayed confirmation")
