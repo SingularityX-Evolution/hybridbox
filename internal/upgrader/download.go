@@ -18,6 +18,7 @@ import (
 )
 
 const DefaultRate = 2 << 20
+const maxRetryAfter = time.Minute
 
 var errTransfer = errors.New("upgrade transfer failed")
 var errIntegrity = errors.New("upgrade size or SHA-256 mismatch")
@@ -132,7 +133,9 @@ func (t *transfer) resume() error {
 }
 
 func retryAfter(h string, now time.Time) time.Duration {
-	if n, e := strconv.ParseUint(h, 10, 63); e == nil {
+	if n, e := strconv.ParseUint(h, 10, 63); errors.Is(e, strconv.ErrRange) {
+		return 1<<63 - 1
+	} else if e == nil {
 		if n > uint64((1<<63-1)/time.Second) {
 			return 1<<63 - 1
 		}
@@ -247,7 +250,11 @@ func (t *transfer) attempt(parent context.Context, raw string) (bool, time.Durat
 		}
 		return true, 0, errTransfer
 	case http.StatusTooManyRequests:
-		return true, retryAfter(header.Get("Retry-After"), t.now()), errTransfer
+		delay := retryAfter(header.Get("Retry-After"), t.now())
+		if delay > maxRetryAfter {
+			return false, 0, errTransfer
+		}
+		return true, delay, errTransfer
 	default:
 		return resp.StatusCode >= 500 || resp.StatusCode == 408, 0, errTransfer
 	}

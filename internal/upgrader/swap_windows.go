@@ -5,19 +5,27 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"unsafe"
 
-	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"golang.org/x/sys/windows"
 )
 
-const live = "hbx.exe"
+const (
+	live = "hbx.exe"
+	// Metadata-only handles do not enforce the NTFS share-delete exclusion.
+	directoryAccess = windows.FILE_LIST_DIRECTORY | windows.READ_CONTROL | windows.FILE_READ_ATTRIBUTES
+	pinShare        = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE
+	directoryFlags  = windows.FILE_FLAG_OPEN_REPARSE_POINT | windows.FILE_FLAG_BACKUP_SEMANTICS
+)
 
 type platformDir struct {
 	path    string
 	handles []windows.Handle
 	volume  uint32
+	leaf    windows.ByHandleFileInformation
+	user    string
 }
 
 func (d platformDir) Close() error {
@@ -29,7 +37,7 @@ func (d platformDir) Close() error {
 
 func openDirectory(dir string) (platformDir, error) {
 	vol := filepath.VolumeName(dir)
-	if len(vol) != 2 || vol[1] != ':' || strings.Contains(dir[2:], ":") {
+	if len(dir) <= 3 || len(vol) != 2 || vol[1] != ':' || strings.Contains(dir[2:], ":") {
 		return platformDir{}, errUnsafe
 	}
 	drive, e := windows.UTF16PtrFromString(vol + "\\")
@@ -41,60 +49,168 @@ func openDirectory(dir string) (platformDir, error) {
 	if windows.GetVolumeInformation(drive, nil, 0, &d.volume, nil, nil, &fs[0], uint32(len(fs))) != nil || windows.UTF16ToString(fs[:]) != "NTFS" {
 		return platformDir{}, errUnsafe
 	}
-	// Pin the entire chain without FILE_SHARE_DELETE. The existing client
-	// routine also validates the leaf owner/DACL. Never provision a missing path.
+	token, e := windows.GetCurrentProcessToken().GetTokenUser()
+	if e != nil {
+		return platformDir{}, e
+	}
+	d.user = token.User.Sid.String()
+	if d.user == "" {
+		return platformDir{}, errUnsafe
+	}
+
+	// Pin each component before opening its child. Never create a missing root.
 	path := vol
 	for _, part := range strings.Split(dir[3:], "\\") {
 		path += "\\" + part
-		p, e := windows.UTF16PtrFromString(path)
-		if e != nil {
-			d.Close()
-			return platformDir{}, errUnsafe
-		}
-		h, e := windows.CreateFile(p, windows.FILE_READ_ATTRIBUTES, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+		h, info, e := pinDirectory(path)
 		if e != nil {
 			d.Close()
 			return platformDir{}, e
 		}
 		d.handles = append(d.handles, h)
-		var info windows.ByHandleFileInformation
-		if windows.GetFileInformationByHandle(h, &info) != nil || info.VolumeSerialNumber != d.volume || info.FileAttributes&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT) != windows.FILE_ATTRIBUTE_DIRECTORY {
+		if info.VolumeSerialNumber != d.volume {
 			d.Close()
 			return platformDir{}, errUnsafe
 		}
+		d.leaf = info
 	}
-	if client.EnsurePrivateDir(dir) != nil {
+	if !privateHandle(d.handles[len(d.handles)-1], d.user) {
 		d.Close()
 		return platformDir{}, errUnsafe
 	}
 	return d, nil
 }
-func (d platformDir) openFile(name string, flag int) (*os.File, error) {
-	path := filepath.Join(d.path, name)
-	if flag&os.O_CREATE != 0 {
-		if err := client.CreatePrivateFile(path, nil); err != nil && (flag&os.O_EXCL != 0 || !errors.Is(err, os.ErrExist)) {
-			return nil, err
+
+func pinDirectory(path string) (windows.Handle, windows.ByHandleFileInformation, error) {
+	var info windows.ByHandleFileInformation
+	p, e := windows.UTF16PtrFromString(path)
+	if e != nil {
+		return windows.InvalidHandle, info, e
+	}
+	h, e := windows.CreateFile(p, directoryAccess, pinShare, nil, windows.OPEN_EXISTING, directoryFlags, 0)
+	if e != nil {
+		return windows.InvalidHandle, info, e
+	}
+	if windows.GetFileInformationByHandle(h, &info) != nil ||
+		info.FileAttributes&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DEVICE) != windows.FILE_ATTRIBUTE_DIRECTORY {
+		windows.CloseHandle(h)
+		return windows.InvalidHandle, info, errUnsafe
+	}
+	return h, info, nil
+}
+
+// Match internal/client's private-file policy without closing and reopening
+// the object. Only the user, LocalSystem and Administrators may own it or
+// receive access. OWNER RIGHTS refers to that already-verified owner.
+func privateHandle(h windows.Handle, user string) bool {
+	sd, e := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if e != nil {
+		return false
+	}
+	defer runtime.KeepAlive(sd)
+	trusted := func(sid string) bool { return sid == user || sid == "S-1-5-18" || sid == "S-1-5-32-544" }
+	owner, _, e := sd.Owner()
+	if e != nil || owner == nil || !trusted(owner.String()) {
+		return false
+	}
+	acl, _, e := sd.DACL()
+	if e != nil || acl == nil {
+		return false
+	}
+	for i := uint32(0); i < uint32(acl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if windows.GetAce(acl, i, &ace) != nil || ace == nil {
+			return false
+		}
+		if ace.Header.AceFlags&windows.INHERIT_ONLY_ACE != 0 || ace.Header.AceType == windows.ACCESS_DENIED_ACE_TYPE {
+			continue
+		}
+		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+			return false
+		}
+		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart)).String()
+		if sid != "S-1-3-4" && !trusted(sid) {
+			return false
 		}
 	}
-	if _, err := client.LstatPrivateFile(path); err != nil {
-		return nil, err
+	return true
+}
+
+func finalPath(h windows.Handle) (string, error) {
+	buf := make([]uint16, 512)
+	for {
+		n, e := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), 0)
+		if e != nil {
+			return "", e
+		}
+		if n < uint32(len(buf)) {
+			return windows.UTF16ToString(buf[:n]), nil
+		}
+		buf = make([]uint16, n+1)
 	}
+}
+
+func (d platformDir) verifyFile(h windows.Handle, name string) error {
+	kind, e := windows.GetFileType(h)
+	var info windows.ByHandleFileInformation
+	if e != nil || kind != windows.FILE_TYPE_DISK || windows.GetFileInformationByHandle(h, &info) != nil ||
+		info.NumberOfLinks != 1 || info.VolumeSerialNumber != d.leaf.VolumeSerialNumber ||
+		info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_DEVICE) != 0 ||
+		!privateHandle(h, d.user) {
+		return errUnsafe
+	}
+
+	resolved, e := finalPath(h)
+	if e != nil {
+		return errUnsafe
+	}
+	parent, e := finalPath(d.handles[len(d.handles)-1])
+	if e != nil || !strings.EqualFold(resolved, filepath.Join(parent, name)) {
+		return errUnsafe
+	}
+	ph, id, e := pinDirectory(filepath.Dir(resolved))
+	if e != nil {
+		return errUnsafe
+	}
+	defer windows.CloseHandle(ph)
+	if id.VolumeSerialNumber != d.leaf.VolumeSerialNumber || id.FileIndexHigh != d.leaf.FileIndexHigh || id.FileIndexLow != d.leaf.FileIndexLow {
+		return errUnsafe
+	}
+	return nil
+}
+
+func (d platformDir) openFile(name string, flag int) (*os.File, error) {
+	path := filepath.Join(d.path, name)
 	p, e := windows.UTF16PtrFromString(path)
 	if e != nil {
 		return nil, e
 	}
-	access := uint32(windows.GENERIC_READ)
+	access := uint32(windows.GENERIC_READ | windows.READ_CONTROL | windows.FILE_READ_ATTRIBUTES)
 	if flag&(os.O_RDWR|os.O_WRONLY) != 0 {
 		access |= windows.GENERIC_WRITE
 	}
-	h, e := windows.CreateFile(p, access, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	disposition := uint32(windows.OPEN_EXISTING)
+	var sa *windows.SecurityAttributes
+	if flag&os.O_CREATE != 0 {
+		disposition = windows.OPEN_ALWAYS
+		if flag&os.O_EXCL != 0 {
+			disposition = windows.CREATE_NEW
+		}
+		// Apply a protected DACL at creation, even if the parent has inheritable ACEs.
+		sd, e := windows.SecurityDescriptorFromString("D:P(A;;FA;;;" + d.user + ")(A;;FA;;;SY)")
+		if e != nil {
+			return nil, e
+		}
+		sa = &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}
+	}
+	h, e := windows.CreateFile(p, access, pinShare|windows.FILE_SHARE_DELETE, sa, disposition, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	runtime.KeepAlive(sa)
 	if e != nil {
 		return nil, e
 	}
-	var info windows.ByHandleFileInformation
-	if windows.GetFileInformationByHandle(h, &info) != nil || info.NumberOfLinks != 1 || info.VolumeSerialNumber != d.volume || info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_DEVICE) != 0 {
+	if e = d.verifyFile(h, name); e != nil {
 		windows.CloseHandle(h)
-		return nil, errUnsafe
+		return nil, e
 	}
 	return os.NewFile(uintptr(h), path), nil
 }
@@ -107,7 +223,22 @@ func lockBusy(err error) bool { return errors.Is(err, windows.ERROR_LOCK_VIOLATI
 func tryLock(f *os.File) error {
 	return windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_FAIL_IMMEDIATELY|windows.LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &windows.Overlapped{})
 }
-func (d platformDir) remove(name string) error { return os.Remove(filepath.Join(d.path, name)) }
+func (d platformDir) remove(name string) error {
+	p, e := windows.UTF16PtrFromString(filepath.Join(d.path, name))
+	if e != nil {
+		return e
+	}
+	h, e := windows.CreateFile(p, windows.DELETE|windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES, pinShare, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if e != nil {
+		return e
+	}
+	defer windows.CloseHandle(h)
+	if e = d.verifyFile(h, name); e != nil {
+		return e
+	}
+	disposition := byte(1)
+	return windows.SetFileInformationByHandle(h, windows.FileDispositionInfo, &disposition, 1)
+}
 func (d platformDir) move(from, to string, replace bool) error {
 	a, e := windows.UTF16PtrFromString(filepath.Join(d.path, from))
 	if e != nil {

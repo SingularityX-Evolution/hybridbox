@@ -255,22 +255,25 @@ func (s *StateStore) plan(st *State, raw []byte, now time.Time, force bool) (Man
 	if j.Phase == ManualRecovery {
 		return empty, ErrRecovery
 	}
-	resume := j.Phase == Downloading || j.Phase == Verifying || j.Phase == Preflight || j.Phase == Staged
+	cliDrain := j.Phase == Draining && st.Target.Role == "cli"
+	resume := cliDrain || j.Phase == Downloading || j.Phase == Verifying || j.Phase == Preflight || j.Phase == Staged
 	if !resume && j.Phase != Draining && j.Phase != Idle && j.Phase != RolledBack && j.Phase != Committed {
 		return empty, ErrPending
 	}
 	// A resumed plan may include the chain already consumed before Downloading.
 	// Reverify just the envelopes under the now-pinned terminal root.
-	root, m, a, e := verifyBundle(raw, st.Root, st.Target, now, resume && sum(raw) == j.Bundle)
+	sameBundle := sum(raw) == j.Bundle
+	root, m, a, e := verifyBundle(raw, st.Root, st.Target, now, resume && sameBundle)
 	if e != nil {
 		return empty, e
 	}
 	r := m.release()
-	if e = st.accept(r); e != nil && !(e == ErrPending && resume && sum(raw) == j.Bundle) {
+	// A fresh advisory for the exact pending CLI release can revoke it
+	// or rotate trust, but it cannot authorize a same-sequence replacement.
+	e = st.accept(r)
+	pending := e == ErrPending
+	if e != nil && !(pending && (cliDrain || resume && sameBundle)) {
 		return empty, e
-	}
-	if (resume || j.Phase == Draining) && sum(raw) != j.Bundle && r.Seq <= st.MaxSeenSeq {
-		return empty, errReplay
 	}
 	im, e := s.inspect(live)
 	if e != nil || im.Digest != st.Current.Digest {
@@ -311,6 +314,19 @@ func (s *StateStore) plan(st *State, raw []byte, now time.Time, force bool) (Man
 			return empty, e
 		}
 		return empty, errReplay
+	}
+	if cliDrain && pending {
+		// Persist authenticated changes to trust even if the bundle has
+		// changed and the transaction cannot proceed at this sequence.
+		if e = s.save(st); e != nil {
+			return empty, e
+		}
+		if !sameBundle {
+			return empty, errReplay
+		}
+		// Reuse the exact, already preflighted image only after revalidating
+		// signatures, expiry, revocations, and the persisted image identities.
+		return empty, s.CanSwitch(st, now)
 	}
 	st.Journal.Force = force
 	return m, s.phase(st, Downloading)

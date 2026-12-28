@@ -26,9 +26,18 @@ func (s *StateStore) CanSwitch(st *State, now time.Time) error {
 	if e != nil || before != (image{st.Current.Digest, j.OriginalID}) || s.check(live+".new", st.Highest.Digest) != nil {
 		return ErrRecovery
 	}
-	old, e := s.inspect(live + ".old")
-	if e != nil || old != (image{}) {
-		return ErrRecovery
+	for _, suffix := range []string{".old", ".failed"} {
+		if im, e := s.inspect(live + suffix); e != nil || im != (image{}) {
+			return ErrRecovery
+		}
+	}
+	// The CLI may have spent minutes staging since it authenticated this
+	// bundle. Never publish it if the operator has withdrawn or replaced it.
+	if st.Target.Role == "cli" {
+		raw, e := s.read("release.json")
+		if e != nil || sum(raw) != j.Bundle {
+			return errReplay
+		}
 	}
 	return nil
 }

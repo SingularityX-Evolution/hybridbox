@@ -73,7 +73,10 @@ request before commit allows one recovery of the sealed previous image.
 Restart the stable supervisor after a crash. It reconciles the real files,
 never extends the candidate deadline and requires five new heartbeats from
 the restored daemon. `ManualRecovery` requires local inspection. Preserve
-all slots and the ledger. After commit, issue a higher-sequence repair.
+all slots and the ledger. A repair must advance the release sequence and
+use a SemVer `>= Highest.Version` even after rollback. For example, if
+`v1.3.0` failed and `v1.2.0` was restored, `v1.2.1` is still a downgrade.
+The highest verified version remains the minimum for future releases.
 
 For a separate CLI installation omit `--daemon` at enrollment, then use
 `hbx update --v2`. Run `hbx update --watchdog` to recover an interrupted

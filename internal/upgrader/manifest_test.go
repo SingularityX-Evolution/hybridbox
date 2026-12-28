@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 )
 
 var epoch = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
@@ -162,7 +164,10 @@ func privateStore(t *testing.T) *StateStore {
 	t.Helper()
 	dir, e := filepath.EvalSymlinks(t.TempDir())
 	must(t, e)
-	if runtime.GOOS != "windows" {
+	if runtime.GOOS == "windows" {
+		dir = filepath.Join(dir, "store")
+		must(t, client.EnsurePrivateDir(dir))
+	} else {
 		must(t, os.Chmod(dir, 0700))
 	}
 	s, e := Open(dir)

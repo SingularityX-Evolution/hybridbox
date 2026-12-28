@@ -220,3 +220,42 @@ func TestRateLimitAndRedaction(t *testing.T) {
 		}
 	}
 }
+
+func TestRetryAfterBoundsAndLockRelease(t *testing.T) {
+	for _, value := range []string{"999999999", "9999999999999999999999", epoch.Add(24 * time.Hour).Format(http.TimeFormat), "60"} {
+		t.Run(value, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if requests.Add(1) == 1 {
+					w.Header().Set("Retry-After", value)
+					w.WriteHeader(http.StatusTooManyRequests)
+					return
+				}
+				io.WriteString(w, "abcdef")
+			}))
+			defer server.Close()
+			s := privateStore(t)
+			var delays []time.Duration
+			x := transfer{store: s, client: server.Client(), now: func() time.Time { return epoch }, sleep: func(_ context.Context, d time.Duration) error {
+				delays = append(delays, d)
+				return nil
+			}}
+			err := func() error {
+				lock, e := s.Lock()
+				must(t, e)
+				defer lock.Close()
+				return x.run(t.Context(), server.URL, sample)
+			}()
+			if value == "60" {
+				if err != nil || len(delays) != 1 || delays[0] != time.Minute || requests.Load() != 2 {
+					t.Fatalf("valid retry: %v %v", err, delays)
+				}
+			} else if !errors.Is(err, errTransfer) || len(delays) != 0 || requests.Load() != 1 {
+				t.Fatalf("unbounded backoff: %v %v", err, delays)
+			}
+			lock, e := s.Lock()
+			must(t, e)
+			must(t, lock.Close())
+		})
+	}
+}

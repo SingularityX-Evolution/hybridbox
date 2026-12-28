@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/egress"
+	"github.com/SingularityX-Evolution/hybridbox/internal/upgrader"
 )
 
 func TestOfflineSelfTestAndNoUpdateNotice(t *testing.T) {
@@ -80,4 +81,81 @@ func TestPrivateHeartbeatPipe(t *testing.T) {
 	}
 	send.Close()
 	<-ctx.Done()
+}
+
+func TestSupervisorGlobalFlags(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+	t.Setenv("HBX_CONFIG", "")
+	for _, args := range [][]string{
+		{"daemon", "--supervise", "--json", "--node", "creator"},
+		{"daemon", "--node", "creator", "--supervise", "-o", "json"},
+		{"daemon", "--node", "creator", "--supervise", "--output=json"},
+	} {
+		var diag, out bytes.Buffer
+		// A missing installation must report the error in the requested format.
+		if run(t.Context(), args, nil, &out, &diag) == nil || out.Len() != 0 || !json.Valid(diag.Bytes()) {
+			t.Fatalf("%v: %q %q", args, out.String(), diag.String())
+		}
+	}
+	for _, args := range [][]string{
+		{"daemon", "--supervise", "--config", "custom.json", "--node", "creator"},
+		{"update", "--daemon", "--config", "custom.json"},
+		{"update", "--v2", "--config", "custom.json"},
+	} {
+		a := app{out: io.Discard, errout: io.Discard}
+		err := a.dispatch(t.Context(), args)
+		want, e := filepath.Abs("custom.json")
+		if e != nil || err == nil || a.config != want || !a.explicitConfig || a.implicitConfig {
+			t.Fatalf("%v: config not applied (%v)", args, err)
+		}
+	}
+	for _, quiet := range []string{"--quiet", "-q"} {
+		a := app{out: io.Discard, errout: io.Discard}
+		if a.dispatch(t.Context(), []string{"daemon", "--node", "creator", "--supervise", quiet}) == nil || !a.quiet {
+			t.Fatal("quiet flag dropped")
+		}
+	}
+}
+
+func TestDaemonChildOptions(t *testing.T) {
+	a := app{out: io.Discard, errout: io.Discard}
+	fs := a.flags("daemon")
+	a.updateGlobals(fs)
+	supervised := fs.Bool("supervise", false, "")
+	fs.String("node", "", "")
+	fs.String("name", "", "")
+	if e := fs.Parse([]string{"--name", "--json", "--supervise", "--node", "creator", "-o", "json", "--config", "cfg", "-q", "--", "--supervise=false"}); e != nil {
+		t.Fatal(e)
+	}
+	if !*supervised || !a.json || !a.quiet || strings.Join(daemonOptions(fs), " ") != "--name=--json --node=creator" {
+		t.Fatal("supervisor flags leaked or daemon payload changed")
+	}
+}
+
+func TestTrialDrainsBufferedBeats(t *testing.T) {
+	child := daemonChild{beats: make(chan daemonBeat, 4)}
+	// Simulate a ready timer just after Bind returns from a slow ledger sync.
+	for i := uint64(2); i <= 5; i++ {
+		child.beats <- daemonBeat{Sequence: i}
+	}
+	count := uint64(1)
+	accept := func(b daemonBeat) error {
+		count++
+		if b.Sequence != count {
+			t.Fatalf("out of order receipt %d", b.Sequence)
+		}
+		return nil
+	}
+	if e := child.drainBeats(accept); e != nil || count != 5 {
+		t.Fatalf("check before drain: %d, %v", count, e)
+	}
+	if e := child.drainBeats(accept); e != nil || count != 5 {
+		t.Fatal("empty queue")
+	}
+	close(child.beats)
+	if e := child.drainBeats(accept); e != upgrader.ErrUnhealthy {
+		t.Fatal("closed pipe accepted")
+	}
 }

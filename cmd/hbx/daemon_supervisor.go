@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -121,39 +122,47 @@ func connectSupervisor(ctx context.Context, cancel context.CancelFunc, d *egress
 }
 
 type daemonChild struct {
-	pid      int
-	nonce    string
-	commands io.WriteCloser
-	beats    chan daemonBeat
-	done     chan struct{}
+	proc *os.Process
+	// Only a fenced trial process is eligible for forced termination.
+	trial     bool
+	stopGrace time.Duration
+	nonce     string
+	commands  io.WriteCloser
+	beats     chan daemonBeat
+	done      chan struct{}
 }
 
 func launchDaemon(path string, args []string, digest string) (*daemonChild, error) {
-	c := &daemonChild{nonce: rand.Text(), beats: make(chan daemonBeat, 4), done: make(chan struct{})}
+	c := &daemonChild{nonce: rand.Text(), stopGrace: 5 * time.Second, beats: make(chan daemonBeat, 4), done: make(chan struct{})}
 	cmd := exec.Command(path, args...)
 	cmd.Env = append(os.Environ(), childNonce+"="+c.nonce)
 	input, e := cmd.StdinPipe()
 	if e != nil {
 		return nil, e
 	}
-	output, e := cmd.StdoutPipe()
+	// The scanner, not cmd.Wait, owns the read end.
+	pr, pw, e := os.Pipe()
 	if e != nil {
 		input.Close()
 		return nil, e
 	}
-	if e = cmd.Start(); e != nil {
+	cmd.Stdout = pw
+	e = cmd.Start()
+	_ = pw.Close()
+	if e != nil {
 		input.Close()
-		output.Close()
+		pr.Close()
 		return nil, e
 	}
-	c.pid, c.commands = cmd.Process.Pid, input
+	c.proc, c.commands = cmd.Process, input
 	go func() { _ = cmd.Wait(); close(c.done) }()
 	go func() {
 		defer close(c.beats)
-		scan := bufio.NewScanner(output)
+		defer pr.Close()
+		scan := bufio.NewScanner(pr)
 		for scan.Scan() {
 			var b daemonBeat
-			if json.Unmarshal(scan.Bytes(), &b) != nil || b.Identity.PID != c.pid || b.Identity.Start != c.nonce || b.Identity.Instance == "" || b.Identity.Digest != digest {
+			if json.Unmarshal(scan.Bytes(), &b) != nil || b.Identity.PID != c.proc.Pid || b.Identity.Start != c.nonce || b.Identity.Instance == "" || b.Identity.Digest != digest {
 				return
 			}
 			select {
@@ -186,10 +195,25 @@ func (c *daemonChild) stop() error {
 	select {
 	case <-c.done:
 		return nil
-	case <-time.After(5 * time.Second):
+	case <-time.After(c.stopGrace):
 		return upgrader.ErrRecovery
 	}
 }
+
+// Closing stdin is sufficient for normal shutdown. A failed trial may
+// never have reached its command loop. Reap that specific owned process
+// before moving its executable, including on a cancelled supervisor.
+func (c *daemonChild) stopOrKill() error {
+	if e := c.stop(); e == nil || !c.trial {
+		return e
+	}
+	if e := c.proc.Kill(); e != nil && !errors.Is(e, os.ErrProcessDone) {
+		return e
+	}
+	<-c.done
+	return nil
+}
+
 func waitForSessionExpiry(ctx context.Context) error {
 	// The server rejects a different instance while the previous creator
 	// heartbeat is live. Never compete for the same peer or relax NodeTimeout.
@@ -231,39 +255,48 @@ func (w *supervisor) trial(ctx context.Context, st *upgrader.State) error {
 		return e
 	}
 	child := w.child
+	child.trial = true
 	start, deadline := st.Journal.WindowBounds()
 	var trial *upgrader.Trial
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
+	accept := func(beat daemonBeat) error {
+		if beat.At.Uptime >= deadline {
+			return nil
+		}
+		if trial == nil {
+			var e error
+			trial, e = w.s.Bind(st, beat.Identity, egress.NodeTimeout)
+			if e != nil {
+				return e
+			}
+		}
+		return trial.Heartbeat(beat.Identity, beat.Sequence, beat.At)
+	}
 	for {
-		var beat daemonBeat
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-child.done:
 			return upgrader.ErrUnhealthy
-		case b, ok := <-child.beats:
+		case beat, ok := <-child.beats:
 			if !ok {
 				return upgrader.ErrUnhealthy
 			}
-			beat = b
+			if e := accept(beat); e != nil {
+				return e
+			}
 		case <-tick.C:
+		}
+		// A timer and receipts may both be ready after a slow Bind/fsync.
+		// Process already queued receipts in order before sampling liveness.
+		if e := child.drainBeats(accept); e != nil {
+			return e
 		}
 		now, e := upgrader.SystemClock()
 		if e != nil || now.Boot != start.Boot || now.Uptime < start.Uptime || !child.alive() ||
 			!rollback && w.s.RollbackRequested(st) {
 			return upgrader.ErrUnhealthy
-		}
-		if beat.Sequence > 0 && beat.At.Uptime < deadline {
-			if trial == nil {
-				trial, e = w.s.Bind(st, beat.Identity, egress.NodeTimeout)
-				if e != nil {
-					return e
-				}
-			}
-			if e = trial.Heartbeat(beat.Identity, beat.Sequence, beat.At); e != nil {
-				return e
-			}
 		}
 		if trial == nil {
 			if now.Uptime >= deadline {
@@ -276,17 +309,39 @@ func (w *supervisor) trial(ctx context.Context, st *upgrader.State) error {
 			return e
 		}
 		if ok {
-			return w.s.Commit(st, trial, now, child.alive())
+			if e = w.s.Commit(st, trial, now, child.alive()); e != nil {
+				return e
+			}
+			child.trial = false
+			return nil
 		}
 	}
 }
 
+func (c *daemonChild) drainBeats(accept func(daemonBeat) error) error {
+	// Bound a pass even if a misbehaving child writes continuously.
+	for range cap(c.beats) {
+		select {
+		case b, ok := <-c.beats:
+			if !ok {
+				return upgrader.ErrUnhealthy
+			}
+			if err := accept(b); err != nil {
+				return err
+			}
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
 func (w *supervisor) recover(ctx context.Context, st *upgrader.State) error {
+	if e := w.child.stopOrKill(); e != nil {
+		return w.s.Manual(st)
+	}
 	if ctx.Err() != nil {
 		return ctx.Err()
-	}
-	if e := w.child.stop(); e != nil {
-		return w.s.Manual(st)
 	}
 	stamp, e := upgrader.SystemClock()
 	if e != nil {
@@ -299,6 +354,9 @@ func (w *supervisor) recover(ctx context.Context, st *upgrader.State) error {
 		return e
 	}
 	if e = w.trial(ctx, st); e != nil {
+		if stopErr := w.child.stopOrKill(); stopErr != nil {
+			return w.s.Manual(st)
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -387,7 +445,7 @@ func (a *app) supervise(ctx context.Context, s *upgrader.StateStore, t upgrader.
 		childArgs = []string{"--config", a.config, "daemon"}
 	}
 	w := supervisor{s: s, args: append(childArgs, args...)}
-	defer func() { _ = w.child.stop() }()
+	defer func() { _ = w.child.stopOrKill() }()
 	if e = w.resume(ctx, t); e != nil {
 		return e
 	}

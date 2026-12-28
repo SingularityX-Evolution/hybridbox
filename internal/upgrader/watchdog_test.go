@@ -218,3 +218,13 @@ func TestIdentitySequenceAndLiveness(t *testing.T) {
 		t.Fatal(stamp)
 	}
 }
+
+func TestSwitchReservesBothRollbackPaths(t *testing.T) {
+	s, st := staged(t)
+	must(t, s.atomic(live+".failed", []byte("unrelated")))
+	if !errors.Is(s.Switch(&st, clock, epoch), ErrRecovery) || st.Journal.Phase != Draining {
+		t.Fatal("swapped with occupied rollback path")
+	}
+	must(t, s.check(live, st.Current.Digest))
+	must(t, s.check(live+".failed", sum([]byte("unrelated"))))
+}

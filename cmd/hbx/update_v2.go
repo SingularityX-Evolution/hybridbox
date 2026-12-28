@@ -72,8 +72,21 @@ func (a *app) v2Flags(fs *flag.FlagSet) *updateOptions {
 	fs.BoolVar(&o.watchdog, "watchdog", false, "run independent supervisor (--daemon -- DAEMON_OPTIONS) or recover CLI")
 	fs.StringVar(&o.pin, "enroll-sha256", "", "one-time enrollment with the offline installation document fingerprint")
 	fs.Int64Var(&o.rate, "bytes-per-second", upgrader.DefaultRate, "v2 download rate (0 disables throttling)")
-	// The shared global scanner treats new flags as value-taking. Handle an
-	// adjacent output flag left behind by that scanner without changing cli.go.
+	a.updateGlobals(fs)
+	return o
+}
+
+// New boolean flags are unknown to the shared scanner. Parse any adjacent
+// globals it preserved as potential values on the owning command instead.
+func (a *app) updateGlobals(fs *flag.FlagSet) {
+	fs.Func("config", "private client configuration", func(raw string) error {
+		path, err := absoluteConfigPath(raw)
+		if err != nil {
+			return err
+		}
+		a.config, a.explicitConfig, a.implicitConfig = path, true, false
+		return nil
+	})
 	fs.BoolVar(&a.json, "json", a.json, "emit JSON")
 	for _, name := range []string{"o", "output"} {
 		fs.Func(name, "json or text", func(v string) error {
@@ -86,7 +99,6 @@ func (a *app) v2Flags(fs *flag.FlagSet) *updateOptions {
 	}
 	fs.BoolVar(&a.quiet, "quiet", a.quiet, "suppress status")
 	fs.BoolVar(&a.quiet, "q", a.quiet, "suppress status")
-	return o
 }
 func (o updateOptions) target() upgrader.Target {
 	role := "cli"
@@ -137,16 +149,14 @@ func (a *app) updateV2(ctx context.Context, o updateOptions, args []string) erro
 		return e
 	}
 	defer s.Close()
-	if o.watchdog || !o.daemon {
-		self, err := os.Executable()
-		if err != nil {
-			return err
-		}
-		own, err := os.Stat(filepath.Dir(self))
-		target, other := os.Stat(filepath.Dir(s.Path()))
-		if err != nil || other != nil || os.SameFile(own, target) {
-			return errors.New("run the stable updater outside the managed installation")
-		}
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	own, err := os.Stat(filepath.Dir(self))
+	target, other := os.Stat(filepath.Dir(s.Path()))
+	if err != nil || other != nil || os.SameFile(own, target) {
+		return errors.New("run the stable updater outside the managed installation")
 	}
 	if o.watchdog && o.daemon {
 		if os.Getenv(childNonce) != "" {
@@ -198,17 +208,14 @@ func (a *app) updateV2(ctx context.Context, o updateOptions, args []string) erro
 	if o.force {
 		a.warnDisconnect()
 	}
-	if st.Journal.Phase == upgrader.Draining && !o.daemon && time.Now().Before(st.Journal.Expires) {
-		// A previous CLI command may have exited after staging but before swap.
-		if e = applyCLI(ctx, s, &st); e != nil {
-			return e
-		}
-		return a.status(st.Journal.Phase)
-	}
 	if st.Journal.Phase == upgrader.Draining && o.daemon && o.force {
 		e = s.ForcePending(&st)
 	} else {
-		e = s.Prepare(ctx, &st, o.rate, o.force, preflight(t.Role))
+		// Bound one staging attempt, including throttling and mirror backoff.
+		// The independent supervisor and its health window keep their own clocks.
+		stage, cancel := context.WithTimeout(ctx, 10*time.Minute)
+		e = s.Prepare(stage, &st, o.rate, o.force, preflight(t.Role))
+		cancel()
 	}
 	if e != nil {
 		return e
