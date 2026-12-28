@@ -71,7 +71,7 @@ func TestTenantConcurrentQuota(t *testing.T) {
 		report.Results = append(report.Results, protocol.OperationResult{OperationID: op.ID, State: "succeeded", Runtime: protocol.RuntimeState{ID: op.SandboxID, State: "running", BootID: "boot", Ready: true}})
 	}
 	status, b := f.request(device, "", "POST", "/v1/nodes/self/reports", "", report)
-	decode[map[string]bool](t, status, b, 200)
+	decode[protocol.ReportReceipt](t, status, b, 200)
 	if u := view(); u.ActiveVCPU != 4 || u.ActiveSandboxes != 2 || u.ReservedVCPU != 0 || u.ActiveMemoryMiB != 4096 {
 		t.Fatal(u)
 	}
@@ -358,12 +358,12 @@ func TestTenantTransientAbsentPreservesPendingReservationAgainstDoubleSpend(t *t
 	status, body := f.request(deviceSib, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
 		Capabilities: []protocol.Capability{{Runtime: "mac-vz", Arch: "arm64", Available: true, NetworkIsolation: true}},
 	})
-	decode[map[string]bool](t, status, body, 200)
+	decode[protocol.ReportReceipt](t, status, body, 200)
 
 	send := func(report protocol.Report) {
 		t.Helper()
 		status, body := f.request(device, "", "POST", "/v1/nodes/self/reports", "", report)
-		decode[map[string]bool](t, status, body, 200)
+		decode[protocol.ReportReceipt](t, status, body, 200)
 	}
 	view := func(token, project, kind string) protocol.QuotaUsage {
 		t.Helper()
@@ -459,7 +459,7 @@ func TestTenantRevokedNodeDoesNotResurrectQuotaAcrossRestarts(t *testing.T) {
 	status, body := f.request(device, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
 		Capabilities: []protocol.Capability{{Runtime: "mac-vz", Arch: "arm64", Available: true, NetworkIsolation: true}},
 	})
-	decode[map[string]bool](t, status, body, 200)
+	decode[protocol.ReportReceipt](t, status, body, 200)
 
 	op := tenantJSON[protocol.Operation](t, tenantCall(t, f, f.alice, team.ID, "POST", "/v1/sandboxes", spec(n.ID, "team-vm"), 202))
 	status, body = f.request(device, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
@@ -468,7 +468,7 @@ func TestTenantRevokedNodeDoesNotResurrectQuotaAcrossRestarts(t *testing.T) {
 			Runtime: protocol.RuntimeState{ID: op.SandboxID, State: "running", BootID: "boot-rev", Ready: true},
 		}},
 	})
-	decode[map[string]bool](t, status, body, 200)
+	decode[protocol.ReportReceipt](t, status, body, 200)
 
 	view := func() protocol.QuotaUsage {
 		t.Helper()
@@ -503,7 +503,7 @@ func TestTenantStoppedSameRevisionLateRunningObservationDoesNotResurrectQuota(t 
 	send := func(report protocol.Report) {
 		t.Helper()
 		status, body := f.request(device, "", "POST", "/v1/nodes/self/reports", "", report)
-		decode[map[string]bool](t, status, body, 200)
+		decode[protocol.ReportReceipt](t, status, body, 200)
 	}
 	send(protocol.Report{
 		Capabilities: []protocol.Capability{{Runtime: "mac-vz", Arch: "arm64", Available: true, NetworkIsolation: true}},
@@ -632,7 +632,7 @@ func TestTenantHeartbeatQuotaBatchQueryCount(t *testing.T) {
 
 	// A 1-sandbox report must fetch only that 1 row, ignoring all 250 historical released rows.
 	status, body := f.request(device, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Observations: obs[:1]})
-	decode[map[string]bool](t, status, body, 200)
+	decode[protocol.ReportReceipt](t, status, body, 200)
 	if queries != 2 || rowsLoaded != 1 {
 		t.Fatalf("expected 2 queries and 1 row for 1-sandbox report (with %d historical rows), got queries=%d rows=%d", historicalReleased, queries, rowsLoaded)
 	}
@@ -640,7 +640,7 @@ func TestTenantHeartbeatQuotaBatchQueryCount(t *testing.T) {
 	// A 100-sandbox report must fetch only those 100 rows in 2 total quota queries.
 	queries, rowsLoaded = 0, 0
 	status, body = f.request(device, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Observations: obs})
-	decode[map[string]bool](t, status, body, 200)
+	decode[protocol.ReportReceipt](t, status, body, 200)
 	if queries != 2 || rowsLoaded != count {
 		t.Fatalf("expected 2 queries and %d rows for %d-sandbox report, got queries=%d rows=%d", count, count, queries, rowsLoaded)
 	}

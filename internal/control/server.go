@@ -90,6 +90,7 @@ type Server struct {
 	onboardingRequests int
 	remote             RemoteProvider
 	remoteInFlight     map[string]bool
+	handoverProbes     map[string]bool // in-flight nodes, protected by mu
 	listeningPorts     map[string]sandboxListeningPorts
 	nodeLeases         map[string]protocol.NodeLease
 	revocations        revocationBroker
@@ -692,6 +693,10 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, a actor) error {
 			return s.sshSync(w, r, a)
 		case path == "/v1/nodes/self/setup" && r.Method == "POST":
 			return s.nodeSetup(w, r, a)
+		case path == "/v1/nodes/self/lease/release" && r.Method == "POST":
+			return s.plannedRelease(w, r, a)
+		case (path == "/v1/nodes/self/lease/probe" || path == "/v1/nodes/self/lease/ready") && r.Method == "POST":
+			return s.handoverHealth(w, r, a)
 		case path == "/v1/nodes/self/lease" && r.Method == "POST":
 			return s.acquireNodeLease(w, r, a)
 		case path == "/v1/nodes/self/certificate/renew" && r.Method == "POST":

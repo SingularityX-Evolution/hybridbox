@@ -365,7 +365,7 @@ func serviceUnit(inst Installation, state string) ([]byte, error) {
 	for i, arg := range inst.Arguments {
 		args[i] = "\"" + escape.Replace(arg) + "\""
 	}
-	unit := "[Unit]\nDescription=Hybridbox node agent\n\n[Service]\nType=simple\nUMask=0077\nWorkingDirectory=" + strings.ReplaceAll(state, "%", "%%") + "\nExecStart=:" + strings.Join(args, " ") + "\nRestart=on-failure\nRestartSec=10\n\n[Install]\nWantedBy=default.target\n"
+	unit := "[Unit]\nDescription=Hybridbox node agent\n\n[Service]\nType=simple\nUMask=0077\nWorkingDirectory=" + strings.ReplaceAll(state, "%", "%%") + "\nExecStart=:" + strings.Join(args, " ") + "\nRestart=on-failure\nRestartSec=10\nKillMode=process\n\n[Install]\nWantedBy=default.target\n"
 	return []byte(unit), nil
 }
 

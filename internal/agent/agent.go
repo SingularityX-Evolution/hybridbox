@@ -45,6 +45,8 @@ type observed struct {
 	State                protocol.RuntimeState
 }
 type agent struct {
+	drain              drainState
+	watch              watchState
 	reporter           client.Reporter
 	digest             func() string
 	cfg                Config
@@ -156,8 +158,15 @@ func Run(parent context.Context, c Config) (returnErr error) {
 		}),
 	}, guest: func(e protocol.GuestEndpoint) guestAPI { return guest.NewSSH(e) }, sshPool: guest.NewSSHPool(), forwards: map[string]*storage.ForwardSet{}, forwardBoot: map[string]string{}, prepared: map[string]string{}, local: map[string]observed{}, pending: map[string]protocol.OperationResult{}, observations: map[string]protocol.Observation{}, eventsWake: make(chan struct{}, 1)}
 	defer a.sshPool.Close()
+	if c.Supervisor != nil {
+		a.watch.instance = protocol.NewID("agent")
+		a.watch.trial = c.Supervisor.Trial != ""
+		a.drain.frozen = a.watch.trial
+		a.drain.attempt = c.Supervisor.Trial
+	}
 	if c.Limits != nil {
 		a.instanceID = protocol.NewID("agent")
+		a.watch.instance = a.instanceID
 	}
 	for _, o := range j.Operations {
 		if o.Result != nil {
@@ -169,6 +178,9 @@ func Run(parent context.Context, c Config) (returnErr error) {
 	defer cancel()
 	if err := a.configureM2(ctx); err != nil {
 		return err
+	}
+	if pool, ok := a.runtimes[nativeRuntime()].(interface{ Close() error }); ok {
+		defer pool.Close()
 	}
 	for _, r := range a.runtimes {
 		ctx, cancel := context.WithTimeout(parent, 15*time.Second)
@@ -195,7 +207,7 @@ func Run(parent context.Context, c Config) (returnErr error) {
 			return err
 		}
 		defer a.transport.Close()
-		a.links, err = NewLinkManager(LinkConfig{StateDir: filepath.Join(c.RuntimeStateDir, "links"), NodeID: c.Client.NodeID, Server: a.transport, Endpoint: a.endpoint, Connection: a.linkConnection})
+		a.links, err = NewLinkManager(LinkConfig{StateDir: filepath.Join(c.RuntimeStateDir, "links"), NodeID: c.Client.NodeID, Server: a.transport, Endpoint: a.endpoint, Connection: a.linkConnection, Track: a.trackOutbound})
 		if err != nil {
 			return err
 		}
@@ -219,7 +231,12 @@ func Run(parent context.Context, c Config) (returnErr error) {
 	var cleanupErr error
 	go func() {
 		defer close(finished)
-		defer func() { cleanupErr = a.cleanupStorage(context.Background(), "AgentShutdown") }()
+		defer func() {
+			a.mu.Lock()
+			a.drain.reconciling = true
+			a.mu.Unlock()
+			cleanupErr = a.cleanupStorage(context.Background(), "AgentShutdown")
+		}()
 		for {
 			select {
 			case <-ctx.Done():
@@ -255,10 +272,30 @@ func (a *agent) syncLoop(ctx context.Context, wake chan<- struct{}, failures <-c
 	}
 	tick := time.NewTicker(a.cfg.PollInterval)
 	defer tick.Stop()
+	var commands <-chan WatchCommand
+	if a.cfg.Supervisor != nil {
+		commands = a.cfg.Supervisor.Commands
+	}
 	var refreshSSH bool
 	for {
 		err := a.sync(ctx)
 		if err != nil {
+			a.cancelDrain()
+			if a.watch.trial {
+				var conflict *client.Error
+				acquiring := a.cfg.Supervisor.Recovery && a.watch.cycle.Binding.InstanceID == "" && errors.As(err, &conflict) && conflict.Code == "lease_conflict"
+				// Start a fresh report/commands/events cycle on transient probe
+				// failures, even after binding. The parent owns the original deadline.
+				if acquiring || errors.Is(err, errRetryHandover) {
+					select {
+					case <-ctx.Done():
+						return nil
+					case <-time.After(time.Second):
+						continue
+					}
+				}
+				return err
+			}
 			var api *client.Error
 			if errors.As(err, &api) && api.Status >= 400 && api.Status < 500 {
 				return fmt.Errorf("node request rejected (%d %s)", api.Status, api.Code)
@@ -282,6 +319,11 @@ func (a *agent) syncLoop(ctx context.Context, wake chan<- struct{}, failures <-c
 		select {
 		case <-ctx.Done():
 			return nil
+		case cmd := <-commands:
+			released, err := a.watchCommand(ctx, cmd)
+			if err != nil || released {
+				return err
+			}
 		case err = <-failures:
 			return err
 		case <-syncNow:
@@ -420,6 +462,7 @@ func (a *agent) verifyLocalBootReady(sandboxID, bootID string) error {
 func (a *agent) applyStopStreams() {
 	a.mu.Lock()
 	a.invalidationEpoch++
+	a.cancelDrainLocked()
 	a.refreshed = time.Time{}
 	a.desired.SupportsRevocationEvents = false
 	if a.activeCancel != nil {
@@ -647,6 +690,7 @@ func (a *agent) buildReportWithCursors(ctx context.Context) (protocol.Report, ma
 func (a *agent) sync(ctx context.Context) error {
 	a.mu.RLock()
 	startEpoch := a.invalidationEpoch
+	settlingPool := a.drain.resume != nil && !a.drain.settled()
 	a.mu.RUnlock()
 	if a.cfg.Limits != nil {
 		if err := a.maintainIdentity(ctx); err != nil {
@@ -656,7 +700,12 @@ func (a *agent) sync(ctx context.Context) error {
 	r, sentObs, nextResCursor, nextObsCursor := a.buildReportWithCursors(ctx)
 	reportStarted := time.Now()
 	reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-	err := a.control.Do(reqCtx, "POST", "/v1/nodes/self/reports", r, nil, "")
+	var receipt protocol.ReportReceipt
+	var response any
+	if a.cfg.Supervisor != nil {
+		response = &receipt
+	}
+	err := a.control.Do(reqCtx, "POST", "/v1/nodes/self/reports", r, response, "")
 	cancel()
 	if err != nil {
 		// Rolling rollback / mixed-version control plane safety: if an older
@@ -671,13 +720,24 @@ func (a *agent) sync(ctx context.Context) error {
 			stripReportListeningPorts(&r)
 			reportStarted = time.Now()
 			reqCtx, cancel = context.WithTimeout(ctx, 12*time.Second)
-			err = a.control.Do(reqCtx, "POST", "/v1/nodes/self/reports", r, nil, "")
+			err = a.control.Do(reqCtx, "POST", "/v1/nodes/self/reports", r, response, "")
 			cancel()
 		}
 		if err != nil {
 			return err
 		}
 	}
+	cycle := a.cycle(r, receipt)
+	if a.cfg.Supervisor != nil && !cycle.ReceiptMatches() {
+		if a.watch.trial || !receipt.Accepted || receipt.NodeID != "" || receipt.InstanceID != "" || receipt.LeaseEpoch != 0 {
+			return errors.New("report was not acknowledged for this process")
+		}
+		// A pre-handover control service only returns accepted. Keep the old
+		// generation serving but never authorize a drain from that response.
+		a.cancelDrain()
+		cycle.Binding.AttemptID = ""
+	}
+	a.sampleDrain(ctx, r.Status, settlingPool)
 	a.mu.Lock()
 	if a.cfg.Limits != nil && a.invalidationEpoch == startEpoch {
 		a.lease.ExpiresAt = reportStarted.Add(25 * time.Second)
@@ -720,6 +780,9 @@ func (a *agent) sync(ctx context.Context) error {
 	}
 	a.desired = d
 	a.refreshed = time.Now()
+	if a.drain.resume != nil && !a.userIdleLocked() {
+		a.cancelDrainLocked()
+	}
 	if a.activeCancel != nil {
 		keep := false
 		for _, c := range d.Commands {
@@ -749,7 +812,7 @@ func (a *agent) sync(ctx context.Context) error {
 	if d.SupportsComponentStatusV1 && a.digest != nil {
 		a.reporter.Try(ctx, a.cfg.Client, a.sendComponents)
 	}
-	return nil
+	return a.watchSync(ctx, d, cycle)
 }
 
 type fatalSync struct{ message string }
@@ -812,6 +875,17 @@ func (a *agent) lookup(ctx context.Context, id, service string) (protocol.Sandbo
 	return sb, svc, nil
 }
 func (a *agent) authorize(ctx context.Context, g protocol.Grant) error {
+	if g.Action != "node-probe" {
+		done, err := a.begin(handshake)
+		if err != nil {
+			return err
+		}
+		defer done()
+	} else if strings.HasPrefix(g.Actor, protocol.HandoverProbeActor) {
+		if err := a.consumeProbe(g); err != nil {
+			return err
+		}
+	}
 	d, fresh := a.snapshot()
 	if !fresh {
 		return errors.New("authorization snapshot stale")
@@ -898,6 +972,11 @@ func (a *agent) endpoint(ctx context.Context, id string) (protocol.GuestEndpoint
 	return protocol.GuestEndpoint{}, errors.New("sandbox endpoint unavailable")
 }
 func (a *agent) exec(ctx context.Context, b protocol.Sandbox, r protocol.ExecRequest) (protocol.ExecResult, error) {
+	done, err := a.begin(stream)
+	if err != nil {
+		return protocol.ExecResult{State: "unknown", ExitCode: -1}, err
+	}
+	defer done()
 	ep, err := a.endpoint(ctx, b.ID)
 	if err != nil {
 		return protocol.ExecResult{State: "unknown", ExitCode: -1}, err
@@ -908,6 +987,9 @@ func (a *agent) exec(ctx context.Context, b protocol.Sandbox, r protocol.ExecReq
 	return a.guest(ep).Run(ctx, r)
 }
 func (a *agent) dial(ctx context.Context, b protocol.Sandbox, s protocol.Service) (net.Conn, error) {
+	return a.trackDial(func() (net.Conn, error) { return a.dialGuest(ctx, b, s) })
+}
+func (a *agent) dialGuest(ctx context.Context, b protocol.Sandbox, s protocol.Service) (net.Conn, error) {
 	if _, fresh := a.snapshot(); !fresh {
 		return nil, errors.New("node authorization snapshot stale")
 	}
@@ -942,6 +1024,11 @@ func (a *agent) dial(ctx context.Context, b protocol.Sandbox, s protocol.Service
 	return conn, nil
 }
 func (a *agent) terminal(ctx context.Context, b protocol.Sandbox, r protocol.TerminalRequest, receive func() (protocol.TerminalMessage, error), send func(protocol.TerminalMessage) error) (protocol.ExecResult, error) {
+	done, err := a.begin(stream)
+	if err != nil {
+		return protocol.ExecResult{State: "unknown", ExitCode: -1}, err
+	}
+	defer done()
 	ep, err := a.endpoint(ctx, b.ID)
 	if err != nil {
 		return protocol.ExecResult{State: "unknown", ExitCode: -1}, err

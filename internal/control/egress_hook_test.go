@@ -172,7 +172,7 @@ func TestEgressEncryptedRevocationAndDaemonKill(t *testing.T) {
 	}
 	defer source.Close()
 	status, raw := f.request(device, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Address: source.Address(), PeerKey: source.PeerKey()})
-	decode[map[string]bool](t, status, raw, 200)
+	decode[protocol.ReportReceipt](t, status, raw, 200)
 	upstreamClosed := make(chan struct{}, 4)
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "CONNECT" || r.Host != "destination.example:443" || r.Header.Get("Proxy-Authorization") != "Basic dXNlcjpwYXNz" {

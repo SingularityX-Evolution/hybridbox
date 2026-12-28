@@ -52,6 +52,7 @@ func (a *agent) maintainIdentity(ctx context.Context) error {
 	}
 	a.mu.Lock()
 	if a.lease.Epoch != renewed.Epoch {
+		a.cancelDrainLocked()
 		a.refreshed = time.Time{}
 		if a.activeCancel != nil {
 			a.activeCancel()
@@ -119,6 +120,8 @@ func (a *agent) renewCertificate(ctx context.Context) error {
 	return nil
 }
 
+const transportDisabled = "node transport is not configured"
+
 func (a *agent) nodeStatus(ctx context.Context) *protocol.NodeStatus {
 	native := nativeRuntime()
 	limits := protocol.DefaultNodeLimits()
@@ -160,7 +163,7 @@ func (a *agent) nodeStatus(ctx context.Context) *protocol.NodeStatus {
 		s.Phase, s.Reason = "blocked", "native runtime or host network isolation unavailable"
 	}
 	if a.cfg.Limits != nil && a.transport == nil {
-		s.Phase, s.Reason = "blocked", "node transport is not configured"
+		s.Phase, s.Reason = "blocked", transportDisabled
 	}
 	if rt, ok := a.runtimes[native].(interface {
 		Capacity(context.Context) (protocol.NodeCapacity, error)

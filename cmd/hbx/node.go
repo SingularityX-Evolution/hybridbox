@@ -176,20 +176,38 @@ func (a *app) node(ctx context.Context, args []string) error {
 	return a.print(map[string]string{"node_id": cfg.NodeID, "config": filepath.Join(dir, "node.json"), "project": cfg.Project})
 }
 func (a *app) agent(ctx context.Context, args []string) error {
-	cfg, err := a.agentConfig(args)
+	var supervised []string
+	cfg, err := a.parseAgent(args, &supervised)
 	if err != nil {
 		return err
+	}
+	if supervised != nil {
+		return a.updateV2(ctx, updateOptions{agent: true, watchdog: true}, supervised)
+	}
+	if nonce := os.Getenv(childNonce); nonce != "" {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		cfg.Supervisor, err = a.agentSupervisor(ctx, cancel, nonce)
+		if err != nil {
+			return err
+		}
+		return agent.Run(ctx, cfg)
 	}
 	return agent.Run(ctx, cfg)
 }
 
 func (a *app) agentConfig(args []string) (agent.Config, error) {
+	return a.parseAgent(args, nil)
+}
+func (a *app) parseAgent(args []string, supervised *[]string) (agent.Config, error) {
 	fs := a.flags("agent")
-	updateMode := fs.String("update-mode", os.Getenv("HBX_UPDATE_MODE"), "local preference: off, notify, security-only or auto-minor (advisory only)")
-	delegated := fs.Bool("delegate-updates", false, "explicitly delegate project node updates (default preference security-only)")
+	supervise := fs.Bool("supervise", false, "supervise the enrolled user agent")
+	a.updateGlobals(fs)
+	updateMode := fs.String("update-mode", os.Getenv("HBX_UPDATE_MODE"), "local preference: off, notify, security-only or auto-minor")
+	delegated := fs.Bool("delegate-updates", os.Getenv("HBX_DELEGATE_UPDATES") == "1", "explicitly delegate project node updates (default preference security-only)")
 	warmConfig := fs.String("warm-pool-config", "", "node warm pool bucket array JSON file")
 	cowMode := fs.String("cow-mode", "", "auto, overlay-ro, reflink or copy")
-	path := fs.String("config", a.config, "enrolled node.json")
+
 	helper := fs.String("helper", "", "verified guest helper binary")
 	juice := fs.String("juicefs", "", "optional official JuiceFS 1.3.1 archive (pinned SHA256)")
 	runtimeState := fs.String("runtime-state", "", "short runtime state path")
@@ -231,7 +249,17 @@ func (a *app) agentConfig(args []string) (agent.Config, error) {
 	case *maxDisk > 0 && *vmDisk > *maxDisk:
 		return agent.Config{}, usageError("--max-disk-gib-per-vm cannot exceed --max-disk-gib")
 	}
-	cfg, e := agent.LoadConfig(*path)
+	if fs.NArg() != 0 {
+		return agent.Config{}, usageError("unexpected agent arguments")
+	}
+	if *supervise {
+		if supervised == nil || os.Getenv(childNonce) != "" {
+			return agent.Config{}, usageError("nested supervision denied")
+		}
+		*supervised = append([]string{}, daemonOptions(fs)...)
+		return agent.Config{}, nil
+	}
+	cfg, e := agent.LoadConfig(a.config)
 	if e != nil {
 		return agent.Config{}, e
 	}

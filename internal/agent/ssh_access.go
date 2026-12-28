@@ -12,6 +12,9 @@ import (
 )
 
 func (a *agent) dialSSH(ctx context.Context, b protocol.Sandbox, g protocol.Grant, p protocol.SSHProjection) (net.Conn, error) {
+	return a.trackDial(func() (net.Conn, error) { return a.openSSH(ctx, b, g, p) })
+}
+func (a *agent) openSSH(ctx context.Context, b protocol.Sandbox, g protocol.Grant, p protocol.SSHProjection) (net.Conn, error) {
 	if p.SandboxID != b.ID || p.Revision != g.SSHKeyRevision || p.BootID != b.BootID || b.BootID != g.TargetBootID || len(p.Keys) != 0 {
 		return nil, errors.New("SSH projection mismatch")
 	}
@@ -116,6 +119,11 @@ func safeProjection(p protocol.SSHProjection, b protocol.Sandbox, host, signer s
 }
 
 func (a *agent) reconcileSSH(ctx context.Context, b protocol.Sandbox, st *sshCache) error {
+	done, e := a.begin(operation)
+	if e != nil {
+		return e
+	}
+	defer done()
 	ep, e := a.endpoint(ctx, b.ID)
 	if e != nil {
 		return e

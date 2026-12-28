@@ -51,18 +51,19 @@ type Slot struct {
 	Slot string `json:"slot"`
 }
 type Journal struct {
-	Phase         Phase         `json:"phase"`
-	Attempt       string        `json:"attempt,omitempty"`
-	Bundle        string        `json:"bundle,omitempty"`
-	Previous      Slot          `json:"previous"`
-	OriginalID    string        `json:"original_id,omitempty"`
-	Expires       time.Time     `json:"expires"`
-	Force         bool          `json:"force,omitempty"`
-	Start         Stamp         `json:"start"`
-	Deadline      time.Duration `json:"deadline_ns"`
-	Child         Identity      `json:"child"`
-	RollbackUsed  bool          `json:"rollback_used"`
-	RollbackStart Stamp         `json:"rollback_start"`
+	Agent         *AgentTransition `json:"agent,omitempty"`
+	Phase         Phase            `json:"phase"`
+	Attempt       string           `json:"attempt,omitempty"`
+	Bundle        string           `json:"bundle,omitempty"`
+	Previous      Slot             `json:"previous"`
+	OriginalID    string           `json:"original_id,omitempty"`
+	Expires       time.Time        `json:"expires"`
+	Force         bool             `json:"force,omitempty"`
+	Start         Stamp            `json:"start"`
+	Deadline      time.Duration    `json:"deadline_ns"`
+	Child         Identity         `json:"child"`
+	RollbackUsed  bool             `json:"rollback_used"`
+	RollbackStart Stamp            `json:"rollback_start"`
 }
 
 type State struct {
@@ -89,7 +90,7 @@ func (st *State) blocked(digest string) bool {
 }
 func (st *State) valid() bool {
 	j := st.Journal
-	if st.Target.Scope != "user" || (st.Target.Role != "cli" && st.Target.Role != "daemon") || st.Format != Format || !validOrigin(st.Origin) || !st.Target.valid() || !st.Root.valid() || st.Root.Version != st.TrustedRootVersion ||
+	if !st.Target.userRole() || j.Force && st.Target.Role != "daemon" || st.Format != Format || !validOrigin(st.Origin) || !st.Target.valid() || !st.Root.valid() || st.Root.Version != st.TrustedRootVersion ||
 		!st.Current.valid() || !st.Highest.valid() || st.MaxSeenSeq != st.Highest.Seq || st.MaxSeenSeq < st.RollbackFloor || st.RollbackFloor != st.Current.Seq ||
 		st.LastVerified.IsZero() || st.Frozen == nil || st.Revoked == nil || !uniqueDigests(st.Revoked) || !uniqueDigests(st.Frozen) {
 		return false
@@ -186,7 +187,7 @@ type Enrollment struct {
 }
 
 func (s *StateStore) Enroll(pin string, t Target, now time.Time) error {
-	if t.Scope != "user" || (t.Role != "cli" && t.Role != "daemon") {
+	if !t.userRole() {
 		return errTrust
 	}
 	if _, e := s.read("ledger.json"); !errors.Is(e, os.ErrNotExist) {
@@ -252,11 +253,11 @@ func (s *StateStore) plan(st *State, raw []byte, now time.Time, force bool) (Man
 	if now.Before(st.LastVerified) {
 		return empty, errMetadata
 	}
-	if j.Phase == ManualRecovery {
+	if j.Phase == ManualRecovery || j.Phase == Draining && j.Agent != nil {
 		return empty, ErrRecovery
 	}
-	cliDrain := j.Phase == Draining && st.Target.Role == "cli"
-	resume := cliDrain || j.Phase == Downloading || j.Phase == Verifying || j.Phase == Preflight || j.Phase == Staged
+	localDrain := j.Phase == Draining && st.Target.Role != "daemon"
+	resume := localDrain || j.Phase == Downloading || j.Phase == Verifying || j.Phase == Preflight || j.Phase == Staged
 	if !resume && j.Phase != Draining && j.Phase != Idle && j.Phase != RolledBack && j.Phase != Committed {
 		return empty, ErrPending
 	}
@@ -268,11 +269,11 @@ func (s *StateStore) plan(st *State, raw []byte, now time.Time, force bool) (Man
 		return empty, e
 	}
 	r := m.release()
-	// A fresh advisory for the exact pending CLI release can revoke it
+	// A fresh advisory for the exact pending release can revoke it
 	// or rotate trust, but it cannot authorize a same-sequence replacement.
 	e = st.accept(r)
 	pending := e == ErrPending
-	if e != nil && !(pending && (cliDrain || resume && sameBundle)) {
+	if e != nil && !(pending && (localDrain || resume && sameBundle)) {
 		return empty, e
 	}
 	im, e := s.inspect(live)
@@ -315,7 +316,7 @@ func (s *StateStore) plan(st *State, raw []byte, now time.Time, force bool) (Man
 		}
 		return empty, errReplay
 	}
-	if cliDrain && pending {
+	if localDrain && pending {
 		// Persist authenticated changes to trust even if the bundle has
 		// changed and the transaction cannot proceed at this sequence.
 		if e = s.save(st); e != nil {

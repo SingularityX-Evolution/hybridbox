@@ -32,7 +32,7 @@ func workloadNode(t *testing.T, f *fixture, n protocol.Node, device *http.Client
 		Capabilities: []protocol.Capability{{Runtime: "mac-vz", Arch: "arm64", Available: true,
 			NetworkIsolation: true, Topology: topology, ResourceSizing: true, ResourceLimits: &limits}},
 	})
-	decode[map[string]bool](t, status, raw, 200)
+	decode[protocol.ReportReceipt](t, status, raw, 200)
 	status, raw = f.request(f.client, f.alice, "GET", "/v1/catalog", "", nil)
 	catalog := decode[protocol.Catalog](t, status, raw, 200)
 	for _, node := range catalog.Nodes {
@@ -256,12 +256,12 @@ func TestWP1aWorkloadPKI(t *testing.T) {
 	}
 	runtime := protocol.RuntimeState{ID: op.SandboxID, State: "running", Ready: true, BootID: "boot-a"}
 	status, raw = f.request(device, "", "POST", "/v1/nodes/self/reports", "", resultFor(op, runtime))
-	decode[map[string]bool](t, status, raw, 200)
+	decode[protocol.ReportReceipt](t, status, raw, 200)
 	ack := func(serial string) {
 		t.Helper()
 		obs := protocol.Observation{SandboxID: op.SandboxID, Revision: 1, Generation: 1, Runtime: runtime, Workload: &protocol.WorkloadObservation{CredentialSerial: serial}}
 		status, raw = f.request(device, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Observations: []protocol.Observation{obs}})
-		decode[map[string]bool](t, status, raw, 200)
+		decode[protocol.ReportReceipt](t, status, raw, 200)
 	}
 	ack(initial.Serial)
 	status, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+op.SandboxID+"/credentials", "rotate-workload", map[string]int{"ttl_seconds": 120})
@@ -318,7 +318,7 @@ func TestWP1aCredentialRotationIdempotency(t *testing.T) {
 			op := decode[protocol.Operation](t, status, raw, 202)
 			ready := protocol.RuntimeState{ID: op.SandboxID, State: "running", Ready: true, BootID: "boot-a"}
 			status, raw = f.request(device, "", "POST", "/v1/nodes/self/reports", "", resultFor(op, ready))
-			decode[map[string]bool](t, status, raw, 200)
+			decode[protocol.ReportReceipt](t, status, raw, 200)
 			base := "/v1/sandboxes/" + op.SandboxID
 			rotate := func(key string, body any) (int, []byte) {
 				return f.request(f.client, f.alice, "POST", base+"/credentials", key, body)
@@ -379,7 +379,7 @@ func TestWP1aDeleteAndForceStopRevokeBeforeNodePoll(t *testing.T) {
 			status, raw := f.request(f.client, f.alice, "POST", "/v1/sandboxes", "create-for-action", request)
 			op := decode[protocol.Operation](t, status, raw, 202)
 			status, raw = f.request(device, "", "POST", "/v1/nodes/self/reports", "", resultFor(op, protocol.RuntimeState{ID: op.SandboxID, State: "running", Ready: true, BootID: "boot-a"}))
-			decode[map[string]bool](t, status, raw, 200)
+			decode[protocol.ReportReceipt](t, status, raw, 200)
 			status, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+op.SandboxID+"/actions", action+"-key", protocol.ActionRequest{Action: action, ExpectedRevision: 1})
 			decode[protocol.Operation](t, status, raw, 202)
 			values, err := list[storedCredential](f.s.store.db, "workload-credential")

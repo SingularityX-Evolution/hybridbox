@@ -77,6 +77,13 @@ func (s *Server) acquireNodeLease(w http.ResponseWriter, r *http.Request, a acto
 	n := *a.node
 	changed := !active
 	if changed {
+		h, err := loadHandover(s.store.db, n)
+		if err != nil {
+			return err
+		}
+		if h.InstanceID == req.InstanceID {
+			return leaseConflict()
+		}
 		l.Epoch++
 		l.InstanceID = req.InstanceID
 		n.AccessVerifiedAt, n.AccessLeaseEpoch = time.Time{}, 0
@@ -94,21 +101,9 @@ func (s *Server) acquireNodeLease(w http.ResponseWriter, r *http.Request, a acto
 		if err := put(tx, "node", n.ID, n); err != nil {
 			return err
 		}
-		grants, err := list[protocol.Grant](tx, "grant")
-		if err != nil {
+		if err := s.invalidateNodeGrants(tx, n); err != nil {
 			return err
 		}
-		for _, g := range grants {
-			if (g.TargetNodeID == n.ID || g.SourceNodeID == n.ID) && s.now().Before(g.ExpiresAt) {
-				if err := s.revokeGrant(tx, g.ID); err != nil {
-					return err
-				}
-			}
-		}
-		if err := bumpPolicy(tx); err != nil {
-			return err
-		}
-		s.revocations.MarkTx(tx)
 		return s.audit(tx, n.ID, "node.lease.acquire", n.ID)
 	}); err != nil {
 		return err
@@ -129,6 +124,11 @@ func (s *Server) acquireNodeLease(w http.ResponseWriter, r *http.Request, a acto
 func (s *Server) nodeAdmissionReady(n protocol.Node) error {
 	if n.OwnerKind != "project" {
 		return nil
+	}
+	if held, err := s.handoverActive(n); err != nil {
+		return err
+	} else if held {
+		return fail(409, "node_draining", "node handover in progress")
 	}
 	if !s.online(n) || n.Limits == nil || n.Status == nil || n.Status.Phase != "ready" || s.now().Sub(n.Status.CheckedAt) > nodeLeaseTTL || n.Status.CheckedAt.After(s.now().Add(time.Second)) {
 		return fail(409, "node_not_ready", "target node runtime and capacity checks are not ready")
@@ -260,4 +260,23 @@ func validateNodeStatus(status protocol.NodeStatus, approved *protocol.NodeLimit
 		}
 	}
 	return validateTopology(status.NodeCapabilities)
+}
+
+func (s *Server) invalidateNodeGrants(tx *storeTx, n protocol.Node) error {
+	grants, err := list[protocol.Grant](tx, "grant")
+	if err != nil {
+		return err
+	}
+	for _, g := range grants {
+		if (g.TargetNodeID == n.ID || g.SourceNodeID == n.ID) && s.now().Before(g.ExpiresAt) {
+			if err := s.revokeGrant(tx, g.ID); err != nil {
+				return err
+			}
+		}
+	}
+	if err := bumpPolicy(tx); err != nil {
+		return err
+	}
+	s.revocations.MarkTx(tx)
+	return nil
 }

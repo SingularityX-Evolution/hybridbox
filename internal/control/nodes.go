@@ -85,6 +85,15 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 			out.Links = append(out.Links, v)
 		}
 	}
+	if lease.Epoch > 0 {
+		if held, err := s.handoverActive(*a.node); err != nil {
+			return err
+		} else if held {
+			// Maintenance (including revocations) continues, with no work dispatched.
+			write(w, 200, out)
+			return nil
+		}
+	}
 	pending := []queuedOperation{}
 	for _, op := range ops {
 		b, ok := byID[op.SandboxID]
@@ -693,7 +702,7 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 		}
 	}
 	s.sweepExpiredListeningPorts()
-	write(w, 200, map[string]bool{"accepted": true})
+	write(w, 200, protocol.ReportReceipt{Accepted: true, NodeID: n.ID, InstanceID: lease.InstanceID, LeaseEpoch: lease.Epoch, LeaseExpiresAt: lease.ExpiresAt, ServerTime: s.now(), AccessLeaseEpoch: n.AccessLeaseEpoch})
 	return nil
 }
 func validRuntime(v protocol.RuntimeState) bool {

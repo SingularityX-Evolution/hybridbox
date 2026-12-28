@@ -42,7 +42,7 @@ func TestEgressDefaultChoiceAndLegacyRestart(t *testing.T) {
 	}
 	for i, state := range []string{"running", "stopped"} {
 		status, raw = f.request(c, "", "POST", "/v1/nodes/self/reports", "", resultFor(op, protocol.RuntimeState{ID: op.SandboxID, State: state, Ready: i == 0, BootID: "boot-one"}))
-		decode[map[string]bool](t, status, raw, 200)
+		decode[protocol.ReportReceipt](t, status, raw, 200)
 		action := []string{"stop", "start"}[i]
 		status, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+op.SandboxID+"/actions", action+"-key", protocol.ActionRequest{ExpectedRevision: int64(i + 1), Action: action})
 		op = decode[protocol.Operation](t, status, raw, 202)

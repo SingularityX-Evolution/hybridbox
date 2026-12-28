@@ -384,7 +384,7 @@ func TestOnboardingStatusReportRenewsLeaseWithoutInventingReadiness(t *testing.T
 	f.s.now = func() time.Time { return now }
 	report := protocol.Report{InstanceID: instance, LeaseEpoch: lease.Epoch, Status: &protocol.NodeStatus{Platform: "darwin", Arch: "arm64", Phase: "blocked", Reason: "InsufficientDisk", Limits: protocol.DefaultNodeLimits(), Capacity: protocol.NodeCapacity{DiskFreeBytes: 1}}}
 	status, body = f.request(c, "", "POST", "/v1/nodes/self/reports", "", report)
-	decode[map[string]bool](t, status, body, 200)
+	decode[protocol.ReportReceipt](t, status, body, 200)
 	node, err := get[protocol.Node](f.s.store.db, "node", en.Node.ID)
 	if err != nil || node.Status == nil || node.Status.Phase != "blocked" || !node.Status.CheckedAt.Equal(now) {
 		t.Fatalf("report lost truthful readiness: %+v %v", node.Status, err)

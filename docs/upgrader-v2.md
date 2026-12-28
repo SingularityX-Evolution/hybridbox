@@ -1,14 +1,14 @@
 # User-scoped signed updates
 
-Keep a stable copy of `hbx` **outside** both managed directories. Use it
+Keep a stable copy of `hbx` **outside** all managed directories. Use it
 to run all commands below. This path is opt-in. Existing unmanaged
 `hbx update --check` and manual GitHub checksum updates are unchanged.
 A managed executable rejects legacy installation, including `--force`.
 
 ## Provision once, offline
 
-Use a trusted installer to provision separate `~/.hbx/upgrader/cli` and
-`~/.hbx/upgrader/daemon` directories as needed. Each contains an existing
+Use a trusted installer to provision separate `~/.hbx/upgrader/cli`,
+`~/.hbx/upgrader/daemon` and `~/.hbx/upgrader/agent` directories as needed. Each contains an existing
 signed `hbx` (`hbx.exe` on Windows) and `enroll.json`. Use real directories
 without symlink components, owner-only modes (0700 directory and image,
 0600 data), and local storage. Windows requires private user ACLs on a
@@ -85,3 +85,55 @@ and has no daemon heartbeat requirement. The Windows two-rename sequence
 can briefly leave the target absent. Always use the stable launcher to
 recover. Privileged installation, signing infrastructure, rollout scheduling
 and OS service registration are outside this user-level protocol.
+
+## Compute agent handover
+
+Use a full macOS or Linux build. Enroll the `agent` target with scope
+`user` and channel `stable`. Start the stable supervisor with the same
+node configuration, helper, limits, environment and relay arguments that
+the existing agent uses. Make the initial migration during a maintenance
+window. Normal shutdown still runs storage cleanup.
+
+```sh
+hbx update --agent --enroll-sha256 "$OFFLINE_FINGERPRINT"
+hbx agent --supervise --config "$NODE_CONFIG" "$@"
+```
+
+The equivalent launcher is
+`hbx update --agent --watchdog --config "$NODE_CONFIG" -- "$@"`.
+Run `hbx update --agent` separately to verify and stage the release.
+Use `hbx update --agent --rollback` during an uncommitted trial to request
+the single recovery. There is no forced agent cutover or root helper update.
+
+Personal nodes default to `notify`. A project node explicitly delegated
+with `--delegate-updates` or `HBX_DELEGATE_UPDATES=1` defaults to
+`security-only`. This mode requires `"security_fix": true` inside the
+security-signed advisory. Use `--update-mode` to set a local preference.
+Neither `off` nor `notify` authorizes a background restart. Both automatic
+modes reject prereleases, major transitions and minor transitions within v0.
+
+The agent reports `waiting` while work, mount ownership, forwarding, VM
+capacity or unflushed results prevent handover. Warm claims and replenishment
+continue while the node is busy. Once user work clears, the agent pauses
+new claims and builds, waits for existing ones and retires unclaimed blanks.
+New work before the freeze resumes the pool. Maintenance traffic continues
+throughout the 30 continuous idle seconds required before the freeze.
+
+A final locked check precedes device-authenticated lease release. Control
+also checks sandbox and operation records in the release transaction. Each
+node has a 30-second cooldown between releases. The supervisor waits up to
+45 seconds for the serving agent to exit cleanly. If it exits without a
+release receipt, only the previous image can start. Lease-free legacy nodes
+rely on the exclusive agent lock.
+
+The candidate runs with business admission closed for the 60-second window.
+A fresh process must complete two distinct report, command and event cycles.
+For a leased node with transport, control sends a one-use signed challenge
+over the live node connection and verifies the reply on the new epoch.
+Each epoch allows up to three attempts with distinct challenges. Control
+admits one probe per node and four overall. Throttled trials retry after a
+second within the same deadline. The three-minute admission hold can expire
+without preventing recovery. If release never arrived, the recovering agent
+must first acquire a fresh lease and pass the same verification.
+Recovery quarantines the failed image and repeats verification with a fresh
+process and lease. A second failure requires local inspection.

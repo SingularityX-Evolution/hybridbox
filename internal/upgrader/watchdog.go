@@ -3,6 +3,8 @@ package upgrader
 import (
 	"errors"
 	"time"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/component"
 )
 
 const (
@@ -40,15 +42,24 @@ var ErrUnhealthy = errors.New("upgrade health check failed")
 // A trial belongs to exactly one watched child. Never recover a beat count
 // from disk or rebind on restart. Loss of the pipe or child fails the trial.
 type Trial struct {
-	child    Identity
-	start    Stamp
-	deadline time.Duration
-	last     time.Duration
-	count    uint64
-	timeout  time.Duration
+	mode       component.Mode
+	agent      *AgentTransition
+	serverTime time.Time
+	child      Identity
+	start      Stamp
+	deadline   time.Duration
+	last       time.Duration
+	count      uint64
+	timeout    time.Duration
 }
 
 func (s *StateStore) Bind(st *State, id Identity, timeout time.Duration) (*Trial, error) {
+	if st.Target.Role == "agent" {
+		return nil, ErrRecovery
+	}
+	return s.bind(st, id, timeout, nil)
+}
+func (s *StateStore) bind(st *State, id Identity, timeout time.Duration, agent *AgentTransition) (*Trial, error) {
 	if !s.current(st) {
 		return nil, ErrRecovery
 	}
@@ -63,6 +74,7 @@ func (s *StateStore) Bind(st *State, id Identity, timeout time.Duration) (*Trial
 		return nil, ErrUnhealthy
 	}
 	j.Child = id
+	j.Agent = agent
 	if j.Phase == Restarting {
 		j.Phase = HealthCommit
 	}
@@ -70,10 +82,16 @@ func (s *StateStore) Bind(st *State, id Identity, timeout time.Duration) (*Trial
 		return nil, e
 	}
 	start, deadline := j.WindowBounds()
-	return &Trial{child: id, start: start, deadline: deadline, timeout: timeout}, nil
+	return &Trial{agent: agent, child: id, start: start, deadline: deadline, timeout: timeout}, nil
 }
 
 func (t *Trial) Heartbeat(id Identity, seq uint64, at Stamp) error {
+	if t.agent != nil {
+		return ErrUnhealthy
+	}
+	return t.beat(id, seq, at)
+}
+func (t *Trial) beat(id Identity, seq uint64, at Stamp) error {
 	if t.child != id || seq != t.count+1 || at.Boot != t.start.Boot || at.Uptime < t.start.Uptime || at.Uptime >= t.deadline || at.Uptime <= t.last ||
 		(t.count > 0 && at.Uptime-t.last >= t.timeout) {
 		return ErrUnhealthy
@@ -92,7 +110,11 @@ func (t *Trial) Check(now Stamp, alive, rollback bool) (bool, error) {
 	if now.Uptime < t.deadline && !rollback {
 		return false, nil
 	}
-	if t.count < requiredBeats {
+	required := uint64(requiredBeats)
+	if t.agent != nil {
+		required = 2
+	}
+	if t.count < required {
 		if now.Uptime < t.deadline {
 			return false, nil
 		}
@@ -110,7 +132,10 @@ func (s *StateStore) Commit(st *State, t *Trial, now Stamp, alive bool) error {
 		return ErrRecovery
 	}
 	ok, e := t.Check(now, alive, j.RollbackUsed)
-	if !ok || e != nil {
+	if !ok || e != nil || (st.Target.Role == "agent") != (t.agent != nil) {
+		return ErrUnhealthy
+	}
+	if t.agent != nil && !j.RollbackUsed && !s.AgentAllowed(st, t.mode, time.Now()) {
 		return ErrUnhealthy
 	}
 	return s.finish(st)

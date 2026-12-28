@@ -168,7 +168,7 @@ func TestSSHConfirmLoopback(t *testing.T) {
 				})
 				ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 				defer cancel()
-				a := &agent{control: cc, desired: protocol.Desired{SupportsSSHAccessV1: true, SupportsRevocationEvents: true}}
+				a := &agent{cfg: Config{UpdateMode: "security-only"}, control: cc, desired: protocol.Desired{SupportsComponentStatusV1: true, SupportsSSHAccessV1: true, SupportsRevocationEvents: true}}
 				pub, priv, err := ed25519.GenerateKey(nil)
 				if err != nil {
 					t.Fatal(err)
@@ -218,6 +218,15 @@ func TestSSHConfirmLoopback(t *testing.T) {
 					case <-ctx.Done():
 						t.Fatal("confirm never reached barrier")
 					}
+				}
+				// An already-confirmed SSH session must stay live through a drain
+				// request. The real revocation path below must still terminate it.
+				a.mu.Lock()
+				a.refreshed = time.Now()
+				a.mu.Unlock()
+				a.requestDrain("pending", time.Now().Add(time.Minute))
+				if a.freezeIfIdle(time.Now()) || a.componentSnapshot().ActiveStreams < 1 {
+					t.Fatal("active SSH escaped drain")
 				}
 				start := time.Now()
 				close(release)

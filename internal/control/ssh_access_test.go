@@ -399,7 +399,7 @@ func TestSSHReportInvalidation(t *testing.T) {
 				}
 			case "peer-clear":
 				st, body := x.request(x.device, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{})
-				decode[map[string]bool](t, st, body, 200)
+				decode[protocol.ReportReceipt](t, st, body, 200)
 			case "owner-stop", "deferred-stop":
 				who := x.alice
 				if change == "deferred-stop" {

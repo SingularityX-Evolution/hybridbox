@@ -19,6 +19,7 @@ import (
 )
 
 type Config struct {
+	Supervisor                                                           *Supervisor
 	Build                                                                component.Build
 	DelegateUpdates                                                      bool
 	UpdateMode                                                           component.Mode

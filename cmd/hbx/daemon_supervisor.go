@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -19,6 +20,8 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/upgrader"
 )
 
+const agentTrial = "HBX_AGENT_TRIAL"
+const agentRecovery = "HBX_AGENT_RECOVERY"
 const childNonce = "HBX_DAEMON_WATCH_NONCE"
 
 type daemonBeat struct {
@@ -26,6 +29,8 @@ type daemonBeat struct {
 	Sequence uint64
 	At       upgrader.Stamp
 	Drained  bool
+	Released bool
+	Agent    *upgrader.AgentCycle `json:",omitempty"`
 }
 
 func runningDigest() (string, error) {
@@ -111,7 +116,7 @@ func connectSupervisor(ctx context.Context, cancel context.CancelFunc, d *egress
 		case forced:
 			drained = d.IdleFor(0)
 		}
-		beat := daemonBeat{upgrader.Identity{PID: os.Getpid(), Start: nonce, Instance: instance, Digest: digest}, seq, stamp, drained}
+		beat := daemonBeat{Identity: upgrader.Identity{PID: os.Getpid(), Start: nonce, Instance: instance, Digest: digest}, Sequence: seq, At: stamp, Drained: drained}
 		select {
 		case receipts <- beat:
 		default:
@@ -122,7 +127,8 @@ func connectSupervisor(ctx context.Context, cancel context.CancelFunc, d *egress
 }
 
 type daemonChild struct {
-	proc *os.Process
+	proc    *os.Process
+	exitErr error
 	// Only a fenced trial process is eligible for forced termination.
 	trial     bool
 	stopGrace time.Duration
@@ -132,10 +138,10 @@ type daemonChild struct {
 	done      chan struct{}
 }
 
-func launchDaemon(path string, args []string, digest string) (*daemonChild, error) {
+func launchDaemon(path string, args []string, digest string, stderr io.Writer, env ...string) (*daemonChild, error) {
 	c := &daemonChild{nonce: rand.Text(), stopGrace: 5 * time.Second, beats: make(chan daemonBeat, 4), done: make(chan struct{})}
 	cmd := exec.Command(path, args...)
-	cmd.Env = append(os.Environ(), childNonce+"="+c.nonce)
+	cmd.Env = append(append(os.Environ(), childNonce+"="+c.nonce), env...)
 	input, e := cmd.StdinPipe()
 	if e != nil {
 		return nil, e
@@ -147,6 +153,7 @@ func launchDaemon(path string, args []string, digest string) (*daemonChild, erro
 		return nil, e
 	}
 	cmd.Stdout = pw
+	cmd.Stderr = stderr
 	e = cmd.Start()
 	_ = pw.Close()
 	if e != nil {
@@ -155,7 +162,7 @@ func launchDaemon(path string, args []string, digest string) (*daemonChild, erro
 		return nil, e
 	}
 	c.proc, c.commands = cmd.Process, input
-	go func() { _ = cmd.Wait(); close(c.done) }()
+	go func() { c.exitErr = cmd.Wait(); close(c.done) }()
 	go func() {
 		defer close(c.beats)
 		defer pr.Close()
@@ -163,6 +170,13 @@ func launchDaemon(path string, args []string, digest string) (*daemonChild, erro
 		for scan.Scan() {
 			var b daemonBeat
 			if json.Unmarshal(scan.Bytes(), &b) != nil || b.Identity.PID != c.proc.Pid || b.Identity.Start != c.nonce || b.Identity.Instance == "" || b.Identity.Digest != digest {
+				return
+			}
+			if b.Released {
+				select {
+				case c.beats <- b:
+				default:
+				}
 				return
 			}
 			select {
@@ -225,13 +239,32 @@ func waitForSessionExpiry(ctx context.Context) error {
 	}
 }
 
-type supervisor struct {
-	s     *upgrader.StateStore
-	args  []string
-	child *daemonChild
+const agentStopGrace = 45 * time.Second
+
+func (w *supervisor) setTrial(trial bool) {
+	w.child.trial = trial
+	w.child.stopGrace = 5 * time.Second
+	if w.agent && !trial {
+		w.child.stopGrace = agentStopGrace
+	}
 }
 
-func (w *supervisor) start(ctx context.Context, want string) error {
+type supervisor struct {
+	stderr io.Writer
+	agent  bool
+	clock  func() (upgrader.Stamp, error)
+	s      *upgrader.StateStore
+	args   []string
+	child  *daemonChild
+}
+
+func (w *supervisor) now() (upgrader.Stamp, error) {
+	if w.clock != nil {
+		return w.clock()
+	}
+	return upgrader.SystemClock()
+}
+func (w *supervisor) start(ctx context.Context, want string, env ...string) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -239,7 +272,10 @@ func (w *supervisor) start(ctx context.Context, want string) error {
 	if e != nil || digest != want {
 		return upgrader.ErrRecovery
 	}
-	w.child, e = launchDaemon(w.s.Path(), w.args, want)
+	w.child, e = launchDaemon(w.s.Path(), w.args, want, w.stderr, env...)
+	if e == nil {
+		w.setTrial(false)
+	}
 	return e
 }
 
@@ -251,11 +287,15 @@ func (w *supervisor) trial(ctx context.Context, st *upgrader.State) error {
 	if rollback {
 		want = st.Current.Digest
 	}
-	if e := w.start(ctx, want); e != nil {
+	var env []string
+	if w.agent {
+		env = []string{agentTrial + "=" + st.Journal.Attempt, agentRecovery + "=" + fmt.Sprint(rollback)}
+	}
+	if e := w.start(ctx, want, env...); e != nil {
 		return e
 	}
 	child := w.child
-	child.trial = true
+	w.setTrial(true)
 	start, deadline := st.Journal.WindowBounds()
 	var trial *upgrader.Trial
 	tick := time.NewTicker(50 * time.Millisecond)
@@ -263,6 +303,22 @@ func (w *supervisor) trial(ctx context.Context, st *upgrader.State) error {
 	accept := func(beat daemonBeat) error {
 		if beat.At.Uptime >= deadline {
 			return nil
+		}
+		if w.agent {
+			if beat.Agent == nil || beat.Released || beat.Drained {
+				return upgrader.ErrUnhealthy
+			}
+			if trial == nil {
+				var err error
+				trial, err = w.s.BindAgent(st, beat.Identity, *beat.Agent)
+				if err != nil {
+					return err
+				}
+			}
+			if !rollback && !w.s.AgentAllowed(st, beat.Agent.Mode, time.Now()) {
+				return upgrader.ErrUnhealthy
+			}
+			return trial.AgentHeartbeat(beat.Identity, beat.Sequence, beat.At, *beat.Agent)
 		}
 		if trial == nil {
 			var e error
@@ -293,7 +349,7 @@ func (w *supervisor) trial(ctx context.Context, st *upgrader.State) error {
 		if e := child.drainBeats(accept); e != nil {
 			return e
 		}
-		now, e := upgrader.SystemClock()
+		now, e := w.now()
 		if e != nil || now.Boot != start.Boot || now.Uptime < start.Uptime || !child.alive() ||
 			!rollback && w.s.RollbackRequested(st) {
 			return upgrader.ErrUnhealthy
@@ -312,7 +368,7 @@ func (w *supervisor) trial(ctx context.Context, st *upgrader.State) error {
 			if e = w.s.Commit(st, trial, now, child.alive()); e != nil {
 				return e
 			}
-			child.trial = false
+			w.setTrial(false)
 			return nil
 		}
 	}
@@ -336,6 +392,12 @@ func (c *daemonChild) drainBeats(accept func(daemonBeat) error) error {
 	return nil
 }
 
+func (w *supervisor) waitForSession(ctx context.Context) error {
+	if w.agent {
+		return nil
+	}
+	return waitForSessionExpiry(ctx)
+}
 func (w *supervisor) recover(ctx context.Context, st *upgrader.State) error {
 	if e := w.child.stopOrKill(); e != nil {
 		return w.s.Manual(st)
@@ -343,14 +405,14 @@ func (w *supervisor) recover(ctx context.Context, st *upgrader.State) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	stamp, e := upgrader.SystemClock()
+	stamp, e := w.now()
 	if e != nil {
 		return w.s.Manual(st)
 	}
 	if e = w.s.Rollback(st, stamp); e != nil {
 		return e
 	}
-	if e = waitForSessionExpiry(ctx); e != nil {
+	if e = w.waitForSession(ctx); e != nil {
 		return e
 	}
 	if e = w.trial(ctx, st); e != nil {
@@ -379,7 +441,7 @@ func (w *supervisor) replace(ctx context.Context, attempt string) error {
 	if e = w.child.stop(); e != nil {
 		return w.s.Manual(&st)
 	}
-	if e = waitForSessionExpiry(ctx); e != nil {
+	if e = w.waitForSession(ctx); e != nil {
 		return e
 	}
 	if e = w.s.Switch(&st, upgrader.SystemClock, time.Now()); e == nil {
@@ -414,6 +476,11 @@ func (w *supervisor) resume(ctx context.Context, t upgrader.Target) error {
 	switch st.Journal.Phase {
 	case upgrader.ManualRecovery:
 		return upgrader.ErrRecovery
+	case upgrader.Draining:
+		if !w.agent || st.Journal.Agent == nil {
+			break
+		}
+		fallthrough
 	case upgrader.Swapping, upgrader.Restarting, upgrader.HealthCommit, upgrader.AutoRollback:
 		if e = w.recover(ctx, &st); e != nil {
 			return e
@@ -424,12 +491,18 @@ func (w *supervisor) resume(ctx context.Context, t upgrader.Target) error {
 		_ = w.s.Cleanup(&st)
 	}
 	if w.child == nil {
-		if e = waitForSessionExpiry(ctx); e != nil {
+		if e = w.waitForSession(ctx); e != nil {
 			return e
 		}
-		if e = w.start(ctx, st.Current.Digest); e != nil {
+		if e = w.start(ctx, st.Current.Digest, agentTrial+"=", agentRecovery+"="); e != nil {
 			return e
 		}
+	}
+	if w.agent {
+		if st.Journal.Phase == upgrader.RolledBack && st.Journal.Child.PID == w.child.proc.Pid && st.Journal.Child.Start == w.child.nonce {
+			return w.child.agentCommand("open", st.Journal)
+		}
+		return nil
 	}
 	return w.child.send("open")
 }
@@ -440,14 +513,20 @@ func (a *app) supervise(ctx context.Context, s *upgrader.StateStore, t upgrader.
 		return e
 	}
 	defer lock.Close()
-	childArgs := []string{"daemon"}
+	childArgs := []string{t.Role}
 	if !a.implicitConfig {
-		childArgs = []string{"--config", a.config, "daemon"}
+		childArgs = []string{"--config", a.config, t.Role}
 	}
-	w := supervisor{s: s, args: append(childArgs, args...)}
+	w := supervisor{s: s, agent: t.Role == "agent", args: append(childArgs, args...)}
+	if !a.quiet {
+		w.stderr = a.errout
+	}
 	defer func() { _ = w.child.stopOrKill() }()
 	if e = w.resume(ctx, t); e != nil {
 		return e
+	}
+	if w.agent {
+		return a.watchAgent(ctx, &w)
 	}
 	var pending string
 	var forced, announced bool

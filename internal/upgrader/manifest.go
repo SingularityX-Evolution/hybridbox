@@ -235,6 +235,7 @@ type Manifest struct {
 	Assets      []Asset `json:"assets"`
 }
 type Advisory struct {
+	SecurityFix bool `json:"security_fix,omitempty"`
 	Header
 	TargetsDigest string   `json:"targets_sha256"`
 	Revoked       []string `json:"revoked"`

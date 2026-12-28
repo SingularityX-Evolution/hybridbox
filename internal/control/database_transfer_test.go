@@ -389,7 +389,7 @@ func TestPostgresMigrationContract(t *testing.T) {
 			Runtime: protocol.RuntimeState{ID: op.SandboxID, State: "running", Ready: true, BootID: "boot-pg"},
 		}},
 	})
-	decode[map[string]bool](t, status, raw, 200)
+	decode[protocol.ReportReceipt](t, status, raw, 200)
 	tenantCall(t, f, f.alice, "poc", "POST", "/v1/metering/adjustments", map[string]any{
 		"subject": "bob", "metric_kind": "vcpu_seconds", "delta": 17, "reason": "correction",
 	}, 201)

@@ -467,7 +467,7 @@ func TestSnapshotPermissionsActiveRestore409AndGC(t *testing.T) {
 			Runtime:     protocol.RuntimeState{ID: createOp.SandboxID, State: "running", Ready: true, BootID: "boot-1"},
 		}},
 	})
-	decode[map[string]bool](t, status, raw, 200)
+	decode[protocol.ReportReceipt](t, status, raw, 200)
 
 	// Viewer cannot create snapshot (403).
 	status, _ = f.request(f.client, f.bob, "POST", "/v1/sandboxes/"+createOp.SandboxID+"/snapshots", "viewer-snap-1", protocol.SnapshotCreateRequest{Name: "nope"})
@@ -577,7 +577,7 @@ func TestSnapshotPermissionsActiveRestore409AndGC(t *testing.T) {
 			Snapshot:    &protocol.SnapshotOperationResult{SnapshotID: resp1.SnapshotID},
 		}},
 	})
-	decode[map[string]bool](t, status, raw, 200)
+	decode[protocol.ReportReceipt](t, status, raw, 200)
 
 	// Advance clock by 60 seconds and delete S1 -> verify pure int64 metering recorded!
 	advanceNow(60 * time.Second)
@@ -657,7 +657,7 @@ func TestSnapshotIncrementalParentPinAndGCClaimRace(t *testing.T) {
 			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-r1"},
 		}},
 	})
-	decode[map[string]bool](t, status, raw, 200)
+	decode[protocol.ReportReceipt](t, status, raw, 200)
 
 	prefix, _ := mgr.chunkKeyPrefix("poc")
 	cDigest := strings.Repeat("5", 64)
@@ -827,7 +827,7 @@ func TestSnapshotFinalStorageQuotaExceededFailsOperationAtomically(t *testing.T)
 			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-q1"},
 		}},
 	})
-	decode[map[string]bool](t, status, raw, 200)
+	decode[protocol.ReportReceipt](t, status, raw, 200)
 
 	status, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+opBox.SandboxID+"/snapshots", "q-snap-1", protocol.SnapshotCreateRequest{Name: "too-big"})
 	resp := decode[snapshotCreateResponse](t, status, raw, 202)
@@ -899,7 +899,7 @@ func TestSnapshotPartialUploadOrphanCandidatesCleanedByGC(t *testing.T) {
 			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-o1"},
 		}},
 	})
-	decode[map[string]bool](t, status, raw, 200)
+	decode[protocol.ReportReceipt](t, status, raw, 200)
 
 	prefix, _ := mgr.chunkKeyPrefix("poc")
 	sharedDigest := strings.Repeat("1", 64)
@@ -989,7 +989,7 @@ func TestSnapshotStorageQuotaByteBoundariesAndConcurrentRelease(t *testing.T) {
 				Runtime:     protocol.RuntimeState{ID: op.SandboxID, State: "running", Ready: true, BootID: "boot-" + op.SandboxID},
 			}},
 		})
-		decode[map[string]bool](t, st, raw, 200)
+		decode[protocol.ReportReceipt](t, st, raw, 200)
 	}
 
 	prefix, _ := mgr.chunkKeyPrefix("poc")
@@ -1011,7 +1011,7 @@ func TestSnapshotStorageQuotaByteBoundariesAndConcurrentRelease(t *testing.T) {
 			},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 	st, raw = f.request(f.client, f.alice, "GET", "/v1/snapshots/"+s0Bad.SnapshotID, "", nil)
 	if got := decode[protocol.Snapshot](t, st, raw, 200); got.State != protocol.SnapshotStateFailed || got.Reason != "snapshot_attempt_missing" {
 		t.Fatalf("expected 0-chunk snapshot without open to fail with snapshot_attempt_missing, got %+v", got)
@@ -1122,7 +1122,7 @@ func TestSnapshotPeriodicStorageMeteringBeforeDelete(t *testing.T) {
 			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-m1"},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 
 	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+opBox.SandboxID+"/snapshots", "meter-snap-1", protocol.SnapshotCreateRequest{Name: "long-lived"})
 	resp := decode[snapshotCreateResponse](t, st, raw, 202)
@@ -1245,7 +1245,7 @@ func TestSnapshotConcurrentQuotaEnforcementAndCloseNoLeak(t *testing.T) {
 				Runtime:     protocol.RuntimeState{ID: op.SandboxID, State: "running", Ready: true, BootID: "boot-" + name},
 			}},
 		})
-		decode[map[string]bool](t, status, raw, 200)
+		decode[protocol.ReportReceipt](t, status, raw, 200)
 	}
 
 	var wg sync.WaitGroup
@@ -1506,7 +1506,7 @@ func TestSnapshotParentlessOfflineReplayRejectedAfterGCClaimAndDelete(t *testing
 			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-fr1"},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 
 	writeObj := func(k string, b []byte) {
 		p := filepath.Join(f.cfg.SnapshotStoreLocalDir, filepath.FromSlash(k))
@@ -1662,7 +1662,7 @@ func TestSnapshotParentlessOfflineReplayRejectedAfterGCClaimAndDelete(t *testing
 			},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 	close(delRelease)
 	if err := <-gcDone; err != nil {
 		t.Fatal(err)
@@ -1716,7 +1716,7 @@ func TestSnapshotParentlessOfflineReplayRejectedAfterGCClaimAndDelete(t *testing
 			},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 	close(postDelRelease)
 	if err := <-gcDone2b; err != nil {
 		t.Fatal(err)
@@ -1752,7 +1752,7 @@ func TestSnapshotParentlessOfflineReplayRejectedAfterGCClaimAndDelete(t *testing
 			},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 	st, raw = f.request(f.client, f.alice, "GET", "/v1/snapshots/"+resp3.SnapshotID, "", nil)
 	snap3 := decode[protocol.Snapshot](t, st, raw, 200)
 	if snap3.State != protocol.SnapshotStateFailed {
@@ -1790,7 +1790,7 @@ func TestSnapshotStalledAndUnknownOperationsAbandonedAfterDeadline(t *testing.T)
 			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-st1"},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 
 	// Create and finalize parent snapshot P1.
 	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+opBox.SandboxID+"/snapshots", "stall-p1-key", protocol.SnapshotCreateRequest{Name: "p1"})
@@ -1822,7 +1822,7 @@ func TestSnapshotStalledAndUnknownOperationsAbandonedAfterDeadline(t *testing.T)
 			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-st1"},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 
 	// Before AbandonAtMS: DELETE P1 returns 409!
 	st, _ = f.request(f.client, f.alice, "DELETE", "/v1/snapshots/"+p1.SnapshotID, "", nil)
@@ -1913,7 +1913,7 @@ func TestSnapshotInFlightLocalPutAfterCancelZeroOrphans(t *testing.T) {
 			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-if1"},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 
 	prefix, _ := mgr.chunkKeyPrefix("poc")
 	// P2-5: Create a live ready snapshot holding a shared chunk so we assert GC never damages live shared chunks.
@@ -2052,7 +2052,7 @@ func TestSnapshotRetrySameOperationReplacesReservationAndNonEmptyToEmpty(t *test
 				Runtime:     protocol.RuntimeState{ID: op.SandboxID, State: "running", Ready: true, BootID: "boot-" + op.SandboxID},
 			}},
 		})
-		decode[map[string]bool](t, st, raw, 200)
+		decode[protocol.ReportReceipt](t, st, raw, 200)
 	}
 
 	st, raw := f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+box1.SandboxID+"/snapshots", "retry-op-1", protocol.SnapshotCreateRequest{Name: "retryable"})
@@ -2229,7 +2229,7 @@ func TestSnapshotAttemptManifestIsolationDelayedOldPut(t *testing.T) {
 			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-ai1"},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 
 	// Start snapshot operation.
 	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+opBox.SandboxID+"/snapshots", "att-iso-snap-1", protocol.SnapshotCreateRequest{Name: "race-manifest"})
@@ -2553,7 +2553,7 @@ func TestSnapshotRestoreTimeoutReleasesPendingRunQuotaOnly(t *testing.T) {
 			Runtime:     protocol.RuntimeState{ID: srcOp.SandboxID, State: "running", Ready: true, BootID: "boot-qs1"},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 
 	// Create ready snapshot S1 from srcOp.
 	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+srcOp.SandboxID+"/snapshots", "qs-snap-1", protocol.SnapshotCreateRequest{Name: "base"})
@@ -2620,7 +2620,7 @@ func TestSnapshotRestoreTimeoutReleasesPendingRunQuotaOnly(t *testing.T) {
 			Runtime:     protocol.RuntimeState{ID: r2Op.SandboxID, State: "unknown"},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 
 	// Advance clock past AbandonAtMS and run GC:
 	// R2 op fails & restore pin releases, BUT running host quota MUST STAY 'active'!
@@ -2673,7 +2673,7 @@ func TestSnapshotPollingWithoutProgressExpiresAndRealProgressRenews(t *testing.T
 			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-p1"},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 	prefix, _ := mgr.chunkKeyPrefix("poc")
 
 	// (a) Export: continuous 5s polling + "unknown" reports with zero data progress -> expires at 30s!
@@ -2703,7 +2703,7 @@ func TestSnapshotPollingWithoutProgressExpiresAndRealProgressRenews(t *testing.T
 				Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-p1"},
 			}},
 		})
-		decode[map[string]bool](t, st, raw, 200)
+		decode[protocol.ReportReceipt](t, st, raw, 200)
 	}
 	// Advance past 30s (t = 32s) WITHOUT running GC yet!
 	advanceNow(7 * time.Second)
@@ -2733,7 +2733,7 @@ func TestSnapshotPollingWithoutProgressExpiresAndRealProgressRenews(t *testing.T
 			},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 	st, raw = f.request(f.client, f.alice, "GET", "/v1/snapshots/"+stallExp.SnapshotID, "", nil)
 	if got := decode[protocol.Snapshot](t, st, raw, 200); got.State != protocol.SnapshotStateFailed || got.Reason != "snapshot_operation_timed_out" {
 		t.Fatalf("expected stalled export failed/snapshot_operation_timed_out before GC, got %+v", got)
@@ -2891,7 +2891,7 @@ func TestSnapshotZeroChunkStaleAttemptCannotCommitUnuploadedNewAttempt(t *testin
 			Runtime:     protocol.RuntimeState{ID: opBox.SandboxID, State: "running", Ready: true, BootID: "boot-zr1"},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 
 	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+opBox.SandboxID+"/snapshots", "zero-race-snap-1", protocol.SnapshotCreateRequest{Name: "zero-race"})
 	resp := decode[snapshotCreateResponse](t, st, raw, 202)
@@ -2975,7 +2975,7 @@ func TestSnapshotZeroChunkStaleAttemptCannotCommitUnuploadedNewAttempt(t *testin
 			},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 	st, raw = f.request(f.client, f.alice, "GET", "/v1/snapshots/"+resp.SnapshotID, "", nil)
 	snapMid := decode[protocol.Snapshot](t, st, raw, 200)
 	if snapMid.State != protocol.SnapshotStateCreating {
@@ -3152,7 +3152,7 @@ func TestSnapshotZeroChunkStaleAttemptCannotCommitUnuploadedNewAttempt(t *testin
 				Snapshot:    &protocol.SnapshotOperationResult{SnapshotID: readySnap.SnapshotID},
 			}},
 		})
-		decode[map[string]bool](t, st, raw, 200)
+		decode[protocol.ReportReceipt](t, st, raw, 200)
 	}
 
 	verifyRestoreB("post-restart", "restore-b-restart-1")
@@ -3234,7 +3234,7 @@ func TestSnapshotRestoreTimeoutPollVsGCMatrix(t *testing.T) {
 					Runtime:     protocol.RuntimeState{ID: srcOp.SandboxID, State: "running", Ready: true, BootID: "boot-ms1"},
 				}},
 			})
-			decode[map[string]bool](t, st, raw, 200)
+			decode[protocol.ReportReceipt](t, st, raw, 200)
 
 			st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+srcOp.SandboxID+"/snapshots", "m-snap-idem-1", protocol.SnapshotCreateRequest{Name: "m-base"})
 			s1 := decode[snapshotCreateResponse](t, st, raw, 202)
@@ -3268,7 +3268,7 @@ func TestSnapshotRestoreTimeoutPollVsGCMatrix(t *testing.T) {
 						Runtime:     protocol.RuntimeState{ID: rOp.SandboxID, State: "unknown"},
 					}},
 				})
-				decode[map[string]bool](t, st, raw, 200)
+				decode[protocol.ReportReceipt](t, st, raw, 200)
 			}
 
 			// Advance past AbandonAtMS.
@@ -3387,7 +3387,7 @@ func TestSnapshotLateRestoreSuccessHeartbeatRejectedBeforeGC(t *testing.T) {
 			Runtime:     protocol.RuntimeState{ID: srcOp.SandboxID, State: "running", Ready: true, BootID: "boot-lr1"},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 
 	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+srcOp.SandboxID+"/snapshots", "late-r-snap-1", protocol.SnapshotCreateRequest{Name: "base"})
 	s1 := decode[snapshotCreateResponse](t, st, raw, 202)
@@ -3414,7 +3414,7 @@ func TestSnapshotLateRestoreSuccessHeartbeatRejectedBeforeGC(t *testing.T) {
 			Snapshot:    &protocol.SnapshotOperationResult{SnapshotID: s1.SnapshotID},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 	rOkBox, err := get[protocol.Sandbox](f.s.store.db, "sandbox", rOkOp.SandboxID)
 	if err != nil {
 		t.Fatal(err)
@@ -3460,7 +3460,7 @@ func TestSnapshotLateRestoreSuccessHeartbeatRejectedBeforeGC(t *testing.T) {
 				},
 			},
 		})
-		decode[map[string]bool](t, st, raw, 200)
+		decode[protocol.ReportReceipt](t, st, raw, 200)
 
 		// 1. Late restore MUST NOT have written restore-confirmed!
 		rBox, err := get[protocol.Sandbox](f.s.store.db, "sandbox", rOp.SandboxID)
@@ -3536,7 +3536,7 @@ func TestSnapshotLockWaitCrossingDeadlineAndHardDeadlineAnd6thOpen(t *testing.T)
 			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-lb1"},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 	prefix, _ := mgr.chunkKeyPrefix("poc")
 
 	// (a) Lock-wait crossing AbandonAtMS on open, presign, register_chunks:
@@ -3744,7 +3744,7 @@ func TestSnapshotGCMissingManifestKeyVsDBError(t *testing.T) {
 			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-gmk"},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 
 	// (a) Failed snapshot deleted -> never had a manifest -> GC marks gc_complete without error!
 	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+box.SandboxID+"/snapshots", "gc-fail-snap-1", protocol.SnapshotCreateRequest{Name: "failed-del"})
@@ -3757,7 +3757,7 @@ func TestSnapshotGCMissingManifestKeyVsDBError(t *testing.T) {
 			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-gmk"},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 	st, raw = f.request(f.client, f.alice, "DELETE", "/v1/snapshots/"+sFail.SnapshotID, "", nil)
 	decode[protocol.Snapshot](t, st, raw, 200)
 
@@ -4054,7 +4054,7 @@ func TestSnapshotManifestParsingAndInlineChunkConsistencyRejections(t *testing.T
 			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-p11"},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 	prefix, _ := mgr.chunkKeyPrefix("poc")
 
 	// Seed a real ready snapshot sRef holding a positive-ref chunk Y (size 64).
@@ -4189,7 +4189,7 @@ func TestSnapshotStaleAttemptFailureDoesNotKillActiveRetry(t *testing.T) {
 			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-p12"},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 	prefix, _ := mgr.chunkKeyPrefix("poc")
 
 	// Create parent snapshot sParent so we can assert exportPin survives stale A failure!
@@ -4340,7 +4340,7 @@ func TestSnapshotStaleAttemptFailureDoesNotKillActiveRetry(t *testing.T) {
 			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-p12"},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 
 	// Verify ZERO mutation to op.UpdatedAt, ZERO new audit rows, and B's meta/reservation/exportPin all intact!
 	st, raw = f.request(f.client, f.alice, "GET", "/v1/operations/"+sChild.Operation.ID, "", nil)
@@ -4399,7 +4399,7 @@ func TestSnapshotStaleAttemptFailureDoesNotKillActiveRetry(t *testing.T) {
 				Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-p12"},
 			}},
 		})
-		decode[map[string]bool](t, st, raw, 200)
+		decode[protocol.ReportReceipt](t, st, raw, 200)
 	}
 	st, raw = f.request(f.client, f.alice, "GET", "/v1/snapshots/"+sFailB.SnapshotID, "", nil)
 	if got := decode[protocol.Snapshot](t, st, raw, 200); got.State != protocol.SnapshotStateFailed || got.Reason != "DiskFull" {
@@ -4430,7 +4430,7 @@ func TestSnapshotRegisterChunksCorruptMetaAndReadFailure(t *testing.T) {
 			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-p21"},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 
 	// (a) Corrupt stagedChunkMeta JSON -> must propagate error and preserve existing staged page!
 	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+box.SandboxID+"/snapshots", "p21-corrupt-1", protocol.SnapshotCreateRequest{Name: "corrupt-meta"})
@@ -4477,7 +4477,7 @@ func TestSnapshotRegisterChunksCorruptMetaAndReadFailure(t *testing.T) {
 			Runtime:     protocol.RuntimeState{ID: box2.SandboxID, State: "running", Ready: true, BootID: "boot-p21-2"},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+box2.SandboxID+"/snapshots", "p21-readerr-1", protocol.SnapshotCreateRequest{Name: "read-fail"})
 	s2 := decode[snapshotCreateResponse](t, st, raw, 202)
 	_, open2, _, _ := openAttemptViaNode(t, f, nodeClient, s2.Operation.ID)
@@ -4529,7 +4529,7 @@ func TestSnapshotFinalQuotaUsesSingleTransactionTimestamp(t *testing.T) {
 				Runtime:     protocol.RuntimeState{ID: op.SandboxID, State: "running", Ready: true, BootID: "boot-" + op.SandboxID},
 			}},
 		})
-		decode[map[string]bool](t, st, raw, 200)
+		decode[protocol.ReportReceipt](t, st, raw, 200)
 	}
 	prefix, _ := mgr.chunkKeyPrefix("poc")
 
@@ -4645,7 +4645,7 @@ func TestSnapshotFinalQuotaUsesSingleTransactionTimestamp(t *testing.T) {
 			Runtime:     protocol.RuntimeState{ID: box3.SandboxID, State: "running", Ready: true, BootID: "boot-" + box3.SandboxID},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+box3.SandboxID+"/snapshots", "p23-empty-ready", protocol.SnapshotCreateRequest{Name: "empty-ready"})
 	sEmpty := decode[snapshotCreateResponse](t, st, raw, 202)
 	_, openE, _, _ := openAttemptViaNode(t, f, nodeClient, sEmpty.Operation.ID)
@@ -4671,7 +4671,7 @@ func TestSnapshotFinalQuotaUsesSingleTransactionTimestamp(t *testing.T) {
 			Snapshot:    &protocol.SnapshotOperationResult{SnapshotID: sEmpty.SnapshotID},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 	rMissBox, err := get[protocol.Sandbox](f.s.store.db, "sandbox", rMissOp.SandboxID)
 	if err != nil {
 		t.Fatal(err)
@@ -4703,7 +4703,7 @@ func TestSnapshotManifestIdentityFieldsAndSwappedPagesRejected(t *testing.T) {
 			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-idc"},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 	prefix, _ := mgr.chunkKeyPrefix("poc")
 
 	mismatchFields := []struct {
@@ -4861,7 +4861,7 @@ func TestSnapshotR6AttemptOwnershipAndIdempotentSettlement(t *testing.T) {
 			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-r6"},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 	prefix, _ := mgr.chunkKeyPrefix("poc")
 
 	// Seed parent snapshot for exportPin checks.
@@ -5004,7 +5004,7 @@ func TestSnapshotR6AttemptOwnershipAndIdempotentSettlement(t *testing.T) {
 			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-r6"},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 	st, raw = f.request(f.client, f.alice, "GET", "/v1/operations/"+s2.Operation.ID, "", nil)
 	op2After := decode[protocol.Operation](t, st, raw, 200)
 	if op2After.State != "failed" || op2After.Error != "DiskFull" || !op2After.UpdatedAt.Equal(op2Settled.UpdatedAt) {
@@ -5078,7 +5078,7 @@ func TestSnapshotR6AttemptOwnershipAndIdempotentSettlement(t *testing.T) {
 			},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 	// Verify ZERO mutation to op.UpdatedAt, ZERO audit, s3 STILL creating (neither killed nor published early)!
 	st, raw = f.request(f.client, f.alice, "GET", "/v1/operations/"+s3.Operation.ID, "", nil)
 	op3Mid := decode[protocol.Operation](t, st, raw, 200)
@@ -5151,7 +5151,7 @@ func TestSnapshotSettlementStatusEndpointAuthAndLifecycle(t *testing.T) {
 			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-r7"},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 
 	// (1) Create snapshot 1 -> open A, verify active -> open B, verify A superseded & B active ->
 	// commit B -> advance clock +15m (>10m session TTL) & restart Server -> old session 403,
@@ -5308,7 +5308,7 @@ func TestSnapshotR7StaleRunningAndUnknownHeartbeatsIgnoredAfterAttemptOpen(t *te
 			Runtime:     protocol.RuntimeState{ID: box.SandboxID, State: "running", Ready: true, BootID: "boot-p22"},
 		}},
 	})
-	decode[map[string]bool](t, st, raw, 200)
+	decode[protocol.ReportReceipt](t, st, raw, 200)
 
 	st, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+box.SandboxID+"/snapshots", "r7-p22-snap", protocol.SnapshotCreateRequest{Name: "r7-p22-snap"})
 	sc := decode[snapshotCreateResponse](t, st, raw, 202)
@@ -5359,7 +5359,7 @@ func TestSnapshotR7StaleRunningAndUnknownHeartbeatsIgnoredAfterAttemptOpen(t *te
 		st, raw = f.request(nodeClient, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{
 			Results: []protocol.OperationResult{stale},
 		})
-		decode[map[string]bool](t, st, raw, 200)
+		decode[protocol.ReportReceipt](t, st, raw, 200)
 
 		st, raw = f.request(f.client, f.alice, "GET", "/v1/operations/"+sc.Operation.ID, "", nil)
 		opAfter := decode[protocol.Operation](t, st, raw, 200)

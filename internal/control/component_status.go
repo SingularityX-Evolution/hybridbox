@@ -109,12 +109,12 @@ func validComponent(v *component.Status) bool {
 		!component.Platform(v.OS, v.Arch) || !v.Build.Normalize() || !digestOrUnknown(v.ArtifactSHA256) ||
 		v.ReleaseSeq < 0 || v.LeaseEpoch < 0 || v.NodeLeaseEpoch < 0 || v.InstanceID != "" && !protocol.ValidID(v.InstanceID) ||
 		v.EffectiveMode != "" && !v.EffectiveMode.Valid() || v.ActiveStreams < 0 || v.InflightOps < 0 ||
-		!slices.Contains([]string{"", "idle", "observing", "checking", "draining", "blocked", "failed"}, v.UpdatePhase) ||
-		len(v.StorageBlockers) > 8 || len(v.GuestHelpers) > 1024 || len(v.GuestHelpers) > 0 && v.Role != "agent" && v.Role != "guest_helper" {
+		!slices.Contains([]string{"", "idle", "observing", "checking", "draining", "waiting", "blocked", "failed"}, v.UpdatePhase) ||
+		len(v.StorageBlockers) > 12 || len(v.GuestHelpers) > 1024 || len(v.GuestHelpers) > 0 && v.Role != "agent" && v.Role != "guest_helper" {
 		return false
 	}
 	for _, reason := range v.StorageBlockers {
-		if !slices.Contains([]string{"mount", "snapshot", "restore", "busy", "low_disk", "unverified"}, reason) {
+		if !slices.Contains([]string{"mount", "virtiofs", "juicefs", "egress", "link", "running", "reserved", "snapshot", "restore", "busy", "low_disk", "unverified"}, reason) {
 			return false
 		}
 	}

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -22,7 +23,7 @@ type StateStore struct {
 }
 
 func Open(dir string) (*StateStore, error) {
-	if !filepath.IsAbs(dir) || dir != filepath.Clean(dir) {
+	if !filepath.IsAbs(dir) || dir != filepath.Clean(dir) || runtime.GOOS == "linux" && (dir == "/opt/hybridbox" || strings.HasPrefix(dir, "/opt/hybridbox/")) {
 		return nil, errUnsafe
 	}
 	p, e := openDirectory(dir)

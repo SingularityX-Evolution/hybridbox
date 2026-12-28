@@ -77,7 +77,12 @@ func (a *agent) configureM2(ctx context.Context) error {
 		recipe.HelperPath = a.cfg.HelperPath
 		recipes[id] = recipe
 	}
-	return pool.ConfigureWarmPool(ctx, buckets, recipes)
+	start := func() error { return pool.ConfigureWarmPool(ctx, buckets, recipes) }
+	if a.watch.trial {
+		a.watch.startPool = start
+		return nil
+	}
+	return start()
 }
 
 func (a *agent) reportM2(ctx context.Context, status *protocol.NodeStatus) {

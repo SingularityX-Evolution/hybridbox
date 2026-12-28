@@ -34,6 +34,8 @@ type Config struct {
 	TunnelLifetime    time.Duration
 	MaxRequestBytes   int64
 	Audit             func(Event)
+	// Admit reserves an incoming stream after the private listener is validated.
+	Admit func() (func(), error)
 }
 
 // Event excludes credentials, request headers, URL paths, query strings, and
@@ -195,9 +197,10 @@ func (s *Server) Close() error {
 
 type trackedConn struct {
 	net.Conn
-	server *Server
-	slot   bool
-	once   sync.Once
+	server  *Server
+	slot    bool
+	release func()
+	once    sync.Once
 }
 
 func (c *trackedConn) Close() error {
@@ -207,6 +210,9 @@ func (c *trackedConn) Close() error {
 		c.server.mu.Lock()
 		delete(c.server.connections, c)
 		c.server.mu.Unlock()
+		if c.release != nil {
+			c.release()
+		}
 		if c.slot {
 			<-c.server.slots
 		}
@@ -214,11 +220,17 @@ func (c *trackedConn) Close() error {
 	return e
 }
 func (s *Server) track(c net.Conn, slot bool) net.Conn {
-	tracked := &trackedConn{Conn: c, server: s, slot: slot}
+	return s.trackWithRelease(c, slot, nil)
+}
+func (s *Server) trackWithRelease(c net.Conn, slot bool, release func()) net.Conn {
+	tracked := &trackedConn{Conn: c, server: s, slot: slot, release: release}
 	s.mu.Lock()
 	if s.closing {
 		s.mu.Unlock()
 		_ = c.Close()
+		if release != nil {
+			release()
+		}
 		if slot {
 			<-s.slots
 		}
@@ -245,7 +257,16 @@ func (l *limitedListener) Accept() (net.Conn, error) {
 		<-l.server.slots
 		return nil, e
 	}
-	return &mixedConn{Conn: l.server.track(c, true), server: l.server}, nil
+	var release func()
+	if admit := l.server.cfg.Admit; admit != nil {
+		release, e = admit()
+		if e != nil {
+			_ = c.Close()
+			<-l.server.slots
+			return nil, e
+		}
+	}
+	return &mixedConn{Conn: l.server.trackWithRelease(c, true, release), server: l.server}, nil
 }
 func (s *Server) audit(start time.Time, method, host, port, outcome, reason string) {
 	if s.cfg.Audit != nil {

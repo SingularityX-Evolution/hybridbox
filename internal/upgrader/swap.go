@@ -31,9 +31,9 @@ func (s *StateStore) CanSwitch(st *State, now time.Time) error {
 			return ErrRecovery
 		}
 	}
-	// The CLI may have spent minutes staging since it authenticated this
+	// A staged release may have spent minutes staging since it authenticated this
 	// bundle. Never publish it if the operator has withdrawn or replaced it.
-	if st.Target.Role == "cli" {
+	if st.Target.Role != "daemon" {
 		raw, e := s.read("release.json")
 		if e != nil || sum(raw) != j.Bundle {
 			return errReplay
@@ -45,6 +45,9 @@ func (s *StateStore) CanSwitch(st *State, now time.Time) error {
 // Caller has acquired the drain barrier, stopped the previous child, and
 // holds the installation lock. Persist the budget before the first rename.
 func (s *StateStore) Switch(st *State, clock func() (Stamp, error), now time.Time) error {
+	if st.Target.Role == "agent" && (st.Journal.Agent == nil || st.Journal.Agent.Old.AttemptID != st.Journal.Attempt) {
+		return ErrRecovery
+	}
 	if e := s.CanSwitch(st, now); e != nil {
 		return e
 	}
@@ -103,6 +106,13 @@ func (s *StateStore) Rollback(st *State, now Stamp) error {
 	}
 	if j.Phase == AutoRollback {
 		return s.Manual(st)
+	}
+	// Release may have succeeded just before the supervisor crashed or
+	// the bundle expired. Recover the untouched previous file under a new
+	// lease, never start a second candidate or re-use the old identity.
+	if j.Phase == Draining && st.Target.Role == "agent" && j.Agent != nil && now.valid() {
+		j.Start, j.Deadline = now, now.Uptime+Window
+		j.Phase = Swapping
 	}
 	if j.RollbackUsed || (j.Phase != Swapping && j.Phase != Restarting && j.Phase != HealthCommit) {
 		return errReplay

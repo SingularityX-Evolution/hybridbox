@@ -18,6 +18,7 @@ import (
 )
 
 type LinkConfig struct {
+	Track    func(func() (net.Conn, error)) (net.Conn, error)
 	StateDir string
 	NodeID   string
 	Server   *transport.Server
@@ -179,7 +180,11 @@ func (m *LinkManager) start(parent context.Context, l protocol.Link) (*linkHandl
 			if lastErr != nil {
 				return nil, lastErr
 			}
-			return client.Connect(ctx, connection.Grant)
+			dial := func() (net.Conn, error) { return client.Connect(ctx, connection.Grant) }
+			if m.cfg.Track != nil {
+				return m.cfg.Track(dial)
+			}
+			return dial()
 		})
 		h.cancel()
 	}()

@@ -18,7 +18,7 @@ func sharingSandbox(t *testing.T, f *fixture) (protocol.Sandbox, *http.Client) {
 	n, device := f.readyNode()
 	op := f.create(n, "shared-vm", f.alice, "create-shared")
 	status, body := f.request(device, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Results: []protocol.OperationResult{{OperationID: op.ID, State: "succeeded", Runtime: protocol.RuntimeState{ID: op.SandboxID, State: "running", Ready: true, BootID: "boot-share"}}}})
-	decode[map[string]bool](t, status, body, 200)
+	decode[protocol.ReportReceipt](t, status, body, 200)
 	n, err := get[protocol.Node](f.s.store.db, "node", n.ID)
 	if err != nil {
 		t.Fatal(err)
