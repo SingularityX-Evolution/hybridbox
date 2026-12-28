@@ -17,6 +17,7 @@ import (
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/authz"
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
+	"github.com/SingularityX-Evolution/hybridbox/internal/diag"
 	"github.com/SingularityX-Evolution/hybridbox/internal/egress"
 	"github.com/SingularityX-Evolution/hybridbox/internal/guest"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
@@ -427,6 +428,7 @@ func (d *creatorDialer) peer(address string, epoch int64) *transport.Client {
 var errCreatorUnavailable = errors.New("creator tunnel unavailable")
 
 func (d *creatorDialer) open(parent context.Context) (net.Conn, error) {
+	parent = diag.Begin(parent)
 	a, b := d.agent, d.sandbox
 	if !creatorEgress(b) || a.transport == nil || a.control == nil || !a.egressAllowed(b.ID, b.Generation) || !a.policyMatches(b.ID, b.NetworkPolicy) {
 		return nil, errCreatorUnavailable
@@ -434,8 +436,18 @@ func (d *creatorDialer) open(parent context.Context) (net.Conn, error) {
 	req := egress.GrantRequest{SandboxID: b.ID, Generation: b.Generation, NodeID: b.NetworkPolicy.EgressNodeID, SourcePeerKey: a.transport.PeerKey()}
 	var out protocol.Connection
 	request, stop := context.WithTimeout(parent, 5*time.Second)
-	defer stop()
-	if a.control.Do(request, "POST", a.leasePath("/v1/egress/grants"), req, &out, "") != nil {
+	start := time.Now()
+	requestErr := a.control.Do(request, "POST", a.leasePath("/v1/egress/grants"), req, &out, "")
+	deadline, _ := request.Deadline()
+	if requestErr == nil {
+		requestErr = request.Err()
+	}
+	if requestErr == nil && !time.Now().Before(deadline) {
+		requestErr = context.DeadlineExceeded
+	}
+	diag.Record(request, "grant_5s", start, requestErr, 0)
+	stop()
+	if requestErr != nil {
 		return nil, errCreatorUnavailable
 	}
 	g, err := authz.Verify(a.public, out.Grant, time.Now())
@@ -453,13 +465,9 @@ func (d *creatorDialer) open(parent context.Context) (net.Conn, error) {
 	if peer == nil {
 		return nil, errCreatorUnavailable
 	}
-	ctx, cancel := context.WithDeadline(parent, g.ExpiresAt)
-	timer := time.AfterFunc(12*time.Second, cancel)
-	conn, err := peer.Connect(ctx, out.Grant)
-	timer.Stop()
+	ctx, cancel, conn, err := connectCreator(parent, g.ExpiresAt, func(ctx context.Context) (net.Conn, error) { return peer.Connect(ctx, out.Grant) })
 	if err != nil {
-		cancel()
-		return nil, errCreatorUnavailable
+		return nil, err
 	}
 	// A fresh lease or revocation snapshot can arrive while Connect blocks.
 	if !a.creatorGrantActive(g) {
@@ -468,8 +476,38 @@ func (d *creatorDialer) open(parent context.Context) (net.Conn, error) {
 		return nil, errCreatorUnavailable
 	}
 	guarded := &creatorConn{Conn: conn, cancel: cancel}
+	context.AfterFunc(ctx, func() { conn.Close() })
 	go a.watchCreatorGrant(ctx, g, guarded)
 	return guarded, nil
+}
+
+// The setup timer must never become the lifetime of a healthy stream.
+func connectCreator(parent context.Context, expires time.Time, connect func(context.Context) (net.Conn, error)) (context.Context, context.CancelFunc, net.Conn, error) {
+	ctx, cancel := context.WithDeadline(parent, expires)
+	start := time.Now()
+	timer := time.AfterFunc(12*time.Second, cancel)
+	conn, err := connect(ctx)
+	stopped := timer.Stop()
+	now := time.Now()
+	if !stopped || !now.Before(start.Add(12*time.Second)) || ctx.Err() != nil || !now.Before(expires) || err != nil {
+		switch {
+		case parent.Err() != nil:
+			diag.Mark(parent, "caller_cancel")
+		case !now.Before(expires):
+			diag.Mark(parent, "grant_expiry")
+		case !stopped || !now.Before(start.Add(12*time.Second)):
+			diag.Record(parent, "connect_12s", start, context.DeadlineExceeded, 0)
+		default:
+			diag.Record(parent, "dial", start, err, 0)
+		}
+		cancel()
+		if conn != nil {
+			conn.Close()
+		}
+		return nil, nil, nil, errCreatorUnavailable
+	}
+
+	return ctx, cancel, conn, nil
 }
 
 // Desired normally refreshes every five seconds. Check independently over
@@ -487,10 +525,17 @@ func (a *agent) watchCreatorGrant(ctx context.Context, g protocol.Grant, c *crea
 			if !a.creatorGrantActive(g) {
 				return
 			}
-			check, stop := context.WithTimeout(ctx, 240*time.Millisecond)
+			start := time.Now()
+			check, stop := context.WithTimeout(diag.Begin(ctx), 240*time.Millisecond)
+			deadline, _ := check.Deadline()
+			fence := context.AfterFunc(check, func() { c.Close() })
 			var out egress.CheckResult
 			err := a.control.Do(check, "POST", a.leasePath("/v1/egress/grants/check"), req, &out, "")
-			valid := err == nil && check.Err() == nil && out.Grant == g
+			valid := fence() && err == nil && check.Err() == nil && time.Now().Before(deadline) && out.Grant == g
+			if !valid && err == nil {
+				err = errCreatorUnavailable
+			}
+			diag.Record(check, "compute_240ms", start, err, 0)
 			stop()
 			if !valid || !a.creatorGrantActive(g) {
 				return

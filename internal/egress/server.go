@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/diag"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
@@ -441,6 +442,7 @@ func stripHopHeaders(h http.Header) {
 	}
 }
 func (s *Server) connect(w http.ResponseWriter, r *http.Request, start time.Time) {
+	diag.Mark(s.ctx, "connect")
 	if r.URL == nil || r.URL.Scheme != "" || r.URL.Opaque != "" || r.URL.User != nil || r.URL.Path != "" || r.URL.RawQuery != "" || r.URL.Fragment != "" || r.ContentLength > 0 || len(r.TransferEncoding) != 0 {
 		s.reject(w, start, r.Method, "", "", denied("invalid_target"))
 		return
@@ -470,6 +472,7 @@ func (s *Server) connect(w http.ResponseWriter, r *http.Request, start time.Time
 		return
 	}
 	defer upstream.Close()
+	defer diag.Mark(s.ctx, "target_close")
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
 		s.reject(w, start, r.Method, host, port, denied("protocol_denied"))
@@ -490,6 +493,7 @@ func (s *Server) connect(w http.ResponseWriter, r *http.Request, start time.Time
 	if e = buffer.Flush(); e != nil {
 		return
 	}
+	diag.Mark(s.ctx, "connect_ok")
 	// Buffered bytes may already include the first TLS record; keep them. No
 	// interception, certificate minting or upstream TLS handshake occurs here.
 	done := make(chan error, 2)

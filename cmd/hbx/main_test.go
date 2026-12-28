@@ -306,6 +306,10 @@ func TestDependencyPurity(t *testing.T) {
 }
 
 func TestImplicitConfigReadsLegacyOnlyWhenCurrentIsAbsent(t *testing.T) {
+	// Never fall back to the developer's logged-in control plane.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Chdir(t.TempDir())
 	t.Setenv("HBX_CONFIG", "")
 	nodes := func(args ...string) error {

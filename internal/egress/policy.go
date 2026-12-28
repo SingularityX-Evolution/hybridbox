@@ -10,7 +10,9 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/diag"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
@@ -276,7 +278,9 @@ func (s *Server) targetPort(ctx context.Context, host, port string) ([]netip.Add
 	}
 	return ips, nil
 }
-func (s *Server) dial(ctx context.Context, network, address string) (net.Conn, error) {
+func (s *Server) dial(ctx context.Context, network, address string) (_ net.Conn, failure error) {
+	start := time.Now()
+	defer func() { diag.Record(ctx, "target_dial", start, failure, 0) }()
 	if network != "tcp" {
 		return nil, denied("protocol_denied")
 	}

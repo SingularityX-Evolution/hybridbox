@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/diag"
 	"github.com/SingularityX-Evolution/hybridbox/internal/hosthttp"
 	"github.com/tailscale/tailcat"
 	"tailscale.com/feature"
@@ -125,7 +126,9 @@ func prepareRelay(ctx context.Context, ci *tailcat.ConnInfo, mapURL string, serv
 			opts = append(opts, tailcat.ExpandForServer)
 		}
 		fetchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		start := time.Now()
 		dm, err := tailcat.FetchDERPMap(fetchCtx, opts...)
+		diag.Record(ctx, "map_fetch", start, err, 0)
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
@@ -415,6 +418,11 @@ func (n *nodeTransport) relayLog(format string, args ...any) {
 		return
 	}
 	if route, ok := n.routes.Load(id); ok {
+		if strings.Contains(format, "connected") {
+			diag.Mark(n.life, "derp_ready")
+		} else if strings.Contains(format, "CONNECT") {
+			diag.Mark(n.life, "derp_connect")
+		}
 		route.(*relayProxy).logf(format, args...)
 	}
 }

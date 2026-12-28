@@ -17,6 +17,7 @@ import (
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/authz"
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
+	"github.com/SingularityX-Evolution/hybridbox/internal/diag"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/tailscale/tailcat"
 	"tailscale.com/ipn/ipnstate"
@@ -439,6 +440,7 @@ func (s *Server) handleWithPeer(parent context.Context, c net.Conn, peer string)
 		return
 	}
 	sb, svc, err := s.validate(parent, g, peer)
+	diag.Record(parent, "validation", time.Time{}, err, 0)
 	if err != nil {
 		denied := !errors.Is(err, ErrPortForwardTemporaryUnavailable)
 		_ = writeFrame(c, response{Error: "authorization denied", Denied: denied})
@@ -550,16 +552,21 @@ func (s *Server) handleWithPeer(parent context.Context, c net.Conn, peer string)
 		// Exec has no subsequent client messages; EOF means the foreground
 		// caller disconnected. Cancel the guest operation, never replay it.
 		go func() { var extra [1]byte; _, _ = c.Read(extra[:]); cancel() }()
+		diag.Mark(ctx, "dispatch")
 		result, err := s.cfg.Exec(ctx, sb, *h.Exec)
 		if err != nil {
 			result.State = "unknown"
 			result.ExitCode = -1
 			result.Error = "guest execution result unavailable"
 		}
-		_ = writeFrame(c, response{Result: &result})
+		err = writeFrame(c, response{Result: &result})
+		diag.Record(ctx, "result_write", time.Time{}, err, 0)
 		return
 	}
 	if g.Action == "egress" {
+		if ctx.Err() != nil || !time.Now().Before(g.ExpiresAt) {
+			return
+		}
 		if err := writeFrame(c, response{OK: true}); err == nil {
 			_ = s.cfg.Egress(ctx, sb, g, c)
 		}
@@ -608,16 +615,19 @@ func writeFrame(w io.Writer, v any) error {
 func readFrame(r io.Reader, v any) error {
 	var n uint32
 	if err := binary.Read(r, binary.BigEndian, &n); err != nil {
-		return err
+		return &frameError{"result_len", "", err}
 	}
 	if n == 0 || n > maxFrame {
-		return errors.New("invalid transport frame size")
+		return &frameError{"result_len", "invalid_size", errors.New("invalid transport frame size")}
 	}
 	raw := make([]byte, n)
 	if _, err := io.ReadFull(r, raw); err != nil {
-		return err
+		return &frameError{"result_body", "", err}
 	}
-	return json.Unmarshal(raw, v)
+	if err := json.Unmarshal(raw, v); err != nil {
+		return &frameError{"result_decode", "invalid_json", err}
+	}
+	return nil
 }
 func bridge(ctx context.Context, a, b net.Conn) {
 	bctx, bcancel := context.WithCancel(ctx)
@@ -894,7 +904,14 @@ func (c *Client) validateTransportConfig() error {
 	return nil
 }
 
-func (c *Client) open(ctx context.Context, h protocol.ConnectHeader) (net.Conn, error) {
+func (c *Client) open(ctx context.Context, h protocol.ConnectHeader) (_ net.Conn, failure error) {
+	stage := "dial"
+	defer func() {
+		if failure != nil && h.Exec != nil {
+			failure = execError(ctx, stage, failure)
+		}
+	}()
+	diag.Mark(ctx, stage)
 	if err := c.validateTransportConfig(); err != nil {
 		return nil, err
 	}
@@ -906,6 +923,7 @@ func (c *Client) open(ctx context.Context, h protocol.ConnectHeader) (net.Conn, 
 			return nil, net.ErrClosed
 		}
 		defer c.dials.Done()
+		diag.Mark(ctx, "shared")
 		closed = c.shared.life.Done()
 		conn, err = c.shared.dial(ctx, c.tail)
 	} else {
@@ -913,6 +931,7 @@ func (c *Client) open(ctx context.Context, h protocol.ConnectHeader) (net.Conn, 
 		if e != nil {
 			return nil, e
 		}
+		diag.Mark(ctx, "independent")
 		conn, err = c.tail.DialTCPPort(dialCtx, port)
 		err = c.finishDial(dialCtx, stop, conn, err)
 	}
@@ -934,6 +953,12 @@ func (c *Client) open(ctx context.Context, h protocol.ConnectHeader) (net.Conn, 
 		}
 		_ = wrapped.Close()
 	}()
+	if ctx.Err() != nil {
+		wrapped.Close()
+		return nil, ctx.Err()
+	}
+	stage = "header_write"
+	diag.Mark(ctx, stage)
 	if err = writeFrame(conn, h); err != nil {
 		wrapped.Close()
 		return nil, err
@@ -959,6 +984,7 @@ func (c *contextConn) CloseWrite() error {
 	return nil
 }
 func (c *Client) Exec(ctx context.Context, g protocol.SignedGrant, req protocol.ExecRequest) (protocol.ExecResult, error) {
+	ctx = diag.Begin(ctx)
 	unknown := protocol.ExecResult{State: "unknown", ExitCode: -1}
 	conn, err := c.open(ctx, protocol.ConnectHeader{Grant: g, Exec: &req})
 	if err != nil {
@@ -967,13 +993,16 @@ func (c *Client) Exec(ctx context.Context, g protocol.SignedGrant, req protocol.
 	defer conn.Close()
 	var r response
 	if err = readFrame(conn, &r); err != nil {
-		return unknown, fmt.Errorf("execution result unknown; do not retry automatically: %w", err)
+		return unknown, execError(ctx, "result_len", fmt.Errorf("execution result: %w", err))
 	}
-	if r.Error != "" {
-		return unknown, errors.New(r.Error)
+	if r.Denied {
+		return unknown, execError(ctx, "rejected_pre_dispatch", errors.New("denied"))
 	}
-	if r.Result == nil {
-		return unknown, errors.New("missing execution result")
+	if r.Error != "" || r.Result == nil {
+		return unknown, execError(ctx, "missing_result", errors.New("missing execution result"))
+	}
+	if r.Result.State != "completed" && r.Result.State != "failed" && r.Result.State != "timed_out" {
+		return unknown, execError(ctx, "guest_unknown", errors.New("guest result unknown"))
 	}
 	return *r.Result, nil
 }
@@ -983,6 +1012,7 @@ func (c *Client) Connect(ctx context.Context, g protocol.SignedGrant) (net.Conn,
 		return nil, err
 	}
 	var r response
+	diag.Mark(ctx, "wait_ok")
 	if err = readFrame(conn, &r); err != nil {
 		conn.Close()
 		return nil, err
@@ -991,6 +1021,7 @@ func (c *Client) Connect(ctx context.Context, g protocol.SignedGrant) (net.Conn,
 		conn.Close()
 		return nil, errors.New("service connection denied: " + r.Error)
 	}
+	diag.Mark(ctx, "ok")
 	return conn, nil
 }
 

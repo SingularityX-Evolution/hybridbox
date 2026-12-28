@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -267,5 +268,34 @@ func TestInboundPeerLimit(t *testing.T) {
 	n := nodeTransport{life: t.Context(), inbound: maxInboundPeers, self: transportNode(1, key.NewNode().Public(), key.NewDisco().Public(), 1)}
 	if _, err := n.addPeer(key.NewNode().Public(), key.NewDisco().Public(), n.psk, nil, nil); err == nil {
 		t.Fatal("exceeded inbound peer limit")
+	}
+}
+
+func TestSharedSetupDeadlineBeforeHeader(t *testing.T) {
+	disableExternalChecks(t)
+	relay, err := NewLocalRelay(t.Context(), "127.0.0.1:0", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+	cfg := policyServer(testState()).cfg
+	cfg.KeyPath = filepath.Join(t.TempDir(), "key")
+	cfg.GrantPublicKey = make(ed25519.PublicKey, ed25519.PublicKeySize)
+	cfg.Region = relay.Region
+	server, err := NewServer(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	absent := tailcat.NewPrivateKey().Public
+	absent.Region = []*tailcfg.DERPRegion{relay.Region}
+	c := server.Client(string(absent.Addr()))
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err = c.Connect(ctx, protocol.SignedGrant{})
+	if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil || time.Since(start) < 10*time.Second {
+		t.Fatalf("wrong setup timer after %v", time.Since(start))
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
+	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
 	"golang.org/x/term"
 )
 
@@ -166,6 +167,9 @@ func usageError(s string) error               { return &cliError{2, errors.New(s
 func missing(s string) error                  { return &cliError{4, errors.New(s)} }
 
 type errorDetail struct {
+	Outcome   string `json:"outcome,omitempty"`
+	Stage     string `json:"stage,omitempty"`
+	Reason    string `json:"reason,omitempty"`
 	Code      string `json:"code"`
 	Message   string `json:"message"`
 	Exit      int    `json:"exit_code"`
@@ -175,6 +179,10 @@ type errorDetail struct {
 }
 
 func classify(err error) errorDetail {
+	var execution *transport.ExecError
+	if errors.As(err, &execution) {
+		return errorDetail{Code: "exec_unknown", Outcome: "unknown", Exit: 1, Retryable: false, Stage: execution.Stage(), Reason: execution.Reason(), Message: execution.Error()}
+	}
 	d := errorDetail{Message: err.Error(), Exit: 1}
 	var cli *cliError
 	var api *client.Error

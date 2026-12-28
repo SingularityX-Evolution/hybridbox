@@ -4,12 +4,14 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"github.com/SingularityX-Evolution/hybridbox/internal/websso"
 	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/diag"
+	"github.com/SingularityX-Evolution/hybridbox/internal/websso"
 )
 
 func main() {
@@ -19,6 +21,7 @@ func main() {
 	}
 }
 func run() error {
+	defer diag.Flush(os.Stderr)
 	path := flag.String("config", "", "private JSON config file")
 	flag.Parse()
 	if *path == "" || flag.NArg() != 0 {

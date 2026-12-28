@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/diag"
 	"github.com/SingularityX-Evolution/hybridbox/internal/hosthttp"
 	"github.com/tailscale/tailcat"
 	"tailscale.com/ipn/ipnstate"
@@ -236,7 +237,13 @@ func (d *nodeDialer) up(ctx context.Context, c *tailcat.Client, attempt func(con
 	// Map expansion and announcements share the original setup budget.
 	setup, finishSetup := context.WithTimeout(ctx, 10*time.Second)
 	defer finishSetup()
+	defer func() {
+		if errors.Is(setup.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+			diag.Record(ctx, "setup_10s", time.Time{}, setup.Err(), 0)
+		}
+	}()
 	p, err := d.acquire(setup, c)
+	diag.Record(setup, "region_enter", time.Time{}, err, 0)
 	if err != nil {
 		return err
 	}
@@ -260,6 +267,10 @@ func (d *nodeDialer) up(ctx context.Context, c *tailcat.Client, attempt func(con
 	if err := d.announce(setup, p, ready); err != nil {
 		return err
 	}
+	if setup.Err() != nil {
+		return setup.Err()
+	}
+	finishSetup()
 	return attempt(ctx, p)
 }
 
@@ -307,7 +318,12 @@ func (d *nodeDialer) announce(ctx context.Context, p *nodePeer, ready <-chan str
 	}
 	retry := time.NewTicker(time.Second)
 	defer retry.Stop()
-	send := func() { d.n.sys.MagicSock.Get().SendDERPPacketTo(p.node.Key(), p.node.HomeDERP(), pkt) }
+	var count int64
+	send := func() {
+		diag.Record(ctx, "meow", time.Time{}, nil, count)
+		count++
+		d.n.sys.MagicSock.Get().SendDERPPacketTo(p.node.Key(), p.node.HomeDERP(), pkt)
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -315,6 +331,7 @@ func (d *nodeDialer) announce(ctx context.Context, p *nodePeer, ready <-chan str
 	for {
 		select {
 		case <-ready:
+			diag.Record(ctx, "meow_ack", time.Time{}, nil, count-1)
 			d.n.advertise(p.node)
 			return nil
 		case <-ctx.Done():
@@ -339,6 +356,7 @@ func (d *nodeDialer) announce(ctx context.Context, p *nodePeer, ready <-chan str
 func (d *nodeDialer) dial(ctx context.Context, c *tailcat.Client) (net.Conn, error) {
 	var conn net.Conn
 	err := d.up(ctx, c, func(ctx context.Context, p *nodePeer) error {
+		diag.Mark(ctx, "tcp")
 		tcp, err := d.n.stack.DialContextTCP(ctx, netip.AddrPortFrom(nodeIP(p.node.Key()), port))
 		if err != nil {
 			return err

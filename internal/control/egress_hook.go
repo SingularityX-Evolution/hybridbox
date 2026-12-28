@@ -2,6 +2,7 @@ package control
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"regexp"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/authz"
+	"github.com/SingularityX-Evolution/hybridbox/internal/diag"
 	"github.com/SingularityX-Evolution/hybridbox/internal/egress"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
@@ -235,6 +237,7 @@ func (h creatorPolicy) register(w http.ResponseWriter, r *http.Request, a actor)
 	}
 	var epoch int64
 	var out egress.NodeStatus
+	started := time.Now()
 	err := h.s.tx(func(tx *storeTx) error {
 		n, err := get[protocol.Node](tx, "node", req.NodeID)
 		var l daemonLease
@@ -322,15 +325,21 @@ func (h creatorPolicy) register(w http.ResponseWriter, r *http.Request, a actor)
 		}
 		epoch = l.Epoch
 		out = h.status(n, l)
+		diag.Record(r.Context(), "transaction", started, nil, 0)
 		return nil
 	})
 	if err != nil {
 		return err
 	}
+	diag.Record(r.Context(), "commit", started, nil, 0)
 	if h.s.componentEnabled() {
 		w.Header().Set("X-HBX-Egress-Epoch", strconv.FormatInt(epoch, 10))
 	}
-	write(w, 200, out)
+	started = time.Now()
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	writeErr := json.NewEncoder(w).Encode(out)
+	diag.Record(r.Context(), "response_write", started, writeErr, 0)
 	return nil
 }
 

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
+	"github.com/SingularityX-Evolution/hybridbox/internal/diag"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
@@ -58,6 +59,7 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, in io.Reader, out, errout io.Writer) error {
+	defer diag.Flush(errout)
 	a := app{in: in, out: out, errout: errout}
 	err := a.dispatch(ctx, args)
 	if err == nil && a.remoteKey != "" {
@@ -68,7 +70,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errout io.Writer
 		if a.json {
 			_ = json.NewEncoder(errout).Encode(map[string]any{"error": detail})
 		} else if err.Error() != "" {
-			fmt.Fprintln(errout, err)
+			fmt.Fprintln(errout, detail.Message)
 		}
 	}
 	return err

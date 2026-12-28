@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/diag"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
@@ -26,6 +27,7 @@ const (
 
 func bridgeStream(parent context.Context, wire, local net.Conn) {
 	ctx, cancel := context.WithCancel(parent)
+	defer diag.Mark(ctx, "stream_close")
 	var workers sync.WaitGroup
 	closed := make(chan struct{})
 	context.AfterFunc(ctx, func() {
@@ -46,17 +48,23 @@ func bridgeStream(parent context.Context, wire, local net.Conn) {
 
 	workers.Go(func() {
 		defer cancel()
+		first := true
 		var header [2]byte
 		for ctx.Err() == nil {
 			if wire.SetReadDeadline(time.Now().Add(pulseTimeout)) != nil {
 				return
 			}
 			if _, err := io.ReadFull(wire, header[:]); err != nil {
+				diag.Record(ctx, "wire_read", time.Time{}, err, 0)
 				return
 			}
 			n := int(binary.BigEndian.Uint16(header[:]))
 			switch n {
 			case 0:
+				if first {
+					diag.Mark(ctx, "pulse")
+					first = false
+				}
 				continue
 			case delivered:
 				select {
@@ -91,7 +99,11 @@ func bridgeStream(parent context.Context, wire, local net.Conn) {
 				if local.SetWriteDeadline(time.Now().Add(localWriteTimeout)) != nil {
 					return
 				}
+				if ctx.Err() != nil {
+					return
+				}
 				if n, err := local.Write(data); err != nil || n != len(data) {
+					diag.Record(ctx, "local_write", time.Time{}, err, int64(n))
 					return
 				}
 				select {
@@ -117,6 +129,7 @@ func bridgeStream(parent context.Context, wire, local net.Conn) {
 				}
 			}
 			if err != nil {
+				diag.Record(ctx, "local_read", time.Time{}, err, int64(n))
 				if err != io.EOF {
 					cancel()
 				}
@@ -161,7 +174,11 @@ func bridgeStream(parent context.Context, wire, local net.Conn) {
 		if wire.SetWriteDeadline(time.Now().Add(pulseTimeout)) != nil {
 			return
 		}
+		if ctx.Err() != nil {
+			return
+		}
 		if n, err := wire.Write(frame); err != nil || n != len(frame) {
+			diag.Record(ctx, "wire_write", time.Time{}, err, int64(n))
 			return
 		}
 	}
