@@ -37,6 +37,7 @@ type fixture struct {
 	revoked             map[string]bool
 	closed              []string
 	forwarded           http.Header
+	observeBridge       func(*http.Request)
 	controlStatus       int
 	controlCalls        int
 	controlRole         string
@@ -143,6 +144,9 @@ func setup(t *testing.T, avatarOrigins ...string) *fixture {
 			return
 		}
 		f.forwarded = r.Header.Clone()
+		if f.observeBridge != nil {
+			f.observeBridge(r)
+		}
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
 		respond(w, 200, map[string]bool{"ok": true})
 	}))

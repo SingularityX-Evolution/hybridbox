@@ -165,6 +165,23 @@ func TestSingleFlightRefreshRotationAndBridge(t *testing.T) {
 	if f.request("GET", "/api/state", c, nil).Code != 200 {
 		t.Fatal("initial bridge failed")
 	}
+	// Public page loads and authenticated API calls can finish in either
+	// order. Check every request at the bridge, not just the last one.
+	var stateHeaders []http.Header
+	var pages int
+	f.mu.Lock()
+	f.observeBridge = func(r *http.Request) {
+		switch r.URL.Path {
+		case "/api/state":
+			stateHeaders = append(stateHeaders, r.Header.Clone())
+		case "/console/":
+			pages++
+			if r.Header.Get("Authorization") != "" || r.Header.Get("X-Sbx-Session") != "" {
+				t.Error("page proxy received credentials")
+			}
+		}
+	}
+	f.mu.Unlock()
 	f.forceRotation(c, 4*time.Minute)
 	const count = 24
 	results := make(chan *httptest.ResponseRecorder, count)
@@ -202,10 +219,16 @@ func TestSingleFlightRefreshRotationAndBridge(t *testing.T) {
 	}
 	f.s.retiring.Wait()
 	f.mu.Lock()
-	ok := slices.Contains(f.closed, oldBridge) && f.forwarded.Get("X-Sbx-Session") == v.bridgeID && f.forwarded.Get("Authorization") == "Bearer "+v.token
+	f.observeBridge = nil
+	closed := slices.Contains(f.closed, oldBridge)
 	f.mu.Unlock()
-	if !ok {
-		t.Fatal("bridge still pinned to retired generation")
+	if !closed || len(stateHeaders) != count/3 || pages != count/3 {
+		t.Fatal("missing bridge calls or retirement", len(stateHeaders), pages, closed)
+	}
+	for _, header := range stateHeaders {
+		if header.Get("X-Sbx-Session") != v.bridgeID || header.Get("Authorization") != "Bearer "+v.token {
+			t.Fatal("bridge still pinned to retired generation")
+		}
 	}
 	f.forceRotation(c, -time.Minute)
 	if f.request("GET", "/api/session", c, nil).Code != 200 || calls.Load() != 2 || v.refreshToken != "fixture-rotated" {
