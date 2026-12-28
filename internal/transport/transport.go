@@ -632,8 +632,14 @@ func bridge(ctx context.Context, a, b net.Conn) {
 type Client struct {
 	tail        *tailcat.Client
 	proxy       *relayProxy
-	prepared    bool
 	mu          sync.Mutex
+	preparing   chan struct{}
+	prepared    bool
+	closed      bool
+	closeCh     chan struct{}
+	closeOnce   sync.Once
+	closeErr    error
+	dials       sync.WaitGroup
 	obs         *PathObserver
 	disableSTUN bool
 	forceDERP   bool
@@ -644,14 +650,18 @@ func NewClient(address string) *Client { return clientWithKey(address, key.NewNo
 func clientWithKey(address string, k key.NodePrivate, derpMap string) *Client {
 	stunEnabled, regionID, _ := addressRegionMeta(address)
 	return &Client{
-		tail: &tailcat.Client{Server: tailcat.Addr(address), Key: k, DERPMapURL: derpMap, Logf: func(string, ...any) {}},
-		obs:  NewPathObserver(stunEnabled, regionID),
+		tail:    &tailcat.Client{Server: tailcat.Addr(address), Key: k, DERPMapURL: derpMap, Logf: func(string, ...any) {}},
+		obs:     NewPathObserver(stunEnabled, regionID),
+		closeCh: make(chan struct{}),
 	}
 }
 func (c *Client) PeerKey() string { return c.tail.PublicKey().String() }
 func (c *Client) SetAddress(address string) { // only before first use
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed || c.prepared || c.preparing != nil {
+		return
+	}
 	effective := address
 	if (c.disableSTUN || c.forceDERP) && address != "" {
 		if stripped, err := StripAddressSTUN(address); err == nil {
@@ -677,6 +687,9 @@ func (c *Client) SetAddress(address string) { // only before first use
 func (c *Client) SetDisableSTUN(disabled bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed || c.prepared || c.preparing != nil {
+		return
+	}
 	c.disableSTUN = disabled
 	if disabled && c.tail.Server != "" {
 		if stripped, err := StripAddressSTUN(string(c.tail.Server)); err == nil {
@@ -698,7 +711,7 @@ func (c *Client) SetForceDERP(force bool) {
 	c.forceDERP = force
 	if force {
 		c.disableSTUN = true
-		if c.tail.Server != "" {
+		if !c.closed && !c.prepared && c.preparing == nil && c.tail.Server != "" {
 			if stripped, err := StripAddressSTUN(string(c.tail.Server)); err == nil {
 				c.tail.Server = tailcat.Addr(stripped)
 			}
@@ -737,11 +750,8 @@ func (c *Client) ObservePath(ctx context.Context) (protocol.TransportPathStatus,
 	if err != nil {
 		return c.PathStatus(), err
 	}
-	defer stop()
 	res, err := c.tail.DiscoPing(dialCtx)
-	if err != nil && context.Cause(dialCtx) != nil {
-		err = context.Cause(dialCtx)
-	}
+	err = c.finishDial(dialCtx, stop, nil, err)
 	c.mu.Lock()
 	obs := c.obs
 	c.mu.Unlock()
@@ -770,17 +780,37 @@ func (c *Client) ProbeSTUNAndObserve(ctx context.Context, stunAddr string) proto
 }
 
 // SetDERPMapURL selects an explicit self-hosted relay map before first use.
-func (c *Client) SetDERPMapURL(url string) { c.tail.DERPMapURL = url }
-func (c *Client) Close() error {
+func (c *Client) SetDERPMapURL(url string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	err := c.tail.Close()
-	c.proxy.close()
-	return err
+	if !c.closed && !c.prepared && c.preparing == nil {
+		c.tail.DERPMapURL = url
+	}
+}
+
+func (c *Client) Close() error {
+	c.closeOnce.Do(func() {
+		c.mu.Lock()
+		c.closed = true
+		close(c.closeCh)
+		c.mu.Unlock()
+
+		// Tailcat starts lazily, even with a cancelled context. Keep the
+		// routes installed until the last starter has returned, then shut
+		// down the engine exactly once, including any late startup.
+		c.dials.Wait()
+		c.closeErr = c.tail.Close()
+		c.proxy.close()
+	})
+	return c.closeErr
 }
 
 func (c *Client) validateTransportConfig() error {
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return net.ErrClosed
+	}
 	forceDERP := c.forceDERP
 	disableSTUN := c.disableSTUN
 	serverAddr := string(c.tail.Server)
@@ -812,12 +842,8 @@ func (c *Client) open(ctx context.Context, h protocol.ConnectHeader) (net.Conn, 
 	if err != nil {
 		return nil, err
 	}
-	defer stop()
 	conn, err := c.tail.DialTCPPort(dialCtx, port)
-	if err != nil {
-		if cause := context.Cause(dialCtx); cause != nil {
-			return nil, cause
-		}
+	if err = c.finishDial(dialCtx, stop, conn, err); err != nil {
 		return nil, err
 	}
 	if d, ok := ctx.Deadline(); ok {

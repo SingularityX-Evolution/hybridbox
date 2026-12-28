@@ -10,28 +10,74 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"golang.org/x/net/http/httpproxy"
 )
 
+// CanonicalHost is the common key for NO_PROXY and the host-only DERP hook.
+func CanonicalHost(host string) string {
+	return strings.ToLower(strings.TrimSuffix(host, "."))
+}
+
+// httpproxy silently ignores malformed entries. Check each configured
+// authority separately so a parse error cannot turn into a direct dial.
+func validProxy(raw string) bool {
+	if raw == "" {
+		return true
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "http://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
+		strings.Count(raw, "@") > 1 || strings.ContainsAny(raw, "?#") ||
+		(u.Path != "" && u.Path != "/") || strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	if strings.HasPrefix(u.Host, "[") {
+		if ip, err := netip.ParseAddr(u.Hostname()); err != nil || !ip.Is6() {
+			return false
+		}
+	} else if strings.ContainsAny(u.Hostname(), "[]:") {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		return err == nil && n != 0
+	}
+	return true
+}
+
 // ProxyFunc snapshots the process environment, including NO_PROXY, for one
 // client. HTTPS uses HTTPS_PROXY even when the proxy itself speaks plain HTTP.
 func ProxyFunc() func(*url.URL) (*url.URL, error) {
-	resolve := httpproxy.FromEnvironment().ProxyFunc()
+	envCfg := httpproxy.FromEnvironment()
+	httpOK, httpsOK := validProxy(envCfg.HTTPProxy), validProxy(envCfg.HTTPSProxy)
+	resolve := envCfg.ProxyFunc()
 	return func(target *url.URL) (*url.URL, error) {
-		host := strings.TrimSuffix(target.Hostname(), ".")
-		if strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback() {
+		host := CanonicalHost(target.Hostname())
+		if host == "localhost" || net.ParseIP(host).IsLoopback() {
 			return nil, nil
 		}
-		p, err := resolve(target)
-		if err != nil {
+		if (target.Scheme == "https" && !httpsOK) || (target.Scheme == "http" && !httpOK) {
 			return nil, errors.New("invalid host proxy configuration")
 		}
-		if p != nil && (p.Hostname() == "" || (p.Scheme != "http" && p.Scheme != "https")) {
-			return nil, errors.New("host proxy must be an HTTP or HTTPS endpoint")
+		u := *target
+		if port := u.Port(); port != "" {
+			u.Host = net.JoinHostPort(host, port)
+		} else if strings.Contains(host, ":") {
+			u.Host = "[" + host + "]"
+		} else {
+			u.Host = host
+		}
+		p, err := resolve(&u)
+		if err != nil {
+			return nil, errors.New("invalid host proxy configuration")
 		}
 		return p, nil
 	}
@@ -113,7 +159,8 @@ func connect(ctx context.Context, d *net.Dialer, p *url.URL, target string) (net
 	}
 	// A TLS origin sends no data until our ClientHello. Never read an
 	// unbounded body or surface arbitrary proxy reason text in diagnostics.
-	resp, err := http.ReadResponse(bufio.NewReader(io.LimitReader(tunnel, 64<<10)), req)
+	br := bufio.NewReader(io.LimitReader(tunnel, 64<<10))
+	resp, err := http.ReadResponse(br, req)
 	if err != nil || !stop() {
 		conn.Close()
 		if ctx.Err() != nil {
@@ -124,6 +171,10 @@ func connect(ctx context.Context, d *net.Dialer, p *url.URL, target string) (net
 	if resp.StatusCode != http.StatusOK {
 		conn.Close()
 		return nil, fmt.Errorf("proxy CONNECT rejected (HTTP %d)", resp.StatusCode)
+	}
+	if br.Buffered() != 0 {
+		conn.Close()
+		return nil, errors.New("proxy CONNECT: unexpected trailing data")
 	}
 	return tunnel, nil
 }

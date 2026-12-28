@@ -14,7 +14,6 @@ import (
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/hosthttp"
 	"github.com/tailscale/tailcat"
-	"golang.org/x/net/http/httpproxy"
 	"tailscale.com/feature"
 	"tailscale.com/tailcfg"
 )
@@ -38,7 +37,7 @@ func init() {
 	feature.HookProxyFromEnvironment.Set(func(req *http.Request) (*url.URL, error) {
 		relayRoutes.Lock()
 		defer relayRoutes.Unlock()
-		if route := relayRoutes.hosts[req.URL.Host]; route != nil && route.proxy.Host != "" && req.URL.Scheme == "https" {
+		if route := relayRoutes.hosts[hosthttp.CanonicalHost(req.URL.Host)]; route != nil && route.proxy.Host != "" && req.URL.Scheme == "https" {
 			return &route.proxy, nil
 		}
 		return nil, nil
@@ -91,105 +90,123 @@ func (p *relayProxy) register(n *tailcfg.DERPNode, proxy *url.URL) error {
 	}
 	relayRoutes.Lock()
 	defer relayRoutes.Unlock()
-	current := relayRoutes.hosts[n.HostName]
+	host := hosthttp.CanonicalHost(n.HostName)
+	current := relayRoutes.hosts[host]
 	if current == nil {
 		current = &route
-		relayRoutes.hosts[n.HostName] = current
+		relayRoutes.hosts[host] = current
 	} else if current.auth != route.auth || current.proxy != route.proxy {
 		// Two simultaneous ports on the same host must not silently share
 		// conflicting NO_PROXY decisions through the host-only hook.
 		return errors.New("conflicting proxy routes for the same DERP host")
 	}
 	current.refs++
-	p.hosts = append(p.hosts, n.HostName)
+	p.hosts = append(p.hosts, host)
 	return nil
 }
 
 func prepareRelay(ctx context.Context, ci *tailcat.ConnInfo, mapURL string, server bool) (*relayProxy, error) {
-	if httpproxy.FromEnvironment().HTTPSProxy == "" {
-		return nil, nil
-	}
-	regions := ci.Region
-	var dm *tailcfg.DERPMap
-	if len(regions) == 0 && ci.RegionID != 0 {
-		var opts []any
+	resolve := hosthttp.ProxyFunc()
+	if len(ci.Region) == 0 && ci.RegionID != 0 {
+		if mapURL == "" {
+			mapURL = tailcat.DefaultDERPMapURL
+		}
+		// Tailcat fetches maps via http.DefaultClient, which can silently
+		// ignore an invalid environment proxy. Reject it before the fetch.
+		target, err := url.Parse(mapURL)
+		if err != nil {
+			return nil, errors.New("invalid DERP map URL")
+		}
+		if _, err := resolve(target); err != nil {
+			return nil, err
+		}
+		opts := []any{tailcat.DERPMapURL(mapURL)}
 		if server {
 			opts = append(opts, tailcat.ExpandForServer)
 		}
-		if mapURL != "" {
-			opts = append(opts, tailcat.DERPMapURL(mapURL))
-		}
-		var err error
 		fetchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		dm, err = tailcat.FetchDERPMap(fetchCtx, opts...)
+		dm, err := tailcat.FetchDERPMap(fetchCtx, opts...)
+		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
 			return nil, errors.New("fetch DERP map failed; check HTTPS proxy and relay TLS")
 		}
-		for _, region := range dm.Regions {
-			regions = append(regions, region)
-		}
-	}
-	resolve := hosthttp.ProxyFunc()
-	p := &relayProxy{server: server}
-	proxied := make(map[*tailcfg.DERPNode]bool)
-	for _, r := range regions {
-		if r == nil {
-			p.close()
-			return nil, errors.New("invalid DERP region")
-		}
-		for _, n := range r.Nodes {
-			if n == nil || n.HostName == "" || strings.ContainsAny(n.HostName, "\r\n") {
-				p.close()
-				return nil, errors.New("invalid DERP host")
+		if ci.RegionID == -1 {
+			// Auto-selection probes every candidate. Retain those routes
+			// until the winner has acquired its own references below.
+			var candidates []*tailcfg.DERPRegion
+			for _, region := range dm.Regions {
+				candidates = append(candidates, region)
 			}
-			if n.STUNOnly {
-				continue
-			}
-			port := n.DERPPort
-			if port == 0 {
-				port = 443
-			}
-			target := &url.URL{Scheme: "https", Host: net.JoinHostPort(n.HostName, strconv.Itoa(port))}
-			u, err := resolve(target)
-			if err == nil && u != nil && n.InsecureForTests {
-				err = errors.New("refusing unverified TLS for proxied DERP")
-			}
-			if err == nil {
-				err = p.register(n, u)
-			}
+			probeProxy, err := registerRegions(candidates, resolve, server)
 			if err != nil {
-				p.close()
 				return nil, err
 			}
-			proxied[n] = u != nil
+			defer probeProxy.close()
+			probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			ctx = probeCtx
 		}
-	}
-	if dm != nil {
 		if err := ci.Expand(ctx, dm); err != nil {
-			p.close()
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 	}
-	// A map can contain both bypassed and proxied regions. Only wait
-	// for a tunnel when the selected region requires one on every node.
-	count := 0
-	for _, r := range ci.Region {
+	return registerRegions(ci.Region, resolve, server)
+}
+
+func registerRegions(regions []*tailcfg.DERPRegion, resolve func(*url.URL) (*url.URL, error), server bool) (*relayProxy, error) {
+	// derphttp writes CONNECT authorities directly. Validate the entire
+	// selection before building URLs or publishing any host to the hook.
+	var nodes []*tailcfg.DERPNode
+	for _, r := range regions {
+		if r == nil {
+			return nil, errors.New("invalid DERP region")
+		}
 		for _, n := range r.Nodes {
+			if n == nil {
+				return nil, errors.New("invalid DERP node")
+			}
 			if n.STUNOnly {
 				continue
 			}
-			if !proxied[n] {
-				return p, nil
+			if n.DERPPort < 0 || n.DERPPort > 65535 {
+				return nil, errors.New("invalid DERP port")
 			}
-			count++
+			host := strings.TrimSuffix(n.HostName, ".")
+			if !validPublicSTUNHost(host) || (host != n.HostName && net.ParseIP(host) != nil) {
+				return nil, errors.New("invalid DERP host")
+			}
+			nodes = append(nodes, n)
 		}
 	}
-	if count > 0 {
-		p.single = count == 1
+	p := &relayProxy{server: server}
+	allProxied := len(nodes) > 0
+	for _, n := range nodes {
+		port := n.DERPPort
+		if port == 0 {
+			port = 443
+		}
+		target := &url.URL{Scheme: "https", Host: net.JoinHostPort(n.HostName, strconv.Itoa(port))}
+		u, err := resolve(target)
+		if err == nil && u != nil && n.InsecureForTests {
+			err = errors.New("refusing unverified TLS for proxied DERP")
+		}
+		if err == nil {
+			err = p.register(n, u)
+		}
+		if err != nil {
+			p.close()
+			return nil, err
+		}
+		allProxied = allProxied && u != nil
+	}
+	if allProxied {
+		p.single = len(nodes) == 1
 		p.pending = &relayAttempt{ready: make(chan struct{})}
 	}
 	return p, nil
@@ -277,15 +294,57 @@ func (p *relayAttempt) wait(ctx context.Context) error {
 
 func (c *Client) relayContext(ctx context.Context) (context.Context, context.CancelFunc, error) {
 	c.mu.Lock()
+	// Serialize the first map lookup without holding mu across network
+	// operations. Close can interrupt it, and waiting callers can time out.
+	for !c.closed && c.preparing != nil {
+		ready := c.preparing
+		c.mu.Unlock()
+		select {
+		case <-ready:
+		case <-c.closeCh:
+			return nil, nil, net.ErrClosed
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
+		c.mu.Lock()
+	}
 	defer c.mu.Unlock()
-	if !c.prepared && httpproxy.FromEnvironment().HTTPSProxy != "" {
+	if c.closed {
+		return nil, nil, net.ErrClosed
+	}
+	c.dials.Add(1)
+	sub, cancel := context.WithCancelCause(ctx)
+	stop := sync.OnceFunc(func() {
+		cancel(nil)
+		c.dials.Done()
+	})
+	go func() {
+		select {
+		case <-c.closeCh:
+			cancel(net.ErrClosed)
+		case <-sub.Done():
+		}
+	}()
+	if !c.prepared {
 		ci, err := tailcat.ParseAddr(c.tail.Server)
 		if err != nil {
+			stop()
 			return nil, nil, errors.New("invalid transport address")
 		}
 		embedded := len(ci.Region) != 0
-		p, err := prepareRelay(ctx, &ci, c.tail.DERPMapURL, false)
+		mapURL := c.tail.DERPMapURL
+		c.preparing = make(chan struct{})
+		c.mu.Unlock()
+		p, err := prepareRelay(sub, &ci, mapURL, false)
+		c.mu.Lock()
+		close(c.preparing)
+		c.preparing = nil
+		if c.closed {
+			p.close()
+			err = net.ErrClosed
+		}
 		if err != nil {
+			stop()
 			return nil, nil, err
 		}
 		if !embedded {
@@ -293,17 +352,31 @@ func (c *Client) relayContext(ctx context.Context) (context.Context, context.Can
 		}
 		c.proxy = p
 		c.tail.Logf = p.logf
+		c.prepared = true
 	}
-	c.prepared = true
-	p := c.proxy.attempt()
-	if p == nil {
-		return ctx, func() {}, nil
+	if p := c.proxy.attempt(); p != nil {
+		go func() {
+			if err := p.wait(sub); err != nil {
+				cancel(err)
+			}
+		}()
 	}
-	sub, cancel := context.WithCancelCause(ctx)
-	go func() {
-		if err := p.wait(sub); err != nil {
-			cancel(err)
+	return sub, stop, nil
+}
+
+func (c *Client) finishDial(ctx context.Context, stop context.CancelFunc, conn net.Conn, err error) error {
+	defer stop()
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		if conn != nil {
+			conn.Close()
 		}
-	}()
-	return sub, func() { cancel(nil) }, nil
+		return net.ErrClosed
+	}
+	if err != nil && context.Cause(ctx) != nil {
+		return context.Cause(ctx)
+	}
+	return err
 }
