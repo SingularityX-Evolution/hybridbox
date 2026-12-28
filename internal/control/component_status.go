@@ -1,6 +1,7 @@
 package control
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -12,13 +13,54 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/component"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
-	jsonv2 "github.com/go-json-experiment/json"
 )
 
 const componentKind = "component-status"
+
+// encoding/json accepts case-insensitive field names and repeated members.
+// Check the two object shapes before decoding their values into typed fields.
+func validPolicyObject(d *json.Decoder, target bool) bool {
+	if start, err := d.Token(); err != nil || start != json.Delim('{') {
+		return false
+	}
+	fields := []string{"schema", "revision", "channel", "component_status_v1", "min_compatible_agent_version", "min_compatible_daemon_version", "min_compatible_cli_version", "targets"}
+	if target {
+		fields = []string{"role", "os", "arch", "latest_version", "recommended_version", "security_version", "protocol_min", "protocol_max", "release_seq", "rollout_percent", "drain_deadline"}
+	}
+	seen := make(map[string]bool, len(fields))
+	for d.More() {
+		token, err := d.Token()
+		key, ok := token.(string)
+		if err != nil || !ok || seen[key] || !slices.Contains(fields, key) {
+			return false
+		}
+		seen[key] = true
+		if key == "targets" {
+			if start, err := d.Token(); err != nil || start != json.Delim('[') {
+				return false
+			}
+			for d.More() {
+				if !validPolicyObject(d, true) {
+					return false
+				}
+			}
+			if end, err := d.Token(); err != nil || end != json.Delim(']') {
+				return false
+			}
+			continue
+		}
+		value, err := d.Token()
+		if _, nested := value.(json.Delim); err != nil || nested || value == nil {
+			return false
+		}
+	}
+	end, err := d.Token()
+	return err == nil && end == json.Delim('}')
+}
 
 func loadUpdatePolicy(path string) (*component.Policy, error) {
 	if path == "" {
@@ -30,10 +72,18 @@ func loadUpdatePolicy(path string) (*component.Policy, error) {
 	}
 	defer f.Close()
 	raw, err := io.ReadAll(io.LimitReader(f, (256<<10)+1))
+	invalid := errors.New("invalid update policy JSON")
+	if err != nil || len(raw) > 256<<10 || !utf8.Valid(raw) || !validPolicyObject(json.NewDecoder(bytes.NewReader(raw)), false) {
+		return nil, invalid
+	}
 	var p component.Policy
-	// Reject duplicate, misspelled, case-folded and unrecognized fields.
-	if err != nil || len(raw) > 256<<10 || jsonv2.Unmarshal(raw, &p, jsonv2.RejectUnknownMembers(true)) != nil {
-		return nil, errors.New("invalid update policy JSON")
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&p); err != nil {
+		return nil, invalid
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return nil, invalid
 	}
 	if err = p.Validate(); err != nil {
 		return nil, err
@@ -180,7 +230,8 @@ func (s *Server) componentStatus(w http.ResponseWriter, a actor, v component.Sta
 		}
 		// Only server time counts. Even changing counters cannot amplify writes.
 		v.ObservedAt = s.now().UTC()
-		if err == nil && old.InstanceID == v.InstanceID && old.LeaseEpoch == v.LeaseEpoch && v.ObservedAt.Sub(old.ObservedAt) < 30*time.Second {
+		age := v.ObservedAt.Sub(old.ObservedAt)
+		if err == nil && old.InstanceID == v.InstanceID && old.LeaseEpoch == v.LeaseEpoch && old.NodeLeaseEpoch == v.NodeLeaseEpoch && age >= 0 && age < 30*time.Second {
 			return nil
 		}
 		return put(tx, componentKind, key, v)

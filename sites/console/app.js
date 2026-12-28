@@ -1311,14 +1311,20 @@ function computerParts(node) {
 // Everything that is shown of a computer, as it is shown: free disk moves by bytes at every report, "148 GiB" does not.
 function computerVersion(node) {
   const info = node.version_summary || {};
-  const running = info.running_version || node.status?.agent_version;
-  const valid = value => typeof value === 'string' && /^v\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(value) && !/dirty|-\d+-g[0-9a-f]+$/i.test(value);
+  const running = Object.hasOwn(info, 'running_version') ? info.running_version : node.status?.agent_version;
+  const valid = value => {
+    if (typeof value !== 'string' || value.length > 96 || /dirty/i.test(value) || /-\d+-g[0-9a-f]+$/.test(value)) return false;
+    const release = /^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*))?$/.exec(value);
+    return Boolean(release) && !release[1]?.split('.').some(part => /^0\d+$/.test(part));
+  };
+  const known = valid(running);
   const states = {current: t('node.current'), available: t('node.available'), security: t('node.security'), compatibility: t('node.compatibility')};
-  const state = valid(running) && Object.hasOwn(states, info.state) ? info.state : 'unknown';
-  const current = valid(running) ? running : labels.unknown;
+  const state = known && Object.hasOwn(states, info.state) ? info.state : 'unknown';
+  const current = known ? running : labels.unknown;
   const pair = valid(info.recommended_version) ? live`${current} → ${info.recommended_version}` : current;
   const deadline = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(info.drain_deadline) ? info.drain_deadline : '';
-  return {state, pair, label: states[state] || labels.unknown, deadline, digest: info.digest_prefix, blocked: info.would_block === true};
+  const digest = known && typeof info.digest_prefix === 'string' && /^[0-9a-f]{12}$/.test(info.digest_prefix) ? info.digest_prefix : '';
+  return {state, pair, label: states[state] || labels.unknown, deadline, digest, blocked: known && info.would_block === true};
 }
 function computerShown(node) {
   const {limits, capacity, state, runtime, cpu, memory} = computerParts(node);

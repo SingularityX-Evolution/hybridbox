@@ -37,15 +37,80 @@ func discoveryResponse(w http.ResponseWriter) {
 	fmt.Fprintf(w, `{"updates":{"schema":1,"revision":7,"channel":"stable","component_status_v1":true,"targets":[{"role":"cli","os":%q,"arch":%q,"latest_version":"v1.6.0","recommended_version":"v1.4.1","security_version":"v1.4.0","protocol_min":1,"protocol_max":2,"release_seq":20,"rollout_percent":5,"drain_deadline":"2027-01-31T00:00:00Z"}]}}`, runtime.GOOS, runtime.GOARCH)
 }
 
-func TestControlRecommendationTTY(t *testing.T) {
+func noticeHome(t *testing.T) string {
+	t.Helper()
 	old, enabled, tty := version, enableNotices, isTerminal
-	defer func() { version, enableNotices, isTerminal = old, enabled, tty }()
+	t.Cleanup(func() { version, enableNotices, isTerminal = old, enabled, tty })
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("HBX_NO_UPDATE_CHECK", "")
 	t.Setenv("HBX_UPDATE_MODE", "")
 	version, enableNotices, isTerminal = "v1.3.0", true, func(io.Writer) bool { return true }
+	return home
+}
+
+func TestLegacyDiscoveryAfterLongCommand(t *testing.T) {
+	home := noticeHome(t)
+	var probes, checks atomic.Int32
+	cfg := advisoryServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RequestURI() != "/v1/discovery?updates=1" {
+			t.Error("unexpected discovery request")
+		}
+		probes.Add(1)
+		fmt.Fprint(w, `{"api_version":"v1","version":"v1.3.0","oidc_issuer":"","oidc_client_id":""}`)
+	})
+	releases := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		checks.Add(1)
+		fmt.Fprint(w, `{"tag_name":"v1.5.0"}`)
+	}))
+	defer releases.Close()
+	t.Setenv("HBX_UPDATE_API_URL", releases.URL)
+	var out, diag bytes.Buffer
+	a := app{config: filepath.Join(home, ".hbx", "client.json"), out: &out, errout: &diag}
+	if err := client.Save(a.config, cfg); err != nil {
+		t.Fatal(err)
+	}
+	finish := a.versionNotice(t.Context(), "list")
+	time.Sleep(320 * time.Millisecond) // Foreground command outlives the 260ms discovery budget.
+	finish()
+	if probes.Load() != 1 || checks.Load() != 1 || out.Len() != 0 || !strings.Contains(diag.String(), "hbx v1.5.0 available") {
+		t.Fatalf("discovery %d, release checks %d, stdout %q, stderr %q", probes.Load(), checks.Load(), out.String(), diag.String())
+	}
+	raw, err := client.ReadPrivateFile(filepath.Join(home, ".hbx", "update-check.json"), 4096)
+	var cached notice
+	if err != nil || json.Unmarshal(raw, &cached) != nil || cached.Latest != "v1.5.0" {
+		t.Fatalf("bad fallback cache: %s %v", raw, err)
+	}
+}
+
+func TestFutureRecommendationCache(t *testing.T) {
+	home := noticeHome(t)
+	var diag bytes.Buffer
+	a := app{errout: &diag}
+	p := &component.Policy{Schema: 1, Revision: 1, Channel: "stable", Targets: []component.Target{{
+		Role: "cli", OS: runtime.GOOS, Arch: runtime.GOARCH, Latest: "v1.5.0", Recommended: "v1.5.0", ProtocolMin: 1, ProtocolMax: 1, ReleaseSeq: 1,
+	}}}
+	show := func() { a.showRecommendation("https://control.example", p) }
+	show()
+	paths, err := filepath.Glob(filepath.Join(home, ".hbx", "recommend-*.json"))
+	if err != nil || len(paths) != 1 {
+		t.Fatal("missing recommendation cache", err)
+	}
+	raw, _ := json.Marshal(notice{Checked: time.Now().Add(time.Hour), Latest: "v1.5.0"})
+	if err := client.WritePrivateFile(paths[0], raw); err != nil {
+		t.Fatal(err)
+	}
+	diag.Reset()
+	show()
+	show()
+	if strings.Count(diag.String(), "Recommended update") != 1 {
+		t.Fatal("future cache should be refreshed exactly once", diag.String())
+	}
+}
+
+func TestControlRecommendationTTY(t *testing.T) {
+	home := noticeHome(t)
 	var requests atomic.Int32
 	cfg := advisoryServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.RequestURI() != "/v1/discovery?updates=1" || r.Header.Get("Authorization") != "" || r.Header.Get("X-HBX-Client-Version") != "v1.3.0" || r.Header.Get("X-HBX-Client-Role") != "cli" || r.Header.Get("X-HBX-Client-Protocol") != "v1" {

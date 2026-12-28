@@ -32,7 +32,6 @@ func (a *app) runObservedDaemon(parent context.Context, args []string) error {
 			mode = component.Security
 		}
 		digest := component.PinExecutable()
-		go digest()
 		observeDaemon(ctx, c, cfg, mode, streams, component.RuntimeBuild(version, "proxy_public_web", "component_status_v1"), digest)
 	}
 	defer func() { a.observeRegistration = nil }()

@@ -90,8 +90,8 @@ func RuntimeBuild(version string, features ...string) Build {
 	return b
 }
 
-// PinExecutable captures the handle at startup, before any background work.
-// Never reopen a possibly replaced path on a later poll.
+// PinExecutable starts hashing the captured executable immediately, even if
+// no caller needs the result. Never reopen a replaced path on a later poll.
 func PinExecutable() func() string {
 	path, err := os.Executable()
 	if runtime.GOOS == "linux" {
@@ -104,7 +104,7 @@ func PinExecutable() func() string {
 	if err != nil {
 		return func() string { return Unknown }
 	}
-	return sync.OnceValue(func() string {
+	once := sync.OnceValue(func() string {
 		defer f.Close()
 		h := sha256.New()
 		if _, err := io.Copy(h, f); err != nil {
@@ -112,4 +112,6 @@ func PinExecutable() func() string {
 		}
 		return hex.EncodeToString(h.Sum(nil))
 	})
+	go once()
+	return once
 }

@@ -108,7 +108,9 @@ func (a *app) versionNotice(parent context.Context, command string) func() {
 			_ = client.WritePrivateFile(path, b)
 		}
 		if p == nil {
-			a.updateNotice(ctx, command)()
+			if parent.Err() == nil {
+				a.updateNotice(parent, command)()
+			}
 			return
 		}
 		a.showRecommendation(cfg.URL, p)
@@ -133,8 +135,10 @@ func (a *app) showRecommendation(origin string, p *component.Policy) {
 		return
 	}
 	var cached notice
-	if b, err := client.ReadPrivateFile(path, 4096); err == nil && json.Unmarshal(b, &cached) == nil && cached.Latest == summary.Recommended && time.Since(cached.Checked) < 24*time.Hour {
-		return
+	if b, err := client.ReadPrivateFile(path, 4096); err == nil && json.Unmarshal(b, &cached) == nil && cached.Latest == summary.Recommended {
+		if d := time.Since(cached.Checked); d >= 0 && d < 24*time.Hour {
+			return
+		}
 	}
 	b, _ := json.Marshal(notice{Checked: time.Now(), Latest: summary.Recommended})
 	if client.EnsurePrivateDir(filepath.Dir(path)) == nil && checkPath(path) == nil {

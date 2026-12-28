@@ -156,7 +156,6 @@ func Run(parent context.Context, c Config) (returnErr error) {
 		}),
 	}, guest: func(e protocol.GuestEndpoint) guestAPI { return guest.NewSSH(e) }, sshPool: guest.NewSSHPool(), forwards: map[string]*storage.ForwardSet{}, forwardBoot: map[string]string{}, prepared: map[string]string{}, local: map[string]observed{}, pending: map[string]protocol.OperationResult{}, observations: map[string]protocol.Observation{}, eventsWake: make(chan struct{}, 1)}
 	defer a.sshPool.Close()
-	go a.digest()
 	if c.Limits != nil {
 		a.instanceID = protocol.NewID("agent")
 	}

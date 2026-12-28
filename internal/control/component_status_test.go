@@ -29,10 +29,31 @@ func policyFile(t *testing.T, raw string) string {
 	return path
 }
 
+func TestStrictUpdatePolicyJSON(t *testing.T) {
+	for name, raw := range map[string]string{
+		"duplicate":              strings.Replace(testPolicy, `"schema":1`, `"schema":1,"schema":1`, 1),
+		"duplicate target field": strings.Replace(testPolicy, `"role":`, `"role":"daemon","role":`, 1),
+		"escaped duplicate":      strings.Replace(testPolicy, `"role":`, `"r\u006fle":"daemon","role":`, 1),
+		"wrong case":             strings.Replace(testPolicy, `"schema"`, `"Schema"`, 1),
+		"wrong target case":      strings.Replace(testPolicy, `"role"`, `"Role"`, 1),
+		"unknown":                strings.Replace(testPolicy, `"schema":`, `"token":"private","schema":`, 1),
+		"unknown target field":   strings.Replace(testPolicy, `"role":`, `"path":"private","role":`, 1),
+		"null scalar":            strings.Replace(testPolicy, `"rollout_percent":5`, `"rollout_percent":null`, 1),
+		"second object":          testPolicy + "{}",
+		"trailing junk":          testPolicy + "!",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := loadUpdatePolicy(policyFile(t, raw)); err == nil {
+				t.Fatal("invalid policy JSON accepted")
+			}
+		})
+	}
+}
+
 func TestAdvisoryDiscovery(t *testing.T) {
 	for _, replace := range [][2]string{
 		{"42", "0"}, {"v1.6.0", "dev"}, {"v1.5.4", "v1.3.0"}, {"v1.5.2", "v1.9.9"}, {"2027-02-28T00:00:00Z", "soon"},
-		{`"schema":1`, `"schema":1,"schema":1`}, {`"schema":1`, `"token":"private","schema":1`}, {`"rollout_percent":5`, `"rollout_percent":101`}, {`"protocol_min":1`, `"protocol_min":3`},
+		{`"rollout_percent":5`, `"rollout_percent":101`}, {`"protocol_min":1`, `"protocol_min":3`},
 	} {
 		raw := strings.Replace(testPolicy, replace[0], replace[1], 1)
 		if _, err := loadUpdatePolicy(policyFile(t, raw)); err == nil {
@@ -155,6 +176,20 @@ func TestComponentStatusLifecycle(t *testing.T) {
 	if getStatus().Version != "v1.6.0" {
 		t.Fatal("snapshot did not refresh")
 	}
+	// A clock correction invalidates the future snapshot. The next report
+	// from the same process must immediately restore a usable summary.
+	now = now.Add(-31 * time.Second)
+	view := protocol.Node{ID: n.ID}
+	f.s.summarizeNode(&view, getStatus())
+	if view.VersionSummary.Running != component.Unknown || view.VersionSummary.Digest != "" {
+		t.Fatal("future snapshot visible")
+	}
+	post(c, "", v, 200)
+	repaired := getStatus()
+	f.s.summarizeNode(&view, repaired)
+	if !repaired.ObservedAt.Equal(now) || view.VersionSummary.Running != v.Version || view.VersionSummary.State != "current" || view.VersionSummary.Digest != v.ArtifactSHA256[:12] {
+		t.Fatalf("clock rollback left a stale snapshot: %v %+v", repaired.ObservedAt, view.VersionSummary)
+	}
 	v.Role = "host_helper"
 	v.GuestHelpers = nil
 	post(c, "", v, 200)
@@ -199,6 +234,19 @@ func TestComponentStatusLifecycle(t *testing.T) {
 	post(device, "", v, 409)
 	v.NodeLeaseEpoch = l.Epoch
 	post(device, "", v, 200)
+	// Only the execution epoch changes. The egress session and server
+	// timestamp stay fixed, so normal coalescing would hide the new lease.
+	l.Epoch++
+	if err := put(f.s.store.db, "node-lease", relay.ID, l); err != nil {
+		t.Fatal(err)
+	}
+	post(device, "", v, 409)
+	v.NodeLeaseEpoch, v.ActiveStreams = l.Epoch, 2
+	post(device, "", v, 200)
+	latest, err := get[component.Status](f.s.store.db, componentKind, componentID("poc", relay.ID, "daemon"))
+	if err != nil || latest.NodeLeaseEpoch != l.Epoch || latest.LeaseEpoch != 12 || latest.ActiveStreams != 2 {
+		t.Fatalf("execution lease change was coalesced: %+v %v", latest, err)
+	}
 	post(f.client, f.alice, v, 403)
 	v.LeaseEpoch--
 	post(device, "", v, 403)
