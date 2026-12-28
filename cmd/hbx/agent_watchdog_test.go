@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -201,5 +202,39 @@ func TestAgentSecurityRequiresPositiveAdvisory(t *testing.T) {
 	checkUpdate(t, f.store.Prepare(t.Context(), &st, 0, false, func(context.Context, string, upgrader.Release) error { return nil }))
 	if f.store.AgentAllowed(&st, component.Security, time.Now()) || !f.store.AgentAllowed(&st, component.AutoMinor, time.Now()) {
 		t.Fatal("ordinary and security releases confused")
+	}
+}
+
+func TestAgentShutdownGraceAndDiagnostics(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("user-only updater")
+	}
+	// The child keeps its simulated cleanup work alive beyond the daemon
+	// grace period. Its diagnostics may never enter the beat reader.
+	old := []byte("#!/bin/sh\ncat >/dev/null\nsleep 6\necho cleanup-complete >&2\n")
+	f := pendingRoleUpdate(t, updateOptions{agent: true}.target(), old, []byte("new"))
+	var diagnostics bytes.Buffer
+	w := supervisor{agent: true, s: f.store, stderr: &diagnostics}
+	checkUpdate(t, w.start(t.Context(), updateDigest(old)))
+	if w.child.stopGrace != 45*time.Second {
+		t.Fatal("initial agent grace")
+	}
+	w.setTrial(true)
+	if w.child.stopGrace != 5*time.Second {
+		t.Fatal("trial grace changed")
+	}
+	w.setTrial(false)
+	start := time.Now()
+	checkUpdate(t, w.child.stopOrKill())
+	if time.Since(start) <= 5*time.Second || w.child.alive() || w.child.exitErr != nil || diagnostics.String() != "cleanup-complete\n" {
+		t.Fatal("lost child cleanup or diagnostics", w.child.exitErr)
+	}
+	if _, ok := <-w.child.beats; ok {
+		t.Fatal("stderr leaked onto stdout")
+	}
+	w.agent = false
+	w.setTrial(false)
+	if w.child.stopGrace != 5*time.Second {
+		t.Fatal("daemon grace changed")
 	}
 }

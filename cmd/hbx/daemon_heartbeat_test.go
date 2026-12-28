@@ -103,7 +103,7 @@ func TestForcedSupervisorReconnect(t *testing.T) {
 	}
 	var previous daemonBeat
 	for i := 0; i < 2; i++ {
-		child, e := launchDaemon(os.Args[0], []string{"-test.run=^TestOnlyAcceptedHeartbeatReported$"}, digest)
+		child, e := launchDaemon(os.Args[0], []string{"-test.run=^TestOnlyAcceptedHeartbeatReported$"}, digest, nil)
 		if e != nil {
 			t.Fatal(e)
 		}

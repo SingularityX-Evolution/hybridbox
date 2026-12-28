@@ -38,10 +38,11 @@ type drainState struct {
 	settled             func() bool
 	resume              func()
 	status              *protocol.NodeStatus
+	poolBusy            bool
 	overflow            int
 	settlement          bool
 	host, releasing     bool
-	consumedProbe       string
+	consumedProbes      []string
 }
 
 func (a *agent) begin(kind activity) (func(), error) {
@@ -50,7 +51,7 @@ func (a *agent) begin(kind activity) (func(), error) {
 	if a.drain.frozen {
 		return nil, errDraining
 	}
-	if !a.drain.since.IsZero() {
+	if a.drain.resume != nil || !a.drain.since.IsZero() {
 		a.cancelDrainLocked()
 	}
 	a.drain.counts[kind]++
@@ -127,10 +128,10 @@ func (a *agent) beginReconcile() bool {
 	}
 	// Once a complete idle snapshot is being timed, avoid manufacturing
 	// periodic inspection work. A changed inventory cancels the drain first.
-	if !d.since.IsZero() && a.quietLocked() {
-		return false
-	}
-	if !d.since.IsZero() {
+	if d.resume != nil || !d.since.IsZero() {
+		if a.userIdleLocked() {
+			return false
+		}
 		a.cancelDrainLocked()
 	}
 	d.reconciling = true
@@ -145,7 +146,9 @@ func (a *agent) endReconcile() {
 // The reconciler is the sole writer of journal, bridge and mount maps. It
 // publishes ownership before touching them. Never race it or wait for a
 // potentially slow guest to reply on the control/SSH paths.
-func (a *agent) blockersLocked() []string {
+func (a *agent) blockersLocked() []string { return a.drainBlockersLocked(true) }
+
+func (a *agent) drainBlockersLocked(includePool bool) []string {
 	var out []string
 	add := func(reason string) {
 		if !slices.Contains(out, reason) {
@@ -194,10 +197,14 @@ func (a *agent) blockersLocked() []string {
 		}
 		legacy := a.cfg.Limits == nil && d.status.Phase == "notready" && d.status.NodeCapabilities != nil
 		lifecycleOnly := a.transport == nil && d.status.NodeCapabilities != nil && d.status.Phase == "blocked" && d.status.Reason == transportDisabled
-		if d.status.Phase != "ready" && !legacy && !lifecycleOnly {
+		// Discarding a blank takes the native capacity lock. Keep the
+		// existing pause across that sample, but never start the idle timer
+		// or freeze without a new, complete capacity reading.
+		waitingForPool := !includePool && d.resume != nil && d.poolBusy
+		if d.status.Phase != "ready" && !legacy && !lifecycleOnly && !waitingForPool {
 			add("unverified")
 		}
-		if d.status.WarmPool != nil {
+		if includePool && d.status.WarmPool != nil {
 			for _, b := range d.status.WarmPool.Buckets {
 				if b.Ready > 0 {
 					add("running")
@@ -210,7 +217,7 @@ func (a *agent) blockersLocked() []string {
 	} else if a.cfg.Supervisor != nil {
 		add("unverified")
 	}
-	if d.settled != nil && !d.settled() {
+	if includePool && d.settled != nil && !d.settled() {
 		add("busy")
 	}
 	if len(a.desired.Commands) > 0 || len(a.desired.Credentials) > 0 || len(a.desired.Processes) > 0 {
@@ -260,9 +267,14 @@ func (a *agent) activityLocked() (streams, ops, pending, results int) {
 	}
 	return streams, ops, d.counts[handshake], len(a.pending) + d.overflow
 }
-func (a *agent) quietLocked() bool {
+
+// Both native runtime adapters report tenant capacity separately from
+// unclaimed blanks. Never subtract warm counts from running or reserved VMs.
+func (a *agent) userIdleLocked() bool { return a.idleLocked(false) }
+func (a *agent) quietLocked() bool    { return a.idleLocked(true) }
+func (a *agent) idleLocked(includePool bool) bool {
 	streams, ops, pending, results := a.activityLocked()
-	return streams+ops+pending+results == 0 && len(a.observations) == 0 && len(a.blockersLocked()) == 0
+	return streams+ops+pending+results == 0 && len(a.observations) == 0 && len(a.drainBlockersLocked(includePool)) == 0
 }
 func (a *agent) updateActivity(v *component.Status) {
 	streams, ops, pending, results := a.activityLocked()
@@ -271,7 +283,7 @@ func (a *agent) updateActivity(v *component.Status) {
 	switch {
 	case a.watch.trial:
 		v.UpdatePhase = "checking"
-	case a.drain.frozen || !a.drain.since.IsZero():
+	case a.drain.frozen || a.drain.resume != nil || !a.drain.since.IsZero():
 		v.UpdatePhase = "draining"
 	case a.drain.attempt != "":
 		v.UpdatePhase = "waiting"
@@ -281,7 +293,7 @@ func (a *agent) updateActivity(v *component.Status) {
 }
 
 // Called by the sync owner only, after the report transport has settled.
-func (a *agent) sampleDrain(ctx context.Context, status *protocol.NodeStatus) {
+func (a *agent) sampleDrain(ctx context.Context, status *protocol.NodeStatus, settlingPool bool) {
 	// The shutdown path also checks local runtime ownership. A removed
 	// profile must not conceal a still-pinned virtiofs device.
 	a.mu.RLock()
@@ -320,6 +332,10 @@ func (a *agent) sampleDrain(ctx context.Context, status *protocol.NodeStatus) {
 	}
 	a.mu.Lock()
 	a.drain.status, a.drain.overflow, a.drain.settlement, a.drain.host = status, overflow, settlement, host
+	a.drain.poolBusy = settlingPool && status != nil && status.Phase == "busy"
+	if a.drain.resume != nil && !a.userIdleLocked() {
+		a.cancelDrainLocked()
+	}
 	a.mu.Unlock()
 }
 
@@ -332,6 +348,7 @@ func (a *agent) cancelDrainLocked() {
 		d.resume()
 	}
 	d.resume, d.settled = nil, nil
+	d.poolBusy = false
 	d.attempt, d.since, d.expires, d.frozen = "", time.Time{}, time.Time{}, false
 }
 func (a *agent) cancelDrain() {
@@ -382,6 +399,12 @@ func (a *agent) freezeIfIdleLocked(now time.Time) bool {
 		a.cancelDrainLocked()
 		return false
 	}
+	if !a.userIdleLocked() {
+		if d.resume != nil || !d.since.IsZero() || d.frozen {
+			a.cancelDrainLocked()
+		}
+		return false
+	}
 	if d.settled == nil {
 		if p, ok := a.runtimes[nativeRuntime()].(interface{ PauseWarmPool() (func() bool, func()) }); ok {
 			d.settled, d.resume = p.PauseWarmPool()
@@ -408,9 +431,9 @@ func (a *agent) freezeIfIdleLocked(now time.Time) bool {
 func (a *agent) consumeProbe(g protocol.Grant) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if !a.watch.trial || a.instanceID == "" || g.Actor != protocol.HandoverProbeActor+a.instanceID || g.Project != a.cfg.Client.Project || g.TargetNodeID != a.cfg.Client.NodeID || g.TargetLeaseEpoch != a.lease.Epoch || !protocol.ValidID(g.ProbeNonce) || a.drain.consumedProbe != "" {
+	if !a.watch.trial || a.instanceID == "" || g.Actor != protocol.HandoverProbeActor+a.instanceID || g.Project != a.cfg.Client.Project || g.TargetNodeID != a.cfg.Client.NodeID || g.TargetLeaseEpoch != a.lease.Epoch || !protocol.ValidID(g.ProbeNonce) || len(a.drain.consumedProbes) >= protocol.MaxHandoverProbes || slices.Contains(a.drain.consumedProbes, g.ProbeNonce) {
 		return errDraining
 	}
-	a.drain.consumedProbe = g.ProbeNonce
+	a.drain.consumedProbes = append(a.drain.consumedProbes, g.ProbeNonce)
 	return nil
 }

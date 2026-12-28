@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
 	"io"
 	"net/http"
@@ -36,9 +37,15 @@ func TestAgentProcessHandover(t *testing.T) {
 	if dir == "" {
 		t.Skip("set HBX_TEST_AGENT_IMAGES for the two-image acceptance test")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Second)
-	defer cancel()
 	mode := os.Getenv("HBX_TEST_AGENT_FAILURE")
+	timeout := 150 * time.Second
+	if mode == "expired" {
+		timeout += 3 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	defer cancel()
+	first, interrupt := context.WithCancel(ctx)
+	defer interrupt()
 	home, e := filepath.EvalSymlinks(t.TempDir())
 	checkUpdate(t, e)
 	t.Setenv("HOME", home)
@@ -77,24 +84,87 @@ func TestAgentProcessHandover(t *testing.T) {
 	srv, e := control.New(control.Config{StateDir: filepath.Join(home, "control"), Issuer: idp.URL, ClientID: "hybridbox-cli", Project: "poc", Members: map[string]string{"alice": "owner"}})
 	checkUpdate(t, e)
 	defer srv.Close()
-	var released, probes, ready, cycles, initial atomic.Int32
+	var released, probes, ready, cycles, initial, checks, opens atomic.Int32
+	var online atomic.Pointer[protocol.ReportReceipt]
+	interrupted := make(chan struct{}, 1)
 	hs := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/nodes/self/lease/release":
-			released.Add(1)
+			n := released.Add(1)
+			if n == 1 && (mode == "before" || mode == "expired") {
+				// FenceAgent is durable but no release receipt has reached the
+				// supervisor. Model both sides of the transaction commit.
+				if mode == "expired" {
+					rec := httptest.NewRecorder()
+					srv.Handler().ServeHTTP(rec, r)
+					if rec.Code != 200 {
+						t.Errorf("release status %d", rec.Code)
+					}
+				}
+				interrupted <- struct{}{}
+				<-first.Done()
+				return
+			}
+			if mode == "release" {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			if mode == "timeout" {
+				rec := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(rec, r)
+				if rec.Code != 200 {
+					t.Errorf("release status %d", rec.Code)
+				}
+				<-r.Context().Done()
+				return
+			}
 		case "/v1/nodes/self/lease/probe":
 			n := probes.Add(1)
+			if mode == "retry" && n == 1 {
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(429)
+				return
+			}
 			if mode == "double" || mode == "probe" && n == 1 {
 				w.WriteHeader(409)
 				return
 			}
 		case "/v1/nodes/self/lease/ready":
-			ready.Add(1)
-		case "/v1/nodes/self/reports":
-			initial.Add(1)
-			if released.Load() > 0 {
-				cycles.Add(1)
+			check := r.URL.Query().Get("check") == "1"
+			if check && checks.Add(1) == 1 && mode == "retry" {
+				w.WriteHeader(429)
+				return
 			}
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, r)
+			if !check && rec.Code == 200 {
+				if opens.Add(1) == 1 && mode == "retry" {
+					w.WriteHeader(502)
+					return
+				}
+				ready.Add(1)
+			}
+			w.WriteHeader(rec.Code)
+			_, _ = w.Write(rec.Body.Bytes())
+			return
+		case "/v1/nodes/self/reports":
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, r)
+			if rec.Code == 200 {
+				initial.Add(1)
+				if released.Load() > 0 {
+					cycles.Add(1)
+				}
+				if ready.Load() > 0 {
+					var receipt protocol.ReportReceipt
+					if json.Unmarshal(rec.Body.Bytes(), &receipt) == nil && receipt.Accepted {
+						online.Store(&receipt)
+					}
+				}
+			}
+			w.WriteHeader(rec.Code)
+			_, _ = w.Write(rec.Body.Bytes())
+			return
 		}
 		srv.Handler().ServeHTTP(w, r)
 	}))
@@ -141,7 +211,8 @@ func TestAgentProcessHandover(t *testing.T) {
 	checkUpdate(t, os.Chmod(lima, 0700))
 	args := []string{"agent", "--supervise", "--config", write("node.json", updateJSON(t, node)), "--delegate-updates", "--lima", lima, "--helper", write("guest", []byte("fixture")), "--source-environments", env, "--environments", env, "--limits-file", write("limits", updateJSON(t, ex.Limits)), "--relay-json", write("region", updateJSON(t, relay.Region)), "--poll", "1s"}
 	done := make(chan error, 1)
-	go func() { done <- run(ctx, args, nil, io.Discard, io.Discard) }()
+	start := func(runCtx context.Context) { go func() { done <- run(runCtx, args, nil, io.Discard, io.Discard) }() }
+	start(first)
 	defer func() {
 		cancel()
 		select {
@@ -151,11 +222,12 @@ func TestAgentProcessHandover(t *testing.T) {
 		}
 	}()
 	want := upgrader.Committed
-	if mode == "probe" {
+	if mode != "" && mode != "double" && mode != "retry" {
 		want = upgrader.RolledBack
 	} else if mode == "double" {
 		want = upgrader.ManualRecovery
 	}
+	restarted := false
 	var prev upgrader.Phase
 	for {
 		st := f.load()
@@ -167,14 +239,30 @@ func TestAgentProcessHandover(t *testing.T) {
 		if j.Phase == upgrader.Idle && initial.Load() > 0 {
 			checkUpdate(t, run(ctx, []string{"update", "--agent"}, nil, io.Discard, io.Discard))
 		}
-		if j.Phase == want && (mode == "double" || ready.Load() > 0) {
-			if released.Load() != 1 || probes.Load() < 1 || cycles.Load() < 2 || j.Agent == nil || j.Deadline-j.Start.Uptime != upgrader.Window {
+		if j.Phase == want && (mode == "double" || online.Load() != nil) {
+			expectedReleases := int32(1)
+			if mode == "release" || mode == "timeout" {
+				expectedReleases = 2
+			}
+			if (mode == "before" || mode == "expired") && !restarted {
+				t.Fatal("missing restart")
+			}
+			if mode == "retry" && (probes.Load() != 2 || checks.Load() != 2 || opens.Load() != 2) {
+				t.Fatal("missing bounded retry")
+			}
+			if released.Load() != expectedReleases || probes.Load() < 1 || cycles.Load() < 2 || j.Agent == nil || j.Deadline-j.Start.Uptime != upgrader.Window {
 				t.Fatal("missing lifecycle evidence")
 			}
-			if mode == "" && (st.RollbackFloor != 2 || j.Agent.LastEpoch <= j.Agent.Old.LeaseEpoch || j.RollbackUsed) {
+			if mode != "double" {
+				r := online.Load()
+				if r.InstanceID != j.Agent.LastInstance || r.LeaseEpoch != j.Agent.LastEpoch || r.AccessLeaseEpoch != r.LeaseEpoch || r.LeaseEpoch <= j.Agent.Old.LeaseEpoch || r.InstanceID == j.Agent.Old.InstanceID {
+					t.Fatal("no verified live new holder")
+				}
+			}
+			if want == upgrader.Committed && (st.RollbackFloor != 2 || j.Agent.LastEpoch <= j.Agent.Old.LeaseEpoch || j.RollbackUsed) {
 				t.Fatal("premature or stale commit")
 			}
-			if mode != "" && (!j.RollbackUsed || st.RollbackFloor != 1 || len(st.Frozen) != 1 || st.Frozen[0] != updateDigest(next) || st.Current.Digest != updateDigest(old)) {
+			if want != upgrader.Committed && (!j.RollbackUsed || st.RollbackFloor != 1 || len(st.Frozen) != 1 || st.Frozen[0] != updateDigest(next) || st.Current.Digest != updateDigest(old)) {
 				t.Fatal("lost previous or quarantine")
 			}
 			if mode == "probe" && j.Agent.LastEpoch < j.Agent.Old.LeaseEpoch+2 {
@@ -184,6 +272,28 @@ func TestAgentProcessHandover(t *testing.T) {
 			return
 		}
 		select {
+		case <-interrupted:
+			interrupt()
+			select {
+			case <-done:
+			case <-ctx.Done():
+				t.Fatal("old supervisor blocked")
+			}
+			pending := f.load().Journal
+			if pending.Phase != upgrader.Draining || pending.Agent == nil || pending.RollbackUsed {
+				t.Fatal("missing durable pre-swap intent")
+			}
+			if mode == "expired" {
+				// Exercise actual downtime beyond handoverTTL. The control unit
+				// tests also cover this boundary without a wall-clock delay.
+				select {
+				case <-time.After(3*time.Minute + time.Second):
+				case <-ctx.Done():
+					t.Fatal("test expired during downtime")
+				}
+			}
+			restarted = true
+			start(ctx)
 		case err := <-done:
 			done <- err
 			if f.load().Journal.Phase != want || mode != "double" {

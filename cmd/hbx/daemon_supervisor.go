@@ -138,7 +138,7 @@ type daemonChild struct {
 	done      chan struct{}
 }
 
-func launchDaemon(path string, args []string, digest string, env ...string) (*daemonChild, error) {
+func launchDaemon(path string, args []string, digest string, stderr io.Writer, env ...string) (*daemonChild, error) {
 	c := &daemonChild{nonce: rand.Text(), stopGrace: 5 * time.Second, beats: make(chan daemonBeat, 4), done: make(chan struct{})}
 	cmd := exec.Command(path, args...)
 	cmd.Env = append(append(os.Environ(), childNonce+"="+c.nonce), env...)
@@ -153,6 +153,7 @@ func launchDaemon(path string, args []string, digest string, env ...string) (*da
 		return nil, e
 	}
 	cmd.Stdout = pw
+	cmd.Stderr = stderr
 	e = cmd.Start()
 	_ = pw.Close()
 	if e != nil {
@@ -238,12 +239,23 @@ func waitForSessionExpiry(ctx context.Context) error {
 	}
 }
 
+const agentStopGrace = 45 * time.Second
+
+func (w *supervisor) setTrial(trial bool) {
+	w.child.trial = trial
+	w.child.stopGrace = 5 * time.Second
+	if w.agent && !trial {
+		w.child.stopGrace = agentStopGrace
+	}
+}
+
 type supervisor struct {
-	agent bool
-	clock func() (upgrader.Stamp, error)
-	s     *upgrader.StateStore
-	args  []string
-	child *daemonChild
+	stderr io.Writer
+	agent  bool
+	clock  func() (upgrader.Stamp, error)
+	s      *upgrader.StateStore
+	args   []string
+	child  *daemonChild
 }
 
 func (w *supervisor) now() (upgrader.Stamp, error) {
@@ -260,7 +272,10 @@ func (w *supervisor) start(ctx context.Context, want string, env ...string) erro
 	if e != nil || digest != want {
 		return upgrader.ErrRecovery
 	}
-	w.child, e = launchDaemon(w.s.Path(), w.args, want, env...)
+	w.child, e = launchDaemon(w.s.Path(), w.args, want, w.stderr, env...)
+	if e == nil {
+		w.setTrial(false)
+	}
 	return e
 }
 
@@ -280,7 +295,7 @@ func (w *supervisor) trial(ctx context.Context, st *upgrader.State) error {
 		return e
 	}
 	child := w.child
-	child.trial = true
+	w.setTrial(true)
 	start, deadline := st.Journal.WindowBounds()
 	var trial *upgrader.Trial
 	tick := time.NewTicker(50 * time.Millisecond)
@@ -353,7 +368,7 @@ func (w *supervisor) trial(ctx context.Context, st *upgrader.State) error {
 			if e = w.s.Commit(st, trial, now, child.alive()); e != nil {
 				return e
 			}
-			child.trial = false
+			w.setTrial(false)
 			return nil
 		}
 	}
@@ -503,6 +518,9 @@ func (a *app) supervise(ctx context.Context, s *upgrader.StateStore, t upgrader.
 		childArgs = []string{"--config", a.config, t.Role}
 	}
 	w := supervisor{s: s, agent: t.Role == "agent", args: append(childArgs, args...)}
+	if !a.quiet {
+		w.stderr = a.errout
+	}
 	defer func() { _ = w.child.stopOrKill() }()
 	if e = w.resume(ctx, t); e != nil {
 		return e

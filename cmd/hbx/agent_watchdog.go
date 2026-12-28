@@ -85,49 +85,58 @@ func (w *supervisor) replaceAgent(ctx context.Context, c upgrader.AgentCycle) er
 		return cancel()
 	}
 	old := w.child
-	if err = old.agentCommand("release", st.Journal); err != nil {
-		return err
-	}
-	deadline := time.NewTimer(45 * time.Second)
+	// Only a validated release frame authorizes the candidate. EOF, a
+	// broken pipe or an uncertain RPC still permit recovery after Wait.
+	confirmed := false
+	deadline := time.NewTimer(agentStopGrace)
 	defer deadline.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-deadline.C:
-			return w.s.Manual(&st)
-		case beat, ok := <-old.beats:
-			if !ok || beat.Agent == nil {
-				return w.s.Manual(&st)
-			}
-			if !beat.Drained {
-				if err = w.s.CancelFence(&st); err != nil {
-					return err
+	if err = old.agentCommand("release", st.Journal); err == nil {
+	receipts:
+		for {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-deadline.C:
+				if old.alive() {
+					return w.s.Manual(&st)
 				}
-				return cancel()
-			}
-			if !beat.Released {
-				continue
-			}
-			if !beat.Agent.Valid() || beat.Agent.Binding != c.Binding || beat.Agent.Transport != c.Transport {
-				return w.s.Manual(&st)
+				break receipts
+			case beat, ok := <-old.beats:
+				if !ok || beat.Agent == nil {
+					break receipts
+				}
+				if !beat.Drained && !beat.Released {
+					if err = w.s.CancelFence(&st); err != nil {
+						return err
+					}
+					return cancel()
+				}
+				if !beat.Released {
+					continue
+				}
+				confirmed = beat.Drained && beat.Agent.Valid() && beat.Agent.Binding == c.Binding && beat.Agent.Transport == c.Transport
+				break receipts
 			}
 		}
-		break
 	}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-deadline.C:
-		return w.s.Manual(&st)
-	case <-old.done:
-		_ = old.commands.Close()
-		if old.exitErr != nil {
+		if old.alive() {
 			return w.s.Manual(&st)
 		}
+	case <-old.done:
 	}
-	if err = w.s.Switch(&st, w.now, time.Now()); err == nil {
-		err = w.trial(ctx, &st)
+	_ = old.commands.Close()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	err = upgrader.ErrUnhealthy
+	if confirmed && old.exitErr == nil {
+		if err = w.s.Switch(&st, w.now, time.Now()); err == nil {
+			err = w.trial(ctx, &st)
+		}
 	}
 	if err != nil {
 		if err = w.recover(ctx, &st); err != nil {

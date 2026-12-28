@@ -367,3 +367,85 @@ func TestPauseWaitsForBuilderAndClaimWithoutDiscard(t *testing.T) {
 		t.Fatal("pool did not recover")
 	}
 }
+
+func TestPauseAndDrainRetiresOnlyUnclaimedInventory(t *testing.T) {
+	h := fixture(t)
+	h.spec.Target = 2
+	claim, destroy := h.backend.Claim, h.backend.Destroy
+	entered, release := make(chan struct{}), make(chan struct{})
+	h.backend.Claim = func(ctx context.Context, vm VM, b protocol.Sandbox) (protocol.RuntimeState, error) {
+		close(entered)
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return protocol.RuntimeState{}, ctx.Err()
+		}
+		return claim(ctx, vm, b)
+	}
+	h.backend.Destroy = func(ctx context.Context, b protocol.Sandbox) error {
+		if _, ok := h.ids.Load(b.ID); ok {
+			t.Error("attempted to destroy claimed VM")
+		}
+		return destroy(ctx, b)
+	}
+	h.start(t)
+	waitFor(t, func() bool { return h.Status().Buckets[0].Ready == 2 })
+	done := make(chan bool, 1)
+	go func() { _, ok, _ := h.Claim(t.Context(), h.target()); done <- ok }()
+	<-entered
+	settled, resume := h.PauseAndDrain()
+	if settled() || h.destroyed.Load() != 0 {
+		t.Fatal("ignored active claim")
+	}
+	if _, ok, _ := h.Claim(t.Context(), h.target()); ok {
+		t.Fatal("new claim during drain")
+	}
+	close(release)
+	if !<-done {
+		t.Fatal("original claim interrupted")
+	}
+	waitFor(t, settled)
+	if h.Status().Buckets[0].Ready != 0 || h.destroyed.Load() < 1 || h.claims.Load() != 1 {
+		t.Fatal("incorrect inventory")
+	}
+	resume()
+	resume()
+	p := h.load()
+	p.mu.Lock()
+	holds := p.holds
+	p.mu.Unlock()
+	if holds != 0 {
+		t.Fatal("pause leaked")
+	}
+	waitFor(t, func() bool { return h.Status().Buckets[0].Ready == 2 })
+}
+
+func TestPauseAndDrainWaitsForBlankBuild(t *testing.T) {
+	h := fixture(t)
+	boot := h.backend.Boot
+	entered, release := make(chan struct{}), make(chan struct{})
+	h.backend.Boot = func(ctx context.Context, s protocol.Sandbox) (protocol.RuntimeState, error) {
+		if h.boots.Load() == 0 {
+			close(entered)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return protocol.RuntimeState{}, ctx.Err()
+			}
+		}
+		return boot(ctx, s)
+	}
+	h.start(t)
+	<-entered
+	settled, resume := h.PauseAndDrain()
+	if settled() {
+		t.Fatal("builder not tracked")
+	}
+	close(release)
+	waitFor(t, settled)
+	if h.destroyed.Load() != 1 || h.boots.Load() != 1 || h.ready() {
+		t.Fatal("warm inventory not drained")
+	}
+	resume()
+	waitFor(t, h.ready)
+}

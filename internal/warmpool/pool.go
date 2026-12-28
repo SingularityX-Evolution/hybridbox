@@ -39,19 +39,19 @@ type bucket struct {
 
 type pool struct {
 	Backend
-	ctx           context.Context
-	cancel        context.CancelFunc
-	wake          chan struct{}
-	done          chan struct{}
-	mu            sync.Mutex
-	buckets       []*bucket
-	paused        int
-	holds, active int
-	interrupt     context.CancelFunc
-	filling       chan struct{}
-	claims        sync.WaitGroup
-	pending       []protocol.Sandbox
-	err           error
+	ctx                   context.Context
+	cancel                context.CancelFunc
+	wake                  chan struct{}
+	done                  chan struct{}
+	mu                    sync.Mutex
+	buckets               []*bucket
+	paused                int
+	holds, active, drains int
+	interrupt             context.CancelFunc
+	filling               chan struct{}
+	claims                sync.WaitGroup
+	pending               []protocol.Sandbox
+	err                   error
 }
 
 // Manager's zero value is an unconfigured, empty pool.
@@ -225,8 +225,9 @@ func (p *pool) discard(s protocol.Sandbox) error {
 	return nil
 }
 
-func (p *pool) drain() error {
-	p.mu.Lock()
+// Ownership transfers to cleanup under the same lock as take(). A
+// published claim has already been detached and can never be returned here.
+func (p *pool) detachLocked() []protocol.Sandbox {
 	doomed := p.pending
 	p.pending = nil
 	for _, b := range p.buckets {
@@ -235,7 +236,17 @@ func (p *pool) drain() error {
 		}
 		b.ready = nil
 	}
+	return doomed
+}
+
+func (p *pool) drain() error {
+	p.mu.Lock()
+	doomed := p.detachLocked()
 	p.mu.Unlock()
+	return p.discardAll(doomed)
+}
+
+func (p *pool) discardAll(doomed []protocol.Sandbox) error {
 	var err error
 	for _, s := range doomed {
 		err = errors.Join(err, p.discard(s))
@@ -337,6 +348,22 @@ func (p *pool) loop() {
 func (p *pool) refill() {
 	p.mu.Lock()
 	if p.holds > 0 {
+		// Run destruction only on the pool loop, never on the agent's sync
+		// path. Existing claims retain priority until their callbacks return.
+		if p.drains == 0 || p.active != 0 {
+			p.mu.Unlock()
+			return
+		}
+		doomed := p.detachLocked()
+		if len(doomed) == 0 {
+			p.mu.Unlock()
+			return
+		}
+		p.active++
+		p.mu.Unlock()
+		_ = p.discardAll(doomed) // failures stay pending for a later tick
+		p.mu.Lock()
+		p.active--
 		p.mu.Unlock()
 		return
 	}
@@ -396,20 +423,44 @@ func (p *pool) refill() {
 // Pause stops replenishment and new claims without cancelling builders or
 // discarding inventory. The caller can keep renewing its lease while waiting.
 func (m *Manager) Pause() (settled func() bool, resume func()) {
+	return m.pause(false)
+}
+
+// PauseAndDrain waits for work already in progress and retires only
+// unassigned inventory. Resume is safe during cleanup and is idempotent.
+func (m *Manager) PauseAndDrain() (settled func() bool, resume func()) {
+	return m.pause(true)
+}
+
+func (m *Manager) pause(drain bool) (settled func() bool, resume func()) {
 	p := m.load()
 	if p == nil {
 		return func() bool { return true }, func() {}
 	}
 	p.mu.Lock()
 	p.holds++
+	if drain {
+		p.drains++
+		p.notify()
+	}
 	p.mu.Unlock()
 	return func() bool {
 			p.mu.Lock()
 			defer p.mu.Unlock()
+			if drain {
+				for _, b := range p.buckets {
+					if len(b.ready) != 0 {
+						return false
+					}
+				}
+			}
 			return p.active == 0 && len(p.pending) == 0 && p.ctx.Err() == nil
 		}, sync.OnceFunc(func() {
 			p.mu.Lock()
 			p.holds--
+			if drain {
+				p.drains--
+			}
 			p.mu.Unlock()
 			p.notify()
 		})
@@ -417,6 +468,9 @@ func (m *Manager) Pause() (settled func() bool, resume func()) {
 func (p *pool) endWork() {
 	p.mu.Lock()
 	p.active--
+	if p.drains > 0 {
+		p.notify()
+	}
 	p.mu.Unlock()
 	p.claims.Done()
 }

@@ -90,6 +90,7 @@ type Server struct {
 	onboardingRequests int
 	remote             RemoteProvider
 	remoteInFlight     map[string]bool
+	handoverProbes     map[string]bool // in-flight nodes, protected by mu
 	listeningPorts     map[string]sandboxListeningPorts
 	nodeLeases         map[string]protocol.NodeLease
 	revocations        revocationBroker

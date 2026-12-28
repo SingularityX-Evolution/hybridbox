@@ -287,4 +287,4 @@ func (a *Adapter) sweepBlanks(ctx context.Context) error {
 	return nil
 }
 
-func (a *Adapter) PauseWarmPool() (func() bool, func()) { return a.pool.Pause() }
+func (a *Adapter) PauseWarmPool() (func() bool, func()) { return a.pool.PauseAndDrain() }

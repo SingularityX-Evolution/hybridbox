@@ -19,14 +19,35 @@ import (
 // checked on read, so losing the supervisor cannot strand a permanent cordon.
 type nodeHandover struct {
 	protocol.PlannedRelease
-	Expires    time.Time
-	Transport  bool
-	ProbeEpoch int64
-	ProbeID    string
-	Verified   int64
+	Expires       time.Time
+	CooldownUntil time.Time
+	ProbeAttempt  string
+	ProbeCount    int
+	Transport     bool
+	ProbeEpoch    int64
+	ProbeID       string
+	Verified      int64
 }
 
-const handoverTTL = 3 * time.Minute // stop + trial + one recovery
+const (
+	handoverTTL                 = 3 * time.Minute // admission only, not a recovery deadline
+	handoverCooldown            = 30 * time.Second
+	maxConcurrentHandoverProbes = 4
+)
+
+func handoverThrottled(w http.ResponseWriter) error {
+	w.Header().Set("Retry-After", "1")
+	return fail(429, "handover_throttled", "retry node handover later")
+}
+
+func idleSandboxState(state string) bool {
+	switch state {
+	case "", "absent", "stopped", "deleted":
+		return true
+	}
+	return false
+}
+
 var attemptPattern = regexp.MustCompile("^[a-zA-Z0-9_-]{1,96}$")
 
 func loadHandover(q querier, n protocol.Node) (nodeHandover, error) {
@@ -76,7 +97,7 @@ func (s *Server) plannedRelease(w http.ResponseWriter, r *http.Request, a actor)
 		if h.PlannedRelease == req {
 			return nil
 		}
-		if h.AttemptID == req.AttemptID || h.Nonce == req.Nonce || s.now().Before(h.Expires) {
+		if h.AttemptID == req.AttemptID || h.Nonce == req.Nonce {
 			return leaseConflict()
 		}
 		var raw []byte
@@ -88,6 +109,21 @@ func (s *Server) plannedRelease(w http.ResponseWriter, r *http.Request, a actor)
 		}
 		if released.InstanceID != req.InstanceID || released.Epoch != req.LeaseEpoch || !s.now().Before(released.ExpiresAt) {
 			return leaseConflict()
+		}
+		if s.now().Before(h.CooldownUntil) {
+			return handoverThrottled(w)
+		}
+		if s.now().Before(h.Expires) {
+			return leaseConflict()
+		}
+		sandboxes, err := list[protocol.Sandbox](tx, "sandbox")
+		if err != nil {
+			return err
+		}
+		for _, b := range sandboxes {
+			if b.NodeID == n.ID && (!idleSandboxState(b.Desired) || !idleSandboxState(b.Observed)) {
+				return fail(409, "node_busy", "node has active sandboxes")
+			}
 		}
 		// Cover the race between the last commands response and entry into this
 		// transaction. Never discard pending, deferred or outcome-unknown work.
@@ -120,7 +156,7 @@ func (s *Server) plannedRelease(w http.ResponseWriter, r *http.Request, a actor)
 		if err = put(tx, "node", n.ID, n); err != nil {
 			return err
 		}
-		if err = put(tx, "node-handover", n.ID, nodeHandover{PlannedRelease: req, Transport: hadTransport, Expires: s.now().Add(handoverTTL)}); err != nil {
+		if err = put(tx, "node-handover", n.ID, nodeHandover{PlannedRelease: req, Transport: hadTransport, CooldownUntil: s.now().Add(handoverCooldown), Expires: s.now().Add(handoverTTL)}); err != nil {
 			return err
 		}
 		if err = s.invalidateNodeGrants(tx, n); err != nil {
@@ -165,27 +201,54 @@ func (s *Server) handoverHealth(w http.ResponseWriter, r *http.Request, a actor)
 	if err != nil {
 		return err
 	}
-	if h.AttemptID != b.AttemptID || h.InstanceID == b.InstanceID || b.InstanceID != l.InstanceID || b.LeaseEpoch != l.Epoch || l.Epoch <= h.LeaseEpoch || !s.now().Before(h.Expires) {
+	// A reboot may outlast the admission hold, or the child may never
+	// have delivered release. In both cases require the current live holder.
+	// Preserve the original release receipt and cooldown during recovery.
+	if b.InstanceID != l.InstanceID || b.LeaseEpoch != l.Epoch || h.InstanceID == b.InstanceID || l.Epoch <= h.LeaseEpoch ||
+		h.AttemptID != b.AttemptID && s.now().Before(h.Expires) {
+		return leaseConflict()
+	}
+	if h.NodeID == "" {
+		h.NodeID, h.Project = n.ID, n.Project
+	}
+	if h.ProbeEpoch == l.Epoch && h.ProbeAttempt != "" && h.ProbeAttempt != b.AttemptID {
 		return leaseConflict()
 	}
 	if r.URL.Path == "/v1/nodes/self/lease/ready" {
-		// A lifecycle-only node has no transport challenge and cannot earn
-		// access verification. A reported listener cannot be withdrawn to
-		// bypass a required challenge during the transaction.
-		needsProbe := h.Transport || h.ProbeEpoch > 0 || n.Address != "" || n.PeerKey != ""
+		// A failed or incomplete probe cannot be bypassed by dropping the
+		// advertised listener. Only lifecycle-only nodes may skip verification.
+		needsProbe := h.AttemptID == b.AttemptID && h.Transport || h.ProbeEpoch == l.Epoch || n.Address != "" || n.PeerKey != ""
 		if needsProbe && (h.Verified != l.Epoch || n.AccessLeaseEpoch != l.Epoch || n.AccessVerifiedAt.IsZero()) {
 			return leaseConflict()
 		}
-		h.Expires = s.now()
-		if err = put(s.store.db, "node-handover", n.ID, h); err != nil {
-			return err
+		// The trial checks readiness before sending health evidence. Only
+		// the post-commit open command can lift an admission hold.
+		if r.URL.Query().Get("check") != "1" && s.now().Before(h.Expires) {
+			h.Expires = s.now()
+			if err = put(s.store.db, "node-handover", n.ID, h); err != nil {
+				return err
+			}
 		}
 		write(w, 200, b)
 		return nil
 	}
-	if h.ProbeEpoch >= l.Epoch || !s.online(n) || transport.ValidateAddress(n.Address, n.PeerKey) != nil {
+	if h.Verified >= l.Epoch || h.ProbeEpoch > l.Epoch || !s.online(n) || transport.ValidateAddress(n.Address, n.PeerKey) != nil {
 		return leaseConflict()
 	}
+	if s.handoverProbes[n.ID] || len(s.handoverProbes) >= maxConcurrentHandoverProbes {
+		return handoverThrottled(w)
+	}
+	if h.ProbeEpoch != l.Epoch {
+		h.ProbeCount = 0
+	}
+	if h.ProbeCount >= protocol.MaxHandoverProbes {
+		return fail(409, "probe_limit", "node probe attempts exhausted")
+	}
+	if s.handoverProbes == nil {
+		s.handoverProbes = make(map[string]bool)
+	}
+	s.handoverProbes[n.ID] = true
+	defer delete(s.handoverProbes, n.ID)
 	revision, err := policyRevision(s.store.db)
 	if err != nil {
 		return err
@@ -198,7 +261,8 @@ func (s *Server) handoverHealth(w http.ResponseWriter, r *http.Request, a actor)
 		peer.Close()
 		return err
 	}
-	h.ProbeID, h.ProbeEpoch = g.ID, l.Epoch
+	h.ProbeID, h.ProbeEpoch, h.ProbeAttempt = g.ID, l.Epoch, b.AttemptID
+	h.ProbeCount++
 	if err = put(s.store.db, "node-handover", n.ID, h); err != nil {
 		peer.Close()
 		return err
@@ -213,7 +277,13 @@ func (s *Server) handoverHealth(w http.ResponseWriter, r *http.Request, a actor)
 		defer cancel()
 		result, err = peer.Probe(ctx, signed)
 	}()
-	if err != nil || r.Context().Err() != nil || result.Error != "" || result.Version != protocol.Version || subtle.ConstantTimeCompare([]byte(result.Nonce), []byte(g.ProbeNonce)) != 1 {
+	if err != nil || r.Context().Err() != nil {
+		if h.ProbeCount >= protocol.MaxHandoverProbes {
+			return fail(409, "probe_limit", "node probe attempts exhausted")
+		}
+		return fail(503, "probe_unavailable", "transport challenge failed")
+	}
+	if result.Error != "" || result.Version != protocol.Version || subtle.ConstantTimeCompare([]byte(result.Nonce), []byte(g.ProbeNonce)) != 1 {
 		return fail(409, "invalid_probe", "transport challenge failed")
 	}
 	if err = s.authorizeIdentity(r, &a, b.Project); err != nil {
@@ -231,7 +301,7 @@ func (s *Server) handoverHealth(w http.ResponseWriter, r *http.Request, a actor)
 		if err != nil {
 			return err
 		}
-		if latest != h || current.InstanceID != b.InstanceID || current.Epoch != b.LeaseEpoch || !s.now().Before(current.ExpiresAt) || !s.now().Before(g.ExpiresAt) || !s.now().Before(h.Expires) {
+		if latest != h || current.InstanceID != b.InstanceID || current.Epoch != b.LeaseEpoch || !s.now().Before(current.ExpiresAt) || !s.now().Before(g.ExpiresAt) {
 			return leaseConflict()
 		}
 		h.ProbeID, h.Verified = "", current.Epoch

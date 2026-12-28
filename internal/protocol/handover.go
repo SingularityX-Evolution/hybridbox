@@ -28,4 +28,6 @@ type PlannedRelease struct {
 	Nonce string `json:"nonce"`
 }
 
+const MaxHandoverProbes = 3
+
 const HandoverProbeActor = "handover:"

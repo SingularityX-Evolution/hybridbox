@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"net"
+	"runtime"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/component"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/upgrader"
+	"github.com/SingularityX-Evolution/hybridbox/internal/warmpool"
 )
 
 func drainFixture(t *testing.T) (*agent, *fakeRuntime, time.Time) {
@@ -47,9 +50,11 @@ func TestDrainWaitingNeverCleansUp(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			a, rt, now := drainFixture(t)
 			setup(a)
+			p := &drainingPoolRuntime{fakeRuntime: rt}
+			a.runtimes[nativeRuntime()] = p
 			for _, delta := range []time.Duration{0, 45 * time.Second} {
 				a.refreshed = now.Add(delta)
-				if a.freezeIfIdle(a.refreshed) || a.drain.frozen || rt.stops != 0 {
+				if a.freezeIfIdle(a.refreshed) || a.drain.frozen || rt.stops != 0 || p.holds != 0 {
 					t.Fatal("unsafe drain")
 				}
 			}
@@ -209,6 +214,17 @@ func TestDrainRejectsProbeReplayAndInvalidReceipt(t *testing.T) {
 	if a.authorize(t.Context(), grant) != nil || a.authorize(t.Context(), grant) == nil {
 		t.Fatal("probe is not single-use")
 	}
+	for range protocol.MaxHandoverProbes - 1 {
+		next := grant
+		next.ProbeNonce = protocol.NewID("probe")
+		if a.authorize(t.Context(), next) != nil || a.authorize(t.Context(), grant) == nil {
+			t.Fatal("fresh challenge rejected or old nonce replayed")
+		}
+	}
+	grant.ProbeNonce = protocol.NewID("probe")
+	if a.authorize(t.Context(), grant) == nil {
+		t.Fatal("exceeded challenge budget")
+	}
 	if (upgrader.AgentCycle{Receipt: protocol.ReportReceipt{Accepted: true}}).Valid() {
 		t.Fatal("accepted bare HTTP acknowledgment")
 	}
@@ -218,12 +234,12 @@ func TestDrainPinnedHostRecipeAndReleaseRace(t *testing.T) {
 	a, rt, now := drainFixture(t)
 	a.runtimes["mac-vz"] = &hostRuntime{fakeRuntime: rt}
 	a.journal.Sandboxes["vm"] = savedSandbox{Sandbox: protocol.Sandbox{ID: "vm", Runtime: "mac-vz"}}
-	a.sampleDrain(t.Context(), a.drain.status)
+	a.sampleDrain(t.Context(), a.drain.status, false)
 	if !slices.Contains(a.componentSnapshot().StorageBlockers, "virtiofs") || a.freezeIfIdle(now) || rt.stops != 0 {
 		t.Fatal("pinned runtime share missed")
 	}
 	delete(a.journal.Sandboxes, "vm")
-	a.sampleDrain(t.Context(), a.drain.status)
+	a.sampleDrain(t.Context(), a.drain.status, false)
 	a.drain.since = now.Add(-idleWindow)
 	if !a.freezeIfIdle(now) || !a.beginRelease("attempt") {
 		t.Fatal("release not latched")
@@ -321,5 +337,133 @@ func TestDrainLegacyReleaseDoesNotCallLeaseRPC(t *testing.T) {
 	released, err := a.watchCommand(t.Context(), WatchCommand{Action: "release", Attempt: "attempt"})
 	if err != nil || !released || !emitted || rt.stops != 0 {
 		t.Fatal("legacy must hand off via agent.lock", err)
+	}
+}
+
+type drainingPoolRuntime struct {
+	*fakeRuntime
+	pool  warmpool.Manager
+	holds int
+}
+
+func (r *drainingPoolRuntime) PauseWarmPool() (func() bool, func()) {
+	r.holds++
+	settled, resume := r.pool.PauseAndDrain()
+	return settled, func() { r.holds--; resume() }
+}
+
+func TestDrainWarmPoolWhileBusyAndIdle(t *testing.T) {
+	a, rt, now := drainFixture(t)
+	p := &drainingPoolRuntime{fakeRuntime: rt}
+	a.runtimes[nativeRuntime()] = p
+	a.cfg.WarmPoolConfig = "configured"
+	spec := protocol.WarmPoolBucket{Environment: "dev", VCPU: 2, MemoryMiB: 2048, DiskGiB: 4, Target: 1}
+	env := protocol.Environment{ID: "dev", Arch: runtime.GOARCH}
+	var destroyed atomic.Int32
+	var claimed atomic.Value
+	err := p.pool.Configure(t.Context(), []protocol.WarmPoolBucket{spec}, map[string]protocol.Environment{"dev": env}, warmpool.Backend{
+		Runtime: "mac-vz", Limits: protocol.DefaultNodeLimits(),
+		Capacity: func(context.Context) (protocol.NodeCapacity, error) {
+			return protocol.NodeCapacity{TotalVCPU: 16, TotalMemoryMiB: 32768, DiskFreeBytes: 100 << 30}, nil
+		},
+		Boot: func(_ context.Context, b protocol.Sandbox) (protocol.RuntimeState, error) {
+			return protocol.RuntimeState{ID: b.ID, State: "running", Ready: true, BootID: b.ID}, nil
+		},
+		Claim: func(_ context.Context, vm warmpool.VM, b protocol.Sandbox) (protocol.RuntimeState, error) {
+			claimed.Store(vm.Blank.ID)
+			return protocol.RuntimeState{ID: b.ID, State: "running", Ready: true, BootID: vm.BootID}, nil
+		},
+		Destroy: func(_ context.Context, b protocol.Sandbox) error {
+			if b.ID == claimed.Load() {
+				t.Error("destroyed claimed VM")
+			}
+			destroyed.Add(1)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.pool.Close()
+	wait := func(condition func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(4 * time.Second)
+		for !condition() {
+			if time.Now().After(deadline) {
+				t.Fatal("warm pool did not settle")
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	ready := func() bool { return p.pool.Status().Buckets[0].Ready == 1 }
+	sample := func() {
+		view := p.pool.Status()
+		a.drain.status.WarmPool = &view
+	}
+	wait(ready)
+	sample()
+	a.drain.status.Capacity.RunningVMs = 1
+	if a.freezeIfIdle(now) || p.holds != 0 || a.componentSnapshot().UpdatePhase != "waiting" {
+		t.Fatal("waiting disabled pool")
+	}
+	target := protocol.Sandbox{ID: "tenant", WorkDiskID: "work", Name: "dev", Runtime: "mac-vz", NodeID: "node", Environment: env, Resources: protocol.Resources{VCPU: 2, MemoryMiB: 2048, DiskGiB: 4}}
+	if _, ok, err := p.pool.Claim(t.Context(), target); !ok || err != nil {
+		t.Fatal("busy node lost claim", err)
+	}
+	wait(ready)
+	if destroyed.Load() != 0 {
+		t.Fatal("busy inventory discarded")
+	}
+	a.drain.status.Capacity.RunningVMs = 0
+	sample()
+	if a.freezeIfIdle(now) || p.holds != 1 || !a.drain.since.IsZero() {
+		t.Fatal("counted warm inventory as idle")
+	}
+	wait(a.drain.settled)
+	// The previous capacity read overlapped native destruction, which
+	// completed by the time the report was acknowledged.
+	a.sampleDrain(t.Context(), &protocol.NodeStatus{Phase: "busy"}, true)
+	if a.freezeIfIdle(now) || !a.drain.since.IsZero() || p.holds != 1 || a.beginReconcile() {
+		t.Fatal("capacity lock contention interrupted cleanup or counted as idle")
+	}
+	a.sampleDrain(t.Context(), &protocol.NodeStatus{Phase: "ready"}, false)
+	sample()
+	if ready() || destroyed.Load() != 1 || a.freezeIfIdle(now) {
+		t.Fatal("unclaimed blank not retired")
+	}
+	a.refreshed = now.Add(idleWindow)
+	if a.freezeIfIdle(a.refreshed.Add(-1)) || !a.freezeIfIdle(a.refreshed) || rt.stops != 0 {
+		t.Fatal("incorrect idle fence")
+	}
+	a.cancelDrain()
+	wait(ready)
+	if p.holds != 0 || a.drain.settled != nil || a.drain.resume != nil {
+		t.Fatal("pause not released")
+	}
+	// A user handshake arriving before the first idle sample must
+	// immediately restore claims, even with no idle timer yet.
+	a.requestDrain("retry", now.Add(time.Hour))
+	sample()
+	if a.freezeIfIdle(a.refreshed) || p.holds != 1 {
+		t.Fatal("missing hold")
+	}
+	finish, err := a.begin(handshake)
+	if err != nil || p.holds != 0 || a.drain.resume != nil || a.drain.settled != nil {
+		t.Fatal("activity did not resume pool", err)
+	}
+	finish()
+	wait(ready)
+}
+
+func TestDrainAllUserActivityPreventsWarmPause(t *testing.T) {
+	for _, kind := range []activity{stream, outbound, operation, handshake} {
+		a, rt, now := drainFixture(t)
+		p := &drainingPoolRuntime{fakeRuntime: rt}
+		a.runtimes[nativeRuntime()] = p
+		done, err := a.begin(kind)
+		if err != nil || a.freezeIfIdle(now) || p.holds != 0 {
+			t.Fatal("activity allowed a pause", kind)
+		}
+		done()
 	}
 }

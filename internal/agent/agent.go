@@ -283,7 +283,10 @@ func (a *agent) syncLoop(ctx context.Context, wake chan<- struct{}, failures <-c
 			a.cancelDrain()
 			if a.watch.trial {
 				var conflict *client.Error
-				if a.cfg.Supervisor.Recovery && a.watch.cycle.Binding.InstanceID == "" && errors.As(err, &conflict) && conflict.Code == "lease_conflict" {
+				acquiring := a.cfg.Supervisor.Recovery && a.watch.cycle.Binding.InstanceID == "" && errors.As(err, &conflict) && conflict.Code == "lease_conflict"
+				// Start a fresh report/commands/events cycle on transient probe
+				// failures, even after binding. The parent owns the original deadline.
+				if acquiring || errors.Is(err, errRetryHandover) {
 					select {
 					case <-ctx.Done():
 						return nil
@@ -687,6 +690,7 @@ func (a *agent) buildReportWithCursors(ctx context.Context) (protocol.Report, ma
 func (a *agent) sync(ctx context.Context) error {
 	a.mu.RLock()
 	startEpoch := a.invalidationEpoch
+	settlingPool := a.drain.resume != nil && !a.drain.settled()
 	a.mu.RUnlock()
 	if a.cfg.Limits != nil {
 		if err := a.maintainIdentity(ctx); err != nil {
@@ -733,7 +737,7 @@ func (a *agent) sync(ctx context.Context) error {
 		a.cancelDrain()
 		cycle.Binding.AttemptID = ""
 	}
-	a.sampleDrain(ctx, r.Status)
+	a.sampleDrain(ctx, r.Status, settlingPool)
 	a.mu.Lock()
 	if a.cfg.Limits != nil && a.invalidationEpoch == startEpoch {
 		a.lease.ExpiresAt = reportStarted.Add(25 * time.Second)
@@ -776,6 +780,9 @@ func (a *agent) sync(ctx context.Context) error {
 	}
 	a.desired = d
 	a.refreshed = time.Now()
+	if a.drain.resume != nil && !a.userIdleLocked() {
+		a.cancelDrainLocked()
+	}
 	if a.activeCancel != nil {
 		keep := false
 		for _, c := range d.Commands {

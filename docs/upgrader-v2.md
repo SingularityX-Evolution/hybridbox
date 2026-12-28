@@ -113,16 +113,27 @@ Neither `off` nor `notify` authorizes a background restart. Both automatic
 modes reject prereleases, major transitions and minor transitions within v0.
 
 The agent reports `waiting` while work, mount ownership, forwarding, VM
-capacity or unflushed results prevent handover. It pauses warm replenishment,
-keeps maintenance traffic running and requires 30 continuous idle seconds.
-A final locked check precedes device-authenticated lease release. The old
-child must exit cleanly before replacement. Lease-free legacy nodes rely on
-the exclusive agent lock. The control service holds normal admission for
-up to three minutes if handover is interrupted.
+capacity or unflushed results prevent handover. Warm claims and replenishment
+continue while the node is busy. Once user work clears, the agent pauses
+new claims and builds, waits for existing ones and retires unclaimed blanks.
+New work before the freeze resumes the pool. Maintenance traffic continues
+throughout the 30 continuous idle seconds required before the freeze.
+
+A final locked check precedes device-authenticated lease release. Control
+also checks sandbox and operation records in the release transaction. Each
+node has a 30-second cooldown between releases. The supervisor waits up to
+45 seconds for the serving agent to exit cleanly. If it exits without a
+release receipt, only the previous image can start. Lease-free legacy nodes
+rely on the exclusive agent lock.
 
 The candidate runs with business admission closed for the 60-second window.
 A fresh process must complete two distinct report, command and event cycles.
 For a leased node with transport, control sends a one-use signed challenge
 over the live node connection and verifies the reply on the new epoch.
+Each epoch allows up to three attempts with distinct challenges. Control
+admits one probe per node and four overall. Throttled trials retry after a
+second within the same deadline. The three-minute admission hold can expire
+without preventing recovery. If release never arrived, the recovering agent
+must first acquire a fresh lease and pass the same verification.
 Recovery quarantines the failed image and repeats verification with a fresh
 process and lease. A second failure requires local inspection.

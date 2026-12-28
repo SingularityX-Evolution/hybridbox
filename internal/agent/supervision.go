@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
@@ -29,6 +31,7 @@ type watchState struct {
 	startPool func() error
 	cycle     upgrader.AgentCycle
 	probed    bool
+	prepared  bool
 }
 
 func (a *agent) cycle(r protocol.Report, receipt protocol.ReportReceipt) upgrader.AgentCycle {
@@ -74,17 +77,25 @@ func (a *agent) watchSync(ctx context.Context, d protocol.Desired, c upgrader.Ag
 		if !idle {
 			return upgrader.ErrUnhealthy
 		}
-		if a.cfg.Limits != nil && a.transport != nil && !a.watch.probed {
-			if err := a.handoverRPC(ctx, "probe", c.Binding); err != nil {
+		if a.cfg.Limits != nil && !a.watch.prepared {
+			// If the success reply was lost, a new report can show that the
+			// control service already verified this epoch. Still require local
+			// nonce consumption AND a matching server-side readiness check.
+			if a.transport != nil && !a.watch.probed {
+				if c.Receipt.AccessLeaseEpoch != c.Binding.LeaseEpoch || !a.sawChallenge() {
+					if err := a.handoverRPC(ctx, "probe", c.Binding); err != nil {
+						return err
+					}
+				}
+				if !a.sawChallenge() {
+					return upgrader.ErrUnhealthy
+				}
+				a.watch.probed = true
+			}
+			if err := a.handoverRPC(ctx, "ready?check=1", c.Binding); err != nil {
 				return err
 			}
-			a.mu.RLock()
-			probed := a.drain.consumedProbe != ""
-			a.mu.RUnlock()
-			if !probed {
-				return upgrader.ErrUnhealthy
-			}
-			a.watch.probed = true
+			a.watch.prepared = true
 		}
 		c.Probed = a.watch.probed
 		a.watch.cycle = c
@@ -95,17 +106,67 @@ func (a *agent) watchSync(ctx context.Context, d protocol.Desired, c upgrader.Ag
 	return s.Emit(c, drained, false)
 }
 
+func (a *agent) sawChallenge() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return len(a.drain.consumedProbes) > 0
+}
+
+var errRetryHandover = errors.New("temporary handover failure")
+
+func retryableHandover(err error) bool {
+	var api *client.Error
+	if errors.As(err, &api) {
+		return api.Status == 429 || api.Status == 408 || api.Status >= 500
+	}
+	var transport net.Error
+	return errors.As(err, &transport) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
+}
+
 func (a *agent) handoverRPC(ctx context.Context, path string, b protocol.Handover) error {
-	sub, cancel := context.WithTimeout(ctx, 16*time.Second)
+	timeout := 4 * time.Second
+	if path == "probe" {
+		timeout = 16 * time.Second
+	}
+	sub, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var confirmed protocol.Handover
 	if err := a.control.Do(sub, "POST", "/v1/nodes/self/lease/"+path, b, &confirmed, ""); err != nil {
+		if retryableHandover(err) {
+			return errors.Join(errRetryHandover, err)
+		}
 		return err
 	}
 	if confirmed != b {
 		return upgrader.ErrUnhealthy
 	}
 	return nil
+}
+
+// Keep the local barrier closed on a lost post-commit reply. The readiness
+// check already succeeded within the trial window. Retrying this idempotent
+// admission change cannot extend or restart the watchdog's health budget.
+func (a *agent) openAdmission(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, upgrader.Window)
+	defer cancel()
+	binding := a.watch.cycle.Binding
+	for {
+		err := a.handoverRPC(ctx, "ready", binding)
+		if !errors.Is(err, errRetryHandover) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+		if err := a.sync(ctx); err != nil {
+			return err
+		}
+		if a.watch.cycle.Binding != binding {
+			return upgrader.ErrUnhealthy
+		}
+	}
 }
 
 func (a *agent) watchCommand(ctx context.Context, cmd WatchCommand) (bool, error) {
@@ -118,7 +179,7 @@ func (a *agent) watchCommand(ctx context.Context, cmd WatchCommand) (bool, error
 				return false, upgrader.ErrUnhealthy
 			}
 			if a.cfg.Limits != nil {
-				if err := a.handoverRPC(ctx, "ready", a.watch.cycle.Binding); err != nil {
+				if err := a.openAdmission(ctx); err != nil {
 					return false, err
 				}
 			}
@@ -135,7 +196,7 @@ func (a *agent) watchCommand(ctx context.Context, cmd WatchCommand) (bool, error
 		a.cancelDrain()
 	case "release":
 		c := a.watch.cycle
-		a.sampleDrain(ctx, a.nodeStatus(ctx))
+		a.sampleDrain(ctx, a.nodeStatus(ctx), false)
 		if cmd.Attempt == "" || cmd.Attempt != c.Binding.AttemptID || !c.Valid() || !a.beginRelease(cmd.Attempt) {
 			a.cancelDrain()
 			return false, a.cfg.Supervisor.Emit(c, false, false)
@@ -153,7 +214,7 @@ func (a *agent) watchCommand(ctx context.Context, cmd WatchCommand) (bool, error
 					break
 				}
 				var api *client.Error
-				if errors.As(err, &api) && (api.Code == "node_busy" || api.Status == 404 || api.Status == 403) {
+				if errors.As(err, &api) && (api.Code == "node_busy" || api.Code == "handover_throttled" || api.Status == 404 || api.Status == 403) {
 					a.mu.Lock()
 					a.drain.releasing = false
 					a.cancelDrainLocked()
@@ -161,7 +222,9 @@ func (a *agent) watchCommand(ctx context.Context, cmd WatchCommand) (bool, error
 					return false, a.cfg.Supervisor.Emit(c, false, false)
 				}
 				if i == 1 {
-					return false, upgrader.ErrUnhealthy
+					// Never emit a release receipt on an ambiguous result. Normal
+					// shutdown lets the supervisor recover only the previous image.
+					return true, nil
 				}
 			}
 		}

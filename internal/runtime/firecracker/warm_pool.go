@@ -426,4 +426,4 @@ func (h *Helper) cleanupPublishedBlank(r fcRecord) (bool, error) {
 	return false, nil
 }
 
-func (a *Adapter) PauseWarmPool() (func() bool, func()) { return a.pool.Pause() }
+func (a *Adapter) PauseWarmPool() (func() bool, func()) { return a.pool.PauseAndDrain() }
