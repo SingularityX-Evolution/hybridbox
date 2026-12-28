@@ -8,6 +8,7 @@ import (
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/guest"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
 )
 
 func (a *agent) dialSSH(ctx context.Context, b protocol.Sandbox, g protocol.Grant, p protocol.SSHProjection) (net.Conn, error) {
@@ -41,7 +42,7 @@ func (a *agent) confirmSSH(ctx context.Context, req protocol.SSHConfirmRequest) 
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	if epoch != a.invalidationEpoch || !a.desired.SupportsRevocationEvents || !a.desired.SupportsSSHAccessV1 {
-		return protocol.SSHConfirmReply{Nonce: req.Nonce}, nil
+		return protocol.SSHConfirmReply{}, transport.ErrSSHDenied
 	}
 	if a.cfg.Limits != nil {
 		for id, p := range res.Allowed {

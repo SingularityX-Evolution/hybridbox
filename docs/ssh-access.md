@@ -62,7 +62,9 @@ A grant admits one stream. A lost first confirmation may consume that grant, so 
 
 A revocation event, an omitted session in the allow list, a rejected grant or an invalid confirmation closes the affected stream immediately. Grant expiry and any execution lease deadline remain hard limits. A successful confirmation can refresh only the confirmation window. Only a separately verified renewal can advance the signed grant expiry.
 
-After a timeout, network interruption or temporary HTTP error, the node refuses new sessions and retries established sessions after 50 ms, 100 ms and then 500 ms between attempts, with up to 25% additional jitter. A positive confirmation restores normal operation. The grace window starts when the last affirmative request **started**. Failures never move it forward. If control is unreachable through the deadline, the node closes the streams and stops confirming. After cooldown the first fresh connection supplies one probe. Concurrent opens are refused until it succeeds. No idle probes run.
+After a timeout, network interruption or temporary HTTP error, the node refuses new sessions and retries established sessions after 50 ms, 100 ms and then 500 ms between attempts, with up to 25% additional jitter. The grace window starts when the last affirmative request **started**. Failures never move it forward. If control is unreachable through the deadline, the node closes the streams and stops confirming. If the last stream ends early, the node discards the unused grace and waits at most one cooldown.
+
+After cooldown the first fresh connection supplies one probe. Concurrent opens are refused while the probe is in flight. No idle probes run. A valid control response restores normal admission even if it denies every stream in that batch. Each denied grant remains revoked. A node-level rejection during recovery restarts cooldown.
 
 The node reads these optional Go durations at startup. Values outside the supported range fail startup.
 

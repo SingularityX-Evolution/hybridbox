@@ -29,6 +29,59 @@ import (
 	"tailscale.com/tailcfg"
 )
 
+func sshConfirmControl(t *testing.T, handler http.HandlerFunc) *client.Client {
+	t.Helper()
+	control := httptest.NewTLSServer(handler)
+	t.Cleanup(control.Close)
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: control.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cc, err := client.New(client.Config{URL: control.URL, CAFile: ca})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cc.Close)
+	return cc
+}
+
+func TestSSHConfirmLocalInvalidation(t *testing.T) {
+	for _, mode := range []string{"epoch", "events", "ssh"} {
+		t.Run(mode, func(t *testing.T) {
+			a := &agent{desired: protocol.Desired{SupportsSSHAccessV1: true, SupportsRevocationEvents: true}}
+			a.control = sshConfirmControl(t, func(w http.ResponseWriter, r *http.Request) {
+				// Change the local gate after confirmSSH has captured its epoch.
+				a.mu.Lock()
+				switch mode {
+				case "epoch":
+					a.invalidationEpoch++
+				case "events":
+					a.desired.SupportsRevocationEvents = false
+				case "ssh":
+					a.desired.SupportsSSHAccessV1 = false
+				}
+				a.mu.Unlock()
+				if mode == "events" {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(protocol.SSHConfirmReply{Nonce: "nonce-one"})
+			})
+			reply, err := a.confirmSSH(t.Context(), protocol.SSHConfirmRequest{Nonce: "nonce-one"})
+			if !errors.Is(err, transport.ErrSSHDenied) || reply.Nonce != "" || reply.Allowed != nil {
+				t.Fatalf("invalidated confirmation: %+v, %v", reply, err)
+			}
+			b, e := sshconfirm.New()
+			if e != nil {
+				t.Fatal(e)
+			}
+			if delay, transient := b.Result(err, time.Now().Add(b.Window())); transient || delay != 0 {
+				t.Fatal("local denial entered grace")
+			}
+		})
+	}
+}
+
 // Measure actual teardown and the separate diagnostic RPC over an encrypted
 // loopback stream. A local HTTPS stub orders the responses using barriers.
 func TestSSHConfirmLoopback(t *testing.T) {
@@ -60,7 +113,7 @@ func TestSSHConfirmLoopback(t *testing.T) {
 				trigger := make(chan struct{})
 				release := make(chan struct{})
 				var eventSent atomic.Bool
-				control := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				cc := sshConfirmControl(t, func(w http.ResponseWriter, r *http.Request) {
 					switch r.URL.Path {
 					case "/v1/nodes/self/events":
 						if !eventSent.Swap(true) {
@@ -112,17 +165,7 @@ func TestSSHConfirmLoopback(t *testing.T) {
 						t.Errorf("unexpected path %s", r.URL.Path)
 						w.WriteHeader(404)
 					}
-				}))
-				defer control.Close()
-				ca := filepath.Join(t.TempDir(), "ca.pem")
-				if err = os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: control.Certificate().Raw}), 0600); err != nil {
-					t.Fatal(err)
-				}
-				cc, err := client.New(client.Config{URL: control.URL, CAFile: ca})
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer cc.Close()
+				})
 				ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 				defer cancel()
 				a := &agent{control: cc, desired: protocol.Desired{SupportsSSHAccessV1: true, SupportsRevocationEvents: true}}

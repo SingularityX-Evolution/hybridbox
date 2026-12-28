@@ -133,7 +133,7 @@ func echoSSH(t *testing.T, c net.Conn) {
 }
 
 func TestSSHConfirmImmediateDenial(t *testing.T) {
-	for _, mode := range []string{"missing", "401", "403", "404", "invalid_grant", "malformed", "event", "stop"} {
+	for _, mode := range []string{"missing", "401", "403", "404", "409", "invalid_grant", "malformed", "local", "event", "stop"} {
 		for _, grace := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/grace=%t", mode, grace), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
@@ -157,10 +157,12 @@ func TestSSHConfirmImmediateDenial(t *testing.T) {
 							return protocol.SSHConfirmReply{Nonce: q.Nonce}, nil
 						case "malformed":
 							return protocol.SSHConfirmReply{Nonce: "stale"}, nil
+						case "local":
+							return protocol.SSHConfirmReply{}, ErrSSHDenied
 						case "invalid_grant":
 							return protocol.SSHConfirmReply{}, &client.Error{Status: 503, Code: mode}
 						}
-						return protocol.SSHConfirmReply{}, &client.Error{Status: map[string]int{"401": 401, "403": 403, "404": 404}[mode]}
+						return protocol.SSHConfirmReply{}, &client.Error{Status: map[string]int{"401": 401, "403": 403, "404": 404, "409": 409}[mode]}
 					})
 					c := r.open(r.g)
 					<-started
@@ -181,6 +183,14 @@ func TestSSHConfirmImmediateDenial(t *testing.T) {
 					}
 					if mode != "stop" {
 						r.rejected(r.g, "")
+					}
+					if grace && mode != "missing" && mode != "event" && mode != "stop" {
+						r.s.mu.Lock()
+						canProbe := r.s.cfg.SSHConfirmPolicy.AllowOpen(true)
+						r.s.mu.Unlock()
+						if canProbe {
+							t.Fatal("node-level failure bypassed cooldown")
+						}
 					}
 				})
 			})
@@ -464,4 +474,165 @@ func TestSSHConfirmRenewalCannotExtendGrace(t *testing.T) {
 			t.Fatal("renewal moved grace boundary")
 		}
 	})
+}
+
+func TestSSHConfirmHealthyDenial(t *testing.T) {
+	for _, phase := range []string{"grace", "half-open"} {
+		t.Run(phase, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				failAt := 1
+				if phase == "grace" {
+					failAt = 2 // Establish the first stream before the outage.
+				}
+				r := newSSHRig(t, func(_ context.Context, q protocol.SSHConfirmRequest, n int) (protocol.SSHConfirmReply, error) {
+					switch n {
+					case failAt:
+						return protocol.SSHConfirmReply{}, &client.Error{Status: 503}
+					case failAt + 1:
+						return protocol.SSHConfirmReply{Nonce: q.Nonce}, nil
+					default:
+						return allowSSH(q)
+					}
+				})
+				g := r.g
+				if phase == "grace" {
+					r.closed(r.open(g), g, sshDenied)
+				} else {
+					r.closed(r.pipe(g, "stream-one", g.SourcePeerKey, false), g, sshUnreachable)
+					synctest.Wait()
+					time.Sleep(2 * time.Second)
+					g.ID = "grant-probe"
+					r.closed(r.pipe(g, "stream-one", g.SourcePeerKey, false), g, sshDenied)
+				}
+				synctest.Wait()
+				r.rejected(g, "")
+				// A valid reply refuses the individual grant but proves that
+				// the node can reach control, even when no session was allowed.
+				r.s.mu.Lock()
+				closed := r.s.cfg.SSHConfirmPolicy.AllowOpen(false)
+				r.s.mu.Unlock()
+				if !closed {
+					t.Fatal("session denial left the breaker open or half-open")
+				}
+				start := time.Now()
+				g.ID = "grant-next"
+				c := r.open(g)
+				defer c.Close()
+				echoSSH(t, c)
+				if time.Since(start) != 0 {
+					t.Fatal("healthy response delayed the next grant")
+				}
+			})
+		})
+	}
+}
+
+func TestSSHConfirmIdleDuringBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newSSHRig(t, func(_ context.Context, q protocol.SSHConfirmRequest, n int) (protocol.SSHConfirmReply, error) {
+			if n == 2 {
+				return protocol.SSHConfirmReply{}, context.DeadlineExceeded
+			}
+			return allowSSH(q)
+		})
+		c := r.open(r.g)
+		// Twenty milliseconds into the first backoff, before any jittered retry.
+		time.Sleep(270 * time.Millisecond)
+		r.s.Revoke(r.g.ID)
+		r.closed(c, r.g, sshDenied)
+		synctest.Wait()
+		next := r.g
+		next.ID = "grant-next"
+		time.Sleep(2*time.Second - time.Nanosecond)
+		r.rejected(next, sshUnreachable)
+		if r.calls.Load() != 2 {
+			t.Fatal("unexpected retry or early probe")
+		}
+		time.Sleep(time.Nanosecond)
+		probe := r.open(next)
+		defer probe.Close()
+		echoSSH(t, probe)
+	})
+}
+
+func TestSSHConfirmRevokedBeforeRegistration(t *testing.T) {
+	for _, phase := range []string{"active", "guard"} {
+		t.Run(phase, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := newSSHRig(t, func(_ context.Context, q protocol.SSHConfirmRequest, _ int) (protocol.SSHConfirmReply, error) {
+					return allowSSH(q)
+				})
+				var c net.Conn
+				if phase == "active" {
+					// Revoke after validate has read the map, before publication.
+					r.s.cfg.Authorize = func(context.Context, protocol.Grant) error {
+						r.s.Revoke(r.g.ID)
+						return nil
+					}
+					c = r.pipe(r.g, "stream-one", r.g.SourcePeerKey, false)
+				} else {
+					// Enter serveSSH after revocation and before stream cancellation.
+					r.s.Revoke(r.g.ID)
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					server, client := net.Pipe()
+					c = client
+					go func() {
+						defer server.Close()
+						r.s.serveSSH(ctx, server, protocol.Sandbox{}, r.g, &portForwardStream{id: "stream-one", peer: r.g.SourcePeerKey, cancel: cancel})
+					}()
+				}
+				defer c.Close()
+				var res response
+				if err := readFrame(c, &res); err != nil || res.OK || !res.Denied || res.Error != "authorization denied" || r.calls.Load() != 0 {
+					t.Fatalf("revocation before registration: %+v, %v, calls=%d", res, err, r.calls.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestSSHConfirmDialValidation(t *testing.T) {
+	for _, phase := range []string{"before", "after", "canceled"} {
+		t.Run(phase, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := newSSHRig(t, func(_ context.Context, q protocol.SSHConfirmRequest, n int) (protocol.SSHConfirmReply, error) {
+					if n > 1 {
+						return protocol.SSHConfirmReply{}, context.DeadlineExceeded
+					}
+					return allowSSH(q)
+				})
+				var checks atomic.Int32
+				var dialed atomic.Bool
+				dial := r.s.cfg.DialSSH
+				r.s.cfg.DialSSH = func(ctx context.Context, b protocol.Sandbox, g protocol.Grant, p protocol.SSHProjection) (net.Conn, error) {
+					dialed.Store(true)
+					return dial(ctx, b, g, p)
+				}
+				r.s.cfg.Authorize = func(ctx context.Context, g protocol.Grant) error {
+					// The initial request and the first confirmation validate first.
+					if checks.Add(1) <= 2 {
+						return nil
+					}
+					if phase == "canceled" {
+						<-ctx.Done()
+						return ctx.Err()
+					}
+					if phase == "before" || dialed.Load() {
+						return ErrSSHDenied
+					}
+					return nil
+				}
+				want := sshDenied
+				if phase == "canceled" {
+					want = sshUnreachable
+				}
+				c := r.pipe(r.g, "stream-one", r.g.SourcePeerKey, false)
+				r.closed(c, r.g, want)
+				if dialed.Load() != (phase == "after") {
+					t.Fatalf("unexpected guest dial: %v", dialed.Load())
+				}
+			})
+		})
+	}
 }

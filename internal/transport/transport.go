@@ -430,7 +430,11 @@ func (s *Server) handleWithPeer(parent context.Context, c net.Conn, peer string)
 	}
 	s.mu.Lock()
 	if s.closed || s.revoked[g.ID] || s.revoked[g.LinkID] {
+		denied := !s.closed && g.Action == protocol.ActionSSHTunnel
 		s.mu.Unlock()
+		if denied && ctx.Err() == nil {
+			_ = writeFrame(c, response{Error: "authorization denied", Denied: true})
+		}
 		return
 	}
 	if s.active == nil {

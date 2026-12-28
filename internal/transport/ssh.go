@@ -78,6 +78,7 @@ type SSHConfirmPolicy interface {
 	Window() time.Duration
 	Timeout() time.Duration
 	AllowOpen(idle bool) bool
+	OnIdle()
 	Result(err error, until time.Time) (retry time.Duration, transient bool)
 }
 
@@ -193,6 +194,20 @@ func (c guardedConn) CloseWrite() error {
 	return nil
 }
 
+// Preserve an existing cancellation reason if confirmation failed while a
+// local policy check was in progress. Never run the callbacks under Server.mu.
+func (s *Server) validateSSHAdmission(guard *sshGuard, g protocol.Grant, peer string) bool {
+	if _, _, err := s.validate(guard.ctx, g, peer); err == nil {
+		return true
+	}
+	s.mu.Lock()
+	if !s.closed && guard.ctx.Err() == nil {
+		guard.stop(sshDenied)
+	}
+	s.mu.Unlock()
+	return false
+}
+
 func (s *Server) serveSSH(ctx context.Context, c net.Conn, b protocol.Sandbox, g protocol.Grant, pf *portForwardStream) {
 	guard := &sshGuard{ctx: ctx, cancel: pf.cancel, client: c, ready: make(chan struct{}), grantEnd: g.ExpiresAt, check: protocol.SSHCheck{GrantID: g.ID, StreamID: pf.id, SessionID: protocol.NewID("session"), Open: true}}
 	// No application data is accepted during this initial bounded wait.
@@ -209,8 +224,13 @@ func (s *Server) serveSSH(ctx context.Context, c net.Conn, b protocol.Sandbox, g
 	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
 	defer stop()
 	s.mu.Lock()
-	if s.closed || s.revoked[g.ID] || ctx.Err() != nil {
+	if s.closed || ctx.Err() != nil {
 		s.mu.Unlock()
+		return
+	}
+	if s.revoked[g.ID] || s.revoked[g.LinkID] {
+		s.mu.Unlock()
+		_ = writeFrame(c, response{Error: "authorization denied", Denied: true})
 		return
 	}
 	if p := s.cfg.SSHConfirmPolicy; p != nil && !p.AllowOpen(len(s.sshStreams) == 0 && !s.confirming) {
@@ -242,7 +262,7 @@ func (s *Server) serveSSH(ctx context.Context, c net.Conn, b protocol.Sandbox, g
 		return
 	case <-guard.ready:
 	}
-	if _, _, err := s.validate(ctx, g, pf.peer); err != nil {
+	if !s.validateSSHAdmission(guard, g, pf.peer) {
 		return
 	}
 	up, err := s.cfg.DialSSH(ctx, b, g, guard.projection)
@@ -252,7 +272,7 @@ func (s *Server) serveSSH(ctx context.Context, c net.Conn, b protocol.Sandbox, g
 	defer up.Close()
 	stopUp := context.AfterFunc(ctx, func() { _ = up.Close() })
 	defer stopUp()
-	if _, _, err = s.validate(ctx, g, pf.peer); err != nil {
+	if !s.validateSSHAdmission(guard, g, pf.peer) {
 		return
 	}
 	guard.mu.Lock()
@@ -290,7 +310,6 @@ type sshPending struct {
 // Apply all explicit denials before performing any local lookups. Callers hold
 // Server.mu. The registry permits only one stream per grant.
 func (s *Server) finishSSHBatch(pending map[string]sshPending, reply protocol.SSHConfirmReply, err error, until time.Time) time.Duration {
-	result := err
 	if err == nil {
 		for id, item := range pending {
 			g := item.grant
@@ -303,14 +322,12 @@ func (s *Server) finishSSHBatch(pending map[string]sshPending, reply protocol.SS
 				delete(pending, id)
 			}
 		}
-		if len(pending) == 0 {
-			result = ErrSSHDenied
-		}
 	}
 	var retry time.Duration
 	var transient bool
 	if policy := s.cfg.SSHConfirmPolicy; policy != nil {
-		retry, transient = policy.Result(result, until)
+		// A valid response proves connectivity even if it allows no sessions.
+		retry, transient = policy.Result(err, until)
 	}
 	if err != nil {
 		// Include opens queued while the request was in flight. Only an
@@ -357,6 +374,9 @@ func (s *Server) confirmSSHLoop() {
 			pending[check.SessionID] = sshPending{h, s.active[c]}
 		}
 		if len(pending) == 0 || s.closed {
+			if policy := s.cfg.SSHConfirmPolicy; len(pending) == 0 && policy != nil {
+				policy.OnIdle()
+			}
 			s.confirming = false
 			s.sshCancel = nil
 			s.mu.Unlock()

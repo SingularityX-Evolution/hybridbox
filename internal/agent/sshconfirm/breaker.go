@@ -58,6 +58,17 @@ func (b *Breaker) AllowOpen(idle bool) bool {
 	return b.failures == 0 || idle && !time.Now().Before(b.probeAfter)
 }
 
+// OnIdle drops unused grace when the last stream leaves without extending
+// a cooldown already in progress.
+func (b *Breaker) OnIdle() {
+	if b.failures == 0 {
+		return
+	}
+	if limit := time.Now().Add(b.cooldown); limit.Before(b.probeAfter) {
+		b.probeAfter = limit
+	}
+}
+
 // Result receives the earliest confirmation watchdog deadline in the batch.
 // A zero deadline means that no established session can be protected.
 func (b *Breaker) Result(err error, until time.Time) (time.Duration, bool) {
@@ -74,15 +85,17 @@ func (b *Breaker) Result(err error, until time.Time) (time.Duration, bool) {
 		return 0, false
 	}
 	b.failures++
-	remaining := time.Until(until)
-	if remaining <= 0 {
-		// Also covers an initial open without any established sessions.
-		b.probeAfter = time.Now().Add(b.cooldown)
-		return 0, true
+	if until.IsZero() {
+		// An initial open without established sessions has no grace.
+		until = time.Now()
 	}
 	// Pre-arm the cooldown even if the last watchdog fires during backoff
 	// and cancels the entire loop before another result can arrive.
 	b.probeAfter = until.Add(b.cooldown)
+	remaining := time.Until(until)
+	if remaining <= 0 {
+		return 0, true
+	}
 	base := 500 * time.Millisecond
 	switch b.failures {
 	case 1:

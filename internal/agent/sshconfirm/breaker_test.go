@@ -58,13 +58,26 @@ func TestSSHConfirmPolicy(t *testing.T) {
 			time.Sleep(d)
 		}
 		time.Sleep(time.Until(end))
+		time.Sleep(time.Millisecond) // A delayed wakeup must not restart cooldown.
 		if d, transient := b.Result(io.EOF, end); d != 0 || !transient || b.AllowOpen(true) {
 			t.Fatal("expected open")
 		}
-		time.Sleep(3 * time.Second)
+		b.OnIdle()
+		if !b.probeAfter.Equal(end.Add(b.cooldown)) {
+			t.Fatalf("idle moved exhausted grace deadline to %v", b.probeAfter)
+		}
+		time.Sleep(time.Until(end.Add(b.cooldown)))
 		if !b.AllowOpen(true) || b.AllowOpen(false) {
 			t.Fatal("expected one half-open probe")
 		}
+		if d, transient := b.Result(&client.Error{Status: 403}, time.Time{}); d != 0 || transient || b.AllowOpen(true) {
+			t.Fatal("node denial must re-open without retry")
+		}
+		b.OnIdle()
+		if !b.probeAfter.Equal(time.Now().Add(b.cooldown)) {
+			t.Fatal("node denial did not re-arm cooldown")
+		}
+		time.Sleep(b.cooldown)
 		b.Result(nil, time.Time{})
 		if !b.AllowOpen(false) || b.failures != 0 {
 			t.Fatal("success did not reset breaker")
