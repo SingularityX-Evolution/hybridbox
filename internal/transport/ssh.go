@@ -71,6 +71,16 @@ func NewSSHSession(c *Client, signed protocol.SignedGrant) (*PortForwardSession,
 	return sess, nil
 }
 
+// SSHConfirmPolicy is owned by one server. Result classifies the batch and
+// returns the retry delay (zero means stop) and whether failure was transient.
+// All mutable policy calls are serialized under Server.mu and must not block.
+type SSHConfirmPolicy interface {
+	Window() time.Duration
+	Timeout() time.Duration
+	AllowOpen(idle bool) bool
+	Result(err error, until time.Time) (retry time.Duration, transient bool)
+}
+
 // The transport server owns the admission gate independently of the upstream
 // SSH handshake. Slow control RPCs cannot postpone either watchdog or Close.
 type sshGuard struct {
@@ -79,10 +89,23 @@ type sshGuard struct {
 	cancel                        context.CancelFunc
 	client, upstream              net.Conn
 	grantEnd, permitEnd, deadline time.Time
+	windowEnd                     time.Time
+	window                        time.Duration
+	failure                       string
+	established                   bool // protected by Server.mu
 	check                         protocol.SSHCheck
 	ready                         chan struct{}
 	projection                    protocol.SSHProjection
 	timer                         *time.Timer
+}
+
+func (g *sshGuard) stop(reason string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.failure == "" || reason == sshDenied {
+		g.failure = reason
+	}
+	g.cancel()
 }
 
 func (g *sshGuard) refreshLocked() error {
@@ -129,7 +152,8 @@ func (g *sshGuard) accept(start time.Time, p protocol.SSHPermit) {
 		g.cancel()
 		return
 	}
-	g.permitEnd = start.Add(protocol.SSHConfirmTTL)
+	g.windowEnd = start.Add(g.window)
+	g.permitEnd = g.windowEnd
 	if !p.LeaseExpiry.IsZero() {
 		g.permitEnd = minTime(g.permitEnd, p.LeaseExpiry)
 	}
@@ -142,6 +166,7 @@ func (g *sshGuard) accept(start time.Time, p protocol.SSHPermit) {
 		g.check.Open = false
 		close(g.ready)
 	} else if p.Projection.Slot != g.projection.Slot || p.Projection.Digest != g.projection.Digest {
+		g.failure = sshDenied
 		g.cancel()
 	}
 }
@@ -171,7 +196,12 @@ func (c guardedConn) CloseWrite() error {
 func (s *Server) serveSSH(ctx context.Context, c net.Conn, b protocol.Sandbox, g protocol.Grant, pf *portForwardStream) {
 	guard := &sshGuard{ctx: ctx, cancel: pf.cancel, client: c, ready: make(chan struct{}), grantEnd: g.ExpiresAt, check: protocol.SSHCheck{GrantID: g.ID, StreamID: pf.id, SessionID: protocol.NewID("session"), Open: true}}
 	// No application data is accepted during this initial bounded wait.
-	guard.permitEnd = time.Now().Add(protocol.SSHConfirmTTL)
+	guard.window = protocol.SSHConfirmTTL
+	if p := s.cfg.SSHConfirmPolicy; p != nil {
+		guard.window = p.Window()
+	}
+	guard.windowEnd = time.Now().Add(guard.window)
+	guard.permitEnd = guard.windowEnd
 	if guard.refreshLocked() != nil {
 		return
 	}
@@ -179,7 +209,16 @@ func (s *Server) serveSSH(ctx context.Context, c net.Conn, b protocol.Sandbox, g
 	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
 	defer stop()
 	s.mu.Lock()
-	if s.closed || s.revoked[g.ID] || ctx.Err() != nil || len(s.sshStreams) >= protocol.MaxSSHStreams {
+	if s.closed || s.revoked[g.ID] || ctx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
+	if p := s.cfg.SSHConfirmPolicy; p != nil && !p.AllowOpen(len(s.sshStreams) == 0 && !s.confirming) {
+		s.mu.Unlock()
+		_ = writeFrame(c, response{SSHStatus: sshUnreachable})
+		return
+	}
+	if len(s.sshStreams) >= protocol.MaxSSHStreams {
 		s.mu.Unlock()
 		return
 	}
@@ -227,6 +266,15 @@ func (s *Server) serveSSH(ctx context.Context, c net.Conn, b protocol.Sandbox, g
 	if err != nil {
 		return
 	}
+	// A transient error may have arrived while the guest handshake ran.
+	s.mu.Lock()
+	if p := s.cfg.SSHConfirmPolicy; p != nil && !p.AllowOpen(false) {
+		s.mu.Unlock()
+		guard.stop(sshUnreachable)
+		return
+	}
+	guard.established = true
+	s.mu.Unlock()
 	downstream := guardedConn{c, guard}
 	if writeFrame(downstream, response{OK: true, StreamRenewal: true}) != nil {
 		return
@@ -234,52 +282,144 @@ func (s *Server) serveSSH(ctx context.Context, c net.Conn, b protocol.Sandbox, g
 	bridge(ctx, downstream, guardedConn{up, guard})
 }
 
+type sshPending struct {
+	guard *sshGuard
+	grant protocol.Grant
+}
+
+// Apply all explicit denials before performing any local lookups. Callers hold
+// Server.mu. The registry permits only one stream per grant.
+func (s *Server) finishSSHBatch(pending map[string]sshPending, reply protocol.SSHConfirmReply, err error, until time.Time) time.Duration {
+	result := err
+	if err == nil {
+		for id, item := range pending {
+			g := item.grant
+			p, ok := reply.Allowed[id]
+			if !ok || p.Projection.SandboxID != g.TargetSandboxID || p.Projection.BootID != g.TargetBootID ||
+				p.Projection.Revision != g.SSHKeyRevision || (g.TargetLeaseEpoch != 0 && p.LeaseExpiry.IsZero()) ||
+				(!p.LeaseExpiry.IsZero() && !time.Now().Before(p.LeaseExpiry)) {
+				s.revoked[g.ID] = true
+				item.guard.stop(sshDenied)
+				delete(pending, id)
+			}
+		}
+		if len(pending) == 0 {
+			result = ErrSSHDenied
+		}
+	}
+	var retry time.Duration
+	var transient bool
+	if policy := s.cfg.SSHConfirmPolicy; policy != nil {
+		retry, transient = policy.Result(result, until)
+	}
+	if err != nil {
+		// Include opens queued while the request was in flight. Only an
+		// already admitted stream can remain live after a transient error.
+		for c, h := range s.sshStreams {
+			if transient {
+				if !h.established || retry == 0 {
+					h.stop(sshUnreachable)
+				}
+			} else {
+				s.revoked[s.active[c].ID] = true
+				h.stop(sshDenied)
+			}
+		}
+	}
+	return retry
+}
+
+// A single goroutine per non-empty node registry batches all confirmations.
+// Re-snapshot on every retry. Never replay a revoked stream or an ambiguous
+// first Open (the control plane consumes it exactly once).
 func (s *Server) confirmSSHLoop() {
-	ticker := time.NewTicker(250 * time.Millisecond)
-	defer ticker.Stop()
 	for {
 		req := protocol.SSHConfirmRequest{Nonce: protocol.NewID("nonce")}
-		type entry struct {
-			guard *sshGuard
-			grant protocol.Grant
-		}
-		pending := map[string]entry{}
+		pending := map[string]sshPending{}
+		var until time.Time
 		s.mu.Lock()
 		for c, h := range s.sshStreams {
 			if h.ctx.Err() != nil {
 				continue
 			}
 			h.mu.Lock()
+			if !time.Now().Before(h.deadline) {
+				h.cancel()
+				h.mu.Unlock()
+				continue
+			}
 			check := h.check
+			if h.established && (until.IsZero() || h.windowEnd.Before(until)) {
+				until = h.windowEnd
+			}
 			h.mu.Unlock()
 			req.Sessions = append(req.Sessions, check)
-			pending[check.SessionID] = entry{h, s.active[c]}
+			pending[check.SessionID] = sshPending{h, s.active[c]}
 		}
 		if len(pending) == 0 || s.closed {
 			s.confirming = false
+			s.sshCancel = nil
 			s.mu.Unlock()
 			return
 		}
+		ctx, cancel := context.WithCancel(context.Background())
+		s.sshCancel = cancel
 		s.mu.Unlock()
+
 		start := time.Now()
-		ctx, cancel := context.WithDeadline(context.Background(), start.Add(500*time.Millisecond))
-		reply, err := s.cfg.ConfirmSSH(ctx, req)
-		cancel()
-		if err == nil && reply.Nonce == req.Nonce {
-			for id, item := range pending {
-				h, g := item.guard, item.grant
-				p, ok := reply.Allowed[id]
-				if !ok || p.Projection.SandboxID != g.TargetSandboxID || p.Projection.BootID != g.TargetBootID || p.Projection.Revision != g.SSHKeyRevision || (g.TargetLeaseEpoch != 0 && p.LeaseExpiry.IsZero()) {
-					h.cancel()
-					continue
-				}
-				if _, _, e := s.validate(h.ctx, g, g.SourcePeerKey); e != nil {
-					h.cancel()
-					continue
-				}
-				h.accept(start, p)
+		timeout := protocol.SSHConfirmTTL
+		if policy := s.cfg.SSHConfirmPolicy; policy != nil {
+			timeout = policy.Timeout()
+		}
+		deadline := start.Add(timeout)
+		if !until.IsZero() {
+			deadline = minTime(deadline, until)
+		}
+		call, finish := context.WithDeadline(ctx, deadline)
+		reply, err := s.cfg.ConfirmSSH(call, req)
+		if err == nil && reply.Nonce != req.Nonce {
+			err = ErrSSHDenied
+		}
+		finish()
+
+		s.mu.Lock()
+		if ctx.Err() != nil {
+			s.mu.Unlock()
+			cancel()
+			continue
+		}
+		// Renewal can have advanced the signed expiry while this RPC ran.
+		for id, item := range pending {
+			if latest, ok := s.active[item.guard.client]; ok {
+				item.grant = latest
+				pending[id] = item
 			}
 		}
-		<-ticker.C
+		retry := s.finishSSHBatch(pending, reply, err, until)
+		s.mu.Unlock()
+		for id, item := range pending {
+			h, g := item.guard, item.grant
+			if h.ctx.Err() != nil {
+				continue
+			}
+			if _, _, e := s.validate(h.ctx, g, g.SourcePeerKey); e != nil {
+				h.stop(sshDenied)
+				continue
+			}
+			if err == nil {
+				h.accept(start, reply.Allowed[id])
+			}
+		}
+		delay := time.Until(start.Add(250 * time.Millisecond))
+		if err != nil {
+			delay = retry
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+		cancel()
 	}
 }

@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/agent/sshconfirm"
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/guest"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
@@ -182,7 +183,11 @@ func Run(parent context.Context, c Config) (returnErr error) {
 	defer storageCancel()
 	a.runContext = storageContext
 	if c.DERPRegion != nil || c.DERPMapURL != "" {
-		a.transport, err = transport.NewServer(ctx, transport.Config{NodeID: c.Client.NodeID, KeyPath: filepath.Join(c.StateDir, "tailcat-key.json"), Region: c.DERPRegion, DERPMapURL: c.DERPMapURL, GrantPublicKey: a.public, Lookup: a.lookup, Authorize: a.authorize, Exec: a.exec, Terminal: a.terminal, Dial: a.dial, DialSSH: a.dialSSH, ConfirmSSH: a.confirmSSH})
+		breaker, err := sshconfirm.New()
+		if err != nil {
+			return err
+		}
+		a.transport, err = transport.NewServer(ctx, transport.Config{SSHConfirmPolicy: breaker, NodeID: c.Client.NodeID, KeyPath: filepath.Join(c.StateDir, "tailcat-key.json"), Region: c.DERPRegion, DERPMapURL: c.DERPMapURL, GrantPublicKey: a.public, Lookup: a.lookup, Authorize: a.authorize, Exec: a.exec, Terminal: a.terminal, Dial: a.dial, DialSSH: a.dialSSH, ConfirmSSH: a.confirmSSH})
 		if err != nil {
 			return err
 		}

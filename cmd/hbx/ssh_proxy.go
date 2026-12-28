@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"path/filepath"
 	"time"
@@ -48,7 +49,23 @@ func sshProxyGrant(conn protocol.Connection, b protocol.SSHBinding, peer string)
 	return g, nil
 }
 
-func (a *app) sshProxy(parent context.Context, args []string) error {
+// run prints this error only on stderr. Never write a diagnostic to the
+// binary ProxyCommand stream or infer revocation from a bare connection reset.
+func sshProxyDiagnostic(err error) error {
+	var api *client.Error
+	switch {
+	case errors.Is(err, transport.ErrSSHControlUnreachable):
+		return &cliError{75, fmt.Errorf("control_unreachable: %w. Check node connectivity to the control plane and reconnect", transport.ErrSSHControlUnreachable)}
+	case errors.Is(err, transport.ErrSSHDenied), errors.Is(err, transport.ErrPortForwardAuthorizationDenied),
+		errors.As(err, &api) && (api.Status == 401 || api.Status == 403 || api.Code == "access_revoked" || api.Code == "invalid_grant"):
+		return &cliError{3, fmt.Errorf("denied: %w. Check your login, sandbox permissions and enrolled public key", transport.ErrSSHDenied)}
+	default:
+		return err
+	}
+}
+
+func (a *app) sshProxy(parent context.Context, args []string) (result error) {
+	defer func() { result = sshProxyDiagnostic(result) }()
 	if a.json {
 		return errors.New("ssh-proxy requires binary stdio, --json is not supported")
 	}
@@ -146,6 +163,6 @@ func (a *app) sshProxy(parent context.Context, args []string) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	case err := <-done:
-		return err
+		return session.SSHDisconnect(ctx, tc, stream, err)
 	}
 }

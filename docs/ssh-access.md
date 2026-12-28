@@ -58,4 +58,22 @@ Control stores `ssh-keysets-v1`, `ssh-host-pin-v1` and single-use `ssh-use` rows
 
 The node projects one slot per subject under `/run/hbx-ssh/<slot>/<revision>`. This leaves port 22 and the management authorized_keys file unchanged. A root helper validates identity and the high-water mark before launching one `sshd -i` on a connected loopback socket pair. It closes the ephemeral listener before launching sshd. The proxy checks the pinned binding and resolved peer, requests a dedicated signed `ssh-tunnel` grant, and renews the same stream out of band. Direct traffic generates no relay usage records. DERP reporting uses existing edge byte counters and the original grant issuance time across renewals.
 
-A grant admits one stream. A lost first confirmation may consume that grant, so reconnect with a new one. Active nodes confirm up to 64 streams in one batch approximately every 250 ms. No SSH bytes flow before approval. The deadline is the earliest of grant expiry, execution lease expiry where applicable and 750 ms from the affirmative request's start. Event push normally tears down revoked sessions in under a second. Lost connectivity also stops forwarding on permit expiry. This intentionally favors revocation over availability on slow networks. Guest projection cleanup is reconciled when the guest is reachable. A stopped or deleted guest loses its volatile projection. Portable database dumps retire SSH sessions and preserve keysets and pins.
+A grant admits one stream. A lost first confirmation may consume that grant, so reconnect with a new one. No SSH bytes flow before approval. One node loop confirms up to 64 streams per batch, normally every 250 ms. Each batch uses a fresh nonce.
+
+A revocation event, an omitted session in the allow list, a rejected grant or an invalid confirmation closes the affected stream immediately. Grant expiry and any execution lease deadline remain hard limits. A successful confirmation can refresh only the confirmation window. Only a separately verified renewal can advance the signed grant expiry.
+
+After a timeout, network interruption or temporary HTTP error, the node refuses new sessions and retries established sessions after 50 ms, 100 ms and then 500 ms between attempts, with up to 25% additional jitter. A positive confirmation restores normal operation. The grace window starts when the last affirmative request **started**. Failures never move it forward. If control is unreachable through the deadline, the node closes the streams and stops confirming. After cooldown the first fresh connection supplies one probe. Concurrent opens are refused until it succeeds. No idle probes run.
+
+The node reads these optional Go durations at startup. Values outside the supported range fail startup.
+
+| Environment variable | Default | Range |
+| --- | --- | --- |
+| `HBX_SSH_CONFIRM_TIMEOUT` | 750ms | 100ms–900ms |
+| `HBX_SSH_CONFIRM_GRACE` | 4s | 1s–10s |
+| `HBX_SSH_CONFIRM_COOLDOWN` | 2s | 1s–10s |
+
+During a full partition the node cannot act on a revocation it has not received. A longer grace period increases this exposure, bounded by both expiry limits. An explicit denial always bypasses grace.
+
+ProxyCommand reports `denied` on stderr for authorization failures and `control_unreachable` for failed confirmation connectivity. On disconnect it can query the node once over the authenticated transport, without adding bytes to SSH. This read-only lookup is limited to the same peer, signed grant and stream, with a 750 ms timeout. The node retains at most 256 recent failure records and serves them for 10 seconds. If the node is unreachable, the grant expired, or an older node lacks this diagnostic, the proxy preserves the original result.
+
+Guest projection cleanup is reconciled when the guest is reachable. A stopped or deleted guest loses its volatile projection. Portable database dumps retire SSH sessions and preserve keysets and pins.
