@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"path/filepath"
 	"syscall"
@@ -85,12 +86,20 @@ type recoveryControl struct {
 	mode        string
 	posts, gets int
 	first       Registration
+	start       time.Time
 	cancel      context.CancelFunc
 	t           *testing.T
 }
 
 func (c *recoveryControl) Do(ctx context.Context, method, path string, in, out any, _ string) error {
 	status := NodeStatus{NodeID: "creator", Role: protocol.NodeRoleEgressOnly, Status: protocol.EgressTunnelStatus{State: "connected", Mode: protocol.EgressModeCreator, ProxyKind: "direct"}}
+	if path == "/v1/nodes/self/lease" {
+		*out.(*protocol.NodeLease) = protocol.NodeLease{InstanceID: in.(protocol.NodeLeaseRequest).InstanceID, Epoch: 1, ExpiresAt: time.Now().Add(time.Minute)}
+		return nil
+	}
+	if c.d.Managed {
+		status.Status.Mode, status.Status.ProxyKind = protocol.EgressModeRelay, "managed"
+	}
 	if method == "GET" {
 		c.gets++
 		if c.d.IdleFor(0) || c.d.DrainStats().PendingHandshakes != 0 || c.d.DrainStats().ActiveStreams != 0 {
@@ -126,6 +135,12 @@ func (c *recoveryControl) Do(ctx context.Context, method, path string, in, out a
 	switch c.posts {
 	case 1:
 		c.first = req
+		deadline, _ := ctx.Deadline()
+		c.start = deadline.Add(-checkTimeout)
+		switch c.mode {
+		case "slow_loss", "slow_late":
+			time.Sleep(310 * time.Millisecond)
+		}
 		if c.mode == "boot" {
 			return syscall.ECONNRESET
 		}
@@ -135,6 +150,30 @@ func (c *recoveryControl) Do(ctx context.Context, method, path string, in, out a
 			c.t.Error("changed live identity")
 		}
 		switch c.mode {
+		case "slow_loss", "slow_late":
+			c.checkStreamExpiry(ctx)
+			if c.mode == "slow_loss" {
+				return fmt.Errorf("heartbeat: %w", context.Canceled)
+			}
+			time.Sleep(15 * time.Millisecond)
+			return nil
+		case "parent":
+			c.cancel()
+			return ctx.Err()
+		case "canceled":
+			return context.Canceled
+		case "draining":
+			c.d.StartDrain()
+			fallthrough
+		case "managed":
+			<-ctx.Done()
+			return ctx.Err()
+		case "expired_deny", "expired_cert":
+			<-ctx.Done()
+			if c.mode == "expired_cert" {
+				return errors.Join(context.Canceled, x509.UnknownAuthorityError{})
+			}
+			return errors.Join(context.Canceled, &client.Error{Status: 403, Code: "denied"})
 		case "late":
 			<-ctx.Done()
 			time.Sleep(15 * time.Millisecond)
@@ -167,6 +206,37 @@ func (c *recoveryControl) Do(ctx context.Context, method, path string, in, out a
 	c.cancel()
 	return ctx.Err()
 }
+
+// Keep both ends pulsing while the control request is stalled. The old
+// generation must close the stream before the request even returns.
+func (c *recoveryControl) checkStreamExpiry(ctx context.Context) {
+	t := c.t
+	t.Helper()
+	until := c.start.Add(NodeTimeout)
+	if deadline, _ := ctx.Deadline(); !deadline.Equal(until) {
+		t.Error("heartbeat deadline did not respect the previous lease")
+	}
+	gen := ctx.Value(generationKey{}).(*serviceGeneration)
+	wire, peer := net.Pipe()
+	local, guest := net.Pipe()
+	defer guest.Close()
+	defer peer.Close()
+	release, err := c.d.drain.attach(gen.ctx, wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	go bridgeStream(gen.ctx, wire, local)
+	go io.Copy(peer, peer) // echo every pulse
+	guest.SetReadDeadline(c.start.Add(900 * time.Millisecond))
+	if _, err := guest.Read(make([]byte, 1)); err != io.EOF || time.Now().Before(until) ||
+		gen.current() || !errors.Is(context.Cause(gen.ctx), context.DeadlineExceeded) {
+		t.Fatalf("stream not fenced at lease expiry: %v", err)
+	}
+	t.Logf("stream closed %v after first request", time.Since(c.start))
+	<-ctx.Done()
+}
+
 func TestRecoveryBoundaries(t *testing.T) {
 	t.Setenv("IN_TS_TEST", "true")
 	t.Cleanup(netcheck.HookStartCaptivePortalDetection.SetForTest(func(context.Context, *netcheck.Client, *tailcfg.DERPMap, tailcfg.DERPRegionID, func(bool)) (<-chan struct{}, func()) {
@@ -185,12 +255,18 @@ func TestRecoveryBoundaries(t *testing.T) {
 		{"boot", 1, 1, 0, false}, {"deny", 2, 1, 1, false}, {"cert", 2, 1, 1, false}, {"bad", 2, 1, 1, false},
 		{"cancel", 2, 2, 1, true}, {"role", 2, 2, 1, false}, {"revoked", 2, 2, 1, false}, {"key", 2, 2, 1, false}, {"missing", 2, 2, 1, false},
 		{"uncertain", 3, 3, 1, false}, {"epoch", 3, 3, 1, false}, {"late", 3, 3, 2, true}, {"reset", 3, 3, 2, true},
+		{"slow_loss", 3, 3, 2, true}, {"slow_late", 3, 3, 2, true},
+		{"expired_deny", 2, 1, 1, false}, {"expired_cert", 2, 1, 1, false},
+		{"parent", 2, 1, 1, true}, {"canceled", 2, 1, 1, false}, {"managed", 2, 1, 1, false}, {"draining", 2, 1, 1, false},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			ready, accepted := 0, 0
 			d := Daemon{NodeID: "creator", Region: relay.Region, KeyPath: filepath.Join(t.TempDir(), "key")}
+			if tc.mode == "managed" {
+				d.Managed, d.Endpoints = true, []string{"local"}
+			}
 			c := &recoveryControl{d: &d, mode: tc.mode, cancel: cancel, t: t}
 			d.Control = c
 			d.Accepted = func(string) { accepted++ }

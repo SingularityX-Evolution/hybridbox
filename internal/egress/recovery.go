@@ -25,7 +25,7 @@ type generationKey struct{}
 type streamKey struct{}
 type serviceGeneration struct {
 	ctx    context.Context
-	cancel context.CancelFunc
+	cancel context.CancelCauseFunc
 	gate   *drainGate
 	epoch  int64
 	until  time.Time
@@ -42,7 +42,7 @@ func (d *Daemon) setOffline() {
 func (d *Daemon) newGeneration(parent context.Context) *serviceGeneration {
 	g := &d.drain
 	gen := &serviceGeneration{gate: g}
-	gen.ctx, gen.cancel = context.WithCancel(context.WithValue(parent, generationKey{}, gen))
+	gen.ctx, gen.cancel = context.WithCancelCause(context.WithValue(parent, generationKey{}, gen))
 	g.mu.Lock()
 	g.generation = gen
 	g.offline = true
@@ -65,6 +65,11 @@ func (gen *serviceGeneration) current() bool {
 	defer g.mu.Unlock()
 	return g.generation == gen && gen.ctx.Err() == nil
 }
+func (gen *serviceGeneration) deadline() time.Time {
+	gen.gate.mu.Lock()
+	defer gen.gate.mu.Unlock()
+	return gen.until
+}
 func (gen *serviceGeneration) accept(start time.Time, epoch int64, first bool) bool {
 	g := gen.gate
 	g.mu.Lock()
@@ -80,7 +85,7 @@ func (gen *serviceGeneration) accept(start time.Time, epoch int64, first bool) b
 	// Do not rely on the ticker, a callback, or a network operation returning.
 	gen.expiry = time.AfterFunc(time.Until(gen.until), func() {
 		diag.Mark(gen.ctx, "lease_timeout")
-		gen.stop()
+		gen.stopWithCause(context.DeadlineExceeded)
 	})
 	if first {
 		g.offline = false
@@ -89,6 +94,9 @@ func (gen *serviceGeneration) accept(start time.Time, epoch int64, first bool) b
 	return true
 }
 func (gen *serviceGeneration) stop() {
+	gen.stopWithCause(nil)
+}
+func (gen *serviceGeneration) stopWithCause(cause error) {
 	g := gen.gate
 	g.mu.Lock()
 	if g.generation != gen {
@@ -102,7 +110,7 @@ func (gen *serviceGeneration) stop() {
 	g.offline = true
 	g.changed()
 	g.mu.Unlock()
-	gen.cancel()
+	gen.cancel(cause)
 	diag.Mark(gen.ctx, "offline")
 }
 

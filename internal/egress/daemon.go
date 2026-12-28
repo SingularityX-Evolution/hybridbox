@@ -513,16 +513,28 @@ func (d *Daemon) runOnce(parent context.Context, pub ed25519.PublicKey, previous
 	tick := time.NewTicker(HeartbeatInterval)
 	defer tick.Stop()
 	first := true
+	failureResult := func(transient bool) error {
+		if transient && parent.Err() == nil && !first && !d.Managed && !d.DrainStats().Draining {
+			return errRecover
+		}
+		return errUnavailable
+	}
 	for {
 		start := time.Now()
 		limit := start.Add(checkTimeout)
+		// A slow previous heartbeat leaves less than a full RPC budget.
+		if !first {
+			if until := gen.deadline(); !until.IsZero() && until.Before(limit) {
+				limit = until
+			}
+		}
 		if d.Managed && lease.ExpiresAt.Before(limit) {
 			limit = lease.ExpiresAt
 		}
 		beat, stop := context.WithDeadline(diag.Begin(ctx), limit)
 		deadline, _ := beat.Deadline()
 		// An uncooperative Do must not keep a listener or stream alive.
-		fence := context.AfterFunc(beat, gen.stop)
+		fence := context.AfterFunc(beat, func() { gen.stopWithCause(context.Cause(beat)) })
 		stage := "heartbeat"
 		if first {
 			stage = "first_register"
@@ -533,12 +545,10 @@ func (d *Daemon) runOnce(parent context.Context, pub ed25519.PublicKey, previous
 			stop()
 			return errUnavailable
 		}
-		if beat.Err() != nil {
-			fence()
-			stop()
-			return errUnavailable
+		err = beat.Err()
+		if err == nil {
+			err = d.Control.Do(beat, "POST", "/v1/egress/nodes"+d.proof, req, &out, "")
 		}
-		err = d.Control.Do(beat, "POST", "/v1/egress/nodes"+d.proof, req, &out, "")
 		// Capture all three before cancel: a late nil is never an acceptance.
 		stopped := fence()
 		childErr := beat.Err()
@@ -559,6 +569,13 @@ func (d *Daemon) runOnce(parent context.Context, pub ed25519.PublicKey, previous
 			case !timely:
 				err = context.DeadlineExceeded
 			}
+		} else if parent.Err() == nil && errors.Is(err, context.Canceled) &&
+			(!current || errors.Is(context.Cause(beat), context.DeadlineExceeded)) {
+			// The watchdog can win the race with the HTTP deadline. Preserve
+			// any explicit API denial or certificate error in the same chain.
+			if reason, _ := failureClass(err); reason == "canceled" {
+				err = context.DeadlineExceeded
+			}
 		}
 		diag.Record(beat, stage, start, err, 0)
 		stop()
@@ -569,13 +586,12 @@ func (d *Daemon) runOnce(parent context.Context, pub ed25519.PublicKey, previous
 			gen.stop()
 			reason, transient := failureClass(err)
 			diag.Mark(ctx, reason)
-			if !first && !d.Managed && transient && !d.DrainStats().Draining {
-				return errRecover
-			}
-			return errUnavailable
+			return failureResult(transient)
 		}
 		if !gen.accept(start, out.epoch, first) {
-			return errUnavailable
+			gen.stopWithCause(context.DeadlineExceeded)
+			diag.Mark(ctx, "lease_timeout")
+			return failureResult(true)
 		}
 		previous.peer, previous.epoch = req.PeerKey, out.epoch
 		diag.Record(ctx, "last_success", start, nil, 0)
@@ -595,10 +611,13 @@ func (d *Daemon) runOnce(parent context.Context, pub ed25519.PublicKey, previous
 		first = false
 		select {
 		case <-ctx.Done():
-			return errUnavailable
+			return failureResult(errors.Is(context.Cause(ctx), context.DeadlineExceeded))
 		case <-failed:
 			if parent.Err() != nil {
 				return nil
+			}
+			if errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
+				return failureResult(true)
 			}
 			return errors.New("creator transport stopped")
 		case <-tick.C:

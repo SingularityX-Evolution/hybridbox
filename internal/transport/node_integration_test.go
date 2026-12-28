@@ -176,6 +176,47 @@ func TestNodeTransportLifecycle(t *testing.T) {
 	back.Close()
 	reverse.Close()
 
+	// One leased handle multiplexes many flows. A concurrent cached dial
+	// timing out must leave the existing flow and its WireGuard keys intact.
+	leasedSrc := start(config("leased", home))
+	leased := leasedSrc.ClientForLease(b.Address(), 1)
+	defer leased.Close()
+	live := connect(leased, leasedSrc, b)
+	handshake := func() time.Time {
+		t.Helper()
+		p := leasedSrc.tail.Status().Peer[b.tail.self.Key()]
+		if p == nil || p.LastHandshake.IsZero() {
+			t.Fatal("missing leased peer handshake")
+		}
+		return p.LastHandshake
+	}
+	before := handshake()
+	attempts = 0
+	err = leased.shared.up(ctx, leased.tail, func(first context.Context, p *nodePeer) error {
+		attempts++
+		if attempts == 1 {
+			leasedSrc.tail.update.Lock()
+			single := p.epoch == 1 && len(p.handles) == 1
+			leasedSrc.tail.update.Unlock()
+			if !single {
+				t.Fatal("expected a sole leased handle")
+			}
+			checkEcho(t, live)
+			<-first.Done()
+			return first.Err()
+		}
+		return nil
+	})
+	if err != nil || attempts != 2 {
+		t.Fatalf("leased retry count %d: %v", attempts, err)
+	}
+	checkEcho(t, live)
+	if !handshake().Equal(before) {
+		t.Fatal("cached dial timeout reset the live WireGuard session")
+	}
+	live.Close()
+	leased.Close()
+
 	// The target restarts twice with its original keys. Neither the address
 	// nor a lease epoch signals that its peer table has been lost.
 	legacy := start(config("legacy", away))

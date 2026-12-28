@@ -290,11 +290,10 @@ func (d *nodeDialer) rearm(p *nodePeer, old chan struct{}) (chan struct{}, error
 	}
 	n.mu.Lock()
 	p.ready = make(chan struct{})
-	// A failed preflight on a sibling is not evidence that the target
-	// restarted. Keep its live WireGuard session and repeat only the Meow
-	// handshake. A verified newer lease still replaces the entire peer in
-	// addPeer. A sole legacy handle can recover a same-key restart below.
-	if len(p.handles) > 1 {
+	// Even one leased handle can carry multiple live streams. Repeat only
+	// Meow until addPeer sees a newer lease. Only a sole legacy handle
+	// needs to recover a same-key restart without an epoch change.
+	if p.epoch > 0 || len(p.handles) > 1 {
 		n.mu.Unlock()
 		return p.ready, nil
 	}
