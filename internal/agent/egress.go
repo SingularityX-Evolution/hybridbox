@@ -316,6 +316,7 @@ func (a *agent) startEgressProxy(ctx, lifetime context.Context, b protocol.Sandb
 		return err
 	}
 	if creatorEgress(b) {
+		ln = &trackedListener{Listener: ln, agent: a}
 		if a.transport == nil || a.control == nil {
 			ln.Close()
 			return errors.New("creator transport unavailable")
@@ -328,7 +329,7 @@ func (a *agent) startEgressProxy(ctx, lifetime context.Context, b protocol.Sandb
 			_ = egress.ForwardCreator(lifetime, ln, dialer.open)
 		}()
 	} else {
-		config := egress.Config{Listener: ln, Policy: b.NetworkPolicy}
+		config := egress.Config{Listener: ln, Policy: b.NetworkPolicy, Admit: func() (func(), error) { return a.begin(outbound) }}
 		if p := a.cfg.EgressPolicy; p != nil {
 			if b.NetworkPolicy != nil && b.NetworkPolicy.EgressMode == protocol.EgressModeHost {
 				config.Policy = nil

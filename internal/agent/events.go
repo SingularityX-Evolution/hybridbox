@@ -108,6 +108,7 @@ func (a *agent) watchRevocationEvents(ctx context.Context, syncNow chan<- struct
 		err := a.control.Do(reqCtx, "GET", a.eventsPath(seq, sshSeq, timeoutMS), nil, &ev, "")
 		cancel()
 		if err != nil {
+			a.cancelDrain()
 			if ctx.Err() != nil {
 				return
 			}

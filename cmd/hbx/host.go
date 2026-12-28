@@ -7,6 +7,7 @@ import (
 	"fmt"
 )
 
+const supportsAgent = true
 const adjustHelp = `
 hbx metering adjust --metric KIND --delta INT64 [--idempotency-key KEY] [--subject SUB] [--sandbox ID] [--node ID] [--reason TEXT]`
 

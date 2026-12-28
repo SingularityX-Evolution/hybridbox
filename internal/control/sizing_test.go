@@ -24,7 +24,7 @@ func testSizing(t *testing.T, f *fixture, node protocol.Node, device *http.Clien
 			Topology: topology, ResourceSizing: true, ResourceLimits: &limits}},
 	}
 	status, raw := f.request(device, "", "POST", "/v1/nodes/self/reports", "", report)
-	decode[map[string]bool](t, status, raw, 200)
+	decode[protocol.ReportReceipt](t, status, raw, 200)
 	return report
 }
 
@@ -82,7 +82,7 @@ func TestResizeKeepsOriginalUntilVerifiedResultAndRecoversAcrossRestart(t *testi
 	created := f.create(n, "resize-me", f.alice, "create-resize-test")
 	runtime := protocol.RuntimeState{ID: created.SandboxID, State: "running", Ready: true, BootID: "original-boot"}
 	status, raw := f.request(device, "", "POST", "/v1/nodes/self/reports", "", resultFor(created, runtime))
-	decode[map[string]bool](t, status, raw, 200)
+	decode[protocol.ReportReceipt](t, status, raw, 200)
 	path := "/v1/sandboxes/" + created.SandboxID + "/actions"
 	resize := protocol.ActionRequest{Action: "resize", ExpectedRevision: 1, Resize: &protocol.VMSizing{VCPU: 1, MemoryMiB: 1536}}
 	status, raw = f.request(f.client, f.alice, "POST", path, "while-running", resize)
@@ -91,7 +91,7 @@ func TestResizeKeepsOriginalUntilVerifiedResultAndRecoversAcrossRestart(t *testi
 	stop := decode[protocol.Operation](t, status, raw, 202)
 	runtime.State, runtime.Ready, runtime.BootID = "stopped", false, ""
 	status, raw = f.request(device, "", "POST", "/v1/nodes/self/reports", "", resultFor(stop, runtime))
-	decode[map[string]bool](t, status, raw, 200)
+	decode[protocol.ReportReceipt](t, status, raw, 200)
 	original, err := get[protocol.Sandbox](f.s.store.db, "sandbox", created.SandboxID)
 	if err != nil {
 		t.Fatal(err)
@@ -126,7 +126,7 @@ func TestResizeKeepsOriginalUntilVerifiedResultAndRecoversAcrossRestart(t *testi
 	done := resultFor(queued, runtime)
 	done.Results[0].Resized = *resize.Resize
 	status, raw = f.request(device, "", "POST", "/v1/nodes/self/reports", "", done)
-	decode[map[string]bool](t, status, raw, 200)
+	decode[protocol.ReportReceipt](t, status, raw, 200)
 	after, err := get[protocol.Sandbox](f.s.store.db, "sandbox", original.ID)
 	if err != nil || after.Resources != resize.Resize.Apply(original.Resources) || after.WorkDiskID != original.WorkDiskID ||
 		after.BootID != original.BootID || after.Generation != original.Generation || after.Owner != original.Owner {
@@ -143,13 +143,13 @@ func TestResizeRechecksMemberBeforeDispatchAndCanRecoverAfterRevocation(t *testi
 			created := f.create(n, "member-sandbox", f.bob, "member-box")
 			runtime := protocol.RuntimeState{ID: created.SandboxID, State: "running", Ready: true, BootID: "initial"}
 			status, raw := f.request(device, "", "POST", "/v1/nodes/self/reports", "", resultFor(created, runtime))
-			decode[map[string]bool](t, status, raw, 200)
+			decode[protocol.ReportReceipt](t, status, raw, 200)
 			path := "/v1/sandboxes/" + created.SandboxID + "/actions"
 			status, raw = f.request(f.client, f.bob, "POST", path, "member-stop", protocol.ActionRequest{Action: "stop", ExpectedRevision: 1})
 			stopped := decode[protocol.Operation](t, status, raw, 202)
 			runtime.State, runtime.Ready, runtime.BootID = "stopped", false, ""
 			status, raw = f.request(device, "", "POST", "/v1/nodes/self/reports", "", resultFor(stopped, runtime))
-			decode[map[string]bool](t, status, raw, 200)
+			decode[protocol.ReportReceipt](t, status, raw, 200)
 			request := protocol.ActionRequest{Action: "resize", ExpectedRevision: stopped.ExpectedRevision,
 				Resize: &protocol.VMSizing{VCPU: 1, MemoryMiB: 1536}}
 			status, raw = f.request(f.client, f.bob, "POST", path, "member-resize", request)
@@ -179,7 +179,7 @@ func TestResizeRechecksMemberBeforeDispatchAndCanRecoverAfterRevocation(t *testi
 			failed.Results[0].State = "failed"
 			failed.Results[0].Error = "resize authorization changed before commit"
 			status, raw = f.request(device, "", "POST", "/v1/nodes/self/reports", "", failed)
-			decode[map[string]bool](t, status, raw, 200)
+			decode[protocol.ReportReceipt](t, status, raw, 200)
 			after, err := get[protocol.Sandbox](f.s.store.db, "sandbox", created.SandboxID)
 			if err != nil || !after.AccessRevoked || !after.Resources.Sizing().IsDefault() {
 				t.Fatalf("rejected resize changed resources or access: %v, %+v", err, after)

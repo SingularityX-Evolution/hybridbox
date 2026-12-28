@@ -73,7 +73,7 @@ func (a authority) bundle(t *testing.T, m Manifest) Bundle {
 	env := signed(t, m, a.user[0])
 	h := m.Header
 	h.Type = "security-v2"
-	sec := Advisory{h, sum(env.Signed), []string{}}
+	sec := Advisory{Header: h, TargetsDigest: sum(env.Signed), Revoked: []string{}}
 	return Bundle{[]Envelope{}, env, signed(t, sec, a.security[:2]...)}
 }
 

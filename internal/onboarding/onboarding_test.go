@@ -484,7 +484,7 @@ func TestLinuxReleasesMatchHostAndService(t *testing.T) {
 				t.Fatal(err)
 			}
 			unit := string(data)
-			if !strings.Contains(unit, "--host-helper") || !strings.Contains(unit, "linux-"+arch) || !strings.Contains(unit, "ExecStart=:") || !strings.Contains(unit, "%%i $HOME") || strings.Contains(unit, "lima") || strings.Contains(unit, "launch") {
+			if strings.Count(unit, "\nKillMode=process\n") != 1 || !strings.Contains(unit, "--host-helper") || !strings.Contains(unit, "linux-"+arch) || !strings.Contains(unit, "ExecStart=:") || !strings.Contains(unit, "%%i $HOME") || strings.Contains(unit, "lima") || strings.Contains(unit, "launch") {
 				t.Fatal(unit)
 			}
 			for _, path := range []string{state + "\\", state + "\\dir", state + " ", state + "\t", " " + state} {

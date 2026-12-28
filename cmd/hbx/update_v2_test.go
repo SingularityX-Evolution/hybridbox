@@ -30,10 +30,15 @@ func TestOfflineSelfTestAndNoUpdateNotice(t *testing.T) {
 	if err := run(t.Context(), []string{"self-test", "--quiet"}, nil, &out, &errout); err != nil || out.Len() != 0 {
 		t.Fatal("quiet output")
 	}
-	for _, pair := range [][]string{{"--role", "agent"}, {"--state-format", "3"}, {"--arch", "unknown"}, {"--os", "unknown"}, {"--expect-version", "v1.2.4"}, {"--revision", "bad"}} {
+	for _, pair := range [][]string{{"--role", "host_helper"}, {"--protocol-min", "2"}, {"--protocol-max", "0"}, {"--state-format", "3"}, {"--arch", "unknown"}, {"--os", "unknown"}, {"--expect-version", "v1.2.4"}, {"--revision", "bad"}} {
 		if run(t.Context(), append([]string{"self-test"}, pair...), nil, io.Discard, io.Discard) == nil {
 			t.Fatal("accepted", pair)
 		}
+	}
+	out.Reset()
+	err := run(t.Context(), []string{"self-test", "--role", "agent", "--protocol-min", "1", "--protocol-max", "1", "--json"}, nil, &out, io.Discard)
+	if (err == nil) != supportsAgent || supportsAgent && !json.Valid(out.Bytes()) {
+		t.Fatal("offline agent self-test", err)
 	}
 	files, err := os.ReadDir(dir)
 	if err != nil || len(files) != 0 {

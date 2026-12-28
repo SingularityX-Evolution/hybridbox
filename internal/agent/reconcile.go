@@ -15,6 +15,10 @@ import (
 )
 
 func (a *agent) reconcile(parent context.Context) error {
+	if !a.beginReconcile() {
+		return nil
+	}
+	defer a.endReconcile()
 	d, fresh := a.snapshot()
 	if !fresh {
 		_ = a.cleanupStorage(parent, "ControlPolicyStale")

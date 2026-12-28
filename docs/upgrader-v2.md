@@ -1,14 +1,14 @@
 # User-scoped signed updates
 
-Keep a stable copy of `hbx` **outside** both managed directories. Use it
+Keep a stable copy of `hbx` **outside** all managed directories. Use it
 to run all commands below. This path is opt-in. Existing unmanaged
 `hbx update --check` and manual GitHub checksum updates are unchanged.
 A managed executable rejects legacy installation, including `--force`.
 
 ## Provision once, offline
 
-Use a trusted installer to provision separate `~/.hbx/upgrader/cli` and
-`~/.hbx/upgrader/daemon` directories as needed. Each contains an existing
+Use a trusted installer to provision separate `~/.hbx/upgrader/cli`,
+`~/.hbx/upgrader/daemon` and `~/.hbx/upgrader/agent` directories as needed. Each contains an existing
 signed `hbx` (`hbx.exe` on Windows) and `enroll.json`. Use real directories
 without symlink components, owner-only modes (0700 directory and image,
 0600 data), and local storage. Windows requires private user ACLs on a
@@ -85,3 +85,44 @@ and has no daemon heartbeat requirement. The Windows two-rename sequence
 can briefly leave the target absent. Always use the stable launcher to
 recover. Privileged installation, signing infrastructure, rollout scheduling
 and OS service registration are outside this user-level protocol.
+
+## Compute agent handover
+
+Use a full macOS or Linux build. Enroll the `agent` target with scope
+`user` and channel `stable`. Start the stable supervisor with the same
+node configuration, helper, limits, environment and relay arguments that
+the existing agent uses. Make the initial migration during a maintenance
+window. Normal shutdown still runs storage cleanup.
+
+```sh
+hbx update --agent --enroll-sha256 "$OFFLINE_FINGERPRINT"
+hbx agent --supervise --config "$NODE_CONFIG" "$@"
+```
+
+The equivalent launcher is
+`hbx update --agent --watchdog --config "$NODE_CONFIG" -- "$@"`.
+Run `hbx update --agent` separately to verify and stage the release.
+Use `hbx update --agent --rollback` during an uncommitted trial to request
+the single recovery. There is no forced agent cutover or root helper update.
+
+Personal nodes default to `notify`. A project node explicitly delegated
+with `--delegate-updates` or `HBX_DELEGATE_UPDATES=1` defaults to
+`security-only`. This mode requires `"security_fix": true` inside the
+security-signed advisory. Use `--update-mode` to set a local preference.
+Neither `off` nor `notify` authorizes a background restart. Both automatic
+modes reject prereleases, major transitions and minor transitions within v0.
+
+The agent reports `waiting` while work, mount ownership, forwarding, VM
+capacity or unflushed results prevent handover. It pauses warm replenishment,
+keeps maintenance traffic running and requires 30 continuous idle seconds.
+A final locked check precedes device-authenticated lease release. The old
+child must exit cleanly before replacement. Lease-free legacy nodes rely on
+the exclusive agent lock. The control service holds normal admission for
+up to three minutes if handover is interrupted.
+
+The candidate runs with business admission closed for the 60-second window.
+A fresh process must complete two distinct report, command and event cycles.
+For a leased node with transport, control sends a one-use signed challenge
+over the live node connection and verifies the reply on the new epoch.
+Recovery quarantines the failed image and repeats verification with a fresh
+process and lease. A second failure requires local inspection.

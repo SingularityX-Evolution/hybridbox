@@ -33,6 +33,7 @@ type updateFixture struct {
 	root                  upgrader.Root
 	roots, user, security []ed25519.PrivateKey
 	issued                time.Time
+	revision              string
 }
 
 func checkUpdate(t *testing.T, err error) {
@@ -82,9 +83,12 @@ func (f *updateFixture) bundle(seq uint64, image []byte, revoked ...string) upgr
 	asset := upgrader.Asset{Name: target.Role + "-" + target.OS + "-" + target.Arch, Format: "raw", Digest: updateDigest(image), Size: int64(len(image))}
 	h := upgrader.Header{Type: "targets-v2", Target: target, Seq: seq, RootVersion: f.root.Version, Issued: f.issued, Expires: f.root.Expires}
 	m := upgrader.Manifest{Header: h, Version: fmt.Sprintf("v1.0.%d", seq), Revision: strings.Repeat("a", 40), StateFormat: upgrader.Format, Assets: []upgrader.Asset{asset}}
+	if f.revision != "" {
+		m.Revision = f.revision
+	}
 	targets := f.sign(m, f.user)
 	h.Type = "security-v2"
-	advisory := upgrader.Advisory{Header: h, TargetsDigest: updateDigest(targets.Signed), Revoked: append([]string{}, revoked...)}
+	advisory := upgrader.Advisory{Header: h, SecurityFix: f.target.Role == "agent", TargetsDigest: updateDigest(targets.Signed), Revoked: append([]string{}, revoked...)}
 	return upgrader.Bundle{Roots: []upgrader.Envelope{}, Targets: targets, Security: f.sign(advisory, f.security)}
 }
 func (f *updateFixture) cache(b []byte) {
@@ -98,11 +102,14 @@ func (f *updateFixture) load() upgrader.State {
 }
 func pendingUpdate(t *testing.T, daemon bool, old, candidate []byte) *updateFixture {
 	t.Helper()
+	return pendingRoleUpdate(t, updateOptions{daemon: daemon}.target(), old, candidate)
+}
+func pendingRoleUpdate(t *testing.T, target upgrader.Target, old, candidate []byte) *updateFixture {
+	t.Helper()
 	home, e := filepath.EvalSymlinks(t.TempDir())
 	checkUpdate(t, e)
 	t.Setenv("HOME", home)
 	t.Setenv("HBX_CONFIG", "")
-	target := updateOptions{daemon: daemon}.target()
 	dir := filepath.Join(home, ".hbx", "upgrader", target.Role)
 	checkUpdate(t, os.MkdirAll(dir, 0700))
 	s, e := upgrader.Open(dir)

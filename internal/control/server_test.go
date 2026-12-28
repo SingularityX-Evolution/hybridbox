@@ -194,7 +194,7 @@ func (f *fixture) enroll(token string) (protocol.Node, *http.Client, protocol.En
 func (f *fixture) readyNode() (protocol.Node, *http.Client) {
 	n, c, _ := f.enroll(f.enrollment(60))
 	status, b := f.request(c, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Capabilities: []protocol.Capability{{Runtime: "mac-vz", Arch: "arm64", Available: true, NetworkIsolation: true}}})
-	decode[map[string]bool](f.t, status, b, 200)
+	decode[protocol.ReportReceipt](f.t, status, b, 200)
 	return n, c
 }
 func spec(node, name string) protocol.Sandbox {
@@ -276,7 +276,7 @@ func TestIdempotencyOwnershipAndRestartRecovery(t *testing.T) {
 		t.Fatal("lost operation after restart")
 	}
 	status, b = f.request(c, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Results: []protocol.OperationResult{{OperationID: op.ID, State: "succeeded", Runtime: protocol.RuntimeState{ID: op.SandboxID, State: "running", Ready: true, BootID: "boot-one"}}}})
-	decode[map[string]bool](t, status, b, 200)
+	decode[protocol.ReportReceipt](t, status, b, 200)
 	// Cross-owner reads are hidden to an operator, even for known IDs.
 	own := f.create(n, "alice-vm", f.alice, "alice-key")
 	status, _ = f.request(f.client, f.bob, "GET", "/v1/operations/"+own.ID, "", nil)
@@ -299,13 +299,13 @@ func TestStaleObservationsAndGeneration(t *testing.T) {
 	n, c := f.readyNode()
 	op := f.create(n, "vm", f.bob, "create-key")
 	status, b := f.request(c, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Results: []protocol.OperationResult{{OperationID: op.ID, State: "succeeded", Runtime: protocol.RuntimeState{ID: op.SandboxID, State: "running", Ready: true, BootID: "boot-1"}}}})
-	decode[map[string]bool](t, status, b, 200)
+	decode[protocol.ReportReceipt](t, status, b, 200)
 	status, b = f.request(f.client, f.bob, "POST", "/v1/sandboxes/"+op.SandboxID+"/actions", "stop-key", protocol.ActionRequest{Action: "stop", ExpectedRevision: 1})
 	stop := decode[protocol.Operation](t, status, b, 202)
 	status, b = f.request(c, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Results: []protocol.OperationResult{{OperationID: stop.ID, State: "succeeded", Runtime: protocol.RuntimeState{ID: op.SandboxID, State: "stopped"}}}})
-	decode[map[string]bool](t, status, b, 200)
+	decode[protocol.ReportReceipt](t, status, b, 200)
 	status, b = f.request(c, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Observations: []protocol.Observation{{SandboxID: op.SandboxID, Generation: 1, Revision: 1, Runtime: protocol.RuntimeState{ID: op.SandboxID, State: "running", Ready: true, BootID: "boot-1"}}}})
-	decode[map[string]bool](t, status, b, 200)
+	decode[protocol.ReportReceipt](t, status, b, 200)
 	sb, e := get[protocol.Sandbox](f.s.store.db, "sandbox", op.SandboxID)
 	if e != nil {
 		t.Fatal(e)
@@ -328,7 +328,7 @@ func TestGrantRevocationAndSecretRedaction(t *testing.T) {
 	n, c := f.readyNode()
 	op := f.create(n, "vm", f.bob, "create-key")
 	status, b := f.request(c, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Results: []protocol.OperationResult{{OperationID: op.ID, State: "succeeded", Runtime: protocol.RuntimeState{ID: op.SandboxID, State: "running", Ready: true, BootID: "boot-1"}}}})
-	decode[map[string]bool](t, status, b, 200)
+	decode[protocol.ReportReceipt](t, status, b, 200)
 	// A storage-level fixture supplies a transport address. No VM or network
 	// transport behavior is claimed by this control authorization test.
 	n.Address = "secret-transport-address"
@@ -400,7 +400,7 @@ func TestCapabilityMountAndRoleFailures(t *testing.T) {
 		})
 	}
 	status, b := f.request(c, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Capabilities: []protocol.Capability{{Runtime: "mac-vz", Arch: "arm64", Available: true, NetworkIsolation: false}}})
-	decode[map[string]bool](t, status, b, 200)
+	decode[protocol.ReportReceipt](t, status, b, 200)
 	status, _ = f.request(f.client, f.bob, "POST", "/v1/sandboxes", "no-isolation", spec(n.ID, "vm"))
 	if status != 409 {
 		t.Fatal("unisolated node accepted as isolated")
@@ -426,7 +426,7 @@ func TestMemberRevocationSuspendsOwnedSandboxOnAdministratorNode(t *testing.T) {
 	op := f.create(n, "bob-running", f.bob, "create-running")
 	pending := f.create(n, "bob-pending", f.bob, "create-pending")
 	status, body := f.request(c, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Results: []protocol.OperationResult{{OperationID: op.ID, State: "succeeded", Runtime: protocol.RuntimeState{ID: op.SandboxID, State: "running", Ready: true, BootID: "boot-1"}}}})
-	decode[map[string]bool](t, status, body, 200)
+	decode[protocol.ReportReceipt](t, status, body, 200)
 	// Persisted fixtures test authorization propagation, not actual transport.
 	g := protocol.Grant{ID: "grant-administrator", Actor: "alice", TargetNodeID: n.ID, TargetSandboxID: op.SandboxID, ExpiresAt: time.Now().Add(time.Minute)}
 	l := protocol.Link{ID: "link-administrator", Owner: "alice", TargetSandboxID: op.SandboxID, SourceSandboxID: "sbx-other", Project: "poc"}
@@ -456,7 +456,7 @@ func TestMemberRevocationSuspendsOwnedSandboxOnAdministratorNode(t *testing.T) {
 		Results:      []protocol.OperationResult{{OperationID: pending.ID, State: "succeeded", Runtime: protocol.RuntimeState{ID: pending.SandboxID, State: "running", Ready: true, BootID: "boot-late"}}},
 		Observations: []protocol.Observation{{SandboxID: op.SandboxID, Revision: 1, Generation: 1, Runtime: protocol.RuntimeState{ID: op.SandboxID, State: "running", Ready: true, BootID: "boot-1"}}},
 	})
-	decode[map[string]bool](t, status, body, 200)
+	decode[protocol.ReportReceipt](t, status, body, 200)
 	sb, err := get[protocol.Sandbox](f.s.store.db, "sandbox", op.SandboxID)
 	if err != nil || !sb.AccessRevoked || sb.Readiness != "notready" || sb.Observed != "running" {
 		t.Fatal("late observation restored revoked access")
@@ -476,7 +476,7 @@ func TestMemberRevocationSuspendsOwnedSandboxOnAdministratorNode(t *testing.T) {
 	status, body = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+sb.ID+"/actions", "cleanup-stop", protocol.ActionRequest{Action: "stop", ExpectedRevision: sb.Revision})
 	stop := decode[protocol.Operation](t, status, body, 202)
 	status, body = f.request(c, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Results: []protocol.OperationResult{{OperationID: stop.ID, State: "succeeded", Runtime: protocol.RuntimeState{ID: sb.ID, State: "stopped"}}}})
-	decode[map[string]bool](t, status, body, 200)
+	decode[protocol.ReportReceipt](t, status, body, 200)
 	status, _ = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+sb.ID+"/actions", "blocked-start", protocol.ActionRequest{Action: "start", ExpectedRevision: 2})
 	if status != 403 {
 		t.Fatal("revoked sandbox could restart")
@@ -491,7 +491,7 @@ func TestFalseReadyAndStaleOperationRejected(t *testing.T) {
 		t.Fatal("unready successful create accepted")
 	}
 	status, b := f.request(c, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Results: []protocol.OperationResult{{OperationID: op.ID, State: "unknown", Runtime: protocol.RuntimeState{ID: op.SandboxID, State: "unknown"}}}})
-	decode[map[string]bool](t, status, b, 200)
+	decode[protocol.ReportReceipt](t, status, b, 200)
 	status, _ = f.request(f.client, f.bob, "POST", "/v1/sandboxes/"+op.SandboxID+"/actions", "stop-key", protocol.ActionRequest{Action: "stop", ExpectedRevision: 1})
 	if status != 409 {
 		t.Fatal("unknown create allowed overlapping action")
@@ -502,7 +502,7 @@ func TestFalseReadyAndStaleOperationRejected(t *testing.T) {
 		t.Fatal("unknown operation not offered for reconciliation")
 	}
 	status, b = f.request(c, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Results: []protocol.OperationResult{{OperationID: op.ID, State: "succeeded", Runtime: protocol.RuntimeState{ID: op.SandboxID, State: "running", Ready: true, BootID: "recovered"}}}})
-	decode[map[string]bool](t, status, b, 200)
+	decode[protocol.ReportReceipt](t, status, b, 200)
 }
 
 func TestStateLockAndConsistentBackup(t *testing.T) {
@@ -568,7 +568,7 @@ func TestUnexpectedRestartDegradesAndRevokes(t *testing.T) {
 	n, c := f.readyNode()
 	op := f.create(n, "vm", f.bob, "create-key")
 	status, body := f.request(c, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Results: []protocol.OperationResult{{OperationID: op.ID, State: "succeeded", Runtime: protocol.RuntimeState{ID: op.SandboxID, State: "running", Ready: true, BootID: "original"}}}})
-	decode[map[string]bool](t, status, body, 200)
+	decode[protocol.ReportReceipt](t, status, body, 200)
 	// Persist an active control grant without claiming transport validation.
 	g := protocol.Grant{ID: "grant-test", TargetSandboxID: op.SandboxID, ExpiresAt: time.Now().Add(time.Minute)}
 	if err := put(f.s.store.db, "grant", g.ID, g); err != nil {
@@ -576,11 +576,11 @@ func TestUnexpectedRestartDegradesAndRevokes(t *testing.T) {
 	}
 	// A temporary inspection failure must not erase the previous boot identity.
 	status, body = f.request(c, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Observations: []protocol.Observation{{SandboxID: op.SandboxID, Revision: 1, Generation: 1, Runtime: protocol.RuntimeState{ID: op.SandboxID, State: "unknown"}}}})
-	decode[map[string]bool](t, status, body, 200)
+	decode[protocol.ReportReceipt](t, status, body, 200)
 	report := protocol.Report{Observations: []protocol.Observation{{SandboxID: op.SandboxID, Revision: 1, Generation: 1, Runtime: protocol.RuntimeState{ID: op.SandboxID, State: "running", Ready: true, BootID: "unexpected"}}}}
 	for range 2 {
 		status, body = f.request(c, "", "POST", "/v1/nodes/self/reports", "", report)
-		decode[map[string]bool](t, status, body, 200)
+		decode[protocol.ReportReceipt](t, status, body, 200)
 	}
 	sb, err := get[protocol.Sandbox](f.s.store.db, "sandbox", op.SandboxID)
 	if err != nil {
@@ -601,7 +601,7 @@ func TestOfflineNodeDoesNotImplyStoppedCompute(t *testing.T) {
 	n, c := f.readyNode()
 	op := f.create(n, "vm", f.bob, "create-key")
 	status, body := f.request(c, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Results: []protocol.OperationResult{{OperationID: op.ID, State: "succeeded", Runtime: protocol.RuntimeState{ID: op.SandboxID, State: "running", Ready: true, BootID: "original"}}}})
-	decode[map[string]bool](t, status, body, 200)
+	decode[protocol.ReportReceipt](t, status, body, 200)
 	// The address is a control-store fixture; this test claims no transport run.
 	n.Address, n.PeerKey, n.LastSeen = "fixture-address", key.NewNode().Public().String(), time.Now()
 	if err := put(f.s.store.db, "node", n.ID, n); err != nil {
@@ -653,7 +653,7 @@ func TestAppliedResultTakesPrecedenceOverRacingObservation(t *testing.T) {
 	result := protocol.OperationResult{OperationID: op.ID, State: "succeeded", Runtime: protocol.RuntimeState{ID: op.SandboxID, State: "running", Ready: true, BootID: "new-boot"}}
 	old := protocol.Observation{SandboxID: op.SandboxID, Revision: 1, Generation: 1, Runtime: protocol.RuntimeState{ID: op.SandboxID, State: "running", Ready: true, BootID: "old-boot"}}
 	status, body := f.request(c, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Results: []protocol.OperationResult{result}, Observations: []protocol.Observation{old}})
-	decode[map[string]bool](t, status, body, 200)
+	decode[protocol.ReportReceipt](t, status, body, 200)
 	sb, err := get[protocol.Sandbox](f.s.store.db, "sandbox", op.SandboxID)
 	if err != nil || sb.BootID != "new-boot" || sb.Readiness != "ready" {
 		t.Fatalf("racing observation overwrote completed operation: %+v, %v", sb, err)
@@ -661,7 +661,7 @@ func TestAppliedResultTakesPrecedenceOverRacingObservation(t *testing.T) {
 	// Retried terminal results must not hide later genuine health observations.
 	old.Runtime = protocol.RuntimeState{ID: op.SandboxID, State: "stopped"}
 	status, body = f.request(c, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Results: []protocol.OperationResult{result}, Observations: []protocol.Observation{old}})
-	decode[map[string]bool](t, status, body, 200)
+	decode[protocol.ReportReceipt](t, status, body, 200)
 	sb, err = get[protocol.Sandbox](f.s.store.db, "sandbox", op.SandboxID)
 	if err != nil || sb.Observed != "stopped" {
 		t.Fatal("duplicate result suppressed fresh observed state")

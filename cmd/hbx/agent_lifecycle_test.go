@@ -1,0 +1,197 @@
+//go:build darwin && !hbx_client_only
+
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/pem"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/client"
+	"github.com/SingularityX-Evolution/hybridbox/internal/control"
+	"github.com/SingularityX-Evolution/hybridbox/internal/devidp"
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
+	"github.com/SingularityX-Evolution/hybridbox/internal/upgrader"
+)
+
+// Two real full hbx images stamped v1.0.1 and v1.0.2, built from the clean
+// revision in the adjacent revision file. Only limactl is a stub. No VM,
+// production device state, upstream relay or privileged helper is involved.
+func TestAgentProcessHandover(t *testing.T) {
+	dir := os.Getenv("HBX_TEST_AGENT_IMAGES")
+	if dir == "" {
+		t.Skip("set HBX_TEST_AGENT_IMAGES for the two-image acceptance test")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Second)
+	defer cancel()
+	mode := os.Getenv("HBX_TEST_AGENT_FAILURE")
+	home, e := filepath.EvalSymlinks(t.TempDir())
+	checkUpdate(t, e)
+	t.Setenv("HOME", home)
+	t.Setenv("IN_TS_TEST", "true")
+	t.Setenv("HBX_UPDATE_MODE", "")
+	t.Setenv("HBX_CONFIG", "")
+	read := func(name string) []byte {
+		data, e := os.ReadFile(filepath.Join(dir, name))
+		checkUpdate(t, e)
+		return data
+	}
+	old, next := read("v1"), read("v2")
+	target := updateOptions{agent: true}.target()
+	path := filepath.Join(home, ".hbx", "upgrader", "agent")
+	checkUpdate(t, os.MkdirAll(path, 0700))
+	s, e := upgrader.Open(path)
+	checkUpdate(t, e)
+	defer s.Close()
+	f := &updateFixture{t: t, dir: path, store: s, target: target, issued: time.Now().UTC().Add(-time.Minute), revision: strings.TrimSpace(string(read("revision")))}
+	f.rotate()
+	checkUpdate(t, os.WriteFile(s.Path(), old, 0700))
+	doc := updateJSON(t, upgrader.Enrollment{Root: f.root, Target: target, Origin: "https://example.invalid", Initial: updateJSON(t, f.bundle(1, old))})
+	f.write("enroll.json", doc)
+	checkUpdate(t, run(ctx, []string{"update", "--agent", "--enroll-sha256", updateDigest(doc)}, nil, io.Discard, io.Discard))
+	f.write("release.json", updateJSON(t, f.bundle(2, next)))
+	f.cache(next)
+	relay, e := transport.NewLocalRelay(ctx, "127.0.0.1:0", "127.0.0.1:0")
+	checkUpdate(t, e)
+	defer relay.Close()
+	idp := httptest.NewUnstartedServer(nil)
+	dev, e := devidp.New("http://"+idp.Listener.Addr().String(), "hybridbox-cli")
+	checkUpdate(t, e)
+	idp.Config.Handler = dev.Handler()
+	idp.Start()
+	defer idp.Close()
+	srv, e := control.New(control.Config{StateDir: filepath.Join(home, "control"), Issuer: idp.URL, ClientID: "hybridbox-cli", Project: "poc", Members: map[string]string{"alice": "owner"}})
+	checkUpdate(t, e)
+	defer srv.Close()
+	var released, probes, ready, cycles, initial atomic.Int32
+	hs := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/nodes/self/lease/release":
+			released.Add(1)
+		case "/v1/nodes/self/lease/probe":
+			n := probes.Add(1)
+			if mode == "double" || mode == "probe" && n == 1 {
+				w.WriteHeader(409)
+				return
+			}
+		case "/v1/nodes/self/lease/ready":
+			ready.Add(1)
+		case "/v1/nodes/self/reports":
+			initial.Add(1)
+			if released.Load() > 0 {
+				cycles.Add(1)
+			}
+		}
+		srv.Handler().ServeHTTP(w, r)
+	}))
+	hs.TLS, e = srv.TLSConfig()
+	checkUpdate(t, e)
+	hs.StartTLS()
+	defer hs.Close()
+	_, _, ca, _ := srv.TLSFiles()
+	config := filepath.Join(home, "client.json")
+	checkUpdate(t, run(ctx, []string{"--config", config, "login", "--url", hs.URL, "--ca", ca, "--issuer", idp.URL, "--dev", "--subject", "alice"}, nil, io.Discard, io.Discard))
+	ownerCfg, e := client.Load(config)
+	checkUpdate(t, e)
+	owner, e := client.New(ownerCfg)
+	checkUpdate(t, e)
+	defer owner.Close()
+	var session protocol.EnrollmentSession
+	checkUpdate(t, owner.Do(ctx, "POST", "/v1/enrollment-sessions", protocol.EnrollmentSessionRequest{}, &session, ""))
+	base := "/v1/enrollment-sessions/" + session.ID
+	_, priv, e := ed25519.GenerateKey(rand.Reader)
+	checkUpdate(t, e)
+	csr, e := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{}, priv)
+	checkUpdate(t, e)
+	claim := protocol.EnrollmentClaimRequest{OS: "darwin", Arch: runtime.GOARCH, Name: "fixture", Hostname: "fixture", AttemptID: protocol.NewID("attempt"), CSR: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csr}))}
+	var proof protocol.EnrollmentChallenge
+	checkUpdate(t, owner.Do(ctx, "POST", base+"/claims", claim, &proof, ""))
+	checkUpdate(t, owner.Do(ctx, "POST", base+"/approve", protocol.EnrollmentApproveRequest{AttemptID: claim.AttemptID, Fingerprint: proof.Fingerprint, Limits: protocol.DefaultNodeLimits()}, nil, ""))
+	sig := ed25519.Sign(priv, protocol.EnrollmentProof(session.ID, claim.AttemptID, proof.Challenge))
+	var ex protocol.EnrollmentExchangeResponse
+	checkUpdate(t, owner.Do(ctx, "POST", base+"/exchange", protocol.EnrollmentExchangeRequest{AttemptID: claim.AttemptID, Challenge: proof.Challenge, Signature: base64.StdEncoding.EncodeToString(sig)}, &ex, ""))
+	state := filepath.Join(home, "node")
+	checkUpdate(t, os.MkdirAll(state, 0700))
+	write := func(name string, b []byte) string {
+		path := filepath.Join(state, name)
+		checkUpdate(t, os.WriteFile(path, b, 0600))
+		return path
+	}
+	der, e := x509.MarshalPKCS8PrivateKey(priv)
+	checkUpdate(t, e)
+	en := ex.Enrollment
+	write("grant-public-key", []byte(en.GrantPublicKey))
+	node := client.Config{URL: hs.URL, CAFile: ca, Project: en.Node.Project, NodeID: en.Node.ID, CertFile: write("device.pem", []byte(en.Certificate)), KeyFile: write("key.pem", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))}
+	env := write("env", updateJSON(t, []protocol.Environment{{ID: "fixture", Arch: runtime.GOARCH, Image: "https://example.invalid/image", ImageSHA256: strings.Repeat("a", 64)}}))
+	lima := write("lima", []byte("#!/bin/sh\ncase \"$2\" in --version) echo 'limactl version 2.2.1';; list) exit 0;; *) exit 1;; esac\n"))
+	checkUpdate(t, os.Chmod(lima, 0700))
+	args := []string{"agent", "--supervise", "--config", write("node.json", updateJSON(t, node)), "--delegate-updates", "--lima", lima, "--helper", write("guest", []byte("fixture")), "--source-environments", env, "--environments", env, "--limits-file", write("limits", updateJSON(t, ex.Limits)), "--relay-json", write("region", updateJSON(t, relay.Region)), "--poll", "1s"}
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, args, nil, io.Discard, io.Discard) }()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(8 * time.Second):
+			t.Error("supervisor did not stop")
+		}
+	}()
+	want := upgrader.Committed
+	if mode == "probe" {
+		want = upgrader.RolledBack
+	} else if mode == "double" {
+		want = upgrader.ManualRecovery
+	}
+	var prev upgrader.Phase
+	for {
+		st := f.load()
+		j := st.Journal
+		if prev != j.Phase {
+			t.Log("phase", j.Phase)
+			prev = j.Phase
+		}
+		if j.Phase == upgrader.Idle && initial.Load() > 0 {
+			checkUpdate(t, run(ctx, []string{"update", "--agent"}, nil, io.Discard, io.Discard))
+		}
+		if j.Phase == want && (mode == "double" || ready.Load() > 0) {
+			if released.Load() != 1 || probes.Load() < 1 || cycles.Load() < 2 || j.Agent == nil || j.Deadline-j.Start.Uptime != upgrader.Window {
+				t.Fatal("missing lifecycle evidence")
+			}
+			if mode == "" && (st.RollbackFloor != 2 || j.Agent.LastEpoch <= j.Agent.Old.LeaseEpoch || j.RollbackUsed) {
+				t.Fatal("premature or stale commit")
+			}
+			if mode != "" && (!j.RollbackUsed || st.RollbackFloor != 1 || len(st.Frozen) != 1 || st.Frozen[0] != updateDigest(next) || st.Current.Digest != updateDigest(old)) {
+				t.Fatal("lost previous or quarantine")
+			}
+			if mode == "probe" && j.Agent.LastEpoch < j.Agent.Old.LeaseEpoch+2 {
+				t.Fatal("rollback reused epoch")
+			}
+			t.Log("releases", released.Load(), "reports", cycles.Load(), "probes", probes.Load(), "opened", ready.Load(), "epochs", j.Agent.Old.LeaseEpoch, j.Agent.LastEpoch)
+			return
+		}
+		select {
+		case err := <-done:
+			done <- err
+			if f.load().Journal.Phase != want || mode != "double" {
+				t.Fatal("supervisor exited", err)
+			}
+		case <-ctx.Done():
+			t.Fatal("handover timeout", prev)
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+}

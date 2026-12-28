@@ -39,18 +39,19 @@ type bucket struct {
 
 type pool struct {
 	Backend
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wake      chan struct{}
-	done      chan struct{}
-	mu        sync.Mutex
-	buckets   []*bucket
-	paused    int
-	interrupt context.CancelFunc
-	filling   chan struct{}
-	claims    sync.WaitGroup
-	pending   []protocol.Sandbox
-	err       error
+	ctx           context.Context
+	cancel        context.CancelFunc
+	wake          chan struct{}
+	done          chan struct{}
+	mu            sync.Mutex
+	buckets       []*bucket
+	paused        int
+	holds, active int
+	interrupt     context.CancelFunc
+	filling       chan struct{}
+	claims        sync.WaitGroup
+	pending       []protocol.Sandbox
+	err           error
 }
 
 // Manager's zero value is an unconfigured, empty pool.
@@ -155,11 +156,12 @@ func (p *pool) notify() {
 func (p *pool) beginClaim(s protocol.Sandbox) *bucket {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.ctx.Err() != nil || s.Runtime != p.Runtime {
+	if p.ctx.Err() != nil || p.holds > 0 || s.Runtime != p.Runtime {
 		return nil
 	}
 	for _, b := range p.buckets {
 		if b.env == s.Environment && resources(b.spec) == s.Resources && len(b.ready) > 0 {
+			p.active++
 			p.claims.Add(1)
 			return b
 		}
@@ -187,7 +189,7 @@ func (m *Manager) Claim(ctx context.Context, s protocol.Sandbox) (protocol.Runti
 	if b == nil {
 		return protocol.RuntimeState{}, false, nil
 	}
-	defer p.claims.Done()
+	defer p.endWork()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(p.ctx, cancel)()
@@ -258,9 +260,10 @@ func (m *Manager) Yield(ctx context.Context, s protocol.Sandbox) (func(), error)
 	if p.interrupt != nil {
 		p.interrupt()
 	}
+	p.active++
 	p.claims.Add(1)
 	p.mu.Unlock()
-	resume := func() { p.mu.Lock(); p.paused--; p.mu.Unlock(); p.claims.Done(); p.notify() }
+	resume := func() { p.mu.Lock(); p.paused--; p.mu.Unlock(); p.endWork(); p.notify() }
 	if inflight != nil {
 		select {
 		case <-inflight:
@@ -333,6 +336,12 @@ func (p *pool) loop() {
 
 func (p *pool) refill() {
 	p.mu.Lock()
+	if p.holds > 0 {
+		p.mu.Unlock()
+		return
+	}
+	p.active++
+	defer func() { p.mu.Lock(); p.active--; p.mu.Unlock() }()
 	pending := p.pending
 	p.pending = nil
 	p.mu.Unlock()
@@ -352,7 +361,7 @@ func (p *pool) refill() {
 			return
 		}
 		p.mu.Lock()
-		if p.paused > 0 || len(p.pending) > 0 || len(b.ready) >= b.spec.Target || !p.fits(c, resources(b.spec)) {
+		if p.holds > 0 || p.paused > 0 || len(p.pending) > 0 || len(b.ready) >= b.spec.Target || !p.fits(c, resources(b.spec)) {
 			p.mu.Unlock()
 			continue
 		}
@@ -382,4 +391,32 @@ func (p *pool) refill() {
 		p.interrupt = nil
 		p.mu.Unlock()
 	}
+}
+
+// Pause stops replenishment and new claims without cancelling builders or
+// discarding inventory. The caller can keep renewing its lease while waiting.
+func (m *Manager) Pause() (settled func() bool, resume func()) {
+	p := m.load()
+	if p == nil {
+		return func() bool { return true }, func() {}
+	}
+	p.mu.Lock()
+	p.holds++
+	p.mu.Unlock()
+	return func() bool {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			return p.active == 0 && len(p.pending) == 0 && p.ctx.Err() == nil
+		}, sync.OnceFunc(func() {
+			p.mu.Lock()
+			p.holds--
+			p.mu.Unlock()
+			p.notify()
+		})
+}
+func (p *pool) endWork() {
+	p.mu.Lock()
+	p.active--
+	p.mu.Unlock()
+	p.claims.Done()
 }

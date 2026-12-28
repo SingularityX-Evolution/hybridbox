@@ -33,9 +33,7 @@ func (a *agent) componentSnapshot() component.Status {
 	}
 	v := component.Status{Build: a.cfg.Build, Role: "agent", NodeID: a.cfg.Client.NodeID, OS: runtime.GOOS, Arch: runtime.GOARCH,
 		InstanceID: a.instanceID, LeaseEpoch: a.lease.Epoch, EffectiveMode: a.cfg.UpdateMode, UpdatePhase: "observing", ObservedAt: time.Now().UTC()}
-	if a.activeID != "" {
-		v.InflightOps = 1
-	}
+	a.updateActivity(&v)
 	for _, b := range a.desired.Sandboxes {
 		local := a.local[b.ID]
 		st := local.State

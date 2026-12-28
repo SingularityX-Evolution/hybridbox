@@ -306,3 +306,64 @@ func TestTunnelEligible(t *testing.T) {
 		t.Fatal("relay must retain offline hardware")
 	}
 }
+
+func TestPauseWaitsForBuilderAndClaimWithoutDiscard(t *testing.T) {
+	h := fixture(t)
+	build, claim := h.backend.Boot, h.backend.Claim
+	entered, finish := make(chan struct{}), make(chan struct{})
+	claimed, release := make(chan struct{}), make(chan struct{})
+	h.backend.Boot = func(ctx context.Context, s protocol.Sandbox) (protocol.RuntimeState, error) {
+		if h.boots.Load() == 0 {
+			close(entered)
+			select {
+			case <-ctx.Done():
+				return protocol.RuntimeState{}, ctx.Err()
+			case <-finish:
+			}
+		}
+		return build(ctx, s)
+	}
+	h.backend.Claim = func(ctx context.Context, v VM, s protocol.Sandbox) (protocol.RuntimeState, error) {
+		close(claimed)
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return protocol.RuntimeState{}, ctx.Err()
+		}
+		return claim(ctx, v, s)
+	}
+	h.start(t)
+	<-entered
+	settled, resume := h.Pause()
+	if settled() {
+		t.Fatal("builder missing")
+	}
+	close(finish)
+	waitFor(t, settled)
+	if !h.ready() || h.destroyed.Load() != 0 {
+		t.Fatal("drain discarded a warm VM")
+	}
+	if _, ok, _ := h.Claim(t.Context(), h.target()); ok {
+		t.Fatal("new claim crossed pause")
+	}
+	resume()
+	resume()
+	done := make(chan bool)
+	go func() { _, ok, _ := h.Claim(t.Context(), h.target()); done <- ok }()
+	<-claimed
+	settled, resume = h.Pause()
+	if settled() {
+		t.Fatal("claim missing")
+	}
+	close(release)
+	if !<-done {
+		t.Fatal("claim interrupted")
+	}
+	waitFor(t, settled)
+	before := h.boots.Load()
+	resume()
+	waitFor(t, h.ready)
+	if h.boots.Load() < before || h.destroyed.Load() != 0 {
+		t.Fatal("pool did not recover")
+	}
+}

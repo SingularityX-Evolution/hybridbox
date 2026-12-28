@@ -276,7 +276,7 @@ func TestM2TransferRevocation(t *testing.T) {
 			tenantCount(t, f, "SELECT count(*) FROM snapshot_chunk_refs", 0)
 			late := protocol.OperationResult{OperationID: export.ID, State: "succeeded", Runtime: protocol.RuntimeState{ID: b.ID, State: "running", Ready: true, BootID: b.BootID}}
 			status, raw := f.request(client, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Results: []protocol.OperationResult{late}})
-			decode[map[string]bool](t, status, raw, 200)
+			decode[protocol.ReportReceipt](t, status, raw, 200)
 			requireM2Operation(t, f, export, "cancelled", reason)
 			tenantCount(t, f, "SELECT count(*) FROM objects WHERE kind='snapshot-result'", 0)
 		})

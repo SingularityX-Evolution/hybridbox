@@ -8,6 +8,7 @@ import (
 )
 
 const hostHelp = ""
+const supportsAgent = false
 const adjustHelp = ""
 
 func (a *app) hostCommand(_ context.Context, command string, _ []string) error {

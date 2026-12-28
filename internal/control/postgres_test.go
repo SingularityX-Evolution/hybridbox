@@ -97,6 +97,9 @@ func TestPostgresLifecycle(t *testing.T) {
 		run  func(*testing.T)
 	}{
 		{"ComponentStatus", TestComponentStatusLifecycle},
+		{"PlannedRelease", TestPlannedRelease},
+		{"HandoverProbe", TestHandoverProbe},
+		{"HandoverLifecycleOnly", TestHandoverLifecycleOnly},
 		{"WorkspaceCreation", TestWorkspaceCreation},
 		{"MemberProfilesFromVerifiedClaims", TestMemberProfilesFromVerifiedClaims},
 		{"ProjectInviteLifecycle", TestProjectInviteLifecycle},

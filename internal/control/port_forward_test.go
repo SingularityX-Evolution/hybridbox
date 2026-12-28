@@ -160,7 +160,7 @@ func TestCatalogListeningPortsVisibilityAndCleanup(t *testing.T) {
 		}},
 	}
 	status, body := f.request(device, "", "POST", "/v1/nodes/self/reports", "", obsReport)
-	decode[map[string]bool](t, status, body, http.StatusOK)
+	decode[protocol.ReportReceipt](t, status, body, http.StatusOK)
 
 	// Owner sees sanitized ports [3000, 5173] in both /v1/catalog and /v1/sandboxes.
 	status, body = f.request(f.client, f.alice, "GET", "/v1/catalog", "", nil)
@@ -207,7 +207,7 @@ func TestCatalogListeningPortsVisibilityAndCleanup(t *testing.T) {
 	// B5: Delegated collaborator stop operation committed on GET /v1/nodes/self/commands
 	// must clear cached listeningPorts immediately after commit.
 	status, body = f.request(device, "", "POST", "/v1/nodes/self/reports", "", obsReport)
-	decode[map[string]bool](t, status, body, http.StatusOK)
+	decode[protocol.ReportReceipt](t, status, body, http.StatusOK)
 	if _, ok := f.s.listeningPorts[b.ID]; !ok {
 		t.Fatal("expected listeningPorts entry after re-report")
 	}
@@ -261,7 +261,7 @@ func TestCatalogListeningPortsVisibilityAndCleanup(t *testing.T) {
 			Workload:   &protocol.WorkloadObservation{ListeningPorts: []protocol.ListeningPort{{Port: 3000, Address: "127.0.0.1", Process: "node"}}},
 		}},
 	})
-	decode[map[string]bool](t, status, body, http.StatusOK)
+	decode[protocol.ReportReceipt](t, status, body, http.StatusOK)
 	if _, ok := f.s.listeningPorts[leasedBox.ID]; !ok {
 		t.Fatal("leased node listening ports were not cached")
 	}
@@ -442,7 +442,7 @@ func TestPortForwardDERPRevokedRenewedGrantOverlapConflict(t *testing.T) {
 			Runtime: protocol.RuntimeState{ID: opB.SandboxID, State: "running", Ready: true, BootID: "boot-b"},
 		}},
 	})
-	decode[map[string]bool](t, st, body, http.StatusOK)
+	decode[protocol.ReportReceipt](t, st, body, http.StatusOK)
 
 	t0 := time.Now().UTC().Truncate(time.Millisecond)
 	f.s.now = func() time.Time { return t0 }

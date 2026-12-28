@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/upgrader"
@@ -18,23 +19,26 @@ import (
 func (a *app) selfTest(args []string) error {
 	fs := a.flags("self-test")
 	info := currentBuildInfo()
-	role := fs.String("role", "cli", "cli or daemon")
+	role := fs.String("role", "cli", "cli, daemon or agent")
 	targetOS := fs.String("os", info.OS, "expected OS")
 	arch := fs.String("arch", info.Arch, "expected architecture")
 	want := fs.String("expect-version", version, "expected release version")
 	revision := fs.String("revision", "", "expected build revision")
+	a.updateGlobals(fs)
+	minProtocol := fs.Int("protocol-min", 1, "minimum control protocol")
+	maxProtocol := fs.Int("protocol-max", 1, "maximum control protocol")
 	format := fs.Int("state-format", upgrader.Format, "required state format")
 	if err := parse(fs, args); err != nil {
 		return err
 	}
-	if fs.NArg() != 0 || (*role != "cli" && *role != "daemon") || *targetOS != info.OS || *arch != info.Arch || *format != upgrader.Format ||
+	if fs.NArg() != 0 || (*role != "cli" && *role != "daemon" && (*role != "agent" || !supportsAgent)) || *minProtocol != 1 || *maxProtocol < 1 || *maxProtocol > 65535 || *targetOS != info.OS || *arch != info.Arch || *format != upgrader.Format ||
 		*want != info.Version || !releaseTag(info.Version) || (*revision != "" && (*revision != info.Revision || info.Modified)) {
 		return errors.New("self-test failed: incompatible release, role, platform or state format")
 	}
 	if a.quiet && !a.json {
 		return nil
 	}
-	return a.print(map[string]any{"version": info.Version, "role": *role, "os": info.OS, "arch": info.Arch, "revision": info.Revision, "state_format": *format})
+	return a.print(map[string]any{"version": info.Version, "role": *role, "os": info.OS, "arch": info.Arch, "revision": info.Revision, "state_format": *format, "protocol_min": 1, "protocol_max": 1})
 }
 
 func preflight(role string) upgrader.SelfTest {
@@ -43,6 +47,9 @@ func preflight(role string) upgrader.SelfTest {
 		defer cancel()
 		cmd := exec.CommandContext(ctx, path, "--quiet", "self-test", "--role", role, "--os", runtime.GOOS, "--arch", runtime.GOARCH,
 			"--expect-version", r.Version, "--revision", r.Revision, "--state-format", fmt.Sprint(upgrader.Format))
+		if role == "agent" {
+			cmd.Args = append(cmd.Args, "--protocol-min", "1", "--protocol-max", "1")
+		}
 		cmd.Env = []string{"HBX_NO_UPDATE_CHECK=1"}
 		if runtime.GOOS == "windows" {
 			cmd.Env = append(cmd.Env, "SystemRoot="+os.Getenv("SystemRoot"))
@@ -55,17 +62,20 @@ func preflight(role string) upgrader.SelfTest {
 }
 
 type updateOptions struct {
-	daemon, force, rollback, watchdog, v2 bool
-	pin                                   string
-	rate                                  int64
+	agent, daemon, force, rollback, watchdog, v2 bool
+	pin                                          string
+	rate                                         int64
 }
 
 func (o updateOptions) enabled() bool {
-	return o.daemon || o.force || o.rollback || o.watchdog || o.v2 || o.pin != "" || o.rate != upgrader.DefaultRate
+	return o.agent || o.daemon || o.force || o.rollback || o.watchdog || o.v2 || o.pin != "" || o.rate != upgrader.DefaultRate
 }
 func (a *app) v2Flags(fs *flag.FlagSet) *updateOptions {
 	o := &updateOptions{}
 	fs.BoolVar(&o.v2, "v2", false, "apply a local offline-signed release")
+	if supportsAgent {
+		fs.BoolVar(&o.agent, "agent", false, "stage a signed compute agent update for supervised idle handover")
+	}
 	fs.BoolVar(&o.daemon, "daemon", false, "update the supervised creator daemon when idle")
 	fs.BoolVar(&o.force, "force-active", false, "disconnect active creator egress streams and reconnect")
 	fs.BoolVar(&o.rollback, "rollback", false, "request one recovery of an uncommitted transaction")
@@ -102,7 +112,9 @@ func (a *app) updateGlobals(fs *flag.FlagSet) {
 }
 func (o updateOptions) target() upgrader.Target {
 	role := "cli"
-	if o.daemon {
+	if o.agent {
+		role = "agent"
+	} else if o.daemon {
 		role = "daemon"
 	}
 	return upgrader.Target{Product: "hybridbox", Channel: "stable", Scope: "user", Role: role, OS: runtime.GOOS, Arch: runtime.GOARCH}
@@ -114,7 +126,7 @@ func managedExecutable(dest string) bool {
 			return true
 		}
 	}
-	return filepath.Base(filepath.Dir(dir)) == "upgrader" && (filepath.Base(dir) == "cli" || filepath.Base(dir) == "daemon")
+	return filepath.Base(filepath.Dir(dir)) == "upgrader" && (filepath.Base(dir) == "cli" || filepath.Base(dir) == "daemon" || filepath.Base(dir) == "agent")
 }
 func (a *app) status(phase upgrader.Phase) error {
 	if a.json {
@@ -135,12 +147,13 @@ func (a *app) warnDisconnect() {
 	}
 }
 func (a *app) updateV2(ctx context.Context, o updateOptions, args []string) error {
-	if o.rate < 0 || o.force && (!o.daemon || o.rollback || o.watchdog || o.pin != "") || o.pin != "" && (o.rollback || o.watchdog) ||
-		o.rollback && o.watchdog || len(args) > 0 && !(o.watchdog && o.daemon) || o.watchdog && o.daemon && len(args) == 0 {
+	service := o.agent || o.daemon
+	if o.agent && (!supportsAgent || o.daemon || o.force) || o.rate < 0 || o.force && (!o.daemon || o.rollback || o.watchdog || o.pin != "") || o.pin != "" && (o.rollback || o.watchdog) ||
+		o.rollback && o.watchdog || len(args) > 0 && !(o.watchdog && service) || o.watchdog && o.daemon && len(args) == 0 {
 		return usageError("invalid v2 options; see hbx update --help")
 	}
 	home, e := os.UserHomeDir()
-	if e != nil || !filepath.IsAbs(home) || os.Geteuid() == 0 {
+	if e != nil || !filepath.IsAbs(home) || os.Geteuid() == 0 || runtime.GOOS == "linux" && (home == "/opt/hybridbox" || strings.HasPrefix(home, "/opt/hybridbox/")) {
 		return errors.New("v2 requires a user-owned, non-root installation")
 	}
 	t := o.target()
@@ -158,13 +171,16 @@ func (a *app) updateV2(ctx context.Context, o updateOptions, args []string) erro
 	if err != nil || other != nil || os.SameFile(own, target) {
 		return errors.New("run the stable updater outside the managed installation")
 	}
-	if o.watchdog && o.daemon {
+	if o.watchdog && service {
 		if os.Getenv(childNonce) != "" {
 			return upgrader.ErrRecovery
 		}
 		return a.supervise(ctx, s, t, args)
 	}
-	if o.rollback && o.daemon {
+	if o.rollback && service {
+		if st, err := s.Load(); err != nil || st.Target != t {
+			return upgrader.ErrRecovery
+		}
 		if e = s.RequestRollback(); e != nil {
 			return e
 		}
@@ -197,10 +213,10 @@ func (a *app) updateV2(ctx context.Context, o updateOptions, args []string) erro
 		}
 		return a.status(st.Journal.Phase)
 	}
-	if o.daemon {
+	if service {
 		if free, err := s.Supervise(); err == nil {
 			free.Close()
-			return errors.New("start hbx daemon --supervise before requesting an upgrade")
+			return fmt.Errorf("start hbx %s --supervise before requesting an upgrade", t.Role)
 		} else if !errors.Is(err, upgrader.ErrLocked) {
 			return err
 		}
@@ -220,7 +236,7 @@ func (a *app) updateV2(ctx context.Context, o updateOptions, args []string) erro
 	if e != nil {
 		return e
 	}
-	if !o.daemon && st.Journal.Phase == upgrader.Draining {
+	if !service && st.Journal.Phase == upgrader.Draining {
 		if e = applyCLI(ctx, s, &st); e != nil {
 			return e
 		}
