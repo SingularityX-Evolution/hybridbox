@@ -389,6 +389,7 @@ type creatorDialer struct {
 	mu      sync.Mutex
 	client  *transport.Client
 	address string
+	epoch   int64
 	closed  bool
 }
 
@@ -401,18 +402,23 @@ func (d *creatorDialer) close() {
 	}
 }
 
-func (d *creatorDialer) peer(address string) *transport.Client {
+func (d *creatorDialer) peer(address string, epoch int64) *transport.Client {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {
 		return nil
 	}
-	if d.client == nil || address != d.address {
+	// A restarted creator can retain its address and key, but has lost
+	// its WireGuard session. Never carry a cached handshake across leases.
+	if d.client != nil && epoch < d.epoch {
+		return nil
+	}
+	if d.client == nil || address != d.address || epoch != d.epoch {
 		if d.client != nil {
 			_ = d.client.Close()
 		}
-		d.address = address
-		d.client = d.agent.transport.Client(address)
+		d.address, d.epoch = address, epoch
+		d.client = d.agent.transport.ClientForLease(address, epoch)
 	}
 	return d.client
 }
@@ -442,7 +448,7 @@ func (d *creatorDialer) open(parent context.Context) (net.Conn, error) {
 	if !a.creatorGrantActive(g) {
 		return nil, errCreatorUnavailable
 	}
-	peer := d.peer(out.Address)
+	peer := d.peer(out.Address, g.TargetLeaseEpoch)
 	if peer == nil {
 		return nil, errCreatorUnavailable
 	}

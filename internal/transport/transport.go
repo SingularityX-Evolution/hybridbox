@@ -12,7 +12,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
@@ -20,6 +19,7 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/tailscale/tailcat"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
 )
@@ -71,7 +71,7 @@ type Server struct {
 	confirming      bool
 	sshStreams      map[net.Conn]*sshGuard
 	cfg             Config
-	tail            *tailcat.Server
+	tail            *nodeTransport
 	tailMu          sync.RWMutex
 	tailClosed      bool
 	effectiveRegion *tailcfg.DERPRegion
@@ -109,10 +109,8 @@ func NewServer(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, err
 	}
 	effectiveRegion := CloneDERPRegion(cfg.Region, cfg.DisableSTUN)
-	t := &tailcat.Server{Key: k.Private, PresharedKey: k.Public.PresharedKey, Region: effectiveRegion, DERPMapURL: cfg.DERPMapURL, Logf: func(string, ...any) {}}
-	listener, err := t.Listen(ctx, "tcp", fmt.Sprintf(":%d", port))
+	t, listener, err := newNodeTransport(ctx, k, effectiveRegion, cfg.DERPMapURL)
 	if err != nil {
-		_ = t.Close()
 		return nil, fmt.Errorf("start encrypted transport: %w", err)
 	}
 	obs := NewPathObserver(RegionSTUNEnabled(effectiveRegion), RegionIDOf(effectiveRegion))
@@ -156,8 +154,8 @@ func loadKey(path string) (*tailcat.PrivateKey, error) {
 // maxTransportKeyBytes bounds the JSON transport key file.
 const maxTransportKeyBytes = 64 << 10
 
-func (s *Server) Address() string { return string(s.tail.TailcatAddr()) }
-func (s *Server) PeerKey() string { return s.tail.Key.Public().String() }
+func (s *Server) Address() string { return s.tail.address }
+func (s *Server) PeerKey() string { return s.tail.self.Key().String() }
 func (s *Server) PathObserver() *PathObserver {
 	return s.obs
 }
@@ -172,8 +170,19 @@ func (s *Server) PathStatus() protocol.TransportPathStatus {
 	}
 	return s.obs.ObserveIPNStatus(s.tail.Status())
 }
+
+// Client borrows the listener's encrypted transport. It must never start a
+// second tailcat backend for the same node key, even for a different sandbox.
 func (s *Server) Client(address string) *Client {
-	c := clientWithKey(address, s.tail.Key, s.cfg.DERPMapURL)
+	return s.ClientForLease(address, 0)
+}
+
+// ClientForLease scopes creator peer reuse to the verified target lease.
+// Zero is reserved for non-creator clients.
+func (s *Server) ClientForLease(address string, epoch int64) *Client {
+	c := clientWithKey(address, key.NodePrivate{}, s.cfg.DERPMapURL)
+	life, cancel := context.WithCancel(s.tail.life)
+	c.shared = &nodeDialer{n: s.tail, life: life, cancel: cancel, epoch: epoch}
 	if s.cfg.ForceDERPOnly {
 		c.SetForceDERP(true)
 	} else if s.cfg.DisableSTUN {
@@ -358,11 +367,10 @@ func (s *Server) validate(ctx context.Context, g protocol.Grant, peer string) (p
 	return sb, svc, nil
 }
 func (s *Server) handle(parent context.Context, c net.Conn) {
-	peer := ""
-	for _, v := range s.tail.PeerEnv(c.LocalAddr(), c.RemoteAddr()) {
-		if p, ok := strings.CutPrefix(v, "TAILCAT_PEER_KEY="); ok {
-			peer = p
-		}
+	peer := s.tail.inboundKey(c.RemoteAddr())
+	if peer == "" {
+		_ = c.Close()
+		return
 	}
 	s.handleWithPeer(parent, c, peer)
 }
@@ -593,6 +601,7 @@ func bridge(ctx context.Context, a, b net.Conn) {
 }
 
 type Client struct {
+	shared      *nodeDialer
 	tail        *tailcat.Client
 	mu          sync.Mutex
 	obs         *PathObserver
@@ -609,7 +618,12 @@ func clientWithKey(address string, k key.NodePrivate, derpMap string) *Client {
 		obs:  NewPathObserver(stunEnabled, regionID),
 	}
 }
-func (c *Client) PeerKey() string { return c.tail.PublicKey().String() }
+func (c *Client) PeerKey() string {
+	if c.shared != nil {
+		return c.shared.n.self.Key().String()
+	}
+	return c.tail.PublicKey().String()
+}
 func (c *Client) SetAddress(address string) { // only before first use
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -694,7 +708,13 @@ func (c *Client) ObservePath(ctx context.Context) (protocol.TransportPathStatus,
 		ctx, cancel = context.WithTimeout(ctx, defaultPathPingTimeout)
 		defer cancel()
 	}
-	res, err := c.tail.DiscoPing(ctx)
+	var res *ipnstate.PingResult
+	var err error
+	if c.shared != nil {
+		res, err = c.shared.ping(ctx, c.tail)
+	} else {
+		res, err = c.tail.DiscoPing(ctx)
+	}
 	c.mu.Lock()
 	obs := c.obs
 	c.mu.Unlock()
@@ -724,7 +744,12 @@ func (c *Client) ProbeSTUNAndObserve(ctx context.Context, stunAddr string) proto
 
 // SetDERPMapURL selects an explicit self-hosted relay map before first use.
 func (c *Client) SetDERPMapURL(url string) { c.tail.DERPMapURL = url }
-func (c *Client) Close() error             { return c.tail.Close() }
+func (c *Client) Close() error {
+	if c.shared != nil {
+		return c.shared.close()
+	}
+	return c.tail.Close()
+}
 
 func (c *Client) validateTransportConfig() error {
 	c.mu.Lock()
@@ -755,7 +780,19 @@ func (c *Client) open(ctx context.Context, h protocol.ConnectHeader) (net.Conn, 
 	if err := c.validateTransportConfig(); err != nil {
 		return nil, err
 	}
-	conn, err := c.tail.DialTCPPort(ctx, port)
+	var conn net.Conn
+	var err error
+	var closed <-chan struct{}
+	if c.shared != nil {
+		closed = c.shared.life.Done()
+		dial, cancel := context.WithCancel(ctx)
+		stop := context.AfterFunc(c.shared.life, cancel)
+		conn, err = c.shared.dial(dial, c.tail)
+		stop()
+		cancel()
+	} else {
+		conn, err = c.tail.DialTCPPort(ctx, port)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -764,18 +801,20 @@ func (c *Client) open(ctx context.Context, h protocol.ConnectHeader) (net.Conn, 
 	} else {
 		_ = conn.SetDeadline(time.Now().Add(5 * time.Minute))
 	}
-	if err = writeFrame(conn, h); err != nil {
-		conn.Close()
-		return nil, err
-	}
 	wrapped := &contextConn{Conn: conn, done: make(chan struct{})}
 	go func() {
 		select {
 		case <-ctx.Done():
-			_ = wrapped.Close()
+		case <-closed:
 		case <-wrapped.done:
+			return
 		}
+		_ = wrapped.Close()
 	}()
+	if err = writeFrame(conn, h); err != nil {
+		wrapped.Close()
+		return nil, err
+	}
 	return wrapped, nil
 }
 
@@ -786,8 +825,8 @@ type contextConn struct {
 }
 
 func (c *contextConn) Close() error {
-	err := c.Conn.Close()
-	c.once.Do(func() { close(c.done) })
+	var err error
+	c.once.Do(func() { close(c.done); err = c.Conn.Close() })
 	return err
 }
 func (c *contextConn) CloseWrite() error {
