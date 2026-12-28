@@ -95,7 +95,12 @@ func nodeDisco(k key.NodePrivate) key.DiscoPrivate {
 
 func transportNode(id tailcfg.NodeID, pub key.NodePublic, dk key.DiscoPublic, region tailcfg.DERPRegionID) tailcfg.NodeView {
 	ips := []netip.Prefix{netip.PrefixFrom(nodeIP(pub), 128)}
-	return (&tailcfg.Node{ID: id, StableID: tailcfg.StableNodeID(fmt.Sprint(id)), User: 100, Key: pub, DiscoKey: dk, HomeDERP: region, Addresses: ips, AllowedIPs: ips}).View()
+	// magicsock.Ping falls back to Hostinfo when Name is empty. Tailcat
+	// peers have no host metadata, so use a synthetic name as upstream does.
+	return (&tailcfg.Node{
+		ID: id, StableID: tailcfg.StableNodeID(fmt.Sprint(id)), Name: fmt.Sprintf("peer%d.tailcat.", id),
+		User: 100, Key: pub, DiscoKey: dk, HomeDERP: region, Addresses: ips, AllowedIPs: ips,
+	}).View()
 }
 
 func newNodeTransport(ctx context.Context, k *tailcat.PrivateKey, region *tailcfg.DERPRegion, mapURL string) (*nodeTransport, net.Listener, error) {

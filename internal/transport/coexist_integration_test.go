@@ -145,6 +145,13 @@ func TestCreatorTransportCoexistence(t *testing.T) {
 		return
 	}
 
+	probe, stop := context.WithTimeout(ctx, 3*time.Second)
+	status, err := first.ObservePath(probe)
+	stop()
+	if err != nil || status.Kind != protocol.TransportPathDERPRelay {
+		t.Fatalf("expected relay-only creator path, got %s (%v)", status.Kind, err)
+	}
+
 	_, wrong := signed(mgmt.PeerKey(), 1)
 	if c, err := first.Connect(ctx, wrong); err == nil {
 		c.Close()
