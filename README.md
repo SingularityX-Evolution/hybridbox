@@ -184,6 +184,22 @@ bin/hbx --config .hbx/client.json create dev-box-clone --egress offline \
 bin/hbx --config .hbx/client.json snapshot delete "$SNAPSHOT_ID"
 ```
 
+### 5. Node capacity (`hbx agent`, full build)
+
+On an enrolled node without a managed limits file, add these options to the existing agent command to allow up to six concurrent VMs sharing a 40 GiB node disk budget:
+
+```sh
+hbx agent --config "$NODE_CONFIG" --helper "$GUEST_HELPER" --environments "$ENVIRONMENTS" \
+  --max-vms 6 --max-disk-gib 40
+```
+
+- Omit either option or set it to `0` to keep that platform default. Mac VZ defaults to 2 VMs and 20 GiB. Firecracker always applies the stricter host helper policy.
+- `--max-vms` accepts 0–1024. A positive value conflicts with `--unlimited-vms`, which raises the unmanaged Mac count to 1024 and leaves disk checks in place.
+- `--max-disk-gib` accepts 0–1048576. A positive `--max-disk-gib-per-vm` cannot exceed an explicit positive node budget. Retained workspaces, runtime overhead, reservations, warm VMs and the host free-space reserve can limit how many VMs fit.
+- With `--limits-file`, set node budgets in the file. Either positive node option causes startup to fail. Per-VM options can still tighten limits.
+
+After the next successful agent report, inspect `status.limits.max_vms` and `status.limits.max_disk_gib` with `hbx nodes --json`.
+
 ## Security Model & Transparent Boundaries
 
 - **Authentication & Grants**: Users authenticate with OIDC; nodes enroll with a one-time token and use mutual TLS. Short-lived grants bind access to a specific sandbox, generation, and action; revocations actively close connections. See [sharing permissions](docs/sandbox-sharing.md) and [controlled egress](docs/controlled-egress.md).

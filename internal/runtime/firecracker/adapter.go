@@ -15,6 +15,7 @@ import (
 )
 
 type Config struct {
+	MaxVMs, MaxDiskGiB     int
 	NodeLimits             *protocol.NodeLimits
 	VMLimits               protocol.VMLimits
 	StateDir, HelperBinary string
@@ -55,6 +56,19 @@ type Response struct {
 }
 
 func New(c Config) *Adapter {
+	if c.NodeLimits == nil && (c.MaxVMs != 0 || c.MaxDiskGiB != 0) {
+		// The helper intersects every field with host policy. Leave
+		// unspecified dimensions at the protocol bounds, including disk.
+		limits := protocol.NodeLimits{MaxVCPU: 1024, MaxMemoryMiB: 16 * 1024 * 1024,
+			MaxVMs: 1024, MaxDiskGiB: 1024 * 1024, MinFreeDiskGiB: 1}
+		if c.MaxVMs != 0 {
+			limits.MaxVMs = c.MaxVMs
+		}
+		if c.MaxDiskGiB != 0 {
+			limits.MaxDiskGiB = c.MaxDiskGiB
+		}
+		c.NodeLimits = &limits
+	}
 	if c.HelperBinary == "" {
 		c.HelperBinary = "/usr/local/libexec/sbx-host-helper"
 	}

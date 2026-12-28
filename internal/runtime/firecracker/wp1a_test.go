@@ -87,3 +87,53 @@ func TestWP1aNftKernelSyntax(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentCapacityRestrictedByHost(t *testing.T) {
+	host := protocol.DefaultNodeLimits()
+	host.MaxVMs, host.MaxDiskGiB, host.MaxVCPU, host.MaxMemoryMiB = 9, 48, 12, 16384
+	for _, tc := range []struct {
+		name      string
+		cfg       Config
+		vms, disk int
+	}{
+		{"defaults", Config{}, 8, 48},
+		{"count", Config{MaxVMs: 3}, 3, 48},
+		{"disk", Config{MaxDiskGiB: 30}, 8, 30},
+		{"both", Config{MaxVMs: 6, MaxDiskGiB: 40}, 6, 40},
+		{"stricter host", Config{MaxVMs: 12, MaxDiskGiB: 80}, 8, 48},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.cfg.VMLimits.MaxDiskGiBPerVM = 4
+			a := New(tc.cfg)
+			for _, action := range []string{"probe", "capacity", "create", "start", "claim-blank", "resize"} {
+				h := Helper{Config: HostConfig{Limits: &host, MaxVMs: 8}}
+				q := a.resourceRequest(action)
+				if (q.Limits == nil) != (tc.cfg.MaxVMs == 0 && tc.cfg.MaxDiskGiB == 0) {
+					t.Fatalf("%s: unexpected request limits %+v", action, q.Limits)
+				}
+				if err := h.restrict(q); err != nil {
+					t.Fatal(err)
+				}
+				l := h.effectiveLimits()
+				if l.MaxVMs != tc.vms || l.MaxDiskGiB != tc.disk || l.MaxDiskGiBPerVM != 4 ||
+					l.MaxVCPU != host.MaxVCPU || l.MaxMemoryMiB != host.MaxMemoryMiB || l.MinFreeDiskGiB != host.MinFreeDiskGiB {
+					t.Fatalf("%s: %+v", action, l)
+				}
+				c := protocol.NodeCapacity{RunningVMs: tc.vms - 1, TotalVCPU: 12, TotalMemoryMiB: 16384,
+					DiskFreeBytes: 128 * runtimeutil.GiB, CommittedDiskBytes: int64(tc.disk-2) * runtimeutil.GiB, ReservedDiskBytes: runtimeutil.GiB}
+				r := protocol.Resources{VCPU: 1, MemoryMiB: 512, DiskGiB: 1}
+				if err := checkAdmission(*l, h.vmLimits(), c, r, runtimeutil.GiB); err != nil {
+					t.Fatalf("%s at both limits: %v", action, err)
+				}
+				c.ReservedVMs++
+				if err := checkAdmission(*l, h.vmLimits(), c, r, runtimeutil.GiB); err == nil {
+					t.Fatalf("%s exceeded VM budget", action)
+				}
+				c.ReservedVMs--
+				if err := checkAdmission(*l, h.vmLimits(), c, r, runtimeutil.GiB+1); err == nil {
+					t.Fatalf("%s exceeded disk budget", action)
+				}
+			}
+		})
+	}
+}
