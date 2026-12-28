@@ -1,0 +1,209 @@
+package egress
+
+import (
+	"context"
+	"crypto/x509"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"net"
+	"path/filepath"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/client"
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
+	"tailscale.com/net/netcheck"
+	"tailscale.com/syncs"
+	"tailscale.com/tailcfg"
+)
+
+func TestTransientAllowlist(t *testing.T) {
+	for _, err := range []error{
+		context.Canceled, x509.UnknownAuthorityError{}, errors.New("unknown"),
+		&client.Error{Status: 401, Code: "unavailable"}, &client.Error{Status: 403, Code: "unavailable"}, &client.Error{Status: 409, Code: "timeout"},
+		&client.Error{Status: 503, Code: "grant_revoked"}, &client.Error{Status: 503, Code: "lease_conflict"}, &client.Error{Status: 502, Code: "invalid_response"},
+		errors.Join(context.DeadlineExceeded, &client.Error{Status: 503, Code: "egress_denied"}),
+	} {
+		if _, ok := failureClass(fmt.Errorf("wrapped: %w", err)); ok {
+			t.Fatal("hard failure treated as transient")
+		}
+	}
+	for _, err := range []error{context.DeadlineExceeded, syscall.ECONNRESET, syscall.ENETUNREACH, &client.Error{Status: 408, Code: "request_timeout"}, &client.Error{Status: 429, Code: "rate_limited"}, &client.Error{Status: 503, Code: "database_unavailable"}} {
+		if _, ok := failureClass(err); !ok {
+			t.Fatal("transient rejected")
+		}
+	}
+}
+func TestOldGenerationCannotAttachOrDrain(t *testing.T) {
+	now := time.Now()
+	d, c := newDrainDaemon(&now)
+	first := d.newGeneration(t.Context())
+	if _, e := d.admit(first.ctx, c.grant); e == nil || d.IdleFor(0) {
+		t.Fatal("served during boot")
+	}
+	if !first.accept(time.Now(), 1, true) {
+		t.Fatal("not ready")
+	}
+	c.entered, c.done = make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() { _, e := d.admit(first.ctx, c.grant); done <- e }()
+	<-c.entered
+	first.stop()
+	if <-done == nil || d.DrainIfIdle(0) || !d.DrainStats().LastIdleAt.IsZero() {
+		t.Fatal("offline counted as idle")
+	}
+	now = now.Add(time.Hour)
+	next := d.newGeneration(t.Context())
+	defer next.stop()
+	if !next.accept(time.Now(), 2, true) {
+		t.Fatal("recovery failed")
+	}
+	first.stop()
+	if d.IdleFor(time.Second) || !next.current() {
+		t.Fatal("stale callback or old idle clock")
+	}
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	if _, e := d.drain.attach(first.ctx, a); e == nil {
+		t.Fatal("stale stream attached")
+	}
+	if _, e := d.admit(next.ctx, c.grant); e == nil {
+		t.Fatal("old epoch accepted")
+	}
+	now = now.Add(30 * time.Second)
+	if !d.DrainIfIdle(30 * time.Second) {
+		t.Fatal("idle drain failed after recovery")
+	}
+}
+
+type recoveryControl struct {
+	d           *Daemon
+	mode        string
+	posts, gets int
+	first       Registration
+	cancel      context.CancelFunc
+	t           *testing.T
+}
+
+func (c *recoveryControl) Do(ctx context.Context, method, path string, in, out any, _ string) error {
+	status := NodeStatus{NodeID: "creator", Role: protocol.NodeRoleEgressOnly, Status: protocol.EgressTunnelStatus{State: "connected", Mode: protocol.EgressModeCreator, ProxyKind: "direct"}}
+	if method == "GET" {
+		c.gets++
+		if c.d.IdleFor(0) || c.d.DrainStats().PendingHandshakes != 0 || c.d.DrainStats().ActiveStreams != 0 {
+			c.t.Error("unsafe idle recovery")
+		}
+		dir := out.(*Directory)
+		dir.GrantPublicKey = base64.StdEncoding.EncodeToString(make([]byte, 32))
+		if c.gets > 1 {
+			if c.gets > 2 {
+				status.Status.State = "disconnected"
+			}
+			switch c.mode {
+			case "revoked":
+				status.Status.State = "revoked"
+			case "role":
+				status.Role = protocol.NodeRoleCompute
+			case "key":
+				dir.GrantPublicKey = "different"
+			case "missing":
+				return nil
+			case "cancel":
+				c.cancel()
+				return ctx.Err()
+			}
+			dir.Nodes = []NodeStatus{status}
+		}
+		return nil
+	}
+	req := in.(Registration)
+	c.posts++
+	status.epoch = 1
+	*out.(*NodeStatus) = status
+	switch c.posts {
+	case 1:
+		c.first = req
+		if c.mode == "boot" {
+			return syscall.ECONNRESET
+		}
+		return nil
+	case 2:
+		if req.InstanceID != c.first.InstanceID {
+			c.t.Error("changed live identity")
+		}
+		switch c.mode {
+		case "late":
+			<-ctx.Done()
+			time.Sleep(15 * time.Millisecond)
+			if c.d.IdleFor(0) {
+				c.t.Error("watchdog waited for late success")
+			}
+			return nil
+		case "deny":
+			return &client.Error{Status: 503, Code: "egress_denied"}
+		case "bad":
+			out.(*NodeStatus).Status.Reason = "bad"
+			return nil
+		case "cert":
+			return x509.UnknownAuthorityError{}
+		}
+		return syscall.ECONNRESET
+	case 3:
+		if c.gets < 3 || req.InstanceID == c.first.InstanceID || req.PeerKey != c.first.PeerKey {
+			c.t.Error("unsafe registration replay")
+		}
+		if c.mode == "uncertain" {
+			return syscall.ECONNRESET
+		}
+		if c.mode != "epoch" {
+			out.(*NodeStatus).epoch = 2
+		}
+		return nil
+	}
+	c.t.Error("unexpected registration")
+	c.cancel()
+	return ctx.Err()
+}
+func TestRecoveryBoundaries(t *testing.T) {
+	t.Setenv("IN_TS_TEST", "true")
+	t.Cleanup(netcheck.HookStartCaptivePortalDetection.SetForTest(func(context.Context, *netcheck.Client, *tailcfg.DERPMap, tailcfg.DERPRegionID, func(bool)) (<-chan struct{}, func()) {
+		return syncs.ClosedChan(), func() {}
+	}))
+	relay, err := transport.NewLocalRelay(t.Context(), "127.0.0.1:0", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+	for _, tc := range []struct {
+		mode               string
+		posts, gets, ready int
+		normal             bool
+	}{
+		{"boot", 1, 1, 0, false}, {"deny", 2, 1, 1, false}, {"cert", 2, 1, 1, false}, {"bad", 2, 1, 1, false},
+		{"cancel", 2, 2, 1, true}, {"role", 2, 2, 1, false}, {"revoked", 2, 2, 1, false}, {"key", 2, 2, 1, false}, {"missing", 2, 2, 1, false},
+		{"uncertain", 3, 3, 1, false}, {"epoch", 3, 3, 1, false}, {"late", 3, 3, 2, true}, {"reset", 3, 3, 2, true},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			ready, accepted := 0, 0
+			d := Daemon{NodeID: "creator", Region: relay.Region, KeyPath: filepath.Join(t.TempDir(), "key")}
+			c := &recoveryControl{d: &d, mode: tc.mode, cancel: cancel, t: t}
+			d.Control = c
+			d.Accepted = func(string) { accepted++ }
+			d.Ready = func(NodeStatus) {
+				ready++
+				if ready == 2 {
+					cancel()
+				}
+			}
+			err := d.Run(ctx)
+			if (err == nil) != tc.normal || c.posts != tc.posts || c.gets != tc.gets || ready != tc.ready || accepted != ready || d.IdleFor(0) {
+				t.Fatalf("posts=%d gets=%d ready=%d accepted=%d err=%v", c.posts, c.gets, ready, accepted, err)
+			}
+		})
+	}
+}

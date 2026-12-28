@@ -13,9 +13,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -120,7 +123,9 @@ func TestEgressDaemonProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	daemon := egress.Daemon{Control: cc, NodeID: "creator", Region: &region, KeyPath: filepath.Join(dir, "creator-key"), Upstream: upstream}
-	if err := daemon.Run(context.Background()); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+	defer stop()
+	if err := daemon.Run(ctx); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -145,6 +150,12 @@ func (w egressCheckObserver) WriteHeader(status int) {
 // OIDC creator, mTLS compute, signed grant, loopback DERP/WireGuard and
 // private guest socket. The HTTP fixture substitutes for a local Clash port.
 func TestEgressEncryptedRevocationAndDaemonKill(t *testing.T) {
+	testEncryptedCutoff(t, []string{"revoke", "lease", "lost_reply", "kill"})
+}
+func TestEgressEncryptedDaemonTerm(t *testing.T) {
+	testEncryptedCutoff(t, []string{"term"})
+}
+func testEncryptedCutoff(t *testing.T, actions []string) {
 	isolateEgressRelay()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -197,6 +208,10 @@ func TestEgressEncryptedRevocationAndDaemonKill(t *testing.T) {
 	}
 	// Inspect the actual daemon-to-control HTTP requests over pinned TLS.
 	checked := make(chan string)
+	// Drop a real committed heartbeat reply. No subsequent write is legal
+	// without a successful offline directory observation and a fresh instance.
+	var drop, disconnected, committed atomic.Bool
+	var lostInstance atomic.Value
 	creatorAPI := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, err := io.ReadAll(r.Body)
 		if err != nil || r.Header.Get("Proxy-Authorization") != "" || bytes.Contains(raw, []byte("user:pass")) || bytes.Contains(raw, []byte("dXNlcjpwYXNz")) || bytes.Contains(raw, []byte(proxy.URL)) {
@@ -205,6 +220,45 @@ func TestEgressEncryptedRevocationAndDaemonKill(t *testing.T) {
 			return
 		}
 		r.Body = io.NopCloser(bytes.NewReader(raw))
+		if r.URL.Path == "/v1/egress/nodes" {
+			if r.Method == "POST" && drop.CompareAndSwap(true, false) {
+				var reg egress.Registration
+				if json.Unmarshal(raw, &reg) != nil {
+					t.Error("registration")
+					return
+				}
+				lostInstance.Store(reg.InstanceID)
+				rr := httptest.NewRecorder()
+				f.s.Handler().ServeHTTP(rr, r)
+				if rr.Code != 200 {
+					t.Error("heartbeat did not commit")
+					return
+				}
+				committed.Store(true)
+				select {
+				case <-r.Context().Done():
+				case <-time.After(2 * time.Second):
+				}
+				return
+			}
+			if committed.Load() && r.Method == "GET" {
+				rr := httptest.NewRecorder()
+				f.s.Handler().ServeHTTP(rr, r)
+				var dir egress.Directory
+				if json.Unmarshal(rr.Body.Bytes(), &dir) == nil && len(dir.Nodes) == 1 && dir.Nodes[0].Status.State == "disconnected" {
+					disconnected.Store(true)
+				}
+				w.WriteHeader(rr.Code)
+				_, _ = w.Write(rr.Body.Bytes())
+				return
+			}
+			if committed.Load() && r.Method == "POST" {
+				var reg egress.Registration
+				if !disconnected.Load() || json.Unmarshal(raw, &reg) != nil || reg.InstanceID == lostInstance.Load() {
+					t.Error("unfenced write after lost response")
+				}
+			}
+		}
 		if r.URL.Path == "/v1/egress/grants/check" {
 			var check egress.CheckRequest
 			if json.Unmarshal(raw, &check) == nil && check.GrantID != "" {
@@ -285,7 +339,8 @@ func TestEgressEncryptedRevocationAndDaemonKill(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, action := range []string{"revoke", "lease", "kill"} {
+	var priorEpoch int64
+	for _, action := range actions {
 		pathGrant := "/v1/egress/grants"
 		if action != "revoke" {
 			renew(time.Now().Add(30 * time.Second))
@@ -319,6 +374,9 @@ func TestEgressEncryptedRevocationAndDaemonKill(t *testing.T) {
 		if status, _ := f.request(device, "", "POST", pathCheck, "", badCheck); status != 403 {
 			t.Fatal("compute gained sandbox lookup")
 		}
+		if action == "kill" && (priorEpoch == 0 || g.TargetLeaseEpoch <= priorEpoch) {
+			t.Fatal("target lease did not advance")
+		}
 		if peer == nil {
 			peer = source.ClientForLease(conn.Address, g.TargetLeaseEpoch)
 			defer peer.Close()
@@ -331,8 +389,9 @@ func TestEgressEncryptedRevocationAndDaemonKill(t *testing.T) {
 		if err = os.Chmod(path, 0600); err != nil {
 			t.Fatal(err)
 		}
+		streamPeer := peer
 		go func() {
-			_ = egress.ForwardCreator(ctx, ln, func(ctx context.Context) (net.Conn, error) { return peer.Connect(ctx, conn.Grant) })
+			_ = egress.ForwardCreator(ctx, ln, func(ctx context.Context) (net.Conn, error) { return streamPeer.Connect(ctx, conn.Grant) })
 		}()
 		guest, err := net.Dial("unix", path)
 		if err != nil {
@@ -377,6 +436,13 @@ func TestEgressEncryptedRevocationAndDaemonKill(t *testing.T) {
 			decode[map[string]bool](t, status, raw, 200)
 		} else if action == "lease" {
 			renew(start)
+		} else if action == "lost_reply" {
+			priorEpoch = g.TargetLeaseEpoch
+			drop.Store(true)
+		} else if action == "term" {
+			if err = child.Process.Signal(syscall.SIGTERM); err != nil {
+				t.Fatal(err)
+			}
 		} else if err = child.Process.Kill(); err != nil {
 			t.Fatal(err)
 		}
@@ -389,12 +455,36 @@ func TestEgressEncryptedRevocationAndDaemonKill(t *testing.T) {
 		case <-time.After(time.Until(start.Add(900 * time.Millisecond))):
 			t.Fatal("upstream still active")
 		}
-		if elapsed := time.Since(start); elapsed > 900*time.Millisecond {
+		if elapsed := time.Since(start); elapsed >= 900*time.Millisecond {
 			t.Fatalf("%s took %v", action, elapsed)
 		} else {
 			t.Logf("%s closed guest and upstream in %v", action, elapsed)
 		}
-		if action != "kill" {
+		if action == "lost_reply" {
+			if !committed.Load() {
+				t.Fatal("no committed heartbeat")
+			}
+			peer.Close()
+			peer = nil
+			// Wait for the first new registration, not an arbitrary sleep.
+			limit := time.Now().Add(5 * time.Second)
+			for {
+				status, raw = f.request(f.client, f.alice, "GET", "/v1/egress/nodes", "", nil)
+				dir := decode[egress.Directory](t, status, raw, 200)
+				if disconnected.Load() && len(dir.Nodes) == 1 && dir.Nodes[0].Status.State == "connected" {
+					break
+				}
+				if time.Now().After(limit) {
+					t.Fatal("no recovery after committed heartbeat loss")
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
+		if action == "term" {
+			if err = child.Wait(); err != nil {
+				t.Fatal("daemon did not terminate cleanly")
+			}
+		} else if action != "kill" {
 			if status, _ := f.request(device, "", "POST", pathCheck, "", check); status != 403 {
 				t.Fatal("stale compute recheck accepted")
 			}
