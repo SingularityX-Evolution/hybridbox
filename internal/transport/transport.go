@@ -76,6 +76,7 @@ type Server struct {
 	sshStreams      map[net.Conn]*sshGuard
 	cfg             Config
 	tail            *tailcat.Server
+	proxy           *relayProxy
 	tailMu          sync.RWMutex
 	tailClosed      bool
 	effectiveRegion *tailcfg.DERPRegion
@@ -113,17 +114,33 @@ func NewServer(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, err
 	}
 	effectiveRegion := CloneDERPRegion(cfg.Region, cfg.DisableSTUN)
-	t := &tailcat.Server{Key: k.Private, PresharedKey: k.Public.PresharedKey, Region: effectiveRegion, DERPMapURL: cfg.DERPMapURL, Logf: func(string, ...any) {}}
+	ci := tailcat.ConnInfo{RegionID: -1}
+	if effectiveRegion != nil {
+		ci.Region = []*tailcfg.DERPRegion{effectiveRegion}
+	}
+	proxy, err := prepareRelay(ctx, &ci, cfg.DERPMapURL, true)
+	if err != nil {
+		return nil, err
+	}
+	if len(ci.Region) != 0 {
+		effectiveRegion = ci.Region[0]
+	}
+	t := &tailcat.Server{Key: k.Private, PresharedKey: k.Public.PresharedKey, Region: effectiveRegion, DERPMapURL: cfg.DERPMapURL, Logf: proxy.logf}
+	attempt := proxy.attempt()
 	listener, err := t.Listen(ctx, "tcp", fmt.Sprintf(":%d", port))
+	if err == nil {
+		err = attempt.wait(ctx)
+	}
 	if err != nil {
 		_ = t.Close()
+		proxy.close()
 		return nil, fmt.Errorf("start encrypted transport: %w", err)
 	}
 	obs := NewPathObserver(RegionSTUNEnabled(effectiveRegion), RegionIDOf(effectiveRegion))
 	if cfg.DisableSTUN {
 		obs.SetSTUNEnabled(false)
 	}
-	return &Server{cfg: cfg, tail: t, effectiveRegion: effectiveRegion, obs: obs, listener: listener, active: map[net.Conn]protocol.Grant{}, portStreams: map[net.Conn]*portForwardStream{}, revoked: map[string]bool{}}, nil
+	return &Server{cfg: cfg, tail: t, proxy: proxy, effectiveRegion: effectiveRegion, obs: obs, listener: listener, active: map[net.Conn]protocol.Grant{}, portStreams: map[net.Conn]*portForwardStream{}, revoked: map[string]bool{}}, nil
 }
 func loadKey(path string) (*tailcat.PrivateKey, error) {
 	if path == "" {
@@ -243,6 +260,7 @@ func (s *Server) Close() error {
 		err = s.tail.Close()
 	}
 	s.tailMu.Unlock()
+	s.proxy.close()
 	return err
 }
 func (s *Server) Revoke(id string) {
@@ -613,6 +631,8 @@ func bridge(ctx context.Context, a, b net.Conn) {
 
 type Client struct {
 	tail        *tailcat.Client
+	proxy       *relayProxy
+	prepared    bool
 	mu          sync.Mutex
 	obs         *PathObserver
 	disableSTUN bool
@@ -713,7 +733,15 @@ func (c *Client) ObservePath(ctx context.Context) (protocol.TransportPathStatus,
 		ctx, cancel = context.WithTimeout(ctx, defaultPathPingTimeout)
 		defer cancel()
 	}
-	res, err := c.tail.DiscoPing(ctx)
+	dialCtx, stop, err := c.relayContext(ctx)
+	if err != nil {
+		return c.PathStatus(), err
+	}
+	defer stop()
+	res, err := c.tail.DiscoPing(dialCtx)
+	if err != nil && context.Cause(dialCtx) != nil {
+		err = context.Cause(dialCtx)
+	}
 	c.mu.Lock()
 	obs := c.obs
 	c.mu.Unlock()
@@ -743,7 +771,13 @@ func (c *Client) ProbeSTUNAndObserve(ctx context.Context, stunAddr string) proto
 
 // SetDERPMapURL selects an explicit self-hosted relay map before first use.
 func (c *Client) SetDERPMapURL(url string) { c.tail.DERPMapURL = url }
-func (c *Client) Close() error             { return c.tail.Close() }
+func (c *Client) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	err := c.tail.Close()
+	c.proxy.close()
+	return err
+}
 
 func (c *Client) validateTransportConfig() error {
 	c.mu.Lock()
@@ -774,8 +808,16 @@ func (c *Client) open(ctx context.Context, h protocol.ConnectHeader) (net.Conn, 
 	if err := c.validateTransportConfig(); err != nil {
 		return nil, err
 	}
-	conn, err := c.tail.DialTCPPort(ctx, port)
+	dialCtx, stop, err := c.relayContext(ctx)
 	if err != nil {
+		return nil, err
+	}
+	defer stop()
+	conn, err := c.tail.DialTCPPort(dialCtx, port)
+	if err != nil {
+		if cause := context.Cause(dialCtx); cause != nil {
+			return nil, cause
+		}
 		return nil, err
 	}
 	if d, ok := ctx.Deadline(); ok {

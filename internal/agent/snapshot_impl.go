@@ -21,6 +21,7 @@ import (
 	"unicode"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
+	"github.com/SingularityX-Evolution/hybridbox/internal/hosthttp"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/snapshot"
 )
@@ -1523,13 +1524,8 @@ func newTransferTransport(cfg client.Config) (*transferTransport, error) {
 			tc.Certificates = []tls.Certificate{cert}
 		}
 		ctrl = &http.Client{
-			Timeout: 5 * time.Minute,
-			Transport: &http.Transport{
-				TLSClientConfig:     tc,
-				Proxy:               nil,
-				MaxIdleConns:        32,
-				MaxIdleConnsPerHost: 16,
-			},
+			Timeout:       5 * time.Minute,
+			Transport:     hosthttp.ControlTransport(tc),
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		}
 	}
