@@ -146,6 +146,7 @@ func TestPostgresLifecycle(t *testing.T) {
 		{"SSHReportInvalidation", TestSSHReportInvalidation},
 		{"SSHProjectLeaseInvalidation", TestSSHProjectLeaseInvalidation},
 		{"SSHControlLifecycle", TestSSHControlLifecycle},
+		{"SSHEventScope", TestSSHEventScope},
 		{"SSHConfirmationBatch", TestSSHConfirmationBatch},
 		{"SSHRevoke", TestSSHRevoke},
 		{"SSHRelayAcrossRenewal", TestSSHRelayAcrossRenewal},

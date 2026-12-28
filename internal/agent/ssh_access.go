@@ -64,14 +64,15 @@ type sshCache struct {
 
 // Reconcile only sandboxes with keysets. An unsupported or unhealthy helper
 // must never interrupt the existing commands/report loop.
-func (a *agent) syncSSH(ctx context.Context) {
-	tick := time.NewTicker(time.Second)
+func (a *agent) syncSSH(ctx context.Context, interval time.Duration) {
+	tick := time.NewTicker(interval)
 	defer tick.Stop()
 	states := map[string]*sshCache{}
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-a.sshWake:
 		case <-tick.C:
 		}
 		d, fresh := a.snapshot()
@@ -126,13 +127,18 @@ func (a *agent) reconcileSSH(ctx context.Context, b protocol.Sandbox, st *sshCac
 		}
 	}
 	req := protocol.SSHSyncRequest{SandboxID: b.ID, Generation: b.Generation, BootID: b.BootID, HostPublicKey: st.host}
-	for _, ack := range st.applied {
-		req.Applied = append(req.Applied, ack)
+	report := func(res any) error {
+		req.Applied = req.Applied[:0]
+		for _, ack := range st.applied {
+			req.Applied = append(req.Applied, ack)
+		}
+		return a.control.Do(ctx, "POST", a.leasePath("/v1/nodes/self/ssh-sync"), req, res, "")
 	}
 	var res protocol.SSHSyncReply
-	if e = a.control.Do(ctx, "POST", a.leasePath("/v1/nodes/self/ssh-sync"), req, &res, ""); e != nil {
+	if e = report(&res); e != nil {
 		return e
 	}
+	changed := false
 	for _, p := range res.Desired {
 		if !safeProjection(p, b, st.host, st.signer) {
 			continue
@@ -147,7 +153,13 @@ func (a *agent) reconcileSSH(ctx context.Context, b protocol.Sandbox, st *sshCac
 		ack := reply.SSHState
 		if ack != nil && ack.SandboxID == b.ID && ack.BootID == b.BootID && ack.Slot == p.Slot && ack.Revision == p.Revision && ack.Digest == p.Digest && len(ack.Keys) == 0 {
 			st.applied[p.Slot] = *ack
+			changed = true
 		}
+	}
+	// Acknowledge verified guest writes now, without waiting another tick.
+	// A newer revision has its own wakeup; never loop on a bad projection.
+	if changed {
+		return report(nil)
 	}
 	return nil
 }

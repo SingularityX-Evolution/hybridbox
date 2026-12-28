@@ -212,11 +212,17 @@ func (a *app) sshKeys(ctx context.Context, args []string) error {
 			sub, cancel := context.WithTimeout(ctx, wait)
 			defer cancel()
 			rev := list.Revision
+			if list.AppliedRevision != rev {
+				a.waitProgress("syncing to node (revision %d)", rev)
+			}
+			// Check the event-driven path early, then resume the usual cadence.
+			delay := 100 * time.Millisecond
 			for list.AppliedRevision != rev {
 				select {
 				case <-sub.Done():
 					return fmt.Errorf("key revision %d saved, projection pending: %w", rev, sub.Err())
-				case <-time.After(350 * time.Millisecond):
+				case <-time.After(delay):
+					delay = 350 * time.Millisecond
 				}
 				list = protocol.SSHKeyList{}
 				if e = c.Do(sub, "GET", url, nil, &list, ""); e != nil {
@@ -226,6 +232,7 @@ func (a *app) sshKeys(ctx context.Context, args []string) error {
 					return errors.New("key revision changed while waiting, check ssh key list")
 				}
 			}
+			a.waitProgress("applied revision %d", rev)
 		}
 	}
 	return a.print(list)
