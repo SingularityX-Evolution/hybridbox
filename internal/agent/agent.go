@@ -207,7 +207,7 @@ func Run(parent context.Context, c Config) (returnErr error) {
 			return err
 		}
 		defer a.transport.Close()
-		a.links, err = NewLinkManager(LinkConfig{StateDir: filepath.Join(c.RuntimeStateDir, "links"), NodeID: c.Client.NodeID, Server: a.transport, Endpoint: a.endpoint, Connection: a.linkConnection, Track: a.trackOutbound})
+		a.links, err = NewLinkManager(LinkConfig{GrantPublicKey: a.public, StateDir: filepath.Join(c.RuntimeStateDir, "links"), NodeID: c.Client.NodeID, Server: a.transport, Endpoint: a.endpoint, Connection: a.linkConnection, Track: a.trackOutbound})
 		if err != nil {
 			return err
 		}

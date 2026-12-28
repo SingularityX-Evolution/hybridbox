@@ -536,3 +536,42 @@ func TestRelayCloseDuringDial(t *testing.T) {
 		})
 	}
 }
+
+func TestSharedRelayEventsScopedToRegion(t *testing.T) {
+	testutil.ProxyEnv(t, "http://proxy.test")
+	defer checkRelayRoutes(t)
+	home, away := proxyRegion(), proxyRegion()
+	away.Nodes[0].HostName = "away.example.com"
+	n := nodeTransport{self: transportNode(1, key.NewNode().Public(), key.NewDisco().Public(), 1), homeTargets: map[string]bool{"relay.example.com:9443": true}}
+	var attempts []*relayAttempt
+	for i, r := range []*tailcfg.DERPRegion{home, away} {
+		ci := tailcat.ConnInfo{Region: []*tailcfg.DERPRegion{r}}
+		route, err := prepareRelay(t.Context(), &ci, "", i == 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer route.close()
+		attempts = append(attempts, route.attempt())
+		n.routes.Store(tailcfg.DERPRegionID(i+1), route)
+	}
+	n.relayLog("derphttp: CONNECT dial to %s: %v", "away.example.com:9443", "200 OK")
+	select {
+	case <-attempts[0].ready:
+		t.Fatal("foreign CONNECT completed listener")
+	default:
+	}
+	n.relayLog("derphttp: CONNECT dial to %s: %v", "relay.example.com:9443", "200 OK")
+	if err := attempts[0].wait(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	n.relayLog("magicsock: derp-%d connected; connGen=%v", tailcfg.DERPRegionID(1), 1)
+	select {
+	case <-attempts[1].ready:
+		t.Fatal("home completed remote")
+	default:
+	}
+	n.relayLog("magicsock: derp-%d connected; connGen=%v", tailcfg.DERPRegionID(2), 1)
+	if err := attempts[1].wait(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
