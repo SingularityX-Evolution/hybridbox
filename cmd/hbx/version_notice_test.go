@@ -124,7 +124,7 @@ func TestControlRecommendationTTY(t *testing.T) {
 	if err := client.Save(a.config, cfg); err != nil {
 		t.Fatal(err)
 	}
-	for _, cmd := range []string{"mcp", "__complete", "completion", "daemon", "terminal", "ssh", "ssh-proxy", "ssh-config", "exec", "connect", "port-forward"} {
+	for _, cmd := range []string{"self-test", "update", "mcp", "__complete", "completion", "daemon", "terminal", "ssh", "ssh-proxy", "ssh-config", "exec", "connect", "port-forward"} {
 		a.versionNotice(t.Context(), cmd)()
 	}
 	a.json = true
