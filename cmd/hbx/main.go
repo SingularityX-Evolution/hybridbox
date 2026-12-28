@@ -37,6 +37,7 @@ type exitError struct {
 func (e *exitError) Error() string { return e.message }
 
 type app struct {
+	observeRegistration                   func(*client.Client, client.Config)
 	config, loadedPath, remoteKey         string
 	implicitConfig                        bool
 	json, quiet, explicitConfig, homeOnly bool
@@ -119,7 +120,7 @@ func (a *app) dispatch(ctx context.Context, args []string) error {
 	if a.implicitConfig && a.config == "" && args[0] == "mcp" {
 		return usageError("mcp requires an absolute user home directory or explicit --config")
 	}
-	finish := a.updateNotice(ctx, args[0])
+	finish := a.versionNotice(ctx, args[0])
 	defer finish()
 	switch args[0] {
 	case "whoami":
@@ -143,7 +144,7 @@ func (a *app) dispatch(ctx context.Context, args []string) error {
 	case "egress":
 		return a.egressCommand(ctx, args[1:])
 	case "daemon":
-		return runDaemon(a, ctx, args[1:])
+		return a.runObservedDaemon(ctx, args[1:])
 	case "metering":
 		if len(args) > 1 && args[1] == "adjust" {
 			return a.hostCommand(ctx, "metering adjust", args[2:])
@@ -352,7 +353,14 @@ func (a *app) open() (*client.Client, client.Config, error) {
 	if cfg.Token == "" && cfg.KeyFile == "" {
 		return nil, cfg, &cliError{3, errors.New("login required; run hbx login")}
 	}
-	c, e := client.New(cfg)
+	if a.observeRegistration != nil {
+		c, err := client.New(cfg)
+		if err == nil {
+			a.observeRegistration(c, cfg)
+		}
+		return c, cfg, err
+	}
+	c, e := client.NewCLI(cfg, version)
 	return c, cfg, e
 }
 

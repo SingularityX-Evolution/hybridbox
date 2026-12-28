@@ -1309,9 +1309,20 @@ function computerParts(node) {
     memory: [`${formatGiB(capacity.allocated_memory_mib || 0)} / ${formatGiB(limits.max_memory_mib)} GiB`, capacity.allocated_memory_mib || 0, limits.max_memory_mib]};
 }
 // Everything that is shown of a computer, as it is shown: free disk moves by bytes at every report, "148 GiB" does not.
+function computerVersion(node) {
+  const info = node.version_summary || {};
+  const running = info.running_version || node.status?.agent_version;
+  const valid = value => typeof value === 'string' && /^v\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(value) && !/dirty|-\d+-g[0-9a-f]+$/i.test(value);
+  const states = {current: t('node.current'), available: t('node.available'), security: t('node.security'), compatibility: t('node.compatibility')};
+  const state = valid(running) && Object.hasOwn(states, info.state) ? info.state : 'unknown';
+  const current = valid(running) ? running : labels.unknown;
+  const pair = valid(info.recommended_version) ? live`${current} → ${info.recommended_version}` : current;
+  const deadline = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(info.drain_deadline) ? info.drain_deadline : '';
+  return {state, pair, label: states[state] || labels.unknown, deadline, digest: info.digest_prefix, blocked: info.would_block === true};
+}
 function computerShown(node) {
   const {limits, capacity, state, runtime, cpu, memory} = computerParts(node);
-  return [node.id, node.name, node.project, node.owner_kind, node.owner, node.owner ? personName(node.owner) : '', state, runtime, cpu, memory, bytes(capacity.disk_free_bytes), limits.min_free_disk_gib, capacity.reserved_vcpu, capacity.reserved_memory_mib, computerProblem(node), Boolean(node.status), node.status?.reason, node.setup?.message, node.access_verified_at, node.capabilities?.map(cap => [cap.runtime, cap.arch, cap.available, cap.network_isolation, cap.reason]), usableNode(node), nodeRuntimeReady(node)];
+  return [computerVersion(node), node.id, node.name, node.project, node.owner_kind, node.owner, node.owner ? personName(node.owner) : '', state, runtime, cpu, memory, bytes(capacity.disk_free_bytes), limits.min_free_disk_gib, capacity.reserved_vcpu, capacity.reserved_memory_mib, computerProblem(node), Boolean(node.status), node.status?.reason, node.setup?.message, node.access_verified_at, node.capabilities?.map(cap => [cap.runtime, cap.arch, cap.available, cap.network_isolation, cap.reason]), usableNode(node), nodeRuntimeReady(node)];
 }
 function computerProblem(node) { return !nodeOnline(node) ? t('node.seen', {time: ago(node.last_seen)}) : node.setup?.state === 'failed' && node.setup.message ? briefReason(node.setup.message) : node.status?.reason && !nodeRuntimeReady(node) ? briefReason(node.status.reason) : ''; }
 function computerRow(node, opened) {
@@ -1320,6 +1331,11 @@ function computerRow(node, opened) {
   const open = el('button', 'row-open'); open.type = 'button'; open.dataset.computer = node.id; open.dataset.key = 'computer:' + node.id; if (selected) open.setAttribute('aria-current', 'true');
   open.append(el('strong', '', node.name)); open.title = node.id; open.addEventListener('click', () => selectComputer(node.id));
   const status = el('span', 'row-state'); status.append(badge(state.state, state.label));
+  const version = computerVersion(node);
+  const stamp = el('span', 'version-stamp', live`${version.pair} · ${version.label}`);
+  stamp.dataset.state = version.state;
+  attr(stamp, 'title', live`${version.pair} · ${version.label} ${version.deadline}`);
+  status.append(stamp);
   const load = el('span', 'row-load'); if (node.status) load.append(usageBar('vCPU', ...cpu), usageBar(t('detail.memory'), ...memory));
   const actions = el('div', 'row-actions');
   if (canWrite() && app.connected && usableNode(node)) { const create = el('button', 'icon-button'), label = t('node.createOn', {name: node.name}); create.type = 'button'; create.dataset.key = 'create:' + node.id; create.append(icon('plus')); attr(create, 'aria-label', label); attr(create, 'title', label); create.addEventListener('click', () => openCreate(node.id)); actions.append(create); }
@@ -1351,7 +1367,13 @@ function renderComputer(node) {
     const checks = part(t('node.checks')), facts = el('dl', 'facts');
     const verified = Date.parse(node.access_verified_at) > 0;
     for (const [label, value, id] of [[t('detail.runtime'), runtime || '—'], [t('node.lastSeen'), time(node.last_seen), 'computer-seen'], ...(node.owner_kind === 'project' ? [[t('node.accessChecked'), verified ? time(node.access_verified_at) : t('node.accessNever')]] : []), [t('node.owner'), node.owner_kind === 'project' ? t('node.sharedByWorkspace') : node.owner ? personName(node.owner) : '—']]) { const cell = el('dd', '', value); if (id) cell.id = id; facts.append(el('dt', '', label), cell); }
+    const version = computerVersion(node), release = el('dd', 'node-version');
+    release.append(el('span', 'mono', version.pair), badge(version.state === 'current' ? 'ready' : 'unknown', version.label));
+    facts.append(el('dt', '', t('node.version')), release);
+    if (version.digest) facts.append(el('dt', '', t('node.digest')), el('dd', 'mono', version.digest));
+    if (version.deadline) facts.append(el('dt', '', t('node.deadline')), el('dd', 'mono', version.deadline));
     checks.append(facts);
+    if (version.blocked) checks.append(el('p', 'quiet', t('node.observation')));
     const more = el('details', 'more'); more.open = expanded; const summary = el('summary', '', t('detail.technical')); summary.dataset.key = 'more:' + node.id; const technical = el('dl', 'facts');
     for (const [label, value] of [[t('node.id'), node.id], [t('node.workspace'), node.project], [t('detail.ownerId'), node.owner || '—']]) technical.append(el('dt', '', label), el('dd', 'mono', value));
     for (const cap of node.capabilities || []) technical.append(el('dt', '', `${cap.runtime} / ${cap.arch}`), el('dd', '', live`${cap.available ? t('node.runtime.available') : t('node.runtime.unavailable')} · ${cap.network_isolation ? t('node.runtime.isolated') : t('node.runtime.notIsolated')}${cap.reason ? live` · ${codeText(cap.reason)}` : ''}`));

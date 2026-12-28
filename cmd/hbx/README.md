@@ -12,7 +12,7 @@ Global flags work before and after the command until `--`. Use `--json` or `-o j
 
 With one eligible node and one advertised environment, run `hbx create dev --egress offline` and inspect it with `hbx get dev`. You can omit the name, select `--node ID --env-id ID` or keep using a local manifest. Create, start, stop and delete wait up to five minutes by default. Use `--ready-timeout 10m` or `--no-wait` and track the returned operation ID. Scripted sandbox and snapshot deletes require `--yes`. Aliases include `ls`, `rm` and `forward`. For guest environment variables use `hbx exec dev --env-file vars -e MODE=test -- printenv MODE`.
 
-Run `hbx completion bash` (or zsh, fish, powershell) to generate a completion script. `hbx update --check` compares releases. `hbx update` verifies the release binary against SHA256SUMS before replacement. Use `--version TAG` for a specific release. Downgrading or replacing an untagged build requires `--force`. Tagged builds check for releases at most daily in interactive sessions. Disable the notice with `-q` or `HBX_NO_UPDATE_CHECK=1`.
+Run `hbx completion bash` (or zsh, fish, powershell) to generate a completion script. `hbx update --check` compares releases. `hbx update` verifies the release binary against SHA256SUMS before replacement. Use `--version TAG` for a specific release. Downgrading or replacing an untagged build requires `--force`. Tagged builds check for releases at most daily in interactive sessions. Disable the notice with `-q`, `HBX_NO_UPDATE_CHECK=1` or `HBX_UPDATE_MODE=off`. A configured control server can publish a platform-specific [version advisory](../../docs/version-advisories.md).
 
 See the [agent skill](../../skills/hybridbox/SKILL.md) for automation and `hbx mcp init` examples.
 

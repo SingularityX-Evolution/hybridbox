@@ -63,7 +63,7 @@ Control overrides may precede or follow mcp. Only use trusted control endpoints.
 		if opts.project != "" {
 			cfg.Project = opts.project
 		}
-		return client.New(cfg)
+		return client.NewCLI(cfg, version)
 	}
 	server := mcp.Server{Version: version, Tools: sandboxTools(open)}
 	return server.Serve(ctx, a.in, a.out)

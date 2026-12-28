@@ -25,12 +25,14 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/component"
 	"github.com/SingularityX-Evolution/hybridbox/internal/oidcnet"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/coreos/go-oidc/v3/oidc"
 )
 
 type Config struct {
+	UpdatePolicyFile                                                                  string   `json:"-"`
 	EgressChoice                                                                      string   `json:"egress_choice"`
 	AllowNodePublicEgressProjects                                                     []string `json:"allow_node_public_egress_projects"`
 	ManagedRelays                                                                     []string `json:"managed_relays"`
@@ -63,6 +65,7 @@ type Config struct {
 	RemoteFactories                      map[string]RemoteProviderFactory
 }
 type Server struct {
+	updates            *component.Policy
 	admission          admissionState
 	cancelM2           context.CancelFunc
 	closeOnce          sync.Once
@@ -229,6 +232,10 @@ func newServer(parent context.Context, cfg Config, recovery bool) (*Server, erro
 	if err := cfg.configureWorkloadPKI(); err != nil {
 		return nil, err
 	}
+	updates, err := loadUpdatePolicy(cfg.UpdatePolicyFile)
+	if err != nil {
+		return nil, err
+	}
 	remote, err := configuredRemote(cfg)
 	if err != nil {
 		return nil, err
@@ -276,7 +283,7 @@ func newServer(parent context.Context, cfg Config, recovery bool) (*Server, erro
 		_ = st.close()
 		return nil, e
 	}
-	s := &Server{cfg: cfg, store: st, now: time.Now, remote: remote, remoteInFlight: map[string]bool{}, listeningPorts: map[string]sandboxListeningPorts{}, nodeLeases: map[string]protocol.NodeLease{}}
+	s := &Server{cfg: cfg, updates: updates, store: st, now: time.Now, remote: remote, remoteInFlight: map[string]bool{}, listeningPorts: map[string]sandboxListeningPorts{}, nodeLeases: map[string]protocol.NodeLease{}}
 	s.tenant = newTenantAuthorizer(s)
 	s.metering = newMeteringRecorder(s)
 	s.egress = newEgressPolicyHook(s)
@@ -441,7 +448,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		if v == "" {
 			v = "dev"
 		}
-		write(w, 200, map[string]string{"api_version": protocol.Version, "version": v, "oidc_client_id": s.cfg.ClientID, "oidc_issuer": issuer})
+		document := map[string]any{"api_version": protocol.Version, "version": v, "oidc_client_id": s.cfg.ClientID, "oidc_issuer": issuer}
+		if values := r.URL.Query()["updates"]; len(values) == 1 && values[0] == "1" && s.updates != nil {
+			document["updates"] = s.updates
+		}
+		write(w, 200, document)
 		return
 	}
 	if r.URL.Path == "/healthz" && r.Method == http.MethodGet {
@@ -486,6 +497,19 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		a, e = s.authenticate(r)
 		if e != nil {
 			writeError(w, e)
+			return
+		}
+	}
+	// Decode this optional background request outside the shared database lock.
+	var snapshot *component.Status
+	if r.Method == "POST" && r.URL.Path == "/v1/component-status" {
+		if !s.componentEnabled() {
+			writeError(w, fail(404, "not_found", "endpoint not found"))
+			return
+		}
+		snapshot = new(component.Status)
+		if err := read(r, snapshot); err != nil {
+			writeError(w, err)
 			return
 		}
 	}
@@ -543,7 +567,15 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	e = s.route(w, r, a)
+	if snapshot != nil {
+		if projects := r.Header.Values("X-HBX-Project"); len(projects) > 1 || len(projects) == 1 && strings.TrimSpace(projects[0]) != a.project {
+			writeError(w, fail(403, "component_denied", "project mismatch"))
+			return
+		}
+		e = s.componentStatus(w, a, *snapshot)
+	} else {
+		e = s.route(w, r, a)
+	}
 	if e != nil {
 		writeError(w, e)
 	}
@@ -654,7 +686,7 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, a actor) error {
 	if a.node != nil {
 		switch {
 		case path == "/v1/nodes/self" && r.Method == "GET":
-			write(w, 200, publicNode(*a.node))
+			write(w, 200, s.nodeWithSummary(*a.node))
 			return nil
 		case path == "/v1/nodes/self/ssh-sync" && r.Method == "POST":
 			return s.sshSync(w, r, a)
@@ -749,14 +781,17 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, a actor) error {
 		if !allowed {
 			return fail(404, "not_found", "node not found")
 		}
-		write(w, 200, publicNode(n))
+		write(w, 200, s.nodeWithSummary(n))
 		return nil
 	case path == "/v1/nodes" && r.Method == "GET":
-		v, e := list[protocol.Node](s.store.db, "node")
+		objects, e := listKinds(s.store.db, s.inventoryKinds("node")...)
 		if e != nil {
 			return e
 		}
-		v = visibleNodes(a, v)
+		v, e := s.visibleNodes(a, objects)
+		if e != nil {
+			return e
+		}
 		write(w, 200, v)
 		return nil
 	case path == "/v1/sandboxes" && r.Method == "GET":

@@ -18,8 +18,11 @@ test "$(scripts/go env GOVERSION)" = go1.27.2 || {
 }
 scripts/go mod verify
 mkdir -p bin
-# Version stamped into hbx; falls back to "dev" outside a git checkout.
+# Stamp all version-reporting components together. This falls back to "dev" outside a git checkout.
 hbx_version=$(git describe --tags --always --dirty 2>/dev/null || echo dev)
+if [ -n "${HBX_RELEASE_TAG:-}" ]; then
+  test "$hbx_version" = "$HBX_RELEASE_TAG" || { echo "release tag mismatch" >&2; exit 1; }
+fi
 built_files=""
 build_one() {
   target_os=$1 target_arch=$2 command=$3
@@ -98,8 +101,8 @@ for target in darwin-arm64 linux-arm64 linux-amd64; do
   build_one "$target_os" "$target_arch" sbx-relay
   build_hbx "$target_os" "$target_arch"
   if [ "$target_os" = linux ]; then
-    build_one "$target_os" "$target_arch" sbx-host-helper
-    build_one "$target_os" "$target_arch" sbx-guest-helper
+    build_one "$target_os" "$target_arch" sbx-host-helper -ldflags "-X main.version=$hbx_version"
+    build_one "$target_os" "$target_arch" sbx-guest-helper -ldflags "-X main.version=$hbx_version"
   else
     build_one "$target_os" "$target_arch" sbx-runtime-smoke
   fi

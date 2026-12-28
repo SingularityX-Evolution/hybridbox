@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/component"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
 )
@@ -44,6 +45,10 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 		return e
 	}
 	out := protocol.Desired{Commands: []protocol.Command{}, Sandboxes: []protocol.Sandbox{}, Services: []protocol.Service{}, Links: []protocol.Link{}, RevokedGrants: []string{}, PolicyRevision: revision, GrantPublicKey: s.publicKey(), SupportsListeningPorts: true, SupportsRevocationEvents: true}
+	if s.updates != nil {
+		out.SupportsComponentStatusV1 = s.componentEnabled()
+		out.UpdatePolicyRevision = s.updates.Revision
+	}
 	out.LeaseEpoch = lease.Epoch
 	out.SupportsSSHAccessV1 = true
 	byID := map[string]protocol.Sandbox{}
@@ -317,6 +322,7 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 			return err
 		}
 		status := *req.Status
+		status.AgentVersion = component.Version(status.AgentVersion)
 		status.CheckedAt = s.now()
 		n.Status = &status
 	}

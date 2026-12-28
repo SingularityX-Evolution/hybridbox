@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/component"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/creack/pty"
 )
@@ -49,6 +50,7 @@ type MountRequest struct {
 	Network  []EndpointMapping `json:"network,omitempty"`
 }
 type Reply struct {
+	component.Build
 	SSHState       *protocol.SSHProjection       `json:"ssh_state,omitempty"`
 	HostKey        string                        `json:"host_key,omitempty"`
 	SandboxID      string                        `json:"sandbox_id,omitempty"`
@@ -63,6 +65,10 @@ type Reply struct {
 }
 
 func ServeHelper(ctx context.Context, in io.Reader, out io.Writer) error {
+	return ServeVersionedHelper(ctx, in, out, "dev")
+}
+
+func ServeVersionedHelper(ctx context.Context, in io.Reader, out io.Writer, version string) error {
 	raw, err := io.ReadAll(io.LimitReader(in, (8<<20)+1))
 	if err != nil || len(raw) > 8<<20 {
 		return errors.New("helper request too large or unreadable")
@@ -78,6 +84,9 @@ func ServeHelper(ctx context.Context, in io.Reader, out io.Writer) error {
 		return errors.New("extra helper input")
 	}
 	reply := Handle(ctx, req)
+	if req.Action == "ready" && reply.Error == "" {
+		reply.Build = component.RuntimeBuild(version, "ready", "exec", "list-ports", "ssh-serve")
+	}
 	return json.NewEncoder(out).Encode(reply)
 }
 func Handle(ctx context.Context, req Request) Reply {

@@ -476,7 +476,7 @@ func (a *agent) ready(ctx context.Context, b protocol.Sandbox, state protocol.Ru
 		return state, err
 	}
 	ssh := a.guest(ep)
-	boot, err := ssh.Ready(ctx)
+	boot, err := guestReady(ctx, ssh, &state)
 	if err != nil {
 		return state, err
 	}

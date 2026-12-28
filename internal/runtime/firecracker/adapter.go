@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"sync/atomic"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/component"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
 	"github.com/SingularityX-Evolution/hybridbox/internal/warmpool"
@@ -23,10 +24,11 @@ type Config struct {
 	Runner                 runtimeutil.Runner
 }
 type Adapter struct {
-	cow  atomic.Value
-	pool warmpool.Manager
-	cfg  Config
-	run  runtimeutil.Runner
+	probe atomic.Pointer[component.Status]
+	cow   atomic.Value
+	pool  warmpool.Manager
+	cfg   Config
+	run   runtimeutil.Runner
 }
 type Request struct {
 	TenantCapacity bool                 `json:"tenant_capacity,omitempty"`
@@ -44,6 +46,11 @@ type Request struct {
 	RecoveryOnly   bool                 `json:"recovery_only,omitempty"`
 }
 type Response struct {
+	component.Build
+	ArtifactSHA256       string                 `json:"artifact_sha256,omitempty"`
+	RootUpdateMode       component.Mode         `json:"root_update_mode,omitempty"`
+	ExpectedHelperSHA256 string                 `json:"expected_helper_sha256,omitempty"`
+	MeasuredHelperSHA256 string                 `json:"measured_helper_sha256,omitempty"`
 	VerifiedHelperSHA256 string                 `json:"verified_helper_sha256,omitempty"`
 	WorkspaceExists      bool                   `json:"workspace_exists,omitempty"`
 	CoW                  protocol.CoWMode       `json:"cow,omitempty"`
@@ -114,8 +121,20 @@ func (a *Adapter) Probe(ctx context.Context) protocol.Capability {
 		c.Reason = e.Error()
 		return c
 	}
+	if !r.Build.Normalize() {
+		r.Build = component.Build{Version: component.Unknown}
+	}
+	if !component.ValidDigest(r.ArtifactSHA256) {
+		r.ArtifactSHA256 = component.Unknown
+	}
+	if !r.RootUpdateMode.Valid() {
+		r.RootUpdateMode = component.Off
+	}
+	a.probe.Store(&component.Status{Build: r.Build, Role: "host_helper", OS: runtime.GOOS, Arch: runtime.GOARCH, ArtifactSHA256: r.ArtifactSHA256, EffectiveMode: r.RootUpdateMode})
 	return r.Capability
 }
+
+func (a *Adapter) HelperStatus() *component.Status { return a.probe.Load() }
 func (a *Adapter) Capacity(ctx context.Context) (protocol.NodeCapacity, error) {
 	return a.capacity(ctx, len(a.pool.Status().Buckets) > 0)
 }
@@ -163,6 +182,7 @@ func (a *Adapter) start(ctx context.Context, action string, s protocol.Sandbox, 
 	seeded := q.CoW == protocol.CoWModeOverlayRO || q.CoW == protocol.CoWModeReflink
 	if e == nil && seeded && r.VerifiedHelperSHA256 == helper.SHA256 && r.State.ID == s.ID &&
 		r.State.State == "running" && r.State.Ready && r.State.BootID != "" {
+		r.State.ExpectedHelperSHA256, r.State.MeasuredHelperSHA256 = helper.SHA256, r.VerifiedHelperSHA256
 		return r.State, nil
 	}
 	r.State.Ready = false
@@ -190,6 +210,7 @@ func (a *Adapter) start(ctx context.Context, action string, s protocol.Sandbox, 
 }
 func (a *Adapter) Inspect(ctx context.Context, id string) (protocol.RuntimeState, error) {
 	r, e := a.call(ctx, Request{Action: "inspect", ID: id})
+	r.State.ExpectedHelperSHA256, r.State.MeasuredHelperSHA256 = r.ExpectedHelperSHA256, r.MeasuredHelperSHA256
 	return r.State, e
 }
 func (a *Adapter) Stop(ctx context.Context, id string, force bool) (protocol.RuntimeState, error) {

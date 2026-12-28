@@ -99,7 +99,7 @@ func (a *agent) readyHostStorage(ctx context.Context, b protocol.Sandbox, state 
 		return fail("HostStorageEndpointUnavailable", e)
 	}
 	ssh := a.guest(ep)
-	boot, e := ssh.Ready(ctx)
+	boot, e := guestReady(ctx, ssh, &state)
 	if e != nil {
 		reason := "HostStorageGuestHelperUnavailable"
 		if ctx.Err() != nil {

@@ -191,7 +191,7 @@ func (a *app) project(ctx context.Context, args []string) error {
 	}
 	current := cfg.Project
 	cfg.Project = ""
-	c, err := client.New(cfg)
+	c, err := client.NewCLI(cfg, version)
 	if err != nil {
 		return err
 	}
@@ -243,7 +243,7 @@ func (a *app) project(ctx context.Context, args []string) error {
 }
 
 func (a *app) selectProject(ctx context.Context, cfg client.Config) error {
-	c, err := client.New(cfg)
+	c, err := client.NewCLI(cfg, version)
 	if err != nil {
 		return err
 	}

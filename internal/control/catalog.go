@@ -1,19 +1,47 @@
 package control
 
 import (
+	"encoding/json"
 	"net/http"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/component"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
-func visibleNodes(a actor, nodes []protocol.Node) []protocol.Node {
+func (s *Server) inventoryKinds(kinds ...string) []string {
+	if s.componentEnabled() {
+		return append(kinds, componentKind)
+	}
+	return kinds
+}
+func (s *Server) visibleNodes(a actor, objects []storedObject) ([]protocol.Node, error) {
+	nodes, err := decodeKind[protocol.Node](objects, "node")
+	if err != nil {
+		return nil, err
+	}
+	snapshots := make(map[string]component.Status)
+	for _, o := range objects {
+		if o.kind != componentKind {
+			continue
+		}
+		var v component.Status
+		if json.Unmarshal(o.data, &v) == nil {
+			snapshots[o.id] = v
+		}
+	}
 	out := nodes[:0]
 	for _, n := range nodes {
 		if a.projects[n.Project] {
-			out = append(out, publicNode(n))
+			n = publicNode(n)
+			role := "agent"
+			if n.Role == protocol.NodeRoleEgressOnly {
+				role = "daemon"
+			}
+			s.summarizeNode(&n, snapshots[componentID(s.projectOf(n.Project), n.ID, role)])
+			out = append(out, n)
 		}
 	}
-	return out
+	return out, nil
 }
 
 func visibleStorage(a actor, profiles []protocol.StorageProfile) []protocol.StorageProfile {
@@ -29,15 +57,15 @@ func visibleStorage(a actor, profiles []protocol.StorageProfile) []protocol.Stor
 // catalog preserves the four individual directory endpoints' visibility while
 // authenticating once and reading one snapshot under the existing server lock.
 func (s *Server) catalog(w http.ResponseWriter, r *http.Request, a actor) error {
-	objects, err := listKinds(s.store.db, "node", "sandbox", "operation", "storage", "managed-process", "sandbox-shares", "revoked-member")
+	objects, err := listKinds(s.store.db, s.inventoryKinds("node", "sandbox", "operation", "storage", "managed-process", "sandbox-shares", "revoked-member")...)
 	if err != nil {
 		return err
 	}
-	nodes, err := decodeKind[protocol.Node](objects, "node")
+	nodes, err := s.visibleNodes(a, objects)
 	if err != nil {
 		return err
 	}
-	nodes = visibleNodes(a, nodes)
+
 	sandboxes, visible, err := s.sandboxInventory(a, objects)
 	if err != nil {
 		return err

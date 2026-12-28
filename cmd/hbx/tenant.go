@@ -188,7 +188,7 @@ func runTenant(a *app, ctx context.Context, args []string) error {
 	if action == "use" {
 		return a.selectProject(ctx, cfg)
 	}
-	c, err := client.New(cfg)
+	c, err := client.NewCLI(cfg, version)
 	if err != nil {
 		return err
 	}
