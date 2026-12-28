@@ -101,6 +101,9 @@ func (s *Server) loadSessions() error {
 				profile: displayProfile{row.Name, row.Username, row.Email, s.profilePicture(row.Picture)}}
 		}
 	}
+	for _, old := range s.sessionVictims(nil, "") {
+		delete(s.sessions, old.id)
+	}
 	s.store = st
 	// Prove writability before accepting logins and purge expired entries.
 	if err := s.saveSessions(); err != nil {

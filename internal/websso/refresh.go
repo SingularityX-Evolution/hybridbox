@@ -13,6 +13,10 @@ import (
 
 const maxTokenBytes = 16384
 
+// Allow time for both the control lookup and the bridge's independent check.
+// A transient provider outage must not turn into an expired bearer in flight.
+const idTokenMargin = 30 * time.Second
+
 var errRefreshUnavailable = errors.New("OIDC refresh unavailable")
 
 func (s *Server) deadline(last, absolute time.Time) time.Time {
@@ -33,20 +37,23 @@ func (s *Server) sessionCookie(w http.ResponseWriter, id string, expires time.Ti
 // polling writes, and never move the absolute deadline established at login.
 func (s *Server) slideSession(w http.ResponseWriter, v *session) {
 	idle := time.Duration(s.cfg.SessionIdleTTLSeconds) * time.Second
-	if idle == 0 {
-		return
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
-	if s.sessions[v.id] != v || !now.Before(v.expires) || !v.expires.Before(v.absoluteExpires) ||
-		now.Sub(v.lastActive) < min(time.Minute, idle/10) {
+	if s.sessions[v.id] != v || !now.Before(v.expires) {
 		return
 	}
-	last, end := v.lastActive, v.expires
-	v.lastActive, v.expires = now, s.deadline(now, v.absoluteExpires)
+	// Track LRU even with idle renewal disabled. Coalesce writes by the
+	// last issued deadline, independently of how frequently the UI polls.
+	v.lastActive = now
+	if idle == 0 || !v.expires.Before(v.absoluteExpires) ||
+		now.Add(idle).Sub(v.expires) < min(time.Minute, idle/10) {
+		return
+	}
+	end := v.expires
+	v.expires = s.deadline(now, v.absoluteExpires)
 	if s.saveSessions() != nil {
-		v.lastActive, v.expires = last, end
+		v.expires = end
 		return
 	}
 	s.sessionCookie(w, v.id, v.expires)
@@ -64,8 +71,17 @@ func (s *Server) token(v *session) string {
 	return v.token
 }
 
-// Caller holds Server.mu. An unexpired ID token remains usable through a
-// temporary outage. Never send expired credentials to control or the bridge.
+// Only a 401 for a superseded or nearly expired bearer can be transient.
+// Never soften an explicit membership denial or a subject mismatch.
+func (s *Server) staleBearer(v *session, token string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	return s.sessions[v.id] == v && now.Before(v.expires) && v.refreshToken != "" &&
+		(v.token != token || v.idExpires.Sub(now) <= idTokenMargin)
+}
+
+// Caller holds Server.mu. Never forward a borderline token during backoff.
 func (s *Server) tokenState(v *session) (string, bool, error) {
 	now := s.now()
 	if s.closing {
@@ -80,7 +96,7 @@ func (s *Server) tokenState(v *session) (string, bool, error) {
 	if !now.Before(v.retryAfter) && (v.pendingID != "" || v.idExpires.Sub(now) <= 5*time.Minute) {
 		return "", true, nil
 	}
-	if !now.Before(v.idExpires) {
+	if v.idExpires.Sub(now) <= idTokenMargin {
 		return "", false, errRefreshUnavailable
 	}
 	return v.token, false, nil
@@ -129,11 +145,36 @@ func (s *Server) rotate(v *session, refresh, raw, subject string) (string, error
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	ctx = oidc.ClientContext(ctx, s.oidcClient)
+	var id *oidc.IDToken
+	var err error
+	if raw != "" {
+		// In go-oidc v3.21 the typed expiry error follows signature,
+		// issuer and audience checks. Never install an expired candidate.
+		id, err = s.verifier.Verify(ctx, raw)
+		var expired *oidc.TokenExpiredError
+		if (errors.As(err, &expired) && !expired.Expiry.IsZero()) ||
+			(err == nil && id.Subject == subject && id.Expiry.Sub(s.now()) <= idTokenMargin) {
+			// Discard only this pending response. The already rotated grant
+			// survives an outage or restart during the next exchange.
+			s.mu.Lock()
+			if s.sessions[v.id] != v || !s.now().Before(v.expires) || v.pendingID != raw {
+				s.mu.Unlock()
+				return "", errDenied
+			}
+			v.pendingID = ""
+			err = s.commitBinding()
+			s.mu.Unlock()
+			if err != nil {
+				return "", err
+			}
+			raw = ""
+		}
+	}
 	if raw == "" {
-		next, err := s.refreshOAuth.TokenSource(ctx, &oauth2.Token{RefreshToken: refresh}).Token()
-		if err != nil {
+		next, exchangeErr := s.refreshOAuth.TokenSource(ctx, &oauth2.Token{RefreshToken: refresh}).Token()
+		if exchangeErr != nil {
 			var failure *oauth2.RetrieveError
-			if errors.As(err, &failure) && (failure.ErrorCode == "invalid_grant" ||
+			if errors.As(exchangeErr, &failure) && (failure.ErrorCode == "invalid_grant" ||
 				failure.Response != nil && (failure.Response.StatusCode == 400 || failure.Response.StatusCode == 401)) {
 				s.remove(v.id)
 				return "", errDenied
@@ -144,12 +185,12 @@ func (s *Server) rotate(v *session, refresh, raw, subject string) (string, error
 		if next.RefreshToken != "" {
 			refresh = next.RefreshToken
 		}
+		if raw == "" || len(raw) > maxTokenBytes || len(refresh) > maxTokenBytes {
+			s.remove(v.id)
+			return "", errDenied
+		}
+		id, err = s.verifier.Verify(ctx, raw)
 	}
-	if raw == "" || len(raw) > maxTokenBytes || len(refresh) > maxTokenBytes {
-		s.remove(v.id)
-		return "", errDenied
-	}
-	id, err := s.verifier.Verify(ctx, raw)
 	// go-oidc formats (rather than wraps) remote JWKS errors. Hold the
 	// response for re-verification, never replay the consumed grant or use
 	// the candidate as a bearer before signature and claim verification.
@@ -190,6 +231,9 @@ func (s *Server) rotate(v *session, refresh, raw, subject string) (string, error
 	if err != nil {
 		return "", err
 	}
+	if id.Expiry.Sub(s.now()) <= idTokenMargin {
+		return "", errRefreshUnavailable
+	}
 	return raw, nil
 }
 
@@ -207,7 +251,7 @@ func (s *Server) retryRefresh(v *session, pending, refresh string) (string, erro
 			return "", err
 		}
 	}
-	if now.Before(v.idExpires) {
+	if v.idExpires.Sub(now) > idTokenMargin {
 		return v.token, nil
 	}
 	return "", errRefreshUnavailable

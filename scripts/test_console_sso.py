@@ -129,6 +129,25 @@ class SSOTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'runtime directory'):
             start()
 
+    def test_bridge_capacity_allows_full_generation_overlap(self):
+        headers = self.headers()
+        limit = console_sso.MAX_BRIDGE_SESSIONS
+        self.assertGreaterEqual(limit, 2 * 256)
+        # Keep the previous generation alive while all 256 browser sessions rotate.
+        with patch.object(console_sso, 'UserConsole') as console_class:
+            console_class.return_value.expires = time.time() + 600
+            for index in range(limit):
+                headers['X-Sbx-Session'] = f'{index:043d}'
+                self.app.authenticate(headers)
+            self.assertEqual(len(self.app.sessions), limit)
+            headers['X-Sbx-Session'] = f'{limit:043d}'
+            with self.assertRaises(console_sso.APIError) as raised:
+                self.app.authenticate(headers)
+            self.assertEqual((raised.exception.status, raised.exception.code), (503, 'session_limit'))
+            self.app.close(f'{0:043d}')
+            self.app.authenticate(headers)
+            self.assertEqual(len(self.app.sessions), limit)
+
     def test_two_users_get_distinct_cli_configs_and_no_demo_fallback(self):
         for name in self.tokens:
             status, value = self.request(user=name)

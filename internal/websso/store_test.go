@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
+	"golang.org/x/sys/unix"
 )
 
 func storeConfig(t *testing.T, f *fixture) Config {
@@ -178,6 +180,16 @@ func TestStoreRejectsCorruptionAndUnsafePaths(t *testing.T) {
 	bad = cfg
 	bad.PublicOrigin = "https://other.example"
 	reject(bad)
+	keyDir := filepath.Dir(cfg.SessionStoreKeyFile)
+	for _, mode := range []os.FileMode{0720, 0702, os.ModeSticky | 0777} {
+		if err := os.Chmod(keyDir, mode); err != nil {
+			t.Fatal(err)
+		}
+		reject(cfg)
+	}
+	if err := os.Chmod(keyDir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	for _, file := range []string{cfg.SessionStorePath, cfg.SessionStoreKeyFile, filepath.Dir(cfg.SessionStorePath)} {
 		real := file + ".real"
 		if err := os.Rename(file, real); err != nil {
@@ -271,12 +283,25 @@ func TestRefreshLogoutRaceAndPermanentFailureStayRevoked(t *testing.T) {
 }
 
 func TestJWKSOutageAfterRotationDoesNotReplayGrant(t *testing.T) {
+	t.Run("still valid", func(t *testing.T) { testPendingRestart(t, false) })
+	t.Run("expired", func(t *testing.T) { testPendingRestart(t, true) })
+}
+
+func testPendingRestart(t *testing.T, expire bool) {
 	f := setup(t)
 	cfg := storeConfig(t, f)
 	f.restart(cfg)
 	var calls atomic.Int32
 	f.refreshHandler = func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
+		if calls.Add(1) > 1 {
+			if r.PostForm.Get("refresh_token") != "fixture-rotated" {
+				t.Error("replayed consumed grant")
+				w.WriteHeader(400)
+				return
+			}
+			f.refreshed(w, "alice", "fixture-next", map[string]any{"exp": time.Now().Add(3 * time.Hour).Unix()})
+			return
+		}
 		f.refreshed(w, "alice", "fixture-rotated", nil)
 	}
 	c, _ := f.login("alice")
@@ -294,7 +319,143 @@ func TestJWKSOutageAfterRotationDoesNotReplayGrant(t *testing.T) {
 	if v == nil || v.pendingID == "" {
 		t.Fatal("lost pending verification on restart")
 	}
-	if w := f.request("GET", "/api/session", c, nil); w.Code != 200 || v.token == old || v.pendingID != "" || calls.Load() != 1 {
+	wantCalls, wantGrant := int32(1), "fixture-rotated"
+	if expire {
+		later := time.Now().Add(2 * time.Hour)
+		f.s.mu.Lock()
+		f.s.now = func() time.Time { return later }
+		f.s.mu.Unlock()
+		_, err := f.s.verifier.Verify(t.Context(), v.pendingID)
+		var expired *oidc.TokenExpiredError
+		if !errors.As(err, &expired) {
+			t.Fatal("OIDC verifier did not use gateway clock")
+		}
+		wantCalls, wantGrant = 2, "fixture-next"
+	}
+	if w := f.request("GET", "/api/session", c, nil); w.Code != 200 || v.token == old || v.pendingID != "" || calls.Load() != wantCalls || v.refreshToken != wantGrant {
 		t.Fatal("did not verify pending exchange exactly once", w.Code, calls.Load())
+	}
+}
+
+func TestStoreOwnerAndAncestorPolicy(t *testing.T) {
+	uid := uint32(os.Geteuid())
+	if !trustedOwner(&unix.Stat_t{}) || !trustedOwner(&unix.Stat_t{Uid: uid}) || trustedOwner(&unix.Stat_t{Uid: uid + 1}) {
+		t.Fatal("unexpected trusted file owners")
+	}
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(base, "private", "snapshot")
+	if err := os.Chmod(base, 0777); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := storeDir(path, true); err == nil {
+		d.Close()
+		t.Fatal("accepted writable ancestor without sticky bit")
+	}
+	if err := os.Chmod(base, os.ModeSticky|0777); err != nil {
+		t.Fatal(err)
+	}
+	d, err := storeDir(path, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+}
+
+func TestStoreCleansOrphansOnlyWithExclusiveLock(t *testing.T) {
+	f := setup(t)
+	cfg := storeConfig(t, f)
+	dir := filepath.Dir(cfg.SessionStorePath)
+	cfg.SessionStorePath = filepath.Join(dir, ".session-"+random())
+	f.restart(cfg)
+	c, _ := f.login("alice")
+	stale := filepath.Join(dir, ".session-"+random())
+	unrelated := filepath.Join(dir, ".session-backup")
+	link := filepath.Join(dir, ".session-"+random())
+	for _, path := range []string{stale, unrelated} {
+		if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(unrelated, link); err != nil {
+		t.Fatal(err)
+	}
+	if other, err := newServer(t.Context(), cfg, f.issuer.Client()); err == nil {
+		other.Close()
+		t.Fatal("second writer allowed")
+	}
+	if _, err := os.Lstat(stale); err != nil {
+		t.Fatal("cleanup before exclusive lock")
+	}
+	f.restart(cfg)
+	if _, err := os.Lstat(stale); !os.IsNotExist(err) {
+		t.Fatal("stale temporary file survived restart")
+	}
+	if _, err := os.Lstat(link); err != nil {
+		t.Fatal("symlink removed")
+	}
+	if data, err := os.ReadFile(unrelated); err != nil || string(data) != "fixture" || f.s.sessions[c.Value] == nil {
+		t.Fatal("cleanup damaged other files or snapshot")
+	}
+}
+
+func TestSubjectLimitAcrossRestarts(t *testing.T) {
+	f := setup(t)
+	cfg := storeConfig(t, f)
+	f.restart(cfg)
+	bob, _ := f.login("bob")
+	var alice []*http.Cookie
+	for range maxSessionsPerSubject {
+		c, _ := f.login("alice")
+		alice = append(alice, c)
+	}
+	// Activity matters even when idle expiration is disabled.
+	if w := f.request("GET", "/api/session", alice[0], nil); w.Code != 200 {
+		t.Fatal("cannot touch oldest session")
+	}
+	f.restart(cfg)
+	evicted := f.s.sessions[alice[1].Value].bridgeID
+	newest, _ := f.login("alice")
+	f.mu.Lock()
+	closed := f.closed[len(f.closed)-1] == evicted
+	f.mu.Unlock()
+	if !closed || len(f.s.sessions) != maxSessionsPerSubject+1 || f.s.sessions[alice[1].Value] != nil {
+		t.Fatal("did not retire least recently active bridge")
+	}
+	// Simulate a pre-limit snapshot. Restoration must prevent an already
+	// full account from monopolizing the store before its next login.
+	f.s.mu.Lock()
+	legacy := &session{id: random(), csrf: random(), token: "fixture", identity: Identity{Subject: "alice", Project: "test-project"},
+		created: time.Now().Add(-time.Minute), lastActive: time.Now().Add(-time.Minute),
+		expires: time.Now().Add(time.Hour), absoluteExpires: time.Now().Add(time.Hour), idExpires: time.Now().Add(time.Hour)}
+	f.s.sessions[legacy.id] = legacy
+	f.s.mu.Unlock()
+	f.restart(cfg)
+	if len(f.s.sessions) != maxSessionsPerSubject+1 || f.s.sessions[legacy.id] != nil || f.s.sessions[alice[1].Value] != nil {
+		t.Fatal("restored over-limit or evicted session")
+	}
+	for _, c := range []*http.Cookie{bob, alice[0], newest} {
+		if w := f.request("GET", "/api/session", c, nil); w.Code != 200 {
+			t.Fatal("wrong browser evicted", w.Code)
+		}
+	}
+}
+
+func TestFailedReplacementPreservesBrowser(t *testing.T) {
+	f := setup(t)
+	cfg := storeConfig(t, f)
+	f.restart(cfg)
+	c, _ := f.login("alice")
+	if err := os.Chmod(cfg.SessionStorePath, 0644); err != nil {
+		t.Fatal(err)
+	}
+	expectLoginError(t, f.relogin(c, "alice"), "unavailable", "/console/")
+	if err := os.Chmod(cfg.SessionStorePath, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.s.sessions) != 1 || f.request("GET", "/api/state", c, nil).Code != 200 {
+		t.Fatal("failed replacement destroyed the original browser")
 	}
 }

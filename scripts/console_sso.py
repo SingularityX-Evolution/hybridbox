@@ -19,6 +19,8 @@ from console import APIError, Console, sizing_cli_error
 from dev import Lab, ROOT, load, save
 
 PROJECT = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
+# Up to 256 live gateway sessions plus the previous, draining bearer generation.
+MAX_BRIDGE_SESSIONS = 512
 SESSION = re.compile(r'^[A-Za-z0-9_-]{24,128}$')
 
 
@@ -316,7 +318,7 @@ class SSOConsole:
                 # browser or renewing its original session lifetime.
                 expires = min(expires, c.expires)
                 c.shutdown()
-            elif len(self.sessions) >= 128:
+            elif len(self.sessions) >= MAX_BRIDGE_SESSIONS:
                 raise APIError(503, 'session_limit', '登录会话已达到上限')
             c = UserConsole(self, ident, token, csrf, user, expires)
             self.sessions[ident] = c

@@ -303,3 +303,147 @@ func TestRefreshTransientFailure(t *testing.T) {
 		t.Fatal("refresh did not recover")
 	}
 }
+
+func TestRefreshOutageWithBearerNearExpiry(t *testing.T) {
+	f := setup(t)
+	f.issueRefresh = true
+	var attempts atomic.Int32
+	f.refreshHandler = func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			w.WriteHeader(503)
+			return
+		}
+		f.refreshed(w, "alice", "fixture-rotated", nil)
+	}
+	c, _ := f.login("alice")
+	v := f.s.sessions[c.Value]
+	f.forceRotation(c, 10*time.Second)
+	f.mu.Lock()
+	before := f.controlCalls
+	f.mu.Unlock()
+	// The first request fails at the issuer, the next is inside backoff.
+	for _, path := range []string{"/api/state", "/api/session"} {
+		w := f.request("GET", path, c, nil)
+		if w.Code != 503 || findCookie(w, sessionCookie) != nil || f.s.sessions[c.Value] != v {
+			t.Fatal("outage revoked a renewable browser", w.Code)
+		}
+	}
+	f.mu.Lock()
+	forwarded := f.controlCalls != before || f.forwarded != nil
+	f.mu.Unlock()
+	if attempts.Load() != 1 || forwarded {
+		t.Fatal("retried too soon or forwarded a borderline bearer")
+	}
+	f.forceRotation(c, -time.Second)
+	if w := f.request("GET", "/api/state", c, nil); w.Code != 200 || attempts.Load() != 2 {
+		t.Fatal("login did not recover", w.Code)
+	}
+}
+
+func TestBearerExpiresInFlight(t *testing.T) {
+	for _, target := range []string{"control", "bridge", "delayed success", "fresh denial"} {
+		t.Run(target, func(t *testing.T) {
+			f := setup(t)
+			f.issueRefresh = true
+			c, _ := f.login("alice")
+			v := f.s.sessions[c.Value]
+			control := f.s.controlClient.Transport
+			deny := terminalRoundTripper(func(r *http.Request) (*http.Response, error) {
+				if target == "delayed success" {
+					f.forceRotation(c, 5*time.Second)
+					return control.RoundTrip(r)
+				}
+				if target != "fresh denial" {
+					f.forceRotation(c, -time.Second)
+				}
+				return &http.Response{Request: r, StatusCode: 401, Body: http.NoBody, Header: make(http.Header)}, nil
+			})
+			if target == "bridge" {
+				f.s.proxy.Transport = deny
+			} else {
+				f.s.controlClient.Transport = deny
+			}
+			w := f.request("GET", "/api/state", c, nil)
+			if target == "fresh denial" {
+				if w.Code != 401 || f.s.sessions[c.Value] != nil {
+					t.Fatal("valid bearer rejection must revoke", w.Code)
+				}
+				return
+			}
+			if w.Code != 503 || findCookie(w, sessionCookie) != nil || f.s.sessions[c.Value] != v {
+				t.Fatal("in-flight expiry destroyed login", w.Code)
+			}
+		})
+	}
+}
+
+func TestExpiredPendingMustPassSignatureIssuerAndAudience(t *testing.T) {
+	f := setup(t)
+	f.issueRefresh = true
+	f.refreshHandler = func(w http.ResponseWriter, r *http.Request) {
+		t.Error("attempted exchange after failed verification")
+		w.WriteHeader(400)
+	}
+	for _, key := range []string{"iss", "aud", "signature"} {
+		t.Run(key, func(t *testing.T) {
+			c, _ := f.login("alice")
+			rec := httptest.NewRecorder()
+			f.refreshed(rec, "alice", "unused", map[string]any{"exp": 1, key: "wrong"})
+			var result map[string]string
+			if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+				t.Fatal("bad fixture")
+			}
+			raw := result["id_token"]
+			if key == "signature" {
+				raw = raw[:strings.LastIndexByte(raw, '.')+1] + "YmFk"
+			}
+			f.s.mu.Lock()
+			f.s.sessions[c.Value].pendingID = raw
+			f.s.mu.Unlock()
+			if w := f.request("GET", "/api/session", c, nil); w.Code != 401 || f.s.sessions[c.Value] != nil {
+				t.Fatal("invalid pending candidate was not revoked", w.Code)
+			}
+		})
+	}
+}
+
+func (f *fixture) relogin(c *http.Cookie, sub string) *httptest.ResponseRecorder {
+	f.t.Helper()
+	q, transaction := f.begin()
+	r := httptest.NewRequest("GET", f.s.cfg.PublicOrigin+"/auth/callback?state="+q.Get("state")+"&code="+sub, nil)
+	r.AddCookie(transaction)
+	r.AddCookie(c)
+	w := httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	return w
+}
+
+func TestReloginAtGlobalCapacity(t *testing.T) {
+	f := setup(t)
+	f.issueRefresh = true
+	c, _ := f.login("alice")
+	f.s.mu.Lock()
+	for len(f.s.sessions) < maxSessions {
+		id := random()
+		f.s.sessions[id] = &session{id: id, identity: Identity{Subject: id}, expires: time.Now().Add(time.Hour)}
+	}
+	f.s.mu.Unlock()
+	defer func() {
+		f.s.mu.Lock()
+		defer f.s.mu.Unlock()
+		for id, s := range f.s.sessions {
+			if s.identity.Subject == id {
+				delete(f.s.sessions, id)
+			}
+		}
+	}()
+	// Another subject cannot use Alice's cookie to displace her session.
+	expectLoginError(t, f.relogin(c, "bob"), "unavailable", "/console/")
+	if f.s.sessions[c.Value] == nil {
+		t.Fatal("cross-subject replacement")
+	}
+	next := findCookie(f.relogin(c, "alice"), sessionCookie)
+	if next == nil || next.Value == c.Value || f.s.sessions[c.Value] != nil || f.s.sessions[next.Value] == nil || len(f.s.sessions) != maxSessions {
+		t.Fatal("same-browser replacement did not reuse its slot")
+	}
+}
