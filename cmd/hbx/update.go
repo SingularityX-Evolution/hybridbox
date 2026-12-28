@@ -215,11 +215,18 @@ func replaceWindowsExecutable(dest, staged string, remove func(string) error) er
 
 func (a *app) update(ctx context.Context, args []string) error {
 	fs := a.flags("update")
+	opts := a.v2Flags(fs)
 	check := fs.Bool("check", false, "show release without installing")
 	tag := fs.String("version", "", "specific release tag")
 	force := fs.Bool("force", false, "allow downgrade or overwrite development build")
 	if err := parse(fs, args); err != nil {
 		return err
+	}
+	if opts.enabled() {
+		if *force || *check || *tag != "" {
+			return usageError("v2 updates exclude --force, --check and --version")
+		}
+		return a.updateV2(ctx, *opts, fs.Args())
 	}
 	if fs.NArg() != 0 {
 		return usageError("update takes no positional arguments")
@@ -241,6 +248,9 @@ func (a *app) update(ctx context.Context, args []string) error {
 		dest, err := os.Executable()
 		if err != nil {
 			return err
+		}
+		if managedExecutable(dest) {
+			return errors.New("this installation requires an offline-signed v2 update")
 		}
 		if err = installRelease(ctx, r, dest); err != nil {
 			return err
@@ -266,7 +276,7 @@ func (a *app) updateNotice(ctx context.Context, command string) func() {
 		return noop
 	}
 	switch command {
-	case "update", "completion", "__complete", "mcp", "terminal", "port-forward", "ssh", "ssh-config", "ssh-proxy",
+	case "self-test", "update", "completion", "__complete", "mcp", "terminal", "port-forward", "ssh", "ssh-config", "ssh-proxy",
 		"daemon", "version", "help", "control", "node", "agent", "dev-idp":
 		return noop
 	}

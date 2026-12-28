@@ -58,6 +58,9 @@ func (a *app) daemonKeyPath(node string) (string, error) {
 }
 
 func runDaemon(a *app, ctx context.Context, args []string) error {
+	if len(args) > 0 && args[0] == "--supervise" {
+		return a.updateV2(ctx, updateOptions{daemon: true, watchdog: true}, args[1:])
+	}
 	fs := a.flags("daemon")
 	// flag's parser echoes unrecognized arguments, which may contain a URL.
 	fs.SetOutput(io.Discard)
@@ -137,6 +140,17 @@ func runDaemon(a *app, ctx context.Context, args []string) error {
 		Control: c, NodeID: *node, DERPMapURL: *relay, Upstream: upstream,
 		KeyPath: keyPath,
 		Ready:   func(status egress.NodeStatus) { _ = a.print(status) },
+	}
+	if nonce := os.Getenv(childNonce); nonce != "" {
+		if *managed {
+			return errors.New("supervision is limited to creator egress")
+		}
+		var stop context.CancelFunc
+		ctx, stop = context.WithCancel(ctx)
+		defer stop()
+		if err = connectSupervisor(ctx, stop, &d, nonce, a.in, a.out); err != nil {
+			return err
+		}
 	}
 	if *sub != "" {
 		raw, err := client.ReadPrivateFile(*sub, 4096)

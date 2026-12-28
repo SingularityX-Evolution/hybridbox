@@ -135,6 +135,8 @@ func (a *app) dispatch(ctx context.Context, args []string) error {
 		return a.completion(args[1:])
 	case "__complete":
 		return a.complete(ctx, args[1:])
+	case "self-test":
+		return a.selfTest(args[1:])
 	case "update":
 		return a.update(ctx, args[1:])
 	case "help", "--help", "-h":
