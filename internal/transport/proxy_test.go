@@ -128,6 +128,52 @@ func TestTailcatProxyUpgradeAndStream(t *testing.T) {
 		t.Fatalf("exec: %q %v; CONNECT=%d Upgrade=%d", result.Stdout, err, hits.Load(), upgrades.Load())
 	}
 	t.Logf("CONNECT=%d Upgrade=%d echo + exec in %s", hits.Load(), upgrades.Load(), time.Since(start))
+
+	// A node listening on a direct loopback home must register a dynamic
+	// route for a proxied destination before announcing the first peer.
+	local, err := NewLocalRelay(ctx, "127.0.0.1:0", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer local.Close()
+	srcCfg := cfg
+	srcCfg.Region = local.Region
+	srcCfg.NodeID = "source"
+	srcCfg.KeyPath = filepath.Join(t.TempDir(), "source.json")
+	src, err := NewServer(ctx, srcCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	go src.Run(ctx)
+	shared := src.Client(server.Address())
+	defer shared.Close()
+	before := upgrades.Load()
+	g = testGrant()
+	g.SourcePeerKey, g.IssuedAt = shared.PeerKey(), time.Now().UTC()
+	g.LinkID, g.SourceNodeID, g.SourceSandboxID, g.SourceGeneration = "link-a", "source", "box", 1
+	signed, err = authz.Sign(private, g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dynamic, err := shared.Connect(ctx, signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dynamic.Close()
+	if _, err = dynamic.Write([]byte("echo")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = io.ReadFull(dynamic, reply[:]); err != nil || string(reply[:]) != "echo" || upgrades.Load() <= before {
+		t.Fatal("missing proxied shared stream")
+	}
+	shared.Close()
+	src.tail.update.Lock()
+	remaining := len(src.tail.regions)
+	src.tail.update.Unlock()
+	if remaining != 1 {
+		t.Fatal("remote region retained after closing last handle")
+	}
 }
 
 func TestTailcatProxyFailure(t *testing.T) {

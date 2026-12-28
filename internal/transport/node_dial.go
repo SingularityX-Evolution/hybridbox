@@ -290,6 +290,14 @@ func (d *nodeDialer) rearm(p *nodePeer, old chan struct{}) (chan struct{}, error
 	}
 	n.mu.Lock()
 	p.ready = make(chan struct{})
+	// A failed preflight on a sibling is not evidence that the target
+	// restarted. Keep its live WireGuard session and repeat only the Meow
+	// handshake. A verified newer lease still replaces the entire peer in
+	// addPeer. A sole legacy handle can recover a same-key restart below.
+	if len(p.handles) > 1 {
+		n.mu.Unlock()
+		return p.ready, nil
+	}
 	// The previous session may still have sockets whose FIN was lost on
 	// restart. Forget only the cached WireGuard session, retaining routes,
 	// TCP sockets, peer bindings and handles. A scheduled rekey alone may
