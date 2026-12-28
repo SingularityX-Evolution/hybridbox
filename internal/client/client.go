@@ -17,8 +17,10 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/hosthttp"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
@@ -137,9 +139,39 @@ func New(c Config) (*Client, error) {
 		}
 	}
 	c.URL = strings.TrimRight(c.URL, "/")
-	return &Client{cfg: c, http: &http.Client{Timeout: 35 * time.Second, Transport: &http.Transport{TLSClientConfig: tc, Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+	tr := hosthttp.ControlTransport(tc)
+	var rt http.RoundTripper = tr
+	if tc.GetClientCertificate != nil {
+		device := new(deviceTransport)
+		device.current.Store(tr)
+		rt = device
+	}
+	return &Client{cfg: c, http: &http.Client{
+		Timeout:       35 * time.Second,
+		Transport:     rt,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}, nil
 }
 func (c *Client) Close() { c.http.CloseIdleConnections() }
+
+// The agent closes idle connections after atomically renewing its device
+// certificate. An HTTP/2 connection with an active long poll is still eligible
+// for new streams. Retire the whole pool so new calls use the renewed identity
+// while existing streams finish normally.
+type deviceTransport struct {
+	current atomic.Pointer[http.Transport]
+}
+
+func (d *deviceTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return d.current.Load().RoundTrip(r)
+}
+
+func (d *deviceTransport) CloseIdleConnections() {
+	old := d.current.Load()
+	if d.current.CompareAndSwap(old, old.Clone()) {
+		old.CloseIdleConnections()
+	}
+}
 
 // Transport may still be reading the request when Do returns an error.
 // Only wipe the encoded profile after the transport relinquishes the body.
