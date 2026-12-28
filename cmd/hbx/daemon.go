@@ -165,6 +165,8 @@ func runDaemon(a *app, ctx context.Context, args []string) error {
 		defer clear(raw)
 		return clash.Run(ctx, &d, string(raw), *binary, *digest)
 	}
+	// Keep the original authenticated client, observer and drain gate across
+	// offline recovery. Never restart the command or replay registration here.
 	return d.Run(ctx)
 }
 

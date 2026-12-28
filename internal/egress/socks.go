@@ -9,6 +9,8 @@ import (
 	"net/netip"
 	"strconv"
 	"time"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/diag"
 )
 
 // Sniff inside the per-connection HTTP worker so an idle client cannot
@@ -36,6 +38,7 @@ func (c *mixedConn) Read(p []byte) (int, error) {
 func (c *mixedConn) serveSOCKS() {
 	defer c.Close()
 	s := c.server
+	diag.Mark(s.ctx, "socks")
 	start := time.Now()
 	read := func(n int) []byte {
 		b := make([]byte, n)
@@ -108,12 +111,14 @@ func (c *mixedConn) serveSOCKS() {
 		return
 	}
 	defer up.Close()
+	defer diag.Mark(s.ctx, "target_close")
 	deadline := time.Now().Add(s.cfg.TunnelLifetime)
 	c.SetDeadline(deadline)
 	up.SetDeadline(deadline)
 	if reply(0) != nil {
 		return
 	}
+	diag.Mark(s.ctx, "socks_ok")
 	done := make(chan struct{}, 2)
 	go func() { io.Copy(up, c.reader); done <- struct{}{} }()
 	go func() { io.Copy(c.Conn, up); done <- struct{}{} }()

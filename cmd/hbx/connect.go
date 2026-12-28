@@ -116,7 +116,7 @@ func (a *app) connect(ctx context.Context, kind string, args []string) error {
 		defer cancel()
 		result, e := tc.Exec(exctx, initial.Grant, req)
 		if e != nil {
-			return fmt.Errorf("execution result unknown; do not automatically retry: %w", e)
+			return fmt.Errorf("exec: %w", e)
 		}
 		if a.json {
 			if e = a.print(result); e != nil {
@@ -125,9 +125,6 @@ func (a *app) connect(ctx context.Context, kind string, args []string) error {
 		} else {
 			_, _ = a.out.Write(result.Stdout)
 			_, _ = a.errout.Write(result.Stderr)
-		}
-		if result.State == "unknown" {
-			return errors.New("execution result unknown; do not automatically retry")
 		}
 		if result.State != "completed" {
 			return fmt.Errorf("execution did not complete (%s): %s", result.State, result.Error)

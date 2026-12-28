@@ -20,6 +20,7 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/agent/sshconfirm"
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/component"
+	"github.com/SingularityX-Evolution/hybridbox/internal/diag"
 	"github.com/SingularityX-Evolution/hybridbox/internal/guest"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/firecracker"
@@ -207,7 +208,7 @@ func Run(parent context.Context, c Config) (returnErr error) {
 			return err
 		}
 		defer a.transport.Close()
-		a.links, err = NewLinkManager(LinkConfig{StateDir: filepath.Join(c.RuntimeStateDir, "links"), NodeID: c.Client.NodeID, Server: a.transport, Endpoint: a.endpoint, Connection: a.linkConnection, Track: a.trackOutbound})
+		a.links, err = NewLinkManager(LinkConfig{GrantPublicKey: a.public, StateDir: filepath.Join(c.RuntimeStateDir, "links"), NodeID: c.Client.NodeID, Server: a.transport, Endpoint: a.endpoint, Connection: a.linkConnection, Track: a.trackOutbound})
 		if err != nil {
 			return err
 		}
@@ -688,6 +689,7 @@ func (a *agent) buildReportWithCursors(ctx context.Context) (protocol.Report, ma
 }
 
 func (a *agent) sync(ctx context.Context) error {
+	diag.Mark(ctx, "sync")
 	a.mu.RLock()
 	startEpoch := a.invalidationEpoch
 	settlingPool := a.drain.resume != nil && !a.drain.settled()
@@ -741,6 +743,7 @@ func (a *agent) sync(ctx context.Context) error {
 	a.mu.Lock()
 	if a.cfg.Limits != nil && a.invalidationEpoch == startEpoch {
 		a.lease.ExpiresAt = reportStarted.Add(25 * time.Second)
+		diag.Mark(ctx, "lease")
 	}
 	for _, v := range r.Results {
 		if a.pending[v.OperationID] == v {
@@ -858,6 +861,7 @@ func (a *agent) lookup(ctx context.Context, id, service string) (protocol.Sandbo
 		}
 	}
 	local, ok := a.local[id]
+	diag.Mark(ctx, "lookup")
 	if !ok || sb.ID == "" || sb.AccessRevoked || local.Revision != sb.Revision || local.Generation != sb.Generation || !local.State.Ready || local.State.State != "running" || local.State.BootID != sb.BootID || sb.Readiness != "ready" || sb.Desired != "running" {
 		return sb, svc, errors.New("sandbox is not locally ready")
 	}
@@ -984,6 +988,7 @@ func (a *agent) exec(ctx context.Context, b protocol.Sandbox, r protocol.ExecReq
 	if a.usesEgressProxy(b) {
 		r.Env = egressEnvironment(r.Env)
 	}
+	diag.Mark(ctx, "ssh")
 	return a.guest(ep).Run(ctx, r)
 }
 func (a *agent) dial(ctx context.Context, b protocol.Sandbox, s protocol.Service) (net.Conn, error) {

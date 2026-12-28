@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/diag"
 	"github.com/SingularityX-Evolution/hybridbox/internal/hosthttp"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
@@ -240,13 +241,26 @@ func (c *Client) Do(ctx context.Context, method, path string, body, out any, ide
 	if idem != "" {
 		r.Header.Set("Idempotency-Key", idem)
 	}
+	if diag.Enabled() {
+		r = r.WithContext(diag.Trace(ctx))
+	}
+	// Registration writes are never replayable, including HTTP/2 retries.
+	if method == "POST" && r.URL.Path == "/v1/egress/nodes" {
+		r.GetBody = nil
+	}
 	resp, e := c.http.Do(r)
 	if e != nil {
 		return fmt.Errorf("control transport failed: %w", e)
 	}
 	defer resp.Body.Close()
+	diag.Record(ctx, "http_status", time.Time{}, nil, int64(resp.StatusCode/100))
 	raw, e := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
+	diag.Record(ctx, "http_read", time.Time{}, e, int64(len(raw)))
 	if e != nil {
+		// A partial error response cannot hide a hard HTTP rejection.
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return &Error{resp.StatusCode, "invalid_response", "incomplete control response"}
+		}
 		return e
 	}
 	defer clear(raw)
@@ -266,8 +280,19 @@ func (c *Client) Do(ctx context.Context, method, path string, body, out any, ide
 			return errors.New("invalid control JSON response")
 		}
 	}
-	if c.OnRegistration != nil && method == "POST" && r.URL.Path == "/v1/egress/nodes" {
-		c.OnRegistration(r.URL, body, resp.Header.Get("X-HBX-Egress-Epoch"))
+	if method == "POST" && r.URL.Path == "/v1/egress/nodes" {
+		epoch := resp.Header.Get("X-HBX-Egress-Epoch")
+		notify := func() {
+			if c.OnRegistration != nil {
+				c.OnRegistration(r.URL, body, epoch)
+			}
+		}
+		// Only a validated, timely heartbeat can publish a daemon version.
+		if receipt, ok := out.(interface{ RegistrationReceipt(string, func()) }); ok {
+			receipt.RegistrationReceipt(epoch, notify)
+		} else {
+			notify()
+		}
 	}
 	return nil
 }

@@ -51,9 +51,13 @@ flowchart LR
 | --- | --- | --- |
 | `HeartbeatInterval` | `200ms` | `hbx daemon` 高频向控制面续租出口会话 |
 | `NodeTimeout` | `650ms` | 超过 `650ms` 未续租即判定出口节点离线，拒绝新 Grant 与复核 |
-| `checkTimeout` | `240ms` | 出口端复核 `/v1/egress/grants/check` 超时即 Fail-Closed 拒绝连接 |
+| `checkTimeout` | 出口端 `400ms`，计算端 `240ms` | 两端每 `150ms` 独立复核 `/v1/egress/grants/check`，失败即关流。数据帧心跳为 `80ms`，读写期限为 `250ms` |
 | `TargetLeaseEpoch` | 单调递增租约纪元 | `hbx daemon` 重启或断连后纪元推进，旧 Grant 立即失效 |
 | 单连接绑定 | `sandbox_id` + `generation` + `SourcePeerKey` | 沙箱停止、撤权或代际变更后立即关闭活跃隧道 |
+
+普通 creator 首次注册前拒绝准入。已就绪的 creator 遇到明确的瞬态心跳故障时，立即撤销本代、停止监听并关闭所有流。等旧引擎和处理程序退出后，最多退避查询目录 6 次。只有签名公钥连续、节点身份和角色匹配且控制面明确返回 `disconnected` 时，才用新实例标识注册一次。首次注册失败、恢复注册结果不确定、明确拒绝、受管节点或停止信号均不会触发重试。离线时段不计入升级所需的空闲时间。
+
+需要分段排查时，仅给待测进程设置 `HBX_DIAGNOSTICS=1`。默认关闭。命令退出时在标准错误输出本地 JSON，保留最近 512 条事件和首次失败前后至多 256 条事件。强杀不会刷新窗口。`StartUS`、`EndUS` 为进程内相对微秒，`RemainingUS` 为剩余预算，`Value` 按阶段表示 HTTP 状态类别、空闲微秒、字节数或重发次数。不同进程的时钟不可直接相减。诊断不上传，不记录目标、请求内容或原始错误。遇到 `outcome=unknown` 的 exec 禁止自动重放。
 
 ### 4. Firecracker Host NAT 防旁路
 

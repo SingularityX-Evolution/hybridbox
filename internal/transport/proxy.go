@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/diag"
 	"github.com/SingularityX-Evolution/hybridbox/internal/hosthttp"
 	"github.com/tailscale/tailcat"
 	"tailscale.com/feature"
@@ -125,13 +126,23 @@ func prepareRelay(ctx context.Context, ci *tailcat.ConnInfo, mapURL string, serv
 			opts = append(opts, tailcat.ExpandForServer)
 		}
 		fetchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		start := time.Now()
 		dm, err := tailcat.FetchDERPMap(fetchCtx, opts...)
+		diag.Record(ctx, "map_fetch", start, err, 0)
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
 			return nil, errors.New("fetch DERP map failed; check HTTPS proxy and relay TLS")
+		}
+		if dm == nil || len(dm.Regions) == 0 {
+			return nil, errors.New("empty relay map")
+		}
+		for id, r := range dm.Regions {
+			if !validRegion(r) || r.RegionID != id {
+				return nil, errors.New("invalid relay map region")
+			}
 		}
 		if ci.RegionID == -1 {
 			// Auto-selection probes every candidate. Retain those routes
@@ -154,6 +165,11 @@ func prepareRelay(ctx context.Context, ci *tailcat.ConnInfo, mapURL string, serv
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+	}
+	for _, r := range ci.Region {
+		if !validRegion(r) {
+			return nil, errors.New("invalid selected relay region")
 		}
 	}
 	return registerRegions(ci.Region, resolve, server)
@@ -379,4 +395,34 @@ func (c *Client) finishDial(ctx context.Context, stop context.CancelFunc, conn n
 		return context.Cause(ctx)
 	}
 	return err
+}
+
+// The engine logs CONNECT with an authority but no region. Only the home
+// listener may start on that event, before the node has registered. Remote
+// clients wait for the region-specific ServerInfo or authenticated Meowed.
+// Never hold the peer update lock inside an engine callback.
+func (n *nodeTransport) relayLog(format string, args ...any) {
+	var id tailcfg.DERPRegionID
+	switch {
+	case format == "derphttp: CONNECT dial to %s: %v" && len(args) == 2:
+		target, ok := args[0].(string)
+		if !ok || !n.homeTargets[target] {
+			return
+		}
+		id = n.self.HomeDERP()
+	case strings.Contains(format, "magicsock: derp-%d connected") && len(args) >= 1:
+		id, _ = args[0].(tailcfg.DERPRegionID)
+	case strings.Contains(format, "derp.Recv(derp-%d)") && len(args) >= 3:
+		id, _ = args[1].(tailcfg.DERPRegionID)
+	default:
+		return
+	}
+	if route, ok := n.routes.Load(id); ok {
+		if strings.Contains(format, "connected") {
+			diag.Mark(n.life, "derp_ready")
+		} else if strings.Contains(format, "CONNECT") {
+			diag.Mark(n.life, "derp_connect")
+		}
+		route.(*relayProxy).logf(format, args...)
+	}
 }

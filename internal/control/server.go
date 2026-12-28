@@ -26,6 +26,7 @@ import (
 	"unicode"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/component"
+	"github.com/SingularityX-Evolution/hybridbox/internal/diag"
 	"github.com/SingularityX-Evolution/hybridbox/internal/oidcnet"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/coreos/go-oidc/v3/oidc"
@@ -544,10 +545,17 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		s.serveNodeEvents(w, r, a)
 		return
 	}
+	queued := time.Now()
+	if diag.Enabled() && r.URL.Path == "/v1/egress/nodes" {
+		r = r.WithContext(diag.Begin(r.Context()))
+	}
 	if err := s.mu.LockContext(r.Context()); err != nil {
 		return
 	}
 	defer s.mu.Unlock()
+	if r.URL.Path == "/v1/egress/nodes" {
+		diag.Record(r.Context(), "queue", queued, nil, 0)
+	}
 	if r.Context().Err() != nil {
 		return
 	}

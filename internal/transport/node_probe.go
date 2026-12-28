@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/diag"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
@@ -18,6 +19,9 @@ type NodeProbeResult struct {
 }
 
 func (c *Client) Probe(ctx context.Context, signed protocol.SignedGrant) (NodeProbeResult, error) {
+	ctx = diag.Begin(ctx)
+	diag.Mark(ctx, "probe")
+	defer diag.Mark(ctx, "probe_close")
 	var g protocol.Grant
 	raw, err := base64.RawURLEncoding.DecodeString(signed.Payload)
 	if err != nil || json.Unmarshal(raw, &g) != nil || g.Action != "node-probe" || !protocol.ValidID(g.ProbeNonce) {
@@ -35,5 +39,6 @@ func (c *Client) Probe(ctx context.Context, signed protocol.SignedGrant) (NodePr
 	if result.Error != "" || result.Nonce != g.ProbeNonce || result.Version != protocol.Version {
 		return NodeProbeResult{}, errors.New("node probe challenge failed")
 	}
+	diag.Mark(ctx, "probe_result")
 	return result, nil
 }

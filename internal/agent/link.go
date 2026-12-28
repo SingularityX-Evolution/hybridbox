@@ -4,6 +4,7 @@ package agent
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"net"
@@ -12,17 +13,19 @@ import (
 	"sync"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/authz"
 	"github.com/SingularityX-Evolution/hybridbox/internal/guest"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
 )
 
 type LinkConfig struct {
-	Track    func(func() (net.Conn, error)) (net.Conn, error)
-	StateDir string
-	NodeID   string
-	Server   *transport.Server
-	Endpoint func(context.Context, string) (protocol.GuestEndpoint, error)
+	Track          func(func() (net.Conn, error)) (net.Conn, error)
+	GrantPublicKey ed25519.PublicKey
+	StateDir       string
+	NodeID         string
+	Server         *transport.Server
+	Endpoint       func(context.Context, string) (protocol.GuestEndpoint, error)
 	// Connection uses the enrolled node's mTLS identity, and the node's tailcat
 	// key, to request a grant for a control-plane registered link.
 	Connection func(context.Context, protocol.Link, string) (protocol.Connection, error)
@@ -42,12 +45,14 @@ type linkHandle struct {
 	mu         sync.Mutex
 	once       sync.Once
 	client     *transport.Client
+	targetNode string
+	epoch      int64
 	connection protocol.Connection
 	err        error
 }
 
 func NewLinkManager(cfg LinkConfig) (*LinkManager, error) {
-	if cfg.Server == nil || cfg.Endpoint == nil || cfg.Connection == nil || !protocol.ValidID(cfg.NodeID) || cfg.StateDir == "" {
+	if len(cfg.GrantPublicKey) != ed25519.PublicKeySize || cfg.Server == nil || cfg.Endpoint == nil || cfg.Connection == nil || !protocol.ValidID(cfg.NodeID) || cfg.StateDir == "" {
 		return nil, errors.New("link manager configuration incomplete")
 	}
 	if err := os.MkdirAll(cfg.StateDir, 0700); err != nil {
@@ -142,17 +147,7 @@ func (m *LinkManager) start(parent context.Context, l protocol.Link) (*linkHandl
 		if err != nil {
 			return err
 		}
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		if h.client == nil || h.connection.Address != connection.Address {
-			if h.client != nil {
-				_ = h.client.Close()
-			}
-			h.client = m.cfg.Server.Client(connection.Address)
-		}
-		h.connection = connection
-		h.err = nil
-		return nil
+		return m.installConnection(h, connection)
 	}
 	if err = refresh(); err != nil {
 		h.close()
@@ -207,6 +202,38 @@ func (m *LinkManager) start(parent context.Context, l protocol.Link) (*linkHandl
 	}()
 	return h, nil
 }
+
+// A lease change may retire shared sessions, so verify the grant and its
+// link binding before using the epoch for transport selection.
+func (m *LinkManager) installConnection(h *linkHandle, conn protocol.Connection) error {
+	g, err := authz.Verify(m.cfg.GrantPublicKey, conn.Grant, time.Now())
+	l := h.spec
+	if err != nil || conn.Address == "" || g.Action != "connect" || g.LinkID != l.ID ||
+		g.Project != l.Project || g.Actor != l.Owner || g.SourceNodeID != m.cfg.NodeID ||
+		g.SourcePeerKey != m.cfg.Server.PeerKey() || g.SourceSandboxID != l.SourceSandboxID ||
+		g.TargetSandboxID != l.TargetSandboxID || g.ServiceID != l.ServiceID {
+		return errors.New("invalid link grant")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.ctx.Err() != nil {
+		return h.ctx.Err()
+	}
+	if g.TargetNodeID == h.targetNode && g.TargetLeaseEpoch < h.epoch {
+		return errors.New("stale link lease")
+	}
+	if h.client == nil || h.connection.Address != conn.Address || h.epoch != g.TargetLeaseEpoch || h.targetNode != g.TargetNodeID {
+		if h.client != nil {
+			_ = h.client.Close()
+		}
+		h.targetNode, h.epoch = g.TargetNodeID, g.TargetLeaseEpoch
+		h.client = m.cfg.Server.ClientForLease(conn.Address, h.epoch)
+	}
+	h.connection = conn
+	h.err = nil
+	return nil
+}
+
 func (h *linkHandle) close() {
 	h.once.Do(func() {
 		h.cancel()

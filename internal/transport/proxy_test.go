@@ -128,6 +128,52 @@ func TestTailcatProxyUpgradeAndStream(t *testing.T) {
 		t.Fatalf("exec: %q %v; CONNECT=%d Upgrade=%d", result.Stdout, err, hits.Load(), upgrades.Load())
 	}
 	t.Logf("CONNECT=%d Upgrade=%d echo + exec in %s", hits.Load(), upgrades.Load(), time.Since(start))
+
+	// A node listening on a direct loopback home must register a dynamic
+	// route for a proxied destination before announcing the first peer.
+	local, err := NewLocalRelay(ctx, "127.0.0.1:0", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer local.Close()
+	srcCfg := cfg
+	srcCfg.Region = local.Region
+	srcCfg.NodeID = "source"
+	srcCfg.KeyPath = filepath.Join(t.TempDir(), "source.json")
+	src, err := NewServer(ctx, srcCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	go src.Run(ctx)
+	shared := src.Client(server.Address())
+	defer shared.Close()
+	before := upgrades.Load()
+	g = testGrant()
+	g.SourcePeerKey, g.IssuedAt = shared.PeerKey(), time.Now().UTC()
+	g.LinkID, g.SourceNodeID, g.SourceSandboxID, g.SourceGeneration = "link-a", "source", "box", 1
+	signed, err = authz.Sign(private, g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dynamic, err := shared.Connect(ctx, signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dynamic.Close()
+	if _, err = dynamic.Write([]byte("echo")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = io.ReadFull(dynamic, reply[:]); err != nil || string(reply[:]) != "echo" || upgrades.Load() <= before {
+		t.Fatal("missing proxied shared stream")
+	}
+	shared.Close()
+	src.tail.update.Lock()
+	remaining := len(src.tail.regions)
+	src.tail.update.Unlock()
+	if remaining != 1 {
+		t.Fatal("remote region retained after closing last handle")
+	}
 }
 
 func TestTailcatProxyFailure(t *testing.T) {
@@ -534,5 +580,44 @@ func TestRelayCloseDuringDial(t *testing.T) {
 			}
 			checkRelayRoutes(t)
 		})
+	}
+}
+
+func TestSharedRelayEventsScopedToRegion(t *testing.T) {
+	testutil.ProxyEnv(t, "http://proxy.test")
+	defer checkRelayRoutes(t)
+	home, away := proxyRegion(), proxyRegion()
+	away.Nodes[0].HostName = "away.example.com"
+	n := nodeTransport{self: transportNode(1, key.NewNode().Public(), key.NewDisco().Public(), 1), homeTargets: map[string]bool{"relay.example.com:9443": true}}
+	var attempts []*relayAttempt
+	for i, r := range []*tailcfg.DERPRegion{home, away} {
+		ci := tailcat.ConnInfo{Region: []*tailcfg.DERPRegion{r}}
+		route, err := prepareRelay(t.Context(), &ci, "", i == 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer route.close()
+		attempts = append(attempts, route.attempt())
+		n.routes.Store(tailcfg.DERPRegionID(i+1), route)
+	}
+	n.relayLog("derphttp: CONNECT dial to %s: %v", "away.example.com:9443", "200 OK")
+	select {
+	case <-attempts[0].ready:
+		t.Fatal("foreign CONNECT completed listener")
+	default:
+	}
+	n.relayLog("derphttp: CONNECT dial to %s: %v", "relay.example.com:9443", "200 OK")
+	if err := attempts[0].wait(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	n.relayLog("magicsock: derp-%d connected; connGen=%v", tailcfg.DERPRegionID(1), 1)
+	select {
+	case <-attempts[1].ready:
+		t.Fatal("home completed remote")
+	default:
+	}
+	n.relayLog("magicsock: derp-%d connected; connGen=%v", tailcfg.DERPRegionID(2), 1)
+	if err := attempts[1].wait(t.Context()); err != nil {
+		t.Fatal(err)
 	}
 }

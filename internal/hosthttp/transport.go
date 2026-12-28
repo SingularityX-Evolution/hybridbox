@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/diag"
 	"golang.org/x/net/http/httpproxy"
 )
 
@@ -121,7 +122,10 @@ func ProxyAuthorization(p *url.URL) string {
 	return r.Header.Get("Authorization")
 }
 
-func connect(ctx context.Context, d *net.Dialer, p *url.URL, target string) (net.Conn, error) {
+func connect(ctx context.Context, d *net.Dialer, p *url.URL, target string) (_ net.Conn, failure error) {
+	start := time.Now()
+	diag.Mark(ctx, "proxy_start")
+	defer func() { diag.Record(ctx, "proxy_done", start, failure, 0) }()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	port := p.Port()
@@ -142,6 +146,7 @@ func connect(ctx context.Context, d *net.Dialer, p *url.URL, target string) (net
 	defer stop()
 	var tunnel net.Conn = conn
 	if p.Scheme == "https" {
+		diag.Mark(ctx, "proxy_tls")
 		outer := tls.Client(conn, &tls.Config{ServerName: p.Hostname(), MinVersion: tls.VersionTLS12})
 		if err := outer.HandshakeContext(ctx); err != nil {
 			conn.Close()

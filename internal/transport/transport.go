@@ -12,14 +12,15 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/authz"
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
+	"github.com/SingularityX-Evolution/hybridbox/internal/diag"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/tailscale/tailcat"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
 )
@@ -75,14 +76,17 @@ type Server struct {
 	sshStops        []sshStop
 	sshStreams      map[net.Conn]*sshGuard
 	cfg             Config
-	tail            *tailcat.Server
-	proxy           *relayProxy
+	tail            *nodeTransport
 	tailMu          sync.RWMutex
 	tailClosed      bool
 	effectiveRegion *tailcfg.DERPRegion
 	obs             *PathObserver
 	listener        net.Listener
 	mu              sync.Mutex
+	accepted        map[net.Conn]struct{}
+	handlers        sync.WaitGroup
+	closeOnce       sync.Once
+	closeErr        error
 	active          map[net.Conn]protocol.Grant
 	portStreams     map[net.Conn]*portForwardStream
 	revoked         map[string]bool
@@ -114,33 +118,15 @@ func NewServer(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, err
 	}
 	effectiveRegion := CloneDERPRegion(cfg.Region, cfg.DisableSTUN)
-	ci := tailcat.ConnInfo{RegionID: -1}
-	if effectiveRegion != nil {
-		ci.Region = []*tailcfg.DERPRegion{effectiveRegion}
-	}
-	proxy, err := prepareRelay(ctx, &ci, cfg.DERPMapURL, true)
+	t, listener, effectiveRegion, err := newNodeTransport(ctx, k, effectiveRegion, cfg.DERPMapURL)
 	if err != nil {
-		return nil, err
-	}
-	if len(ci.Region) != 0 {
-		effectiveRegion = ci.Region[0]
-	}
-	t := &tailcat.Server{Key: k.Private, PresharedKey: k.Public.PresharedKey, Region: effectiveRegion, DERPMapURL: cfg.DERPMapURL, Logf: proxy.logf}
-	attempt := proxy.attempt()
-	listener, err := t.Listen(ctx, "tcp", fmt.Sprintf(":%d", port))
-	if err == nil {
-		err = attempt.wait(ctx)
-	}
-	if err != nil {
-		_ = t.Close()
-		proxy.close()
 		return nil, fmt.Errorf("start encrypted transport: %w", err)
 	}
 	obs := NewPathObserver(RegionSTUNEnabled(effectiveRegion), RegionIDOf(effectiveRegion))
 	if cfg.DisableSTUN {
 		obs.SetSTUNEnabled(false)
 	}
-	return &Server{cfg: cfg, tail: t, proxy: proxy, effectiveRegion: effectiveRegion, obs: obs, listener: listener, active: map[net.Conn]protocol.Grant{}, portStreams: map[net.Conn]*portForwardStream{}, revoked: map[string]bool{}}, nil
+	return &Server{cfg: cfg, tail: t, effectiveRegion: effectiveRegion, obs: obs, listener: listener, active: map[net.Conn]protocol.Grant{}, portStreams: map[net.Conn]*portForwardStream{}, revoked: map[string]bool{}}, nil
 }
 func loadKey(path string) (*tailcat.PrivateKey, error) {
 	if path == "" {
@@ -177,8 +163,8 @@ func loadKey(path string) (*tailcat.PrivateKey, error) {
 // maxTransportKeyBytes bounds the JSON transport key file.
 const maxTransportKeyBytes = 64 << 10
 
-func (s *Server) Address() string { return string(s.tail.TailcatAddr()) }
-func (s *Server) PeerKey() string { return s.tail.Key.Public().String() }
+func (s *Server) Address() string { return s.tail.address }
+func (s *Server) PeerKey() string { return s.tail.self.Key().String() }
 func (s *Server) PathObserver() *PathObserver {
 	return s.obs
 }
@@ -193,8 +179,19 @@ func (s *Server) PathStatus() protocol.TransportPathStatus {
 	}
 	return s.obs.ObserveIPNStatus(s.tail.Status())
 }
+
+// Client borrows the listener's encrypted transport. It must never start a
+// second tailcat backend for the same node key, even for a different sandbox.
 func (s *Server) Client(address string) *Client {
-	c := clientWithKey(address, s.tail.Key, s.cfg.DERPMapURL)
+	return s.ClientForLease(address, 0)
+}
+
+// ClientForLease scopes outbound peer reuse to the verified target lease.
+// Zero denotes a legacy peer without a managed lease.
+func (s *Server) ClientForLease(address string, epoch int64) *Client {
+	c := clientWithKey(address, key.NodePrivate{}, s.cfg.DERPMapURL)
+	life, cancel := context.WithCancel(s.tail.life)
+	c.shared = &nodeDialer{n: s.tail, life: life, cancel: cancel, epoch: epoch}
 	if s.cfg.ForceDERPOnly {
 		c.SetForceDERP(true)
 	} else if s.cfg.DisableSTUN {
@@ -227,10 +224,36 @@ func (s *Server) Run(ctx context.Context) error {
 			}
 			return err
 		}
-		go s.handle(ctx, c)
+		s.mu.Lock()
+		if s.closed || ctx.Err() != nil {
+			s.mu.Unlock()
+			c.Close()
+			return nil
+		}
+		if s.accepted == nil {
+			s.accepted = make(map[net.Conn]struct{})
+		}
+		s.accepted[c] = struct{}{}
+		s.handlers.Add(1)
+		s.mu.Unlock()
+		go func() {
+			defer s.handlers.Done()
+			s.handle(ctx, c)
+			s.mu.Lock()
+			delete(s.accepted, c)
+			s.mu.Unlock()
+		}()
 	}
 }
+
+// WaitHandlers is called after cancellation and Close, before reusing a node identity.
+func (s *Server) WaitHandlers() { s.handlers.Wait() }
+
 func (s *Server) Close() error {
+	s.closeOnce.Do(func() { s.closeErr = s.closeTransport() })
+	return s.closeErr
+}
+func (s *Server) closeTransport() error {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -238,6 +261,12 @@ func (s *Server) Close() error {
 	}
 	s.closed = true
 	conns := make([]net.Conn, 0, len(s.active))
+	// Include sockets still reading a header or waiting for policy.
+	for c := range s.accepted {
+		if _, ok := s.active[c]; !ok {
+			conns = append(conns, c)
+		}
+	}
 	var cancels []context.CancelFunc
 	for c := range s.active {
 		conns = append(conns, c)
@@ -260,7 +289,6 @@ func (s *Server) Close() error {
 		err = s.tail.Close()
 	}
 	s.tailMu.Unlock()
-	s.proxy.close()
 	return err
 }
 func (s *Server) Revoke(id string) {
@@ -386,13 +414,13 @@ func (s *Server) validate(ctx context.Context, g protocol.Grant, peer string) (p
 	return sb, svc, nil
 }
 func (s *Server) handle(parent context.Context, c net.Conn) {
-	peer := ""
-	for _, v := range s.tail.PeerEnv(c.LocalAddr(), c.RemoteAddr()) {
-		if p, ok := strings.CutPrefix(v, "TAILCAT_PEER_KEY="); ok {
-			peer = p
-		}
+	peer := s.tail.acceptPeer(c.RemoteAddr())
+	if peer == nil {
+		_ = c.Close()
+		return
 	}
-	s.handleWithPeer(parent, c, peer)
+	defer s.tail.endStream(peer)
+	s.handleWithPeer(parent, c, peer.node.Key().String())
 }
 
 func (s *Server) handleWithPeer(parent context.Context, c net.Conn, peer string) {
@@ -412,6 +440,7 @@ func (s *Server) handleWithPeer(parent context.Context, c net.Conn, peer string)
 		return
 	}
 	sb, svc, err := s.validate(parent, g, peer)
+	diag.Record(parent, "validation", time.Time{}, err, 0)
 	if err != nil {
 		denied := !errors.Is(err, ErrPortForwardTemporaryUnavailable)
 		_ = writeFrame(c, response{Error: "authorization denied", Denied: denied})
@@ -523,16 +552,21 @@ func (s *Server) handleWithPeer(parent context.Context, c net.Conn, peer string)
 		// Exec has no subsequent client messages; EOF means the foreground
 		// caller disconnected. Cancel the guest operation, never replay it.
 		go func() { var extra [1]byte; _, _ = c.Read(extra[:]); cancel() }()
+		diag.Mark(ctx, "dispatch")
 		result, err := s.cfg.Exec(ctx, sb, *h.Exec)
 		if err != nil {
 			result.State = "unknown"
 			result.ExitCode = -1
 			result.Error = "guest execution result unavailable"
 		}
-		_ = writeFrame(c, response{Result: &result})
+		err = writeFrame(c, response{Result: &result})
+		diag.Record(ctx, "result_write", time.Time{}, err, 0)
 		return
 	}
 	if g.Action == "egress" {
+		if ctx.Err() != nil || !time.Now().Before(g.ExpiresAt) {
+			return
+		}
 		if err := writeFrame(c, response{OK: true}); err == nil {
 			_ = s.cfg.Egress(ctx, sb, g, c)
 		}
@@ -581,16 +615,19 @@ func writeFrame(w io.Writer, v any) error {
 func readFrame(r io.Reader, v any) error {
 	var n uint32
 	if err := binary.Read(r, binary.BigEndian, &n); err != nil {
-		return err
+		return &frameError{"result_len", "", err}
 	}
 	if n == 0 || n > maxFrame {
-		return errors.New("invalid transport frame size")
+		return &frameError{"result_len", "invalid_size", errors.New("invalid transport frame size")}
 	}
 	raw := make([]byte, n)
 	if _, err := io.ReadFull(r, raw); err != nil {
-		return err
+		return &frameError{"result_body", "", err}
 	}
-	return json.Unmarshal(raw, v)
+	if err := json.Unmarshal(raw, v); err != nil {
+		return &frameError{"result_decode", "invalid_json", err}
+	}
+	return nil
 }
 func bridge(ctx context.Context, a, b net.Conn) {
 	bctx, bcancel := context.WithCancel(ctx)
@@ -630,6 +667,7 @@ func bridge(ctx context.Context, a, b net.Conn) {
 }
 
 type Client struct {
+	shared      *nodeDialer
 	tail        *tailcat.Client
 	proxy       *relayProxy
 	mu          sync.Mutex
@@ -655,7 +693,12 @@ func clientWithKey(address string, k key.NodePrivate, derpMap string) *Client {
 		closeCh: make(chan struct{}),
 	}
 }
-func (c *Client) PeerKey() string { return c.tail.PublicKey().String() }
+func (c *Client) PeerKey() string {
+	if c.shared != nil {
+		return c.shared.n.self.Key().String()
+	}
+	return c.tail.PublicKey().String()
+}
 func (c *Client) SetAddress(address string) { // only before first use
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -746,12 +789,22 @@ func (c *Client) ObservePath(ctx context.Context) (protocol.TransportPathStatus,
 		ctx, cancel = context.WithTimeout(ctx, defaultPathPingTimeout)
 		defer cancel()
 	}
-	dialCtx, stop, err := c.relayContext(ctx)
-	if err != nil {
-		return c.PathStatus(), err
+	var res *ipnstate.PingResult
+	var err error
+	if c.shared != nil {
+		if !c.beginShared() {
+			return c.PathStatus(), net.ErrClosed
+		}
+		defer c.dials.Done()
+		res, err = c.shared.ping(ctx, c.tail)
+	} else {
+		dialCtx, stop, e := c.relayContext(ctx)
+		if e != nil {
+			return c.PathStatus(), e
+		}
+		res, err = c.tail.DiscoPing(dialCtx)
+		err = c.finishDial(dialCtx, stop, nil, err)
 	}
-	res, err := c.tail.DiscoPing(dialCtx)
-	err = c.finishDial(dialCtx, stop, nil, err)
 	c.mu.Lock()
 	obs := c.obs
 	c.mu.Unlock()
@@ -798,11 +851,28 @@ func (c *Client) Close() error {
 		// Tailcat starts lazily, even with a cancelled context. Keep the
 		// routes installed until the last starter has returned, then shut
 		// down the engine exactly once, including any late startup.
+		if c.shared != nil {
+			c.shared.cancel()
+			c.dials.Wait()
+			c.closeErr = c.shared.close()
+			return
+		}
 		c.dials.Wait()
 		c.closeErr = c.tail.Close()
 		c.proxy.close()
 	})
 	return c.closeErr
+}
+
+func (c *Client) beginShared() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.shared.life.Err() != nil {
+		return false
+	}
+	c.prepared = true
+	c.dials.Add(1)
+	return true
 }
 
 func (c *Client) validateTransportConfig() error {
@@ -834,16 +904,38 @@ func (c *Client) validateTransportConfig() error {
 	return nil
 }
 
-func (c *Client) open(ctx context.Context, h protocol.ConnectHeader) (net.Conn, error) {
+func (c *Client) open(ctx context.Context, h protocol.ConnectHeader) (_ net.Conn, failure error) {
+	stage := "dial"
+	defer func() {
+		if failure != nil && h.Exec != nil {
+			failure = execError(ctx, stage, failure)
+		}
+	}()
+	diag.Mark(ctx, stage)
 	if err := c.validateTransportConfig(); err != nil {
 		return nil, err
 	}
-	dialCtx, stop, err := c.relayContext(ctx)
-	if err != nil {
-		return nil, err
+	var conn net.Conn
+	var err error
+	var closed <-chan struct{}
+	if c.shared != nil {
+		if !c.beginShared() {
+			return nil, net.ErrClosed
+		}
+		defer c.dials.Done()
+		diag.Mark(ctx, "shared")
+		closed = c.shared.life.Done()
+		conn, err = c.shared.dial(ctx, c.tail)
+	} else {
+		dialCtx, stop, e := c.relayContext(ctx)
+		if e != nil {
+			return nil, e
+		}
+		diag.Mark(ctx, "independent")
+		conn, err = c.tail.DialTCPPort(dialCtx, port)
+		err = c.finishDial(dialCtx, stop, conn, err)
 	}
-	conn, err := c.tail.DialTCPPort(dialCtx, port)
-	if err = c.finishDial(dialCtx, stop, conn, err); err != nil {
+	if err != nil {
 		return nil, err
 	}
 	if d, ok := ctx.Deadline(); ok {
@@ -851,18 +943,26 @@ func (c *Client) open(ctx context.Context, h protocol.ConnectHeader) (net.Conn, 
 	} else {
 		_ = conn.SetDeadline(time.Now().Add(5 * time.Minute))
 	}
-	if err = writeFrame(conn, h); err != nil {
-		conn.Close()
-		return nil, err
-	}
 	wrapped := &contextConn{Conn: conn, done: make(chan struct{})}
 	go func() {
 		select {
 		case <-ctx.Done():
-			_ = wrapped.Close()
+		case <-closed:
 		case <-wrapped.done:
+			return
 		}
+		_ = wrapped.Close()
 	}()
+	if ctx.Err() != nil {
+		wrapped.Close()
+		return nil, ctx.Err()
+	}
+	stage = "header_write"
+	diag.Mark(ctx, stage)
+	if err = writeFrame(conn, h); err != nil {
+		wrapped.Close()
+		return nil, err
+	}
 	return wrapped, nil
 }
 
@@ -873,8 +973,8 @@ type contextConn struct {
 }
 
 func (c *contextConn) Close() error {
-	err := c.Conn.Close()
-	c.once.Do(func() { close(c.done) })
+	var err error
+	c.once.Do(func() { close(c.done); err = c.Conn.Close() })
 	return err
 }
 func (c *contextConn) CloseWrite() error {
@@ -884,6 +984,7 @@ func (c *contextConn) CloseWrite() error {
 	return nil
 }
 func (c *Client) Exec(ctx context.Context, g protocol.SignedGrant, req protocol.ExecRequest) (protocol.ExecResult, error) {
+	ctx = diag.Begin(ctx)
 	unknown := protocol.ExecResult{State: "unknown", ExitCode: -1}
 	conn, err := c.open(ctx, protocol.ConnectHeader{Grant: g, Exec: &req})
 	if err != nil {
@@ -892,13 +993,16 @@ func (c *Client) Exec(ctx context.Context, g protocol.SignedGrant, req protocol.
 	defer conn.Close()
 	var r response
 	if err = readFrame(conn, &r); err != nil {
-		return unknown, fmt.Errorf("execution result unknown; do not retry automatically: %w", err)
+		return unknown, execError(ctx, "result_len", fmt.Errorf("execution result: %w", err))
 	}
-	if r.Error != "" {
-		return unknown, errors.New(r.Error)
+	if r.Denied {
+		return unknown, execError(ctx, "rejected_pre_dispatch", errors.New("denied"))
 	}
-	if r.Result == nil {
-		return unknown, errors.New("missing execution result")
+	if r.Error != "" || r.Result == nil {
+		return unknown, execError(ctx, "missing_result", errors.New("missing execution result"))
+	}
+	if r.Result.State != "completed" && r.Result.State != "failed" && r.Result.State != "timed_out" {
+		return unknown, execError(ctx, "guest_unknown", errors.New("guest result unknown"))
 	}
 	return *r.Result, nil
 }
@@ -908,6 +1012,7 @@ func (c *Client) Connect(ctx context.Context, g protocol.SignedGrant) (net.Conn,
 		return nil, err
 	}
 	var r response
+	diag.Mark(ctx, "wait_ok")
 	if err = readFrame(conn, &r); err != nil {
 		conn.Close()
 		return nil, err
@@ -916,6 +1021,7 @@ func (c *Client) Connect(ctx context.Context, g protocol.SignedGrant) (net.Conn,
 		conn.Close()
 		return nil, errors.New("service connection denied: " + r.Error)
 	}
+	diag.Mark(ctx, "ok")
 	return conn, nil
 }
 
