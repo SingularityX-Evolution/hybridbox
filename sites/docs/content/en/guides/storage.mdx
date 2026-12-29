@@ -38,6 +38,14 @@ Use a storage profile to mount data from an existing file system under `/data`. 
 
 Ask the node administrator to stage a verified executable named after the driver in the directory selected by `--storage-plugin-dir`. Use a Linux ELF64 adapter for the guest architecture (amd64 or arm64) implementing Hybridbox FUSE Adapter Protocol v1. A renamed upstream client cannot handle this contract. The node does not download adapters on demand. Check the guest helper, systemd, FUSE device and permissions, then test mount, access and unmount on disposable data.
 
+To build the optional adapters from source, run the following command in the repository. Choose `arm64` instead of `amd64` for an arm64 guest.
+
+```sh
+python3 scripts/build_fuse_adapters.py --arch amd64 --output-dir ~/.hbx-node/plugins/bin
+```
+
+The helper installs the four `hbx-fuse-*` executables and their short node names as hard links. Use a separate directory per architecture. Install the matching foreground client in the guest separately. For a store DSN or metadata URL, use a client that accepts credential files and supports read-only mounts. Clients that require a positional connection string are incompatible. SSHFS needs OpenSSH and a pinned fingerprint also needs `ssh-keyscan`. For OSSFS, check password-file and path-style support. Keep the guest runtime directory in memory.
+
 Mounts start before the workload proxy. For offline sandboxes, approve each remote host and port with `--storage-endpoints`, including metadata and object storage. Only use trusted nodes and workloads. An administrator or a workload with guest root access can read credentials.
 
 ### Register references and create a profile

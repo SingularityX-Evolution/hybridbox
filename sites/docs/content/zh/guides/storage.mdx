@@ -38,6 +38,14 @@ hbx create dev-box-2 --egress offline --node NODE --runtime mac-vz --environment
 
 请节点管理员在 `--storage-plugin-dir` 指定的目录中放置经过校验、以驱动名命名的可执行适配器。适配器必须是与实例架构（amd64 或 arm64）匹配的 Linux ELF64 文件，并实现 Hybridbox FUSE Adapter Protocol v1。直接给上游客户端改名无法满足协议要求。节点不会按需下载适配器。请检查实例助手、systemd、FUSE 设备和权限，并用临时数据测试挂载、访问及卸载。
 
+要从源码构建可选适配器，请在仓库中执行以下命令。若实例架构为 `arm64`，请将 `amd64` 改为 `arm64`。
+
+```sh
+python3 scripts/build_fuse_adapters.py --arch amd64 --output-dir ~/.hbx-node/plugins/bin
+```
+
+脚本以硬链接安装四个 `hbx-fuse-*` 可执行文件及供节点读取的短名称。不同架构请使用不同目录。实例中还需单独安装配套的前台客户端。使用存储 DSN 或元数据 URL 时，需要支持凭据文件和只读挂载的版本，要求把连接串放在位置参数中的客户端无法使用。SSHFS 需要 OpenSSH，固定指纹时还需要 `ssh-keyscan`。使用 OSSFS 前请检查密码文件与路径式寻址支持。请将实例的运行时目录放在内存文件系统上。
+
 存储挂载早于工作负载代理启动。离线沙箱要访问远端服务时，请用 `--storage-endpoints` 逐一批准元数据和对象存储等服务的主机名与端口。只在可信节点上运行可信工作负载。管理员或拥有实例 root 权限的工作负载可以读取凭据。
 
 ### 登记引用并创建配置

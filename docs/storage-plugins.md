@@ -34,9 +34,10 @@ mount --endpoint ORIGIN --bucket BUCKET [--region REGION] [--prefix PREFIX] [--u
 A thin wrapper should perform these steps.
 
 1. Parse an exact option list. Open and consume every `--*-file` before
-   launcher exit. Use a library API or an anonymous descriptor for private
-   input. Never forward secret values into child argv, environment, logs,
-   configuration, caches or disk. Retain no dependency on the temporary
+   launcher exit. Prefer a library API or an anonymous descriptor for private
+   input. For path-only clients, use private, short-lived files on a
+   memory-backed runtime. Never forward secret values into child argv,
+   environment, logs, persistent configuration, caches or disk. Retain no dependency on the temporary
    working directory, `HOME` or the original credential paths.
 2. Start one identifiable daemon, change its working directory, detach
    standard streams and keep it alive independently of the launcher. Preserve
@@ -75,6 +76,52 @@ before mounting. Installation checks the descriptor against the original
 file identity, rejects links, and verifies guest `root:root` mode `0755`
 after atomic replacement. Verify the publisher and release hash separately
 before staging. Unknown driver names fail closed.
+
+### Build the optional reference adapters
+
+From a trusted checkout with Python 3 and the repository Go toolchain, run:
+
+```sh
+python3 scripts/build_fuse_adapters.py --arch amd64 --output-dir ~/.hbx-node/plugins/bin
+```
+
+Select `arm64` for an arm64 **guest**. Use a separate directory per
+architecture. The helper builds one static Linux ELF64 executable without
+cgo. It creates four regular hard links named `hbx-fuse-layerfs`,
+`hbx-fuse-juicefs`, `hbx-fuse-sshfs` and `hbx-fuse-ossfs`, plus the four
+bare driver names the node reads. Only the prefixed names dispatch in the
+guest. Keep the directory off PATH. Inspect existing files before using
+`--replace` to upgrade regular files. Symlink destinations are refused.
+These binaries are outside the core release and onboarding bundles.
+
+Install and pin the **backend** separately in the guest. Use a trusted
+system executable directory and a memory-backed `/run`. The launcher
+uses a fresh session with null standard streams, working directory `/`
+and only a fixed PATH, HOME and locale. Backends must stay in the foreground,
+consume files during startup, expose a FUSE subtype and exit on unmount.
+All receive `-o allow_other` and read-only mounts also receive `-o ro`.
+Ensure the mounted permissions allow the intended workload access.
+
+| Backend | Required guest interface |
+| --- | --- |
+| `layerfs`, `juicefs` | Supply file-aware foreground builds. They must accept the corresponding vector above with `--foreground` immediately after `mount` and the FUSE options immediately before T. Private inputs are raw bytes in separate files. Honor `--read-only` in the client too. |
+| `sshfs` | Use SSHFS with OpenSSH, foreground `-f`, port `-p` and config `-F`. Use a known-hosts file or an independently verified SHA-256 pin (OpenSSH or hex). For a pin, install `ssh-keyscan`. Only the matching key is trusted. Strict batch verification uses one identity, no agent, no global host keys and no forwarding. |
+| `ossfs` | Use a 1.x-compatible foreground client with `bucket[:/prefix]`, `url` and `passwd_file` (one `bucket:id:key` line). Use colon-free and whitespace-free keys. A region selects `sigv4` and `region`. Path style requires `use_path_request_style` support. |
+
+The build helper supplies no backend patches. A LayerFS workspace CLI
+without foreground read-only mounts or a [JuiceFS client](https://github.com/juicedata/juicefs/blob/main/cmd/mount.go)
+requiring a positional metadata URL is incompatible. There is no fallback
+that places a URL or key in argv. Check the installed pair on a disposable
+volume before enabling a profile.
+
+The reference launcher checks mountinfo and runs access tests as `sbx`
+within a 35-second startup budget. It overwrites, truncates and removes
+its private copies on success and failure. The calling helper removes the
+original files. Protocol v1 defines success versus failure only. This
+implementation uses 0 for ready, 1 for backend or readiness failure
+(including an OpenSSH refusal), 2 for invalid input, 3 for a missing
+backend or key scanner and 4 for failed pinned-key verification. The guest
+withholds backend diagnostics and handles rollback.
 
 ### Guest privilege boundary and upgrade order
 
