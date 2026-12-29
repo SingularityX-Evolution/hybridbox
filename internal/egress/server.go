@@ -443,6 +443,12 @@ func stripHopHeaders(h http.Header) {
 }
 func (s *Server) connect(w http.ResponseWriter, r *http.Request, start time.Time) {
 	diag.Mark(s.ctx, "connect")
+	established := false
+	defer func() {
+		if !established {
+			diag.Record(s.ctx, "proxy_handshake", start, errors.New("CONNECT incomplete"), 0)
+		}
+	}()
 	if r.URL == nil || r.URL.Scheme != "" || r.URL.Opaque != "" || r.URL.User != nil || r.URL.Path != "" || r.URL.RawQuery != "" || r.URL.Fragment != "" || r.ContentLength > 0 || len(r.TransferEncoding) != 0 {
 		s.reject(w, start, r.Method, "", "", denied("invalid_target"))
 		return
@@ -493,13 +499,15 @@ func (s *Server) connect(w http.ResponseWriter, r *http.Request, start time.Time
 	if e = buffer.Flush(); e != nil {
 		return
 	}
-	diag.Mark(s.ctx, "connect_ok")
+	established = true
+	diag.Record(s.ctx, "connect_ok", start, nil, 0)
 	// Buffered bytes may already include the first TLS record; keep them. No
 	// interception, certificate minting or upstream TLS handshake occurs here.
 	done := make(chan error, 2)
 	go func() { _, e := io.Copy(upstream, buffer); done <- e }()
 	go func() { _, e := io.Copy(client, upstream); done <- e }()
 	first := <-done
+	diag.Record(s.ctx, "proxy_copy", start, first, 0)
 	_ = client.Close()
 	_ = upstream.Close()
 	<-done

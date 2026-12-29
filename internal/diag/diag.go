@@ -28,7 +28,22 @@ var origin = time.Now()
 var sequence atomic.Uint64
 
 type key struct{}
-type scope struct{ ID, Generation uint64 }
+type historyKey struct{}
+type history struct{ admission []event }
+type scope struct{ ID, Generation, Flow uint64 }
+
+// A flow spans admission, all rechecks and the bridge. Begin allocates
+// independent attempt IDs without losing this outer scope.
+func Flow(ctx context.Context) context.Context {
+	if !enabled {
+		return ctx
+	}
+	ctx = Begin(ctx)
+	s := ctx.Value(key{}).(scope)
+	s.Flow = s.ID
+	ctx = context.WithValue(ctx, historyKey{}, new(history))
+	return context.WithValue(ctx, key{}, s)
+}
 
 func Begin(ctx context.Context) context.Context {
 	if !enabled {
@@ -47,6 +62,7 @@ func Generation(ctx context.Context, n uint64) context.Context {
 
 type event struct {
 	scope
+	ordinal        int
 	Stage          string
 	Reason         string
 	StartUS, EndUS int64
@@ -56,10 +72,9 @@ type event struct {
 
 var window struct {
 	sync.Mutex
-	data   [capacity]event
-	count  int
-	frozen []event
-	after  int
+	data      [capacity]event
+	count     int
+	snapshots []snapshot
 }
 var allowed = map[string]bool{
 	"boot": true, "first_register": true, "heartbeat": true, "managed_lease": true,
@@ -68,7 +83,7 @@ var allowed = map[string]bool{
 	"certificate": true, "unavailable": true, "deadline": true, "canceled": true,
 	"reset": true, "network": true, "denied": true, "malformed": true,
 	"closed": true, "rpc_timeout": true, "lease_timeout": true, "grant_expiry": true,
-	"caller_cancel": true, "grant_5s": true, "setup_10s": true, "connect_12s": true,
+	"caller_cancel": true, "grant_3s": true, "setup_10s": true, "connect_12s": true,
 	"compute_240ms": true, "creator_400ms": true, "http_status": true, "http_read": true,
 	"dns_start": true, "dns_done": true, "tcp_start": true, "tcp_done": true,
 	"proxy_start": true, "proxy_tls": true, "proxy_done": true, "tls_start": true,
@@ -77,7 +92,7 @@ var allowed = map[string]bool{
 	"region_enter": true, "derp_connect": true, "derp_ready": true, "meow": true,
 	"meow_ack": true, "tcp": true, "dial": true, "shared": true,
 	"independent": true, "header_write": true, "wait_ok": true, "ok": true,
-	"pulse": true, "wire_read": true, "wire_write": true, "local_read": true,
+	"pulse": true, "first_frame": true, "wire_read": true, "wire_write": true, "local_read": true,
 	"local_write": true, "stream_close": true, "socks": true, "socks_ok": true,
 	"connect": true, "connect_ok": true, "target_dial": true, "target_close": true,
 	"result_len": true, "result_body": true, "result_decode": true, "rejected_pre_dispatch": true,
@@ -85,7 +100,12 @@ var allowed = map[string]bool{
 	"probe": true, "probe_result": true, "probe_close": true, "sync": true,
 	"lease": true, "lookup": true, "ssh": true, "validation": true,
 	"queue": true, "transaction": true, "commit": true, "response_write": true,
-	"unknown": true,
+	"unknown": true, "compute_360ms": true, "stale_check": true,
+	"grant_link": true, "proxy_handshake": true, "proxy_copy": true, "wire_frame": true,
+	"connect_4s": true, "wait_ready": true, "reconcile_pending": true, "sync_pending": true,
+	"snapshot_stale": true, "sandbox_denied": true, "runtime_denied": true,
+	"path": true, "path_switch": true, "home_derp": true, "home_drift": true,
+	"p2p_direct": true, "derp_relay": true, "http_version": true, "sync_applied": true,
 }
 
 func Reason(err error) string {
@@ -121,7 +141,17 @@ func Record(ctx context.Context, stage string, start time.Time, err error, value
 		start = now
 	}
 	e := event{Stage: stage, Reason: Reason(err), StartUS: start.Sub(origin).Microseconds(), EndUS: now.Sub(origin).Microseconds(), Value: value}
+	if e.Reason == "other" {
+		switch stage {
+		case "validation", "rejected_pre_dispatch":
+			e.Reason = "denied"
+		case "wait_ready":
+			e.Reason = "transient_not_ready"
+		}
+	}
+	var h *history
 	if ctx != nil {
+		h, _ = ctx.Value(historyKey{}).(*history)
 		e.scope, _ = ctx.Value(key{}).(scope)
 		if d, ok := ctx.Deadline(); ok {
 			e.RemainingUS = d.Sub(now).Microseconds()
@@ -129,17 +159,13 @@ func Record(ctx context.Context, stage string, start time.Time, err error, value
 	}
 	window.Lock()
 	defer window.Unlock()
+	e.ordinal = window.count
+	if h != nil && len(h.admission) < 48 {
+		h.admission = append(h.admission, e)
+	}
 	window.data[window.count%capacity] = e
 	window.count++
-	// Preserve the first failure, its history and the next 64 events across
-	// recovery. The live ring continues independently until process exit.
-	if err != nil && window.frozen == nil {
-		window.frozen = recent(192)
-		window.after = 64
-	} else if window.after > 0 {
-		window.frozen = append(window.frozen, e)
-		window.after--
-	}
+	freeze(e, err, h)
 }
 func recent(limit int) []event {
 	out := make([]event, 0, limit)
@@ -156,13 +182,23 @@ func Flush(w io.Writer) {
 	}
 	window.Lock()
 	data := recent(capacity)
-	first := append([]event(nil), window.frozen...)
+	snapshots := make([]snapshot, len(window.snapshots))
+	for i, f := range window.snapshots {
+		snapshots[i] = f
+		snapshots[i].Events = append([]event(nil), f.Events...)
+	}
 	window.Unlock()
 	if len(data) != 0 {
+		// Keep the original Failure array readable by existing offline tools.
+		var first []event
+		if len(snapshots) > 0 {
+			first = snapshots[0].Events
+		}
 		_ = json.NewEncoder(w).Encode(struct {
 			Run             string
 			Failure, Recent []event
-		}{rand.Text()[:10], first, data})
+			Frozen          []snapshot
+		}{rand.Text()[:10], first, data, snapshots})
 	}
 }
 func Trace(ctx context.Context) context.Context {
@@ -187,6 +223,9 @@ func Trace(ctx context.Context) context.Context {
 		GotConn: func(i httptrace.GotConnInfo) {
 			stage := "new_conn"
 			if i.Reused {
+				if conn, ok := i.Conn.(*tls.Conn); ok && conn.ConnectionState().NegotiatedProtocol == "h2" {
+					Mark(ctx, "h2")
+				}
 				stage = "reused_conn"
 			}
 			Record(ctx, stage, time.Time{}, nil, i.IdleTime.Microseconds())

@@ -67,7 +67,7 @@ func TestM1WireContracts(t *testing.T) {
 }
 
 func TestM1PublicStatusFields(t *testing.T) {
-	for _, v := range []any{EgressTunnelStatus{ProxyKind: "http://user:secret@host"}, EgressTunnelStatus{Reason: "http://user:secret@host"}, TransportPathStatus{FallbackReason: "tailcat://peer?psk=secret"}} {
+	for _, v := range []any{EgressTunnelStatus{ProxyKind: "http://user:secret@host"}, EgressTunnelStatus{Reason: "http://user:secret@host"}, TransportPathStatus{FallbackReason: "tailcat://peer?psk=secret"}, TransportPathStatus{HomeDERP: -1}} {
 		if _, err := json.Marshal(v); err == nil || strings.Contains(err.Error(), "secret") {
 			t.Fatal("unsafe status serialization")
 		}
@@ -76,7 +76,7 @@ func TestM1PublicStatusFields(t *testing.T) {
 		typ := reflect.TypeOf(v)
 		for i := 0; i < typ.NumField(); i++ {
 			switch typ.Field(i).Name {
-			case "Kind", "STUNEnabled", "DERPRegionID", "FallbackReason", "RTTMillis", "ObservedAt", "Mode", "State", "ProxyKind", "UpdatedAt", "Reason":
+			case "Kind", "STUNEnabled", "DERPRegionID", "HomeDERP", "PathSwitches", "HomeDERPChanges", "FallbackReason", "RTTMillis", "ObservedAt", "Mode", "State", "ProxyKind", "UpdatedAt", "Reason":
 			default:
 				t.Errorf("unreviewed status field %s", typ.Field(i).Name)
 			}

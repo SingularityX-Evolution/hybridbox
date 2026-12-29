@@ -8,6 +8,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
 )
@@ -96,7 +97,12 @@ func (a *app) connect(ctx context.Context, kind string, args []string) error {
 		e := c.Do(dctx, "POST", "/v1/connections", protocol.ConnectionRequest{SandboxID: sb.ID, Action: kind, ServiceID: serviceID, SourcePeerKey: tc.PeerKey()}, &conn, "")
 		return conn, e
 	}
-	initial, e := request(ctx)
+	var initial protocol.Connection
+	if kind == "exec" {
+		initial, e = requestExecGrant(ctx, request)
+	} else {
+		initial, e = request(ctx)
+	}
 	if e != nil {
 		return e
 	}
@@ -173,4 +179,36 @@ func requireLoopbackListen(listen string) error {
 		return usageError("forward listener must be an explicit loopback IP")
 	}
 	return nil
+}
+
+// No argv, stdin or transport header is sent here. Once a grant is issued
+// the single Exec call below the grant acquisition is never replayed.
+func requestExecGrant(ctx context.Context, request func(context.Context) (protocol.Connection, error)) (protocol.Connection, error) {
+	conn, err := request(ctx)
+	if !errors.Is(err, client.ErrListenerPending) {
+		return conn, err
+	}
+	wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for delay := 100 * time.Millisecond; ; delay = min(2*delay, 500*time.Millisecond) {
+		select {
+		case <-wait.Done():
+		case <-time.After(delay):
+		}
+		if err := ctx.Err(); err != nil {
+			return protocol.Connection{}, err
+		}
+		if wait.Err() != nil {
+			return protocol.Connection{}, client.ErrListenerPending
+		}
+		conn, err = request(wait)
+		// Only expiry of our own grant wait preserves the listener-pending
+		// proof. Keep independent RPC failures and server denials intact.
+		if errors.Is(err, context.DeadlineExceeded) && wait.Err() != nil && ctx.Err() == nil {
+			return protocol.Connection{}, client.ErrListenerPending
+		}
+		if !errors.Is(err, client.ErrListenerPending) {
+			return conn, err
+		}
+	}
 }

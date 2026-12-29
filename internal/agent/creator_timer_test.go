@@ -6,6 +6,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
 )
 
 func TestCreatorSetupTimer(t *testing.T) {
@@ -42,7 +44,7 @@ func TestCreatorSetupTimer(t *testing.T) {
 					}
 					return
 				}
-				want := map[string]time.Duration{"late": 12 * time.Second, "grant": 2 * time.Second, "caller": time.Second}[mode]
+				want := map[string]time.Duration{"late": 4 * time.Second, "grant": 2 * time.Second, "caller": time.Second}[mode]
 				if err == nil || c != nil || time.Since(start) != want {
 					t.Fatal("wrong cancellation boundary")
 				}
@@ -51,5 +53,27 @@ func TestCreatorSetupTimer(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestBrokenCreatorHandleRetiresAfterLastStream(t *testing.T) {
+	peer := transport.NewClient("")
+	defer peer.Close()
+	d := &creatorDialer{client: peer, epoch: 7, users: 2}
+	a, b := net.Pipe()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	guarded := &creatorConn{Conn: a, cancel: cancel, release: func(broken bool) { d.release(peer, broken) }}
+	b.Close()
+	if _, err := guarded.Write([]byte{1}); err == nil {
+		t.Fatal("reset write succeeded")
+	}
+	guarded.Close()
+	if ctx.Err() == nil || d.client != peer || d.users != 1 || !d.stale {
+		t.Fatal("broken stream invalidated a sibling")
+	}
+	d.release(peer, false)
+	if d.client != nil || d.peer("old", 6) != nil {
+		t.Fatal("stale client or older epoch accepted")
 	}
 }

@@ -10,12 +10,13 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
-// NodeProbeResult is deliberately limited to a challenge and protocol version.
+// A probe returns the challenge, protocol version and optional sanitized path.
 // The probe never resolves a host path, launches a command or dials a user port.
 type NodeProbeResult struct {
-	Nonce   string `json:"nonce"`
-	Version string `json:"version"`
-	Error   string `json:"error,omitempty"`
+	Path    *protocol.TransportPathStatus `json:"path,omitempty"`
+	Nonce   string                        `json:"nonce"`
+	Version string                        `json:"version"`
+	Error   string                        `json:"error,omitempty"`
 }
 
 func (c *Client) Probe(ctx context.Context, signed protocol.SignedGrant) (NodeProbeResult, error) {
@@ -38,6 +39,12 @@ func (c *Client) Probe(ctx context.Context, signed protocol.SignedGrant) (NodePr
 	}
 	if result.Error != "" || result.Nonce != g.ProbeNonce || result.Version != protocol.Version {
 		return NodeProbeResult{}, errors.New("node probe challenge failed")
+	}
+	if result.Path != nil {
+		if result.Path.Validate() != nil || !IsAllowedFallbackReason(result.Path.FallbackReason) {
+			return NodeProbeResult{}, errors.New("invalid probe path")
+		}
+		recordPath(ctx, *result.Path)
 	}
 	diag.Mark(ctx, "probe_result")
 	return result, nil

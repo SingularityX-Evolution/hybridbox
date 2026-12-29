@@ -123,6 +123,17 @@ func TestEgressDaemonProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	daemon := egress.Daemon{Control: cc, NodeID: "creator", Region: &region, KeyPath: filepath.Join(dir, "creator-key"), Upstream: upstream}
+	// Directory publication precedes delivery of the heartbeat reply. Only
+	// the daemon can attest that its generation has actually opened admission.
+	var accepted string
+	daemon.Accepted = func(instance string) {
+		if accepted != instance {
+			if err := os.WriteFile(filepath.Join(dir, "ready-"+instance), nil, 0600); err != nil {
+				t.Error(err)
+			}
+			accepted = instance
+		}
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
 	defer stop()
 	if err := daemon.Run(ctx); err != nil {
@@ -150,12 +161,16 @@ func (w egressCheckObserver) WriteHeader(status int) {
 // OIDC creator, mTLS compute, signed grant, loopback DERP/WireGuard and
 // private guest socket. The HTTP fixture substitutes for a local Clash port.
 func TestEgressEncryptedRevocationAndDaemonKill(t *testing.T) {
-	testEncryptedCutoff(t, []string{"revoke", "lease", "lost_reply", "kill"})
+	testEncryptedCutoff(t, 0, []string{"revoke", "lease", "lost_reply", "kill"})
 }
 func TestEgressEncryptedDaemonTerm(t *testing.T) {
-	testEncryptedCutoff(t, []string{"term"})
+	testEncryptedCutoff(t, 0, []string{"term"})
 }
-func testEncryptedCutoff(t *testing.T, actions []string) {
+func TestEncryptedComputeJitterAndReset(t *testing.T) {
+	testEncryptedCutoff(t, 320*time.Millisecond, []string{"revoke", "reset", "socks", "lease", "lost_reply", "kill"})
+	testEncryptedCutoff(t, 250*time.Millisecond, []string{"term"})
+}
+func testEncryptedCutoff(t *testing.T, jitter time.Duration, actions []string) {
 	isolateEgressRelay()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -211,7 +226,15 @@ func testEncryptedCutoff(t *testing.T, actions []string) {
 	// Drop a real committed heartbeat reply. No subsequent write is legal
 	// without a successful offline directory observation and a fresh instance.
 	var drop, disconnected, committed atomic.Bool
-	var lostInstance atomic.Value
+	var lostInstance, registering atomic.Value
+	ready := func() bool {
+		id, _ := registering.Load().(string)
+		if id == "" {
+			return false
+		}
+		_, err := os.Stat(filepath.Join(dir, "ready-"+id))
+		return err == nil
+	}
 	creatorAPI := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, err := io.ReadAll(r.Body)
 		if err != nil || r.Header.Get("Proxy-Authorization") != "" || bytes.Contains(raw, []byte("user:pass")) || bytes.Contains(raw, []byte("dXNlcjpwYXNz")) || bytes.Contains(raw, []byte(proxy.URL)) {
@@ -221,6 +244,14 @@ func testEncryptedCutoff(t *testing.T, actions []string) {
 		}
 		r.Body = io.NopCloser(bytes.NewReader(raw))
 		if r.URL.Path == "/v1/egress/nodes" {
+			if r.Method == "POST" {
+				var reg egress.Registration
+				if json.Unmarshal(raw, &reg) != nil || !protocol.ValidID(reg.InstanceID) {
+					t.Error("invalid registration")
+					return
+				}
+				registering.Store(reg.InstanceID)
+			}
 			if r.Method == "POST" && drop.CompareAndSwap(true, false) {
 				var reg egress.Registration
 				if json.Unmarshal(raw, &reg) != nil {
@@ -294,7 +325,7 @@ func testEncryptedCutoff(t *testing.T, actions []string) {
 	for {
 		status, raw = f.request(f.client, f.alice, "GET", "/v1/egress/nodes", "", nil)
 		directory := decode[egress.Directory](t, status, raw, 200)
-		if len(directory.Nodes) == 1 {
+		if len(directory.Nodes) == 1 && ready() {
 			node := directory.Nodes[0]
 			if node.Role != protocol.NodeRoleEgressOnly || node.ComputeQuota != 0 || node.Status.State != "connected" || node.Status.ProxyKind != "http" || bytes.Contains(raw, []byte("pass")) || bytes.Contains(raw, []byte("address")) {
 				t.Fatal("invalid or sensitive creator status")
@@ -390,8 +421,48 @@ func testEncryptedCutoff(t *testing.T, actions []string) {
 			t.Fatal(err)
 		}
 		streamPeer := peer
+		opened := make(chan net.Conn, 1)
+		delayed := make(chan time.Duration, 1)
+		connectedAt := time.Now()
 		go func() {
-			_ = egress.ForwardCreator(ctx, ln, func(ctx context.Context) (net.Conn, error) { return streamPeer.Connect(ctx, conn.Grant) })
+			_ = egress.ForwardCreator(ctx, ln, func(ctx context.Context) (net.Conn, error) {
+				wire, err := streamPeer.Connect(ctx, conn.Grant)
+				if err != nil || jitter == 0 {
+					return wire, err
+				}
+				opened <- wire
+				first := true
+				go egress.WatchComputeGrant(ctx, g, wire, func() bool { return true }, func(ctx context.Context, req egress.CheckRequest, out *egress.CheckResult) error {
+					started := time.Now()
+					raw, err := json.Marshal(req)
+					if err != nil {
+						return err
+					}
+					r, err := http.NewRequestWithContext(ctx, "POST", f.http.URL+pathCheck, bytes.NewReader(raw))
+					if err != nil {
+						return err
+					}
+					r.Header.Set("Content-Type", "application/json")
+					res, err := device.Do(r)
+					if err != nil {
+						return err
+					}
+					defer res.Body.Close()
+					if res.StatusCode != 200 {
+						return errors.New("denied")
+					}
+					if err := json.NewDecoder(res.Body).Decode(out); err != nil {
+						return err
+					}
+					if first {
+						first = false
+						time.Sleep(time.Until(started.Add(jitter)))
+						delayed <- time.Since(started)
+					}
+					return nil
+				})
+				return wire, nil
+			})
 		}()
 		guest, err := net.Dial("unix", path)
 		if err != nil {
@@ -399,18 +470,44 @@ func testEncryptedCutoff(t *testing.T, actions []string) {
 		}
 		defer guest.Close()
 		_ = guest.SetDeadline(time.Now().Add(10 * time.Second))
-		_, err = io.WriteString(guest, "CONNECT destination.example:443 HTTP/1.1\r\nHost: destination.example:443\r\n\r\nhello")
-		if err != nil {
-			t.Fatal(err)
-		}
 		br := bufio.NewReader(guest)
-		resp, err := http.ReadResponse(br, &http.Request{Method: "CONNECT"})
-		if err != nil || resp.StatusCode != 200 {
-			t.Fatalf("CONNECT failed: %v", err)
+		if action == "socks" {
+			exchange := func(request, reply string) {
+				t.Helper()
+				if _, err := io.WriteString(guest, request); err != nil {
+					t.Fatal(err)
+				}
+				b := make([]byte, len(reply))
+				if _, err := io.ReadFull(br, b); err != nil || string(b) != reply {
+					t.Fatalf("SOCKS after reset: %v", err)
+				}
+			}
+			exchange("\x05\x01\x00", "\x05\x00")
+			exchange("\x05\x01\x00\x03\x13destination.example\x01\xbb", "\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+			_, err = io.WriteString(guest, "hello")
+			if err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			_, err = io.WriteString(guest, "CONNECT destination.example:443 HTTP/1.1\r\nHost: destination.example:443\r\n\r\nhello")
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := http.ReadResponse(br, &http.Request{Method: "CONNECT"})
+			if err != nil || resp.StatusCode != 200 {
+				t.Fatalf("CONNECT failed: %v", err)
+			}
 		}
 		buf := make([]byte, 5)
 		if _, err = io.ReadFull(br, buf); err != nil || string(buf) != "hello" {
 			t.Fatalf("encrypted round trip failed: %v", err)
+		}
+		if action == "socks" {
+			elapsed := time.Since(connectedAt)
+			if elapsed >= 2*time.Second {
+				t.Fatalf("SOCKS after reset stalled for %v", elapsed)
+			}
+			t.Logf("SOCKS after reset echoed in %v", elapsed)
 		}
 		// Wait for a real daemon recheck of this idle stream. The longer
 		// idle interval is covered under virtual time in the egress tests.
@@ -424,6 +521,14 @@ func testEncryptedCutoff(t *testing.T, actions []string) {
 		case <-time.After(2 * time.Second):
 			t.Fatalf("%s: no successful daemon recheck", action)
 		}
+		if jitter > 0 {
+			select {
+			case duration := <-delayed:
+				t.Logf("%s compute check %v", action, duration)
+			case <-time.After(time.Second):
+				t.Fatal("no injected compute check")
+			}
+		}
 		if _, err = guest.Write([]byte("alive")); err != nil {
 			t.Fatalf("%s: write after daemon recheck: %v", action, err)
 		}
@@ -431,7 +536,9 @@ func testEncryptedCutoff(t *testing.T, actions []string) {
 			t.Fatalf("%s: idle CONNECT failed after daemon recheck: %v", action, err)
 		}
 		start := time.Now()
-		if action == "revoke" {
+		if action == "reset" || action == "socks" {
+			(<-opened).Close()
+		} else if action == "revoke" {
 			status, raw = f.request(f.client, f.alice, "POST", "/v1/egress/revoke", "", map[string]string{"grant_id": g.ID})
 			decode[map[string]bool](t, status, raw, 200)
 		} else if action == "lease" {
@@ -471,7 +578,7 @@ func testEncryptedCutoff(t *testing.T, actions []string) {
 			for {
 				status, raw = f.request(f.client, f.alice, "GET", "/v1/egress/nodes", "", nil)
 				dir := decode[egress.Directory](t, status, raw, 200)
-				if disconnected.Load() && len(dir.Nodes) == 1 && dir.Nodes[0].Status.State == "connected" {
+				if disconnected.Load() && registering.Load() != lostInstance.Load() && ready() && len(dir.Nodes) == 1 && dir.Nodes[0].Status.State == "connected" {
 					break
 				}
 				if time.Now().After(limit) {
@@ -484,7 +591,7 @@ func testEncryptedCutoff(t *testing.T, actions []string) {
 			if err = child.Wait(); err != nil {
 				t.Fatal("daemon did not terminate cleanly")
 			}
-		} else if action != "kill" {
+		} else if action != "kill" && action != "reset" && action != "socks" {
 			if status, _ := f.request(device, "", "POST", pathCheck, "", check); status != 403 {
 				t.Fatal("stale compute recheck accepted")
 			}

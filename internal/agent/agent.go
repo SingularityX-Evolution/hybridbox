@@ -783,6 +783,7 @@ func (a *agent) sync(ctx context.Context) error {
 	}
 	a.desired = d
 	a.refreshed = time.Now()
+	diag.Mark(ctx, "sync_applied")
 	if a.drain.resume != nil && !a.userIdleLocked() {
 		a.cancelDrainLocked()
 	}
@@ -852,6 +853,14 @@ func (a *agent) lookup(ctx context.Context, id, service string) (protocol.Sandbo
 	var sb protocol.Sandbox
 	var svc protocol.Service
 	if time.Since(a.refreshed) > policyTTL {
+		// During a new lease the report can publish our listener before
+		// GET commands returns. Never wait on invalidated or expired policy.
+		if a.cfg.Limits != nil && a.refreshed.IsZero() && a.invalidationEpoch == 0 && !a.drain.frozen &&
+			a.lease.Epoch > 0 && a.lease.InstanceID == a.instanceID && time.Now().Before(a.lease.ExpiresAt) && a.desired.LeaseEpoch != a.lease.Epoch {
+			diag.Mark(ctx, "sync_pending")
+			return sb, svc, &transport.PendingSnapshot{Project: a.cfg.Client.Project, Epoch: a.lease.Epoch}
+		}
+		diag.Mark(ctx, "snapshot_stale")
 		return sb, svc, errors.New("node authorization snapshot stale")
 	}
 	for _, b := range a.desired.Sandboxes {
@@ -862,7 +871,16 @@ func (a *agent) lookup(ctx context.Context, id, service string) (protocol.Sandbo
 	}
 	local, ok := a.local[id]
 	diag.Mark(ctx, "lookup")
-	if !ok || sb.ID == "" || sb.AccessRevoked || local.Revision != sb.Revision || local.Generation != sb.Generation || !local.State.Ready || local.State.State != "running" || local.State.BootID != sb.BootID || sb.Readiness != "ready" || sb.Desired != "running" {
+	if sb.ID == "" || sb.AccessRevoked || sb.Readiness != "ready" || sb.Desired != "running" {
+		diag.Mark(ctx, "sandbox_denied")
+		return sb, svc, errors.New("sandbox is not locally ready")
+	}
+	if !ok && sb.Observed == "running" && service == "" {
+		diag.Mark(ctx, "reconcile_pending")
+		return sb, svc, transport.ErrReconcilePending
+	}
+	if !ok || local.Revision != sb.Revision || local.Generation != sb.Generation || !local.State.Ready || local.State.State != "running" || local.State.BootID != sb.BootID {
+		diag.Mark(ctx, "runtime_denied")
 		return sb, svc, errors.New("sandbox is not locally ready")
 	}
 	if service != "" {

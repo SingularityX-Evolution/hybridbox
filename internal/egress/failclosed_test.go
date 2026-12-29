@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/diag"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
@@ -303,4 +305,101 @@ func TestCreatorTunnelFullWindowFailClosed(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The creator may send OK and its first pulse before the compute end can
+// start its bridge. Once any header arrives even a partial first payload
+// must meet the regular liveness deadline.
+func TestCreatorFirstHeaderBudget(t *testing.T) {
+	for _, mode := range []string{"delayed", "silent", "partial", "pulse"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				wire, peer := net.Pipe()
+				local, app := net.Pipe()
+				defer app.Close()
+				defer peer.Close()
+				go bridgeWithFirstHeader(t.Context(), wire, local, creatorFirstHeader)
+				go func() { _, _ = io.Copy(io.Discard, peer) }()
+				start := time.Now()
+				want := 500 * time.Millisecond
+				if mode != "silent" {
+					time.Sleep(320 * time.Millisecond)
+					frame := []byte{0, 1, 'x'}
+					switch mode {
+					case "partial":
+						frame = frame[:2]
+					case "pulse":
+						frame = []byte{0, 0}
+					}
+					if _, err := peer.Write(frame); err != nil {
+						t.Fatal(err)
+					}
+					if mode == "delayed" {
+						var b [1]byte
+						if _, err := io.ReadFull(app, b[:]); err != nil || b[0] != 'x' {
+							t.Fatalf("initial data %q: %v", b, err)
+						}
+					}
+					start = time.Now()
+					want = 250 * time.Millisecond
+				}
+				if _, err := app.Read(make([]byte, 1)); !errors.Is(err, io.EOF) || time.Since(start) != want {
+					t.Fatalf("closed in %v, want %v: %v", time.Since(start), want, err)
+				}
+			})
+		})
+	}
+}
+
+// Close between the header and body. Only a peer failure should be
+// attributed to the wire when running with HBX_DIAGNOSTICS=1.
+func TestPayloadReadCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, localCancel := range []bool{true, false} {
+			ctx, cancel := context.WithCancel(diag.Flow(t.Context()))
+			wire, peer := net.Pipe()
+			local, app := net.Pipe()
+			done := make(chan struct{})
+			go func() { defer close(done); bridgeStream(ctx, wire, local) }()
+			if _, err := peer.Write([]byte{0, 1}); err != nil {
+				cancel()
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			start := time.Now()
+			if localCancel {
+				cancel()
+			}
+			peer.Close()
+			<-done
+			cancel()
+			app.Close()
+			if time.Since(start) != 0 {
+				t.Fatal("partial payload survived cancellation or EOF")
+			}
+			if diag.Enabled() {
+				var buf bytes.Buffer
+				diag.Flush(&buf)
+				var dump struct {
+					Recent []struct {
+						Flow  uint64
+						Stage string
+					}
+				}
+				if json.Unmarshal(buf.Bytes(), &dump) != nil || len(dump.Recent) == 0 {
+					t.Fatal("missing diagnostics")
+				}
+				last := dump.Recent[len(dump.Recent)-1]
+				found := false
+				for _, e := range dump.Recent {
+					if e.Flow == last.Flow && e.Stage == "wire_read" {
+						found = true
+					}
+				}
+				if last.Stage != "stream_close" || found == localCancel {
+					t.Fatalf("local cancel=%v, wire failure=%v", localCancel, found)
+				}
+			}
+		}
+	})
 }

@@ -45,6 +45,10 @@ type Client struct {
 	cfg            Config
 	http           *http.Client
 }
+
+// ErrListenerPending is authoritative only for the connection-grant endpoint.
+var ErrListenerPending = errors.New("execution not dispatched: node listener pending")
+
 type Error struct {
 	Status        int
 	Code, Message string
@@ -253,6 +257,7 @@ func (c *Client) Do(ctx context.Context, method, path string, body, out any, ide
 		return fmt.Errorf("control transport failed: %w", e)
 	}
 	defer resp.Body.Close()
+	diag.Record(ctx, "http_version", time.Time{}, nil, int64(resp.ProtoMajor))
 	diag.Record(ctx, "http_status", time.Time{}, nil, int64(resp.StatusCode/100))
 	raw, e := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
 	diag.Record(ctx, "http_read", time.Time{}, e, int64(len(raw)))
@@ -268,10 +273,16 @@ func (c *Client) Do(ctx context.Context, method, path string, body, out any, ide
 		return errors.New("control response exceeds size limit")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		var api protocol.APIError
+		var api struct {
+			protocol.APIError
+			Dispatched *bool `json:"dispatched"`
+		}
 		if json.Unmarshal(raw, &api) != nil {
 			api.Code = "invalid_response"
 			api.Message = "control returned an unexpected response"
+		}
+		if req, ok := body.(protocol.ConnectionRequest); ok && req.Action == "exec" && method == "POST" && path == "/v1/connections" && resp.StatusCode == http.StatusConflict && api.Code == "transient_not_ready" && api.Dispatched != nil && !*api.Dispatched {
+			return ErrListenerPending
 		}
 		return &Error{resp.StatusCode, api.Code, api.Message}
 	}

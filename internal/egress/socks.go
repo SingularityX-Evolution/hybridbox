@@ -40,6 +40,12 @@ func (c *mixedConn) serveSOCKS() {
 	s := c.server
 	diag.Mark(s.ctx, "socks")
 	start := time.Now()
+	established := false
+	defer func() {
+		if !established {
+			diag.Record(s.ctx, "proxy_handshake", start, io.ErrUnexpectedEOF, 0)
+		}
+	}()
 	read := func(n int) []byte {
 		b := make([]byte, n)
 		if _, err := io.ReadFull(c.reader, b); err != nil {
@@ -118,11 +124,12 @@ func (c *mixedConn) serveSOCKS() {
 	if reply(0) != nil {
 		return
 	}
-	diag.Mark(s.ctx, "socks_ok")
-	done := make(chan struct{}, 2)
-	go func() { io.Copy(up, c.reader); done <- struct{}{} }()
-	go func() { io.Copy(c.Conn, up); done <- struct{}{} }()
-	<-done
+	established = true
+	diag.Record(s.ctx, "socks_ok", start, nil, 0)
+	done := make(chan error, 2)
+	go func() { _, err := io.Copy(up, c.reader); done <- err }()
+	go func() { _, err := io.Copy(c.Conn, up); done <- err }()
+	diag.Record(s.ctx, "proxy_copy", start, <-done, 0)
 	c.Close()
 	up.Close()
 	<-done

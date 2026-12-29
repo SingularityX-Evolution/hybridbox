@@ -409,3 +409,37 @@ func TestCloneDERPRegionAndStripAddressSTUN(t *testing.T) {
 		t.Fatalf("stripped address still advertises STUN: %+v err=%v", parsed.Region, err)
 	}
 }
+
+func TestPathAndHomeChangesAreIndependent(t *testing.T) {
+	o := NewPathObserver(true, 1)
+	o.home(1)
+	o.RecordDERPFallback(1, FallbackReasonPeerRelayed, time.Millisecond)
+	o.ObservePingResult(nil, context.DeadlineExceeded)
+	o.home(0)
+	if s := o.home(2); s.HomeDERPChanges != 1 || s.PathSwitches != 0 {
+		t.Fatal(s)
+	}
+	for range 2 {
+		s := o.ObservePingResult(&ipnstate.PingResult{Endpoint: "direct"}, nil)
+		if s.PathSwitches != 1 || s.HomeDERP != 2 || s.HomeDERPChanges != 1 {
+			t.Fatal(s)
+		}
+	}
+	o.RecordDERPFallback(1, FallbackReasonPeerRelayed, time.Millisecond)
+	if s := o.Status(); s.PathSwitches != 2 || s.HomeDERPChanges != 1 {
+		t.Fatal(s)
+	}
+}
+
+func TestHomeSanitizesInvalidRegion(t *testing.T) {
+	var o PathObserver
+	s := o.home(-1)
+	if s.HomeDERP != 0 || s.Kind != protocol.TransportPathUnknown || s.ObservedAt.IsZero() || s.Validate() != nil {
+		t.Fatalf("invalid zero-value observation: %+v", s)
+	}
+	o.home(1)
+	o.home(-2)
+	if s := o.home(2); s.HomeDERP != 2 || s.HomeDERPChanges != 1 {
+		t.Fatalf("invalid region counted as drift: %+v", s)
+	}
+}
