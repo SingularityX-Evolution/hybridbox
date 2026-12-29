@@ -101,24 +101,6 @@ func (a *agent) dialTracked(kind activity, dial func() (net.Conn, error)) (net.C
 	return &trackedConn{c, done}, nil
 }
 
-type trackedListener struct {
-	net.Listener
-	agent *agent
-}
-
-func (l *trackedListener) Accept() (net.Conn, error) {
-	c, err := l.Listener.Accept()
-	if err != nil {
-		return nil, err
-	}
-	done, err := l.agent.begin(outbound)
-	if err != nil {
-		c.Close()
-		return nil, err
-	}
-	return &trackedConn{c, done}, nil
-}
-
 func (a *agent) beginReconcile() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()

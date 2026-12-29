@@ -215,38 +215,63 @@ func bridgeWithFirstHeader(parent context.Context, wire, local net.Conn, initial
 // ForwardCreator accepts already isolated guest streams. It has no host
 // proxy, resolver or target dialer. Failure of admission closes that stream.
 func ForwardCreator(ctx context.Context, l net.Listener, open func(context.Context) (net.Conn, error)) error {
-	if err := validateUnixListener(l); err != nil {
+	serve, err := PrepareCreator(l, open, nil)
+	if err != nil {
 		return err
 	}
-	stop := context.AfterFunc(ctx, func() { l.Close() })
-	defer stop()
-	defer l.Close()
-	slots := make(chan struct{}, 32)
-	for {
-		guest, err := l.Accept()
-		if err != nil {
-			return err
-		}
-		select {
-		case slots <- struct{}{}:
-		default:
-			guest.Close()
-			continue
-		}
-		go func() {
-			defer func() { <-slots }()
-			defer guest.Close()
-			stream, cancel := context.WithCancel(diag.Flow(ctx))
-			defer cancel()
-			start := time.Now()
-			wire, err := open(stream)
-			diag.Record(stream, "dial", start, err, 0)
-			if err != nil {
-				return
-			}
-			bridgeStream(stream, wire, guest)
-		}()
+	return serve(ctx)
+}
+
+// PrepareCreator validates the original listener before the caller publishes
+// the guest endpoint. Run the returned loop once. Admission covers each
+// accepted stream from before grant acquisition through connection close.
+func PrepareCreator(l net.Listener, open func(context.Context) (net.Conn, error), admit func() (func(), error)) (func(context.Context) error, error) {
+	if err := validateUnixListener(l); err != nil {
+		return nil, err
 	}
+	return func(ctx context.Context) error {
+		stop := context.AfterFunc(ctx, func() { l.Close() })
+		defer stop()
+		defer l.Close()
+		slots := make(chan struct{}, 32)
+		for {
+			guest, err := l.Accept()
+			if err != nil {
+				return err
+			}
+			select {
+			case slots <- struct{}{}:
+			default:
+				guest.Close()
+				continue
+			}
+			var release func()
+			if admit != nil {
+				release, err = admit()
+				if err != nil {
+					guest.Close()
+					<-slots
+					continue
+				}
+			}
+			go func() {
+				defer func() { <-slots }()
+				if release != nil {
+					defer release()
+				}
+				defer guest.Close()
+				stream, cancel := context.WithCancel(diag.Flow(ctx))
+				defer cancel()
+				start := time.Now()
+				wire, err := open(stream)
+				diag.Record(stream, "dial", start, err, 0)
+				if err != nil {
+					return
+				}
+				bridgeStream(stream, wire, guest)
+			}()
+		}
+	}, nil
 }
 
 // The creator never binds a local proxy port. Only the authenticated stream
