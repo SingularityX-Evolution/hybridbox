@@ -125,13 +125,9 @@ func TestEgressDaemonProcess(t *testing.T) {
 	daemon := egress.Daemon{Control: cc, NodeID: "creator", Region: &region, KeyPath: filepath.Join(dir, "creator-key"), Upstream: upstream}
 	// Directory publication precedes delivery of the heartbeat reply. Only
 	// the daemon can attest that its generation has actually opened admission.
-	var accepted string
 	daemon.Accepted = func(instance string) {
-		if accepted != instance {
-			if err := os.WriteFile(filepath.Join(dir, "ready-"+instance), nil, 0600); err != nil {
-				t.Error(err)
-			}
-			accepted = instance
+		if err := os.WriteFile(filepath.Join(dir, "ready-"+instance), nil, 0600); err != nil {
+			t.Error(err)
 		}
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
@@ -162,6 +158,9 @@ func (w egressCheckObserver) WriteHeader(status int) {
 // private guest socket. The HTTP fixture substitutes for a local Clash port.
 func TestEgressEncryptedRevocationAndDaemonKill(t *testing.T) {
 	testEncryptedCutoff(t, 0, []string{"revoke", "lease", "lost_reply", "kill"})
+}
+func TestEgressEncryptedRevocationHeartbeatGap(t *testing.T) {
+	testEncryptedCutoff(t, 0, []string{"revoke", "delayed_lease", "lost_reply", "kill"})
 }
 func TestEgressEncryptedDaemonTerm(t *testing.T) {
 	testEncryptedCutoff(t, 0, []string{"term"})
@@ -227,9 +226,10 @@ func testEncryptedCutoff(t *testing.T, jitter time.Duration, actions []string) {
 	// without a successful offline directory observation and a fresh instance.
 	var drop, disconnected, committed atomic.Bool
 	var lostInstance, registering atomic.Value
-	ready := func() bool {
-		id, _ := registering.Load().(string)
-		if id == "" {
+	var pauseHeartbeat, heartbeatCanceled atomic.Bool
+	resume := make(chan struct{})
+	ready := func(id string) bool {
+		if id == "" || id != registering.Load() {
 			return false
 		}
 		_, err := os.Stat(filepath.Join(dir, "ready-"+id))
@@ -244,6 +244,24 @@ func testEncryptedCutoff(t *testing.T, jitter time.Duration, actions []string) {
 		}
 		r.Body = io.NopCloser(bytes.NewReader(raw))
 		if r.URL.Path == "/v1/egress/nodes" {
+			// Simulate a descheduled control handler before heartbeat commit.
+			// Let the real watchdog expire and hold recovery reads until the
+			// test observes the grant decision during this gap.
+			if pauseHeartbeat.Load() {
+				if r.Method == "POST" {
+					select {
+					case <-r.Context().Done():
+						heartbeatCanceled.Store(true)
+					case <-ctx.Done():
+					}
+					return
+				}
+				select {
+				case <-r.Context().Done():
+					return
+				case <-resume:
+				}
+			}
 			if r.Method == "POST" {
 				var reg egress.Registration
 				if json.Unmarshal(raw, &reg) != nil || !protocol.ValidID(reg.InstanceID) {
@@ -321,22 +339,36 @@ func testEncryptedCutoff(t *testing.T, jitter time.Duration, actions []string) {
 			t.Error("creator logs leaked upstream credentials")
 		}
 	}()
-	deadline := time.Now().Add(12 * time.Second)
-	for {
-		status, raw = f.request(f.client, f.alice, "GET", "/v1/egress/nodes", "", nil)
-		directory := decode[egress.Directory](t, status, raw, 200)
-		if len(directory.Nodes) == 1 && ready() {
-			node := directory.Nodes[0]
-			if node.Role != protocol.NodeRoleEgressOnly || node.ComputeQuota != 0 || node.Status.State != "connected" || node.Status.ProxyKind != "http" || bytes.Contains(raw, []byte("pass")) || bytes.Contains(raw, []byte("address")) {
-				t.Fatal("invalid or sensitive creator status")
+	waitCreator := func(timeout time.Duration) {
+		t.Helper()
+		// Consume any old acknowledgement. A heartbeat may have expired
+		// while the previous stream was closing. Only poll the directory,
+		// never retry grant issuance or a failed stream.
+		if id, _ := registering.Load().(string); id != "" {
+			if err := os.Remove(filepath.Join(dir, "ready-"+id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
 			}
-			break
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("daemon did not register")
+		for deadline := time.Now().Add(timeout); ; {
+			id, _ := registering.Load().(string)
+			status, raw := f.request(f.client, f.alice, "GET", "/v1/egress/nodes", "", nil)
+			directory := decode[egress.Directory](t, status, raw, 200)
+			if len(directory.Nodes) == 1 && ready(id) && directory.Nodes[0].Status.State == "connected" {
+				node := directory.Nodes[0]
+				if node.NodeID != "creator" || node.Role != protocol.NodeRoleEgressOnly || node.ComputeQuota != 0 || node.Status.ProxyKind != "http" || bytes.Contains(raw, []byte("pass")) || bytes.Contains(raw, []byte("address")) {
+					t.Fatal("invalid or sensitive creator status")
+				}
+				if !committed.Load() || disconnected.Load() && id != lostInstance.Load() {
+					return
+				}
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("no connected creator with a fresh accepted heartbeat")
+			}
+			time.Sleep(20 * time.Millisecond)
 		}
-		time.Sleep(30 * time.Millisecond)
 	}
+	waitCreator(12 * time.Second)
 	b := spec(n.ID, "creator-test")
 	b.NetworkPolicy = &protocol.NetworkPolicy{EgressMode: protocol.EgressModeCreator, EgressNodeID: "creator", ProxyPublicWeb: true}
 	status, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes", "creator-sandbox", b)
@@ -370,7 +402,7 @@ func testEncryptedCutoff(t *testing.T, jitter time.Duration, actions []string) {
 			t.Fatal(err)
 		}
 	}
-	var priorEpoch int64
+	var peerEpoch int64
 	for _, action := range actions {
 		pathGrant := "/v1/egress/grants"
 		if action != "revoke" {
@@ -379,6 +411,38 @@ func testEncryptedCutoff(t *testing.T, jitter time.Duration, actions []string) {
 				t.Fatal("missing lease accepted")
 			}
 			pathGrant += "?instance_id=compute-instance&lease_epoch=7"
+		}
+		if action == "delayed_lease" {
+			pauseHeartbeat.Store(true)
+			for deadline := time.Now().Add(5 * time.Second); ; {
+				status, raw := f.request(f.client, f.alice, "GET", "/v1/egress/nodes", "", nil)
+				nodes := decode[egress.Directory](t, status, raw, 200).Nodes
+				if heartbeatCanceled.Load() && len(nodes) == 1 && nodes[0].NodeID == req.NodeID && nodes[0].Status.State == "disconnected" {
+					age := time.Since(nodes[0].Status.UpdatedAt)
+					if age < egress.NodeTimeout {
+						t.Fatalf("creator expired early at %v", age)
+					}
+					t.Logf("canceled heartbeat, creator offline at age %v", age)
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("creator did not expire during the heartbeat gap")
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			// The old grant was revoked, but even a new grant with a valid
+			// compute lease must be denied while the creator is offline.
+			status, raw := f.request(device, "", "POST", pathGrant, "", req)
+			if decode[protocol.APIError](t, status, raw, 403).Code != "egress_denied" {
+				t.Fatal("unexpected offline grant decision")
+			}
+			pauseHeartbeat.Store(false)
+			close(resume)
+		}
+		// Keep reset/SOCKS adjacent. The lost-reply recovery below already
+		// waits for a new accepted instance before the kill probe.
+		if action != "socks" && action != "kill" {
+			waitCreator(5 * time.Second)
 		}
 		status, raw = f.request(device, "", "POST", pathGrant, "", req)
 		conn := decode[protocol.Connection](t, status, raw, 201)
@@ -405,11 +469,15 @@ func testEncryptedCutoff(t *testing.T, jitter time.Duration, actions []string) {
 		if status, _ := f.request(device, "", "POST", pathCheck, "", badCheck); status != 403 {
 			t.Fatal("compute gained sandbox lookup")
 		}
-		if action == "kill" && (priorEpoch == 0 || g.TargetLeaseEpoch <= priorEpoch) {
+		if (action == "kill" || action == "delayed_lease") && (peerEpoch == 0 || g.TargetLeaseEpoch <= peerEpoch) {
 			t.Fatal("target lease did not advance")
 		}
-		if peer == nil {
+		if peer == nil || peerEpoch != g.TargetLeaseEpoch {
+			if peer != nil {
+				peer.Close()
+			}
 			peer = source.ClientForLease(conn.Address, g.TargetLeaseEpoch)
+			peerEpoch = g.TargetLeaseEpoch
 			defer peer.Close()
 		}
 		path := filepath.Join(dir, action+".sock")
@@ -541,10 +609,9 @@ func testEncryptedCutoff(t *testing.T, jitter time.Duration, actions []string) {
 		} else if action == "revoke" {
 			status, raw = f.request(f.client, f.alice, "POST", "/v1/egress/revoke", "", map[string]string{"grant_id": g.ID})
 			decode[map[string]bool](t, status, raw, 200)
-		} else if action == "lease" {
+		} else if action == "lease" || action == "delayed_lease" {
 			renew(start)
 		} else if action == "lost_reply" {
-			priorEpoch = g.TargetLeaseEpoch
 			drop.Store(true)
 		} else if action == "term" {
 			if err = child.Process.Signal(syscall.SIGTERM); err != nil {
@@ -573,19 +640,7 @@ func testEncryptedCutoff(t *testing.T, jitter time.Duration, actions []string) {
 			}
 			peer.Close()
 			peer = nil
-			// Wait for the first new registration, not an arbitrary sleep.
-			limit := time.Now().Add(5 * time.Second)
-			for {
-				status, raw = f.request(f.client, f.alice, "GET", "/v1/egress/nodes", "", nil)
-				dir := decode[egress.Directory](t, status, raw, 200)
-				if disconnected.Load() && registering.Load() != lostInstance.Load() && ready() && len(dir.Nodes) == 1 && dir.Nodes[0].Status.State == "connected" {
-					break
-				}
-				if time.Now().After(limit) {
-					t.Fatal("no recovery after committed heartbeat loss")
-				}
-				time.Sleep(20 * time.Millisecond)
-			}
+			waitCreator(5 * time.Second)
 		}
 		if action == "term" {
 			if err = child.Wait(); err != nil {
