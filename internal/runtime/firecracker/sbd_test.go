@@ -9,6 +9,8 @@ import (
 	"slices"
 	"syscall"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/sbd"
 )
@@ -48,7 +50,7 @@ func TestSBDDriveLifecycle(t *testing.T) {
 		{"seal", true, []string{"attach", "serve", "disconnect", "seal", "close"}},
 	} {
 		r := &driveRecorder{fail: tc.fail}
-		err := runDrive(t.Context(), r, tc.seal, func() (dataDevice, error) { return r, r.record("attach") }, func(dataDevice) error { return r.record("serve") })
+		err := runDrive(t.Context(), r, SBDDrive{SealOnStop: tc.seal}, func() error { return nil }, func() (dataDevice, error) { return r, r.record("attach") }, func(dataDevice) error { return r.record("serve") })
 		if (tc.fail != "") != (err != nil) || !slices.Equal(tc.want, r.steps) {
 			t.Fatal(tc.fail, err, r.steps)
 		}
@@ -109,6 +111,20 @@ func TestSBDWorkerMarker(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err = os.WriteFile(path+".result", []byte("ready 41"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	j.Config.SBDVolumes = map[string]SBDDrive{j.r.Sandbox.ID: {}}
+	j.Config.SBDHelperSHA256 = ImageDigest([]byte("pinned helper"))
+	if err = j.waitDrive(t.Context(), j.r, true); err == nil {
+		t.Fatal("accepted missing helper digest")
+	}
+	if err = writeDriveMarker(path+".sha256", ImageDigest([]byte("old helper"))); err != nil {
+		t.Fatal(err)
+	}
+	if err = j.waitDrive(t.Context(), j.r, true); err == nil {
+		t.Fatal("accepted stale helper digest")
+	}
+	if err = writeDriveMarker(path+".sha256", j.Config.SBDHelperSHA256); err != nil {
 		t.Fatal(err)
 	}
 	if err = j.waitDrive(t.Context(), j.r, true); err != nil {
@@ -204,4 +220,29 @@ func TestSBDWorkerOwnership(t *testing.T) {
 		}
 		check(tc.want)
 	}
+}
+
+type timedSeal struct{ *driveRecorder }
+
+func (r timedSeal) Seal(ctx context.Context) (sbd.Digest, error) {
+	time.Sleep(40 * time.Second)
+	return sbd.Digest{}, ctx.Err()
+}
+
+func TestSBDSealBudget(t *testing.T) {
+	for _, n := range []int{-1, 1, 44, 61, 1000} {
+		if (SBDDrive{SealTimeoutSeconds: n}).sealBudget() != 0 {
+			t.Fatal(n)
+		}
+	}
+	synctest.Test(t, func(t *testing.T) {
+		local, cancel := context.WithTimeout(t.Context(), localStopBudget)
+		defer cancel()
+		v := timedSeal{&driveRecorder{}}
+		d := SBDDrive{SealOnStop: true, SealTimeoutSeconds: 45}
+		err := runDrive(local, v, d, func() error { return v.record("sealing") }, func() (dataDevice, error) { return v, nil }, func(dataDevice) error { return nil })
+		if err != nil || local.Err() == nil || !slices.Equal(v.steps, []string{"disconnect", "sealing", "close"}) {
+			t.Fatal(err, v.steps)
+		}
+	})
 }

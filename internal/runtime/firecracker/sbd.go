@@ -20,12 +20,25 @@ import (
 // SBDDrive is a fixed host policy for an additional local data disk. The
 // one-shot host helper cannot own a socket after the start response.
 type SBDDrive struct {
-	Owner      string `json:"owner"`
-	Project    string `json:"project"`
-	WorkDiskID string `json:"work_disk_id"`
-	Size       uint64 `json:"size"`
-	Slots      []int  `json:"slots"`
-	SealOnStop bool   `json:"seal_on_stop"`
+	Owner              string `json:"owner"`
+	Project            string `json:"project"`
+	WorkDiskID         string `json:"work_disk_id"`
+	Size               uint64 `json:"size"`
+	Slots              []int  `json:"slots"`
+	SealOnStop         bool   `json:"seal_on_stop"`
+	SealTimeoutSeconds int    `json:"seal_timeout_seconds,omitempty"`
+}
+
+const localStopBudget = 15 * time.Second
+
+func (d SBDDrive) sealBudget() time.Duration {
+	if d.SealTimeoutSeconds == 0 {
+		return 55 * time.Second
+	}
+	if d.SealTimeoutSeconds < 45 || d.SealTimeoutSeconds > 60 {
+		return 0
+	}
+	return time.Duration(d.SealTimeoutSeconds) * time.Second
 }
 
 func (h *Helper) drivePolicy(r fcRecord) (SBDDrive, bool, error) {
@@ -33,7 +46,10 @@ func (h *Helper) drivePolicy(r fcRecord) (SBDDrive, bool, error) {
 	if !enabled {
 		return d, false, nil
 	}
-	if r.Blank || r.Origin != "" || d.Owner == "" || d.Owner != r.Sandbox.Owner || d.Project != r.Sandbox.Project || d.WorkDiskID == "" || d.WorkDiskID != r.Sandbox.WorkDiskID || d.Size == 0 || d.Size%sbd.PageSize != 0 || (sbd.KernelConfig{Slots: d.Slots}).Validate() != nil {
+	if d.sealBudget() == 0 || r.Blank || r.Origin != "" ||
+		d.Owner == "" || d.Owner != r.Sandbox.Owner || d.Project != r.Sandbox.Project ||
+		d.WorkDiskID == "" || d.WorkDiskID != r.Sandbox.WorkDiskID ||
+		d.Size == 0 || d.Size%sbd.PageSize != 0 || (sbd.KernelConfig{Slots: d.Slots}).Validate() != nil {
 		return d, true, errors.New("invalid SBD host policy or sandbox binding")
 	}
 	return d, true, nil
@@ -65,7 +81,7 @@ type dataVolume interface {
 
 // The VM must release the block device before kernel teardown. Always
 // close the volume, even if setup, disconnect or publication fails.
-func runDrive(ctx context.Context, v dataVolume, seal bool, attach func() (dataDevice, error), serve func(dataDevice) error) (err error) {
+func runDrive(ctx context.Context, v dataVolume, policy SBDDrive, beginSeal func() error, attach func() (dataDevice, error), serve func(dataDevice) error) (err error) {
 	defer func() { err = errors.Join(err, v.Close()) }()
 	dev, err := attach()
 	if err != nil {
@@ -75,8 +91,11 @@ func runDrive(ctx context.Context, v dataVolume, seal bool, attach func() (dataD
 	if e := dev.Disconnect(); e != nil {
 		return errors.Join(err, e)
 	}
-	if err == nil && seal {
-		final, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	if err == nil && policy.SealOnStop {
+		if err = beginSeal(); err != nil {
+			return err
+		}
+		final, cancel := context.WithTimeout(context.WithoutCancel(ctx), policy.sealBudget())
 		defer cancel()
 		_, err = v.Seal(final)
 	}
@@ -157,6 +176,9 @@ func (h *Helper) waitDrive(ctx context.Context, r fcRecord, ready bool) error {
 		return err
 	}
 	defer f.Close()
+	// The child writes this marker only after NBD disconnect has succeeded.
+	// Grant exactly one fresh publication budget, never a sliding deadline.
+	sealing := false
 	for {
 		err = syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
 		held := errors.Is(err, syscall.EWOULDBLOCK)
@@ -167,7 +189,23 @@ func (h *Helper) waitDrive(ctx context.Context, r fcRecord, ready bool) error {
 		if e != nil && !errors.Is(e, os.ErrNotExist) {
 			return e
 		}
+		if !ready && held && !sealing && string(raw) == "sealing" {
+			policy := h.Config.SBDVolumes[r.Sandbox.ID]
+			if !policy.SealOnStop || policy.sealBudget() == 0 {
+				return errors.New("unexpected SBD publication")
+			}
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), policy.sealBudget()+time.Second)
+			defer cancel()
+			sealing = true
+		}
 		if ready && held && bytes.HasPrefix(raw, []byte("ready ")) {
+			if _, enabled := h.Config.SBDVolumes[r.Sandbox.ID]; enabled {
+				measured, err := os.ReadFile(h.dataState(r) + ".sha256")
+				if err != nil || !runtimeutil.ValidSHA(h.Config.SBDHelperSHA256) || string(measured) != h.Config.SBDHelperSHA256 {
+					return errors.New("SBD helper digest mismatch")
+				}
+			}
 			pid, e := h.process(r)
 			if e != nil || string(raw) != "ready "+strconv.Itoa(pid) {
 				return errors.New("SBD owner mismatch")
@@ -196,6 +234,15 @@ func (h *Helper) startDrive(ctx context.Context, r fcRecord) error {
 	if err = SecurePath(driveBinary); err != nil {
 		return err
 	}
+	binary, err := os.OpenFile(driveBinary, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer binary.Close()
+	// Pin the measured executable through exec, including during upgrades.
+	if err = runtimeutil.VerifyOpenFile(binary, h.Config.SBDHelperSHA256); err != nil {
+		return err
+	}
 	pid, proc, err := h.ownedProcess(r)
 	if err != nil {
 		return err
@@ -210,6 +257,9 @@ func (h *Helper) startDrive(ctx context.Context, r fcRecord) error {
 	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return err
 	}
+	if err = writeDriveMarker(path+".sha256", h.Config.SBDHelperSHA256); err != nil {
+		return err
+	}
 	if err = writeDriveMarker(path+".result", "starting"); err != nil {
 		return err
 	}
@@ -217,11 +267,11 @@ func (h *Helper) startDrive(ctx context.Context, r fcRecord) error {
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(driveBinary)
+	cmd := exec.Command("/proc/self/fd/5")
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Stdin = bytes.NewReader(input)
-	cmd.ExtraFiles = []*os.File{lock, proc}
+	cmd.ExtraFiles = []*os.File{lock, proc, binary}
 	if err = cmd.Start(); err != nil {
 		return errors.Join(err, writeDriveMarker(path+".result", "stopped"))
 	}

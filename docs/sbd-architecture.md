@@ -1,10 +1,10 @@
 # Hybridbox Elastic Block Device
 
-**Status** — Slice 2 adds a monotonic writer fence, an HTTPS S3/R2 backend,
-compaction, two-phase garbage collection and an opt-in Linux data drive.
-The [engine](../internal/sbd) uses only the Go standard library. Default VM
-disks, filesystem plugins, clients and the control schema remain unchanged.
-Native kernel, VM and cloud acceptance is pending.
+**Status** — Slice 3 adds a project volume catalog, distributed writer leases,
+an agent session using the pinned mTLS client, and `hbx volume`. The
+[engine](../internal/sbd) still uses only the Go standard library. Default
+VM disks, filesystem plugins and control schema 3 remain unchanged.
+Real kernel, VM and cloud acceptance is pending.
 
 The central contract is the difference between **locally stable** and
 **published**. A client can observe three distinct milestones.
@@ -125,7 +125,14 @@ Only a root-owned `sbd_volumes` entry keyed by sandbox ID enables the
 `seal_on_stop`. Require cold launch and a preloaded kernel NBD module.
 Install the [private child](../cmd/sbx-firecracker-helper/main.go) as
 `/usr/local/libexec/sbx-firecracker-helper` under root ownership outside
-the agent's sudo policy. Neither a caller-selected device nor a new agent
+the agent's sudo policy. Pin its lowercase SHA-256 in the root host
+configuration as `sbd_helper_sha256`. The host checks the open executable,
+records the verified digest in `sbd.state.sha256`, and executes through
+the inherited descriptor. A missing or stale pin prevents startup. The
+Linux amd64 and arm64 binaries, their manifest hashes and their local
+build aliases come from the same stamped build as the host helper.
+The release contains 14 binaries plus the manifest and checksums.
+Neither a caller-selected device nor a new agent
 request is accepted. The child inherits a session lock and a descriptor
 for the verified VMM process. Before reporting any result, it checks the
 inherited lock against the state inode, confirms exclusive ownership and
@@ -144,16 +151,20 @@ be buffered. Trace this chain before claiming guest durability. VMM exit
 also covers launch rollback and forced stops. Disconnect the NBD device,
 optionally seal after successful teardown and always close the volume.
 A failed or abandoned worker leaves a marker requiring reconciliation.
-The current 15-second stop budget covers a local directory backend.
-A five-second disconnect and ten-second seal can consume it all, even
-before accounting for forced VMM termination. Slice 3 must expand or
-split these budgets before enabling S3-backed `SealOnStop` to allow for
-upload, readback, retries and publication.
+Local containment and NBD disconnect retain a 15-second cleanup budget.
+Only after disconnect succeeds may the child write a durable `sealing`
+marker. The parent then grants one separate wait for publication. Set
+`seal_timeout_seconds` to 45 through 60 seconds, default 55. The child
+uses that budget for upload, readback and head CAS even when the launch
+context was canceled. The parent allows one additional second for the
+final marker and lock release. A timeout never implies successful handoff.
 
-The opt-in helper currently uses a private local directory store and renews
-under exclusive local WAL ownership at epoch 1. This supports single-host
-experiments within the dirty budget. Cloud handoff, distributed renewal,
-guest formatting and mounting, and automatic seal scheduling remain separate.
+The privileged helper still uses a private directory backend under
+exclusive local WAL ownership at epoch 1. The agent's remote session API
+is independent of that fixed host policy. It keeps node and object-store
+credentials out of privileged launch requests. Automatic scheduling,
+passing a remote session to the privileged VMM and guest filesystem
+setup remain outside this interface.
 
 ## 2. Local WAL and bounded cache
 
@@ -296,10 +307,11 @@ epoch, parent, child and reachable bytes, then replaces that same generation
 conditionally. ETags are concurrency tokens. SHA-256 verifies content.
 
 [ManifestStore](../internal/sbd/object.go) separates Current, Claim and
-CompareAndSwapManifest from blob storage. A future PostgreSQL or SQLite
-authority must transact the epoch and parent predicates together, enforce
-lease validity and coordinate pins and deletion. Delegation disables native
-GC. No control-plane integration or schema migration is included.
+CompareAndSwapManifest from blob storage. [OpenS3Volume](../internal/agent/volume.go)
+binds this interface to authenticated control requests. The control
+database owns the head and lease. The object store holds immutable data
+and indexes. Delegation disables native GC until the authority can
+coordinate pins and deletion.
 
 ### Cold wake
 
@@ -339,6 +351,66 @@ of a single record containing **both** epoch and root. A separate lease
 check followed by an unconditional object PUT has a race. Credentials for
 uploading immutable blobs must grant no right to replace a manifest or
 delete reachable data.
+
+### Project catalog
+
+[Volume records](../internal/protocol/volume.go) live under kind
+`sbd-volume` in the existing `objects` table. A record starts available,
+at epoch and publication sequence zero with an empty genesis root.
+Capacity must be a positive multiple of 4 KiB up to 1 TiB. The flat index
+and dirty-page limits still bound the populated working set. The server
+generates a stable `vol-` ID and takes the owner and project from the
+authenticated actor. Owners and operators may mutate volumes. Viewers
+can read within the selected project. The HTTP collection is
+`/v1/volumes` and item paths use the ID.
+
+```sh
+hbx volume create data --size-bytes 1073741824 --json
+hbx volume ls
+hbx volume get "$volume_id" --json
+hbx volume delete "$volume_id" --yes
+```
+
+Delete removes only detached, sealed catalog entries. Immutable objects
+remain subject to retention policy. Recovery is a separate, destructive
+decision. First isolate the failed writer and confirm the loss of any
+unpublished writes is acceptable. Read the current epoch and use
+`hbx volume recover-fence "$volume_id" --writer-epoch "$epoch" --yes`.
+This posts to `/v1/volumes/<id>/recover-fence`. It requires the matching
+expired, unsealed attachment, clears the binding and retains the last
+published root, sequence and epoch. A delayed recovery cannot revoke a
+successor. Expiry alone never enables takeover.
+
+### Node sessions and handoff
+
+The [control handlers](../internal/control/volumes.go) accept POST at
+`/v1/nodes/self/volumes/<id>/<action>`. The client certificate identifies
+the managed node. Each transaction verifies the stored process instance
+and live node lease epoch, then checks the sandbox, owner, project and
+node assignment. A revoked sandbox cannot use the disk.
+
+| Action | Required evidence and effect |
+| --- | --- |
+| claim | Supply the next writer epoch for an available or hibernated disk. Control increments its stored counter by exactly one and marks the attachment unsealed. Only a new grant can initialize an empty WAL. An exact live retry returns the head without extending the deadline or permitting another blank WAL. |
+| renew | Match the entire live binding. The deadline is at most 15 seconds ahead and never exceeds the current node lease. |
+| cas | Match the binding and explicit expected parent root, including the empty string at genesis. Commit a different nonzero lowercase SHA-256 root and increment the publication sequence atomically. This counter counts publications independently of the WAL high-water mark. |
+| release | After quiesce, FLUSH, verified Seal and local close, supply the exact authoritative root. Clear the attachment and transition to hibernated. A new node must claim a higher epoch. |
+
+The agent subtracts the entire request round trip from the duration
+between the two server timestamps. It renews on a monotonic clock while
+the session is live, including during publication. A rejection such as
+403 or 409 immediately revokes the fence. Transient retries stop at the
+existing deadline. Closing without hibernating leaves the attachment
+unsealed. A lost CAS response triggers a read through an idempotent claim.
+The same live binding and exact candidate digest must be confirmed before
+checkpointing. An ambiguous result leaves the WAL for reconciliation.
+
+[Cold-wake tests](../internal/control/volumes_test.go) use two enrolled
+mTLS identities, a shared immutable object fixture and independent WAL
+directories. The first directory is removed after release. Opening the
+second session fetches only the index. A hole takes no GET and concurrent
+readers of one uncached page share a single verified range request.
+PostgreSQL 17 runs the same tests inside `TestPostgresLifecycle`.
 
 ### Local lease
 
@@ -467,7 +539,7 @@ Exclude out-of-band deletion and lifecycle rules from this namespace.
 | --- | --- | --- |
 | 1 · Engine | Isolated NBD stream, WAL, bounded cache, full sparse index, two reference stores and fenced seal | Real socket round trips, process kill, randomized torn tails, corruption rejection, concurrency and stale CAS tests |
 | 2 · Storage and Linux attachment | Local lease, S3/R2 adapter, compaction, guarded GC and opt-in Firecracker Writeback | Trace guest fsync through the kernel to WAL sync, verify FLUSH/FUA/discard, exercise disconnect and device reuse, recover ext4 after forced stops and measure tail latency |
-| 3 · Host and cloud acceptance | Real Linux nbd.ko and Firecracker, AWS S3 and R2 buckets, control-plane, agent and CLI wiring, distributed leases and scheduling | Cross-host cold wake with zero eager data reads, lost replies, partition and takeover drills, measured recovery point and range traffic |
+| 3 · Distributed volumes | Project catalog, writer leases, agent manifest authority, CLI and release assets | Verify lazy cold wake and lost replies in tests. Exercise partition and takeover on real Linux, Firecracker, S3 and R2 before deployment |
 | 4 · Scale and reclamation | Paged persistent index, versioned format migration, coordinated snapshot pins and fleet GC | Concurrent publish and sweep tests, old-root restores, bounded staging space, fault injection and rollback rehearsal |
 | 5 · macOS attachment | Native Virtualization.framework NBD client on macOS 14+, common engine and lifecycle controls | Trace barriers and synchronization mode, test sleep, reconnect, stale identity rejection and recovery on native hardware |
 

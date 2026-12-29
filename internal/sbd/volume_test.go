@@ -348,3 +348,28 @@ func TestConcurrentPartialWrites(t *testing.T) {
 	seal(t, v)
 	checkData(t, mount(t, options(t, b, 2)), want)
 }
+
+func TestSealAndCloseFencesConcurrentMutations(t *testing.T) {
+	b := NewMemoryBackend()
+	v := mount(t, options(t, b, 1))
+	must(t, v.Write(t.Context(), 0, []byte("durable"), false))
+	entered, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	defer unblock()
+	b.SetFaults(Faults{BeforeCAS: func() error { close(entered); <-resume; return nil }})
+	done := make(chan error, 1)
+	go func() { _, err := v.SealAndClose(t.Context()); done <- err }()
+	<-entered
+	if !errors.Is(v.Write(t.Context(), 0, []byte("late"), true), ErrFenced) || !errors.Is(v.Trim(t.Context(), 0, PageSize, true), ErrFenced) {
+		t.Fatal("late mutation accepted")
+	}
+	unblock()
+	must(t, <-done)
+	b.SetFaults(Faults{})
+	next := mount(t, options(t, b, 2))
+	out := make([]byte, 7)
+	must(t, next.Read(t.Context(), 0, out))
+	if string(out) != "durable" {
+		t.Fatal("lost final write")
+	}
+}

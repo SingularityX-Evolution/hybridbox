@@ -56,6 +56,11 @@ func (h *Helper) putDataDrive(ctx context.Context, r fcRecord, dev dataDevice) (
 // ServeDataDrive runs only in the private root child. Descriptor 3 holds
 // the session lock and descriptor 4 pins the verified VMM proc directory.
 func ServeDataDrive(ctx context.Context) (err error) {
+	binary := os.NewFile(5, "helper")
+	if binary == nil {
+		return sbd.ErrRange
+	}
+	defer binary.Close()
 	lock, proc := os.NewFile(3, "owner"), os.NewFile(4, "vmm")
 	defer lock.Close()
 	defer proc.Close()
@@ -115,7 +120,14 @@ func (h *Helper) serveDrive(ctx context.Context, r fcRecord, in driveInput, proc
 	if err != nil {
 		return err
 	}
-	return runDrive(ctx, v, policy.SealOnStop, func() (dataDevice, error) {
+	return runDrive(ctx, v, policy, func() error {
+		// Only this directory-backed worker owns the local lease. Remote
+		// sessions must continue renewing with their authority during Seal.
+		if err := f.Renew(1, policy.sealBudget()+time.Second); err != nil {
+			return err
+		}
+		return writeDriveMarker(marker, "sealing")
+	}, func() (dataDevice, error) {
 		return sbd.AttachKernel(ctx, v, sbd.KernelConfig{Slots: policy.Slots})
 	}, func(dev dataDevice) error {
 		if e := h.putDataDrive(ctx, r, dev); e != nil {

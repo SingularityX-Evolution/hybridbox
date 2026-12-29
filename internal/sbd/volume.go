@@ -50,6 +50,7 @@ type Volume struct {
 	dirty           map[uint64]page
 	cache           *cache
 	quarantined     atomic.Bool
+	closing         bool
 	fatal, rejected error
 }
 
@@ -276,6 +277,9 @@ func (v *Volume) mutate(ctx context.Context, off, n uint64, data []byte, fua boo
 	if err = v.healthy(); err != nil {
 		return err
 	}
+	if v.closing {
+		return ErrFenced
+	}
 	defer func() {
 		// Admission failures are reported once more at the next barrier. WAL
 		// failures instead poison the mount so later barriers cannot hide them.
@@ -488,4 +492,22 @@ func (v *Volume) publish(ctx context.Context, compact bool) (result Digest, err 
 	}
 	v.cache.resize(o.CachePages - len(v.dirty))
 	return root, nil
+}
+
+// SealAndClose stops accepting mutations before taking the final snapshot.
+// A concurrent write must either be included in this root or fail. The
+// caller may release the distributed lease only after a nil return error.
+func (v *Volume) SealAndClose(ctx context.Context) (root Digest, err error) {
+	v.mu.Lock()
+	if v.closing {
+		v.mu.Unlock()
+		return Digest{}, ErrFenced
+	}
+	v.closing = true
+	v.mu.Unlock()
+	defer func() { err = errors.Join(err, v.Close()) }()
+	if err = v.Flush(); err != nil {
+		return Digest{}, err
+	}
+	return v.Seal(ctx)
 }

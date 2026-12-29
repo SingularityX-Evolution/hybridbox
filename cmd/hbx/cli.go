@@ -41,6 +41,8 @@ func autoJSON(args []string) bool {
 	switch args[0] {
 	case "list", "ls", "nodes", "get", "whoami", "catalog", "operations", "usage":
 		return true
+	case "volume":
+		return sub == "ls" || sub == "list" || sub == "get"
 	case "snapshot":
 		return sub == "list" || sub == "get"
 	case "storage":

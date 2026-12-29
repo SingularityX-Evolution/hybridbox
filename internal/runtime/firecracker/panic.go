@@ -200,14 +200,14 @@ func (h *Helper) PanicStopLocked(ctx context.Context, id string, destroy bool) (
 
 func (h *Helper) panicStop(ctx context.Context, r fcRecord, destroy bool) (string, error) {
 	// Host containment must outlive a canceled launch or expired caller.
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), localStopBudget)
 	defer cancel()
 	live, killErr := h.killJail(cleanup, r)
 	_, netErr := os.Lstat(filepath.Join(h.dir(r.Sandbox.ID), "network.ready"))
 	// Attempt both isolation steps even on ownership or signal errors.
 	err := errors.Join(killErr, h.teardownNetwork(cleanup, r), h.removeVsock(r))
 	if killErr == nil {
-		err = errors.Join(err, h.waitDrive(cleanup, r, false), h.retireGroup(cleanup, r))
+		err = errors.Join(err, h.retireGroup(cleanup, r), h.waitDrive(cleanup, r, false))
 	}
 	if live {
 		r.Unclean = true

@@ -79,11 +79,16 @@ if [ -x "$root/.tools/go1.27.2/go/bin/go" ]; then
 else
   tmp_build="$(mktemp -d)"
   trap 'rm -rf "$tmp_build"' EXIT
+  hbx_version=$(git describe --tags --always --dirty 2>/dev/null || echo dev)
   for arch in amd64 arm64; do
-    for cmd in hbx sbx-relay sbx-host-helper sbx-guest-helper sbx-web; do
+    for cmd in hbx sbx-relay sbx-host-helper sbx-firecracker-helper sbx-guest-helper sbx-web; do
       if [ -d "./cmd/$cmd" ]; then
         echo "cross-compile linux/$arch ./cmd/$cmd"
-        GOOS=linux GOARCH="$arch" CGO_ENABLED=0 "$go_bin" build -mod=readonly -trimpath -o "$tmp_build/$cmd" "./cmd/$cmd"
+        set --
+        if [ "$cmd" = sbx-firecracker-helper ]; then
+          set -- -ldflags "-X main.version=$hbx_version"
+        fi
+        GOOS=linux GOARCH="$arch" CGO_ENABLED=0 "$go_bin" build -mod=readonly -trimpath "$@" -o "$tmp_build/$cmd" "./cmd/$cmd"
         rm -f "$tmp_build/$cmd"
       fi
     done

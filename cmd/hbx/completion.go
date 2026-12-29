@@ -9,12 +9,13 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
-const topCommands = "help version completion update login logout whoami project nodes list ls catalog get operations snapshot create start stop force-stop delete rm resize members share revoke remote exec terminal connect mcp port-forward forward service link storage usage metering daemon egress"
+const topCommands = "help version completion update login logout whoami project nodes list ls catalog get operations volume snapshot create start stop force-stop delete rm resize members share revoke remote exec terminal connect mcp port-forward forward service link storage usage metering daemon egress"
 const globalOptions = "--help --config --json --output -o --quiet -q"
 
 var subcommands = map[string]string{
 	"completion": "bash zsh fish powershell", "update": "--version --check --force",
 	"login": "--url --issuer --ca --client-id --no-browser", "logout": "--all",
+	"volume":  "create list ls get delete rm recover-fence --name --size-bytes --writer-epoch --yes -y",
 	"project": "list ls use", "snapshot": "create list get delete rm --parent --name --sandbox --wait --yes -y",
 	"share": "list set revoke --member --permission", "remote": "templates list get create start stop suspend resume delete operations exec --template --confirm-delete --wait",
 	"mcp": "init --url --project --ca", "init": "claude cursor codex opencode antigravity --dry-run --path --hbx-bin --project",
