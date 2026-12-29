@@ -148,6 +148,29 @@ class SSOTests(unittest.TestCase):
             self.app.authenticate(headers)
             self.assertEqual(len(self.app.sessions), limit)
 
+    def test_storage_requests_bind_to_the_verified_workspace_and_session(self):
+        self.users['alice']['role'] = 'owner'
+        self.app.verify.side_effect = lambda tok, project: next(
+            self.users[name] for name, val in self.tokens.items() if val == tok)
+        scope = {'X-HBX-Project': 'enterprise'}
+        with patch('console.ssl.create_default_context'), patch('console.http.client.HTTPSConnection') as connect:
+            client = connect.return_value
+            response = client.getresponse.return_value
+            response.status, response.read.return_value = 200, b'[]'
+            for user in self.tokens:
+                self.assertEqual(self.request('/api/storage-secrets', user=user, headers=scope), (200, []))
+                headers = client.request.call_args.args[3]
+                self.assertEqual(headers['Authorization'], 'Bearer ' + self.tokens[user])
+                self.assertEqual(headers['X-HBX-Project'], 'enterprise')
+                self.assertNotIn('X-Sbx-Bridge-Key', headers)
+            path = '/api/storage-profiles/reports'
+            self.assertEqual(self.request(path, 'DELETE', 'bob', scope)[0], 403)
+            self.assertEqual(self.request(path, 'DELETE', 'alice', dict(scope, **{'X-CSRF-Token': 'wrong'}))[0], 403)
+            self.assertEqual(client.request.call_count, 2)
+            response.read.return_value = b'{"id":"reports","state":"deleted"}'
+            self.assertEqual(self.request(path, 'DELETE', 'alice', scope)[0], 200)
+            self.assertEqual(client.request.call_args.args[0:2], ('DELETE', '/v1/storage-profiles/reports'))
+
     def test_two_users_get_distinct_cli_configs_and_no_demo_fallback(self):
         for name in self.tokens:
             status, value = self.request(user=name)

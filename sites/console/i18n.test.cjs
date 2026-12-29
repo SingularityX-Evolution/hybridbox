@@ -39,6 +39,7 @@ test('every key has a Chinese and an English text with the same values', () => {
 // Keys put together from a part that is only known while the console runs.
 const outcomes = ['running', 'succeeded', 'failed', 'cancelled', 'unknown'];
 const composed = {
+  'storage.field.': ['store_name', 'store_dsn_secret_ref', 'branch', 'endpoint', 'bucket', 'access_key_secret_ref', 'secret_key_secret_ref', 'volume_name', 'meta_url_secret_ref', 'storage_type', 'host', 'port', 'user', 'remote_path', 'private_key_secret_ref', 'known_hosts_secret_ref', 'host_key_fingerprint', 'access_key_id_secret_ref', 'secret_access_key_secret_ref', 'region', 'prefix', 'use_path_style'],
   'state.': ['running', 'stopped', 'creating', 'provisioning', 'starting', 'stopping', 'absent', 'deleted', 'deleting', 'unknown', 'pending', 'failed', 'ready', 'notready', 'degraded'],
   'action.': ['create', 'start', 'stop', 'resize', 'delete', 'suspend', 'resume', 'forceStop', 'deleteCompute', 'snapshotCreate'],
   'operation.': ['pending', 'queued', 'dispatched', ...outcomes],
@@ -182,4 +183,24 @@ test('reasons that computers report are explained, and unknown ones are quoted',
 test('the safety notes stay in both languages', () => {
   for (const text of words['pair.help.linux']) { assert.match(text, /\/dev\/kvm/); assert.match(text, /hbx node panic-stop <sandbox-id>/); }
   for (const text of words['terminal.lost']) assert.match(text, /结果未知.*不会自动重发|unknown.*nothing is sent again/);
+});
+
+test('storage diagnostics and conflict hints keep the stable code in both languages', () => {
+  const ui = page();
+  const diagnostics = ['storage_plugin_not_installed', 'fuse_unavailable', 'storage_network_unapproved',
+    'storage_network_unreachable', 'invalid_storage_driver', 'invalid_storage_profile', 'invalid_mount_target',
+    'storage_install_failed', 'storage_mount_failed', 'storage_mount_unavailable', 'storage_unmount_failed', 'OptionalDatasetUnavailable'];
+  for (const code of [...diagnostics, 'profile_in_use', 'immutable_secret', 'immutable_profile', 'invalid_secret_ref']) {
+    const node = ui.add();
+    const value = diagnostics.includes(code) ? ui.codeText(code + ': private detail') :
+      ui.errorText({status: code === 'invalid_secret_ref' ? 400 : 409, code, message: 'private detail'});
+    ui.bindText(node, value);
+    assert.match(node.textContent, han);
+    assert.ok(node.textContent.includes(code));
+    ui.to('en');
+    assert.doesNotMatch(node.textContent, han);
+    assert.ok(node.textContent.includes(code));
+    assert.doesNotMatch(node.textContent, /private detail/);
+    ui.to('zh');
+  }
 });

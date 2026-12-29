@@ -55,6 +55,7 @@
     <nav data-i18n-label="nav.label" aria-label="控制台导航">
       <button class="rail-item" aria-current="page" data-view="sandboxes" data-i18n-label="nav.sandboxes" aria-label="实例"><svg class="icon" aria-hidden="true"><use href="#i-box"/></svg><span class="tip" aria-hidden="true"><span data-i18n="nav.sandboxes">实例</span> <kbd>g s</kbd></span><span class="rail-count" id="rail-count-sandboxes" aria-hidden="true"></span></button>
       <button class="rail-item" data-view="nodes" data-i18n-label="nav.computers" aria-label="计算节点"><svg class="icon" aria-hidden="true"><use href="#i-server"/></svg><span class="tip" aria-hidden="true"><span data-i18n="nav.computers">计算节点</span> <kbd>g c</kbd></span><span class="rail-count" id="rail-count-nodes" aria-hidden="true"></span></button>
+      <button class="rail-item" id="storage-open" type="button" aria-haspopup="dialog" disabled data-i18n-label="storage.manage" aria-label="数据源"><svg class="icon" aria-hidden="true"><use href="#i-drive"/></svg><span class="tip" aria-hidden="true" data-i18n="storage.manage">数据源</span></button>
       <button class="rail-item" data-view="operations" data-i18n-label="nav.activity" aria-label="操作记录"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg><span class="tip" aria-hidden="true"><span data-i18n="nav.activity">操作记录</span> <kbd>g a</kbd></span><span class="rail-count" id="rail-count-operations" aria-hidden="true"></span></button>
       <button class="rail-item" id="nav-members" hidden data-view="members" data-i18n-label="nav.team" aria-label="团队"><svg class="icon" aria-hidden="true"><use href="#i-users"/></svg><span class="tip" aria-hidden="true"><span data-i18n="nav.team">团队</span> <kbd>g t</kbd></span><span class="rail-count" id="rail-count-members" aria-hidden="true"></span></button>
     </nav>
@@ -217,7 +218,7 @@
               </form>
               <p id="ports-note" class="quiet"></p>
             </section>
-            <section id="panel-storage" role="tabpanel" aria-labelledby="tab-storage" hidden><div id="mount-status"></div><button id="mount-refresh" class="button" type="button" disabled><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg><span data-i18n="storage.check">检查挂载</span></button><p id="storage-scope" class="quiet" data-i18n="storage.localNote" hidden>本地演示：JuiceFS 使用 SQLite 元数据与本地对象目录，未接入共享数据卷。</p></section>
+            <section id="panel-storage" role="tabpanel" aria-labelledby="tab-storage" hidden><div id="mount-status"></div><button id="mount-refresh" class="button" type="button" disabled><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg><span data-i18n="storage.check">检查挂载</span></button><p id="storage-scope" class="quiet" data-i18n="storage.localNote" hidden>仅在受信任的节点上使用含密钥的存储配置。</p></section>
             <section id="panel-operations" role="tabpanel" aria-labelledby="tab-operations" hidden><div id="detail-operations"></div></section>
           </div>
         </section>
@@ -234,6 +235,14 @@
       <div id="computer-body" class="computer-body"></div>
     </dialog>
   </main>
+
+  <dialog id="storage-dialog" class="dialog wide" aria-labelledby="storage-title">
+    <header class="dialog-head"><h2 id="storage-title" data-i18n="storage.manage">数据源</h2><span id="storage-project" class="quiet mono"></span>
+      <button id="storage-close" type="button" class="icon-button" data-i18n-label="common.close" aria-label="关闭"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </header>
+    <div id="storage-body"></div>
+    <p id="storage-error" class="field-error" role="alert" hidden></p>
+  </dialog>
 
   <dialog id="create-dialog" class="dialog" aria-labelledby="create-title"><form id="create-form">
     <header class="dialog-head"><h2 id="create-title" data-i18n="create.title">创建实例</h2><button id="create-close" class="icon-button" type="button" data-i18n-label="create.close" aria-label="关闭创建窗口"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></header>
@@ -253,6 +262,10 @@
     </fieldset>
     <div class="pair"><div><label for="create-cpu">vCPU</label><input id="create-cpu" type="number" min="1" step="1" value="2" aria-describedby="create-sizing-help" required></div><div><label for="create-ram" data-i18n="create.memory">内存（MiB）</label><input id="create-ram" type="number" min="512" step="256" value="2048" aria-describedby="create-sizing-help" required></div></div>
     <p id="create-sizing-help" class="help"></p><p class="help" data-i18n="create.note">工作盘 1 GiB，默认不挂载外部 FUSE 存储插件（按需在数据源中配置）。</p>
+    <div class="block-head"><h3 data-i18n="storage.mounts">存储挂载</h3><button id="mount-manage" type="button" class="text-button" data-i18n="storage.manage">数据源</button></div>
+    <div id="create-mounts"></div>
+    <button id="mount-add" type="button" class="button" data-i18n="storage.addMount">添加挂载</button>
+    <p id="mount-help" class="help"></p>
     <p id="create-error" class="field-error" role="alert" hidden></p>
     <footer class="dialog-foot"><button id="create-cancel" type="button" class="button" data-i18n="common.cancel">取消</button><button id="create-submit" type="submit" class="button primary" data-i18n="create.submit">创建并启动</button></footer>
   </form></dialog>

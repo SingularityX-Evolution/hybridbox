@@ -73,6 +73,16 @@ for (const lang of LANGS) {
     if (!/^\*\*.+\*\*/.test(page.body.trim())) failures.push(`${page.source}: should open with a bold answer-first sentence`);
   }
   const get = (rel) => docs[lang].pages.find((p) => p.rel === rel)?.body || '';
+  const storage = get('guides/storage');
+  for (const term of ['layerfs', 'juicefs', 'sshfs', 'ossfs', 'SecretRef', 'VALUE', '--storage-plugin-dir',
+    'hbx storage create', 'hbx create', '--storage ', 'invalid_secret_ref', 'profile_in_use', 'immutable_secret']) {
+    assert.ok(storage.includes(term), `${lang}/guides/storage: missing ${term}`);
+  }
+  const guide = `sites/docs/content/${lang}/guides/storage.mdx`;
+  for (const word of ['layerfs', 'juicefs']) {
+    assert.ok(problems(storage + '\n' + word, guide).length, 'Driver exception must exclude prose');
+  }
+  assert.ok(problems(storage, 'README.md').length, 'Driver exception must exclude other pages');
   const what = get('what-is-hybridbox'), e2b = get('compare/e2b'), egress = get('security/creator-egress'), threat = get('security/threat-model');
   if (lang === 'en') assert.ok(what.includes('Hybridbox is an independent MIT-licensed open-source project on GitHub, not an internal or proprietary component.'), 'identity statement');
   for (const text of ['v0.1.0', 'v0.2.0', 'v0.3.0', 'M3', 'M4']) if (!what.includes(text)) failures.push(`${lang}/what-is-hybridbox: missing ${text}`);

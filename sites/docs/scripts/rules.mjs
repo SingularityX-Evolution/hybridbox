@@ -22,6 +22,17 @@ const TARGET_WORD = /target|threshold|目标|阈值/i;
 
 export function problems(text, file) {
   const found = [];
+  // Allow exact protocol identifiers in the storage field table only.
+  // The same table appears in the published guide and English text export.
+  const storageGuide = /^(?:sites\/docs\/content\/(?:en|zh)\/guides\/storage\.mdx|(?:en|zh)\/docs\/guides\/storage(?:\.md|\/index\.html)|llms-full\.txt)$/.test(file);
+  if (storageGuide) {
+    const separator = file.includes('zh/') ? '\u3001' : ', ';
+    for (const [driver, field, ref] of [['layerfs', 'store_name', 'store_dsn_secret_ref'], ['juicefs', 'volume_name', 'meta_url_secret_ref']]) {
+      const markdown = '| `' + driver + '` | `' + field + '`' + separator + '`' + ref + '` |';
+      const html = `<td><code>${driver}</code></td><td><code>${field}</code>${separator}<code>${ref}</code></td>`;
+      text = text.replace(markdown, '').replace(html, '');
+    }
+  }
   for (const [pattern, why] of FORBIDDEN) {
     const match = text.match(pattern);
     if (match) found.push(`${file}: ${why}: "${match[0]}"`);

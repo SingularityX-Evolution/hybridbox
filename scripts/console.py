@@ -9,6 +9,7 @@ import argparse
 import base64
 import datetime
 import fcntl
+import http.client
 import http.cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -17,6 +18,7 @@ from pathlib import Path
 import re
 import secrets
 import signal
+import ssl
 import stat
 import subprocess
 import sys
@@ -189,6 +191,150 @@ def object_body(value, fields):
     return value
 
 
+STORAGE_FIELDS = {
+    'layerfs': ('store_name', 'branch', 'store_dsn_secret_ref', 'endpoint', 'bucket',
+                'access_key_secret_ref', 'secret_key_secret_ref'),
+    'juicefs': ('volume_name', 'meta_url_secret_ref', 'storage_type', 'bucket', 'endpoint',
+                'access_key_secret_ref', 'secret_key_secret_ref'),
+    'sshfs': ('host', 'port', 'user', 'remote_path', 'private_key_secret_ref',
+              'known_hosts_secret_ref', 'host_key_fingerprint', 'strict_host_key_checking'),
+    'ossfs': ('endpoint', 'bucket', 'region', 'prefix', 'use_path_style',
+              'access_key_id_secret_ref', 'secret_access_key_secret_ref'),
+}
+STORAGE_REQUIRED = {
+    'layerfs': ('store_name', 'store_dsn_secret_ref'),
+    'juicefs': ('volume_name', 'meta_url_secret_ref'),
+    'sshfs': ('host', 'user', 'remote_path', 'private_key_secret_ref'),
+    'ossfs': ('endpoint', 'bucket', 'access_key_id_secret_ref', 'secret_access_key_secret_ref'),
+}
+STORAGE_ERRORS = {
+    'invalid_secret_ref': 'Storage secret reference is unavailable.',
+    'profile_in_use': 'A sandbox or pending operation still references this profile.',
+    'immutable_secret': 'Storage secret ID is unavailable.',
+    'immutable_profile': 'Use a new profile ID to change configuration.',
+    'not_found': 'Storage profile not found.',
+    'invalid_request': 'Invalid storage configuration.',
+    'invalid_mount': 'Check the storage profile and mount target.',
+    'invalid_environment': 'Invalid sandbox environment.',
+    'invalid_node': 'Node unavailable.',
+    'environment_mismatch': 'The node no longer advertises this environment.',
+    'capability_mismatch': 'The node does not support this configuration.',
+    'database_unavailable': 'Control database unavailable.',
+    'internal': 'Control request failed.',
+    'unauthorized': 'Authentication required.',
+    'invalid_token': 'Authentication expired.',
+}
+
+
+def unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError('Duplicate JSON field')
+    return result
+
+
+def valid_id(value):
+    return isinstance(value, str) and ID.fullmatch(value) is not None
+
+
+def public_endpoint(value):
+    if not isinstance(value, str) or re.search(r'[\s@?#\\\x00-\x1f]', value):
+        return False
+    try:
+        url = urlsplit(value)
+        return (url.scheme in ('http', 'https') and url.hostname and url.path in ('', '/')
+                and url.port != 0)
+    except ValueError:
+        return False
+
+
+def storage_payload(body, project, profile):
+    invalid = APIError(400, 'invalid_request', STORAGE_ERRORS['invalid_request'])
+    if not valid_id(body.get('id')) or not valid_id(body.get('name')) or body.get('project', project) != project:
+        raise invalid
+    identity = ('id', 'name', 'project')
+    if not profile:
+        object_body(body, identity)
+        return dict(body, project=project)
+    driver = body.get('driver')
+    if not isinstance(driver, str) or driver not in STORAGE_FIELDS:
+        raise invalid
+    object_body(body, (*identity, 'driver', 'read_only', driver))
+    config = object_body(body.get(driver), STORAGE_FIELDS[driver])
+    if type(body.get('read_only', True)) is not bool:
+        raise invalid
+    if any(not config.get(key) for key in STORAGE_REQUIRED[driver]):
+        raise invalid
+    if bool(config.get('access_key_secret_ref')) != bool(config.get('secret_key_secret_ref')):
+        raise invalid
+    for key, value in config.items():
+        if key == 'port':
+            if type(value) is not int or not 1 <= value <= 65535:
+                raise invalid
+        elif key == 'use_path_style':
+            if type(value) is not bool:
+                raise invalid
+        elif not isinstance(value, str) or re.search(r'[\x00-\x1f\x7f]', value):
+            raise invalid
+        elif key.endswith('_secret_ref') and not valid_id(value):
+            raise invalid
+        elif key == 'endpoint' and not public_endpoint(value):
+            raise invalid
+        elif key == 'host' and re.search(r'[@/?#\\]', value):
+            raise invalid
+    if driver == 'sshfs' and (config.get('strict_host_key_checking', 'yes') != 'yes' or
+                              bool(config.get('known_hosts_secret_ref')) == bool(config.get('host_key_fingerprint'))):
+        raise invalid
+    return dict(body, project=project, read_only=body.get('read_only', True))
+
+
+def storage_visible(row, profile, project):
+    # Control exposes pre-project legacy rows only to the default project.
+    return (row.get('project') == project or
+            (profile and not row.get('driver') and not row.get('project')))
+
+
+def public_storage(row, profile, summary=False):
+    result = {k: row[k] for k in ('id', 'name', 'project') if isinstance(row.get(k), str)}
+    if not profile:
+        return result
+    result['read_only'] = row.get('read_only', True) is not False
+    driver = row.get('driver')
+    if driver in STORAGE_FIELDS:
+        result['driver'] = driver
+        if not summary:
+            config = row.get(driver, {})
+            result[driver] = {k: v for k, v in config.items() if k in STORAGE_FIELDS[driver]
+                              and type(v) in (str, bool, int)
+                              and (not k.endswith('_secret_ref') or valid_id(v))
+                              and (k != 'endpoint' or public_endpoint(v))
+                              and (k != 'host' or not re.search(r'[@/?#\\]', str(v)))}
+    elif not driver:
+        # Historical metadata URLs can contain internal host names and local paths.
+        if row.get('meta_url') in ('host://' + row['id'], 'host-readonly://' + row['id']):
+            result['meta_url'] = row['meta_url']
+        elif not summary and valid_id(row.get('secret_ref')):
+            result['secret_ref'] = row['secret_ref']
+    return result
+
+
+def storage_mounts(rows):
+    if not isinstance(rows, list):
+        raise APIError(400, 'invalid_mount', STORAGE_ERRORS['invalid_mount'])
+    mounts, targets = [], set()
+    for row in rows:
+        object_body(row, ('profile_id', 'target', 'read_only', 'required'))
+        ident, target = row.get('profile_id'), row.get('target')
+        if (not valid_id(ident) or not isinstance(target, str) or not target.startswith('/data/')
+                or not valid_id(target[6:]) or target in targets
+                or any(type(row.get(k, True)) is not bool for k in ('read_only', 'required'))):
+            raise APIError(400, 'invalid_mount', STORAGE_ERRORS['invalid_mount'])
+        targets.add(target)
+        mounts.append({'dataset': ident, 'target': target, 'read_only': row.get('read_only', True),
+                       'required': row.get('required', True)})
+    return mounts
+
+
 def request_key(body):
     key = body.get('request_id')
     if not isinstance(key, str) or not REQUEST.fullmatch(key):
@@ -281,6 +427,71 @@ class Console:
         # shared by multiple subjects and must never infer a missing actor.
         return self.user['subject'] if hasattr(self, 'user') else 'alice'
 
+    def active_project(self):
+        return self.user['project'] if hasattr(self, 'user') else 'poc'
+
+    def control_request(self, method, path, body=None, key=None):
+        """Use only the session's own client configuration. Never follow redirects."""
+        cfg = load(self.client_config(self.lab()))
+        origin = urlsplit(cfg['url'])
+        project = self.active_project()
+        if (origin.scheme != 'https' or not origin.hostname or origin.username is not None
+                or origin.path not in ('', '/') or origin.query or origin.fragment
+                or (cfg.get('project') and cfg['project'] != project) or not cfg.get('token')):
+            raise APIError(503, 'backend_unavailable', 'Control configuration unavailable.')
+        headers = {'Authorization': 'Bearer ' + cfg['token'], 'X-HBX-Project': project}
+        if key:
+            headers['Idempotency-Key'] = key
+        if body is not None:
+            headers['Content-Type'] = 'application/json'
+        context = ssl.create_default_context(cafile=cfg['ca_file'])
+        connection = http.client.HTTPSConnection(origin.hostname, origin.port, context=context, timeout=30)
+        try:
+            connection.request(method, path, json.dumps(body).encode() if body is not None else None, headers)
+            response = connection.getresponse()
+            raw = response.read(4 * 1024 * 1024 + 1)
+            if len(raw) > 4 * 1024 * 1024:
+                raise APIError(502, 'backend_unavailable', 'Invalid control response.')
+            try:
+                value = json.loads(raw)
+            except ValueError:
+                value = None
+            if 400 <= response.status <= 599:
+                code = value.get('code') if isinstance(value, dict) else None
+                if isinstance(code, str) and (code in STORAGE_ERRORS or code in SIZING_ERRORS):
+                    raise APIError(response.status, code, STORAGE_ERRORS.get(code) or SIZING_ERRORS[code])
+                raise APIError(response.status, 'control_error', 'Control request failed.')
+            if response.status not in (200, 201, 202) or not isinstance(value, (list, dict)):
+                raise APIError(502, 'backend_unavailable', 'Invalid control response.')
+            return response.status, value
+        except (OSError, http.client.HTTPException):
+            raise APIError(503, 'backend_unavailable', 'Control request did not complete.') from None
+        finally:
+            connection.close()
+
+    def storage(self, method, kind, ident, body=None):
+        project = self.active_project()
+        profile = kind == 'profiles'
+        if method != 'GET' and hasattr(self, 'user') and self.user['role'] != 'owner':
+            raise APIError(403, 'forbidden', 'Project owner required.')
+        if method == 'POST':
+            body = storage_payload(body, project, profile)
+        path = '/v1/storage-' + kind + ('/' + ident if ident else '')
+        status, value = self.control_request(method, path, body)
+        if method == 'GET' and not ident:
+            if not isinstance(value, list):
+                raise APIError(502, 'backend_unavailable', 'Invalid control response.')
+            return status, [public_storage(row, profile) for row in value if storage_visible(row, profile, project)]
+        if not isinstance(value, dict):
+            raise APIError(502, 'backend_unavailable', 'Invalid control response.')
+        if method == 'DELETE':
+            if value.get('id') != ident or value.get('state') != 'deleted':
+                raise APIError(502, 'backend_unavailable', 'Invalid deletion response.')
+            return status, {'id': ident, 'state': 'deleted'}
+        if value.get('id') != (ident or body['id']) or not storage_visible(value, profile, project):
+            raise APIError(404, 'not_found', STORAGE_ERRORS['not_found'])
+        return status, public_storage(value, profile)
+
     def operation_key(self, record, action=None):
         action = action or record.get('action')
         actor = record.get('actor')
@@ -367,8 +578,8 @@ class Console:
             safe_nodes = [public_node(node)
                           | {'online': online(node), 'transport_connected': bool(node.get('peer_key') and node.get('address')),
                              'creation': self.creation_choice(lab, node)} for node in nodes]
-            profiles = [{k: v for k, v in profile.items() if k != 'secret_ref'}
-                        for profile in catalog['storage']]
+            profiles = [public_storage(profile, True, summary=True) for profile in catalog['storage']
+                        if storage_visible(profile, True, self.active_project())]
             try:
                 env = load(lab.path / 'environment.json')
             except FileNotFoundError:
@@ -686,7 +897,8 @@ class Console:
         return {'id': profile['id']}
 
     def create(self, body):
-        object_body(body, ('name', 'node_id', 'request_id', 'vcpu', 'memory_mib', 'egress'))
+        object_body(body, ('name', 'node_id', 'request_id', 'vcpu', 'memory_mib', 'egress', 'mounts'))
+        mounts = storage_mounts(body.get('mounts', []))
         choice = body.get('egress')
         if not isinstance(choice, dict) or choice.get('mode') not in ('creator', 'relay', 'offline'):
             raise APIError(400, 'egress_choice_required', '请选择网络出口')
@@ -718,7 +930,7 @@ class Console:
             for op in operations:
                 if self.operation_key(op) == scope:
                     if (not intent or intent.get('name') != name or intent.get('node') != node or
-                            intent.get('egress', choice) != choice or
+                            intent.get('egress', choice) != choice or intent.get('mounts', []) != mounts or
                             (intent.get('vcpu', 2), intent.get('memory_mib', 2048)) != (cpu, memory)):
                         raise APIError(409, 'idempotency_conflict', '该请求 ID 已用于其他操作')
                     return op
@@ -746,12 +958,26 @@ class Console:
                 environment = lab.path / 'environment.json'
             intent = {'actor': self.request_actor(), 'egress': choice, 'name': name, 'node': node, 'idempotency_key': key,
                       'vcpu': cpu, 'memory_mib': memory}
+            if mounts:
+                intent['mounts'] = mounts
             lab.data.setdefault('create_intents', []).append(intent)
             lab.persist()  # Before POST; a lost response must not orphan compute.
             try:
-                op = lab.cli('create', name, *flags, '--no-wait', '--node', node, '--runtime', capability['runtime'],
-                             '--environment', str(environment), '--cpu', str(cpu),
-                             '--memory', str(memory), '--disk', '1', '--idempotency-key', key)
+                if mounts:
+                    # CLI flags cannot express optional mounts or per-mount write policy.
+                    policy = {'egress_mode': 'disabled', 'allow_public_internet': False}
+                    if mode != 'offline':
+                        policy.update(egress_mode=mode, egress_node_id=choice['node_id'], proxy_public_web=True)
+                    if mode == 'relay':
+                        policy['egress_profile_id'] = choice['profile_id']
+                    payload = {'name': name, 'node_id': node, 'runtime': capability['runtime'],
+                               'environment': load(environment), 'network_policy': policy, 'mounts': mounts,
+                               'resources': {'vcpu': cpu, 'memory_mib': memory, 'disk_gib': 1}}
+                    _, op = self.control_request('POST', '/v1/sandboxes', payload, key)
+                else:
+                    op = lab.cli('create', name, *flags, '--no-wait', '--node', node, '--runtime', capability['runtime'],
+                                 '--environment', str(environment), '--cpu', str(cpu),
+                                 '--memory', str(memory), '--disk', '1', '--idempotency-key', key)
             except (APIError, RuntimeError) as error:
                 rejection = error if isinstance(error, APIError) else sizing_cli_error(str(error))
                 if rejection and rejection.status in (400, 403, 409):
@@ -919,13 +1145,16 @@ class Console:
         sandbox = self.owned(self.lab(), ident, 'use')
         stamp = {'sampled_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
                  'generation': sandbox.get('generation'), 'boot_id': sandbox.get('boot_id', '')}
-        script = """import json,re,os
+        declarations = {m['target']: m for m in sandbox.get('mounts', [])}
+        declarations.setdefault('/workspace', {'target': '/workspace', 'required': True, 'dataset': ''})
+        script = """import json,re,os,sys
+targets=set(json.loads(sys.argv[1]))
 out=[]
 def unescape(s): return re.sub(r'\\\\([0-7]{3})',lambda m: chr(int(m[1],8)),s)
 for line in open('/proc/self/mountinfo'):
  left,right=line.rstrip().split(' - ',1); a=left.split(); b=right.split()
- if b[0]=='fuse.juicefs' or a[4]=='/workspace':
-  item=dict(target=unescape(a[4]),filesystem=b[0],source=unescape(b[1]),options=a[5],accessible=False)
+ if unescape(a[4]) in targets:
+  item=dict(target=unescape(a[4]),filesystem=b[0],options=a[5],accessible=False)
   try:
    fs=os.statvfs(item['target']); item['accessible']=os.access(item['target'],os.R_OK|os.X_OK)
    item['total_bytes']=fs.f_blocks*fs.f_frsize; item['available_bytes']=fs.f_bavail*fs.f_frsize
@@ -933,9 +1162,10 @@ for line in open('/proc/self/mountinfo'):
   out.append(item)
 print(json.dumps(dict(mounts=out,boot_id=open('/proc/sys/kernel/random/boot_id').read().strip())))
 """
-        result = self.guest_exec(ident, ['python3', '-c', script])
+        result = self.guest_exec(ident, ['python3', '-c', script, json.dumps(list(declarations))])
         if result['state'] != 'completed' or result['exit_code'] != 0 or result.get('truncated'):
-            return {**result, **stamp, 'mounts': [], 'healthy': False}
+            return {**stamp, 'state': 'unknown', 'exit_code': -1, 'mounts': [], 'healthy': False,
+                    'error': 'Storage probe did not complete.'}
         probe = json.loads(result['stdout'])
         current = self.owned(self.lab(), ident, 'use')
         if (any(current.get(k) != sandbox.get(k) for k in ('generation', 'boot_id', 'node_id'))
@@ -944,12 +1174,14 @@ print(json.dumps(dict(mounts=out,boot_id=open('/proc/sys/kernel/random/boot_id')
             return {**stamp, 'state': 'unknown', 'exit_code': -1, 'mounts': [], 'healthy': False,
                     'error': '检查期间实例状态发生变化，请重新检查挂载。'}
         actual = probe['mounts']
-        declarations = {m['target']: m for m in sandbox.get('mounts', [])}
-        declarations.setdefault('/workspace', {'target': '/workspace', 'required': True, 'dataset': ''})
         rows = []
         for item in actual:
+            if item['target'] not in declarations:
+                continue
             declaration = declarations.pop(item['target'], {})
-            rows.append({**item, 'mounted': True, 'dataset': declaration.get('dataset', ''),
+            measured = {k: item[k] for k in ('target', 'filesystem', 'accessible', 'total_bytes', 'available_bytes')
+                        if k in item}
+            rows.append({**measured, 'mounted': True, 'dataset': declaration.get('dataset', ''),
                          'required': declaration.get('required', False),
                          'read_only': 'ro' in item['options'].split(',')})
         for target, declaration in declarations.items():
@@ -1005,10 +1237,12 @@ class Handler(BaseHTTPRequestHandler):
             raise APIError(403, 'origin_denied', '不接受跨站请求')
 
     def body(self):
-        if self.headers.get('Transfer-Encoding') or self.headers.get_content_type() != 'application/json':
+        if (self.headers.get('Transfer-Encoding') is not None or len(self.headers.get_all('Content-Type', [])) != 1
+                or self.headers.get_content_type() != 'application/json'):
             raise APIError(415, 'json_required', '请求必须是 JSON')
         try:
-            size = int(self.headers.get('Content-Length', ''))
+            length, = self.headers.get_all('Content-Length', [])
+            size = int(length)
         except ValueError:
             raise APIError(400, 'invalid_length', '需要有效的请求长度')
         if not 0 < size <= MAX_BODY:
@@ -1018,30 +1252,30 @@ class Handler(BaseHTTPRequestHandler):
         if len(raw) != size:
             raise APIError(400, 'invalid_json', '请求不完整')
         try:
-            value = json.loads(raw)
-        except (ValueError, UnicodeDecodeError):
+            value = json.loads(raw, object_pairs_hook=unique_object)
+        except (ValueError, RecursionError):
             raise APIError(400, 'invalid_json', 'JSON 无效')
         if not isinstance(value, dict):
             raise APIError(400, 'invalid_request', '需要 JSON 对象')
         return value
 
-    def do_GET(self):
-        self.dispatch(False)
-
-    def do_POST(self):
-        self.dispatch(True)
-
-    def dispatch(self, post):
+    def dispatch(self):
         try:
+            post = self.command == 'POST'
             if self.headers.get('Host') != self.server.host:
                 raise APIError(403, 'host_denied', 'Host 不匹配')
             sso = getattr(self.server, 'sso', None)
             if sso and post and self.path == '/internal/session/close':
                 sso.close_request(self.headers)
                 return self.respond(200, {'closed': True})
-            self.validate_origin(required=post)
+            delete = self.command == 'DELETE'
+            self.validate_origin(required=post or delete)
             parsed = urlsplit(self.path)
             path = parsed.path
+            if (delete or path.startswith('/api/storage-')) and self.path != path:
+                raise APIError(400, 'invalid_path', 'Invalid storage path.')
+            if delete and not path.startswith('/api/storage-profiles/'):
+                raise APIError(404, 'not_found', 'Unknown route.')
             if not post and getattr(sso, 'public_site_url', None):
                 if path in ('/', '/index.html'):
                     return self.respond(301, b'', 'text/plain; charset=utf-8', location=sso.public_site_url)
@@ -1070,6 +1304,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200, {'csrf': c.csrf, 'preview_enabled': False}, cookie='sbx_console=' + c.session_token + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800')
             if not sso:
                 self.identity()
+            if post or delete:
+                if not secrets.compare_digest(self.headers.get('X-CSRF-Token', ''), c.csrf):
+                    raise APIError(403, 'csrf_denied', 'CSRF validation failed.')
+            if path.startswith('/api/storage-'):
+                route = re.fullmatch(r'/api/storage-(secrets|profiles)(?:/([a-z][a-z0-9-]{0,62}))?', path)
+                if not route or (route[1] == 'secrets' and route[2]):
+                    raise APIError(404, 'not_found', 'Unknown storage route.')
+                if post and route[2]:
+                    raise APIError(405, 'method', 'Unsupported method.')
+                if self.headers.get_all('X-HBX-Project', [c.active_project()]) != [c.active_project()]:
+                    raise APIError(409, 'workspace_changed', 'Workspace changed.')
+                if not post and (self.headers.get('Transfer-Encoding') is not None or
+                                 self.headers.get_all('Content-Length', ['0']) != ['0']):
+                    raise APIError(400, 'invalid_request', 'Unexpected request body.')
+                return self.respond(*c.storage(self.command, *route.groups(), self.body() if post else None))
             sharing_route = re.fullmatch(r'/api/sandboxes/([a-z][a-z0-9-]{0,62})/shares(/revoke)?', path)
             if not post:
                 if path == '/api/session':
@@ -1092,8 +1341,6 @@ class Handler(BaseHTTPRequestHandler):
                         raise APIError(400, 'invalid_cursor', '需要有效的终端游标')
                     return self.respond(200, c.terminals.poll(event_route[1], int(query['cursor'][0])))
                 raise APIError(404, 'not_found', '接口不存在')
-            if not secrets.compare_digest(self.headers.get('X-CSRF-Token', ''), c.csrf):
-                raise APIError(403, 'csrf_denied', 'CSRF 校验失败')
             body = self.body()
             if sharing_route:
                 return self.respond(200, c.shares(sharing_route[1], body, revoke=bool(sharing_route[2])))
@@ -1133,6 +1380,8 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(503, {'error': {'code': 'control_auth_expired' if auth else 'backend_unavailable',
                          'message': '开发登录已过期，请运行 dev.py up 刷新登录后重试' if auth else
                          '后端请求未完成，请查看实例与操作记录；不要重复提交结果未知的操作'}})
+
+    do_GET = do_POST = do_DELETE = dispatch
 
 
 def make_server(console, port=0):

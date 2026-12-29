@@ -30,16 +30,68 @@ hbx snapshot list --json
 hbx create dev-box-2 --egress offline --node NODE --runtime mac-vz --environment ENV.json --from-snapshot SNAPSHOT_ID --wait
 ```
 
-## Optional external storage profiles
+## Mount external data with FUSE
 
-Storage profiles describe an external filesystem that a node can mount read-only (or writable on request) under `/data`. They are optional and off unless a node administrator installs the pinned client on that node. A profile holds an endpoint and a secret reference, never a password; secrets come from the node's private credential files.
+Use a storage profile to mount data from an existing file system under `/data`. The profile describes how to connect. Each sandbox chooses its own mount target. Files in these mounts stay outside workspace snapshots.
 
-```sh
-hbx storage add --file /absolute/path/storage-profile.json
-hbx create data-box --egress offline --node NODE --runtime mac-vz --environment ENV.json --mount sample=/data/sample --wait
+### Prepare the node
+
+Ask the node administrator to stage a verified executable named after the driver in the directory selected by `--storage-plugin-dir`. Use a Linux ELF64 adapter for the guest architecture (amd64 or arm64) implementing Hybridbox FUSE Adapter Protocol v1. A renamed upstream client cannot handle this contract. The node does not download adapters on demand. Check the guest helper, systemd, FUSE device and permissions, then test mount, access and unmount on disposable data.
+
+Mounts start before the workload proxy. For offline sandboxes, approve each remote host and port with `--storage-endpoints`, including metadata and object storage. Only use trusted nodes and workloads. An administrator or a workload with guest root access can read credentials.
+
+### Register references and create a profile
+
+In **Data sources**, a project owner selects **Register reference**. A SecretRef points to an ID in the active project. The control plane stores only `id`, `name` and `project`. For example, register `reports-id` and `reports-key` for object storage. Never paste a password, private key or connection string into the console or a profile.
+
+Separately, the administrator provisions `<reference>.json` on each eligible node in its private `--secrets` directory. Use a JSON object with a single nonempty string field named `VALUE`. Restrict the directory to mode 0700 and files to 0600 or stricter. Registration alone cannot supply these files.
+
+Choose **Create profile**, set an ID and name, and select one driver. The profile and each reference must belong to the same project.
+
+| Driver | Required fields | Options and checks |
+| --- | --- | --- |
+| `layerfs` | `store_name`, `store_dsn_secret_ref` | Branch, endpoint, bucket and paired access and secret key references |
+| `juicefs` | `volume_name`, `meta_url_secret_ref` | Storage type, endpoint, bucket and paired key references |
+| `sshfs` | Host, user, remote path, private key reference and exactly one known hosts reference or host key fingerprint | Port 22 by default, range 1–65535. Verify the host key independently. `StrictHostKeyChecking=yes` is mandatory. |
+| `ossfs` | Endpoint, bucket, `access_key_id_secret_ref`, `secret_access_key_secret_ref` | Region, relative prefix and path-style addressing |
+
+Use HTTP(S) origins without credentials, paths, queries or fragments. Profiles are immutable. Use a new ID for changes. The console shows legacy and host-readonly profiles for inspection only.
+
+### Choose mount targets
+
+In **Create sandbox**, select **Add mount**, choose a profile and keep the default `/data/<profile-id>` or enter another unique target. Each target has one name under `/data`. Start with a lowercase letter and use up to 63 lowercase letters, digits and hyphens. A read-only profile always stays read-only. Clear **Required** to allow startup if this mount fails.
+
+For the CLI, save the following profile as `profile.json` after registering both references. Replace `NODE` and `ENV.json` with a prepared node and environment. The example mounts at `/data/input`.
+
+```json
+{
+  "id": "reports",
+  "name": "reports",
+  "driver": "ossfs",
+  "read_only": true,
+  "ossfs": {
+    "endpoint": "https://objects.example",
+    "bucket": "reports",
+    "access_key_id_secret_ref": "reports-id",
+    "secret_access_key_secret_ref": "reports-key"
+  }
+}
 ```
 
-Mounts are required and read-only unless `--writable` is given. A required mount that is not available keeps the sandbox from becoming ready. Registering a profile does not prove the mount works; the console's storage tab probes the guest for the real mount state. Capacity reported by a network filesystem is logical and says nothing about the host's free disk.
+```sh
+hbx storage create --file profile.json
+hbx storage list
+hbx storage get reports
+hbx create data-box --node NODE --environment ENV.json --egress offline --storage reports=input --wait
+```
+
+Repeat `--storage` to add more mounts. CLI mounts are required and default to read-only. Use `--writable` only when all selected profiles permit writes. The console lets you set access and readiness separately per mount.
+
+### Check and retire a profile
+
+Open **Storage** on the sandbox and check the actual mounts. For `storage_plugin_not_installed` or `fuse_unavailable`, check the adapter and guest. For `storage_network_unapproved` or `storage_network_unreachable`, verify approved routes and listeners. `OptionalDatasetUnavailable` means the sandbox can be ready while data is unavailable.
+
+For `400 invalid_secret_ref`, check registration in this project. For `409 immutable_secret`, choose a different reference ID. To retire a typed profile, open **Inspect** and **Delete profile**, or run `hbx storage delete reports`. A `409 profile_in_use` persists until all referencing sandboxes have finished deletion and no pending, running or unknown operations remain.
 
 ## Related pages
 
