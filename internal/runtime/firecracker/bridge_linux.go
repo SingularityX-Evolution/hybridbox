@@ -102,7 +102,7 @@ func connectDrive(in driveInput, b protocol.Sandbox) (*remoteDrive, error) {
 }
 
 func (d *remoteDrive) attach(ctx context.Context, policy BDSDrive) (dataDevice, error) {
-	return bds.AttachKernelConn(ctx, d.size, bds.KernelConfig{Slots: policy.Slots, RequestTimeout: 10 * time.Second}, func() (*net.UnixConn, error) {
+	return bds.AttachKernelConn(ctx, d.size, bds.KernelConfig{Slots: policy.Slots, RequestTimeout: remoteRequestTimeout}, func() (*net.UnixConn, error) {
 		if d.data == nil {
 			return nil, bds.ErrFenced
 		}

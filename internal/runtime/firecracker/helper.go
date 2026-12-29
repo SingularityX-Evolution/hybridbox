@@ -340,7 +340,7 @@ func (h Helper) dispatch(ctx context.Context, q Request) Response {
 	case "endpoint":
 		if rec.Deleted {
 			e = os.ErrNotExist
-		} else {
+		} else if e = h.driveReady(ctx, rec); e == nil {
 			r.Endpoint = rec.Endpoint
 		}
 	default:
@@ -1066,6 +1066,9 @@ func (h *Helper) start(ctx context.Context, r fcRecord, reservation *launchReser
 			return state, err
 		}
 		state, e = h.inspect(ctx, bootstrap)
+		if state.Reason == driveUnavailable {
+			return state, errors.New(driveUnavailable)
+		}
 		if e == nil && (state.Ready || state.BootID != "" && state.Reason == helperMismatch) {
 			r.Unclean = false
 			return state, h.save(r)
@@ -1139,13 +1142,9 @@ func (h *Helper) inspect(ctx context.Context, r fcRecord) (protocol.RuntimeState
 	if err != nil || s.State != "running" {
 		return s, err
 	}
-	if _, enabled, e := h.drivePolicy(r); enabled {
-		if e != nil {
-			return s, e
-		}
-		if e = h.waitDrive(ctx, r, true); e != nil {
-			return s, e
-		}
+	if err = h.driveReady(ctx, r); err != nil {
+		s.Reason = driveUnavailable
+		return s, nil
 	}
 	command := "set -e; cat /etc/hybridbox/sandbox-id /proc/sys/kernel/random/boot_id; mountpoint -q /workspace; test -x /usr/local/bin/sbx-guest-helper"
 	expected := r.Sandbox.ID
@@ -1170,6 +1169,12 @@ func (h *Helper) inspect(ctx context.Context, r fcRecord) (protocol.RuntimeState
 	}
 	if len(parts) != wantFields || parts[0] != expected {
 		s.Reason = "guest identity mismatch"
+		return s, nil
+	}
+	// A cold disk fault can outlive the SSH probe. Recheck the worker
+	// before returning any boot evidence, including the helper upgrade path.
+	if err = h.driveReady(ctx, r); err != nil {
+		s.Reason = driveUnavailable
 		return s, nil
 	}
 	s.BootID = parts[1]
@@ -1431,14 +1436,16 @@ func (h *Helper) delete(ctx context.Context, r fcRecord) error {
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return e
 	}
-	if err := errors.Join(h.waitDrive(ctx, r, false), h.teardownNetwork(ctx, r), h.removeVsock(r), h.retireGroup(ctx, r)); err != nil {
-		return err
-	}
-	if e := os.RemoveAll(filepath.Dir(h.root(r))); e != nil {
-		return e
-	}
-	r.Deleted = true
-	return h.save(r)
+	return h.deleteWithDrive(ctx, r, func() error {
+		if err := errors.Join(h.teardownNetwork(ctx, r), h.removeVsock(r), h.retireGroup(ctx, r)); err != nil {
+			return err
+		}
+		if e := os.RemoveAll(filepath.Dir(h.root(r))); e != nil {
+			return e
+		}
+		r.Deleted = true
+		return h.save(r)
+	})
 }
 
 // ImageDigest is exported for the reproducible image recipe verifier.

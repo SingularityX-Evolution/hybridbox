@@ -156,6 +156,11 @@ func (h *Helper) serveDrive(ctx context.Context, r fcRecord, in driveInput, proc
 }
 
 func (h *Helper) serveDevice(ctx context.Context, r fcRecord, in driveInput, proc *os.File, marker string, dev dataDevice, renew func() error) error {
+	if r.Sandbox.VolumeID != "" {
+		if err := recordDriveSlot(marker, dev); err != nil {
+			return err
+		}
+	}
 	if e := h.putDataDrive(ctx, r, dev); e != nil {
 		return e
 	}

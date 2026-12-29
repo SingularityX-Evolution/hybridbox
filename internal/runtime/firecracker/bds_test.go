@@ -3,16 +3,20 @@ package firecracker
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/bds"
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
 )
 
@@ -326,6 +330,82 @@ func TestBDSPanicStopWaitsForSealedWorkspace(t *testing.T) {
 					}
 				}
 			})
+		})
+	}
+}
+
+func TestRemoteWorkerReadinessAndRetirement(t *testing.T) {
+	if remoteRequestTimeout != 60*time.Second {
+		t.Fatal(remoteRequestTimeout)
+	}
+	for _, tc := range []struct {
+		name, marker, members string
+		held, busy, allow     bool
+	}{
+		{"dead", "ready 41", "", false, false, true},
+		{"failed", "failed", "", false, false, true},
+		{"sealing", "sealing", "", false, false, false},
+		{"publishing", "sealing", "", true, false, false},
+		{"locked", "failed", "", true, false, false},
+		{"active", "ready 41", "", false, true, false},
+		{"live", "failed", "41", false, false, false},
+		{"malformed", "ready -1", "", false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j := newJailFixture(t, tc.members)
+			j.r.CoW = protocol.CoWModeCopy
+			j.r.Sandbox.VolumeID = "vol-test"
+			j.r.Sandbox.Runtime = "linux-firecracker"
+			j.Config.AgentUID = 990
+			j.Config.BDSHelperSHA256 = ImageDigest([]byte("worker"))
+			j.Config.BDSSlots = []int{1, 2}
+			path := j.dataState(j.r)
+			lock, err := os.Create(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+			if tc.held {
+				if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dev := &driveRecorder{}
+			if err = recordDriveSlot(path+".result", dev); err != nil {
+				t.Fatal(err)
+			}
+			if err = writeDriveMarker(path+".result", tc.marker); err != nil {
+				t.Fatal(err)
+			}
+			if err = j.driveReady(t.Context(), j.r); err == nil {
+				t.Fatal("unexpected readiness")
+			}
+			if tc.members != "" {
+				j.serveAPI(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = io.WriteString(w, `{"state":"Running"}`)
+				}))
+				status, err := j.inspect(t.Context(), j.r)
+				if err != nil || status.Ready || status.BootID != "" || status.Reason != driveUnavailable {
+					t.Fatalf("failed worker status=%+v err=%v", status, err)
+				}
+			}
+			checked := false
+			j.kernel.idleSlot = func(slot int, rdev uint64) (io.Closer, error) {
+				if slot != 1 || rdev != dev.Rdev() {
+					t.Fatal(slot, rdev)
+				}
+				checked = true
+				if tc.busy {
+					return nil, bds.ErrBusy
+				}
+				return io.NopCloser(strings.NewReader("")), nil
+			}
+			if err = j.delete(t.Context(), j.r); (err == nil) != tc.allow || checked != (tc.allow || tc.busy) {
+				t.Fatalf("checked=%v err=%v", checked, err)
+			}
+			if raw, err := os.ReadFile(path + ".result"); err != nil || string(raw) != tc.marker {
+				t.Fatal("changed publication evidence")
+			}
 		})
 	}
 }

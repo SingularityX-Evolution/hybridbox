@@ -293,12 +293,19 @@ func (a *agent) command(parent context.Context, c protocol.Command) error {
 		}
 		if err == nil {
 			state, err = a.ready(ctx, local, state, c.StorageProfiles)
+			if err == nil && local.VolumeID != "" {
+				// The worker may have exited during the final guest checks.
+				_, err = rt.Endpoint(ctx, local.ID)
+			}
 		}
 	case "stop", "force-stop", "delete-compute":
 		if a.links != nil {
 			a.links.Sync(ctx, nil)
 		}
-		if state.Reason == "AllocationPending" || local.VolumeID != "" && state.State == "stopped" || (state.State != "stopped" && state.State != "absent" && state.State != "deleted") {
+		// Deletion verifies an already stopped remote drive under the host
+		// lock. Requiring another successful seal would strand a crashed VM.
+		confirmStop := local.VolumeID != "" && state.State == "stopped" && op.Action != "delete-compute"
+		if state.Reason == "AllocationPending" || confirmStop || (state.State != "stopped" && state.State != "absent" && state.State != "deleted") {
 			if state.State == "running" && len(local.Mounts) > 0 && !a.ownsHostStorage(ctx, local) {
 				if ep, e := rt.Endpoint(ctx, b.ID); e == nil {
 					err = (storage.Manager{SecretDir: a.cfg.SecretDir}).UnmountProfiles(ctx, a.guest(ep), local, a.journal.Sandboxes[b.ID].Profiles)

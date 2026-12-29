@@ -29,12 +29,15 @@ const (
 	nbdSetFlags      = 0xab0a
 )
 
-type linuxKernel struct{}
+type linuxKernel struct{ remote bool }
 type linuxSlot struct {
 	*os.File // independent slot lock
 	device   *os.File
 	sys      string
 	rdev     uint64
+	remote   bool
+	seconds  uint64
+	previous queueLimits
 }
 
 func (s *linuxSlot) Rdev() uint64 { return s.rdev }
@@ -45,7 +48,7 @@ func AttachKernel(ctx context.Context, v *Volume, cfg KernelConfig) (*Attachment
 	return attachKernel(ctx, v, cfg, linuxKernel{}, 5*time.Second)
 }
 
-func (linuxKernel) lock(n int) (kernelSlot, error) {
+func (k linuxKernel) lock(n int) (kernelSlot, error) {
 	name := fmt.Sprintf("nbd%d", n)
 	lock, err := os.OpenFile("/run/hbx-"+name+".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
@@ -66,7 +69,7 @@ func (linuxKernel) lock(n int) (kernelSlot, error) {
 		}
 		return nil, err
 	}
-	s := &linuxSlot{File: lock, device: d, sys: "/sys/block/" + name}
+	s := &linuxSlot{File: lock, device: d, sys: "/sys/block/" + name, remote: k.remote}
 	if err = s.verify(); err != nil {
 		d.Close()
 		lock.Close()
@@ -123,6 +126,13 @@ func (s *linuxSlot) capacityReady(size uint64) (bool, error) {
 	sectors, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
 	if err != nil || sectors != size/512 {
 		return false, err
+	}
+	// Publishing the disk can reset read-ahead. Check the limits again
+	// before opening a descriptor that may trigger a partition scan.
+	if s.remote {
+		if err := tuneRemoteQueue(s.sys+"/queue", s.seconds); err != nil {
+			return false, err
+		}
 	}
 	if ok, err := blockCapacity(s.device, size); err != nil || !ok {
 		return false, err
@@ -209,10 +219,23 @@ func (s *linuxSlot) configure(block, blocks, flags, seconds uint64) error {
 	if uint64(uintptr(blocks)) != blocks || blocks > (1<<63-1)/PageSize {
 		return ErrRange
 	}
+	if s.remote {
+		// The verified device and the slot lock stay pinned across configuration.
+		// Set limits before NBD_DO_IT can publish the disk.
+		prev, err := readQueueLimits(s.sys + "/queue")
+		if err != nil {
+			return err
+		}
+		s.previous = prev
+		s.seconds = seconds
+	}
 	for _, op := range [][2]uintptr{{nbdSetBlockSize, uintptr(block)}, {nbdSetSizeBlocks, uintptr(blocks)}, {nbdSetFlags, uintptr(flags)}, {nbdSetTimeout, uintptr(seconds)}} {
 		if err := s.ioctl(op[0], op[1]); err != nil {
 			return err
 		}
+	}
+	if s.remote {
+		return tuneRemoteQueue(s.sys+"/queue", seconds)
 	}
 	return nil
 }
@@ -222,10 +245,39 @@ func (s *linuxSlot) run(started chan<- int) error {
 	started <- syscall.Gettid()
 	return s.ioctl(nbdDoIt, 0)
 }
-func (s *linuxSlot) flush() error       { return s.device.Sync() }
-func (s *linuxSlot) disconnect() error  { return s.ioctl(nbdDisconnect, 0) }
-func (s *linuxSlot) clear() error       { return s.ioctl(nbdClearSock, 0) }
-func (s *linuxSlot) closeDevice() error { return s.device.Close() }
+func (s *linuxSlot) flush() error      { return s.device.Sync() }
+func (s *linuxSlot) disconnect() error { return s.ioctl(nbdDisconnect, 0) }
+func (s *linuxSlot) clear() error      { return s.ioctl(nbdClearSock, 0) }
+func (s *linuxSlot) closeDevice() error {
+	var err error
+	if s.previous.max != 0 {
+		err = s.previous.apply(s.sys + "/queue")
+	}
+	return errors.Join(err, s.device.Close())
+}
+
+// LockIdleKernelSlot pins the verified device while a crashed worker's
+// instance is retired. Never clear a socket or disconnect a replacement.
+func LockIdleKernelSlot(slot int, rdev uint64) (io.Closer, error) {
+	if slot < 0 || slot > 65535 {
+		return nil, ErrRange
+	}
+	raw, err := (linuxKernel{}).lock(slot)
+	if err != nil {
+		return nil, err
+	}
+	s := raw.(*linuxSlot)
+	pid, err := s.pid()
+	size, e := os.ReadFile(s.sys + "/size")
+	if err != nil || e != nil || pid != 0 || strings.TrimSpace(string(size)) != "0" || (rdev != 0 && s.rdev != rdev) {
+		return nil, errors.Join(ErrBusy, err, e, s.closeDevice(), s.Close())
+	}
+	return idleSlot{s}, nil
+}
+
+type idleSlot struct{ *linuxSlot }
+
+func (s idleSlot) Close() error { return errors.Join(s.closeDevice(), s.linuxSlot.Close()) }
 
 // AttachKernelConn binds a private, authenticated Unix socket served by a
 // separate lease holder. The caller must run in the initial PID namespace.
@@ -234,5 +286,5 @@ func AttachKernelConn(ctx context.Context, size uint64, cfg KernelConfig, dial f
 	if dial == nil {
 		return nil, ErrRange
 	}
-	return attachSource(ctx, kernelSource{size: size, dial: func() (net.Conn, error) { return dial() }}, cfg, linuxKernel{}, 5*time.Second)
+	return attachSource(ctx, kernelSource{size: size, dial: func() (net.Conn, error) { return dial() }}, cfg, linuxKernel{remote: true}, 5*time.Second)
 }
