@@ -276,6 +276,24 @@ function revokeShare(subject) { return mutateShare(subject, undefined, true); }
 function canManageLimits() { return isOwner() && app.data?.limits?.can_manage === true; }
 function quotaLabel(value) { return value === null ? t('limit.none') : Number.isInteger(value) && value > 0 ? t('limit.max', {n: value}) : t('limit.unknown'); }
 function renderAdminControls() {
+  $('storage-open').disabled = !app.connected || !app.authorized || isProjectBlocked();
+  if (!canWrite() && $('create-dialog').open) {
+    $('create-dialog').close();
+    clearMountRows();
+  }
+  $('mount-manage').disabled = !app.connected || !canWrite();
+  $('mount-add').disabled = $('mount-manage').disabled || !app.data?.storage?.length;
+  if ($('storage-dialog').open && !storageState.saving) {
+    if (storageState.writeControls && !canManageStorage()) storageDirectory();
+    if (storageState.paused && !$('storage-open').disabled) {
+      const controls = storageState.paused;
+      storageState.paused = null;
+      // Preserve the owner's draft and any fields that were disabled before the interruption.
+      if (storageState.writeControls && canManageStorage()) {
+        controls.forEach(control => { control.disabled = false; });
+      } else void loadStorage();
+    }
+  }
   const owner = isOwner(); const manageable = canManageLimits(); const inventory = owner ? app.data?.inventory : null;
   $('node-add-open').hidden = !owner; $('node-add-open').disabled = !owner || !app.connected;
   if (!owner && $('node-dialog').open) closeNodePair();
@@ -357,7 +375,18 @@ function actionButton(sandbox, action, {compact = false} = {}) {
   button.disabled = !canAccess(sandbox, 'manage') || !app.connected || !node?.online || node.revoked || sandbox.access_revoked || pending(sandbox) || (action === 'start' ? observed !== 'stopped' : observed !== 'running');
   button.addEventListener('click', () => lifecycle(sandbox, action)); return button;
 }
-function disableActions() { app.sandboxSignature = app.nodeSignature = app.memberSignature = null; ['create-submit', 'create-open', 'terminal-connect', 'terminal-empty-connect', 'mount-refresh', 'files-refresh', 'files-up', 'file-search', 'limits-open', 'limits-save', 'limits-mode', 'limits-max', 'node-add-open', 'node-approve', 'node-pair-create', 'share-open', 'share-save', 'share-member', 'share-permission', 'invite-create-submit', 'invite-role', 'invite-ttl', 'invite-max-uses', 'members-refresh', 'team-submit', 'invite-accept-confirm'].forEach(id => { $(id).disabled = true; }); document.querySelectorAll('.row-actions button, #computer-actions button, #detail-lifecycle button, [data-root], #share-list button, #share-list select, #member-rows button, #member-rows select, #invite-rows button').forEach(button => { button.disabled = true; }); }
+function disableStorageActions() {
+  $('storage-open').disabled = $('mount-add').disabled = $('mount-manage').disabled = true;
+  const controls = document.querySelectorAll('#storage-body button, #storage-body input, #storage-body select');
+  if ($('storage-dialog').open) storageState.paused ??= [...controls].filter(control => !control.disabled);
+  controls.forEach(control => { control.disabled = true; });
+}
+function disableActions() {
+  disableStorageActions();
+  app.sandboxSignature = app.nodeSignature = app.memberSignature = null;
+  ['create-submit', 'create-open', 'terminal-connect', 'terminal-empty-connect', 'mount-refresh', 'files-refresh', 'files-up', 'file-search', 'limits-open', 'limits-save', 'limits-mode', 'limits-max', 'node-add-open', 'node-approve', 'node-pair-create', 'share-open', 'share-save', 'share-member', 'share-permission', 'invite-create-submit', 'invite-role', 'invite-ttl', 'invite-max-uses', 'members-refresh', 'team-submit', 'invite-accept-confirm'].forEach(id => { $(id).disabled = true; });
+  document.querySelectorAll('.row-actions button, #computer-actions button, #detail-lifecycle button, [data-root], #share-list button, #share-list select, #member-rows button, #member-rows select, #invite-rows button').forEach(button => { button.disabled = true; });
+}
 function formatGiB(mib) {
   if (!Number.isFinite(mib) || mib < 0) return '—';
   const gib = mib / 1024;
@@ -1756,8 +1785,418 @@ function openResize(sandbox) {
   showSizing('resize', sandboxSizing(sandbox));
   $('resize-error').hidden = true; $('resize-dialog').showModal(); $('resize-cpu').focus();
 }
+const storageDrivers = {
+  layerfs: ['store_name', 'store_dsn_secret_ref', 'branch', 'endpoint', 'bucket', 'access_key_secret_ref', 'secret_key_secret_ref'],
+  juicefs: ['volume_name', 'meta_url_secret_ref', 'storage_type', 'bucket', 'endpoint', 'access_key_secret_ref', 'secret_key_secret_ref'],
+  sshfs: ['host', 'port', 'user', 'remote_path', 'private_key_secret_ref', 'known_hosts_secret_ref', 'host_key_fingerprint'],
+  ossfs: ['endpoint', 'bucket', 'access_key_id_secret_ref', 'secret_access_key_secret_ref', 'region', 'prefix', 'use_path_style'],
+};
+const storageRequired = {
+  layerfs: ['store_name', 'store_dsn_secret_ref'],
+  juicefs: ['volume_name', 'meta_url_secret_ref'],
+  sshfs: ['host', 'user', 'remote_path', 'private_key_secret_ref'],
+  ossfs: ['endpoint', 'bucket', 'access_key_id_secret_ref', 'secret_access_key_secret_ref'],
+};
+const storageID = /^[a-z][a-z0-9-]{0,62}$/;
+const mountTarget = /^\/data\/[a-z][a-z0-9-]{0,62}$/;
+const storageState = {request: 0, saving: false, profiles: [], secrets: [], opener: null, writeControls: false, paused: null};
+const mountRows = [];
+
+function isHostStorage(profile) {
+  return /^host(?:-readonly)?:\/\//.test(profile?.meta_url);
+}
+function storageKind(profile) {
+  if (profile.driver) return profile.driver;
+  return isHostStorage(profile) ? t('storage.host') : t('storage.legacy');
+}
+function storageLocked(profile) {
+  return profile.read_only !== false || isHostStorage(profile);
+}
+function storageButton(key, action, style = 'button') {
+  const button = el('button', style, t(key));
+  button.type = 'button';
+  button.addEventListener('click', action);
+  return button;
+}
+function storageField(parent, name, label, options = {}) {
+  const {choices, checked, required = false} = options;
+  const wrapper = el('label', checked === undefined ? 'storage-field' : 'check');
+  const control = el(choices ? 'select' : 'input');
+  control.name = name;
+  control.required = required;
+  if (choices) {
+    for (const [value, title] of choices) {
+      const option = el('option', '', title);
+      option.value = value;
+      control.append(option);
+    }
+    control.value = choices[0]?.[0] || '';
+  } else if (checked !== undefined) {
+    control.type = 'checkbox';
+    control.checked = checked;
+  } else {
+    control.autocomplete = 'off';
+    control.spellcheck = false;
+    if (name === 'port') Object.assign(control, {type: 'number', min: 1, max: 65535, value: '22'});
+    if (name === 'id' || name === 'name') Object.assign(control, {pattern: '[a-z][a-z0-9\\-]{0,62}', maxLength: 63});
+  }
+  if (checked !== undefined) wrapper.append(control, el('span', '', label));
+  else wrapper.append(el('span', '', required ? label : live`${label} · ${t('storage.optional')}`), control);
+  parent.append(wrapper);
+  return control;
+}
+function storageOptions(rows) {
+  return rows.map(row => [row.id, row.name === row.id ? row.id : row.id + ' · ' + row.name]);
+}
+function storageConfigFields(parent, driver) {
+  parent.replaceChildren();
+  const fields = {};
+  const refs = [['', t('storage.chooseRef')], ...storageOptions(storageState.secrets)];
+  for (const name of storageDrivers[driver]) {
+    if (['known_hosts_secret_ref', 'host_key_fingerprint'].includes(name)) continue;
+    fields[name] = storageField(parent, name, t('storage.field.' + name), {
+      choices: name.endsWith('_secret_ref') ? refs : undefined,
+      checked: name === 'use_path_style' ? false : undefined,
+      required: storageRequired[driver].includes(name) || name === 'port',
+    });
+  }
+  if (driver === 'sshfs') {
+    const policy = storageField(parent, 'policy', t('storage.policy'), {required: true, choices: [
+      ['known_hosts_secret_ref', t('storage.field.known_hosts_secret_ref')],
+      ['host_key_fingerprint', t('storage.field.host_key_fingerprint')],
+    ]});
+    const slot = el('div');
+    const changePolicy = () => {
+      slot.replaceChildren();
+      delete fields.known_hosts_secret_ref;
+      delete fields.host_key_fingerprint;
+      const name = policy.value;
+      fields[name] = storageField(slot, name, t('storage.field.' + name),
+        {required: true, choices: name.endsWith('_secret_ref') ? refs : undefined});
+    };
+    policy.addEventListener('change', changePolicy);
+    changePolicy();
+    parent.append(slot, el('p', 'help storage-span', t('storage.strict')));
+  }
+  return fields;
+}
+function storageProfilePayload(identity, driver, values, readOnly) {
+  if (!Object.hasOwn(storageDrivers, driver)) throw problem('storage.invalidFields');
+  const config = {};
+  for (const name of storageDrivers[driver]) {
+    const value = values[name];
+    if (value !== undefined && value !== '') config[name] = value;
+    if (name.endsWith('_secret_ref') && value && !storageID.test(value)) throw problem('storage.invalidFields');
+  }
+  if (storageRequired[driver].some(key => !config[key])) throw problem('storage.invalidFields');
+  if (Boolean(config.access_key_secret_ref) !== Boolean(config.secret_key_secret_ref)) throw problem('storage.keyPair');
+  if (config.endpoint) {
+    const invalid = problem('storage.invalidEndpoint');
+    if (!/^https?:\/\/[^\s/?#@\\]+\/?$/i.test(config.endpoint)) throw invalid;
+    try { if (new URL(config.endpoint).port === '0') throw invalid; } catch { throw invalid; }
+  }
+  if (driver === 'sshfs') {
+    config.port = Number(config.port ?? 22);
+    if (!Number.isInteger(config.port) || config.port < 1 || config.port > 65535) throw problem('storage.invalidPort');
+    if (Boolean(config.known_hosts_secret_ref) === Boolean(config.host_key_fingerprint)) throw problem('storage.invalidPolicy');
+    if (config.host_key_fingerprint && !/^(?:SHA256:[A-Za-z0-9+/]{43}|[0-9a-fA-F:]{32,256})$/.test(config.host_key_fingerprint)) throw problem('storage.invalidPolicy');
+    config.strict_host_key_checking = 'yes';
+  }
+  return {...identity, driver, read_only: readOnly, [driver]: config};
+}
+function storageError(error) {
+  $('storage-error').hidden = !error;
+  text('storage-error', error?.code === 'invalid_request' ? t('storage.invalidFields') : error ? errorText(error) : '');
+  if (error) $('storage-error').scrollIntoView?.({block: 'nearest'});
+}
+function canManageStorage() {
+  return app.connected && canWrite() && (app.authMode !== 'sso' || isOwner());
+}
+function clearStorage() {
+  storageState.request++;
+  storageState.opener = null;
+  storageState.writeControls = false;
+  storageState.paused = null;
+  storageState.profiles = [];
+  storageState.secrets = [];
+  storageState.saving = false;
+  $('storage-close').disabled = false;
+  $('storage-body').replaceChildren();
+  text('storage-project', '');
+  storageError(null);
+}
+function resetStorage() {
+  if ($('storage-dialog').open) $('storage-dialog').close();
+  clearStorage();
+  clearMountRows();
+}
+function storagePage(...nodes) {
+  storageError(null);
+  storageState.writeControls = false;
+  storageState.paused = null;
+  $('storage-body').replaceChildren(...nodes);
+  $('storage-dialog').scrollTop = 0;
+  if (!app.connected || isProjectBlocked()) disableStorageActions();
+  if ($('storage-dialog').open && !$('storage-dialog').contains(document.activeElement)) {
+    const first = $('storage-body').querySelector('input:not([disabled]), select:not([disabled]), button:not([disabled])');
+    (first || $('storage-close')).focus();
+  }
+}
+async function loadStorage(id = '') {
+  if (!app.authorized || isProjectBlocked() || storageState.saving) return;
+  const epoch = app.authEpoch, targetProject = app.user?.project || '', reconcileBudget = createReconcileBudget();
+  const seq = ++storageState.request;
+  const current = () => epoch === app.authEpoch && seq === storageState.request && $('storage-dialog').open &&
+    app.authorized && !isProjectBlocked() && (app.user?.project || '') === targetProject;
+  const validate = rows => {
+    if (rows.some(row => mismatchProject(targetProject, row?.project))) {
+      if (consumeReconcileBudget(reconcileBudget)) {
+        void reconcileSessionFromServer(t('workspace.changedElsewhere'), {reconcileBudget});
+      }
+      throw problem('workspace.wrongData');
+    }
+    if (rows.some(row => !row || typeof row !== 'object' || Array.isArray(row) ||
+        typeof row.id !== 'string' || !storageID.test(row.id))) throw problem('error.invalidAnswer');
+  };
+  storagePage(el('p', 'quiet', t('common.refreshing')));
+  try {
+    if (id) {
+      const profile = await api('/api/storage-profiles/' + encodeURIComponent(id), undefined, {reconcileBudget});
+      if (!current()) return;
+      validate([profile]);
+      if (profile.id !== id) throw problem('error.invalidAnswer');
+      storageDetails(profile);
+      return;
+    }
+    const [profiles, secrets] = await Promise.all([
+      api('/api/storage-profiles', undefined, {reconcileBudget}),
+      api('/api/storage-secrets', undefined, {reconcileBudget}),
+    ]);
+    if (!current()) return;
+    if (!Array.isArray(profiles) || !Array.isArray(secrets)) throw problem('error.invalidAnswer');
+    validate([...profiles, ...secrets]);
+    storageState.profiles = profiles;
+    storageState.secrets = secrets;
+    if (app.data) app.data.storage = profiles;
+    syncMountOptions();
+    storageDirectory();
+  } catch (error) {
+    if (current()) {
+      storagePage(storageButton('common.refresh', () => loadStorage()));
+      storageError(error);
+    }
+  }
+}
+function openStorage() {
+  if (!app.authorized || !app.connected || isProjectBlocked()) return;
+  text('storage-project', app.user?.project || app.data?.project || '');
+  storageState.opener = work.remember();
+  $('storage-dialog').showModal();
+  return loadStorage();
+}
+async function saveStorage(path, body, form) {
+  if (storageState.saving || !canManageStorage()) return;
+  const seq = ++storageState.request;
+  storageError(null);
+  storageState.saving = true;
+  $('storage-close').disabled = true;
+  form.disabled = true;
+  try {
+    await api(path, body, body === undefined ? {method: 'DELETE'} : {});
+    if (seq !== storageState.request) return;
+    storageState.saving = false;
+    $('storage-close').disabled = false;
+    void refresh();
+    await loadStorage();
+  } catch (error) {
+    if (seq === storageState.request) {
+      storageState.saving = false;
+      $('storage-close').disabled = form.disabled = false;
+      if (!canManageStorage()) storageDirectory();
+      storageError(error);
+    }
+  }
+}
+function storageDirectory() {
+  const root = el('div');
+  const section = (key, rows, action, profile) => {
+    const head = el('div', 'block-head');
+    head.append(el('h3', '', live`${t(key)} · ${rows.length}`));
+    if (canManageStorage()) {
+      const add = storageButton(action, () => storageEditor(profile), profile ? 'button primary' : 'button');
+      add.disabled = profile && !storageState.secrets.length;
+      head.append(add);
+    }
+    root.append(head);
+    if (!profile) root.append(el('p', 'help', t('storage.metadata')));
+    if (!rows.length) root.append(el('p', 'quiet storage-empty', t(profile ? 'storage.emptyProfiles' : 'storage.emptySecrets')));
+    for (const row of rows) {
+      const line = el('div', 'storage-line');
+      const identity = el('div');
+      identity.append(el('strong', '', row.name), el('p', 'quiet mono', row.id));
+      line.append(identity);
+      if (profile) {
+        line.append(el('span', 'quiet', live`${storageKind(row)} · ${storageLocked(row) ? t('storage.readOnly') : t('storage.readWrite')}`),
+          storageButton('storage.inspect', () => loadStorage(row.id)));
+      } else line.append(el('span', 'quiet', row.project));
+      root.append(line);
+    }
+  };
+  section('storage.profiles', storageState.profiles, 'storage.newProfile', true);
+  section('storage.secrets', storageState.secrets, 'storage.register', false);
+  storagePage(root);
+  storageState.writeControls = canManageStorage();
+}
+function storageEditor(profile) {
+  if (!canManageStorage()) return;
+  const form = el('form');
+  const group = el('fieldset', 'storage-group');
+  group.append(el('h3', '', t(profile ? 'storage.newProfile' : 'storage.register')),
+    el('p', 'help', t(profile ? 'storage.immutable' : 'storage.metadata')));
+  const grid = el('div', 'storage-grid');
+  const id = storageField(grid, 'id', t('storage.id'), {required: true});
+  const name = storageField(grid, 'name', t('create.name'), {required: true});
+  group.append(grid, el('p', 'help', t('storage.idHelp')));
+  let driver, readOnly, fields;
+  if (profile) {
+    driver = storageField(grid, 'driver', t('storage.driver'), {required: true, choices: Object.keys(storageDrivers).map(key => [key, key])});
+    readOnly = storageField(grid, 'read_only', t('storage.readOnly'), {checked: true});
+    const config = el('div', 'storage-grid storage-config');
+    const changeDriver = () => { fields = storageConfigFields(config, driver.value); storageError(null); };
+    driver.addEventListener('change', changeDriver);
+    changeDriver();
+    group.append(config);
+  }
+  const foot = el('footer', 'dialog-foot');
+  const save = el('button', 'button primary', t(profile ? 'storage.newProfile' : 'storage.register'));
+  save.type = 'submit';
+  foot.append(storageButton('common.cancel', storageDirectory), save);
+  group.append(foot);
+  form.append(group);
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    try {
+      const identity = {id: id.value, name: name.value, project: app.user?.project || app.data.project};
+      if (!storageID.test(identity.id) || !storageID.test(identity.name)) throw problem('storage.idHelp');
+      if (!profile) return saveStorage('/api/storage-secrets', identity, group);
+      const values = Object.fromEntries(Object.entries(fields).map(([key, input]) =>
+        [key, input.type === 'checkbox' ? input.checked : input.value]));
+      return saveStorage('/api/storage-profiles', storageProfilePayload(identity, driver.value, values, readOnly.checked), group);
+    } catch (error) { storageError(error); }
+  });
+  storagePage(form);
+  storageState.writeControls = true;
+  id.focus();
+}
+function storageDetails(profile) {
+  const group = el('fieldset', 'storage-group');
+  const list = el('dl', 'storage-details');
+  const show = (label, value) => list.append(el('dt', 'quiet', label), el('dd', 'mono', value));
+  show(t('storage.id'), profile.id);
+  show(t('create.name'), profile.name);
+  show(t('storage.driver'), storageKind(profile));
+  show(t('storage.access'), t(storageLocked(profile) ? 'storage.readOnly' : 'storage.readWrite'));
+  if (Object.hasOwn(storageDrivers, profile.driver)) {
+    const config = profile[profile.driver] || {};
+    for (const name of storageDrivers[profile.driver]) {
+      if (config[name] !== undefined || name === 'use_path_style') {
+        show(t('storage.field.' + name), name === 'use_path_style' ? String(!!config[name]) : config[name]);
+      }
+    }
+    if (profile.driver === 'sshfs') group.append(el('p', 'help', t('storage.strict')));
+  } else if (profile.secret_ref) show(t('storage.legacyRef'), profile.secret_ref);
+  group.append(list);
+  const foot = el('footer', 'dialog-foot');
+  foot.append(storageButton('storage.back', storageDirectory));
+  if (profile.driver && canManageStorage()) {
+    const remove = storageButton('storage.delete', () => {
+      const confirm = storageButton('storage.confirm', () => saveStorage('/api/storage-profiles/' + encodeURIComponent(profile.id), undefined, group), 'button primary');
+      foot.replaceChildren(el('p', 'storage-span', t('storage.confirmText', {id: profile.id})), storageButton('common.cancel', () => storageDetails(profile)), confirm);
+      confirm.focus();
+    });
+    foot.append(remove);
+  }
+  group.append(foot);
+  storagePage(group);
+  storageState.writeControls = Boolean(profile.driver && canManageStorage());
+}
+
+function clearMountRows() {
+  mountRows.length = 0;
+  $('create-mounts').replaceChildren();
+}
+function syncMountOptions() {
+  const profiles = app.data?.storage || [];
+  $('mount-manage').disabled = !app.connected || !canWrite();
+  $('mount-add').disabled = $('mount-manage').disabled || !profiles.length;
+  text('mount-help', t(profiles.length ? 'storage.mountHelp' : 'storage.emptyProfiles'));
+  for (const row of mountRows) {
+    const selected = row.profile.value;
+    row.profile.replaceChildren();
+    for (const [id, label] of storageOptions(profiles)) {
+      const option = el('option', '', label);
+      option.value = id;
+      row.profile.append(option);
+    }
+    row.profile.value = profiles.some(p => p.id === selected) ? selected : '';
+    row.sync();
+  }
+}
+function addMountRow() {
+  const profiles = app.data?.storage || [];
+  if (!profiles.length) return;
+  const root = el('div', 'storage-grid mount-row');
+  const profile = storageField(root, 'profile_id', t('storage.profile'), {required: true, choices: storageOptions(profiles)});
+  const target = storageField(root, 'target', t('storage.target'), {required: true});
+  const readOnly = storageField(root, 'read_only', t('storage.readOnly'), {checked: true});
+  const required = storageField(root, 'required', t('storage.mustMount'), {checked: true});
+  let previous = '';
+  const sync = () => {
+    const selected = app.data?.storage?.find(p => p.id === profile.value);
+    if (!target.value || target.value === previous) target.value = profile.value ? '/data/' + profile.value : '';
+    previous = profile.value ? '/data/' + profile.value : '';
+    readOnly.disabled = !selected || storageLocked(selected);
+    if (readOnly.disabled) readOnly.checked = true;
+    required.disabled = isHostStorage(selected);
+    if (required.disabled) required.checked = true;
+  };
+  const row = {profile, target, readOnly, required, sync};
+  mountRows.push(row);
+  profile.addEventListener('change', sync);
+  sync();
+  root.append(storageButton('storage.remove', () => {
+    mountRows.splice(mountRows.indexOf(row), 1);
+    root.remove();
+  }, 'text-button'));
+  $('create-mounts').append(root);
+}
+function readMountRows() {
+  const targets = new Set();
+  return mountRows.map(row => {
+    const profile = app.data?.storage?.find(p => p.id === row.profile.value);
+    const target = row.target.value;
+    if (!profile || !storageID.test(profile.id) || !mountTarget.test(target) || targets.has(target)) throw problem('error.code.invalid_mount');
+    targets.add(target);
+    return {profile_id: profile.id, target, read_only: storageLocked(profile) || row.readOnly.checked,
+      required: isHostStorage(profile) || row.required.checked};
+  });
+}
+$('storage-open').addEventListener('click', openStorage);
+$('mount-manage').addEventListener('click', openStorage);
+$('storage-close').addEventListener('click', () => $('storage-dialog').close());
+$('storage-dialog').addEventListener('cancel', event => { if (storageState.saving) event.preventDefault(); });
+$('storage-dialog').addEventListener('close', () => {
+  if ($('storage-dialog').open) return;
+  const opener = storageState.opener;
+  clearStorage();
+  if (document.activeElement === document.body || opener?.node.closest?.('dialog[open]')) work.giveBack(opener);
+});
+$('mount-add').addEventListener('click', addMountRow);
+
 function openCreate(nodeID) {
   if (!canWrite() || !app.connected || !app.data?.nodes.some(usableNode)) return;
+  clearMountRows();
+  syncMountOptions();
   loadExits();
   $('vm-node').replaceChildren(); for (const node of app.data.nodes.filter(usableNode)) { const choice = nodeCreation(node); const option = el('option', '', `${node.name} · ${choice.runtime} / ${choice.arch}`); option.value = node.id; $('vm-node').append(option); }
   if (nodeID && app.data.nodes.some(node => node.id === nodeID && usableNode(node))) $('vm-node').value = nodeID;
@@ -1777,7 +2216,7 @@ function renderOperations() {
     for (const op of operations) {
       const row = el('tr'); const sandbox = app.data.sandboxes.find(s => s.id === op.sandbox_id); const known = sandbox && lower(sandbox.observed) !== 'deleted';
       const name = el(known ? 'button' : 'span', 'op-title', live`${actionLabels[op.action] || op.action} ${sandbox?.name || short(op.sandbox_id)}`); if (known) { name.type = 'button'; name.dataset.key = 'op:' + op.id; name.addEventListener('click', () => select(sandbox.id)); }
-      const title = el('td'); title.append(name, el('span', 'row-sub mono', op.id)); const result = el('td'); result.append(operationBadge(op)); if (op.error) result.append(el('span', 'op-error', codeText(op.error)));
+      const title = el('td'); title.append(name, el('span', 'row-sub mono', op.id)); const result = el('td'); result.append(operationBadge(op)); if (op.error_code || op.error) result.append(el('span', 'op-error', codeText(op.error_code || op.error)));
       const actions = el('td'); const box = el('div', 'cell-actions'); const again = work.retryButton(op); if (again) box.append(again); actions.append(box);
       row.append(title, result, el('td', 'resource-text', time(op.created_at)), el('td', 'resource-text', operationTime(op)), actions); container.append(row);
     }
@@ -1862,28 +2301,32 @@ function renderDetailOperations(sandbox) {
     root.replaceChildren(); if (!operations.length) root.append(el('p', 'quiet', t('activity.empty')));
     for (const op of operations) {
       const item = el('article', 'operation-card'); const head = el('header'); head.append(el('strong', '', actionLabels[op.action] || op.action), operationBadge(op));
-      item.append(head, el('p', 'quiet', live`${time(op.created_at)} · ${operationTime(op)}`)); if (op.error) item.append(el('p', '', codeText(op.error)));
+      item.append(head, el('p', 'quiet', live`${time(op.created_at)} · ${operationTime(op)}`)); if (op.error_code || op.error) item.append(el('p', '', codeText(op.error_code || op.error)));
       const again = work.retryButton(op); if (again) item.append(again); root.append(item);
     }
   });
 }
 function renderMounts(sandbox) {
-  const root = $('mount-status'); const record = app.mounts.get(sandbox.id); const filesBusy = app.busy.has(`files:${sandbox.id}`); const signature = JSON.stringify([identity(sandbox), isReady(sandbox), filesBusy, record, sandbox.mounts]); if (app.mountSignature === signature) return; app.mountSignature = signature; root.replaceChildren();
+  const root = $('mount-status'); const record = app.mounts.get(sandbox.id); const filesBusy = app.busy.has(`files:${sandbox.id}`); const signature = JSON.stringify([identity(sandbox), isReady(sandbox), filesBusy, record, sandbox.mounts, app.data.storage]); if (app.mountSignature === signature) return; app.mountSignature = signature; root.replaceChildren();
   const valid = record && record.identity === identity(sandbox);
   if (valid && record.error) root.append(el('p', 'field-error', record.error));
   const mounts = valid && !record.error ? record.mounts || [] : sandbox.mounts || [];
   for (const mount of mounts) {
-    const measured = valid && !record.error; const historical = measured && !isReady(sandbox); const juicefs = /juicefs/i.test(mount.filesystem || '') || Boolean(mount.dataset); const healthy = mount.mounted && mount.accessible !== false;
-    const item = el('article', 'mount-item'); const head = el('header'); const title = el('div'); title.append(el('strong', '', juicefs ? 'JuiceFS' : mount.target === '/workspace' ? t('detail.disk') : t('storage.filesystem')));
+    const measured = valid && !record.error; const historical = measured && !isReady(sandbox); const profile = app.data.storage?.find(p => p.id === mount.dataset); const external = Boolean(mount.dataset); const healthy = mount.mounted && mount.accessible !== false;
+    const item = el('article', 'mount-item'); const head = el('header'); const title = el('div'); title.append(el('strong', '', profile ? storageKind(profile) : mount.target === '/workspace' ? t('detail.disk') : t('storage.filesystem')));
     head.append(title, badge(!measured || historical ? 'unknown' : healthy ? 'mounted' : 'notready', !measured ? t('storage.unchecked') : historical ? t('storage.old') : !mount.mounted ? t('storage.notMounted') : mount.accessible === false ? t('storage.noAccess') : t('storage.mounted'))); item.append(head, el('p', 'mono', mount.target));
-    const meta = el('p', 'mount-kind', measured ? live`${mount.filesystem || t('storage.unknownFormat')} · ${mount.read_only ? t('storage.readOnly') : t('storage.readWrite')}${mount.required ? t('storage.required') : ''}` : live`${mount.dataset || t('storage.configured')} · ${t('storage.notVerified')}${mount.required ? t('storage.required') : ''}`); item.append(meta);
-    if (measured && !juicefs && Number.isFinite(mount.available_bytes) && Number.isFinite(mount.total_bytes)) {
+    const meta = el('p', 'mount-kind', measured ? live`${mount.filesystem || t('storage.unknownFormat')} · ${mount.read_only ? t('storage.readOnly') : t('storage.readWrite')}${mount.required ? t('storage.required') : t('storage.notRequired')}` : live`${mount.dataset || t('storage.configured')} · ${mount.read_only || (profile && storageLocked(profile)) ? t('storage.readOnly') : t('storage.readWrite')} · ${t('storage.notVerified')}${mount.required ? t('storage.required') : t('storage.notRequired')}`); item.append(meta);
+    if (measured && !external && Number.isFinite(mount.available_bytes) && Number.isFinite(mount.total_bytes)) {
       const used = Math.max(0, Math.min(mount.total_bytes, mount.total_bytes - mount.available_bytes)); const percentage = mount.total_bytes > 0 ? Math.round(used / mount.total_bytes * 100) : 0; const capacity = el('div', 'mount-size'); capacity.append(el('span', '', t('storage.used', {size: bytes(used), percent: percentage})), el('span', 'muted', t('storage.free', {free: bytes(mount.available_bytes), total: bytes(mount.total_bytes)}))); item.append(capacity);
       if (mount.total_bytes > 0) { const meter = el('meter', 'storage-meter'); meter.min = 0; meter.max = mount.total_bytes; meter.value = used; attr(meter, 'aria-label', t('storage.meter', {size: bytes(used), percent: percentage})); item.append(meter); }
     }
-    if (mount.error) item.append(el('p', 'field-error', codeText(mount.error)));
+    if (mount.code || mount.error_code || mount.error) item.append(el('p', 'field-error', codeText(mount.code || mount.error_code || mount.error)));
     if (mount.dataset) item.append(el('p', 'muted', t('storage.dataset', {name: mount.dataset})));
-    if (measured && (juicefs || mount.source)) { const details = el('details', 'more'); details.append(el('summary', '', t('storage.diagnostics'))); if (mount.source) details.append(el('p', 'mono muted', mount.source)); if (juicefs && Number.isFinite(mount.available_bytes)) details.append(el('p', 'muted', t('storage.juicefsSize', {free: bytes(mount.available_bytes), total: bytes(mount.total_bytes)}))); item.append(details); }
+    if (measured && external && Number.isFinite(mount.available_bytes)) {
+      const details = el('details', 'more');
+      details.append(el('summary', '', t('storage.diagnostics')), el('p', 'muted', t('storage.logicalSize', {free: bytes(mount.available_bytes), total: bytes(mount.total_bytes)})));
+      item.append(details);
+    }
     const browseButton = el('button', 'button'); browseButton.type = 'button'; setButtonContent(browseButton, 'folder', t('storage.browse')); browseButton.disabled = !isReady(sandbox) || filesBusy || !measured || !healthy;
     browseButton.addEventListener('click', () => { changeTab('files', {load: false}); void browse(mount.target); }); item.append(browseButton); root.append(item);
   }
@@ -2696,6 +3139,7 @@ $('create-close').addEventListener('click', () => $('create-dialog').close()); $
 $('create-form').addEventListener('submit', async event => {
   event.preventDefault(); const button = $('create-submit'); if (button.disabled || !canSubmitCreate()) return; button.disabled = true; app.createSubmitting = true; $('create-close').disabled = true; $('create-cancel').disabled = true; text('create-submit', t('common.sending')); $('create-error').hidden = true;
   try { const name = $('vm-name').value.trim(); const nodeID = $('vm-node').value; const sizing = readSizing('create', creationSizing()); const egress = exitChoice();
+    const mounts = readMountRows();
     if (egress.mode === 'relay') {
       if (!sealedExit) {
         const epoch = exitLoad;
@@ -2709,7 +3153,7 @@ $('create-form').addEventListener('submit', async event => {
       $('exit-url').value = '';
       egress.profile_id = sealedExit;
     }
-    const fingerprint = JSON.stringify([name, nodeID, sizing, egress]); if (app.createFingerprint && app.createFingerprint !== fingerprint) app.createRequest = crypto.randomUUID(); app.createFingerprint = fingerprint; const operation = await api('/api/sandboxes', {name, node_id: nodeID, egress, ...sizing, request_id: app.createRequest}); $('create-dialog').close(); $('vm-name').value = ''; changeView('sandboxes'); toast(t('toast.creating', {name})); await refresh(); if (operation.sandbox_id && app.data.sandboxes.some(s => s.id === operation.sandbox_id)) select(operation.sandbox_id); }
+    const fingerprint = JSON.stringify([name, nodeID, sizing, egress, mounts]); if (app.createFingerprint && app.createFingerprint !== fingerprint) app.createRequest = crypto.randomUUID(); app.createFingerprint = fingerprint; const operation = await api('/api/sandboxes', {name, node_id: nodeID, egress, ...sizing, ...(mounts.length ? {mounts} : {}), request_id: app.createRequest}); $('create-dialog').close(); $('vm-name').value = ''; changeView('sandboxes'); toast(t('toast.creating', {name})); await refresh(); if (operation.sandbox_id && app.data.sandboxes.some(s => s.id === operation.sandbox_id)) select(operation.sandbox_id); }
   catch (error) { text('create-error', errorText(error)); $('create-error').hidden = false; }
   finally { app.createSubmitting = false; $('create-close').disabled = false; $('create-cancel').disabled = false; button.disabled = !canSubmitCreate(); text('create-submit', t('create.submit')); }
 });
@@ -2940,6 +3384,7 @@ function resetWorkspaceScopedState() {
   clearLatestInvite();
   closeTransitionDialogs();
   closeShares(); setWorkspaceMenuOpen(false);
+  resetStorage();
   app.authEpoch++; app.refreshSeq++; app.limitsRequest++; app.fileRequest++; app.telemetryRequest++;
   app.loading = false; app.connected = false; app.lastUpdated = null;
   app.data = null; app.selected = null; app.fileSelection = null; app.fileSignature = null;
@@ -4322,6 +4767,7 @@ function clearPrivateState() {
   clearInviteAcceptPreview();
   closeShares(); setWorkspaceMenuOpen(false); setCenterMenuOpen(false);
   hbxWorkbench.clearAll({sync: false});
+  resetStorage();
   app.authEpoch++; app.refreshSeq++; app.limitsRequest++; app.telemetryRequest++; app.loading = false; app.authorized = false; app.connected = false; app.csrf = ''; app.user = null; app.previewEnabled = false; app.previewBaseDomain = ''; app.portsSignature = null;
   $('ports-list').replaceChildren(); $('ports-tab-count').hidden = true; text('ports-tab-count', ''); text('ports-note', ''); $('ports-custom-error').hidden = true; text('ports-custom-error', ''); $('ports-custom-input').value = '';
   app.workspaces = []; app.hasWorkspacesFeature = false; app.canCreateTeam = false; app.workspaceSwitching = false; app.workspaceTransitioning = false; app.workspaceTransitionSeq++; app.reconcilingSession = false; app.syncingIdentity = false; app.selfMutationInFlight = 0; app.identitySyncRequiredVersion++; clearIdentityPendingSync(); app.teamSubmitting = false;

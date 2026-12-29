@@ -270,6 +270,7 @@ const work = (() => {
       for (const box of boxes) add('open', 'open', () => select(box.id), {id: 'open:' + box.id, label: box.name, also: box.id + ' ' + (nodeFor(box.node_id)?.name || '') + ' ' + ((isOwner() ? box.owner || '' : '') + ' ' + shownOwner(box)), detail: need(box)?.text || t('work.group.' + statusKey(box))});
       if (canWrite() && !$('create-open').disabled) add('do', 'create', () => openCreate(), {hint: 'n'});
       if (isOwner() && ready('node-add-open')) add('do', 'addComputer', () => { changeView('nodes'); return openNodePair(); });
+      if (ready('storage-open')) add('do', 'storage', press('storage-open'));
       if (canManageLimits() && ready('limits-open')) add('do', 'quotas', press('limits-open'));
       if (isOwner() && supportsWorkspaces() && !invitesState.unsupported) add('do', 'invite', () => { changeView('members'); $('invite-role').focus(); });
       if (supportsWorkspaces() && app.canCreateTeam && !isProjectBlocked()) add('do', 'newTeam', openTeamDialog);

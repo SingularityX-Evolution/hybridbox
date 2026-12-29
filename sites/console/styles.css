@@ -615,3 +615,26 @@ legend { padding: 0; font-weight: 600; }
 .egress-choice input[type=radio] { width: 16px; height: 16px; margin: 0; }
 .egress-choice code { font-size: 12px; overflow-wrap: anywhere; }
 #create-dialog { max-height: 90vh; overflow-y: auto; }
+
+/* Project data sources and optional sandbox mounts */
+#storage-project { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.storage-line { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.storage-line > div { flex: 1; min-width: 0; }
+.storage-line > span { max-width: 40%; }
+.storage-line, .storage-details { overflow-wrap: anywhere; }
+.storage-empty { padding: 16px 0; }
+.storage-group { min-width: 0; margin: 0; padding: 0; border: 0; }
+.storage-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: end; margin: 12px 0; }
+.storage-field { display: grid; gap: 5px; min-width: 0; font-weight: 500; }
+.storage-grid .check { margin: 6px 0; }
+.storage-config, .mount-row { border-top: 1px solid var(--line); padding-top: 14px; }
+.storage-span { grid-column: 1 / -1; width: 100%; }
+.storage-details { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 12px; padding: 14px 0; }
+.storage-details dd { margin: 0; }
+.mount-row .text-button { justify-self: start; }
+@media (max-width: 480px) {
+  .storage-grid, .storage-details { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .storage-line { flex-wrap: wrap; }
+  .storage-line > div { flex-basis: 100%; }
+  .storage-line > span { max-width: none; flex: 1; }
+}

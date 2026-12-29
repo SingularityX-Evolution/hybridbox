@@ -46,6 +46,7 @@ function load(overrides = {}) {
   vm.runInContext(fs.readFileSync(__dirname + '/work.js', 'utf8'), context);
   vm.runInContext(source + '\nglobalThis.testing={nodeCreation,computerParts,renderComputer,openCreate,openNodePair,retryNodePair,nodePair,nodePairCommand,activeNodePairCommand,parseSupportedTargets,selectNodePlatform,sessionPlatformLabel,nodeDisplayState,nodeOnline,nodeRuntimeReady,nodeAccessReady,usableNode,setNodePairSession,renderNodePair,renderNodePending,approveNodePair,cancelNodePair,closeNodePair,pollNodePair,app,sendInput,connectTerminal,disposeTerminal,stopTerminal,encodeBytes,decodeBytes,bytes,canWrite,isOwner,canManageLimits,quotaLabel,renderMetrics,renderAdminControls,openLimits,saveLimits,showSSO,safeAvatarURL,formatIdentityName,discoverLogin,clearPrivateState,renderSandboxes,filteredSandboxes,routeFromSearch,applyInitialRoute,loginLocation,redirectToLogin,refresh,clampSidecarWidth,sidecarWidthMax,applySidecarWidth,syncSplitLayout,setSidecarWidth,setSidecarCollapsed,toggleSidecarCollapsed,resizeSidecarByKey,initSidecarLayout,fitTerminal,closeFilePreview,filteredFileEntries,parentDirectory,renderFiles,renderDetail,browse,changeTab,node:document.getElementById,setAPI:fn=>{api=fn;}};', context);
   vm.runInContext('Object.assign(testing, {renderNodes:(...args)=>renderNodes(...args),renderOperations:(...args)=>renderOperations(...args),checkMounts:(...args)=>checkMounts(...args),openShares:(...args)=>openShares(...args),closeShares:(...args)=>closeShares(...args),saveShare:(...args)=>saveShare(...args),revokeShare:(...args)=>revokeShare(...args),canAccess:(...args)=>canAccess(...args),lifecycle:(...args)=>lifecycle(...args),applySession:(...args)=>applySession(...args),switchWorkspace:(...args)=>switchWorkspace(...args),setWorkspaceMenuOpen:(...args)=>setWorkspaceMenuOpen(...args),openTeamDialog:(...args)=>openTeamDialog(...args),submitTeamCreate:(...args)=>submitTeamCreate(...args),slugifyWorkspaceName:(...args)=>slugifyWorkspaceName(...args),validWorkspaceSlug:(...args)=>validWorkspaceSlug(...args),changeView:(...args)=>changeView(...args),loadMembersView:(...args)=>loadMembersView(...args),loadMembersList:(...args)=>loadMembersList(...args),loadInvitesList:(...args)=>loadInvitesList(...args),updateMemberRole:(...args)=>updateMemberRole(...args),removeMember:(...args)=>removeMember(...args),createInvite:(...args)=>createInvite(...args),revokeInvite:(...args)=>revokeInvite(...args),clearLatestInvite:(...args)=>clearLatestInvite(...args),inviteFromSearch:(...args)=>inviteFromSearch(...args),hasInviteSearchParam:(...args)=>hasInviteSearchParam(...args),openInviteAccept:(...args)=>openInviteAccept(...args),acceptInvite:(...args)=>acceptInvite(...args),dismissInviteAccept:(...args)=>dismissInviteAccept(...args),refreshWorkspaceTelemetry:(...args)=>refreshWorkspaceTelemetry(...args),extractQuotaRows:(...args)=>extractQuotaRows(...args),extractMeteringSummary:(...args)=>extractMeteringSummary(...args),reconcileSessionFromServer:(...args)=>reconcileSessionFromServer(...args),isProjectScopedAPI:(...args)=>isProjectScopedAPI(...args),api:(...args)=>api(...args),clampListWidth:(...args)=>clampListWidth(...args),applyListWidth:(...args)=>applyListWidth(...args),setListWidth:(...args)=>setListWidth(...args),setListCollapsed:(...args)=>setListCollapsed(...args),toggleListCollapsed:(...args)=>toggleListCollapsed(...args),resizeListByKey:(...args)=>resizeListByKey(...args),initListLayout:(...args)=>initListLayout(...args),cancelFileRequest:(...args)=>cancelFileRequest(...args),observedProjectQuotaFloor:(...args)=>observedProjectQuotaFloor(...args),reconcileProjectQuotaUsage:(...args)=>reconcileProjectQuotaUsage(...args),renderControlPlaneQuotas:(...args)=>renderControlPlaneQuotas(...args),renderMembersTelemetry:(...args)=>renderMembersTelemetry(...args),renderInvites:(...args)=>renderInvites(...args),terminalScreenReaderEnabled:(...args)=>terminalScreenReaderEnabled(...args),setTerminalScreenReader:(...args)=>setTerminalScreenReader(...args),setupTerminal:(...args)=>setupTerminal(...args),select:(...args)=>select(...args),hbxWorkbench,openPreviewTab:(...args)=>openPreviewTab(...args),openPreviewNewWindow:(...args)=>openPreviewNewWindow(...args),safePreviewURL:(...args)=>safePreviewURL(...args),validatePreviewPort:(...args)=>validatePreviewPort(...args),normalizePreviewPath:(...args)=>normalizePreviewPath(...args),sandboxPorts:(...args)=>sandboxPorts(...args),renderPorts:(...args)=>renderPorts(...args),setCenterMenuOpen:(...args)=>setCenterMenuOpen(...args),membersState,invitesState,pendingInvite});', context);
+  vm.runInContext('Object.assign(testing, {openStorage, loadStorage, disableActions, storageState, storageEditor, storageDetails, storageProfilePayload, readMountRows, mountRows, renderMounts});', context);
   return Object.assign(context.testing, {document, stored});
 }
 function terminal() { return {id: 'test-session', closed: false, ready: true, pendingBytes: 0, sending: Promise.resolve(), abort: new AbortController(), term: {options: {}}, observer: {disconnect() {}}}; }
@@ -4119,4 +4120,433 @@ test('Clash creates with an opaque profile and keeps credentials out of browser 
   assert.equal(submitted.egress.node_id, 'exit');
   assert.equal(ui.node('exit-url').value, '');
   assert.doesNotMatch(JSON.stringify([submitted, ui.app.createFingerprint, [...ui.stored]]), /synthetic/);
+});
+
+function storageUI(overrides = {}) {
+  const ui = load({crypto: {randomUUID: () => 'storage-request'}, ...overrides});
+  onboardingOwner(ui);
+  ui.app.data = {project: ui.app.user.project, nodes: [linuxNode('amd64')], storage: [], operations: [], sandboxes: []};
+  ui.storageState.secrets = ['key', 'hosts'].map(id => ({id, name: id, project: ui.app.user.project}));
+  ui.storageNodes = () => descendants(ui.node('storage-body'));
+  ui.storageButtons = () => ui.storageNodes().filter(node => node.tagName === 'BUTTON');
+  ui.document.body = ui.document.createElement('body');
+  ui.node('storage-dialog').append(ui.node('storage-body'), ui.node('storage-close'));
+  ui.node('storage-body').querySelector = selector => ui.storageNodes().find(node =>
+    !node.disabled && selector.includes(node.tagName.toLowerCase() + ':not([disabled])'));
+  ui.field = name => ui.storageNodes().find(node => node.name === name);
+  ui.submitStorage = () => ui.storageNodes().find(node => node.tagName === 'FORM').events.get('submit')({preventDefault() {}});
+  ui.fill = values => { for (const [field, value] of Object.entries(values)) ui.field(field).value = value; };
+  return ui;
+}
+
+for (const [driver, fields] of Object.entries({
+  layerfs: {store_name: 'reports', store_dsn_secret_ref: 'key', branch: 'main', endpoint: 'https://objects.test', bucket: 'data', access_key_secret_ref: 'key', secret_key_secret_ref: 'hosts'},
+  juicefs: {volume_name: 'data', meta_url_secret_ref: 'key', storage_type: 's3', bucket: 'archive'},
+  sshfs: {host: 'files.test', user: 'reader', remote_path: '/documents', private_key_secret_ref: 'key', known_hosts_secret_ref: 'hosts'},
+  ossfs: {endpoint: 'https://objects.test', bucket: 'archive', prefix: 'team/data', region: 'region-a', access_key_id_secret_ref: 'key', secret_access_key_secret_ref: 'hosts'},
+})) {
+  test(driver + ' editor submits one typed object with only registered reference pickers', async () => {
+    const ui = storageUI();
+    let posted;
+    ui.setAPI(async (path, body) => {
+      posted = {path, body};
+      throw Object.assign(Error('hidden upstream detail'), {status: 400, code: 'invalid_secret_ref'});
+    });
+    ui.storageEditor(true);
+    ui.fill({id: 'profile', name: 'reports', driver});
+    ui.field('driver').events.get('change')();
+    ui.fill(fields);
+    assert.equal(ui.field('read_only').checked, true);
+    for (const key of Object.keys(fields).filter(key => key.endsWith('_secret_ref'))) {
+      assert.equal(ui.field(key).tagName, 'SELECT');
+      assert.deepEqual(ui.field(key).children.map(option => option.value), ['', 'key', 'hosts']);
+    }
+    if (driver === 'ossfs') ui.field('use_path_style').checked = true;
+    const expected = {...fields};
+    if (driver === 'sshfs') Object.assign(expected, {port: 22, strict_host_key_checking: 'yes'});
+    if (driver === 'ossfs') expected.use_path_style = true;
+    await ui.submitStorage();
+    assert.equal(posted.path, '/api/storage-profiles');
+    assert.deepEqual(JSON.parse(JSON.stringify(posted.body)), {id: 'profile', name: 'reports', project: 'test-project', driver, read_only: true, [driver]: expected});
+    assert.match(ui.node('storage-error').textContent, /invalid_secret_ref/);
+    assert.doesNotMatch(ui.node('storage-error').textContent, /hidden upstream detail/);
+    assert.equal(ui.field('name').value, 'reports');
+  });
+}
+test('SSH policy is exclusive, cannot be disabled and validates the port and fingerprint', async () => {
+  const ui = storageUI();
+  ui.storageEditor(true);
+  ui.fill({driver: 'sshfs', id: 'share', name: 'share'});
+  ui.field('driver').events.get('change')();
+  assert.match(treeText(ui.node('storage-body')), /StrictHostKeyChecking=yes/);
+  assert.equal(ui.field('strict_host_key_checking'), undefined);
+  const fields = {host: 'files.test', user: 'reader', remote_path: '/files', private_key_secret_ref: 'key'};
+  const fingerprint = 'SHA256:' + 'a'.repeat(43);
+  const create = extra => ui.storageProfilePayload({}, 'sshfs', {...fields, ...extra}, true);
+  assert.throws(() => create({}));
+  assert.throws(() => create({known_hosts_secret_ref: 'hosts', host_key_fingerprint: fingerprint}));
+  assert.throws(() => create({host_key_fingerprint: 'invalid'}));
+  for (const port of [-1, 0, 22.5, 65536]) assert.throws(() => create({port, known_hosts_secret_ref: 'hosts'}));
+  for (const port of [1, 65535]) assert.equal(create({port, known_hosts_secret_ref: 'hosts'}).sshfs.port, port);
+  ui.fill({...fields, known_hosts_secret_ref: 'hosts', policy: 'host_key_fingerprint'});
+  ui.field('policy').events.get('change')();
+  assert.equal(ui.field('known_hosts_secret_ref'), undefined);
+  ui.fill({host_key_fingerprint: fingerprint});
+  let sent;
+  ui.setAPI(async (_, body) => { sent = body; throw Error('rejected'); });
+  await ui.submitStorage();
+  assert.equal(sent.sshfs.host_key_fingerprint, fingerprint);
+  assert.equal(sent.sshfs.known_hosts_secret_ref, undefined);
+  assert.equal(sent.sshfs.strict_host_key_checking, 'yes');
+});
+
+test('paired credentials and credential-free origins are checked before submission', () => {
+  const ui = storageUI();
+  const create = extra => ui.storageProfilePayload({}, 'juicefs', {volume_name: 'data', meta_url_secret_ref: 'key', ...extra}, true);
+  for (const endpoint of ['https://reader:token@files.test', 'https://objects.test?key=x', 'http://objects.test/files', 'file:///data']) {
+    assert.throws(() => create({endpoint}));
+  }
+  assert.throws(() => create({secret_key_secret_ref: 'key'}));
+  assert.throws(() => create({access_key_secret_ref: 'key'}));
+});
+
+test('reference registration sends ownership only and displays the immutable reference error', async () => {
+  const ui = storageUI();
+  ui.storageEditor(false);
+  assert.match(treeText(ui.node('storage-body')), /VALUE/);
+  assert.equal(ui.field('value'), undefined);
+  assert.equal(ui.field('secret'), undefined);
+  ui.fill({id: 'dsn', name: 'reports'});
+  let sent;
+  ui.setAPI(async (path, body) => { sent = {path, ...body}; throw Object.assign(Error('private'), {status: 409, code: 'immutable_secret'}); });
+  await ui.submitStorage();
+  assert.deepEqual(sent, {path: '/api/storage-secrets', id: 'dsn', name: 'reports', project: 'test-project'});
+  assert.match(ui.node('storage-error').textContent, /immutable_secret/);
+});
+
+test('the directory and profile inspector render text only and confirm typed removal', async () => {
+  const ui = storageUI();
+  const injected = '<img src=x onerror=alert(1)>';
+  const profile = {id: 'data', name: injected, driver: 'layerfs', layerfs: {branch: injected, secret: 'hidden'}};
+  const requests = [];
+  ui.setAPI(async (path, body, options) => {
+    requests.push([path, options?.method]);
+    if (options?.method === 'DELETE') throw Object.assign(Error('private'), {status: 409, code: 'profile_in_use'});
+    if (path === '/api/storage-profiles/data') return profile;
+    return path === '/api/storage-profiles' ? [profile] : [{id: 'key', name: injected, project: 'test-project'}];
+  });
+  await ui.openStorage();
+  const buttons = () => ui.storageNodes().filter(node => node.tagName === 'BUTTON');
+  assert.ok(treeText(ui.node('storage-body')).includes(injected));
+  await buttons()[1].events.get('click')();
+  assert.ok(treeText(ui.node('storage-body')).includes(injected));
+  assert.doesNotMatch(treeText(ui.node('storage-body')), /hidden/);
+  assert.equal(ui.storageNodes().some(node => node.innerHTML || node.tagName === 'IMG'), false);
+  buttons().at(-1).events.get('click')();
+  assert.equal(requests.length, 3);
+  await buttons().at(-1).events.get('click')();
+  assert.deepEqual(requests.at(-1), ['/api/storage-profiles/data', 'DELETE']);
+  assert.match(ui.node('storage-error').textContent, /profile_in_use/);
+  for (const [meta_url, label] of [['redis://private', /JuiceFS/], ['host-readonly://data', /host-readonly/], ['host://data', /host-readonly/]]) {
+    ui.storageDetails({id: 'data', name: 'data', meta_url});
+    assert.match(treeText(ui.node('storage-body')), label);
+    assert.doesNotMatch(treeText(ui.node('storage-body')), /private/);
+    assert.equal(buttons().length, 1);
+  }
+  ui.app.user.role = 'operator';
+  ui.storageDetails(profile);
+  assert.equal(buttons().length, 1);
+});
+
+test('staggered workspace conflicts during one directory load share one identity check', async () => {
+  const replies = [];
+  let checks = 0;
+  const ui = storageUI({fetch: path => {
+    if (path === '/api/session') {
+      checks++;
+      return {ok: false, status: 503, json: async () => ({error: 'unavailable'})};
+    }
+    return new Promise(resolve => replies.push(resolve));
+  }});
+  const pending = ui.openStorage();
+  assert.equal(replies.length, 2);
+  const conflict = {ok: false, status: 409, json: async () => ({error: {code: 'workspace_changed'}})};
+  ui.app.identityPendingSync = true;
+  replies[0](conflict);
+  await pending;
+  await new Promise(setImmediate);
+  assert.equal(checks, 1);
+  assert.equal(ui.app.syncingIdentity, false);
+  assert.equal(ui.app.identityPendingSync, true);
+  replies[1](conflict);
+  await new Promise(setImmediate);
+  assert.equal(ui.app.bindingDriftSeq, 2);
+  assert.equal(checks, 1);
+});
+
+test('late storage responses cannot update a blocked, signed-out or changed workspace', async () => {
+  for (const change of [app => app.identityPendingSync = true, app => app.authorized = false,
+    app => app.user.project = 'other', app => app.authEpoch++]) {
+    const ui = storageUI();
+    const {profiles, secrets} = ui.storageState, original = ui.app.data.storage;
+    ui.setAPI(async () => [{id: 'late', name: 'late'}]);
+    const pending = ui.openStorage();
+    change(ui.app);
+    await pending;
+    assert.equal(ui.storageState.profiles, profiles);
+    assert.equal(ui.storageState.secrets, secrets);
+    assert.equal(ui.app.data.storage, original);
+    assert.doesNotMatch(treeText(ui.node('storage-body')), /late/);
+  }
+});
+
+test('invalid collections and profile details never replace the storage directory or mount options', async () => {
+  for (const [id, profiles, secrets] of [['', {}, []], ['', [], null], ['', [null], []],
+    ['data', []], ['data', null], ['data', 'data'], ['data', {id: 'other'}]]) {
+    const ui = storageUI();
+    const before = {...ui.storageState}, original = ui.app.data.storage;
+    ui.setAPI(async path => path === '/api/storage-secrets' ? secrets : profiles);
+    ui.node('storage-dialog').showModal();
+    await ui.loadStorage(id);
+    assert.equal(ui.node('storage-error').hidden, false);
+    assert.equal(ui.storageState.profiles, before.profiles);
+    assert.equal(ui.storageState.secrets, before.secrets);
+    assert.equal(ui.app.data.storage, original);
+  }
+});
+
+test('a foreign profile, reference or detail starts one reconciliation without rendering the row', async () => {
+  for (const source of ['storage-profiles', 'storage-secrets', 'storage-profiles/data']) {
+    const ui = storageUI();
+    const row = {id: 'data', name: 'foreign-row', project: 'other'};
+    let checks = 0;
+    ui.setAPI(async path => {
+      if (path === '/api/session') { checks++; throw Error('unavailable'); }
+      if (path !== '/api/' + source) return [];
+      return source.endsWith('/data') ? row : [row];
+    });
+    ui.node('storage-dialog').showModal();
+    await ui.loadStorage(source.endsWith('/data') ? 'data' : '');
+    assert.equal(checks, 1);
+    assert.equal(ui.node('storage-dialog').open, false);
+    assert.equal(ui.storageState.profiles.length + ui.storageState.secrets.length, 0);
+    assert.doesNotMatch(treeText(ui.node('storage-body')), /foreign-row/);
+  }
+});
+
+test('same-project demotion removes editors and deletion controls and closes creation for viewers', () => {
+  for (const role of ['operator', 'viewer']) for (const view of ['editor', 'delete', 'confirm']) {
+    const ui = storageUI();
+    const profile = {id: 'data', name: 'reports', driver: 'layerfs'};
+    ui.app.data.storage = ui.storageState.profiles = [profile];
+    ui.node('create-dialog').showModal();
+    ui.node('mount-add').events.get('click')();
+    ui.node('storage-dialog').showModal();
+    if (view === 'editor') ui.storageEditor(true);
+    else ui.storageDetails(profile);
+    if (view === 'confirm') ui.storageButtons().at(-1).events.get('click')();
+    assert.equal(ui.storageButtons().length, 2);
+    ui.app.user.role = role;
+    ui.renderAdminControls();
+    assert.equal(ui.storageButtons().length, 1);
+    assert.ok(!ui.storageNodes().some(node => ['FORM', 'INPUT', 'SELECT', 'DL'].includes(node.tagName)));
+    assert.match(treeText(ui.node('storage-body')), /reports/);
+    assert.equal(ui.node('create-dialog').open, role === 'operator');
+    assert.equal(ui.mountRows.length, role === 'operator' ? 1 : 0);
+  }
+});
+
+test('disabling actions freezes storage controls and mount actions but permits closing', () => {
+  const ui = storageUI();
+  ui.node('storage-dialog').showModal();
+  ui.storageEditor(true);
+  const controls = ui.storageNodes().filter(node => ['BUTTON', 'INPUT', 'SELECT'].includes(node.tagName));
+  ui.document.querySelectorAll = selector => controls.filter(node => selector.includes('#storage-body ' + node.tagName.toLowerCase()));
+  ui.field('id').value = 'draft';
+  ui.field('driver').disabled = true;
+  ui.app.connected = false;
+  ui.disableActions();
+  ui.disableActions();
+  for (const id of ['storage-open', 'mount-add', 'mount-manage']) assert.equal(ui.node(id).disabled, true);
+  assert.ok(controls.length && controls.every(node => node.disabled));
+  assert.ok(!ui.node('storage-close').disabled);
+  ui.app.connected = true;
+  ui.renderAdminControls();
+  assert.equal(ui.field('id').value, 'draft');
+  assert.equal(ui.field('id').disabled, false);
+  assert.equal(ui.field('driver').disabled, true);
+});
+
+test('storage keeps focus inside after inspect, back, cancel, error, refresh, save and deletion', async () => {
+  const ui = storageUI();
+  ui.app.loading = true;
+  const profile = {id: 'data', name: 'reports', driver: 'layerfs'};
+  let fail = false, saved = false, deleted = false;
+  ui.setAPI(async (path, body, options) => {
+    if (fail) throw Error('unavailable');
+    if (options?.method === 'DELETE') { deleted = true; return {}; }
+    if (body) { saved = true; return {}; }
+    if (path === '/api/storage-profiles/data') return profile;
+    if (path === '/api/storage-secrets') return [{id: 'key'}];
+    return deleted ? [] : [profile];
+  });
+  const inside = () => assert.ok(ui.node('storage-dialog').contains(ui.document.activeElement));
+  const click = async index => {
+    const button = ui.storageButtons().at(index);
+    button.focus();
+    await button.events.get('click')();
+    inside();
+  };
+  await ui.openStorage();
+  assert.equal(ui.document.activeElement, ui.node('storage-close'));
+  await click(1);
+  await click(0);
+  assert.equal(ui.document.activeElement, ui.storageButtons()[0]);
+  await click(0);
+  assert.equal(ui.document.activeElement, ui.field('id'));
+  await click(0);
+  fail = true;
+  await click(1);
+  assert.equal(ui.node('storage-error').hidden, false);
+  fail = false;
+  await click(0);
+  await click(-1);
+  ui.fill({id: 'reference', name: 'reports'});
+  await ui.submitStorage();
+  assert.ok(saved);
+  inside();
+  await click(1);
+  await click(-1);
+  await click(0);
+  await click(-1);
+  await click(-1);
+  assert.ok(deleted);
+  assert.equal(ui.storageState.profiles.length, 0);
+});
+
+test('closing storage restores the nested mount opener or recovers focus from the body', async () => {
+  for (const nested of [true, false]) {
+    const ui = storageUI();
+    ui.setAPI(async () => []);
+    const opener = ui.node(nested ? 'mount-manage' : 'storage-open');
+    if (nested) {
+      ui.node('create-dialog').showModal();
+      opener.closest = selector => selector === 'dialog[open]' ? ui.node('create-dialog') : null;
+    }
+    opener.focus();
+    await opener.events.get('click')();
+    ui.node('storage-dialog').close();
+    if (!nested) ui.document.body.focus();
+    ui.node('storage-dialog').events.get('close')();
+    assert.equal(ui.document.activeElement, opener);
+    assert.equal(ui.storageState.opener, null);
+  }
+});
+
+test('both host schemes force required even when tampered with, while typed read-only mounts can be optional', () => {
+  const ui = storageUI();
+  ui.app.data.storage = [{id: 'one', meta_url: 'host://one'}, {id: 'two', meta_url: 'host-readonly://two'},
+    {id: 'typed', driver: 'juicefs', read_only: true}];
+  ui.node('mount-add').events.get('click')();
+  const row = ui.mountRows[0];
+  for (const id of ['one', 'typed', 'two']) {
+    row.profile.value = id;
+    row.profile.events.get('change')();
+    assert.equal(row.required.disabled, id !== 'typed');
+    if (id !== 'typed') assert.equal(row.required.checked, true);
+    row.required.checked = false;
+    assert.equal(ui.readMountRows()[0].required, id !== 'typed');
+  }
+});
+
+test('switching workspace discards in-flight data sources and unsaved mount rows', async () => {
+  const ui = storageUI();
+  ui.app.data.storage = [{id: 'data', name: 'data', read_only: true}];
+  ui.node('mount-add').events.get('click')();
+  const replies = [];
+  ui.setAPI(() => new Promise(resolve => replies.push(resolve)));
+  const pending = ui.openStorage();
+  ui.clearPrivateState();
+  replies.forEach(resolve => resolve([{id: 'private', name: 'private'}]));
+  await pending;
+  assert.equal(ui.mountRows.length, 0);
+  assert.equal(ui.storageState.secrets.length, 0);
+  assert.equal(ui.node('storage-dialog').open, false);
+  assert.doesNotMatch(treeText(ui.node('storage-body')), /private/);
+});
+
+test('sandbox create enforces unique single-level mount targets and independent policies', async () => {
+  const ui = storageUI();
+  ui.app.data.storage = [{id: 'one', name: 'one', read_only: true}, {id: 'two', name: 'two', read_only: false}];
+  let submitted;
+  ui.setAPI(async (path, body) => {
+    if (path === '/api/egress/nodes') return [];
+    submitted = body;
+    throw Error('rejected');
+  });
+  ui.openCreate(ui.app.data.nodes[0].id);
+  ui.node('vm-name').value = 'testing';
+  ui.node('exit-offline').checked = true;
+  ui.node('exit-offline').events.get('change')();
+  const add = ui.node('mount-add').events.get('click');
+  add();
+  const row = ui.mountRows[0];
+  assert.equal(row.target.value, '/data/one');
+  assert.equal(row.readOnly.disabled, true);
+  for (const target of ['/data/', '/data/A', '/data/1', '/data/-demo', '/data/../bad', '/data/a/b', '/data/demo\n', '/workspace', '/data/' + 'a'.repeat(64)]) {
+    row.target.value = target;
+    assert.throws(() => ui.readMountRows());
+  }
+  row.target.value = '/data/' + 'a'.repeat(63);
+  assert.equal(ui.readMountRows().length, 1);
+  row.target.value = '/data/one';
+  add();
+  assert.throws(() => ui.readMountRows());
+  const other = ui.mountRows[1];
+  other.profile.value = 'two';
+  other.profile.events.get('change')();
+  assert.equal(other.target.value, '/data/two');
+  other.readOnly.checked = other.required.checked = false;
+  await ui.node('create-form').events.get('submit')({preventDefault() {}});
+  assert.deepEqual(JSON.parse(JSON.stringify(submitted.mounts)), [
+    {profile_id: 'one', target: '/data/one', read_only: true, required: true},
+    {profile_id: 'two', target: '/data/two', read_only: false, required: false},
+  ]);
+});
+
+test('storage detail and activity show driver and diagnostic without plugin output', () => {
+  const ui = storageUI();
+  ui.app.data.storage = [{id: 'files', driver: 'sshfs', read_only: true}];
+  const box = {id: 'box', name: 'work', observed: 'running', readiness: 'ready',
+    mounts: [{dataset: 'files', target: '/data/work', code: 'storage_network_unapproved', error: 'private detail'}]};
+  ui.app.data.sandboxes = [box];
+  ui.renderMounts(box);
+  const rendered = treeText(ui.node('mount-status'));
+  assert.match(rendered, /sshfs/);
+  assert.match(rendered, /storage_network_unapproved/);
+  assert.doesNotMatch(rendered, /JuiceFS|private detail/);
+  ui.app.data.operations = [{id: 'op', sandbox_id: 'box', state: 'failed', action: 'start', error: 'storage_mount_failed: private detail'}];
+  ui.renderOperations();
+  assert.match(treeText(ui.node('operation-rows')), /storage_mount_failed/);
+  assert.doesNotMatch(treeText(ui.node('operation-rows')), /private detail/);
+});
+
+test('storage writes use the active project and CSRF including bodyless DELETE', async () => {
+  const calls = [];
+  const ui = load({fetch: async (url, init) => {
+    calls.push({url, init});
+    return {ok: true, status: 200, json: async () => ({})};
+  }});
+  onboardingOwner(ui);
+  ui.app.csrf = 'test-csrf';
+  await ui.api('/api/storage-secrets', {id: 'key', name: 'key'});
+  await ui.api('/api/storage-profiles/data', undefined, {method: 'DELETE'});
+  assert.equal(calls[0].init.headers['Content-Type'], 'application/json');
+  assert.equal(calls[1].init.method, 'DELETE');
+  assert.equal(calls[1].init.body, undefined);
+  for (const {init} of calls) {
+    assert.equal(init.headers['X-HBX-Project'], 'test-project');
+    assert.equal(init.headers['X-CSRF-Token'], 'test-csrf');
+    assert.equal(init.credentials, 'same-origin');
+  }
 });

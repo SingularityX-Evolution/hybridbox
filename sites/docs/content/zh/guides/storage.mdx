@@ -30,16 +30,68 @@ hbx snapshot list --json
 hbx create dev-box-2 --egress offline --node NODE --runtime mac-vz --environment ENV.json --from-snapshot SNAPSHOT_ID --wait
 ```
 
-## 可选的外部存储配置
+## 用 FUSE 挂载外部数据
 
-StorageProfile 描述节点可以只读挂载（或按需可写挂载）到 `/data` 下的外部文件系统。它是可选功能，只有节点管理员在该节点上安装了固定版本的客户端才会启用。Profile 只保存端点与密钥引用，从不保存密码；密钥来自节点的私有凭证文件。
+存储配置描述如何连接现有文件系统。每个沙箱可单独选择挂载到 `/data` 下的哪个目录。挂载中的文件不计入工作盘快照。
 
-```sh
-hbx storage add --file /absolute/path/storage-profile.json
-hbx create data-box --egress offline --node NODE --runtime mac-vz --environment ENV.json --mount sample=/data/sample --wait
+### 准备节点
+
+请节点管理员在 `--storage-plugin-dir` 指定的目录中放置经过校验、以驱动名命名的可执行适配器。适配器必须是与实例架构（amd64 或 arm64）匹配的 Linux ELF64 文件，并实现 Hybridbox FUSE Adapter Protocol v1。直接给上游客户端改名无法满足协议要求。节点不会按需下载适配器。请检查实例助手、systemd、FUSE 设备和权限，并用临时数据测试挂载、访问及卸载。
+
+存储挂载早于工作负载代理启动。离线沙箱要访问远端服务时，请用 `--storage-endpoints` 逐一批准元数据和对象存储等服务的主机名与端口。只在可信节点上运行可信工作负载。管理员或拥有实例 root 权限的工作负载可以读取凭据。
+
+### 登记引用并创建配置
+
+项目所有者在**数据源**中选择**登记引用**。SecretRef 指向当前项目内的一个 ID。控制面只保存 `id`、`name` 和 `project`。例如，可以为对象存储登记 `reports-id` 和 `reports-key`。切勿把密码、私钥或连接字符串粘贴进控制台或存储配置。
+
+管理员另行在每台候选节点的私有 `--secrets` 目录中准备 `<reference>.json`。JSON 对象只含一个名为 `VALUE` 的非空字符串字段。目录权限设为 0700，文件设为 0600 或更严格。登记引用不会自动生成这些文件。
+
+选择**新建存储配置**，填写 ID 和名称，选择一种驱动。配置与所有密钥引用必须属于同一项目。
+
+| 驱动 | 必填项 | 可选项与检查 |
+| --- | --- | --- |
+| `layerfs` | `store_name`、`store_dsn_secret_ref` | 分支、服务源地址、存储桶，以及成对的访问密钥 ID 和密钥引用 |
+| `juicefs` | `volume_name`、`meta_url_secret_ref` | 存储类型、服务源地址、存储桶和成对的密钥引用 |
+| `sshfs` | 主机、用户名、远端路径、私钥引用，以及已知主机文件引用或主机密钥指纹（二选一） | 端口默认 22，范围 1–65535。请独立核实主机密钥。强制启用 `StrictHostKeyChecking=yes`。 |
+| `ossfs` | 服务源地址、存储桶、`access_key_id_secret_ref`、`secret_access_key_secret_ref` | 区域、相对路径前缀和路径式寻址 |
+
+服务源地址仅填 HTTP(S) 源，不包含凭据、路径、查询参数或片段。存储配置保存后不可修改，如需更改请使用新 ID。旧版配置和 host-readonly 主机共享在控制台仅供查看。
+
+### 选择挂载路径
+
+在**创建实例**中选择**添加挂载**，选中配置，可保留默认的 `/data/<profile-id>` 或填写其他不重复的目标。路径必须是 `/data` 下的单层目录。目录名以小写字母开头，仅含小写字母、数字和连字符，最多 63 个字符。只读配置始终只读。取消**必需**后，即使该挂载失败，实例仍可就绪。
+
+使用 CLI 时，先登记两个引用，再将下面的配置保存为 `profile.json`。把 `NODE` 和 `ENV.json` 替换为已准备好的节点和环境。示例会挂载到 `/data/input`。
+
+```json
+{
+  "id": "reports",
+  "name": "reports",
+  "driver": "ossfs",
+  "read_only": true,
+  "ossfs": {
+    "endpoint": "https://objects.example",
+    "bucket": "reports",
+    "access_key_id_secret_ref": "reports-id",
+    "secret_access_key_secret_ref": "reports-key"
+  }
+}
 ```
 
-挂载默认为必需且只读，除非显式添加 `--writable`。必需挂载不可用时，沙箱不会就绪。登记 profile 不能证明挂载可用；控制台的存储页会到 guest 中探测真实挂载状态。网络文件系统报告的容量是逻辑容量，不代表宿主剩余磁盘。
+```sh
+hbx storage create --file profile.json
+hbx storage list
+hbx storage get reports
+hbx create data-box --node NODE --environment ENV.json --egress offline --storage reports=input --wait
+```
+
+可重复指定 `--storage` 添加多个挂载。CLI 挂载均为必需，默认只读。建议仅在所选配置均允许写入时使用 `--writable`。控制台可以逐项设置读写权限及是否必需。
+
+### 检查挂载与移除配置
+
+在实例的**存储**页检查实际挂载。遇到 `storage_plugin_not_installed` 或 `fuse_unavailable`，请检查适配器和实例环境。遇到 `storage_network_unapproved` 或 `storage_network_unreachable`，请核对获批的转发及监听服务。`OptionalDatasetUnavailable` 表示实例可能已经就绪，但可选数据源仍不可用。
+
+遇到 `400 invalid_secret_ref`，请核对当前项目的引用登记。遇到 `409 immutable_secret`，请换用新的引用 ID。移除类型化配置时，选择**查看详情**和**删除配置**，也可执行 `hbx storage delete reports`。若返回 `409 profile_in_use`，请等待所有引用该配置的实例完成删除，并确认没有待处理、运行中或状态未知的操作。
 
 ## 相关页面
 
