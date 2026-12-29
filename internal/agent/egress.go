@@ -492,9 +492,9 @@ func (d *creatorDialer) open(parent context.Context) (net.Conn, error) {
 			d.release(peer, true)
 		}
 	}()
-	ctx, cancel, conn, err := connectCreator(parent, g.ExpiresAt, func(ctx context.Context) (net.Conn, error) { return peer.Connect(ctx, out.Grant) })
+	ctx, cancel, conn, err := egress.ConnectCreator(parent, g.ExpiresAt, func(ctx context.Context) (net.Conn, error) { return peer.Connect(ctx, out.Grant) })
 	if err != nil {
-		return nil, err
+		return nil, errCreatorUnavailable
 	}
 	// A fresh lease or revocation snapshot can arrive while Connect blocks.
 	if !a.creatorGrantActive(g) {
@@ -507,36 +507,6 @@ func (d *creatorDialer) open(parent context.Context) (net.Conn, error) {
 	context.AfterFunc(ctx, func() { conn.Close() })
 	go a.watchCreatorGrant(ctx, g, guarded)
 	return guarded, nil
-}
-
-// The setup timer must never become the lifetime of a healthy stream.
-func connectCreator(parent context.Context, expires time.Time, connect func(context.Context) (net.Conn, error)) (context.Context, context.CancelFunc, net.Conn, error) {
-	ctx, cancel := context.WithDeadline(parent, expires)
-	start := time.Now()
-	const setupLimit = 4 * time.Second
-	timer := time.AfterFunc(setupLimit, cancel)
-	conn, err := connect(ctx)
-	stopped := timer.Stop()
-	now := time.Now()
-	if !stopped || !now.Before(start.Add(setupLimit)) || ctx.Err() != nil || !now.Before(expires) || err != nil {
-		switch {
-		case parent.Err() != nil:
-			diag.Mark(parent, "caller_cancel")
-		case !now.Before(expires):
-			diag.Mark(parent, "grant_expiry")
-		case !stopped || !now.Before(start.Add(setupLimit)):
-			diag.Record(parent, "connect_4s", start, context.DeadlineExceeded, 0)
-		default:
-			diag.Record(parent, "dial", start, err, 0)
-		}
-		cancel()
-		if conn != nil {
-			conn.Close()
-		}
-		return nil, nil, nil, errCreatorUnavailable
-	}
-
-	return ctx, cancel, conn, nil
 }
 
 // Desired normally refreshes every five seconds. Check independently over

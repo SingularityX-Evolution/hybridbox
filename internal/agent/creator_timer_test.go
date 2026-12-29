@@ -7,6 +7,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/egress"
 	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
 )
 
@@ -26,7 +27,7 @@ func TestCreatorSetupTimer(t *testing.T) {
 				a, b := net.Pipe()
 				defer b.Close()
 				start := time.Now()
-				ctx, cancel, c, err := connectCreator(parent, expires, func(ctx context.Context) (net.Conn, error) {
+				ctx, cancel, c, err := egress.ConnectCreator(parent, expires, func(ctx context.Context) (net.Conn, error) {
 					if mode != "established" {
 						<-ctx.Done()
 					}

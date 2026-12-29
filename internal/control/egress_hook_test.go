@@ -24,6 +24,7 @@ import (
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/authz"
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
+	"github.com/SingularityX-Evolution/hybridbox/internal/diag"
 	"github.com/SingularityX-Evolution/hybridbox/internal/egress"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
@@ -173,7 +174,19 @@ func testEncryptedCutoff(t *testing.T, jitter time.Duration, actions []string) {
 	isolateEgressRelay()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	relay, err := transport.NewLocalRelay(ctx, "127.0.0.1:0", "127.0.0.1:0")
+	phase, started := "startup", time.Now()
+	setup, timings := diag.CaptureTimings(ctx)
+	defer func() {
+		if !t.Failed() {
+			return
+		}
+		t.Logf("egress phase=%s elapsed_us=%d", phase, time.Since(started).Microseconds())
+		for _, e := range timings() {
+			t.Logf("stage=%s reason=%s at_us=%d duration_us=%d", e.Stage, e.Reason, e.AtUS, e.DurationUS)
+		}
+	}()
+	diag.Mark(setup, "boot")
+	relay, err := transport.NewLocalRelay(setup, "127.0.0.1:0", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -368,7 +381,9 @@ func testEncryptedCutoff(t *testing.T, jitter time.Duration, actions []string) {
 			time.Sleep(20 * time.Millisecond)
 		}
 	}
+	diag.Mark(setup, "first_register")
 	waitCreator(12 * time.Second)
+	diag.Mark(setup, "ready")
 	b := spec(n.ID, "creator-test")
 	b.NetworkPolicy = &protocol.NetworkPolicy{EgressMode: protocol.EgressModeCreator, EgressNodeID: "creator", ProxyPublicWeb: true}
 	status, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes", "creator-sandbox", b)
@@ -404,6 +419,9 @@ func testEncryptedCutoff(t *testing.T, jitter time.Duration, actions []string) {
 	}
 	var peerEpoch int64
 	for _, action := range actions {
+		phase, started = action, time.Now()
+		streamCtx, snapshot := diag.CaptureTimings(ctx)
+		timings = snapshot
 		pathGrant := "/v1/egress/grants"
 		if action != "revoke" {
 			renew(time.Now().Add(30 * time.Second))
@@ -442,8 +460,10 @@ func testEncryptedCutoff(t *testing.T, jitter time.Duration, actions []string) {
 		// Keep reset/SOCKS adjacent. The lost-reply recovery below already
 		// waits for a new accepted instance before the kill probe.
 		if action != "socks" && action != "kill" {
+			diag.Mark(streamCtx, "wait_ready")
 			waitCreator(5 * time.Second)
 		}
+		diag.Mark(streamCtx, "admission")
 		status, raw = f.request(device, "", "POST", pathGrant, "", req)
 		conn := decode[protocol.Connection](t, status, raw, 201)
 		g, err := authz.Verify(pub, conn.Grant, time.Now())
@@ -472,7 +492,11 @@ func testEncryptedCutoff(t *testing.T, jitter time.Duration, actions []string) {
 		if (action == "kill" || action == "delayed_lease") && (peerEpoch == 0 || g.TargetLeaseEpoch <= peerEpoch) {
 			t.Fatal("target lease did not advance")
 		}
+		diag.Mark(streamCtx, "ready")
 		if peer == nil || peerEpoch != g.TargetLeaseEpoch {
+			if peerEpoch != 0 {
+				diag.Mark(streamCtx, "reconnect")
+			}
 			if peer != nil {
 				peer.Close()
 			}
@@ -493,10 +517,18 @@ func testEncryptedCutoff(t *testing.T, jitter time.Duration, actions []string) {
 		delayed := make(chan time.Duration, 1)
 		connectedAt := time.Now()
 		go func() {
-			_ = egress.ForwardCreator(ctx, ln, func(ctx context.Context) (net.Conn, error) {
-				wire, err := streamPeer.Connect(ctx, conn.Grant)
-				if err != nil || jitter == 0 {
-					return wire, err
+			_ = egress.ForwardCreator(streamCtx, ln, func(parent context.Context) (net.Conn, error) {
+				// Use the agent's setup fence. The guest socket deadline does
+				// not cancel a transport dial or the admission response read.
+				ctx, cancel, wire, err := egress.ConnectCreator(parent, g.ExpiresAt, func(ctx context.Context) (net.Conn, error) {
+					return streamPeer.Connect(ctx, conn.Grant)
+				})
+				if err != nil {
+					return nil, err
+				}
+				context.AfterFunc(parent, cancel)
+				if jitter == 0 {
+					return wire, nil
 				}
 				opened <- wire
 				first := true
@@ -561,9 +593,14 @@ func testEncryptedCutoff(t *testing.T, jitter time.Duration, actions []string) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			readStart := time.Now()
 			resp, err := http.ReadResponse(br, &http.Request{Method: "CONNECT"})
-			if err != nil || resp.StatusCode != 200 {
-				t.Fatalf("CONNECT failed: %v", err)
+			diag.Record(streamCtx, "connect", readStart, err, 0)
+			if err != nil {
+				t.Fatalf("CONNECT failed: %s", diag.Reason(err))
+			}
+			if resp.StatusCode != 200 {
+				t.Fatalf("CONNECT status %d", resp.StatusCode)
 			}
 		}
 		buf := make([]byte, 5)
