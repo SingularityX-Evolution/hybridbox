@@ -6,6 +6,35 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-30
+
+- Before starting SSH reverse forwarding for creator egress, `hbx agent` calls `PrepareCreator` synchronously on the original `*net.UnixListener`. This fixes a startup failure caused by wrapping the listener before validation.
+- The agent compares socket metadata from before and after `chmod` with `os.SameFile`. Setup fails if the socket changed. The socket and its parent directory must belong to the agent user and have modes `0600` and `0700`, respectively.
+- The agent counts each admitted outbound stream separately during drain, from before grant acquisition through connection close. Unexpected accept failures log `creator_forward_failed` with only the sandbox ID and stage, omitting connection details and raw errors.
+
+## [0.3.4] - 2026-12-30
+
+- The control-plane `Supervisor` exempts WebSocket sessions at `/v1/egress/session` from the 30-second HTTP request deadline. Healthy creator sessions stay connected. Authentication, registration and keepalive reads still have independent timeouts.
+- On writer retirement or shutdown, the control plane cancels active creator sessions, including those still registering, before waiting for handlers to drain.
+- A graceful parent shutdown now stops the managed Clash proxy cleanly. An unexpected `mihomo` exit still fails closed, even if a shutdown signal follows immediately.
+
+## [0.3.3] - 2026-12-30
+
+### Remote block volumes
+
+- On Linux Firecracker nodes configured for the [Block Device Service (BDS)](docs/bds-architecture.md), `hbx create --volume VOLUME_ID` reserves a writer epoch and attaches a raw `Writeback` disk as `/dev/vdb` with resource ID `bds_data`. The workspace moves to `/dev/vdc`. The guest owner formats and mounts the data disk as needed. Nodes access objects through the control plane over mTLS without receiving object storage credentials.
+- The helper waits for Linux `nbd.ko` to report the expected capacity and logical block size before starting the VM. Remote requests have a `60s` timeout, zero host readahead and a page-aligned cap of 16 KiB or one native page, whichever is larger, subject to the existing limit. A receipt in `/run` preserves the original queue settings across worker crashes so the next slot owner can restore them.
+- On shutdown the agent flushes, seals and verifies publication before releasing the writer. Pre-attach receipts and slot checks let the helper retire interrupted sessions after verifying VMM exit and local ownership. Cleanup alone never publishes data or releases the lease.
+- The agent replays terminal results after writer retirement. A stale writer epoch fails only the pending operation with `AuthorizationChanged`. Control preserves the reservation while `startupPending` is true.
+- Firecracker v1.17.0 does not expose discard to the guest. Guest `fstrim` remains unavailable even though BDS and Linux NBD support TRIM.
+
+### Creator egress and agent connectivity
+
+- [Creator WAN sessions](docs/egress-choice.md) use an authenticated HTTP/1.1 WebSocket upgrade over TLS at `/v1/egress/session`. The daemon waits `2s` after each ACK before sending the next keepalive. Sessions have a `12s` TTL. The daemon reconnects in process and allows up to `14s` for a supervised handoff.
+- On disconnect, control stops admitting new grants before taking the lock. It tracks active grants per session and loads them in batches by primary key to revoke only those belonging to the disconnected generation.
+- DERP map retrieval records each `map_fetch` attempt and retries transient failures once, with up to `15s` per attempt. Clash subscription fetches can also retry once within a shared `30s` budget, with `10s` for the TLS handshake and `15s` for response headers.
+- The agent uses `HTTP2Config` to ping idle control connections after `10s` and detect a missing reply within `5s`. A sync timeout atomically replaces the device transport pool before the next poll.
+
 ## [0.3.2] - 2026-12-29
 
 ### Updates and connectivity

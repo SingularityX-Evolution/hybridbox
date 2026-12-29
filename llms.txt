@@ -10,9 +10,11 @@
 - [Creator-side egress](https://hybridbox.singularity-x.ai/en/docs/security/creator-egress/)
 - [Threat model](https://hybridbox.singularity-x.ai/en/docs/security/threat-model/)
 
-[v0.3.2 (2026-12-29)](https://github.com/SingularityX-Evolution/hybridbox/blob/main/CHANGELOG.md) adds component version reporting, optional signed updates, egress diagnostics, typed profiles for four FUSE drivers and the hbx volume command for the Block Device Service (BDS). BDS volumes do not yet attach to VMs automatically. Use hbx ssh for sandbox access and hbx mcp init to configure an MCP client. See the [CLI guide](https://hybridbox.singularity-x.ai/en/docs/guides/cli/).
+[v0.3.5 (2026-12-30)](https://github.com/SingularityX-Evolution/hybridbox/blob/main/CHANGELOG.md) fixes creator egress startup. The agent validates the Unix listener before SSH reverse forwarding and tracks each outbound stream until it closes. Unexpected accept failures log creator_forward_failed without connection details.
 
-Shipped: Linux Firecracker v1.17.0 and Apple Silicon Lima 2.2.1 nodes, one hbx CLI, creator-side web egress on both runtimes (<1s fail-closed), Type A /workspace snapshots, multi-tenant quotas, hosted Beta console.
+Since v0.3.4, healthy WebSocket sessions stay open beyond the 30-second HTTP deadline and an unexpected mihomo exit still blocks egress. Since v0.3.3, agents recover from stalled HTTP/2 connections and configured Linux Firecracker nodes support BDS disks via hbx volume ls and hbx create --volume VOLUME_ID --egress offline. Use hbx storage for FUSE profiles, hbx ssh for sandbox access and hbx mcp init to configure an MCP client. See the [CLI guide](https://hybridbox.singularity-x.ai/en/docs/guides/cli/).
+
+Shipped: Linux Firecracker v1.17.0 and Apple Silicon Lima 2.2.1 nodes, one hbx CLI, creator-side web egress on both runtimes, Type A /workspace snapshots, multi-tenant quotas, hosted Beta console.
 Roadmap only (not available): M3 community compute pool (S0 workloads only), M4 GPU passthrough and memory snapshots.
 
 [Hybridbox hardware measurements, 2026-12-27](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/benchmarks/v0.2-hardware/README.md) cover three runs per path with preverified Linux images and a prepared Mac template. Claim times exclude prefill. On Linux KVM and Apple Silicon respectively, CoW cut median startup by 51.85% and 57.11%. Ready-pool claim p95 was 1234.41 ms and 582.84 ms. Both hosts passed the hardware gates. Linux missed the 500 ms stretch target.

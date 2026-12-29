@@ -3,11 +3,11 @@ title: CLI 指南
 description: 用 hbx 登录，选择项目，创建沙箱，配置 SSH 与 MCP 客户端，执行命令，管理快照、共享、端口转发与用量。
 ---
 
-`hbx` 是 Hybridbox 唯一的命令行工具。运行 `hbx --help` 查看当前构建提供的命令。本页以 `v0.3.2`（2026-12-29）为准。
+`hbx` 是 Hybridbox 唯一的命令行工具。运行 `hbx --help` 查看当前构建提供的命令。本页以 `v0.3.5`（2026-12-30）为准。
 
 | 构建 | 命令 |
 | --- | --- |
-| 所有构建（macOS、Linux、Windows） | 登录、沙箱生命周期、`exec`、`terminal`、快照、共享、服务、Link、`port-forward`、`ssh`、`mcp` 与 `mcp init`、远程计算、`usage`、`metering summary` 与 `metering ledger`、`hbx daemon` |
+| 所有构建（macOS、Linux、Windows） | 登录、沙箱生命周期、`exec`、`terminal`、`storage`、`volume`、`update`、快照、共享、服务、Link、`port-forward`、`ssh`、`mcp` 与 `mcp init`、远程计算、`usage`、`metering summary` 与 `metering ledger`、`hbx daemon` |
 | Linux 与 macOS 完整版 | 以上全部，另加 `control`、`dev-idp`、`node`、`agent`、`doctor`、`tenant` 与 `metering adjust` |
 
 在 `--` 分隔符前，全局参数可以放在子命令前后。`ls`、`rm`、`forward` 分别是 `list`、`delete`、`port-forward` 的别名。查询命令接入管道时自动输出 JSON，可用 `-o text` 关闭。脚本可显式传入 `--json`。
@@ -16,7 +16,7 @@ description: 用 hbx 登录，选择项目，创建沙箱，配置 SSH 与 MCP �
 
 ## 安装与校验
 
-可以使用[快速开始](/zh/docs/quickstart/)中的 SHA-256 校验安装脚本，或通过本地 Homebrew Tap 与 Scoop 清单使用 [packaging/README.md](https://github.com/SingularityX-Evolution/hybridbox/blob/main/packaging/README.md) 中指定的 `v0.3.2` 安装配置（目前尚未上线官方 `homebrew-core` 或 Scoop `main`）：
+可以使用[快速开始](/zh/docs/quickstart/)中的 SHA-256 校验安装脚本，或通过本地 Homebrew Tap 与 Scoop 清单使用 [packaging/README.md](https://github.com/SingularityX-Evolution/hybridbox/blob/main/packaging/README.md) 中指定的 `v0.3.5` 安装配置（目前尚未上线官方 `homebrew-core` 或 Scoop `main`）：
 
 ```sh
 # macOS（Apple Silicon）或 Linux：通过本地 Homebrew Tap 安装
@@ -32,7 +32,7 @@ scoop install .\packaging\scoop\hbx.json
 hbx version
 ```
 
-运行 `hbx version` 确认版本为 `v0.3.2`。`hbx completion zsh` 可生成补全脚本，也支持 `bash`、`fish` 和 `powershell`。`hbx update --check` 检查更新。对于非托管安装，`hbx update` 对照发行版的 `SHA256SUMS` 校验后再替换程序。[托管更新](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/upgrader-v2.md)需单独注册并验证 Ed25519 签名。
+运行 `hbx version` 确认版本为 `v0.3.5`。`hbx completion zsh` 可生成补全脚本，也支持 `bash`、`fish` 和 `powershell`。`hbx update --check` 检查更新。对于非托管安装，`hbx update` 对照发行版的 `SHA256SUMS` 校验后再替换程序。[托管更新](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/upgrader-v2.md)需单独注册并验证 Ed25519 签名。
 
 ## 登录
 
@@ -66,6 +66,7 @@ hbx operations OP_ID --wait
 hbx delete dev-box --wait
 ```
 
+- 在已配置[块设备服务（BDS）](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/bds-architecture.md)的 Linux Firecracker 节点上，先用 `hbx volume ls` 查询卷 ID，再运行 `hbx create --volume VOLUME_ID --node NODE --egress offline --wait`。虚拟机内的原始数据盘为 `/dev/vdb`，工作盘为 `/dev/vdc`。数据卷需要自行挂载。仅在确认是新建的空卷后才可格式化。
 - `--environment` 接受单个环境 JSON 对象；节点白名单是另一个数组。
 - 显式幂等键让你在丢失响应后找回原操作。保留原键并查询操作，不要重新创建。
 - `--wait` 把 `unknown` 报告为错误。未知结果绝不意味着可以盲目重试。

@@ -1,9 +1,9 @@
 ---
 title: 创建者侧出网
-description: 让 Hybridbox 沙箱的出站 HTTP/HTTPS 流量经由创建者本机上的 hbx daemon 出网。代理凭据永不到达计算节点，200ms 心跳与 650ms 租约保证 1 秒内 Fail-Closed 断流。
+description: 让沙箱的 HTTP/HTTPS 流量经由创建者本机出网，了解 WebSocket 会话、旧版心跳与逐连接授权复核如何控制访问。
 ---
 
-**创建者侧出网让沙箱经由创建者本人的机器访问互联网，而不是经由计算节点。** 你在笔记本或工作站上运行 `hbx daemon`。沙箱的出站 HTTP/HTTPS 流量通过经过授权的加密隧道到达这个守护进程，由它直连或经你自己的本地代理转发。代理地址与凭据从不离开你的机器；守护进程一旦停止，沙箱会在 1 秒内失去出网能力，而不是回落到节点网络。
+**创建者侧出网让沙箱经由创建者本机访问互联网。** 在笔记本或工作站上运行 `hbx daemon`。它通过已授权的加密隧道接收沙箱的 HTTP/HTTPS 流量，再直连或经本地代理转发。代理凭据留在本机。隧道关闭时流量停止，不会回退到计算节点的网络。
 
 ## 当前在哪些节点上可用
 
@@ -31,24 +31,23 @@ Hybridbox 沙箱默认不能直连公网。节点可以提供受控代理，但�
 
 `hbx daemon` 注册一个 `egress-only` 节点，`compute_quota = 0`。控制面永远不会把沙箱调度到它上面，并且只有同一项目中的同一所有者才能把沙箱绑定到它。
 
-## `<1s` Fail-Closed 保证
+## 会话期限与连接复核
+
+当控制面声明支持流式会话时，个人创建者的守护进程通过 TLS 连接到 `/v1/egress/session`，经身份验证后从 HTTP/1.1 升级为 WebSocket。自 `v0.3.4` 起，普通 HTTP 请求的 30 秒时限不再中断健康会话。身份验证、注册与心跳读取仍分别设有超时。
 
 | 机制 | 数值 | 作用 |
 | --- | --- | --- |
-| `HeartbeatInterval` | `200ms` | `hbx daemon` 每秒续租五次 |
-| `NodeTimeout` | `650ms` | 650 毫秒内未续租即判定守护进程离线，拒绝新授权与复核 |
-| 授权复核超时 | `400ms` | 复核未及时应答即拒绝，而非放行 |
+| `CreatorKeepalive` | `2s` | 守护进程每次收到 ACK 后等待两秒再发送下一次心跳 |
+| `CreatorSessionTimeout` | `12s` | 未续期则会话到期。检测到断开时立即拒绝新授权 |
+| 旧版 `HeartbeatInterval` | `200ms` | 守护进程定期发送 HTTP 心跳 |
+| 旧版 `NodeTimeout` | `650ms` | 未续租则判定守护进程离线，拒绝新授权与复核 |
+| 授权复核超时 | `400ms` | 复核失败或超时即关闭相应连接 |
 | 租约纪元 | 单调递增 | 守护进程重启或重连会推进纪元，旧授权随之失效 |
 | 连接绑定 | `sandbox_id` + `generation` + 源 peer key | 沙箱停止、撤权或重启都会关闭其隧道 |
 
-前两个数值定义在源码 [internal/egress/daemon.go:68-69](https://github.com/SingularityX-Evolution/hybridbox/blob/main/internal/egress/daemon.go#L68-L69)：
+托管中继、旧版监督进程或不支持流式会话的控制面使用旧版心跳。此处的 `<1s` 断流时间仅适用于旧版租约。已建立的 WebSocket 会话不会降级到旧版心跳。每条活跃连接都会独立复核授权，仅有有效会话无法放行流量。
 
-```go
-HeartbeatInterval = 200 * time.Millisecond
-NodeTimeout       = 650 * time.Millisecond
-```
-
-两者共同限定了断流时间：创建者合上笔记本、断网或撤销访问时，活跃出网连接在 1 秒内关闭，且不会回退到节点自己的互联网连接。
+源码见[流式会话常量 internal/protocol/egress.go:73-74](https://github.com/SingularityX-Evolution/hybridbox/blob/main/internal/protocol/egress.go#L73-L74)和[旧版心跳常量 internal/egress/daemon.go:87-88](https://github.com/SingularityX-Evolution/hybridbox/blob/main/internal/egress/daemon.go#L87-L88)。
 
 ## 凭据只留在你的机器上
 

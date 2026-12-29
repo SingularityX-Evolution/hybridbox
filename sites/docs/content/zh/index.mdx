@@ -23,12 +23,13 @@ description: 面向 AI 编程 Agent 的自托管微虚机沙箱。Hybridbox 的�
 
 ## 当前已上线 vs 后续路线图
 
-| 已上线（开源，`v0.3.2`，2026-12-29 发布） | 路线图（尚未提供） |
+| 已上线（开源，`v0.3.5`，2026-12-30 发布） | 路线图（尚未提供） |
 | --- | --- |
 | GitHub 上的 MIT 开源代码；一个 `hbx` CLI，覆盖 macOS、Linux、Windows | **M3**：开放社区算力池，仅承载 `S0` 公开或已脱敏任务 |
 | Linux 节点：KVM 上的 Firecracker v1.17.0，`amd64` 与 `arm64` | **M4**：GPU 直通 |
 | Apple Silicon Mac 节点：Lima 2.2.1 + Apple Virtualization | **M4**：包含内存的 Type B 快照 |
-| Linux 与 Mac 节点沙箱的创建者侧 Web 出网，`<1s` Fail-Closed 断流（`200ms` 心跳、`650ms` 租约） | |
+| Linux 和 Mac 节点支持创建者侧 Web 出网，可通过经过身份验证的 WebSocket 会话跨广域网连接 | |
+| 已配置 BDS 的 Linux Firecracker 节点支持通过 `hbx create --volume` 挂接远程数据盘 | |
 | Type A 加密 `/workspace` 快照，可跨架构恢复 | |
 | 组织、项目、RBAC、原子配额与 `int64` 用量账本 | |
 | 写时复制磁盘与可选的单向预热池 | |

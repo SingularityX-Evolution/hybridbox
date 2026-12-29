@@ -85,7 +85,7 @@ for (const lang of LANGS) {
   assert.ok(problems(storage, 'README.md').length, 'Driver exception must exclude other pages');
   const what = get('what-is-hybridbox'), e2b = get('compare/e2b'), egress = get('security/creator-egress'), threat = get('security/threat-model');
   if (lang === 'en') assert.ok(what.includes('Hybridbox is an independent MIT-licensed open-source project on GitHub, not an internal or proprietary component.'), 'identity statement');
-  for (const text of ['v0.1.0', 'v0.2.0', 'v0.3.0', 'v0.3.1', `v${VERSION}`, 'M3', 'M4']) if (!what.includes(text)) failures.push(`${lang}/what-is-hybridbox: missing ${text}`);
+  for (const text of ['v0.1.0', 'v0.2.0', 'v0.3.0', 'v0.3.1', 'v0.3.2', 'v0.3.3', 'v0.3.4', `v${VERSION}`, 'M3', 'M4']) if (!what.includes(text)) failures.push(`${lang}/what-is-hybridbox: missing ${text}`);
   for (const rel of ['compare/e2b', 'guides/mac-linux-sandbox-pool']) {
     const body = get(rel);
     for (const text of ['2026-12-27', 'docs/benchmarks/v0.2-hardware/README.md', 'p50', 'p95', ...timingRows]) {
@@ -93,7 +93,12 @@ for (const lang of LANGS) {
     }
   }
   if (!e2b.includes('scripts/benchmarks/m2_benchmark.py')) failures.push(`${lang}/compare/e2b: missing the benchmark script link`);
-  for (const text of ['200ms', '650ms', '<1s', 'internal/egress/daemon.go:68-69', '#L68-L69', 'proxy_public_web: true']) if (!egress.includes(text)) failures.push(`${lang}/security/creator-egress: missing ${text}`);
+  for (const text of [
+    'WebSocket', '/v1/egress/session', 'ACK', '`CreatorKeepalive` | `2s`', '`CreatorSessionTimeout` | `12s`',
+    'internal/protocol/egress.go:73-74', 'internal/protocol/egress.go#L73-L74',
+    '`HeartbeatInterval` | `200ms`', '`NodeTimeout` | `650ms`', '<1s', 'internal/egress/daemon.go:87-88',
+    'internal/egress/daemon.go#L87-L88', 'proxy_public_web: true',
+  ]) if (!egress.includes(text)) failures.push(`${lang}/security/creator-egress: missing ${text}`);
   for (const text of ['S0', 'S1', 'S2', 'M3']) if (!threat.includes(text)) failures.push(`${lang}/security/threat-model: missing ${text}`);
   if (lang === 'en' && !threat.includes('Whoever controls a node can read the memory and files of sandboxes on it')) failures.push('en/security/threat-model: missing the node-owner statement');
   const packageLine = get('guides/cli').split('\n').find(line => line.includes('[packaging/README.md]'));

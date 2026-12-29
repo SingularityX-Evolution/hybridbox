@@ -18,6 +18,9 @@ The endpoint exposes only the public relay name, numeric region and ports with g
 Creator sessions on `/v1/egress/session` require HTTPS at the control server
 (`r.TLS != nil`) and HTTP/1.1 `Upgrade: websocket`. Use TLS passthrough or
 re-encrypt the backend connection and forward the WebSocket upgrade headers.
+The daemon waits 2 seconds after each ACK before sending the next keepalive.
+The session expires after 12 seconds without renewal. Since v0.3.4 the
+ordinary 30-second HTTP request deadline no longer cuts off healthy streams.
 
 ```sh
 hbx daemon --node laptop --name 'My laptop' --derp-map "$DERP_MAP"
@@ -51,7 +54,7 @@ hbx daemon --node laptop --name Laptop --derp-map "$DERP_MAP" \
   --mihomo "$MIHOMO_ABSOLUTE_PATH" --mihomo-sha256 "$TRUSTED_SHA256"
 ```
 
-The private file holds one HTTPS subscription link. Fetch is limited to 443, 15 seconds, three redirects and 2 MiB. Placeholder and prohibited nodes are skipped. Only the first validated TCP node is selected (HTTP, SOCKS5, SS, Trojan, VMess or VLESS with basic settings). Providers, plugins, custom transports and rules are never imported. A new authenticated loopback mixed port and an explicit GLOBAL group restrict the generated configuration to the selected pinned IP. A child exit ends the daemon. Verify the installed version honors the group and authentication before use.
+The private file holds one HTTPS subscription link. The fetch allows only port 443, up to three redirects and at most 2 MiB. Both attempts share a total budget of 30 seconds, with a 10-second TLS handshake timeout and a 15-second response header timeout. Placeholder and prohibited nodes are skipped. Only the first validated TCP node is selected (HTTP, SOCKS5, SS, Trojan, VMess or VLESS with basic settings). Providers, plugins, custom transports and rules are never imported. A new authenticated loopback mixed port and an explicit GLOBAL group restrict the generated configuration to the selected pinned IP. A graceful parent shutdown stops the daemon and its managed proxy cleanly. An unexpected `mihomo` exit fails closed. Verify the installed version honors the group and authentication before use.
 
 ## Dedicated managed relay
 

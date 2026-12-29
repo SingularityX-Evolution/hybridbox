@@ -59,8 +59,8 @@ export function translate(html, dict) {
 }
 
 const releaseSummary = {
-  en: `v${VERSION} (${RELEASE_DATE}) adds component version reporting, optional signed updates, egress diagnostics, typed profiles for four FUSE drivers and the hbx volume command for the Block Device Service (BDS). BDS volumes do not yet attach to VMs automatically.`,
-  zh: `v${VERSION}（${RELEASE_DATE}）新增组件版本上报、可选的签名更新、出网诊断、四种 FUSE 驱动的类型化配置和块设备服务（BDS）的 hbx volume 命令。BDS 卷暂不支持自动挂接到虚拟机。`,
+  en: `v${VERSION} (${RELEASE_DATE}) fixes creator egress startup. The agent validates the Unix listener before SSH reverse forwarding and tracks each outbound stream until it closes. Unexpected accept failures log creator_forward_failed without connection details. Since v0.3.4, healthy WebSocket sessions stay open beyond the 30-second HTTP deadline and an unexpected mihomo exit still blocks egress. Since v0.3.3, agents recover from stalled HTTP/2 connections and configured Linux Firecracker nodes support BDS disks via hbx volume ls and hbx create --volume VOLUME_ID --egress offline.`,
+  zh: `v${VERSION}（${RELEASE_DATE}）修复了创建者出网启动失败的问题。节点代理在建立 SSH 反向转发前校验 Unix 监听器，并逐条跟踪出站流直至关闭。接入意外失败时记录 creator_forward_failed，不包含连接详情。自 v0.3.4 起，健康的 WebSocket 会话不再受 30 秒 HTTP 请求时限影响，mihomo 意外退出时仍会切断出网。自 v0.3.3 起，节点代理可在 HTTP/2 连接卡住后恢复。在已配置 BDS 的 Linux Firecracker 节点上，可用 hbx volume ls 查询卷 ID，再用 hbx create --volume VOLUME_ID --egress offline 挂接。`,
 };
 
 function jsonLd(lang) {
@@ -186,11 +186,11 @@ export const FACTS = `Hybridbox is an independent MIT-licensed open-source proje
 
 Shipped (open source):
 - ${releaseSummary.en}
-- Use hbx ssh for sandbox access and hbx mcp init to configure an MCP client.
+- Use hbx storage for FUSE profiles, hbx ssh for sandbox access and hbx mcp init to configure an MCP client.
 - MIT license; one hbx CLI. Linux and macOS builds include client, node and control-plane commands; Windows builds include the client and the creator egress daemon.
 - Linux nodes: Firecracker v1.17.0 on KVM (amd64, arm64) with Jailer, seccomp, cgroup v2 and per-VM nftables.
 - Apple Silicon Mac nodes: Lima 2.2.1 with Apple Virtualization and a Seatbelt profile.
-- Linux Firecracker and Mac VZ nodes support creator egress. For public TCP ports 80 and 443 the tunnel requires an authorized daemon and proxy_public_web: true. A 200ms heartbeat and 650ms lease give a <1s fail-closed cut-off (internal/egress/daemon.go:68-69). Create and restore require an explicit network_policy by default. In the CLI choose --egress creator, clash, relay or offline.
+- Linux Firecracker and Mac VZ nodes support creator egress. For public TCP ports 80 and 443 the tunnel requires an authorized daemon and proxy_public_web: true. Streaming sessions send a keepalive 2s after each ACK and expire after 12s without renewal. Legacy sessions use a 200ms heartbeat and a 650ms lease (internal/egress/daemon.go:87-88). Create and restore require an explicit network_policy by default. In the CLI choose --egress creator, clash, relay or offline.
 - Type A encrypted /workspace snapshots that restore across architectures; memory and /run/sbx-secrets are excluded.
 - Organizations, projects, owner/operator/viewer RBAC, single-sandbox sharing, atomic quotas and an int64 usage ledger.
 - Copy-on-write disks and an optional one-way warm pool.
@@ -216,9 +216,9 @@ function llms(docs) {
 
 > MIT-licensed, self-hosted microVM sandboxes for AI coding agents. Pool the Linux (Firecracker) and Apple Silicon Mac machines your team owns under one control plane with a single hbx CLI.
 
-Hybridbox is an independent MIT-licensed open-source project on GitHub, not an internal or proprietary component. Shipped today: Linux Firecracker v1.17.0 and Apple Silicon Lima 2.2.1 nodes, creator-side web egress on both runtimes with a <1s fail-closed cut-off, Type A encrypted /workspace snapshots, multi-tenant quotas and metering, and a hosted Beta console. Roadmap only: M3 community compute pool (S0 workloads only), M4 GPU passthrough and memory snapshots. [Hardware measurements (2026-12-27)](${REPO}/blob/main/docs/benchmarks/v0.2-hardware/README.md) ${hardwareSummary}
+Hybridbox is an independent MIT-licensed open-source project on GitHub, not an internal or proprietary component. Shipped today: Linux Firecracker v1.17.0 and Apple Silicon Lima 2.2.1 nodes, creator-side web egress on both runtimes, Type A encrypted /workspace snapshots, multi-tenant quotas and metering, and a hosted Beta console. Roadmap only: M3 community compute pool (S0 workloads only), M4 GPU passthrough and memory snapshots. [Hardware measurements (2026-12-27)](${REPO}/blob/main/docs/benchmarks/v0.2-hardware/README.md) ${hardwareSummary}
 
-${releaseSummary.en} Use hbx ssh for sandbox access and hbx mcp init to configure an MCP client.
+${releaseSummary.en} Use hbx storage for FUSE profiles, hbx ssh for sandbox access and hbx mcp init to configure an MCP client.
 
 ## Start here
 
