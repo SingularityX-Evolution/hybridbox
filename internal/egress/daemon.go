@@ -63,6 +63,7 @@ func (s *NodeStatus) RegistrationReceipt(epoch string, notify func()) {
 }
 
 type Directory struct {
+	CreatorSession bool         `json:"creator_session,omitempty"`
 	GrantPublicKey string       `json:"grant_public_key"`
 	Nodes          []NodeStatus `json:"nodes"`
 }
@@ -110,7 +111,10 @@ type Daemon struct {
 	// Accepted runs only after the authenticated heartbeat response passed
 	// all existing validation. The observer must not block heartbeats.
 	Accepted func(instance string)
-	drain    drainGate
+	// LegacySupervisor requires POST receipts at the old watchdog cadence.
+	LegacySupervisor bool
+	SessionAccepted  func(instance string)
+	drain            drainGate
 }
 
 type DrainStats struct {
@@ -432,44 +436,107 @@ func (d *Daemon) Run(parent context.Context) error {
 		return errUnavailable
 	}
 	d.setOffline()
-	ctx := diag.Begin(parent)
-	var directory Directory
-	start := time.Now()
-	err := d.Control.Do(ctx, "GET", "/v1/egress/nodes", nil, &directory, "")
-	diag.Record(ctx, "boot", start, err, 0)
-	if parent.Err() != nil {
-		return nil
-	}
-	pub, decodeErr := base64.StdEncoding.DecodeString(directory.GrantPublicKey)
-	if err != nil || decodeErr != nil || len(pub) != ed25519.PublicKeySize {
-		if err == nil {
-			err = errUnavailable
-		}
-		reason, _ := failureClass(err)
-		diag.Mark(ctx, reason)
-		return errUnavailable
-	}
 	var previous session
+	var key string
+	attempts := 0
 	for generation := uint64(1); parent.Err() == nil; generation++ {
-		ctx = diag.Generation(parent, generation)
-		err = d.runOnce(ctx, pub, &previous)
+		ctx := diag.Generation(parent, generation)
+		if attempts > 0 && !retrySession(ctx, attempts-1) {
+			return nil
+		}
+		// A supervised candidate starts drained and still needs its initial receipt.
+		if attempts > 0 && d.DrainStats().Draining {
+			return errUnavailable
+		}
+		boot, stop := context.WithTimeout(ctx, protocol.CreatorRegisterTimeout)
+		var directory Directory
+		start := time.Now()
+		err := d.Control.Do(boot, "GET", "/v1/egress/nodes", nil, &directory, "")
+		if err == nil {
+			err = boot.Err()
+		}
+		diag.Record(boot, "boot", start, err, 0)
+		stop()
+		if parent.Err() != nil {
+			return nil
+		}
+		if err != nil {
+			if d.Managed || !transientSession(err) {
+				return errUnavailable
+			}
+			attempts++
+			continue
+		}
+		pub, err := base64.StdEncoding.DecodeString(directory.GrantPublicKey)
+		if err != nil || len(pub) != ed25519.PublicKeySize || key != "" && key != directory.GrantPublicKey {
+			return errUnavailable
+		}
+		key = directory.GrantPublicKey
+		if d.Managed || d.LegacySupervisor || !directory.CreatorSession {
+			// Do not downgrade an established streaming generation.
+			if previous.peer != "" {
+				return errUnavailable
+			}
+			for {
+				err = d.runOnce(ctx, pub, &previous, nil)
+				if parent.Err() != nil {
+					return nil
+				}
+				if err != errRecover {
+					return err
+				}
+				if !d.waitDisconnected(ctx, key) {
+					if parent.Err() != nil {
+						return nil
+					}
+					return errUnavailable
+				}
+				generation++
+				ctx = diag.Generation(parent, generation)
+			}
+		}
+		stream, ok := d.Control.(creatorControl)
+		if !ok {
+			return errUnavailable
+		}
+		state := ""
+		for _, node := range directory.Nodes {
+			if node.NodeID != d.NodeID {
+				continue
+			}
+			if state != "" || node.Role != protocol.NodeRoleEgressOnly || node.ComputeQuota != 0 || node.Status.Mode != d.mode() || node.Status.Reason != "" ||
+				node.Status.State != "connected" && node.Status.State != "disconnected" || previous.peer != "" && node.Status.ProxyKind != d.Upstream.Kind() {
+				return errUnavailable
+			}
+			state = node.Status.State
+		}
+		if state == "" && previous.peer != "" {
+			return errUnavailable
+		}
+		if state == "connected" {
+			if previous.peer == "" && attempts == 0 {
+				return errUnavailable
+			}
+			attempts++
+			continue
+		}
+		epoch := previous.epoch
+		err = d.runOnce(ctx, pub, &previous, stream)
 		if parent.Err() != nil {
 			return nil
 		}
 		if err != errRecover {
 			return err
 		}
-		if !d.waitDisconnected(ctx, directory.GrantPublicKey) {
-			if parent.Err() != nil {
-				return nil
-			}
-			return errUnavailable
+		if previous.epoch != epoch {
+			attempts = 0
 		}
+		attempts++
 	}
 	return nil
 }
 
-func (d *Daemon) runOnce(parent context.Context, pub ed25519.PublicKey, previous *session) error {
+func (d *Daemon) runOnce(parent context.Context, pub ed25519.PublicKey, previous *session, stream creatorControl) error {
 	gen := d.newGeneration(parent)
 	defer gen.stop()
 	ctx := gen.ctx
@@ -478,6 +545,9 @@ func (d *Daemon) runOnce(parent context.Context, pub ed25519.PublicKey, previous
 		GrantPublicKey: pub, Lookup: d.lookup, Authorize: d.authorize, AuthorizeEgress: d.admit, Egress: d.handle,
 	})
 	if err != nil {
+		if stream != nil && (transientSession(err) || errors.Is(err, transport.ErrRelayUnavailable)) {
+			return errRecover
+		}
 		return errors.New("creator transport unavailable")
 	}
 	// Cover construction failures before Run has started as well.
@@ -517,6 +587,13 @@ func (d *Daemon) runOnce(parent context.Context, pub ed25519.PublicKey, previous
 
 	failed = make(chan struct{})
 	go func() { defer close(failed); _ = srv.Run(ctx) }()
+	if stream != nil {
+		err := d.serveSession(gen, stream, req, previous, failed)
+		if err == errRecover || transientSession(err) || errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
+			return errRecover
+		}
+		return errUnavailable
+	}
 	tick := time.NewTicker(HeartbeatInterval)
 	defer tick.Stop()
 	first := true

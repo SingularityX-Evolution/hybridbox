@@ -122,8 +122,6 @@ func validRegion(r *tailcfg.DERPRegion) bool {
 }
 
 func newNodeTransport(ctx context.Context, k *tailcat.PrivateKey, region *tailcfg.DERPRegion, mapURL string) (*nodeTransport, net.Listener, *tailcfg.DERPRegion, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
 	selected := tailcat.ConnInfo{RegionID: -1}
 	if region != nil {
 		selected.Region = []*tailcfg.DERPRegion{region}
@@ -136,6 +134,9 @@ func newNodeTransport(ctx context.Context, k *tailcat.PrivateKey, region *tailcf
 		route.close()
 		return nil, nil, nil, errors.New("invalid relay region or nodes")
 	}
+	// Map retrieval and region selection have separate startup budgets.
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	region = selected.Region[0].Clone()
 	pub := k.Private.Public()
 	dk := nodeDisco(k.Private)

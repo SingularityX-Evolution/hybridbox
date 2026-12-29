@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/diag"
@@ -106,6 +108,23 @@ func (p *relayProxy) register(n *tailcfg.DERPNode, proxy *url.URL) error {
 	return nil
 }
 
+// ErrRelayUnavailable intentionally excludes the map URL and proxy details.
+var ErrRelayUnavailable = errors.New("relay temporarily unavailable")
+
+func transientMap(err error) bool {
+	var n net.Error
+	if errors.As(err, &n) && n.Timeout() || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	// Tailcat exposes HTTP failures only as a formatted status.
+	for _, code := range []int{502, 503, 504} {
+		if strings.HasSuffix(err.Error(), fmt.Sprintf(": %d %s", code, http.StatusText(code))) {
+			return true
+		}
+	}
+	return false
+}
+
 func prepareRelay(ctx context.Context, ci *tailcat.ConnInfo, mapURL string, server bool) (*relayProxy, error) {
 	resolve := hosthttp.ProxyFunc()
 	if len(ci.Region) == 0 && ci.RegionID != 0 {
@@ -125,16 +144,25 @@ func prepareRelay(ctx context.Context, ci *tailcat.ConnInfo, mapURL string, serv
 		if server {
 			opts = append(opts, tailcat.ExpandForServer)
 		}
-		fetchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		start := time.Now()
-		dm, err := tailcat.FetchDERPMap(fetchCtx, opts...)
-		diag.Record(ctx, "map_fetch", start, err, 0)
-		cancel()
-		if err != nil {
+		var dm *tailcfg.DERPMap
+		for attempt := 0; attempt < 2; attempt++ {
+			fetchCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			start := time.Now()
+			dm, err = tailcat.FetchDERPMap(fetchCtx, opts...)
+			diag.Record(ctx, "map_fetch", start, err, 0)
+			cancel()
+			if err == nil {
+				break
+			}
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			return nil, errors.New("fetch DERP map failed; check HTTPS proxy and relay TLS")
+			if !transientMap(err) {
+				return nil, errors.New("fetch DERP map failed; check HTTPS proxy and relay TLS")
+			}
+			if attempt == 1 {
+				return nil, ErrRelayUnavailable
+			}
 		}
 		if dm == nil || len(dm.Regions) == 0 {
 			return nil, errors.New("empty relay map")
@@ -258,6 +286,9 @@ func (p *relayProxy) logf(format string, args ...any) {
 				return
 			}
 			err = fmt.Errorf("DERP proxy CONNECT rejected (HTTP %d)", n)
+			if n == 502 || n == 503 || n == 504 {
+				err = fmt.Errorf("%w: %w", ErrRelayUnavailable, err)
+			}
 		} else {
 			return
 		}
@@ -265,7 +296,7 @@ func (p *relayProxy) logf(format string, args ...any) {
 		if len(args) == 0 || !strings.Contains(fmt.Sprint(args[len(args)-1]), "connect to region") {
 			return
 		}
-		err = errors.New("DERP proxy connection failed; check proxy reachability and TLS")
+		err = fmt.Errorf("%w: DERP proxy connection failed; check proxy reachability and TLS", ErrRelayUnavailable)
 	case strings.Contains(format, "magicsock: derp-%d connected"):
 	default:
 		return
@@ -304,7 +335,7 @@ func (p *relayAttempt) wait(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-timer.C:
-		return errors.New("DERP proxy CONNECT timed out")
+		return fmt.Errorf("%w: DERP proxy CONNECT timed out", ErrRelayUnavailable)
 	}
 }
 

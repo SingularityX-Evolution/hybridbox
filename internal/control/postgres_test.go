@@ -144,6 +144,8 @@ func TestPostgresLifecycle(t *testing.T) {
 		{"StorageMiBSeconds", TestSnapshotPeriodicStorageMeteringBeforeDelete},
 		{"CreatorScope", TestEgressCreatorPolicyScope},
 		{"CreatorGrant", TestEgressEncryptedRevocationAndDaemonKill},
+		{"EgressSession", TestCreatorSessionKill},
+		{"EgressWAN", TestCreatorWANSession},
 		{"CreatorRevoke", TestEgressOperatorNodeRevokePublishesOnlyLiveProjectGrants},
 		{"WarmPool", TestWarmPoolRouteIsolationAndPersistence},
 		{"SnapshotCRUD", TestSnapshotPermissionsActiveRestore409AndGC},
