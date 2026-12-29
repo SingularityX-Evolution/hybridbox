@@ -43,6 +43,7 @@ func (k testKernel) lock(n int) (kernelSlot, error) {
 	s.ops = append(s.ops, "lock")
 	return s, nil
 }
+func (s *testSlot) Rdev() uint64      { return 43<<8 | 3 }
 func (s *testSlot) pid() (int, error) { return int(s.owner.Load()), nil }
 func (s *testSlot) bind(c net.Conn) error {
 	s.ops = append(s.ops, "bind")
@@ -109,7 +110,7 @@ func TestKernelLifecycle(t *testing.T) {
 				}
 			} else {
 				must(t, err)
-				if a.Path() != "/dev/nbd3" {
+				if a.Path() != "/dev/nbd3" || a.Rdev() != k[3].Rdev() {
 					t.Fatal(a.Path())
 				}
 				if stage == "cancel" || stage == "revoke" {
@@ -140,4 +141,18 @@ func TestKernelLifecycle(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestKernelValidateSlotsBeforeLock(t *testing.T) {
+	o := options(t, NewMemoryBackend(), 1)
+	o.Fence = NewLeaseFence(1, time.Hour)
+	v := mount(t, o)
+	for _, n := range []int{-1, 65536} {
+		k := testKernel{1: {}}
+		a, err := attachKernel(t.Context(), v, KernelConfig{Slots: []int{1, n}}, k, time.Second)
+		if a != nil || !errors.Is(err, ErrRange) || len(k[1].ops) != 0 {
+			t.Fatal("opened a device with invalid slot policy", n, err)
+		}
+	}
+	must(t, (KernelConfig{Slots: []int{0, 65535}}).Validate())
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"syscall"
@@ -24,6 +25,7 @@ func (r *driveRecorder) record(step string) error {
 	}
 	return nil
 }
+func (r *driveRecorder) Rdev() uint64          { return 43<<8 | 1 }
 func (r *driveRecorder) Path() string          { return "/dev/nbd1" }
 func (r *driveRecorder) Done() <-chan struct{} { return nil }
 func (r *driveRecorder) Disconnect() error     { return r.record("disconnect") }
@@ -79,6 +81,16 @@ func TestSBDWriteback(t *testing.T) {
 	if !reflect.DeepEqual(original, h.bootCalls(r)) || c.path != "/drives/sbd-data" || c.body["cache_type"] != "Writeback" || c.body["is_root_device"] != false || c.body["is_read_only"] != false || c.body["path_on_host"] != "/sbd-data" || c.body["rate_limiter"] == nil {
 		t.Fatal(c)
 	}
+	policy := h.Config.SBDVolumes["sandbox"]
+	for _, n := range []int{-1, 65536} {
+		policy.Slots = []int{1, n}
+		h.Config.SBDVolumes["sandbox"] = policy
+		if _, _, err := h.drivePolicy(r); err == nil {
+			t.Fatal("accepted invalid slot", n)
+		}
+	}
+	policy.Slots = []int{1}
+	h.Config.SBDVolumes["sandbox"] = policy
 	r.Sandbox.Owner = "other"
 	if _, _, err := h.drivePolicy(r); err == nil {
 		t.Fatal("cross-owner binding")
@@ -111,5 +123,85 @@ func TestSBDWorkerMarker(t *testing.T) {
 	}
 	if err = j.waitDrive(t.Context(), j.r, false); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSBDLockedDevice(t *testing.T) {
+	locked := (&driveRecorder{}).Rdev()
+	if !matchesNBD(43, locked, locked) || matchesNBD(43, locked, locked+1) || matchesNBD(8, 8<<8, 8<<8) {
+		t.Fatal("device must match the locked NBD major and minor")
+	}
+}
+
+func TestSBDWorkerOwnership(t *testing.T) {
+	j := newJailFixture(t, "41")
+	j.r.Sandbox.Owner, j.r.Sandbox.WorkDiskID = "owner", "work"
+	j.Config.SBDVolumes = map[string]SBDDrive{j.r.Sandbox.ID: {
+		Size: 4096, Slots: []int{1}, Owner: "owner", Project: j.r.Sandbox.Project, WorkDiskID: "work",
+	}}
+	path := j.dataState(j.r)
+	marker := path + ".result"
+	lock, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	open := func(name string) *os.File {
+		t.Helper()
+		f, err := os.Open(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		return f
+	}
+	proc := open(filepath.Join(j.kernel.proc, "41"))
+	if err = writeDriveMarker(marker, "ready 41"); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want string) {
+		t.Helper()
+		b, err := os.ReadFile(marker)
+		if err != nil || string(b) != want {
+			t.Fatal(string(b), err)
+		}
+	}
+	reject := func(r fcRecord, fd, vmm *os.File) {
+		t.Helper()
+		err := j.withDriveOwner(r, fd, vmm, func(SBDDrive, string) error {
+			t.Fatal("unverified worker started")
+			return nil
+		})
+		if err == nil {
+			t.Fatal("unverified worker accepted")
+		}
+		check("ready 41")
+	}
+	reject(j.r, lock, proc) // correct inode without a lock
+	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	reject(j.r, open(marker), proc)
+	reject(j.r, open(path), proc) // same inode, different open file description
+	reject(j.r, lock, open(filepath.Join(j.kernel.proc, "77")))
+	other := j.r
+	other.Sandbox.Owner = "other"
+	reject(other, lock, proc)
+	for _, tc := range []struct {
+		failure error
+		want    string
+	}{
+		{nil, "stopped"}, {sbd.ErrBusy, "failed"},
+	} {
+		err = j.withDriveOwner(j.r, lock, proc, func(_ SBDDrive, name string) error {
+			if name != marker {
+				t.Fatal("wrong marker")
+			}
+			return tc.failure
+		})
+		if !errors.Is(err, tc.failure) {
+			t.Fatal(err)
+		}
+		check(tc.want)
 	}
 }

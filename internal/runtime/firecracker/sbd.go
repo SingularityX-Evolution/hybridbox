@@ -33,7 +33,7 @@ func (h *Helper) drivePolicy(r fcRecord) (SBDDrive, bool, error) {
 	if !enabled {
 		return d, false, nil
 	}
-	if r.Blank || r.Origin != "" || d.Owner == "" || d.Owner != r.Sandbox.Owner || d.Project != r.Sandbox.Project || d.WorkDiskID == "" || d.WorkDiskID != r.Sandbox.WorkDiskID || d.Size == 0 || d.Size%sbd.PageSize != 0 || len(d.Slots) == 0 {
+	if r.Blank || r.Origin != "" || d.Owner == "" || d.Owner != r.Sandbox.Owner || d.Project != r.Sandbox.Project || d.WorkDiskID == "" || d.WorkDiskID != r.Sandbox.WorkDiskID || d.Size == 0 || d.Size%sbd.PageSize != 0 || (sbd.KernelConfig{Slots: d.Slots}).Validate() != nil {
 		return d, true, errors.New("invalid SBD host policy or sandbox binding")
 	}
 	return d, true, nil
@@ -49,9 +49,15 @@ func (h *Helper) dataCall() bootCall {
 
 type dataDevice interface {
 	Path() string
+	Rdev() uint64
 	Done() <-chan struct{}
 	Disconnect() error
 }
+
+func matchesNBD(major uint32, locked, observed uint64) bool {
+	return major == 43 && locked == observed
+}
+
 type dataVolume interface {
 	Seal(context.Context) (sbd.Digest, error)
 	Close() error
@@ -86,6 +92,59 @@ type driveInput struct {
 }
 
 func (h *Helper) dataState(r fcRecord) string { return filepath.Join(h.dir(r.Sandbox.ID), "sbd.state") }
+
+func writeDriveMarker(marker, state string) error {
+	if err := runtimeutil.AtomicWrite(marker, []byte(state), 0600); err != nil {
+		return err
+	}
+	return runtimeutil.SyncDir(filepath.Dir(marker))
+}
+
+// Only the verified worker may replace a live session's result marker.
+func (h *Helper) withDriveOwner(r fcRecord, lock, proc *os.File, serve func(SBDDrive, string) error) (err error) {
+	path := h.dataState(r)
+	lockInfo, err := lock.Stat()
+	if err != nil {
+		return err
+	}
+	stateInfo, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !stateInfo.Mode().IsRegular() || !os.SameFile(lockInfo, stateInfo) {
+		return errors.New("SBD session lock mismatch")
+	}
+	// An independent descriptor must be excluded already. Reassert the
+	// exclusive lock on the inherited open file description to prove ownership.
+	probe, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	err = syscall.Flock(int(probe.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
+	probe.Close()
+	if !errors.Is(err, syscall.EWOULDBLOCK) {
+		return errors.New("missing SBD session lock")
+	}
+	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return err
+	}
+	policy, enabled, err := h.drivePolicy(r)
+	if err != nil || !enabled {
+		return sbd.ErrRange
+	}
+	if err = verifyJailProcess(h.procPath(proc), h.root(r), r.Name); err != nil {
+		return err
+	}
+	marker := path + ".result"
+	defer func() {
+		result := "stopped"
+		if err != nil {
+			result = "failed"
+		}
+		err = errors.Join(err, writeDriveMarker(marker, result))
+	}()
+	return serve(policy, marker)
+}
 
 // A descriptor lock spans setup, serving and cleanup. The final state is
 // durable before the lock is dropped. A crashed owner leaves evidence.
@@ -151,7 +210,7 @@ func (h *Helper) startDrive(ctx context.Context, r fcRecord) error {
 	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return err
 	}
-	if err = runtimeutil.AtomicWrite(path+".result", []byte("starting"), 0600); err != nil {
+	if err = writeDriveMarker(path+".result", "starting"); err != nil {
 		return err
 	}
 	input, err := json.Marshal(driveInput{h.Config, r.Sandbox.ID, pid})
@@ -164,7 +223,7 @@ func (h *Helper) startDrive(ctx context.Context, r fcRecord) error {
 	cmd.Stdin = bytes.NewReader(input)
 	cmd.ExtraFiles = []*os.File{lock, proc}
 	if err = cmd.Start(); err != nil {
-		return errors.Join(err, runtimeutil.AtomicWrite(path+".result", []byte("stopped"), 0600))
+		return errors.Join(err, writeDriveMarker(path+".result", "stopped"))
 	}
 	go func() { _ = cmd.Wait() }()
 	// Drop the parent's copy before using the lock as a liveness check.

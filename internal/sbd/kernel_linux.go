@@ -32,8 +32,13 @@ type linuxSlot struct {
 	*os.File // independent slot lock
 	device   *os.File
 	sys      string
+	rdev     uint64
 }
 
+func (s *linuxSlot) Rdev() uint64 { return s.rdev }
+
+// AttachKernel requires the host initial PID namespace so that the thread
+// ID running NBD_DO_IT matches the owner reported in /sys/block/nbdX/pid.
 func AttachKernel(ctx context.Context, v *Volume, cfg KernelConfig) (*Attachment, error) {
 	return attachKernel(ctx, v, cfg, linuxKernel{}, 5*time.Second)
 }
@@ -87,7 +92,11 @@ func (s *linuxSlot) verify() error {
 	if err = flockRetry(func() error { return syscall.Flock(int(s.device.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) }); errors.Is(err, syscall.EWOULDBLOCK) {
 		return ErrBusy
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	s.rdev = dev
+	return nil
 }
 
 func (s *linuxSlot) pid() (int, error) {

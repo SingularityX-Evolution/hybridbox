@@ -54,6 +54,29 @@ func NewS3Backend(cfg S3Config) (*S3Backend, error) {
 			return nil, ErrRange
 		}
 	}
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	// Never sign an authority that HTTP will rewrite (an empty port,
+	// a scoped IPv6 address or a non-ASCII name needing IDNA conversion).
+	if strings.HasSuffix(u.Host, ":") || strings.Trim(host, "abcdefghijklmnopqrstuvwxyz0123456789-._:") != "" {
+		return nil, ErrRange
+	}
+	ip := net.ParseIP(host)
+	if strings.Contains(host, ":") && (ip == nil || !strings.HasPrefix(u.Host, "[")) {
+		return nil, ErrRange
+	}
+	if port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 || port[0] == '0' {
+			return nil, ErrRange
+		}
+		if port == "443" {
+			port = ""
+		}
+	}
+	if !cfg.PathStyle && (ip != nil || strings.Contains(cfg.Bucket, ".")) {
+		return nil, ErrRange
+	}
 	if cfg.Provider == nil && (cfg.Credentials.AccessKey == "" || cfg.Credentials.SecretKey == "") {
 		return nil, ErrRange
 	}
@@ -69,7 +92,13 @@ func NewS3Backend(cfg S3Config) (*S3Backend, error) {
 	if cfg.PathStyle {
 		u.Path = "/" + cfg.Bucket
 	} else {
-		u.Host = cfg.Bucket + "." + u.Host
+		host = cfg.Bucket + "." + host
+	}
+	u.Host = host
+	if port != "" {
+		u.Host = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		u.Host = "[" + host + "]"
 	}
 	prefix := strings.Trim(cfg.Prefix, "/")
 	if prefix != "" {
@@ -143,15 +172,16 @@ func retryDelay(header string, attempt int, cap time.Duration) time.Duration {
 }
 
 type s3Reply struct {
-	size   int64
-	header http.Header
-	body   []byte
+	dispatched bool // even an error after RoundTrip begins can have side effects
+	size       int64
+	header     http.Header
+	body       []byte
 }
 
 // RoundTrip never follows redirects. Never return the request, response
 // message, provider error, body diagnostics or a wrapped transport error.
 func (b *S3Backend) request(ctx context.Context, method, key string, query url.Values, headers http.Header, data []byte, limit int64) (s3Reply, error) {
-	var zero s3Reply
+	var result s3Reply
 	u := b.base
 	if key != "" {
 		u.Path += "/" + b.prefix + key
@@ -167,7 +197,7 @@ func (b *S3Backend) request(ctx context.Context, method, key string, query url.V
 	defer cancel()
 	for attempt := 0; ; attempt++ {
 		if err := checkGuard(ctx); err != nil {
-			return zero, err
+			return result, err
 		}
 		cred := b.cfg.Credentials
 		var err error
@@ -175,32 +205,38 @@ func (b *S3Backend) request(ctx context.Context, method, key string, query url.V
 			cred, err = b.cfg.Provider(ctx)
 		}
 		if err != nil || cred.AccessKey == "" || cred.SecretKey == "" {
-			return zero, errS3
+			return result, errS3
 		}
 		req, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(data))
 		if err != nil {
-			return zero, errS3
+			return result, errS3
 		}
 		if headers != nil {
 			req.Header = headers.Clone()
 		}
 		signS3(req, cred, b.cfg.Region, time.Now(), hash)
 		if err = checkGuard(ctx); err != nil {
-			return zero, err
+			return result, err
 		}
+		result.dispatched = true
 		resp, err := b.transport.RoundTrip(req)
 		if err != nil {
 			if ctx.Err() != nil {
-				return zero, ctx.Err()
+				return result, ctx.Err()
 			}
-			return zero, errS3
+			return result, errS3
 		}
 		code := resp.StatusCode
-		if (code == 429 || code >= 500 && code <= 599) && attempt < 3 && method != "DELETE" {
+		transient := code == 429 || code >= 500 && code <= 599
+		if transient || code == 404 || code == 409 || code == 412 {
+			// Keep small error responses reusable without trusting body size.
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		}
+		if transient && attempt < 3 && method != "DELETE" {
 			resp.Body.Close()
 			select {
 			case <-ctx.Done():
-				return zero, ctx.Err()
+				return result, ctx.Err()
 			case <-time.After(retryDelay(resp.Header.Get("Retry-After"), attempt, b.cfg.RetryCap)):
 				continue
 			}
@@ -208,24 +244,25 @@ func (b *S3Backend) request(ctx context.Context, method, key string, query url.V
 		defer resp.Body.Close()
 		switch code {
 		case 404:
-			return zero, os.ErrNotExist
+			return result, os.ErrNotExist
 		case 409, 412:
-			return zero, ErrConflict
+			return result, ErrConflict
 		case 200, 204, 206:
 		default:
-			return zero, errS3
+			return result, errS3
 		}
-		out := s3Reply{size: resp.ContentLength, header: resp.Header}
+		out := result
+		out.size, out.header = resp.ContentLength, resp.Header
 		if method == "GET" {
 			if (headers.Get("Range") != "" && code != 206) || (headers.Get("Range") == "" && code != 200) || resp.ContentLength > limit || resp.Header.Get("Content-Encoding") != "" {
-				return zero, ErrCorrupt
+				return result, ErrCorrupt
 			}
 			out.body, err = io.ReadAll(io.LimitReader(resp.Body, limit+1))
 			if err != nil || int64(len(out.body)) > limit || (out.size >= 0 && int64(len(out.body)) != out.size) {
-				return zero, ErrCorrupt
+				return result, ErrCorrupt
 			}
 		} else if code != 200 && !(method == "DELETE" && code == 204) {
-			return zero, errS3
+			return result, errS3
 		}
 		return out, nil
 	}
@@ -293,6 +330,15 @@ func validETag(etag string) bool {
 }
 
 func (b *S3Backend) head(ctx context.Context) (s3Head, string, error) {
+	h, tag, err := b.readHead(ctx)
+	if err == nil && h.Sweeping != 0 {
+		return h, "", errors.Join(ErrConflict, ErrSweepPending)
+	}
+	return h, tag, err
+}
+
+// Only reconciliation may act on a locked head.
+func (b *S3Backend) readHead(ctx context.Context) (s3Head, string, error) {
 	var h s3Head
 	r, err := b.request(ctx, "GET", "head", nil, nil, nil, 256)
 	if err != nil {
@@ -303,8 +349,8 @@ func (b *S3Backend) head(ctx context.Context) (s3Head, string, error) {
 		decodeRecord(r.body, &h) != nil || h.WriterEpoch == 0 || h.Size == 0 || h.Size%PageSize != 0 || h.Serial == 0 {
 		return h, "", ErrCorrupt
 	}
-	if h.Sweeping != 0 {
-		return h, "", ErrConflict
+	if h.Sweeping > 1 {
+		return h, "", ErrCorrupt
 	}
 	return h, etag, nil
 }

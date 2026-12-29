@@ -1,6 +1,7 @@
 package sbd
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/hmac"
@@ -16,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -357,6 +359,9 @@ func TestS3ExternalManifest(t *testing.T) {
 	if seal(t, v) != store.m.Root {
 		t.Fatal("head was not delegated")
 	}
+	if err := b.ReconcileSweep(t.Context()); !errors.Is(err, ErrConflict) {
+		t.Fatal("native recovery on delegated store")
+	}
 	if _, err := PlanGC(t.Context(), b, GCPolicy{Grace: time.Hour}); !errors.Is(err, ErrConflict) {
 		t.Fatal("unsafe native collector")
 	}
@@ -391,15 +396,246 @@ func TestS3GCUncertainDelete(t *testing.T) {
 		return resp, e
 	})
 	defer func() { b.transport = wire }()
-	if _, err = plan.Sweep(ctx, 1); !errors.Is(err, errSweepPending) || attempts.Load() != 1 {
+	if _, err = plan.Sweep(ctx, 1); !errors.Is(err, ErrSweepPending) || attempts.Load() != 1 {
 		t.Fatal("uncertain delete", err)
 	}
 	if _, err = b.Current(ctx, v.opts.VolumeID); !errors.Is(err, ErrConflict) {
 		t.Fatal("unlocked after ambiguous DELETE")
 	}
+	h, _, err := b.readHead(ctx)
+	must(t, err)
+	if h.Sweeping != 1 {
+		t.Fatal("lost sweep lock")
+	}
+	must(t, b.ReconcileSweep(ctx))
+	if _, err := b.Current(ctx, v.opts.VolumeID); err != nil {
+		t.Fatal(err)
+	}
 	svc.mu.Lock()
 	defer svc.mu.Unlock()
 	if svc.deletes != 1 {
 		t.Fatal("repeated delete")
+	}
+}
+
+func TestS3EndpointAuthority(t *testing.T) {
+	for _, tc := range []struct {
+		host, bucket string
+		path         bool
+		want         string
+	}{
+		{"OBJECTS.Example:443", "test", false, "test.objects.example"},
+		{"OBJECTS.Example:9000", "test", false, "test.objects.example:9000"},
+		{"objects.example:1", "test", true, "objects.example:1"},
+		{"objects.example:65535", "test", true, "objects.example:65535"},
+		{"objects.example:443", "my.bucket", true, "objects.example"},
+		{"objects.example", "my.bucket", false, ""},
+		{"192.0.2.10", "test", false, ""},
+		{"192.0.2.10:9000", "test", true, "192.0.2.10:9000"},
+		{"[2001:db8::1]:9000", "test", false, ""},
+		{"[2001:DB8::1]:443", "test", true, "[2001:db8::1]"},
+		{"[2001:DB8::1]:9000", "test", true, "[2001:db8::1]:9000"},
+		{"objects.example:", "test", false, ""},
+		{"[2001:db8::1]:", "test", true, ""},
+		{"objects.example:0", "test", false, ""},
+		{"objects.example:0443", "test", false, ""},
+		{"objects.example:65536", "test", true, ""},
+		{"objects.example:xyz", "test", true, ""},
+	} {
+		t.Run(tc.host+"-"+tc.bucket, func(t *testing.T) {
+			b, err := NewS3Backend(S3Config{Endpoint: "https://" + tc.host, Region: "auto", Bucket: tc.bucket, PathStyle: tc.path, Credentials: S3Credentials{"access-id", "private-key", "session-token"}})
+			if tc.want == "" {
+				if !errors.Is(err, ErrRange) {
+					t.Fatal("invalid authority accepted", err)
+				}
+				return
+			}
+			must(t, err)
+			b.transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+				var wire bytes.Buffer
+				must(t, r.Write(&wire))
+				observed, e := http.ReadRequest(bufio.NewReader(&wire))
+				must(t, e)
+				defer observed.Body.Close()
+				if observed.Host != tc.want || !signed(observed, nil) {
+					t.Fatal("incorrect wire authority or signature", observed.Host)
+				}
+				if tc.path && !strings.HasPrefix(observed.URL.Path, "/"+tc.bucket+"/") {
+					t.Fatal("missing bucket")
+				}
+				return &http.Response{StatusCode: 200, ContentLength: 1, Body: http.NoBody}, nil
+			})
+			_, err = b.Head(t.Context(), Digest{})
+			must(t, err)
+		})
+	}
+}
+
+type drainProbe struct {
+	*bytes.Reader
+	closed bool
+}
+
+func (p *drainProbe) Close() error { p.closed = true; return nil }
+
+func TestS3ErrorDrain(t *testing.T) {
+	for _, code := range []int{404, 409, 412, 429, 503} {
+		for _, size := range []int{17, 8192} {
+			b, err := NewS3Backend(S3Config{Endpoint: "https://objects.example", Region: "auto", Bucket: "test", RetryCap: time.Nanosecond, Credentials: S3Credentials{"test", "secret", ""}})
+			must(t, err)
+			var probes []*drainProbe
+			b.transport = roundTrip(func(*http.Request) (*http.Response, error) {
+				p := &drainProbe{Reader: bytes.NewReader(make([]byte, size))}
+				probes = append(probes, p)
+				return &http.Response{StatusCode: code, Body: p}, nil
+			})
+			if _, err = b.Head(t.Context(), Digest{}); err == nil {
+				t.Fatal("unexpected success")
+			}
+			want := 1
+			if code == 429 || code == 503 {
+				want = 4
+			}
+			if len(probes) != want {
+				t.Fatal(code, len(probes))
+			}
+			for _, p := range probes {
+				if !p.closed || size-p.Len() != min(size, 4096) {
+					t.Fatal("unbounded or missing drain", code, size, p.Len())
+				}
+			}
+		}
+	}
+}
+
+// Drive the real sweep through a local HTTP handler in a virtual-time
+// bubble. Expire after lock acquisition, during signing, or between deletes.
+func TestS3SweepCancellation(t *testing.T) {
+	for _, stage := range []string{"locked", "provider", "between"} {
+		t.Run(stage, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				b, err := NewS3Backend(S3Config{Endpoint: "https://objects.example", Region: "auto", Bucket: "test", Prefix: "a b/+", PathStyle: true, Credentials: S3Credentials{"access-id", "private-key", "session-token"}})
+				must(t, err)
+				svc := &bucket{objects: make(map[string][]byte)}
+				locked := false
+				b.transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+					rec := httptest.NewRecorder()
+					svc.ServeHTTP(rec, r)
+					if r.Method == "PUT" && r.Header.Get("If-Match") != "" {
+						locked = !locked
+						if locked && stage == "locked" {
+							<-ctx.Done()
+						}
+						if !locked {
+							if _, ok := r.Context().Deadline(); !ok || r.Context().Err() != nil {
+								t.Fatal("release context not independently bounded")
+							}
+						}
+					}
+					if r.Method == "DELETE" && stage == "between" {
+						cancel()
+					}
+					return rec.Result(), nil
+				})
+				b.cfg.Provider = func(context.Context) (S3Credentials, error) {
+					if locked && stage == "provider" && ctx.Err() == nil {
+						cancel()
+					}
+					return b.cfg.Credentials, nil
+				}
+				_, err = b.Claim(ctx, "disk", PageSize, 1, true)
+				must(t, err)
+				for _, data := range []string{"one", "two"} {
+					_, err = putMissing(ctx, b, []byte(data))
+					must(t, err)
+				}
+				now := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+				plan, err := planGC(ctx, b, GCPolicy{Grace: time.Hour}, func() time.Time { return now })
+				must(t, err)
+				if len(plan.Candidates()) != 2 {
+					t.Fatal("expected two orphans")
+				}
+				now = now.Add(2 * time.Hour)
+				n, err := plan.Sweep(ctx, 2)
+				expected := 0
+				if stage == "between" {
+					expected = 1
+				}
+				if ctx.Err() == nil || !errors.Is(err, ctx.Err()) || errors.Is(err, ErrSweepPending) || n != expected || svc.deletes != expected || locked {
+					t.Fatal("incorrect cancellation", n, err, svc.deletes, locked)
+				}
+				h, _, err := b.head(t.Context())
+				must(t, err)
+				if h.Serial != 3 || h.Sweeping != 0 {
+					t.Fatal("missing release")
+				}
+			})
+		})
+	}
+}
+
+func TestS3ReconcileSweep(t *testing.T) {
+	ctx := t.Context()
+	b, svc := emulate(t)
+	v := mount(t, options(t, b, 1))
+	must(t, v.Write(ctx, 0, []byte("old"), false))
+	retained := seal(t, v)
+	oldSeg := v.index.Pages[0].Segment
+	must(t, v.Write(ctx, 0, []byte("new"), false))
+	active := seal(t, v)
+	liveSeg := v.index.Pages[0].Segment
+	h, tag, err := b.head(ctx)
+	must(t, err)
+	h.Sweeping = 1
+	_, err = b.setHead(ctx, h, tag)
+	must(t, err)
+	locked, etag, err := b.readHead(ctx)
+	must(t, err)
+	for _, key := range []Digest{active, retained, liveSeg, oldSeg} {
+		path := "/test/" + b.prefix + blobKey(key)
+		svc.mu.Lock()
+		original := svc.objects[path]
+		delete(svc.objects, path)
+		svc.mu.Unlock()
+		for _, fault := range []string{"missing", "corrupt"} {
+			if fault == "corrupt" {
+				damaged := bytes.Clone(original)
+				damaged[len(damaged)-1] ^= 1
+				svc.mu.Lock()
+				svc.objects[path] = damaged
+				svc.mu.Unlock()
+			}
+			if err = b.ReconcileSweep(ctx, retained); !errors.Is(err, ErrSweepPending) {
+				t.Fatal("released damaged root", fault, err)
+			}
+			current, currentTag, e := b.readHead(ctx)
+			must(t, e)
+			if current != locked || etag != currentTag {
+				t.Fatal("changed locked head")
+			}
+		}
+		svc.mu.Lock()
+		svc.objects[path] = original
+		svc.mu.Unlock()
+	}
+	svc.mu.Lock()
+	svc.stale = true
+	svc.mu.Unlock()
+	if err = b.ReconcileSweep(ctx, retained); !errors.Is(err, ErrConflict) {
+		t.Fatal("ignored stale CAS", err)
+	}
+	svc.mu.Lock()
+	svc.stale = false
+	svc.mu.Unlock()
+	must(t, b.ReconcileSweep(ctx, retained))
+	current, currentTag, err := b.head(ctx)
+	must(t, err)
+	if current.Manifest != h.Manifest || current.Serial != locked.Serial+1 || currentTag == etag {
+		t.Fatal("bad reconciliation generation")
+	}
+	if err = b.ReconcileSweep(ctx, retained); !errors.Is(err, ErrConflict) {
+		t.Fatal("unexpected unlock of idle head")
 	}
 }

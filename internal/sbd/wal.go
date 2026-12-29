@@ -180,6 +180,8 @@ func (w *wal) headerHash(prefix []byte) Digest {
 	return Digest(h.Sum(nil))
 }
 
+// ErrFenced is returned only before the first WriteAt. A write failure
+// may leave a partial frame and must poison the mount.
 func (w *wal) append(first uint64, payload []byte) error {
 	if w.seq == ^uint64(0) {
 		return ErrFull

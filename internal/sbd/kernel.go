@@ -22,10 +22,24 @@ type KernelConfig struct {
 	RequestTimeout time.Duration
 }
 
+// Validate checks the entire slot list before any device is opened.
+func (cfg KernelConfig) Validate() error {
+	if len(cfg.Slots) == 0 || cfg.RequestTimeout < 0 || cfg.RequestTimeout > 5*time.Minute {
+		return ErrRange
+	}
+	for _, n := range cfg.Slots {
+		if n < 0 || n > 65535 {
+			return ErrRange
+		}
+	}
+	return nil
+}
+
 // kernelSlot holds a separate advisory lock until after the block descriptor
 // closes. Linux removes the pid attribute only on the final config put.
 type kernelSlot interface {
 	io.Closer
+	Rdev() uint64
 	pid() (int, error)
 	bind(net.Conn) error
 	configure(block, blocks, flags, seconds uint64) error
@@ -52,6 +66,8 @@ type Attachment struct {
 	err            error
 }
 
+// Rdev is the device number verified on the locked block descriptor.
+func (a *Attachment) Rdev() uint64          { return a.slot.Rdev() }
 func (a *Attachment) Path() string          { return a.path }
 func (a *Attachment) Done() <-chan struct{} { return a.done }
 
@@ -92,16 +108,13 @@ func handshake(c net.Conn, size uint64) error {
 }
 
 func attachKernel(ctx context.Context, v *Volume, cfg KernelConfig, k kernelOps, timeout time.Duration) (*Attachment, error) {
-	if v == nil || v.opts.Fence == nil || len(cfg.Slots) == 0 || cfg.RequestTimeout < 0 || cfg.RequestTimeout > 5*time.Minute {
+	if v == nil || v.opts.Fence == nil || cfg.Validate() != nil {
 		return nil, ErrRange
 	}
 	if cfg.RequestTimeout == 0 {
 		cfg.RequestTimeout = 30 * time.Second
 	}
 	for _, n := range cfg.Slots {
-		if n < 0 || n > 65535 {
-			return nil, ErrRange
-		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}

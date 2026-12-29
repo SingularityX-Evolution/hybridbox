@@ -72,6 +72,7 @@ func decodeRecord(data []byte, to any) error {
 
 // replace persists the contents before the name. Failure after rename has an
 // uncertain outcome, so a caller must never undo it by deleting the new file.
+// A fence rejection from check always leaves the previous name intact.
 func replace(dir, name string, data []byte, check func() error) error {
 	f, err := os.CreateTemp(dir, ".pending-")
 	if err != nil {

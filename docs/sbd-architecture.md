@@ -94,9 +94,11 @@ Use one private connection per export.
 
 ### Linux kernel and Firecracker attachment
 
-[AttachKernel](../internal/sbd/kernel.go) requires a fenced mount. The
-[Linux implementation](../internal/sbd/kernel_linux.go) tries only the
-administrator's numbered slots. It locks a separate slot file and the device,
+[AttachKernel](../internal/sbd/kernel_linux.go) requires a fenced mount
+and the host initial PID namespace so thread IDs match `/sys/block/nbdX/pid`.
+Both host policy and [attachment](../internal/sbd/kernel.go) validate the
+entire slot list (0 through 65535) before opening the first device.
+The driver locks a separate slot file and the device,
 checks its block identity against sysfs, and skips active or busy slots.
 A private Unix socketpair completes fixed newstyle negotiation before
 `NBD_SET_SOCK`. Only successful binding grants teardown rights. Configure
@@ -125,8 +127,12 @@ Install the [private child](../cmd/sbx-firecracker-helper/main.go) as
 `/usr/local/libexec/sbx-firecracker-helper` under root ownership outside
 the agent's sudo policy. Neither a caller-selected device nor a new agent
 request is accepted. The child inherits a session lock and a descriptor
-for the verified VMM process. It creates a temporary block node in that
-jail, submits an extra rate-limited `/drives/sbd-data` with
+for the verified VMM process. Before reporting any result, it checks the
+inherited lock against the state inode, confirms exclusive ownership and
+rechecks host policy and VMM identity. Every `sbd.state.result` rename is
+followed by a directory sync. The child checks the host path and temporary
+jail node against the complete device number from the locked descriptor
+(NBD major 43 and exact minor). It submits an extra rate-limited `/drives/sbd-data` with
 `cache_type: "Writeback"`, `is_root_device: false` and
 `is_read_only: false`, then unlinks the node. The existing file-backed
 rootfs, workspace and overlay drive order stays intact.
@@ -138,6 +144,12 @@ be buffered. Trace this chain before claiming guest durability. VMM exit
 also covers launch rollback and forced stops. Disconnect the NBD device,
 optionally seal after successful teardown and always close the volume.
 A failed or abandoned worker leaves a marker requiring reconciliation.
+The current 15-second stop budget covers a local directory backend.
+A five-second disconnect and ten-second seal can consume it all, even
+before accounting for forced VMM termination. Slice 3 must expand or
+split these budgets before enabling S3-backed `SealOnStop` to allow for
+upload, readback, retries and publication.
+
 The opt-in helper currently uses a private local directory store and renews
 under exclusive local WAL ownership at epoch 1. This supports single-host
 experiments within the dirty budget. Cloud handoff, distributed renewal,
@@ -257,7 +269,10 @@ paged index before production use.
 
 [NewS3Backend](../internal/sbd/s3.go) takes an HTTPS endpoint, region
 (including R2's `auto`), bucket, prefix and path-style or virtual-hosted
-addressing. Use one dedicated prefix per native volume. Both segment and
+addressing. Use path-style addressing for IP literals or dotted bucket
+names. The signed and transmitted host is lowercase and omits port 443.
+Explicit ports must be decimal integers from 1 to 65535 without leading
+zeros. Use one dedicated prefix per native volume. Both segment and
 index blobs use `objects/<sha256>`. Native `head` extends the reference
 manifest with a generation and a sweep flag under the record checksum.
 Supply static credentials or refresh them per attempt, optionally with a
@@ -266,7 +281,9 @@ host and operation headers with [SigV4](https://docs.aws.amazon.com/AmazonS3/lat
 It uses bounded dial, TLS, response and request times, follows no redirects,
 and discards transport, credential and server diagnostics. Transient 429
 and 5xx responses allow at most three jittered retries under the context
-deadline with a capped Retry-After. An uncertain DELETE forbids retry.
+deadline with a capped Retry-After. Read and discard up to 4 KiB of those
+error bodies and of 404, 409 and 412 responses before closing to allow
+connection reuse. An uncertain DELETE forbids retry.
 
 Immutable PUT includes the exact content length, `X-Amz-Content-Sha256`
 and `If-None-Match: *`. On conflict, only a byte-identical verified
@@ -331,6 +348,11 @@ must extend the deadline. A higher epoch cancels existing bindings.
 An expired or revoked instance cannot be renewed. Revoke also cancels
 blocked connections, including negotiation. Strict read checks are the
 default on a fenced volume. `AllowStaleReads` relaxes only the read checks.
+An existing session can still read after TTL expiry without inheriting
+a write deadline. Revocation disconnects it even in this mode. Expiry
+before the first WAL write or before witness replacement leaves the
+previous data readable after any required tail rollback. Storage errors,
+failed truncation and ambiguous manifest CAS still poison the mount.
 
 Check WRITE, TRIM, FLUSH and Seal at admission, before mutation or CAS and
 before success. Check again at the NBD reply and limit blocked success
@@ -424,9 +446,18 @@ Reference stores serialize deletion with publication and revalidate
 segments inside the CAS transaction. The [S3 collector](../internal/sbd/s3_gc.go)
 paginates ListObjectsV2 and acquires the observed head generation with
 If-Match before deleting. While sweeping, writers fail closed. Unlock
-advances the generation again, invalidating pre-sweep ETags. An unknown
-DELETE outcome or interrupted sweep requires operator reconciliation
-before unlocking. No automatic lock expiry is safe. Provision accurate
+advances the generation again, invalidating pre-sweep ETags. Cancellation
+before dispatch or between confirmed deletes triggers a bounded unlock
+independent of the caller's deadline. An unknown DELETE outcome leaves
+the head locked and returns `ErrSweepPending`. A lost unlock response also
+requires checking the head. No automatic lock expiry is safe.
+
+Before calling `S3Backend.ReconcileSweep(ctx, retain...)`, stop the old
+collector, confirm that outstanding deletes have settled and supply every
+retained root. Recovery verifies the active and retained indexes and all
+referenced segments, then clears the flag and advances the generation
+under the locked head's ETag. Missing or corrupt data blocks recovery.
+Delegated manifest stores require their own coordination. Provision accurate
 object timestamps and grace exceeding reader, retry and lease windows.
 Exclude out-of-band deletion and lifecycle rules from this namespace.
 

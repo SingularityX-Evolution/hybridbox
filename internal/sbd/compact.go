@@ -166,6 +166,8 @@ func planGC(ctx context.Context, b GCBackend, policy GCPolicy, now func() time.T
 	return p, nil
 }
 
+// Sweep counts confirmed deletions even if the batch is interrupted.
+// On ErrSweepPending, check the native head before attempting recovery.
 func (p *GCPlan) Sweep(ctx context.Context, limit int) (int, error) {
 	if limit <= 0 || limit > 1000 {
 		return 0, ErrRange

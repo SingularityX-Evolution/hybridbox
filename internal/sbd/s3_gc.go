@@ -9,7 +9,40 @@ import (
 	"time"
 )
 
-var errSweepPending = errors.New("sbd: reconcile outstanding object sweep before publication")
+// ErrSweepPending means a native sweep may still own the manifest.
+var ErrSweepPending = errors.New("sbd: reconcile outstanding object sweep before publication")
+
+// ReconcileSweep clears a stranded native sweep after verifying all live
+// data. The operator must first quiesce the old collector and confirm that
+// no pending DELETE can arrive later. Supply every pinned root in retain.
+func (b *S3Backend) ReconcileSweep(ctx context.Context, retain ...Digest) error {
+	if b.cfg.ManifestStore != nil {
+		return ErrConflict
+	}
+	h, tag, err := b.readHead(ctx)
+	if err != nil {
+		return err
+	}
+	if h.Sweeping == 0 {
+		return ErrConflict
+	}
+	m := h.Manifest
+	for _, root := range append([]Digest{h.Root}, retain...) {
+		m.Root = root
+		idx, err := loadIndex(ctx, b, m)
+		if err != nil {
+			return errors.Join(ErrSweepPending, err)
+		}
+		if err := verifySegments(ctx, b, idx); err != nil {
+			return errors.Join(ErrSweepPending, err)
+		}
+	}
+	h.Sweeping = 0
+	if _, err := b.setHead(ctx, h, tag); err != nil {
+		return errors.Join(ErrSweepPending, err)
+	}
+	return nil
+}
 
 func (b *S3Backend) listObjects(ctx context.Context) (map[Digest]time.Time, error) {
 	prefix := b.prefix + "objects/"
@@ -80,29 +113,35 @@ func (b *S3Backend) withInventory(ctx context.Context, sweep bool, fn func(inven
 			h.Sweeping = 1
 			tag, err = b.setHead(ctx, h, tag)
 			if err != nil {
-				return errors.Join(errSweepPending, err)
+				return errors.Join(ErrSweepPending, err)
 			}
 			if !validETag(tag) {
-				return errSweepPending
+				return ErrSweepPending
 			}
 			h.Serial++
 			locked = true
 		}
 		// There is no automatic retry for DELETE. A late delete after an
 		// ambiguous response must never race a new publisher reusing the key.
-		_, err := b.request(ctx, "DELETE", blobKey(key), nil, nil, nil, 0)
-		uncertain = err != nil
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		reply, err := b.request(ctx, "DELETE", blobKey(key), nil, nil, nil, 0)
+		uncertain = reply.dispatched && err != nil
 		return err
 	}
 	err = fn(i)
 	if uncertain {
-		return errors.Join(errSweepPending, err)
+		return errors.Join(ErrSweepPending, err)
 	}
 	if locked {
+		// Completed deletes still need a release after caller cancellation.
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), b.cfg.Timeout)
+		defer cancel()
 		h.Sweeping = 0
-		_, unlockErr := b.setHead(ctx, h, tag)
+		_, unlockErr := b.setHead(unlockCtx, h, tag)
 		if unlockErr != nil {
-			return errors.Join(errSweepPending, err, unlockErr)
+			return errors.Join(ErrSweepPending, err, unlockErr)
 		}
 	}
 	return err

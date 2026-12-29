@@ -13,18 +13,18 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
 	"github.com/SingularityX-Evolution/hybridbox/internal/sbd"
 )
 
 // Create a temporary private node in the verified jail. Never change the
 // permissions of the host device, nor follow a path supplied by the VMM.
-func (h *Helper) putDataDrive(ctx context.Context, r fcRecord, path string) (err error) {
+func (h *Helper) putDataDrive(ctx context.Context, r fcRecord, dev dataDevice) (err error) {
+	wantRdev := dev.Rdev()
 	var source unix.Stat_t
-	if err = unix.Lstat(path, &source); err != nil {
+	if err = unix.Lstat(dev.Path(), &source); err != nil {
 		return err
 	}
-	if source.Mode&unix.S_IFMT != unix.S_IFBLK || unix.Major(source.Rdev) != 43 {
+	if source.Mode&unix.S_IFMT != unix.S_IFBLK || !matchesNBD(unix.Major(wantRdev), wantRdev, uint64(source.Rdev)) {
 		return sbd.ErrRange
 	}
 	dir, err := unix.Open(h.root(r), unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
@@ -33,7 +33,7 @@ func (h *Helper) putDataDrive(ctx context.Context, r fcRecord, path string) (err
 	}
 	defer unix.Close(dir)
 	const name = "sbd-data"
-	if err = unix.Mknodat(dir, name, unix.S_IFBLK|0600, int(source.Rdev)); err != nil {
+	if err = unix.Mknodat(dir, name, unix.S_IFBLK|0600, int(wantRdev)); err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, unix.Unlinkat(dir, name, 0)) }()
@@ -43,7 +43,7 @@ func (h *Helper) putDataDrive(ctx context.Context, r fcRecord, path string) (err
 	}
 	defer unix.Close(fd)
 	var node unix.Stat_t
-	if unix.Fstat(fd, &node) != nil || node.Mode&unix.S_IFMT != unix.S_IFBLK || node.Rdev != source.Rdev || node.Nlink != 1 {
+	if unix.Fstat(fd, &node) != nil || node.Mode&unix.S_IFMT != unix.S_IFBLK || uint64(node.Rdev) != wantRdev || node.Nlink != 1 {
 		return sbd.ErrRange
 	}
 	if err = unix.Fchownat(fd, "", h.Config.UID, h.Config.GID, unix.AT_EMPTY_PATH); err != nil {
@@ -71,26 +71,17 @@ func ServeDataDrive(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
-	marker := h.dataState(r) + ".result"
-	defer func() {
-		result := "stopped"
-		if err != nil {
-			result = "failed"
-		}
-		err = errors.Join(err, runtimeutil.AtomicWrite(marker, []byte(result), 0600))
-	}()
-	policy, enabled, err := h.drivePolicy(r)
-	if err != nil || !enabled {
-		return sbd.ErrRange
-	}
-	if err = verifyJailProcess(h.procPath(proc), h.root(r), r.Name); err != nil {
-		return err
-	}
+	return h.withDriveOwner(r, lock, proc, func(policy SBDDrive, marker string) error {
+		return h.serveDrive(ctx, r, in, proc, policy, marker)
+	})
+}
+
+func (h *Helper) serveDrive(ctx context.Context, r fcRecord, in driveInput, proc *os.File, policy SBDDrive, marker string) error {
 	// The local backend and WAL belong exclusively to this instance. No
 	// network lease authority or automatic remote takeover is implied.
 	dir := filepath.Join(h.dir(in.ID), "sbd")
 	wal := filepath.Join(dir, "wal")
-	if err = os.MkdirAll(wal, 0700); err != nil {
+	if err := os.MkdirAll(wal, 0700); err != nil {
 		return err
 	}
 	b, err := sbd.NewDirectoryBackend(filepath.Join(dir, "objects"))
@@ -127,10 +118,10 @@ func ServeDataDrive(ctx context.Context) (err error) {
 	return runDrive(ctx, v, policy.SealOnStop, func() (dataDevice, error) {
 		return sbd.AttachKernel(ctx, v, sbd.KernelConfig{Slots: policy.Slots})
 	}, func(dev dataDevice) error {
-		if e := h.putDataDrive(ctx, r, dev.Path()); e != nil {
+		if e := h.putDataDrive(ctx, r, dev); e != nil {
 			return e
 		}
-		if e := runtimeutil.AtomicWrite(marker, []byte("ready "+strconv.Itoa(in.PID)), 0600); e != nil {
+		if e := writeDriveMarker(marker, "ready "+strconv.Itoa(in.PID)); e != nil {
 			return e
 		}
 		stopping, cancel := context.WithCancel(ctx)

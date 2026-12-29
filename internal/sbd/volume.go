@@ -325,7 +325,9 @@ func (v *Volume) mutate(ctx context.Context, off, n uint64, data []byte, fua boo
 	}
 	before := v.log
 	if err = v.log.append(first, payload); err != nil {
-		v.fatal = err
+		if !errors.Is(err, ErrFenced) {
+			v.fatal = err
+		}
 		return err
 	}
 	// Roll back an uncommitted frame if the lease was lost during the
@@ -356,7 +358,9 @@ func (v *Volume) barrier() error {
 		return err
 	}
 	if err := v.log.sync(); err != nil {
-		v.fatal = err
+		if !errors.Is(err, ErrFenced) {
+			v.fatal = err
+		}
 		return err
 	}
 	return v.opts.check(false)
