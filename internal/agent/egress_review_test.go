@@ -30,6 +30,7 @@ type egressReviewSSH struct {
 	seen        chan string
 	mu          sync.Mutex
 	connections map[net.Conn]bool
+	forward     *ssh.ServerConn
 	closed      bool
 	wg          sync.WaitGroup
 }
@@ -104,6 +105,9 @@ func egressReviewServer(t *testing.T, mode string) *egressReviewSSH {
 					for req := range requests {
 						switch req.Type {
 						case "tcpip-forward":
+							s.mu.Lock()
+							s.forward = conn
+							s.mu.Unlock()
 							s.note("forward")
 							if s.mode != "hang-forward" {
 								_ = req.Reply(s.mode != "reject-forward", nil)

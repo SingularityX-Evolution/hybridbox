@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/netip"
 	"os"
@@ -308,26 +309,43 @@ func (a *agent) startEgressProxy(ctx, lifetime context.Context, b protocol.Sandb
 	if err = os.Remove(path); err != nil {
 		return err
 	}
-	ln, err := net.Listen("unix", path)
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Net: "unix", Name: path})
 	if err != nil {
 		return err
+	}
+	bound, err := os.Lstat(path)
+	if err != nil || bound.Mode()&os.ModeSocket == 0 {
+		ln.SetUnlinkOnClose(false)
+		ln.Close()
+		return errors.New("egress socket missing after bind")
 	}
 	if err = os.Chmod(path, 0600); err != nil {
 		ln.Close()
 		return err
 	}
+	if current, err := os.Lstat(path); err != nil || !os.SameFile(bound, current) {
+		ln.SetUnlinkOnClose(false)
+		ln.Close()
+		return errors.New("egress socket changed during setup")
+	}
 	if creatorEgress(b) {
-		ln = &trackedListener{Listener: ln, agent: a}
 		if a.transport == nil || a.control == nil {
 			ln.Close()
 			return errors.New("creator transport unavailable")
 		}
-		s.listener = ln
 		dialer := &creatorDialer{agent: a, sandbox: b}
+		serve, err := egress.PrepareCreator(ln, dialer.open, func() (func(), error) { return a.begin(outbound) })
+		if err != nil {
+			ln.Close()
+			return err
+		}
+		s.listener = ln
 		go func() {
-			defer s.cancel()
 			defer dialer.close()
-			_ = egress.ForwardCreator(lifetime, ln, dialer.open)
+			defer s.cancel()
+			if err := serve(lifetime); err != nil && lifetime.Err() == nil {
+				log.Printf("creator_forward_failed sandbox=%s stage=accept", b.ID)
+			}
 		}()
 	} else {
 		config := egress.Config{Listener: ln, Policy: b.NetworkPolicy, Admit: func() (func(), error) { return a.begin(outbound) }}
