@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"runtime"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 // Linux include/uapi/linux/nbd.h uses _IO(0xab, n).
@@ -109,6 +111,57 @@ func (s *linuxSlot) pid() (int, error) {
 		return 0, err
 	}
 	return strconv.Atoi(strings.TrimSpace(string(raw)))
+}
+
+// sysfs reports capacity in 512-byte sectors even with a 4 KiB block size.
+// Probe the locked device first, then repeat on a fresh open as a VMM would.
+func (s *linuxSlot) capacityReady(size uint64) (bool, error) {
+	raw, err := os.ReadFile(s.sys + "/size")
+	if err != nil {
+		return false, err
+	}
+	sectors, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil || sectors != size/512 {
+		return false, err
+	}
+	if ok, err := blockCapacity(s.device, size); err != nil || !ok {
+		return false, err
+	}
+	f, err := os.OpenFile(s.device.Name(), os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	var st syscall.Stat_t
+	if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
+		return false, err
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFBLK || uint64(st.Rdev) != s.rdev {
+		return false, ErrRange
+	}
+	return blockCapacity(f, size)
+}
+
+func blockCapacity(f *os.File, size uint64) (bool, error) {
+	end, err := f.Seek(0, io.SeekEnd)
+	if err != nil || end < 0 || uint64(end) != size {
+		return false, err
+	}
+	// Linux BLKGETSIZE64 encodes sizeof(size_t) but returns a uint64.
+	const blkGetSize64 = 0x80001272 | unsafe.Sizeof(uintptr(0))<<16
+	const blkSSZGet = 0x1268
+	var bytes uint64
+	var logical uint32
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), blkGetSize64, uintptr(unsafe.Pointer(&bytes)))
+	if errno != 0 {
+		return false, errno
+	}
+	_, _, errno = syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), blkSSZGet, uintptr(unsafe.Pointer(&logical)))
+	runtime.KeepAlive(f)
+	if errno != 0 {
+		return false, errno
+	}
+	return bytes == size && logical == PageSize, nil
 }
 
 func (linuxKernel) pair() (net.Conn, net.Conn, error) {

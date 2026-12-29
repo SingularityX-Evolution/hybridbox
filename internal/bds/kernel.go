@@ -42,6 +42,7 @@ type kernelSlot interface {
 	io.Closer
 	Rdev() uint64
 	pid() (int, error)
+	capacityReady(size uint64) (bool, error)
 	bind(net.Conn) error
 	configure(block, blocks, flags, seconds uint64) error
 	run(started chan<- int) error
@@ -248,7 +249,25 @@ func (a *Attachment) start(ctx context.Context, source kernelSource, k kernelOps
 		if pid != tid {
 			return errors.New("bds: unexpected NBD owner")
 		}
+		// Linux publishes the owner before setting the disk capacity. A
+		// consumer can cache the first size it observes for the entire boot.
+		ready, err := a.slot.capacityReady(source.size)
+		if err != nil {
+			return err
+		}
+		if !ready {
+			continue
+		}
+		pid, err = a.slot.pid()
+		if err != nil {
+			return err
+		}
+		if pid != tid {
+			return errors.New("bds: NBD owner changed during setup")
+		}
 		select {
+		case <-timer.C:
+			return errors.New("bds: kernel attachment timed out")
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-a.exited:

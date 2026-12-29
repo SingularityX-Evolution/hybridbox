@@ -7,11 +7,13 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 type testKernel map[int]*testSlot
 type testSlot struct {
+	checks int
 	owner  atomic.Int32
 	stage  string
 	ops    []string
@@ -45,6 +47,13 @@ func (k testKernel) lock(n int) (kernelSlot, error) {
 }
 func (s *testSlot) Rdev() uint64      { return 43<<8 | 3 }
 func (s *testSlot) pid() (int, error) { return int(s.owner.Load()), nil }
+func (s *testSlot) capacityReady(size uint64) (bool, error) {
+	if size != 16*PageSize || s.owner.Load() != 7 {
+		return false, ErrRange
+	}
+	s.checks++
+	return s.stage != "zero" && (s.stage != "delayed" || s.checks >= 3), nil
+}
 func (s *testSlot) bind(c net.Conn) error {
 	s.ops = append(s.ops, "bind")
 	if s.stage == "busy" {
@@ -185,5 +194,33 @@ func TestKernelRemoteSocket(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("remote NBD connection leaked")
+	}
+}
+
+func TestKernelCapacityPublication(t *testing.T) {
+	for _, stage := range []string{"delayed", "zero"} {
+		t.Run(stage, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				o := options(t, NewMemoryBackend(), 1)
+				o.Fence = NewLeaseFence(1, time.Hour)
+				v := mount(t, o)
+				slot := &testSlot{stage: stage}
+				start := time.Now()
+				wait := 75 * time.Millisecond
+				a, err := attachKernel(t.Context(), v, KernelConfig{Slots: []int{1}}, testKernel{1: slot}, wait)
+				if stage == "delayed" {
+					must(t, err)
+					if slot.checks != 3 || time.Since(start) < 20*time.Millisecond {
+						t.Fatal("exposed device before capacity was published", slot.checks)
+					}
+					must(t, a.Disconnect())
+				} else if a != nil || err == nil || time.Since(start) != wait || slot.checks < 2 {
+					t.Fatal("missing capacity did not time out", err, slot.checks)
+				}
+				if !slices.Equal(slot.ops, []string{"lock", "bind", "configure", "disconnect", "clear", "close", "unlock"}) {
+					t.Fatal("incomplete device cleanup", slot.ops)
+				}
+			})
+		})
 	}
 }
