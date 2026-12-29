@@ -80,11 +80,75 @@ func TestCredentialBoundary(t *testing.T) {
 	}
 }
 
+type toolInfo struct {
+	os.FileInfo
+	stat *syscall.Stat_t
+}
+
+func (i toolInfo) Sys() any { return i.stat }
+
+func TestToolOwnershipAndStreams(t *testing.T) {
+	const search = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	if toolPath != search {
+		t.Fatal("unexpected tool search path")
+	}
+	t.Cleanup(func() { toolPath = search })
+	toolPath = t.TempDir()
+	path := filepath.Join(toolPath, "tool")
+	if err := os.WriteFile(path, nil, 0700); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !trustedTool(info) || !trustedTool(toolInfo{info, &syscall.Stat_t{Uid: 0}}) ||
+		trustedTool(toolInfo{info, &syscall.Stat_t{Uid: uint32(os.Geteuid()) + 1}}) || trustedTool(toolInfo{info, nil}) {
+		t.Fatal("unexpected executable ownership decision")
+	}
+	null, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer null.Close()
+	cmd := (launcher{null: null}).command(t.Context(), "tool")
+	if cmd == nil || cmd.Stdin != null || cmd.Stdout != null || cmd.Stderr != null {
+		t.Fatal("child streams must explicitly share the null descriptor")
+	}
+}
+
+const namespaceMount = "40 25 0:4 net:[4026531840] /run/netns/x rw - nsfs  rw\n"
+
+func TestMountSourceMayBeEmpty(t *testing.T) {
+	original := mountTable
+	t.Cleanup(func() { mountTable = original })
+	mountTable = filepath.Join(t.TempDir(), "mountinfo")
+	r := request{target: "/data/demo"}
+	for _, right := range []string{"fuse.demo  rw", "fuse.demo rw", "fuse.demo source rw extra", " source rw", "fuse.demo source "} {
+		line := namespaceMount + "1 0 1:1 / /data/demo rw - " + right + "\n"
+		if err := os.WriteFile(mountTable, []byte(line), 0600); err != nil {
+			t.Fatal(err)
+		}
+		mounted, ok := r.status()
+		if ok != (right == "fuse.demo  rw") || ok && !mounted {
+			t.Errorf("unexpected mount status for %q: %t, %t", right, mounted, ok)
+		}
+	}
+}
+
 const fixture = `
 import json, os, pathlib, stat, sys, time
 root = pathlib.Path(__file__).parent
 tool = pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
+for fd in range(3):
+    if fd == 1 and tool == 'ssh-keyscan':
+        continue
+    assert os.fstat(fd).st_rdev == os.stat(os.devnull).st_rdev
+assert not sys.stdin.read()
+os.write(2, b"fixture-stderr\n")
+if tool != 'ssh-keyscan':
+    os.write(1, b"fixture-stdout\n")
 if tool == 'runuser':
     with (root / "access").open("a") as f:
         print(" ".join(args), file=f)
@@ -96,9 +160,6 @@ if tool == 'ssh-keyscan':
 assert os.getcwd() == "/" and os.getsid(0) == os.getpid()
 assert os.environ['HOME'] == '/' and os.environ['PATH'] == str(root)
 assert "SSH_AUTH_SOCK" not in os.environ
-for fd in range(3):
-    assert os.fstat(fd).st_rdev == os.stat(os.devnull).st_rdev
-assert not sys.stdin.read()
 assert "fixture-" not in str(args) + str(os.environ)
 staged = []
 for i, arg in enumerate(args):
@@ -114,6 +175,8 @@ for i, arg in enumerate(args):
     assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
     assert not path.is_symlink() and path.parent.name.startswith("adapter-")
     value = path.read_text()
+    if path.name in ("identity", "known_hosts"):
+        assert value.endswith("\n")
     expected = {"dsn-file":"fixture-dsn","meta-url-file":"fixture-url",
         "access-key-file":"fixture-id","secret-key-file":"fixture-key",
         "identity":"fixture-private\n","passwd":"bucket:fixture-id:fixture-key\n"}
@@ -127,12 +190,11 @@ for i, arg in enumerate(args):
     staged.append(str(path))
     args[i] = arg.replace(str(path.parent), "STAGE")
 (root / "proof").write_text(json.dumps(dict(args=args, staged=staged, pid=os.getpid())))
-print("fixture-secret",file=sys.stderr)
 if (root / "fail").exists():
     sys.exit(9)
 mode = 'ro' if 'ro' in args and not (root / "wrong").exists() else 'rw'
 temp = root / "table-new"
-temp.write_text("1 0 1:1 / "+str(root / "data" / "demo")+" "+mode+" - fuse."+tool+" device rw\n")
+temp.write_text((root / "table").read_text() + "1 0 1:1 / "+str(root / "data" / "demo")+" "+mode+" - fuse."+tool+" device rw\n")
 temp.replace(root / "table")
 time.sleep(20)
 `
@@ -183,7 +245,7 @@ func TestDriverToAdapter(t *testing.T) {
 		{"sshfs", "mismatch", ""}, {"juicefs", "fail", ""}, {"layerfs", "deny", ""}, {"ossfs", "wrong", ""},
 	} {
 		t.Run(strings.TrimSuffix(tc.driver+"-"+tc.mode, "-"), func(t *testing.T) {
-			put("table", "")
+			put("table", namespaceMount)
 			put("access", "")
 			os.Remove(path("proof"))
 			if tc.mode != "" {
@@ -212,11 +274,7 @@ func TestDriverToAdapter(t *testing.T) {
 			}
 			values := map[string]map[string]string{}
 			for _, ref := range p.SecretRefs() {
-				value := "fixture-" + ref
-				if ref == "private" || ref == "known" {
-					value += "\n"
-				}
-				values[ref] = map[string]string{"VALUE": value}
+				values[ref] = map[string]string{"VALUE": "fixture-" + ref}
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
@@ -288,13 +346,15 @@ func TestDriverToAdapter(t *testing.T) {
 	}
 	// Run outside Driver.Mount as well, so driver cleanup cannot mask a leak.
 	for _, fail := range []bool{false, true} {
-		put("table", "")
+		put("table", namespaceMount)
 		os.Remove(path("proof"))
 		if fail {
 			put("fail", "")
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		cmd := exec.CommandContext(ctx, path("hbx-fuse-layerfs"), "mount", "--store", "store", "--dsn-file", path("dsn"), target)
+		// Fail promptly if an inherited pipe prevents EOF after launcher exit.
+		cmd.WaitDelay = 2 * time.Second
 		out, err := cmd.CombinedOutput()
 		cancel()
 		var proof struct {
@@ -306,6 +366,10 @@ func TestDriverToAdapter(t *testing.T) {
 			t.Fatal("missing direct launch proof")
 		}
 		if !fail {
+			time.Sleep(50 * time.Millisecond)
+			if syscall.Kill(proof.PID, 0) != nil {
+				t.Fatal("foreground daemon did not outlive CombinedOutput")
+			}
 			_ = syscall.Kill(proof.PID, syscall.SIGKILL)
 		}
 		if (err != nil) != fail || (fail && (cmd.ProcessState.ExitCode() != failed || string(out) != "mount did not become ready\n")) || (!fail && len(out) != 0) {

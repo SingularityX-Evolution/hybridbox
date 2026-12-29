@@ -107,12 +107,23 @@ func (out *limitedOutput) Write(b []byte) (int, error) {
 	return out.data.Write(b)
 }
 
-func (r request) ssh(ctx context.Context, s *stage, values map[string][]byte) ([]string, int) {
+func (s *stage) writeSSH(name string, data []byte) (string, error) {
+	if len(data) == 0 || data[len(data)-1] == '\n' {
+		return s.write(name, data)
+	}
+	buf := make([]byte, len(data)+1)
+	defer clear(buf)
+	copy(buf, data)
+	buf[len(data)] = '\n'
+	return s.write(name, buf)
+}
+
+func (r launcher) ssh(ctx context.Context, s *stage, values map[string][]byte) ([]string, int) {
 	f := r.flags
 	host := strings.Trim(f["host"], "[]")
 	hosts := values["known-hosts-file"]
 	if pin := f["host-key-fingerprint"]; pin != "" {
-		scan := command(ctx, "ssh-keyscan", "-T", "5", "-p", f["port"], host)
+		scan := r.command(ctx, "ssh-keyscan", "-T", "5", "-p", f["port"], host)
 		if scan == nil {
 			return nil, unavailable
 		}
@@ -126,11 +137,11 @@ func (r request) ssh(ctx context.Context, s *stage, values map[string][]byte) ([
 			return nil, untrusted
 		}
 	}
-	identity, err := s.write("identity", values["identity-file"])
+	identity, err := s.writeSSH("identity", values["identity-file"])
 	if err != nil {
 		return nil, failed
 	}
-	known, err := s.write("known_hosts", hosts)
+	known, err := s.writeSSH("known_hosts", hosts)
 	if err != nil {
 		return nil, failed
 	}
@@ -148,7 +159,7 @@ func (r request) ssh(ctx context.Context, s *stage, values map[string][]byte) ([
 	return r.options(args), 0
 }
 
-func (r request) backend(ctx context.Context, s *stage, values map[string][]byte) (*exec.Cmd, int) {
+func (r launcher) backend(ctx context.Context, s *stage, values map[string][]byte) (*exec.Cmd, int) {
 	var args []string
 	var code int
 	switch r.driver {
@@ -164,7 +175,7 @@ func (r request) backend(ctx context.Context, s *stage, values map[string][]byte
 	if code != 0 {
 		return nil, code
 	}
-	cmd := command(context.WithoutCancel(ctx), r.driver, args...)
+	cmd := r.command(context.WithoutCancel(ctx), r.driver, args...)
 	if cmd == nil {
 		return nil, unavailable
 	}
