@@ -4,6 +4,10 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -83,4 +87,92 @@ func TestVolumeRenewal(t *testing.T) {
 			})
 		})
 	}
+}
+
+type volumePool struct {
+	*sbd.S3Backend
+	closes atomic.Int32
+}
+
+func (p *volumePool) CloseIdleConnections() { p.S3Backend.CloseIdleConnections(); p.closes.Add(1) }
+
+func TestVolumeObjectPoolLifetime(t *testing.T) {
+	for _, mode := range []string{"claim", "mount", "close", "hibernate", "failed-release", "race"} {
+		t.Run(mode, func(t *testing.T) {
+			b := VolumeBinding{VolumeID: "vol-test", NodeID: "node", SandboxID: "box", InstanceID: "agent", NodeLeaseEpoch: 1, WriterEpoch: 1}
+			pool := new(volumePool)
+			control := volumeRPC(func(ctx context.Context, r *protocol.VolumeLeaseResponse) error {
+				if pool.closes.Load() != 0 {
+					t.Error("pool closed before final call")
+				}
+				if mode == "claim" {
+					return &client.Error{Status: 403}
+				}
+				r.Volume = protocol.Volume{ID: b.VolumeID, AttachedNodeID: b.NodeID, AttachedSandboxID: b.SandboxID, NodeLeaseEpoch: 1,
+					SizeBytes: 4096, WriterEpoch: 1, State: protocol.VolumeAttached, Unsealed: true, LeaseExpiresAt: time.Now().Add(15 * time.Second)}
+				r.NewWriter = true
+				r.ServerTime = time.Now()
+				return nil
+			})
+			dir := t.TempDir()
+			if mode == "mount" {
+				dir = filepath.Join(dir, "missing")
+			}
+			s, err := OpenVolume(t.Context(), volumeReleaseRPC{control, mode == "failed-release"}, b, dir, func(m sbd.ManifestStore) (sbd.ObjectBackend, error) {
+				var err error
+				pool.S3Backend, err = sbd.NewS3Backend(sbd.S3Config{
+					Endpoint: "https://objects.example.invalid", Bucket: "data", Region: "auto",
+					Credentials: sbd.S3Credentials{AccessKey: "test", SecretKey: "test"}, ManifestStore: m,
+				})
+				return pool, err
+			})
+			if mode == "claim" || mode == "mount" {
+				if err == nil {
+					s.Close()
+					t.Fatal("open succeeded")
+				}
+			} else {
+				if err != nil || pool.closes.Load() != 0 {
+					t.Fatal(err, pool.closes.Load())
+				}
+				if mode == "hibernate" || mode == "failed-release" {
+					err = s.Hibernate(t.Context())
+					if (err != nil) != (mode == "failed-release") {
+						t.Fatal(err)
+					}
+				}
+				if mode == "race" {
+					var wg sync.WaitGroup
+					wg.Go(func() { _ = s.Hibernate(t.Context()) })
+					wg.Go(func() { _ = s.Close() })
+					wg.Wait()
+				}
+				if err := s.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if pool.closes.Load() != 1 {
+				t.Fatalf("pool closed %d times", pool.closes.Load())
+			}
+		})
+	}
+}
+
+type volumeReleaseRPC struct {
+	volumeRPC
+	fail bool
+}
+
+func (c volumeReleaseRPC) Do(ctx context.Context, method, path string, body, out any, idem string) error {
+	if err := c.volumeRPC.Do(ctx, method, path, body, out, idem); err != nil {
+		return err
+	}
+	if strings.HasSuffix(path, "/release") {
+		if c.fail {
+			return &client.Error{Status: 409}
+		}
+		r := out.(*protocol.VolumeLeaseResponse)
+		r.State, r.Unsealed, r.AttachedNodeID = protocol.VolumeHibernated, false, ""
+	}
+	return nil
 }

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -60,7 +61,11 @@ func ServeDataDrive(ctx context.Context) (err error) {
 	if binary == nil {
 		return sbd.ErrRange
 	}
-	defer binary.Close()
+	if err = binary.Close(); err != nil {
+		return err
+	}
+	syscall.CloseOnExec(3)
+	syscall.CloseOnExec(4)
 	lock, proc := os.NewFile(3, "owner"), os.NewFile(4, "vmm")
 	defer lock.Close()
 	defer proc.Close()

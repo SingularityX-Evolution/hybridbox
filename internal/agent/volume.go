@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
+	"net/url"
 	"sync"
 	"time"
 
@@ -55,7 +56,7 @@ func (m *remoteManifest) call(ctx context.Context, action string, q protocol.Vol
 	if m.fence != nil && m.fence.CheckWrite(b.WriterEpoch) != nil {
 		return r, m.revoke()
 	}
-	err := m.control.Do(ctx, http.MethodPost, "/v1/nodes/self/volumes/"+b.VolumeID+"/"+action, q, &r, "")
+	err := m.control.Do(ctx, http.MethodPost, "/v1/nodes/self/volumes/"+url.PathEscape(b.VolumeID)+"/"+action, q, &r, "")
 	if err != nil {
 		var api *client.Error
 		if errors.As(err, &api) && api.Status >= 400 && api.Status < 500 && api.Status != 429 {
@@ -186,6 +187,7 @@ func (m *remoteManifest) renew(ctx context.Context, deadline time.Time, done cha
 type VolumeSession struct {
 	Volume    *sbd.Volume
 	authority *remoteManifest
+	closeIdle func()
 	cancel    context.CancelFunc
 	done      chan struct{}
 	mu        sync.Mutex
@@ -206,7 +208,7 @@ func OpenS3Volume(ctx context.Context, c *client.Client, b VolumeBinding, dir st
 
 // OpenVolume takes the lifetime context of the session. The factory must
 // delegate all head operations to the supplied store.
-func OpenVolume(ctx context.Context, c VolumeControl, b VolumeBinding, dir string, backend func(sbd.ManifestStore) (sbd.ObjectBackend, error)) (*VolumeSession, error) {
+func OpenVolume(ctx context.Context, c VolumeControl, b VolumeBinding, dir string, backend func(sbd.ManifestStore) (sbd.ObjectBackend, error)) (session *VolumeSession, err error) {
 	if !protocol.ValidVolumeID(b.VolumeID) || !protocol.ValidID(b.NodeID) || !protocol.ValidID(b.SandboxID) || !protocol.ValidID(b.InstanceID) || b.NodeLeaseEpoch < 1 || b.WriterEpoch == 0 || dir == "" || backend == nil || c == nil {
 		return nil, sbd.ErrRange
 	}
@@ -218,6 +220,17 @@ func OpenVolume(ctx context.Context, c VolumeControl, b VolumeBinding, dir strin
 	if objects == nil {
 		return nil, sbd.ErrRange
 	}
+	// The factory owns a per-session transport. Leave the shared control
+	// client alone and drain the object pool only after its last operation.
+	closeIdle := func() {}
+	if pool, ok := objects.(interface{ CloseIdleConnections() }); ok {
+		closeIdle = pool.CloseIdleConnections
+	}
+	defer func() {
+		if session == nil {
+			closeIdle()
+		}
+	}()
 	start := time.Now()
 	r, err := m.call(ctx, "claim", m.request())
 	if err != nil {
@@ -227,7 +240,7 @@ func OpenVolume(ctx context.Context, c VolumeControl, b VolumeBinding, dir strin
 	m.size, m.fresh = r.SizeBytes, r.NewWriter
 	m.fence = sbd.NewLeaseFence(b.WriterEpoch, time.Until(deadline))
 	lifetime, cancel := context.WithCancel(ctx)
-	s := &VolumeSession{authority: m, cancel: cancel, done: make(chan struct{})}
+	s := &VolumeSession{authority: m, cancel: cancel, done: make(chan struct{}), closeIdle: closeIdle}
 	go m.renew(lifetime, deadline, s.done)
 	v, err := sbd.Open(ctx, sbd.Options{Backend: objects, Directory: dir, VolumeID: b.VolumeID, Size: m.size, WriterEpoch: b.WriterEpoch, Fence: m.fence})
 	if err != nil {
@@ -246,6 +259,7 @@ func (s *VolumeSession) Close() error {
 		return nil
 	}
 	s.closed = true
+	defer s.closeIdle()
 	s.cancel()
 	<-s.done
 	return s.Volume.Close()
@@ -258,6 +272,7 @@ func (s *VolumeSession) Hibernate(ctx context.Context) error {
 		return sbd.ErrFenced
 	}
 	s.closed = true
+	defer s.closeIdle()
 	defer func() { s.cancel(); <-s.done }()
 	root, err := s.Volume.SealAndClose(ctx)
 	if err != nil {

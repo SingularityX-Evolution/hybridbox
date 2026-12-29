@@ -12,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
 	"github.com/SingularityX-Evolution/hybridbox/internal/sbd"
 )
 
@@ -245,4 +246,84 @@ func TestSBDSealBudget(t *testing.T) {
 			t.Fatal(err, v.steps)
 		}
 	})
+}
+
+func TestSBDPanicStopWaitsForSealedWorkspace(t *testing.T) {
+	for _, mode := range []string{"release", "timeout"} {
+		t.Run(mode, func(t *testing.T) {
+			h, r, _ := panicFixture(t)
+			id := r.Sandbox.ID
+			config := filepath.Join(h.Config.StateDir, "host-helper.json")
+			// Use the host wire names so the recovery reader cannot silently
+			// diverge from the launch policy.
+			err := runtimeutil.AtomicJSON(config, map[string]any{
+				"state_dir": h.Config.StateDir, "firecracker": h.Config.Firecracker,
+				"sbd_volumes": map[string]any{id: map[string]any{"seal_on_stop": true, "seal_timeout_seconds": 45}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.Config, err = readRecoveryConfig(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			work := filepath.Join(h.Config.StateDir, "workdisks", r.Sandbox.WorkDiskID+".ext4")
+			if err := runtimeutil.AtomicWrite(work, []byte("data"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(h.root(r), "workspace.ext4")
+			if err := os.Link(work, link); err != nil {
+				t.Fatal(err)
+			}
+			lock, err := os.Create(h.dataState(r))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+			if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+				t.Fatal(err)
+			}
+			marker := h.dataState(r) + ".result"
+			if err = writeDriveMarker(marker, "sealing"); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				if mode == "timeout" {
+					_, err := h.PanicStopLocked(t.Context(), id, true)
+					if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 46*time.Second {
+						t.Fatal(err, time.Since(start))
+					}
+					if _, err = os.Stat(work); err != nil {
+						t.Fatal(err)
+					}
+					return
+				}
+				// Outlive both local cleanup and the 45-second seal budget.
+				// A stopped marker alone is insufficient while the lock is held.
+				go func() {
+					time.Sleep(45 * time.Second)
+					if err := writeDriveMarker(marker, "stopped"); err != nil {
+						t.Error(err)
+					}
+					time.Sleep(500 * time.Millisecond)
+					if _, err := os.Stat(work); err != nil {
+						t.Error(err)
+					}
+					if err := lock.Close(); err != nil {
+						t.Error(err)
+					}
+				}()
+				state, err := h.PanicStopLocked(t.Context(), id, true)
+				if err != nil || state != "workdisk-destroyed" || time.Since(start) < 45500*time.Millisecond {
+					t.Fatal(state, err, time.Since(start))
+				}
+				for _, p := range []string{work, link} {
+					if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+						t.Fatal("workspace survived", p, err)
+					}
+				}
+			})
+		})
+	}
 }

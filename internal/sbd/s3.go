@@ -116,6 +116,7 @@ func NewS3Backend(cfg S3Config) (*S3Backend, error) {
 	}}, nil
 }
 
+// CloseIdleConnections retires the dedicated connection pool after a session.
 func (b *S3Backend) CloseIdleConnections() {
 	if t, ok := b.transport.(interface{ CloseIdleConnections() }); ok {
 		t.CloseIdleConnections()

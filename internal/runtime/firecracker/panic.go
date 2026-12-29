@@ -25,25 +25,35 @@ func LocalHost() (*Helper, error) {
 	if err := SecurePath(config); err != nil {
 		return nil, err
 	}
-	var paths struct {
-		CgroupV2    CgroupPolicy `json:"cgroup_v2"`
-		StateDir    string       `json:"state_dir"`
-		Firecracker string       `json:"firecracker"`
-	}
-	if err := runtimeutil.ReadJSON(config, &paths); err != nil {
+	cfg, err := readRecoveryConfig(config)
+	if err != nil {
 		return nil, err
 	}
-	if err := SecurePath(paths.StateDir); err != nil {
+	if err := SecurePath(cfg.StateDir); err != nil {
 		return nil, err
 	}
-	if !filepath.IsAbs(paths.Firecracker) || filepath.Clean(paths.Firecracker) != paths.Firecracker || paths.Firecracker == "/" {
+	if !filepath.IsAbs(cfg.Firecracker) || filepath.Clean(cfg.Firecracker) != cfg.Firecracker || cfg.Firecracker == "/" {
 		return nil, errors.New("invalid Firecracker executable path")
 	}
-	cfg := HostConfig{StateDir: paths.StateDir, Firecracker: paths.Firecracker, CgroupV2: paths.CgroupV2}
 	if err := cfg.validateHardening(); err != nil {
 		return nil, err
 	}
 	return &Helper{Config: cfg}, nil
+}
+
+// Decode only the settings needed for local containment and drive shutdown.
+// Emergency recovery must remain available when launch settings are broken.
+func readRecoveryConfig(config string) (HostConfig, error) {
+	var paths struct {
+		SBDVolumes  map[string]SBDDrive `json:"sbd_volumes,omitempty"`
+		CgroupV2    CgroupPolicy        `json:"cgroup_v2"`
+		StateDir    string              `json:"state_dir"`
+		Firecracker string              `json:"firecracker"`
+	}
+	if err := runtimeutil.ReadJSON(config, &paths); err != nil {
+		return HostConfig{}, err
+	}
+	return HostConfig{StateDir: paths.StateDir, Firecracker: paths.Firecracker, CgroupV2: paths.CgroupV2, SBDVolumes: paths.SBDVolumes}, nil
 }
 
 // A launch can hold the runtime lock for minutes while waiting for guest

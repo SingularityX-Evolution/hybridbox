@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
@@ -27,7 +28,7 @@ func (c *Client) volume(ctx context.Context, method, id, action string, body any
 	if !protocol.ValidVolumeID(id) {
 		return v, errors.New("invalid volume ID")
 	}
-	err := c.Do(ctx, method, "/v1/volumes/"+id+action, body, &v, "")
+	err := c.Do(ctx, method, "/v1/volumes/"+url.PathEscape(id)+action, body, &v, "")
 	return v, err
 }
 
