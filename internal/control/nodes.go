@@ -117,6 +117,20 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 	var clearPorts []string
 	e = s.tx(func(tx *storeTx) error {
 		changed := false
+		cancelReservation := func(op protocol.Operation) error {
+			if byID[op.SandboxID].VolumeWriterEpoch == 0 {
+				return nil
+			}
+			b, err := retireStartupVolume(tx, op)
+			if err != nil {
+				return err
+			}
+			if b != nil {
+				byID[b.ID] = *b
+				changed = true
+			}
+			return nil
+		}
 		clearPorts = nil
 		for _, queued := range pending {
 			op := queued.Operation
@@ -164,6 +178,9 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 					if err := s.cancelTransfer(tx, op); err != nil {
 						return err
 					}
+					if err := cancelReservation(op); err != nil {
+						return err
+					}
 					op.State, op.Error, op.UpdatedAt = "cancelled", "target node no longer reports resource sizing support", s.now()
 					if err := s.tenant.ReleaseQuota(tx, b.ID, "cancelled"); err != nil {
 						return err
@@ -186,6 +203,9 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 			}
 			if !allowed || (b.AccessRevoked && (op.Action == "create" || op.Action == "start" || op.Action == "snapshot-create")) {
 				if err := s.cancelTransfer(tx, op); err != nil {
+					return err
+				}
+				if err := cancelReservation(op); err != nil {
 					return err
 				}
 				op.State = "cancelled"
@@ -249,6 +269,9 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 			if dispatch, err := s.attachTransfer(tx, requester, &c); err != nil {
 				return err
 			} else if !dispatch {
+				if err := cancelReservation(op); err != nil {
+					return err
+				}
 				continue
 			}
 			if customCreate && op.State == "pending" {
@@ -535,6 +558,7 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 			applyRuntime(&b, res.Runtime)
 			b.UpdatedAt = s.now()
 			if (op.Action == "create" || op.Action == "start") && res.State == "failed" && b.Observed != "running" {
+				b.VolumeWriterEpoch = 0
 				if err := s.closeRun(tx, b, "failed", b.UpdatedAt); err != nil {
 					return err
 				}
@@ -545,6 +569,7 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 				keepPendingQuota := (op.Action == "create" || op.Action == "start") &&
 					(res.State == "running" || res.State == "unknown") &&
 					b.Desired == "running" && (b.Observed == "absent" || b.Observed == "stopped")
+				retireStoppedVolume(&b, keepPendingQuota)
 				if err := s.recordRuntimeWithQuota(tx, b, res.State == "succeeded", b.UpdatedAt, quotaBatch, keepPendingQuota); err != nil {
 					return err
 				}
@@ -664,6 +689,7 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 				}
 				keepPendingQuota = rev == b.Revision
 			}
+			retireStoppedVolume(&b, keepPendingQuota)
 			if err := s.recordRuntimeWithQuota(tx, b, !wasReady, b.UpdatedAt, quotaBatch, keepPendingQuota); err != nil {
 				return err
 			}

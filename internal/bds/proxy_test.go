@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -38,6 +39,47 @@ func TestProxyScopeAndRanges(t *testing.T) {
 		data, err := p.GetRange(t.Context(), key, 1, 2)
 		if (err == nil) != tc.ok || tc.ok && string(data) != "od" || revoked != tc.fence || errors.Is(err, ErrFenced) != tc.fence {
 			t.Fatal(tc, err)
+		}
+	}
+}
+
+func TestProxyErrorDrain(t *testing.T) {
+	data := []byte("immutable")
+	key := sha256.Sum256(data)
+	peers := make(chan string, 2)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		peers <- r.RemoteAddr
+		http.Error(w, "storage unavailable", http.StatusBadGateway)
+	}))
+	defer server.Close()
+	p := ProxyBackend{Lease: "bound", Path: server.URL, Do: server.Client().Do}
+	for range 2 {
+		if err := p.PutImmutable(t.Context(), key, data); !errors.Is(err, errProxy) {
+			t.Fatal(err)
+		}
+	}
+	if <-peers != <-peers {
+		t.Fatal("transient errors discarded the HTTP connection")
+	}
+	for _, status := range []int{204, 502, 409} {
+		body := strings.NewReader(strings.Repeat("x", 8192))
+		p.Do = func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: status, Body: io.NopCloser(body)}, nil
+		}
+		_, err := p.Head(t.Context(), key)
+		if status == 204 {
+			if !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("missing object", err)
+			}
+			continue
+		}
+		want := errProxy
+		if status == 409 {
+			want = ErrFenced
+		}
+		if !errors.Is(err, want) || errors.Is(err, os.ErrNotExist) || body.Len() != 4096 {
+			t.Fatal(status, err, body.Len())
 		}
 	}
 }

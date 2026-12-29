@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -36,10 +38,125 @@ func (s *bridgeSession) Hibernate(ctx context.Context) error {
 }
 func (s *bridgeSession) Close() error { s.closed = true; return nil }
 
-func TestBDSBridgeHandoff(t *testing.T) {
-	for _, mode := range []string{"clean", "lost", "seal failure", "mismatch"} {
-		t.Run(mode, func(t *testing.T) {
+func TestBDSBridgePairing(t *testing.T) {
+	for _, cancel := range []bool{false, true} {
+		name := "handoff"
+		if cancel {
+			name = "cancel"
+		}
+		t.Run(name, func(t *testing.T) {
+			// Keep the socket name below the platform's sun_path limit.
+			dir, err := os.MkdirTemp("", "bridge-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.RemoveAll(dir)
+			addr := &net.UnixAddr{Net: "unix", Name: filepath.Join(dir, "sock")}
+			l, err := net.ListenUnix("unix", addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
 			b := protocol.Sandbox{ID: "sandbox", VolumeID: "vol-data", WorkDiskID: "work", Project: "project"}
+			session := new(bridgeSession)
+			src := sessionSource{t.Context(), func() (RemoteSession, error) { return session, nil }}
+			// Inject only the credential lookup. Dial and accept real sockets
+			// in FIFO order and wait for both the listener and session to exit.
+			ids := make(chan int32, 32)
+			peer := func(c *net.UnixConn, uid int) (int32, error) {
+				pid := <-ids
+				if uid != 0 || pid < 0 {
+					return 0, errors.New("wrong uid")
+				}
+				return pid, nil
+			}
+			done := make(chan error, 1)
+			go func() {
+				ctrl, data, err := acceptBridge(l, b, peer)
+				if err == nil {
+					err = src.serve(ctrl, data)
+				}
+				done <- err
+			}()
+			dial := func(pid int32) *net.UnixConn {
+				t.Helper()
+				ids <- pid
+				c, err := net.DialUnix("unix", nil, addr)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { c.Close() })
+				if err := c.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				return c
+			}
+			closed := func(c *net.UnixConn) {
+				t.Helper()
+				if _, err := c.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+					t.Fatal("peer not closed", err)
+				}
+			}
+			bind := func(pid int32, target protocol.Sandbox) *net.UnixConn {
+				t.Helper()
+				c := dial(pid)
+				if err := binary.Write(c, binary.BigEndian, bridgeBinding(target)); err != nil {
+					t.Fatal(err)
+				}
+				return c
+			}
+			closed(dial(-1))
+			closed(dial(0))
+			early := dial(11)
+			if err := early.CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			closed(early)
+			wrong := b
+			wrong.VolumeID = "vol-other"
+			closed(bind(12, wrong))
+			stray := bind(13, b)
+			control := bind(14, b)
+			closed(dial(-2))
+			closed(bind(15, wrong))
+			if cancel {
+				l.Close()
+				closed(control)
+			} else {
+				data := dial(14)
+				var size uint64
+				if err := binary.Read(control, binary.BigEndian, &size); err != nil || size != session.Size() {
+					t.Fatal(size, err)
+				}
+				data.Close()
+				if _, err := control.Write([]byte{sealRequest}); err != nil {
+					t.Fatal(err)
+				}
+				var ack [1]byte
+				if _, err := io.ReadFull(control, ack[:]); err != nil || ack[0] != sealComplete {
+					t.Fatal("handoff", err)
+				}
+				closed(control)
+			}
+			closed(stray)
+			select {
+			case err := <-done:
+				if cancel && !errors.Is(err, net.ErrClosed) || !cancel && err != nil || session.closed == cancel || session.hibernated == cancel {
+					t.Fatal("unexpected bridge result", session, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("bridge did not exit")
+			}
+			if _, err := os.Lstat(addr.Name); !os.IsNotExist(err) {
+				t.Fatal("listener still present", err)
+			}
+		})
+	}
+}
+
+func TestBDSBridgeHandoff(t *testing.T) {
+	for _, mode := range []string{"clean", "lost", "seal failure"} {
+		t.Run(mode, func(t *testing.T) {
 			s := &bridgeSession{fail: mode == "seal failure"}
 			src := sessionSource{t.Context(), func() (RemoteSession, error) { return s, nil }}
 			ctrl, peer := net.Pipe()
@@ -48,20 +165,7 @@ func TestBDSBridgeHandoff(t *testing.T) {
 			defer kernel.Close()
 			peer.SetDeadline(time.Now().Add(3 * time.Second))
 			done := make(chan error, 1)
-			go func() { done <- src.serve(ctrl, data, b) }()
-			target := b
-			if mode == "mismatch" {
-				target.VolumeID = "vol-other"
-			}
-			if err := binary.Write(peer, binary.BigEndian, bridgeBinding(target)); err != nil {
-				t.Fatal(err)
-			}
-			if mode == "mismatch" {
-				if <-done == nil || s.closed {
-					t.Fatal("opened wrong volume")
-				}
-				return
-			}
+			go func() { done <- src.serve(ctrl, data) }()
 			var size uint64
 			if err := binary.Read(peer, binary.BigEndian, &size); err != nil || size != 4096 {
 				t.Fatal(size, err)

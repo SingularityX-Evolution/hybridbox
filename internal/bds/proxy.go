@@ -42,11 +42,16 @@ func (p *ProxyBackend) request(ctx context.Context, method string, k Digest, dat
 	if err != nil {
 		return nil, fmt.Errorf("%w (%s transport)", errProxy, method)
 	}
-	if resp.StatusCode == 403 || resp.StatusCode == 409 || resp.StatusCode == 401 || resp.StatusCode == 404 {
+	fenced := resp.StatusCode == 403 || resp.StatusCode == 409 || resp.StatusCode == 401 || resp.StatusCode == 404
+	if fenced && p.Revoke != nil {
+		p.Revoke()
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// Preserve HTTP/1.1 connection reuse for small proxy errors.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	}
+	if fenced {
 		resp.Body.Close()
-		if p.Revoke != nil {
-			p.Revoke()
-		}
 		return nil, ErrFenced
 	}
 	return resp, nil

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -85,6 +86,72 @@ func TestVolumeRenewal(t *testing.T) {
 					t.Fatal("writer revived")
 				}
 			})
+		})
+	}
+}
+
+func TestVolumeEpochRetirement(t *testing.T) {
+	for _, mode := range []string{"clean", "sibling", "failed-seal", "failed-release", "abandon"} {
+		t.Run(mode, func(t *testing.T) {
+			b := VolumeBinding{VolumeID: "vol-data", NodeID: "node", SandboxID: "sandbox", InstanceID: "agent", NodeLeaseEpoch: 1, WriterEpoch: 2}
+			control := volumeRPC(func(ctx context.Context, r *protocol.VolumeLeaseResponse) error {
+				r.ServerTime = time.Now()
+				r.NewWriter = true
+				r.Volume = protocol.Volume{ID: b.VolumeID, AttachedNodeID: b.NodeID, AttachedSandboxID: b.SandboxID, NodeLeaseEpoch: b.NodeLeaseEpoch,
+					SizeBytes: 4096, WriterEpoch: b.WriterEpoch, State: protocol.VolumeAttached, Unsealed: true, LeaseExpiresAt: r.ServerTime.Add(15 * time.Second)}
+				return nil
+			})
+			state := t.TempDir()
+			parent := filepath.Join(state, "bds", b.VolumeID)
+			dir := filepath.Join(parent, "2")
+			s, err := openManagedVolume(state, b, func(path string) (*VolumeSession, error) {
+				return OpenVolume(t.Context(), volumeReleaseRPC{control, mode == "failed-release"}, b, path, func(m bds.ManifestStore) (bds.ObjectBackend, error) {
+					return &bds.ProxyBackend{ManifestStore: m}, nil
+				})
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			sibling := filepath.Join(parent, "1")
+			if mode == "sibling" {
+				if err := os.Mkdir(sibling, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "failed-seal" {
+				if err := s.Write(t.Context(), 0, make([]byte, bds.PageSize), true); err != nil {
+					t.Fatal(err)
+				}
+				s.authority.fence.Revoke()
+			}
+			if mode == "abandon" {
+				err = s.Close()
+			} else {
+				err = s.Hibernate(t.Context())
+			}
+			if (err != nil) != (mode == "failed-seal" || mode == "failed-release") {
+				t.Fatal("unexpected handoff result", err)
+			}
+			if mode == "clean" || mode == "sibling" {
+				if _, err := os.Stat(dir); !os.IsNotExist(err) {
+					t.Fatal("retired epoch remains", err)
+				}
+				if mode == "clean" {
+					if _, err := os.Stat(parent); !os.IsNotExist(err) {
+						t.Fatal("empty volume directory remains", err)
+					}
+				} else if _, err := os.Stat(sibling); err != nil {
+					t.Fatal("lost another epoch", err)
+				}
+				return
+			}
+			for _, name := range []string{"witness", "0000000000000000.wal"} {
+				info, err := os.Stat(filepath.Join(dir, name))
+				if err != nil || !info.Mode().IsRegular() || mode == "failed-seal" && info.Size() == 0 {
+					t.Fatal("lost recovery evidence", name, err)
+				}
+			}
 		})
 	}
 }

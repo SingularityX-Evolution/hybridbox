@@ -278,6 +278,43 @@ func activeVolume(v protocol.Volume, node string, lease protocol.NodeLease, req 
 		v.WriterEpoch == req.WriterEpoch && now.Before(v.LeaseExpiresAt)
 }
 
+// A terminal observation closes the run unless the node is still starting
+// it. Initial inspections often see an absent or stopped runtime.
+func retireStoppedVolume(b *protocol.Sandbox, startupPending bool) {
+	if startupPending {
+		return
+	}
+	switch b.Observed {
+	case "stopped", "deleted", "absent", "failed":
+		b.VolumeWriterEpoch = 0
+	}
+}
+
+// A cancelled startup loses its claim even when Desired is still running.
+// Keep VolumeID for delete protection. A deferred or stale operation must
+// never clear a different revision's reservation.
+func retireStartupVolume(tx *storeTx, op protocol.Operation) (*protocol.Sandbox, error) {
+	if op.Action != "create" && op.Action != "start" {
+		return nil, nil
+	}
+	b, err := get[protocol.Sandbox](tx, "sandbox", op.SandboxID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if b.Revision != op.ExpectedRevision || b.VolumeID == "" || b.Observed == "running" {
+		return nil, nil
+	}
+	if b.VolumeWriterEpoch == 0 {
+		// Snapshot timeout settlement may have already retired this run.
+		return &b, nil
+	}
+	b.VolumeWriterEpoch = 0
+	return &b, put(tx, "sandbox", b.ID, b)
+}
+
 // A stopped sandbox keeps its reference but gives up exclusive use.
 func volumeReferences(tx *storeTx, id, starting string, epoch uint64) error {
 	boxes, err := list[protocol.Sandbox](tx, "sandbox")

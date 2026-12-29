@@ -43,31 +43,16 @@ func startBridge(ctx context.Context, b protocol.Sandbox) (string, func(), error
 	if err != nil {
 		return "", nil, err
 	}
-	closeListener := func() { l.Close() }
+	accepted := make(chan struct{})
 	go func() {
-		defer closeListener()
-		control, err := l.AcceptUnix()
-		if err != nil {
-			return
+		control, data, err := acceptBridge(l, b, bridgePeer)
+		close(accepted)
+		if err == nil {
+			_ = source.serve(control, data)
 		}
-		defer control.Close()
-		pid, err := bridgePeer(control, 0)
-		if err != nil {
-			return
-		}
-		data, err := l.AcceptUnix()
-		if err != nil {
-			return
-		}
-		defer data.Close()
-		child, err := bridgePeer(data, 0)
-		if err != nil || child != pid {
-			return
-		}
-		closeListener()
-		_ = source.serve(control, data, b)
 	}()
-	return id, closeListener, nil
+	// Join the handshake only. An established session outlives the launch.
+	return id, func() { l.Close(); <-accepted }, nil
 }
 
 type remoteDrive struct {

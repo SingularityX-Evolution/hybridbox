@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -194,6 +195,7 @@ type VolumeSession struct {
 	*bds.Volume
 	authority *remoteManifest
 	closeIdle func()
+	retire    func()
 	cancel    context.CancelFunc
 	done      chan struct{}
 	mu        sync.Mutex
@@ -291,8 +293,13 @@ func (s *VolumeSession) Hibernate(ctx context.Context) error {
 	q := s.authority.request()
 	expected := encodedRoot(root)
 	q.ExpectedRoot = &expected
-	_, err = s.authority.call(ctx, "release", q)
-	return err
+	if _, err = s.authority.call(ctx, "release", q); err != nil {
+		return err
+	}
+	if s.retire != nil {
+		s.retire()
+	}
+	return nil
 }
 
 func (s *VolumeSession) Size() uint64 { return s.authority.size }
@@ -307,21 +314,53 @@ func (a *agent) withVolume(ctx context.Context, c protocol.Command) context.Cont
 		if b.NodeID != a.cfg.Client.NodeID || !protocol.ValidVolumeID(b.VolumeID) || b.Runtime != "linux-firecracker" || lease.InstanceID != a.instanceID || b.VolumeWriterEpoch == 0 || !a.current(c) {
 			return nil, bds.ErrFenced
 		}
-		dir := a.cfg.StateDir
-		for _, part := range []string{"bds", b.VolumeID, strconv.FormatUint(binding.WriterEpoch, 10)} {
-			child := filepath.Join(dir, part)
-			if err := os.Mkdir(child, 0700); err != nil && !errors.Is(err, os.ErrExist) {
-				return nil, err
-			}
-			info, err := os.Lstat(child)
-			if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
-				return nil, bds.ErrRange
-			}
-			if err = runtimeutil.SyncDir(dir); err != nil {
-				return nil, err
-			}
-			dir = child
-		}
-		return OpenRemoteVolume(lifetime, a.control, binding, dir)
+		return openManagedVolume(a.cfg.StateDir, binding, func(dir string) (*VolumeSession, error) {
+			return OpenRemoteVolume(lifetime, a.control, binding, dir)
+		})
 	})
+}
+
+// Only agent-owned epoch directories can be retired. Callers of OpenVolume
+// may supply other directories whose contents must survive a handoff.
+func openManagedVolume(stateDir string, b VolumeBinding, open func(string) (*VolumeSession, error)) (*VolumeSession, error) {
+	if !protocol.ValidVolumeID(b.VolumeID) || b.WriterEpoch == 0 {
+		return nil, bds.ErrRange
+	}
+	dir := stateDir
+	epoch := strconv.FormatUint(b.WriterEpoch, 10)
+	var info os.FileInfo
+	var err error
+	for _, part := range []string{"bds", b.VolumeID, epoch} {
+		child := filepath.Join(dir, part)
+		if err := os.Mkdir(child, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
+		info, err = os.Lstat(child)
+		if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+			return nil, bds.ErrRange
+		}
+		if err = runtimeutil.SyncDir(dir); err != nil {
+			return nil, err
+		}
+		dir = child
+	}
+	s, err := open(dir)
+	if err != nil {
+		return nil, err
+	}
+	s.retire = func() {
+		// Release is already committed. Leave unexpected local state alone
+		// and never turn a cleanup error into a failed handoff.
+		root, err := os.OpenRoot(filepath.Join(stateDir, "bds"))
+		if err == nil {
+			defer root.Close()
+			name := filepath.Join(b.VolumeID, epoch)
+			if current, err := root.Lstat(name); err == nil && os.SameFile(info, current) && root.RemoveAll(name) == nil {
+				_ = root.Remove(b.VolumeID) // Only succeeds if no other epoch remains.
+				return
+			}
+		}
+		log.Printf("volume_cleanup_incomplete volume=%s epoch=%d", b.VolumeID, b.WriterEpoch)
+	}
+	return s, nil
 }

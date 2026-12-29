@@ -2,6 +2,7 @@ package control
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -44,7 +45,7 @@ func volumeNode(t *testing.T, f *fixture, id, name string) (volumeWriter, protoc
 	return volumeWriter{protocol.VolumeLeaseRequest{InstanceID: lease.InstanceID, NodeLeaseEpoch: lease.Epoch}, n, device}, box
 }
 
-func (n volumeWriter) command(t *testing.T, f *fixture, op protocol.Operation) protocol.Command {
+func (n volumeWriter) desired(t *testing.T, f *fixture) protocol.Desired {
 	t.Helper()
 	status, raw := f.request(n.http, "", "GET", fmt.Sprintf("/v1/nodes/self/commands?instance_id=%s&lease_epoch=%d", n.InstanceID, n.NodeLeaseEpoch), "", nil)
 	for _, field := range []string{"AccessKey", "SecretKey", "SessionToken", "Credentials", "Authorization", "X-Amz-"} {
@@ -52,8 +53,12 @@ func (n volumeWriter) command(t *testing.T, f *fixture, op protocol.Operation) p
 			t.Fatalf("unexpected bucket field %s", field)
 		}
 	}
-	desired := decode[protocol.Desired](t, status, raw, 200)
-	for _, c := range desired.Commands {
+	return decode[protocol.Desired](t, status, raw, 200)
+}
+
+func (n volumeWriter) command(t *testing.T, f *fixture, op protocol.Operation) protocol.Command {
+	t.Helper()
+	for _, c := range n.desired(t, f).Commands {
 		if c.Operation.ID == op.ID {
 			return c
 		}
@@ -95,6 +100,139 @@ func (n volumeWriter) object(t *testing.T, f *fixture, id, key, method string, d
 	}
 }
 
+func TestVolumeReservationCleanup(t *testing.T) {
+	for _, mode := range []string{"failed-create", "cancelled-create", "cancelled-start"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newFixture(t, "operator")
+			v := createTestVolume(t, f)
+			a, first := volumeNode(t, f, v.ID, "first")
+			b, second := volumeNode(t, f, v.ID, "second")
+			f.s.cfg.VolumeObjects = func(string) (bds.ObjectBackend, error) { return bds.NewMemoryBackend(), nil }
+			load := func(id string) protocol.Sandbox {
+				t.Helper()
+				box, err := get[protocol.Sandbox](f.s.store.db, "sandbox", id)
+				if err != nil || box.VolumeID != v.ID {
+					t.Fatal("lost sandbox reference", err)
+				}
+				return box
+			}
+			queue := func(path string, body any) protocol.Operation {
+				t.Helper()
+				code, raw := f.request(f.client, f.alice, "POST", "/v1/sandboxes"+path, protocol.NewID("request"), body)
+				return decode[protocol.Operation](t, code, raw, 202)
+			}
+			action := func(n volumeWriter, name string) protocol.Operation {
+				t.Helper()
+				return queue("/"+n.SandboxID+"/actions", protocol.ActionRequest{Action: name, ExpectedRevision: load(n.SandboxID).Revision})
+			}
+			op := queue("", first)
+			a.SandboxID, a.WriterEpoch = op.SandboxID, 1
+			if mode != "cancelled-create" {
+				box := a.command(t, f, op).Sandbox
+				if box.VolumeWriterEpoch != 1 {
+					t.Fatal("missing initial reservation")
+				}
+				report := protocol.Report{InstanceID: a.InstanceID, LeaseEpoch: a.NodeLeaseEpoch}
+				report.Observations = []protocol.Observation{{SandboxID: box.ID, Revision: box.Revision, Generation: box.Generation, Runtime: protocol.RuntimeState{ID: box.ID, State: "absent"}}}
+				code, raw := f.request(a.http, "", "POST", "/v1/nodes/self/reports", "", report)
+				decode[protocol.ReportReceipt](t, code, raw, 200)
+				if load(box.ID).VolumeWriterEpoch != 1 {
+					t.Fatal("transient absence lost the reservation")
+				}
+				state := "absent"
+				if mode == "cancelled-start" {
+					state = "stopped"
+				}
+				report.Results = []protocol.OperationResult{{OperationID: op.ID, State: "failed", Runtime: protocol.RuntimeState{ID: box.ID, State: state}}}
+				code, raw = f.request(a.http, "", "POST", "/v1/nodes/self/reports", "", report)
+				decode[protocol.ReportReceipt](t, code, raw, 200)
+				if load(box.ID).VolumeWriterEpoch != 0 {
+					t.Fatal("failed launch retained reservation")
+				}
+				a.post(t, f, v.ID, "claim", 409)
+				if mode == "cancelled-start" {
+					if err := put(f.s.store.db, "node", a.node.ID, a.node); err != nil {
+						t.Fatal(err)
+					}
+					op = action(a, "start")
+				}
+			}
+			if mode != "failed-create" {
+				box := load(a.SandboxID)
+				if box.VolumeWriterEpoch != 1 {
+					t.Fatal("missing reservation before cancellation")
+				}
+				box.AccessRevoked = true
+				if err := put(f.s.store.db, "sandbox", box.ID, box); err != nil {
+					t.Fatal(err)
+				}
+				desired := a.desired(t, f)
+				if len(desired.Commands) != 0 || len(desired.Sandboxes) != 1 || desired.Sandboxes[0].VolumeWriterEpoch != 0 {
+					t.Fatal("cancelled command or grant still visible")
+				}
+				cancelled, err := get[protocol.Operation](f.s.store.db, "operation", op.ID)
+				if err != nil || cancelled.State != "cancelled" || load(box.ID).VolumeWriterEpoch != 0 {
+					t.Fatal("cancellation was not persisted", err)
+				}
+				a.post(t, f, v.ID, "claim", 403)
+			}
+			next := queue("", second)
+			b.SandboxID, b.WriterEpoch = next.SandboxID, b.command(t, f, next).Sandbox.VolumeWriterEpoch
+			stale := b
+			stale.NodeLeaseEpoch++
+			stale.post(t, f, v.ID, "claim", 409)
+			if got := b.post(t, f, v.ID, "claim", 200); got.WriterEpoch != 1 {
+				t.Fatal("first writer epoch consumed by failed launch")
+			}
+			b.report(t, f, next, "running")
+			stop := action(b, "force-stop")
+			stopping := b.command(t, f, stop).Sandbox
+			var root string
+			b.ExpectedRoot = &root
+			b.post(t, f, v.ID, "release", 200)
+			if mode == "failed-create" {
+				obs := protocol.Observation{SandboxID: stopping.ID, Revision: stopping.Revision, Generation: stopping.Generation, Runtime: protocol.RuntimeState{ID: stopping.ID, State: "stopped"}}
+				code, raw := f.request(b.http, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{InstanceID: b.InstanceID, LeaseEpoch: b.NodeLeaseEpoch, Observations: []protocol.Observation{obs}})
+				decode[protocol.ReportReceipt](t, code, raw, 200)
+				if load(b.SandboxID).VolumeWriterEpoch != 0 {
+					t.Fatal("stop observation retained reservation")
+				}
+			}
+			b.report(t, f, stop, "stopped")
+			if load(b.SandboxID).VolumeWriterEpoch != 0 {
+				t.Fatal("force-stop retained reservation")
+			}
+			b.post(t, f, v.ID, "claim", 409)
+			remove := func(n volumeWriter) {
+				t.Helper()
+				op := action(n, "delete-compute")
+				n.command(t, f, op)
+				n.report(t, f, op, "deleted")
+			}
+			remove(b)
+			if code, _ := f.request(f.client, f.alice, "DELETE", "/v1/volumes/"+v.ID, "", nil); code != 409 {
+				t.Fatal("deleted volume still referenced by first sandbox", code)
+			}
+			remove(a)
+			if code, raw := f.request(f.client, f.alice, "DELETE", "/v1/volumes/"+v.ID, "", nil); code != 200 {
+				t.Fatal(code, string(raw))
+			}
+		})
+	}
+}
+
+type headFailure struct {
+	bds.ObjectBackend
+	key bds.Digest
+}
+
+func (h headFailure) Head(ctx context.Context, k bds.Digest) (int64, error) {
+	if k == h.key {
+		return 0, errors.New("storage unavailable")
+	}
+	return h.ObjectBackend.Head(ctx, k)
+}
+
 func TestVolumeSandboxHandoff(t *testing.T) {
 	f := newFixture(t, "operator")
 	v := createTestVolume(t, f)
@@ -102,6 +240,7 @@ func TestVolumeSandboxHandoff(t *testing.T) {
 	a, first := volumeNode(t, f, v.ID, "first")
 	b, second := volumeNode(t, f, v.ID, "second")
 	objects := &countedObjects{blobs: bds.NewMemoryBackend()}
+	unavailable := sha256.Sum256([]byte("unavailable"))
 	create := func(box protocol.Sandbox, token string, want int) protocol.Operation {
 		t.Helper()
 		code, body := f.request(f.client, token, "POST", "/v1/sandboxes", protocol.NewID("create"), box)
@@ -118,7 +257,7 @@ func TestVolumeSandboxHandoff(t *testing.T) {
 		if prefix != "bds/"+v.Project+"/"+v.ID {
 			return nil, errors.New("wrong prefix")
 		}
-		return objects, nil
+		return headFailure{objects, unavailable}, nil
 	}
 	create(first, f.bob, 403)
 	invalid := first
@@ -200,6 +339,8 @@ func TestVolumeSandboxHandoff(t *testing.T) {
 	large := bytes.Repeat([]byte{29}, (1<<20)+1)
 	digest := sha256.Sum256(large)
 	key := hex.EncodeToString(digest[:])
+	a.object(t, f, v.ID, key, "HEAD", nil, http.StatusNoContent)
+	a.object(t, f, v.ID, hex.EncodeToString(unavailable[:]), "HEAD", nil, http.StatusBadGateway)
 	a.object(t, f, v.ID, key, "PUT", large, 204)
 	a.object(t, f, v.ID, key, "PUT", data, 400)
 	a.object(t, f, v.ID, key, "DELETE", nil, 405)
