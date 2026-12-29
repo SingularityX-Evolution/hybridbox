@@ -1031,7 +1031,7 @@ func (h *Helper) start(ctx context.Context, r fcRecord, reservation *launchReser
 	// From this point capacity can verify the live VMM in its cgroup.
 	reservation.release()
 	for _, c := range h.bootCalls(r) {
-		if c.path == "/drives/bds-data" {
+		if c.path == dataDrivePath {
 			if e = h.startDrive(ctx, r); e != nil {
 				return state, e
 			}

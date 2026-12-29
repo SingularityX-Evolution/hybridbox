@@ -64,10 +64,15 @@ func (h *Helper) drivePolicy(r fcRecord) (BDSDrive, bool, error) {
 	return d, true, nil
 }
 
+// Firecracker resource IDs allow ASCII letters, digits and underscores.
+// The private block device path is independent of the API identifier.
+const dataDriveID = "bds_data"
+const dataDrivePath = "/drives/" + dataDriveID
+
 func (h *Helper) dataCall() bootCall {
 	disk, _ := h.Config.rates()
-	return bootCall{"/drives/bds-data", map[string]any{
-		"drive_id": "bds-data", "path_on_host": "/bds-data", "is_root_device": false,
+	return bootCall{dataDrivePath, map[string]any{
+		"drive_id": dataDriveID, "path_on_host": "/bds-data", "is_root_device": false,
 		"is_read_only": false, "cache_type": "Writeback", "rate_limiter": disk.limiter(),
 	}}
 }

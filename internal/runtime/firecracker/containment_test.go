@@ -300,7 +300,7 @@ func (j *jailFixture) serveAPI(t *testing.T, handler http.Handler) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := &http.Server{Handler: handler}
+	server := &http.Server{Handler: checkDriveIDs(handler)}
 	go server.Serve(listener)
 	t.Cleanup(func() { server.Close() })
 }

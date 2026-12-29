@@ -145,7 +145,7 @@ inherited lock against the state inode, confirms exclusive ownership and
 rechecks host policy and VMM identity. Every `bds.state.result` rename is
 followed by a directory sync. The child checks the host path and temporary
 jail node against the complete device number from the locked descriptor
-(NBD major 43 and exact minor). It submits an extra rate-limited `/drives/bds-data` with
+(NBD major 43 and exact minor). It submits an extra rate-limited `/drives/bds_data` with
 `cache_type: "Writeback"`, `is_root_device: false` and
 `is_read_only: false`, then unlinks the node. Local drives preserve the existing file-backed
 rootfs, workspace and overlay drive order.

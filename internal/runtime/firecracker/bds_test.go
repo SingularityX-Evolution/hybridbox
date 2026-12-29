@@ -74,7 +74,7 @@ func TestBDSWriteback(t *testing.T) {
 			if c.body["cache_type"] != nil || c.body["path_on_host"] != c.path[len("/drives"):]+".ext4" {
 				t.Fatal(c)
 			}
-		case "/drives/bds-data":
+		case "/drives/bds_data":
 			t.Fatal("default drive set changed")
 		}
 	}
@@ -83,7 +83,7 @@ func TestBDSWriteback(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := h.dataCall()
-	if !reflect.DeepEqual(original, h.bootCalls(r)) || c.path != "/drives/bds-data" || c.body["cache_type"] != "Writeback" || c.body["is_root_device"] != false || c.body["is_read_only"] != false || c.body["path_on_host"] != "/bds-data" || c.body["rate_limiter"] == nil {
+	if !reflect.DeepEqual(original, h.bootCalls(r)) || c.path != "/drives/bds_data" || c.body["drive_id"] != "bds_data" || c.body["cache_type"] != "Writeback" || c.body["is_root_device"] != false || c.body["is_read_only"] != false || c.body["path_on_host"] != "/bds-data" || c.body["rate_limiter"] == nil {
 		t.Fatal(c)
 	}
 	policy := h.Config.BDSVolumes["sandbox"]

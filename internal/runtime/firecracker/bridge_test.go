@@ -201,7 +201,7 @@ func TestBDSRemoteLaunch(t *testing.T) {
 		t.Fatal(policy, err)
 	}
 	calls := h.bootCalls(r)
-	if calls[2].path != "/drives/rootfs" || calls[3].path != "/drives/bds-data" || calls[3].body["cache_type"] != "Writeback" || calls[4].path != "/drives/workspace" {
+	if calls[2].path != "/drives/rootfs" || calls[3].path != "/drives/bds_data" || calls[3].body["cache_type"] != "Writeback" || calls[4].path != "/drives/workspace" {
 		t.Fatal("wrong remote drive order")
 	}
 	r.Blank = true
