@@ -462,7 +462,7 @@ func (s *Server) action(w http.ResponseWriter, r *http.Request, a actor, id stri
 		return e
 	}
 	for _, op := range ops {
-		if op.SandboxID == id && (op.State == "pending" || op.State == "running" || op.State == "unknown") {
+		if op.SandboxID == id && operationOutstanding(op.State) {
 			return fail(409, "operation_pending", "reconcile outstanding operation before another action")
 		}
 	}
@@ -590,4 +590,8 @@ func (s *Server) applyLifecycleAction(b *protocol.Sandbox, action string) {
 	b.Revision++
 	b.UpdatedAt = s.now()
 	b.Reason = ""
+}
+
+func operationOutstanding(state string) bool {
+	return state == "pending" || state == "running" || state == "unknown"
 }

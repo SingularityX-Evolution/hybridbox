@@ -1,10 +1,14 @@
 package storage
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/guest"
@@ -77,5 +81,91 @@ func TestTypedMountDiagnosticAndLifecycleProfiles(t *testing.T) {
 		} else if err := manager.UnmountProfiles(context.Background(), caller, sandbox, []protocol.StorageProfile{profile}); err != nil || !called {
 			t.Fatalf("typed unmount failed: %v", err)
 		}
+	}
+}
+
+func TestStorageSecretSizeEnvelope(t *testing.T) {
+	m := Manager{SecretDir: t.TempDir()}
+	if err := os.Chmod(m.SecretDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		size, outer int
+		ok          bool
+	}{{65536, 0, true}, {65536, 131072, true}, {65537, 0, false}, {1, 131073, false}} {
+		value := strings.Repeat("a\n", tc.size/2) + strings.Repeat("b", tc.size%2)
+		raw, _ := json.Marshal(map[string]string{"VALUE": value})
+		if tc.outer != 0 {
+			raw = append(raw, bytes.Repeat([]byte(" "), tc.outer-len(raw))...)
+		}
+		if err := os.WriteFile(filepath.Join(m.SecretDir, "large.json"), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := m.LoadPluginSecret("large")
+		if (err == nil) != tc.ok || tc.ok && got["VALUE"] != value {
+			t.Fatalf("value %d envelope %d: %v", tc.size, len(raw), err)
+		}
+	}
+}
+
+func TestStorageOfflineTypedApproval(t *testing.T) {
+	p := protocol.StorageProfile{ID: "remote", Project: "p", Name: "remote", Driver: "layerfs", LayerFS: &protocol.LayerFSConfig{StoreName: "sample", StoreDSNSecretRef: "dsn", Endpoint: "https://objects.example"}}
+	sb := protocol.Sandbox{Project: p.Project, NetworkPolicy: &protocol.NetworkPolicy{EgressMode: protocol.EgressModeDisabled}, Mounts: []protocol.Mount{{Dataset: p.ID, Target: "/data/shared", Required: true}}}
+	m := Manager{SecretDir: t.TempDir()}
+	if err := os.Chmod(m.SecretDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	routes := []guest.EndpointMapping{{Hostname: "db.example", Port: 5432, LoopbackIP: "127.80.0.1", ReversePort: 39001}, {Hostname: "objects.example", Port: 443, LoopbackIP: "127.80.0.2", ReversePort: 39002}}
+	for _, tc := range []struct {
+		dsn   string
+		count int
+		ok    bool
+	}{
+		{"postgres://user:private@db.example/db", 0, false},
+		{"postgres://user:private@db.example/db", 1, false},
+		{"postgres://user:private@db.example:5433/db", 2, false},
+		{"postgres://user:private@elsewhere.example/db", 2, false},
+		{"postgres://user:private@db.example/db?host=elsewhere.example", 2, false},
+		{"postgres://user:private@db.example/db?sslmode=require", 2, true},
+		{"private malformed DSN", 2, false},
+	} {
+		raw, _ := json.Marshal(map[string]string{"VALUE": tc.dsn})
+		if err := os.WriteFile(filepath.Join(m.SecretDir, "dsn.json"), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		m.PrepareNetwork = func(context.Context, protocol.Sandbox, protocol.StorageProfile) ([]guest.EndpointMapping, error) {
+			return routes[:tc.count], nil
+		}
+		calls := 0
+		caller := callerFunc(func(_ context.Context, r guest.Request) (guest.Reply, error) {
+			calls++
+			if !reflect.DeepEqual(r.Mount.Network, routes) || r.Action == "mount-health" && len(r.Mount.PluginSecrets) > 0 {
+				t.Fatal("lost approved routing or health carried credentials")
+			}
+			return guest.Reply{Mounted: true}, nil
+		})
+		results, err := m.MountAll(t.Context(), caller, sb, []protocol.StorageProfile{p})
+		if tc.ok {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = m.HealthProfiles(t.Context(), caller, sb, []protocol.StorageProfile{p}); err != nil || calls != 2 {
+				t.Fatal("health failed", err)
+			}
+		} else if err == nil || calls != 0 || results[0].Code != protocol.StorageNetworkUnapproved || strings.Contains(err.Error()+results[0].Error, "private") {
+			t.Fatalf("offline preflight failed: calls=%d", calls)
+		}
+	}
+	ssh := protocol.StorageProfile{Driver: "sshfs", SSHFS: &protocol.SSHFSConfig{Host: "db.example"}}
+	if requireTypedEndpoints(ssh, nil, routes) == nil {
+		t.Fatal("wrong SSH port approved")
+	}
+	routes[0].Port = 22
+	if requireTypedEndpoints(ssh, nil, routes) != nil {
+		t.Fatal("SSH default port rejected")
+	}
+	local := protocol.StorageProfile{Driver: "juicefs", JuiceFS: &protocol.JuiceFSConfig{MetaURLSecretRef: "meta"}}
+	if requireTypedEndpoints(local, map[string]map[string]string{"meta": {"VALUE": "sqlite3:///workspace/local.db"}}, nil) != nil {
+		t.Fatal("local SQLite requires no forward")
 	}
 }

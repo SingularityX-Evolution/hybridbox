@@ -133,6 +133,17 @@ hbx create research-data --egress offline --node studio --runtime mac-vz --envir
 hbx storage delete unused-profile
 ```
 
+Initial `MountAll` and `HealthProfiles` run before the creator or clash
+workload proxy starts. Configure `--storage-endpoints` on the node with exact
+DNS host and port approvals, including DSN metadata and object origins.
+
+| Workload egress | Typed storage at initial mount |
+| --- | --- |
+| `offline` | Local SQLite/file data or approved storage forwards only. An uncovered remote endpoint returns `storage_network_unapproved` before launch. |
+| `creator` | Use approved forwards or independently permitted guest routes. The creator proxy is unavailable during mount. |
+| `clash` (relay) | Use approved forwards or independently permitted guest routes. The workload relay is unavailable during mount. |
+| Direct (`host` or existing routing) | Without mappings, guest network policy controls reachability. Configured mappings must cover every declared remote endpoint. |
+
 For an offline consistent backup, stop the control process first. The command refuses an active state lock and an existing backup destination. Backups include the private CA and signing keys and must remain protected:
 
 ```sh

@@ -179,37 +179,41 @@ func (s *Server) storageProfiles(w http.ResponseWriter, r *http.Request, a actor
 		return fail(400, "invalid_request", "valid storage IDs and secret reference required")
 	}
 	v.Project = a.project
+	if e := storage.ValidateProfile(v); e != nil {
+		return fail(400, "invalid_request", e.Error())
+	}
+	if v.Driver != "" {
+		v, _ = protocol.NormalizeStorageProfile(v)
+	}
+	old, lookup := get[protocol.StorageProfile](s.store.db, "storage", v.ID)
+	if lookup == nil {
+		if !s.inProject(a, old.Project) {
+			return fail(404, "not_found", "storage profile not found")
+		}
+		old.Project = s.projectOf(old.Project)
+		// Only an unchanged legacy row predates secret registration.
+		if v.Driver == "" && !v.IsHostStorage() && reflect.DeepEqual(old, v) {
+			write(w, 200, publicStorageProfile(old))
+			return nil
+		}
+	} else if !errors.Is(lookup, sql.ErrNoRows) {
+		return databaseUnavailable()
+	}
 	if v.Driver == "" {
 		u, err := url.Parse(v.MetaURL)
 		if err != nil || u.User != nil {
 			return fail(400, "invalid_request", "legacy metadata URL user information is not accepted by this API")
 		}
 	}
-	if e := storage.ValidateProfile(v); e != nil {
-		return fail(400, "invalid_request", e.Error())
-	}
 	if e := s.validateStorageSecretRefs(v, a); e != nil {
 		return e
 	}
-	if v.Driver != "" {
-		normalized, err := protocol.NormalizeStorageProfile(v)
-		if err != nil {
-			return fail(400, "invalid_request", "invalid storage driver")
-		}
-		v = normalized
-	}
-	if old, e := get[protocol.StorageProfile](s.store.db, "storage", v.ID); e == nil {
-		if !s.inProject(a, old.Project) {
-			return fail(404, "not_found", "storage profile not found")
-		}
-		old.Project = s.projectOf(old.Project)
+	if lookup == nil {
 		if reflect.DeepEqual(old, v) {
-			write(w, 200, old)
+			write(w, 200, publicStorageProfile(old))
 			return nil
 		}
 		return fail(409, "immutable_profile", "create a new profile ID to change storage configuration")
-	} else if !errors.Is(e, sql.ErrNoRows) {
-		return databaseUnavailable()
 	}
 	err := s.tx(func(tx *storeTx) error {
 		if e := put(tx, "storage", v.ID, v); e != nil {

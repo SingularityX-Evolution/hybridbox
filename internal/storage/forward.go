@@ -49,7 +49,7 @@ func parseEndpoint(raw string) (endpoint, error) {
 	if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" || !guest.ValidEndpointHostname(u.Hostname()) {
 		return endpoint{}, errors.New("approved storage endpoint must have an explicit DNS hostname and no credentials")
 	}
-	defaultPort := map[string]int{"http": 80, "https": 443, "redis": 6379, "rediss": 6379, "postgres": 5432, "postgresql": 5432}
+	defaultPort := map[string]int{"ssh": 22, "http": 80, "https": 443, "redis": 6379, "rediss": 6379, "postgres": 5432, "postgresql": 5432}
 	port, ok := defaultPort[u.Scheme]
 	if !ok {
 		return endpoint{}, errors.New("unsupported approved storage endpoint scheme")
@@ -258,4 +258,89 @@ func RequireMetadataEndpoint(metaURL string, mappings []guest.EndpointMapping) e
 		}
 	}
 	return errors.New("metadata endpoint is not approved for strict storage forwarding")
+}
+
+// requireTypedEndpoints compares only in-memory authorities. A DSN parse error
+// may include the whole secret, so no parser error crosses this boundary.
+func requireTypedEndpoints(p protocol.StorageProfile, documents map[string]map[string]string, mappings []guest.EndpointMapping) error {
+	denied := &protocol.StorageDiagnostic{Code: protocol.StorageNetworkUnapproved, Message: "configure approved storage forwards for every remote host and port"}
+	covered := func(host string, port int) bool {
+		for _, m := range mappings {
+			if strings.EqualFold(m.Hostname, host) && m.Port == port {
+				return true
+			}
+		}
+		return false
+	}
+	var ref, origin, bucket string
+	switch p.Driver {
+	case protocol.StorageDriverSSHFS:
+		port := p.SSHFS.Port
+		if port == 0 {
+			port = 22
+		}
+		if !covered(p.SSHFS.Host, port) {
+			return denied
+		}
+		return nil
+	case protocol.StorageDriverLayerFS:
+		ref, origin, bucket = p.LayerFS.StoreDSNSecretRef, p.LayerFS.Endpoint, p.LayerFS.Bucket
+	case protocol.StorageDriverJuiceFS:
+		ref, origin, bucket = p.JuiceFS.MetaURLSecretRef, p.JuiceFS.Endpoint, p.JuiceFS.Bucket
+		if origin == "" && p.JuiceFS.StorageType != "" && p.JuiceFS.StorageType != "file" {
+			return denied
+		}
+	case protocol.StorageDriverOSSFS:
+		origin = p.OSSFS.Endpoint
+	default:
+		return denied
+	}
+	if ref != "" {
+		u, err := url.Parse(documents[ref]["VALUE"])
+		if err != nil || u.Opaque != "" || u.Fragment != "" {
+			return denied
+		}
+		// Do not accept DSN parameters that can select a different server.
+		q, err := url.ParseQuery(u.RawQuery)
+		if err != nil {
+			return denied
+		}
+		for key := range q {
+			switch strings.ToLower(key) {
+			case "sslmode", "connect_timeout", "application_name", "timeout":
+			default:
+				return denied
+			}
+		}
+		if u.Scheme == "sqlite3" && p.Driver == protocol.StorageDriverJuiceFS {
+			if u.Host != "" || !strings.HasPrefix(u.Path, "/") {
+				return denied
+			}
+		} else {
+			switch u.Scheme {
+			case "postgres", "postgresql":
+			case "redis", "rediss":
+				if p.Driver != protocol.StorageDriverJuiceFS {
+					return denied
+				}
+			default:
+				return denied
+			}
+			u.User = nil
+			u.RawQuery = ""
+			ep, err := parseEndpoint(u.String())
+			if err != nil || !covered(ep.host, ep.port) {
+				return denied
+			}
+		}
+	}
+	if origin != "" {
+		ep, err := parseEndpoint(origin)
+		if err != nil || !covered(ep.host, ep.port) {
+			return denied
+		}
+	} else if bucket != "" {
+		return denied
+	}
+	return nil
 }

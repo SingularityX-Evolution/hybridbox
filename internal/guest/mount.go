@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,38 +21,14 @@ import (
 
 // ValidateMetaURL disallows credentials in durable metadata/profile state.
 // Passwords are supplied separately through the private stdin helper channel.
-func ValidateMetaURL(raw string) error {
-	if raw == "" || len(raw) > 4096 || strings.ContainsAny(raw, "\x00\r\n") {
-		return errors.New("invalid metadata endpoint")
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return errors.New("invalid metadata endpoint")
-	}
-	switch u.Scheme {
-	case "redis", "rediss", "sqlite3", "postgres", "postgresql":
-	default:
-		return errors.New("unsupported metadata engine")
-	}
-	if u.User != nil {
-		if _, ok := u.User.Password(); ok {
-			return errors.New("metadata password must use secret reference")
-		}
-	}
-	if u.RawQuery != "" || u.Fragment != "" {
-		return errors.New("metadata endpoint query/fragment is not supported; use secret reference")
-	}
-	if u.Scheme != "sqlite3" && u.Host == "" {
-		return errors.New("metadata endpoint host missing")
-	}
-	return nil
-}
+func ValidateMetaURL(raw string) error { return protocol.ValidateLegacyMetaURL(raw) }
+
 func ValidateMount(r MountRequest) error {
 	if !protocol.ValidID(r.ID) {
 		return errors.New("invalid storage dataset ID")
 	}
 	if r.Profile != nil {
-		if r.Profile.Driver == "" || r.Profile.ID != r.ID || r.MetaURL != "" || len(r.Secrets) != 0 {
+		if (r.Profile.ReadOnly && !r.ReadOnly) || r.Profile.Driver == "" || r.Profile.ID != r.ID || r.MetaURL != "" || len(r.Secrets) != 0 {
 			return errors.New("invalid typed storage mount request")
 		}
 		if err := protocol.ValidateStorageMountTarget(r.Target); err != nil {
@@ -68,12 +43,12 @@ func ValidateMount(r MountRequest) error {
 		}
 		for ref, document := range r.PluginSecrets {
 			value, ok := document["VALUE"]
-			if !allowed[ref] || !ok || value == "" || len(document) != 1 || strings.ContainsRune(value, 0) || len(value) > 65536 {
+			if !allowed[ref] || !ok || value == "" || len(document) != 1 || strings.ContainsRune(value, 0) || len(value) > protocol.MaxStorageSecretValue {
 				return errors.New("invalid typed storage secret document")
 			}
 		}
 	} else {
-		if len(r.PluginSecrets) != 0 || !strings.HasPrefix(r.Target, "/data/") || filepath.Clean(r.Target) != r.Target || strings.ContainsAny(r.Target, "\x00\n\r\t") {
+		if len(r.PluginSecrets) != 0 || protocol.ValidateDatasetTarget(protocol.StorageProfile{}, r.Target) != nil {
 			return errors.New("mount target must be a clean child of /data")
 		}
 		if r.MetaURL != "" {
@@ -116,6 +91,13 @@ func handleMount(parent context.Context, action string, r MountRequest) (reply R
 		return handleTypedPluginMount(ctx, action, r)
 	}
 	dir := mountDir(r)
+	// Older journals may lack a profile. Recover only an owned typed record
+	// on teardown, never let an untyped request fall through to legacy tools.
+	if action == "unmount" {
+		if record, ok := typedRecord(dir, r); ok {
+			return handleTypedPluginMount(ctx, action, record)
+		}
+	}
 	unit := "sbx-jfs-" + filepath.Base(dir)
 	mounted, ro, err := mountStatus(r.Target)
 	if err != nil {
@@ -267,7 +249,7 @@ func handleMount(parent context.Context, action string, r MountRequest) (reply R
 	}
 	for i := 0; i < 300; i++ {
 		if len(r.Network) > 0 {
-			if _, publishErr := publishNamespacedMount(ctx, unit, r.Target); publishErr != nil {
+			if _, publishErr := publishNamespacedMount(ctx, unit, r.Target, false); publishErr != nil {
 				_ = quietCommand(ctx, "/usr/bin/systemctl", "stop", unit)
 				return Reply{Error: "cannot publish namespaced dataset mount: " + publishErr.Error()}
 			}
@@ -308,8 +290,8 @@ func handleMount(parent context.Context, action string, r MountRequest) (reply R
 // that namespace cannot propagate to the guest's main namespace. Bind the
 // verified FUSE mount out through the unit's /proc root so users see the same
 // filesystem while the FUSE process retains its private hostname resolution.
-func publishNamespacedMount(ctx context.Context, unit, target string) (bool, error) {
-	if mounted, _, err := mountStatus(target); mounted || err != nil {
+func publishNamespacedMount(ctx context.Context, unit, target string, typed bool) (bool, error) {
+	if mounted, _, err := storageMountStatus(target, typed); mounted || err != nil {
 		return mounted, err
 	}
 	cmd := exec.CommandContext(ctx, "/usr/bin/systemctl", "show", "--property=MainPID", "--value", unit)
@@ -326,7 +308,7 @@ func publishNamespacedMount(ctx context.Context, unit, target string) (bool, err
 	if err != nil {
 		return false, nil
 	}
-	mounted, _, err := parseMountInfo(file, target)
+	mounted, _, err := parseStorageMountInfo(file, target, typed)
 	_ = file.Close()
 	if err != nil || !mounted {
 		return false, err
@@ -334,17 +316,16 @@ func publishNamespacedMount(ctx context.Context, unit, target string) (bool, err
 	if err = cloneMount(pid, target); err != nil {
 		return false, err
 	}
-	if mounted, _, err = mountStatus(target); err != nil || !mounted {
+	if mounted, _, err = storageMountStatus(target, typed); err != nil || !mounted {
 		_ = quietCommand(ctx, "/bin/umount", "-i", target)
-		return false, errors.New("published mount is not JuiceFS")
+		return false, errors.New("published mount is not an approved FUSE type")
 	}
 	return true, nil
 }
 func quietCommand(ctx context.Context, path string, args ...string) error {
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root"}
-	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
+	cmd.WaitDelay = 2 * time.Second
 	return cmd.Run()
 }
 
@@ -398,14 +379,20 @@ func safeMkdir(path string, mode os.FileMode) error {
 	return nil
 }
 func mountStatus(target string) (bool, bool, error) {
+	return storageMountStatus(target, false)
+}
+func storageMountStatus(target string, typed bool) (bool, bool, error) {
 	f, err := os.Open("/proc/self/mountinfo")
 	if err != nil {
 		return false, false, err
 	}
 	defer f.Close()
-	return parseMountInfo(f, target)
+	return parseStorageMountInfo(f, target, typed)
 }
 func parseMountInfo(r io.Reader, target string) (bool, bool, error) {
+	return parseStorageMountInfo(r, target, false)
+}
+func parseStorageMountInfo(r io.Reader, target string, typed bool) (bool, bool, error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 4096), 1<<20)
 	for scanner.Scan() {
@@ -422,7 +409,7 @@ func parseMountInfo(r io.Reader, target string) (bool, bool, error) {
 		if path != target {
 			continue
 		}
-		if !strings.HasPrefix(right[0], "fuse") {
+		if right[0] != "fuse.juicefs" && !(typed && strings.HasPrefix(right[0], "fuse.") && len(right[0]) > 5) {
 			return false, false, fmt.Errorf("target is occupied by another filesystem")
 		}
 		ro := false

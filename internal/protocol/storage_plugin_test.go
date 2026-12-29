@@ -135,3 +135,38 @@ func TestStorageProfileRejectsMismatchedAndMultipleConfigs(t *testing.T) {
 		t.Fatal("credentialed endpoint accepted")
 	}
 }
+
+func TestStorageBackendDisjointUnion(t *testing.T) {
+	host := StorageProfile{ID: "data", Name: "data", Project: "p", ReadOnly: true, MetaURL: "host://data"}
+	legacy := host
+	legacy.MetaURL = "redis://metadata.example/0"
+	legacy.SecretRef = "key"
+	for _, p := range []StorageProfile{host, legacy} {
+		if err := ValidateStorageProfile(p); err != nil {
+			t.Fatal(err)
+		}
+		for _, typed := range validTypedProfiles() {
+			for _, driver := range []string{"", typed.Driver} {
+				mixed := typed
+				mixed.ID, mixed.MetaURL, mixed.ReadOnly, mixed.Driver = p.ID, p.MetaURL, true, driver
+				if ValidateStorageProfile(mixed) == nil {
+					t.Fatalf("mixed backend accepted for %s", typed.Driver)
+				}
+			}
+		}
+	}
+	host.SecretRef = legacy.SecretRef
+	if ValidateStorageProfile(host) == nil {
+		t.Fatal("host with a legacy secret accepted")
+	}
+	typed := validTypedProfiles()[0]
+	typed.SecretRef = legacy.SecretRef
+	if ValidateStorageProfile(typed) == nil {
+		t.Fatal("typed config with a legacy secret accepted")
+	}
+	typed = validTypedProfiles()[0]
+	typed.Driver = StorageDriverJuiceFS
+	if ValidateStorageProfile(typed) == nil {
+		t.Fatal("mismatched typed config accepted")
+	}
+}

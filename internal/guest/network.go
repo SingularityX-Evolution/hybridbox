@@ -16,7 +16,7 @@ import (
 )
 
 // EndpointMapping preserves the service's original DNS name and TCP port. A
-// private /etc/hosts is visible only inside the JuiceFS systemd unit. The helper
+// private /etc/hosts is visible only inside the FUSE systemd unit. The helper
 // proxy accepts on a reserved loopback address and connects to a dynamic SSH
 // reverse port; it cannot choose or reach any host-side destination.
 type EndpointMapping struct {
@@ -85,6 +85,40 @@ func storageHosts(mappings []EndpointMapping) (string, error) {
 
 func networkUnit(dir string) string { return "sbx-net-" + filepath.Base(dir) }
 
+// A reconnect may change the dynamic reverse port but never the approved
+// route or its private address. The daemon retains its original hosts file.
+func sameStorageEndpoints(old, next []EndpointMapping) bool {
+	if len(old) != len(next) {
+		return false
+	}
+	routes := map[EndpointMapping]bool{}
+	for _, m := range old {
+		m.ReversePort = 0
+		routes[m] = true
+	}
+	for _, m := range next {
+		m.ReversePort = 0
+		if !routes[m] {
+			return false
+		}
+	}
+	return true
+}
+
+func storageListenersReady(ctx context.Context, mappings []EndpointMapping) bool {
+	dialer := net.Dialer{Timeout: 100 * time.Millisecond}
+	for _, m := range mappings {
+		for _, addr := range []string{net.JoinHostPort(m.LoopbackIP, strconv.Itoa(m.Port)), net.JoinHostPort("127.0.0.1", strconv.Itoa(m.ReversePort))} {
+			conn, err := dialer.DialContext(ctx, "tcp", addr)
+			if err != nil {
+				return false
+			}
+			_ = conn.Close()
+		}
+	}
+	return true
+}
+
 func prepareStorageNetwork(ctx context.Context, dir string, mappings []EndpointMapping) error {
 	hosts, err := storageHosts(mappings)
 	if err != nil {
@@ -93,7 +127,7 @@ func prepareStorageNetwork(ctx context.Context, dir string, mappings []EndpointM
 	request, _ := json.Marshal(Request{Action: "serve-storage-network", Network: mappings})
 	path := filepath.Join(dir, "network.json")
 	existing, _ := os.ReadFile(path)
-	if string(existing) == string(request) && quietCommand(ctx, "/usr/bin/systemctl", "is-active", "--quiet", networkUnit(dir)) == nil {
+	if string(existing) == string(request) && quietCommand(ctx, "/usr/bin/systemctl", "is-active", "--quiet", networkUnit(dir)) == nil && storageListenersReady(ctx, mappings) {
 		return nil
 	}
 	if err = quietCommand(ctx, "/usr/bin/systemctl", "stop", networkUnit(dir)); err != nil {
@@ -103,7 +137,7 @@ func prepareStorageNetwork(ctx context.Context, dir string, mappings []EndpointM
 		return err
 	}
 	// Preserve the inode: a running FUSE unit may have bind-mounted this file.
-	if err = os.WriteFile(filepath.Join(dir, "hosts"), []byte(hosts), 0600); err != nil {
+	if err = os.WriteFile(filepath.Join(dir, "hosts"), []byte(hosts), 0644); err != nil {
 		return err
 	}
 	args := []string{"--quiet", "--collect", "--unit=" + networkUnit(dir),
@@ -113,16 +147,7 @@ func prepareStorageNetwork(ctx context.Context, dir string, mappings []EndpointM
 		return errors.New("storage network unit failed")
 	}
 	for i := 0; i < 50; i++ {
-		ready := true
-		for _, m := range mappings {
-			conn, err := (&net.Dialer{Timeout: 100 * time.Millisecond}).DialContext(ctx, "tcp", net.JoinHostPort(m.LoopbackIP, strconv.Itoa(m.Port)))
-			if err != nil {
-				ready = false
-				break
-			}
-			_ = conn.Close()
-		}
-		if ready {
+		if storageListenersReady(ctx, mappings) && quietCommand(ctx, "/usr/bin/systemctl", "is-active", "--quiet", networkUnit(dir)) == nil {
 			return nil
 		}
 		select {
@@ -135,6 +160,10 @@ func prepareStorageNetwork(ctx context.Context, dir string, mappings []EndpointM
 }
 
 func serveStorageNetwork(parent context.Context, mappings []EndpointMapping) error {
+	return listenStorageNetwork(parent, mappings, net.Listen)
+}
+
+func listenStorageNetwork(parent context.Context, mappings []EndpointMapping, listen func(string, string) (net.Listener, error)) error {
 	if err := ValidateEndpointMappings(mappings); err != nil {
 		return err
 	}
@@ -147,7 +176,7 @@ func serveStorageNetwork(parent context.Context, mappings []EndpointMapping) err
 		}
 	}()
 	for _, m := range mappings {
-		l, err := net.Listen("tcp", net.JoinHostPort(m.LoopbackIP, strconv.Itoa(m.Port)))
+		l, err := listen("tcp", net.JoinHostPort(m.LoopbackIP, strconv.Itoa(m.Port)))
 		if err != nil {
 			return err
 		}

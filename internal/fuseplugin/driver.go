@@ -18,6 +18,9 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
+// ErrCredentialCleanup is reported independently of the launch outcome.
+var ErrCredentialCleanup = Diagnostic(protocol.StorageMountFailed, "temporary credential cleanup incomplete")
+
 type Driver struct {
 	Name       string
 	Binary     string
@@ -25,6 +28,8 @@ type Driver struct {
 	MountRoot  string
 	FuseDevice string
 	LookPath   func(string) (string, error)
+	// Command optionally scopes a launch to a guest service with private DNS.
+	Command func(context.Context, string, string, []string) *exec.Cmd
 
 	mu      sync.Mutex
 	mounted map[string]bool
@@ -62,7 +67,7 @@ func secretValue(secrets map[string]map[string]string, ref string) (string, erro
 		return "", errors.New("storage secret document unavailable")
 	}
 	value, ok := document["VALUE"]
-	if !ok || value == "" || len(document) != 1 || strings.ContainsRune(value, 0) {
+	if !ok || value == "" || len(document) != 1 || len(value) > protocol.MaxStorageSecretValue || strings.ContainsRune(value, 0) {
 		return "", errors.New("invalid storage secret document")
 	}
 	return value, nil
@@ -171,15 +176,14 @@ func (d *Driver) Mount(ctx context.Context, p protocol.StorageProfile, mount pro
 	if err != nil {
 		return errors.New("storage credential directory unavailable")
 	}
-	if err := os.Chmod(dir, 0700); err != nil {
-		_ = os.RemoveAll(dir)
-		return errors.New("storage credential directory unavailable")
-	}
 	defer func() {
-		if err := os.RemoveAll(dir); err != nil && retErr == nil {
-			retErr = Diagnostic(protocol.StorageMountFailed, "temporary credential cleanup failed")
+		if err := os.RemoveAll(dir); err != nil {
+			retErr = errors.Join(retErr, ErrCredentialCleanup)
 		}
 	}()
+	if err := os.Chmod(dir, 0700); err != nil {
+		return errors.New("storage credential directory unavailable")
+	}
 
 	args := []string{"mount"}
 	stage := func(ref, name, flag string) error {
@@ -265,20 +269,22 @@ func (d *Driver) Mount(ctx context.Context, p protocol.StorageProfile, mount pro
 	default:
 		return Diagnostic(protocol.InvalidStorageDriver, "unsupported storage driver")
 	}
-	if mount.ReadOnly {
+	if mount.ReadOnly || p.ReadOnly {
 		args = append(args, "--read-only")
 	}
 	args = append(args, target)
 	if info, err := os.Lstat(target); err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return Diagnostic(protocol.InvalidMountTarget, "mount target changed before plugin launch")
 	}
-	cmd := exec.CommandContext(ctx, d.Binary, args...)
+	var cmd *exec.Cmd
+	if d.Command != nil {
+		cmd = d.Command(ctx, dir, d.Binary, args)
+	} else {
+		cmd = exec.CommandContext(ctx, d.Binary, args...)
+	}
 	cmd.Dir = dir
 	cmd.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=" + dir}
-	cmd.Stdin = nil
-	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
-	if err := cmd.Run(); err != nil {
+	if err := runSilent(cmd); err != nil {
 		return Diagnostic(protocol.StorageMountFailed, "storage plugin mount failed; plugin output withheld")
 	}
 	d.mu.Lock()
@@ -315,15 +321,20 @@ func (d *Driver) Unmount(ctx context.Context, mount protocol.Mount) error {
 	}
 	for attempt := 0; attempt < 3; attempt++ {
 		for _, name := range []string{"fusermount3", "fusermount", "umount"} {
+			if ctx.Err() != nil {
+				return Diagnostic(protocol.StorageUnmountFailed, "storage unmount cancelled")
+			}
 			path, err := lookPath(name)
 			if err != nil {
 				continue
 			}
-			cmd := exec.CommandContext(ctx, path, "-u", target)
+			flag := "-u"
+			if name == "umount" {
+				flag = "--"
+			}
+			cmd := exec.CommandContext(ctx, path, flag, target)
 			cmd.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
-			cmd.Stdout = io.Discard
-			cmd.Stderr = io.Discard
-			if err := cmd.Run(); err == nil {
+			if err := runSilent(cmd); err == nil {
 				d.mu.Lock()
 				delete(d.mounted, mount.Target)
 				delete(d.claims, mount.Target)
@@ -343,4 +354,16 @@ func (d *Driver) Unmount(ctx context.Context, mount protocol.Mount) error {
 		}
 	}
 	return Diagnostic(protocol.StorageUnmountFailed, "storage unmount failed after bounded retries")
+}
+
+// Direct descriptors avoid copy goroutines waiting for a daemon to close pipes.
+func runSilent(cmd *exec.Cmd) error {
+	dev, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer dev.Close()
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = dev, dev, dev
+	cmd.WaitDelay = 2 * time.Second
+	return cmd.Run()
 }

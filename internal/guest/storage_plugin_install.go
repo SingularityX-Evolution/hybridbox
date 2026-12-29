@@ -12,10 +12,11 @@ import (
 	"path/filepath"
 	"runtime"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/fuseplugin"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
-const maxStoragePluginBinary = 160 << 20
+const maxStoragePluginBinary = fuseplugin.MaxBinarySize
 
 func ValidStoragePluginDriver(driver string) bool {
 	switch driver {
@@ -50,21 +51,16 @@ func VerifyStoragePlugin(raw []byte, driver, arch string) (string, error) {
 
 func installedStoragePlugin(driver string) Reply {
 	if !ValidStoragePluginDriver(driver) {
-		return Reply{Error: "invalid storage plugin driver"}
+		return Reply{ErrorCode: protocol.InvalidStorageDriver, Error: "invalid storage plugin driver"}
 	}
-	path := StoragePluginPath(driver)
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 || info.Size() > maxStoragePluginBinary {
-		return Reply{Error: "storage plugin binary unavailable"}
-	}
-	file, err := os.Open(path)
+	file, err := fuseplugin.OpenBinary(StoragePluginPath(driver), true)
 	if err != nil {
-		return Reply{Error: "storage plugin binary unavailable"}
+		return Reply{ErrorCode: protocol.StoragePluginNotInstalled, Error: "storage plugin binary unavailable"}
 	}
 	defer file.Close()
 	hash := sha256.New()
-	if _, err = io.Copy(hash, io.LimitReader(file, maxStoragePluginBinary+1)); err != nil {
-		return Reply{Error: "cannot verify storage plugin"}
+	if n, err := io.Copy(hash, io.LimitReader(file, maxStoragePluginBinary+1)); err != nil || n > maxStoragePluginBinary || n < 64 {
+		return Reply{ErrorCode: protocol.StorageInstallFailed, Error: "cannot verify storage plugin"}
 	}
 	return Reply{ArtifactSHA256: hex.EncodeToString(hash.Sum(nil))}
 }
@@ -72,49 +68,65 @@ func installedStoragePlugin(driver string) Reply {
 // InstallStoragePluginHelper installs only a validated Linux binary at a fixed
 // driver-owned path. The driver name is an enum, never a filesystem path.
 func InstallStoragePluginHelper(driver string, in io.Reader, out io.Writer) error {
+	reply, err := installStoragePlugin(driver, in)
+	if err != nil {
+		reply = Reply{ErrorCode: protocol.StorageInstallFailed, Error: "storage plugin installation rejected"}
+	}
+	return json.NewEncoder(out).Encode(reply)
+}
+
+func installStoragePlugin(driver string, in io.Reader) (Reply, error) {
 	if os.Geteuid() != 0 || !ValidStoragePluginDriver(driver) {
-		return errors.New("storage plugin installation requires guest root and a valid driver")
+		return Reply{}, errors.New("storage plugin installation requires guest root and a valid driver")
 	}
 	raw, err := io.ReadAll(io.LimitReader(in, maxStoragePluginBinary+1))
 	if err != nil || len(raw) > maxStoragePluginBinary {
-		return errors.New("cannot read storage plugin")
+		return Reply{}, errors.New("cannot read storage plugin")
 	}
 	digest, err := VerifyStoragePlugin(raw, driver, runtime.GOARCH)
 	if err != nil {
-		return err
+		return Reply{}, err
 	}
 	destination := StoragePluginPath(driver)
 	if err := safeMkdir(filepath.Dir(destination), 0755); err != nil {
-		return errors.New("unsafe storage plugin destination")
+		return Reply{}, errors.New("unsafe storage plugin destination")
 	}
 	if info, err := os.Lstat(destination); err == nil && !info.Mode().IsRegular() {
-		return errors.New("storage plugin destination is not a regular file")
+		return Reply{}, errors.New("storage plugin destination is not a regular file")
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+		return Reply{}, err
 	}
 	file, err := os.CreateTemp(filepath.Dir(destination), ".hbx-fuse-*")
 	if err != nil {
-		return err
+		return Reply{}, err
 	}
 	temporary := file.Name()
 	defer os.Remove(temporary)
 	if _, err = file.Write(raw); err != nil {
 		_ = file.Close()
-		return err
+		return Reply{}, err
+	}
+	if err = file.Chown(0, 0); err != nil {
+		_ = file.Close()
+		return Reply{}, err
 	}
 	if err = file.Chmod(0755); err != nil {
 		_ = file.Close()
-		return err
+		return Reply{}, err
 	}
 	if err = file.Sync(); err != nil {
 		_ = file.Close()
-		return err
+		return Reply{}, err
 	}
 	if err = file.Close(); err != nil {
-		return err
+		return Reply{}, err
 	}
 	if err = os.Rename(temporary, destination); err != nil {
-		return err
+		return Reply{}, err
 	}
-	return json.NewEncoder(out).Encode(Reply{ArtifactSHA256: digest})
+	verified := installedStoragePlugin(driver)
+	if verified.ArtifactSHA256 != digest {
+		return Reply{}, errors.New("installed file verification failed")
+	}
+	return verified, nil
 }

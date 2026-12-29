@@ -26,6 +26,12 @@ const (
 	StorageMountFailed        = "storage_mount_failed"
 	StorageMountUnavailable   = "storage_mount_unavailable"
 	StorageUnmountFailed      = "storage_unmount_failed"
+	StorageNetworkUnapproved  = "storage_network_unapproved"
+	StorageNetworkUnreachable = "storage_network_unreachable"
+	StorageInstallFailed      = "storage_install_failed"
+
+	HostStorageScheme     = "host-readonly://"
+	MaxStorageSecretValue = 64 << 10
 )
 
 // StorageSecret is project-scoped metadata for a node-provisioned secret. The
@@ -92,32 +98,68 @@ func storageDiagnostic(code, message string) error {
 	return &StorageDiagnostic{Code: code, Message: message}
 }
 
-// NormalizeStorageProfile resolves only the historical untyped JuiceFS form.
-// An omitted driver never makes an arbitrary or malformed record JuiceFS.
+// StorageErrorCode only publishes stable, known storage diagnostics.
+func StorageErrorCode(err error, fallback string) string {
+	var d *StorageDiagnostic
+	if errors.As(err, &d) && ValidStorageErrorCode(d.Code) {
+		return d.Code
+	}
+	return fallback
+}
+
+func ValidStorageErrorCode(code string) bool {
+	switch code {
+	case StoragePluginNotInstalled, FuseUnavailable, InvalidMountTarget, InvalidStorageDriver, InvalidStorageProfile,
+		StorageMountFailed, StorageMountUnavailable, StorageUnmountFailed, StorageNetworkUnapproved,
+		StorageNetworkUnreachable, StorageInstallFailed:
+		return true
+	}
+	return false
+}
+
+func (p StorageProfile) IsHostStorage() bool {
+	return strings.HasPrefix(p.MetaURL, HostStorageScheme) || strings.HasPrefix(p.MetaURL, "host://")
+}
+
+// NormalizeStorageProfile rejects ambiguous backend selection before dispatch.
+// The inferred legacy driver is for selection only, never for persistence.
 func NormalizeStorageProfile(p StorageProfile) (StorageProfile, error) {
+	configs := 0
+	for _, present := range []bool{p.LayerFS != nil, p.JuiceFS != nil, p.SSHFS != nil, p.OSSFS != nil} {
+		if present {
+			configs++
+		}
+	}
 	if p.Driver == "" {
-		if p.LayerFS != nil || p.JuiceFS != nil || p.SSHFS != nil || p.OSSFS != nil {
+		if configs != 0 {
 			return p, errors.New("typed storage config requires an explicit driver")
 		}
-		u, err := url.Parse(p.MetaURL)
-		if err != nil || u.Scheme == "" {
-			return p, errors.New("storage driver is required")
-		}
-		switch u.Scheme {
-		case "redis", "rediss", "postgres", "postgresql", "sqlite3":
-			p.Driver = StorageDriverJuiceFS
-		case "host-readonly":
+		if p.IsHostStorage() {
+			if !ValidID(p.ID) || (p.MetaURL != HostStorageScheme+p.ID && p.MetaURL != "host://"+p.ID) || !p.ReadOnly || p.SecretRef != "" {
+				return p, errors.New("host-readonly profile requires an exact opaque ID, read-only policy and no secret")
+			}
 			return p, nil
-		default:
-			return p, errors.New("unsupported storage driver")
 		}
+		if err := ValidateLegacyMetaURL(p.MetaURL); err != nil {
+			return p, err
+		}
+		p.Driver = StorageDriverJuiceFS
+		return p, nil
 	}
-	switch p.Driver {
-	case StorageDriverLayerFS, StorageDriverJuiceFS, StorageDriverSSHFS, StorageDriverOSSFS:
+	if p.MetaURL != "" || p.SecretRef != "" || configs != 1 {
+		return p, errors.New("typed storage requires exactly one driver config and no legacy fields")
+	}
+	switch {
+	case p.Driver == StorageDriverLayerFS && p.LayerFS != nil,
+		p.Driver == StorageDriverJuiceFS && p.JuiceFS != nil,
+		p.Driver == StorageDriverSSHFS && p.SSHFS != nil,
+		p.Driver == StorageDriverOSSFS && p.OSSFS != nil:
 	default:
-		return p, errors.New("unsupported storage driver")
+		return p, errors.New("unsupported or mismatched storage driver")
 	}
 	if p.SSHFS != nil {
+		cfg := *p.SSHFS
+		p.SSHFS = &cfg
 		if p.SSHFS.Port == 0 {
 			p.SSHFS.Port = 22
 		}
@@ -166,67 +208,33 @@ func ValidateStorageProfile(p StorageProfile) error {
 	if !ValidID(p.ID) || !ValidID(p.Name) || p.Project == "" {
 		return errors.New("invalid storage profile identity")
 	}
-	legacy := p.Driver == "" && p.LayerFS == nil && p.JuiceFS == nil && p.SSHFS == nil && p.OSSFS == nil
 	n, err := NormalizeStorageProfile(p)
 	if err != nil {
 		return err
-	}
-	if legacy {
-		if n.Driver == "" { // host-readonly is validated by its owning package.
-			return nil
-		}
-		if err := validateLegacyMetaURL(p.MetaURL); err != nil {
-			return err
-		}
-		if p.SecretRef != "" && !ValidID(p.SecretRef) {
-			return errors.New("invalid storage secret reference")
-		}
-		return nil
-	}
-	if p.MetaURL != "" || p.SecretRef != "" {
-		return errors.New("typed storage profiles must use driver-specific secret references")
-	}
-	configs := 0
-	for _, present := range []bool{p.LayerFS != nil, p.JuiceFS != nil, p.SSHFS != nil, p.OSSFS != nil} {
-		if present {
-			configs++
-		}
-	}
-	if configs != 1 {
-		return errors.New("exactly one driver-specific storage config is required")
 	}
 	for _, ref := range p.SecretRefs() {
 		if !ValidID(ref) {
 			return errors.New("invalid storage secret reference")
 		}
 	}
+	if p.Driver == "" {
+		return nil
+	}
 	switch n.Driver {
 	case StorageDriverLayerFS:
-		if n.LayerFS == nil {
-			return errors.New("layerfs config is required")
-		}
 		return validateLayerFS(*n.LayerFS)
 	case StorageDriverJuiceFS:
-		if n.JuiceFS == nil {
-			return errors.New("juicefs config is required")
-		}
 		return validateJuiceFS(*n.JuiceFS)
 	case StorageDriverSSHFS:
-		if n.SSHFS == nil {
-			return errors.New("sshfs config is required")
-		}
 		return validateSSHFS(*n.SSHFS)
 	case StorageDriverOSSFS:
-		if n.OSSFS == nil {
-			return errors.New("ossfs config is required")
-		}
 		return validateOSSFS(*n.OSSFS)
 	default:
 		return errors.New("unsupported storage driver")
 	}
 }
 
-func validateLegacyMetaURL(raw string) error {
+func ValidateLegacyMetaURL(raw string) error {
 	if raw == "" || len(raw) > 4096 || hasControl(raw) {
 		return errors.New("invalid legacy metadata URL")
 	}
@@ -240,7 +248,15 @@ func validateLegacyMetaURL(raw string) error {
 		}
 	}
 	switch u.Scheme {
-	case "redis", "rediss", "postgres", "postgresql", "sqlite3":
+	case "redis", "rediss", "postgres", "postgresql":
+		if u.Hostname() == "" {
+			return errors.New("metadata endpoint host missing")
+		}
+		return nil
+	case "sqlite3":
+		if u.Hostname() == "" && u.Path == "" {
+			return errors.New("metadata path missing")
+		}
 		return nil
 	default:
 		return errors.New("unsupported legacy metadata scheme")
@@ -408,6 +424,18 @@ func validFingerprint(s string) bool {
 func ValidateStorageMountTarget(target string) error {
 	if len(target) <= len("/data/") || !strings.HasPrefix(target, "/data/") || strings.Count(target, "/") != 2 || hasControl(target) || !ValidID(strings.TrimPrefix(target, "/data/")) {
 		return errors.New("mount target must be exactly /data/<mount_name>")
+	}
+	return nil
+}
+
+// ValidateDatasetTarget preserves existing legacy subdirectories on restart.
+// New sandbox creation still uses ValidateStorageMountTarget for every mount.
+func ValidateDatasetTarget(p StorageProfile, target string) error {
+	if p.Driver != "" || p.IsHostStorage() {
+		return ValidateStorageMountTarget(target)
+	}
+	if !strings.HasPrefix(target, "/data/") || path.Clean(target) != target || hasControl(target) {
+		return errors.New("mount target must be a clean child of /data")
 	}
 	return nil
 }

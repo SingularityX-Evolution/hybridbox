@@ -231,7 +231,7 @@ func TestRequiredMountFailureNeverReady(t *testing.T) {
 	a, _, g, c := fixture(t)
 	g.mountFails = true
 	driver := &testStorageDriver{name: "juicefs"}
-	a.storageByName = StorageRegistry{driver.Name(): driver}
+	a.storageByName = StorageRegistry{legacyJuiceFS: driver}
 	c.Sandbox.Mounts = []protocol.Mount{{Dataset: "market", Target: "/data/market", Required: true}}
 	c.StorageProfiles = []protocol.StorageProfile{{ID: "market", Name: "market", Project: "poc", MetaURL: "sqlite3:///workspace/meta.db"}}
 	a.desired.Commands = []protocol.Command{c}
@@ -571,7 +571,7 @@ func TestReconcileWithoutStoragePlugin(t *testing.T) {
 	for _, mounted := range []bool{false, true} {
 		a, rt, g, c := fixture(t)
 		a.storageByName = storageDrivers(a.cfg)
-		if len(a.storageByName) != 4 {
+		if len(a.storageByName) != 5 {
 			t.Fatal("typed storage drivers not registered")
 		}
 		if mounted {
@@ -601,15 +601,17 @@ func TestStorageRegistrySelectsEachRequestedDriverOnce(t *testing.T) {
 	a, _, _, _ := fixture(t)
 	legacy := &testStorageDriver{name: "juicefs"}
 	other := &testStorageDriver{name: "sshfs"}
-	a.storageByName = StorageRegistry{legacy.Name(): legacy, other.Name(): other}
+	a.storageByName = StorageRegistry{legacyJuiceFS: legacy, typedPlugin(other.Name()): other}
 	if err := a.reconcile(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if legacy.checks+legacy.ready+other.checks+other.ready != 0 {
 		t.Fatal("pure sandbox touched storage drivers")
 	}
-	drivers, err := a.storageByName.resolve([]protocol.Mount{{Dataset: "a", Target: "/data/a"}, {Dataset: "b", Target: "/data/b"}, {Dataset: "c", Target: "/data/c"}}, []protocol.StorageProfile{{ID: "a", MetaURL: "redis://metadata/0"}, {ID: "b"}, {ID: "c", Driver: "sshfs"}})
-	if err != nil || len(drivers) != 2 || drivers[0] != legacy || drivers[1] != other || legacy.checks != 1 || other.checks != 1 {
+	ssh, _ := pluginTestProfile("sshfs")
+	ssh.ID = "c"
+	drivers, err := a.storageByName.resolve([]protocol.Mount{{Dataset: "a", Target: "/data/a"}, {Dataset: "b", Target: "/data/b"}, {Dataset: "c", Target: "/data/c"}}, []protocol.StorageProfile{{ID: "a", Name: "a", Project: "p", MetaURL: "redis://metadata/0"}, {ID: "b", Name: "b", Project: "p", MetaURL: "redis://metadata/1"}, ssh})
+	if err != nil || len(drivers) != 2 || drivers[0].driver != legacy || drivers[1].driver != other || legacy.checks != 1 || other.checks != 1 {
 		t.Fatalf("drivers: %v, %v", drivers, err)
 	}
 	if _, err := a.storageByName.resolve([]protocol.Mount{{Dataset: "bad", Target: "/data/bad"}}, []protocol.StorageProfile{{ID: "bad", MetaURL: "example://volume"}}); err == nil {
@@ -617,13 +619,13 @@ func TestStorageRegistrySelectsEachRequestedDriverOnce(t *testing.T) {
 	}
 	archive := filepath.Join(t.TempDir(), "plugin.tar.gz")
 	r := storageDrivers(Config{JuiceFSPath: archive})
-	if r["juicefs"].Installed() {
+	if r[legacyJuiceFS].Installed() {
 		t.Fatal("missing archive reported installed")
 	}
 	if err := os.WriteFile(archive, []byte("fixture"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if !r["juicefs"].Installed() {
+	if !r[legacyJuiceFS].Installed() {
 		t.Fatal("staged archive unavailable")
 	}
 }

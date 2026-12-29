@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -13,7 +12,6 @@ import (
 	"strings"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/guest"
-	"github.com/SingularityX-Evolution/hybridbox/internal/hoststorage"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
@@ -23,6 +21,8 @@ type Caller interface {
 
 type Manager struct {
 	SecretDir string
+	// Unavailable holds preflight and installation failures by mount target.
+	Unavailable map[string]error
 	// PrepareNetwork returns mappings from administrator-approved endpoint
 	// forwards. The node owns their lifetime and rebuilds them after guest boot.
 	PrepareNetwork func(context.Context, protocol.Sandbox, protocol.StorageProfile) ([]guest.EndpointMapping, error)
@@ -37,12 +37,6 @@ type MountResult struct {
 }
 
 func ValidateProfile(p protocol.StorageProfile) error {
-	if !protocol.ValidID(p.ID) || p.Project == "" || p.Name == "" {
-		return errors.New("invalid storage profile")
-	}
-	if hoststorage.IsProfile(p) {
-		return hoststorage.ValidateProfile(p)
-	}
 	return protocol.ValidateStorageProfile(p)
 }
 
@@ -58,6 +52,8 @@ func (m Manager) LoadSecret(ref string) (map[string]string, error) {
 	}
 	return secret, nil
 }
+
+const maxSecretDocument = 128 << 10
 
 func (m Manager) loadSecretJSON(ref string) (map[string]string, error) {
 	if ref == "" {
@@ -83,8 +79,8 @@ func (m Manager) loadSecretJSON(ref string) (map[string]string, error) {
 	if err != nil {
 		return nil, errors.New("storage secret unavailable")
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 65536 {
-		return nil, errors.New("storage secret must be a private regular file of at most 64 KiB")
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > maxSecretDocument {
+		return nil, errors.New("storage secret must be a private regular file of at most 128 KiB")
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -92,16 +88,12 @@ func (m Manager) loadSecretJSON(ref string) (map[string]string, error) {
 	}
 	defer f.Close()
 	after, err := f.Stat()
-	if err != nil || !os.SameFile(info, after) || after.Mode().Perm()&0077 != 0 || after.Size() > 65536 {
+	if err != nil || !os.SameFile(info, after) || after.Mode().Perm()&0077 != 0 || after.Size() > maxSecretDocument {
 		return nil, errors.New("storage secret changed during open")
 	}
 	var secret map[string]string
-	d := json.NewDecoder(io.LimitReader(f, 65537))
-	if err = d.Decode(&secret); err != nil {
-		return nil, errors.New("invalid storage secret JSON")
-	}
-	var extra any
-	if err = d.Decode(&extra); err != io.EOF {
+	raw, err := io.ReadAll(io.LimitReader(f, maxSecretDocument+1))
+	if err != nil || len(raw) > maxSecretDocument || json.Unmarshal(raw, &secret) != nil {
 		return nil, errors.New("invalid storage secret JSON")
 	}
 	return secret, nil
@@ -115,7 +107,7 @@ func (m Manager) LoadPluginSecret(ref string) (map[string]string, error) {
 		return nil, err
 	}
 	value, ok := secret["VALUE"]
-	if !ok || value == "" || len(secret) != 1 || strings.Contains(value, "\x00") || len(value) > 65536 {
+	if !ok || value == "" || len(secret) != 1 || strings.Contains(value, "\x00") || len(value) > protocol.MaxStorageSecretValue {
 		return nil, errors.New("typed storage secret must contain only VALUE")
 	}
 	return secret, nil
@@ -130,15 +122,17 @@ func (m Manager) MountAll(ctx context.Context, caller Caller, sb protocol.Sandbo
 	}
 	results := make([]MountResult, 0, len(sb.Mounts))
 	var required []string
-	var firstDiagnostic *protocol.StorageDiagnostic
+	var firstCode string
 	for _, mount := range sb.Mounts {
 		result := MountResult{Dataset: mount.Dataset, Target: mount.Target, Required: mount.Required}
 		p, ok := byID[mount.Dataset]
-		var err error
-		if !ok || p.Project != sb.Project {
-			err = errors.New("dataset profile unavailable for project")
-		} else if err = protocol.ValidateStorageMountTarget(mount.Target); err == nil {
-			err = ValidateProfile(p)
+		err := m.Unavailable[mount.Target]
+		if err == nil {
+			if !ok || p.Project != sb.Project || p.IsHostStorage() {
+				err = errors.New("dataset profile unavailable for project")
+			} else if err = protocol.ValidateDatasetTarget(p, mount.Target); err == nil {
+				err = ValidateProfile(p)
+			}
 		}
 		if err == nil && p.Driver != "" {
 			secrets := map[string]map[string]string{}
@@ -155,6 +149,12 @@ func (m Manager) MountAll(ctx context.Context, caller Caller, sb protocol.Sandbo
 				request := guest.MountRequest{ID: p.ID, Target: mount.Target, ReadOnly: effective.ReadOnly, Profile: &profile, PluginSecrets: secrets}
 				if m.PrepareNetwork != nil {
 					request.Network, err = m.PrepareNetwork(ctx, sb, p)
+					if err != nil {
+						err = &protocol.StorageDiagnostic{Code: protocol.StorageNetworkUnreachable, Message: "approved storage forward unavailable"}
+					}
+				}
+				if err == nil && (len(request.Network) > 0 || (sb.NetworkPolicy != nil && sb.NetworkPolicy.EgressMode == protocol.EgressModeDisabled)) {
+					err = requireTypedEndpoints(p, secrets, request.Network)
 				}
 				if err == nil {
 					err = guest.ValidateMount(request)
@@ -163,7 +163,7 @@ func (m Manager) MountAll(ctx context.Context, caller Caller, sb protocol.Sandbo
 					var reply guest.Reply
 					reply, err = caller.Call(ctx, guest.Request{Action: "mount", Mount: &request})
 					if err == nil && reply.Error != "" {
-						err = errors.New(reply.Error)
+						err = reply.Err()
 					}
 					if err == nil && (!reply.Mounted || reply.ReadOnly != request.ReadOnly) {
 						err = errors.New("dataset mount not healthy")
@@ -193,7 +193,10 @@ func (m Manager) MountAll(ctx context.Context, caller Caller, sb protocol.Sandbo
 				if err == nil {
 					var reply guest.Reply
 					reply, err = caller.Call(ctx, guest.Request{Action: "mount", Mount: &request})
-					if err == nil && (reply.Error != "" || !reply.Mounted || reply.ReadOnly != request.ReadOnly) {
+					if err == nil {
+						err = reply.Err()
+					}
+					if err == nil && (!reply.Mounted || reply.ReadOnly != request.ReadOnly) {
 						err = errors.New("dataset mount not healthy")
 					}
 					if err == nil {
@@ -207,24 +210,18 @@ func (m Manager) MountAll(ctx context.Context, caller Caller, sb protocol.Sandbo
 		}
 		if err != nil {
 			result.Error = "dataset mount failed"
-			var diagnostic *protocol.StorageDiagnostic
-			if errors.As(err, &diagnostic) {
-				result.Code = diagnostic.Code
-				if firstDiagnostic == nil {
-					firstDiagnostic = diagnostic
-				}
-			}
+			result.Code = protocol.StorageErrorCode(err, protocol.StorageMountFailed)
 			if mount.Required {
+				if firstCode == "" {
+					firstCode = result.Code
+				}
 				required = append(required, mount.Dataset)
 			}
 		}
 		results = append(results, result)
 	}
 	if len(required) > 0 {
-		if firstDiagnostic != nil {
-			return results, &protocol.StorageDiagnostic{Code: firstDiagnostic.Code, Message: "required datasets unavailable: " + strings.Join(required, ", ")}
-		}
-		return results, fmt.Errorf("required datasets unavailable: %s", strings.Join(required, ", "))
+		return results, &protocol.StorageDiagnostic{Code: firstCode, Message: "required datasets unavailable: " + strings.Join(required, ", ")}
 	}
 	return results, nil
 }
@@ -238,33 +235,39 @@ func (m Manager) HealthProfiles(ctx context.Context, caller Caller, sb protocol.
 		byID[p.ID] = p
 	}
 	var results []MountResult
-	var missing []string
+	var first error
 	for _, mount := range sb.Mounts {
 		result := MountResult{Dataset: mount.Dataset, Target: mount.Target, Required: mount.Required}
-		var err error
-		if p := byID[mount.Dataset]; p.Driver != "" {
-			profile := p
-			var r guest.Reply
-			r, err = caller.Call(ctx, guest.Request{Action: "mount-health", Mount: &guest.MountRequest{ID: mount.Dataset, Target: mount.Target, ReadOnly: mount.ReadOnly, Profile: &profile}})
-			result.Mounted = err == nil && r.Error == "" && r.Mounted && (!mount.ReadOnly || r.ReadOnly)
-		} else {
-			var r guest.Reply
-			r, err = caller.Call(ctx, guest.Request{Action: "mount-health", Mount: &guest.MountRequest{ID: mount.Dataset, Target: mount.Target}})
-			result.Mounted = err == nil && r.Error == "" && r.Mounted && (!mount.ReadOnly || r.ReadOnly)
+		p := byID[mount.Dataset]
+		request := guest.MountRequest{ID: mount.Dataset, Target: mount.Target, ReadOnly: mount.ReadOnly || p.ReadOnly}
+		err := m.Unavailable[mount.Target]
+		if p.Driver != "" {
+			request.Profile = &p
+			if err == nil && m.PrepareNetwork != nil {
+				request.Network, err = m.PrepareNetwork(ctx, sb, p)
+				if err != nil {
+					err = &protocol.StorageDiagnostic{Code: protocol.StorageNetworkUnreachable, Message: "approved storage forward unavailable"}
+				}
+			}
 		}
-		if err != nil || !result.Mounted {
-			result.Mounted = false
+		if err == nil {
+			var r guest.Reply
+			r, err = caller.Call(ctx, guest.Request{Action: "mount-health", Mount: &request})
+			if err == nil {
+				err = r.Err()
+			}
+			result.Mounted = err == nil && r.Mounted && (r.ReadOnly == request.ReadOnly || (p.Driver == "" && !request.ReadOnly))
+		}
+		if !result.Mounted {
 			result.Error = "mount unavailable"
-			if mount.Required {
-				missing = append(missing, mount.Dataset)
+			result.Code = protocol.StorageErrorCode(err, protocol.StorageMountUnavailable)
+			if mount.Required && first == nil {
+				first = &protocol.StorageDiagnostic{Code: result.Code, Message: "required dataset mount unavailable"}
 			}
 		}
 		results = append(results, result)
 	}
-	if len(missing) > 0 {
-		return results, errors.New("required dataset mount unavailable")
-	}
-	return results, nil
+	return results, first
 }
 
 // UnmountAll stops only the recorded dataset units and removes their transient
@@ -302,7 +305,7 @@ func (m Manager) UnmountProfiles(ctx context.Context, caller Caller, sb protocol
 		}
 	}
 	if len(failed) > 0 {
-		return fmt.Errorf("dataset unmount failed: %s", strings.Join(failed, ", "))
+		return &protocol.StorageDiagnostic{Code: protocol.StorageUnmountFailed, Message: "dataset unmount failed: " + strings.Join(failed, ", ")}
 	}
 	return nil
 }

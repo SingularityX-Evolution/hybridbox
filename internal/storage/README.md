@@ -10,7 +10,7 @@ Profiles contain credential references; `LoadSecret` reads direct private JSON
 files inside a private secret directory. Credentials travel over pinned SSH stdin
 and remain under guest `/run` while mounted. Neither URLs nor logs carry passwords.
 
-Before the first mount on each boot, call `EnsureJuiceFS(ctx, endpoint, archive,
+Before the first legacy JuiceFS mount on each boot, call `EnsureJuiceFS(ctx, endpoint, archive,
 arch)`. `archive` is the node administrator's staged official JuiceFS **1.3.1
 tar.gz**, not an executable path or a control-plane request field. The host and
 guest independently verify the compiled release-asset SHA256 and Linux ELF
@@ -19,6 +19,24 @@ atomically, then the host checks its digest. No runtime download, caller-selecte
 destination, or caller-supplied expected digest is accepted. The helper sudo rule
 must permit its fixed `install-juicefs` argument. Rebuild helper and node together
 when upgrading the pinned release.
+
+Initial `MountAll` and `HealthProfiles` run before the creator or clash
+workload proxy starts. Configure `--storage-endpoints` on the node with exact
+DNS host and port approvals, including DSN metadata and object origins.
+
+| Workload egress | Typed storage at initial mount |
+| --- | --- |
+| `offline` | Local SQLite/file data or approved storage forwards only. An uncovered remote endpoint returns `storage_network_unapproved` before launch. |
+| `creator` | Use approved forwards or independently permitted guest routes. The creator proxy is unavailable during mount. |
+| `clash` (relay) | Use approved forwards or independently permitted guest routes. The workload relay is unavailable during mount. |
+| Direct (`host` or existing routing) | Without mappings, guest network policy controls reachability. Configured mappings must cover every declared remote endpoint. |
+
+The agent checks typed DSN endpoints in memory and forwards only the
+administrator-approved routes. The guest starts per-mount listeners,
+uses private hosts in the adapter service and publishes its FUSE mount.
+Health reconnects a changed reverse port for the same endpoint. Rollback,
+revocation and unmount close the owned routes. Typed credential files
+are removed at launcher exit.
 
 For an offline VM, configure the node with an administrator-approved list of
 metadata and object-service endpoint URLs. Create a `StartForwardSet` for the
@@ -47,7 +65,9 @@ guest root mount capabilities. It does not modify the Mac host or global guest
 DNS. The published mount is detached before stopping the private FUSE unit.
 
 `MountAll` and `Health` return required failures as errors. A directory alone is
-never a mount success: `/proc/*/mountinfo` must identify `fuse.juicefs`. Read-only
+never a mount success: `/proc/*/mountinfo` must identify exactly `fuse.juicefs` for legacy mounts. Typed adapters
+must report `fuse.<subtype>`. Plain `fuse` and `fuseblk` are rejected.
+Read-only
 requests also require a kernel read-only mount flag. Unmount removes owned units
 and transient credentials; `/workspace` data stays persistent.
 Initial mount failures attempt bounded cleanup of their recorded units and

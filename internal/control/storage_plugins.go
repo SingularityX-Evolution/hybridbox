@@ -15,14 +15,11 @@ import (
 func (s *Server) validateStorageSecretRefs(p protocol.StorageProfile, a actor) error {
 	for _, ref := range p.SecretRefs() {
 		secret, err := get[protocol.StorageSecret](s.store.db, "storage-secret", ref)
-		if errors.Is(err, sql.ErrNoRows) {
-			return fail(400, "invalid_secret_ref", "storage secret reference does not exist")
-		}
-		if err != nil {
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return databaseUnavailable()
 		}
-		if secret.Project != p.Project || !s.inProject(a, secret.Project) {
-			return fail(403, "forbidden", "storage secret belongs to another project")
+		if err != nil || secret.Project != p.Project || !s.inProject(a, secret.Project) {
+			return fail(400, "invalid_secret_ref", "storage secret reference is unavailable")
 		}
 	}
 	return nil
@@ -33,7 +30,7 @@ func (s *Server) storageProfileItem(w http.ResponseWriter, r *http.Request, a ac
 		return fail(404, "not_found", "storage profile not found")
 	}
 	p, err := get[protocol.StorageProfile](s.store.db, "storage", id)
-	if errors.Is(err, sql.ErrNoRows) || !s.inProject(a, p.Project) {
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && !s.inProject(a, p.Project)) {
 		return fail(404, "not_found", "storage profile not found")
 	}
 	if err != nil {
@@ -51,13 +48,23 @@ func (s *Server) storageProfileItem(w http.ResponseWriter, r *http.Request, a ac
 		if err != nil {
 			return err
 		}
+		operations, err := list[protocol.Operation](s.store.db, "operation")
+		if err != nil {
+			return databaseUnavailable()
+		}
+		outstanding := map[string]bool{}
+		for _, op := range operations {
+			if operationOutstanding(op.State) {
+				outstanding[op.SandboxID] = true
+			}
+		}
 		for _, box := range sandboxes {
-			if box.Desired == "deleted" {
+			if box.Observed == "deleted" && !outstanding[box.ID] {
 				continue
 			}
 			for _, mount := range box.Mounts {
 				if mount.Dataset == id {
-					return fail(409, "profile_in_use", "storage profile is still mounted by a sandbox")
+					return fail(409, "profile_in_use", "storage profile is still referenced by a sandbox or operation")
 				}
 			}
 		}
@@ -104,11 +111,8 @@ func (s *Server) storageSecrets(w http.ResponseWriter, r *http.Request, a actor)
 		}
 		secret.Project = a.project
 		if old, err := get[protocol.StorageSecret](s.store.db, "storage-secret", secret.ID); err == nil {
-			if old.Project != secret.Project {
-				return fail(404, "not_found", "storage secret not found")
-			}
 			if old != secret {
-				return fail(409, "immutable_secret", "storage secret metadata is immutable")
+				return fail(409, "immutable_secret", "storage secret ID is unavailable")
 			}
 			write(w, 200, old)
 			return nil

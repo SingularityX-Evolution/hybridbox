@@ -5,9 +5,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
@@ -88,7 +91,7 @@ func pluginTestRegistry(t *testing.T, driver string, secrets map[string]map[stri
 		t.Fatal(err)
 	}
 	r := storageDrivers(Config{StoragePluginDir: binDir, StorageRuntimeDir: filepath.Join(root, "runtime"), FuseDevicePath: fuse})
-	d := r[driver].(*fuseStorageDriver)
+	d := r[typedPlugin(driver)].(*fuseStorageDriver)
 	d.Engine.MountRoot = filepath.Join(root, "data")
 	return r, d, log, root
 }
@@ -245,5 +248,133 @@ func TestStorageUnmountRetriesAndRemovesOwnedDirectory(t *testing.T) {
 		if strings.Contains(string(raw), strings.TrimSpace(secret)) {
 			t.Fatal("unmount argv exposed a secret")
 		}
+	}
+}
+
+func TestStorageAdapterGoldenArgv(t *testing.T) {
+	for driver, want := range map[string]string{
+		"layerfs": "mount --store agents --dsn-file store-dsn --branch main --endpoint https://objects.example --bucket agent-data --access-key-file access-key --secret-key-file secret-key --read-only T",
+		"juicefs": "mount --volume shared --meta-url-file meta-url --storage s3 --endpoint https://objects.example --bucket agent-data --access-key-file access-key --secret-key-file secret-key --read-only T",
+		"sshfs":   "mount --host storage.example --port 22 --user agent --remote-path /srv/data --strict-host-key-checking=yes --identity-file private-key --known-hosts-file known-hosts --read-only T",
+		"ossfs":   "mount --endpoint https://objects.example --bucket agent-data --region test-region --prefix team/data --use-path-style --access-key-id-file access-key-id --secret-access-key-file secret-access-key --read-only T",
+	} {
+		t.Run(driver, func(t *testing.T) {
+			p, secrets := pluginTestProfile(driver)
+			if p.JuiceFS != nil {
+				p.JuiceFS.Endpoint = "https://objects.example"
+			}
+			r, d, log, _ := pluginTestRegistry(t, driver, secrets)
+			if err := r.Mount(t.Context(), p, protocol.Mount{Dataset: p.ID, Target: "/data/test", ReadOnly: true}, secrets); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(log + ".argv")
+			if err != nil {
+				t.Fatal(err)
+			}
+			args := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+			for i, arg := range args {
+				if i > 0 && strings.HasSuffix(args[i-1], "-file") {
+					if filepath.Dir(filepath.Dir(arg)) != d.Engine.RuntimeDir {
+						t.Fatal("wrong credential scope")
+					}
+					args[i] = filepath.Base(arg)
+				}
+			}
+			if args[len(args)-1] != filepath.Join(d.Engine.MountRoot, "test") {
+				t.Fatal("wrong mount path")
+			}
+			args[len(args)-1] = "T"
+			if !reflect.DeepEqual(args, strings.Fields(want)) {
+				t.Fatalf("argv %q", args)
+			}
+		})
+	}
+}
+
+func TestStorageLauncherInheritedDescriptors(t *testing.T) {
+	p, secrets := pluginTestProfile("juicefs")
+	r, d, _, root := pluginTestRegistry(t, "juicefs", secrets)
+	pidFile := filepath.Join(root, "child")
+	if err := os.WriteFile(d.binary, []byte("#!/bin/sh\nsleep 30 &\necho $! > "+pidFile+"\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	err := r.Mount(t.Context(), p, protocol.Mount{Dataset: p.ID, Target: "/data/sample"}, secrets)
+	elapsed := time.Since(start)
+	raw, readErr := os.ReadFile(pidFile)
+	pid, parseErr := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if readErr != nil || parseErr != nil || pid <= 1 {
+		t.Fatal("launcher did not create fixture process", err)
+	}
+	child, findErr := os.FindProcess(pid)
+	if findErr != nil {
+		t.Fatal(findErr)
+	}
+	defer child.Release()
+	if err := child.Kill(); err != nil {
+		t.Fatal("fixture was no longer running", err)
+	}
+	if err != nil || elapsed > 2*time.Second {
+		t.Fatalf("launcher completion took %s: %v", elapsed, err)
+	}
+}
+
+func TestStorageUnmountToolArguments(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		only, fail, cancel bool
+	}{
+		{"umount-only", true, false, false}, {"fallback", false, false, false}, {"exhausted", false, true, false}, {"cancelled", false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, secrets := pluginTestProfile("sshfs")
+			r, d, _, root := pluginTestRegistry(t, "sshfs", secrets)
+			target := filepath.Join(d.Engine.MountRoot, "test")
+			var want []string
+			log := filepath.Join(root, "attempts")
+			for _, name := range []string{"fusermount3", "fusermount", "umount"} {
+				if tc.only && name != "umount" {
+					continue
+				}
+				flag := "-u"
+				exit := "exit 1"
+				if name == "umount" {
+					flag = "--"
+					if !tc.fail {
+						exit = "exit 0"
+					}
+				}
+				script := "#!/bin/sh\nprintf '%s %s %s\\n' " + name + " \"$1\" \"$2\" >> " + log + "\n" + exit + "\n"
+				if err := os.WriteFile(filepath.Join(root, name), []byte(script), 0700); err != nil {
+					t.Fatal(err)
+				}
+				want = append(want, name+" "+flag+" "+target)
+			}
+			d.Engine.LookPath = func(name string) (string, error) {
+				path := filepath.Join(root, name)
+				_, err := os.Stat(path)
+				return path, err
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.cancel {
+				cancel()
+			}
+			err := r.Unmount(ctx, p, protocol.Mount{Dataset: p.ID, Target: "/data/test"})
+			if (err != nil) != (tc.fail || tc.cancel) {
+				t.Fatalf("unmount: %v", err)
+			}
+			raw, _ := os.ReadFile(log)
+			expected := strings.Join(want, "\n") + "\n"
+			if tc.fail {
+				expected = strings.Repeat(expected, 3)
+			}
+			if tc.cancel {
+				expected = ""
+			}
+			if string(raw) != expected {
+				t.Fatalf("unexpected fallback: %q", raw)
+			}
+		})
 	}
 }

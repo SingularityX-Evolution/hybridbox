@@ -3,7 +3,6 @@ package agent
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 
@@ -22,7 +21,16 @@ type StorageDriver interface {
 
 // StorageRegistry is assembled from node-local configuration before Run
 // starts reconciliation. Remote profiles can select, never install, a driver.
-type StorageRegistry map[string]StorageDriver
+type StorageRegistry map[storageKey]StorageDriver
+
+type storageKey struct {
+	name          string
+	legacyArchive bool
+}
+
+var legacyJuiceFS = storageKey{name: protocol.StorageDriverJuiceFS, legacyArchive: true}
+
+func typedPlugin(name string) storageKey { return storageKey{name: name} }
 
 func storageDrivers(c Config) StorageRegistry {
 	dir := c.StoragePluginDir
@@ -39,131 +47,113 @@ func storageDrivers(c Config) StorageRegistry {
 	if fuseDevice == "" {
 		fuseDevice = "/dev/fuse"
 	}
-	r := make(StorageRegistry, 4)
+	r := StorageRegistry{legacyJuiceFS: archiveDriver{path: c.JuiceFSPath}}
 	for _, name := range []string{protocol.StorageDriverLayerFS, protocol.StorageDriverJuiceFS, protocol.StorageDriverSSHFS, protocol.StorageDriverOSSFS} {
 		d := &fuseStorageDriver{
 			name:   name,
 			binary: filepath.Join(dir, name),
 			Engine: &fuseplugin.Driver{Name: name, Binary: filepath.Join(dir, name), RuntimeDir: runtimeDir, MountRoot: "/data", FuseDevice: fuseDevice},
 		}
-		if name == protocol.StorageDriverJuiceFS {
-			d.archive = c.JuiceFSPath
-		}
-		r[name] = d
+		r[typedPlugin(name)] = d
 	}
 	return r
 }
 
 type fuseStorageDriver struct {
-	name    string
-	binary  string
-	archive string
-	Engine  *fuseplugin.Driver
+	name   string
+	binary string
+	Engine *fuseplugin.Driver
 }
 
-func (d *fuseStorageDriver) Name() string { return d.name }
-func (d *fuseStorageDriver) pluginInstalled() bool {
-	st, err := os.Lstat(d.binary)
-	return err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0111 != 0 && st.Mode().Perm()&0022 == 0
-}
-func (d *fuseStorageDriver) Installed() bool {
-	if d.archive != "" {
-		st, err := os.Lstat(d.archive)
-		return err == nil && st.Mode().IsRegular() && st.Size() > 0
-	}
-	return d.pluginInstalled()
-}
+func (d *fuseStorageDriver) Name() string    { return d.name }
+func (d *fuseStorageDriver) Installed() bool { return d.Engine.Installed() }
 func (d *fuseStorageDriver) EnsureReady(ctx context.Context, ep protocol.GuestEndpoint, arch string) error {
-	if d.archive != "" {
-		return storage.EnsureJuiceFS(ctx, ep, d.archive, arch)
-	}
-	return nil
-}
-
-// EnsureTypedReady installs the administrator-staged Linux plugin into the
-// guest. The guest independently verifies its architecture and digest.
-func (d *fuseStorageDriver) EnsureTypedReady(ctx context.Context, ep protocol.GuestEndpoint, arch string) error {
 	return storage.EnsureStoragePlugin(ctx, ep, d.name, d.binary, arch)
 }
 
-// Preflight checks only node-local staging. The guest checks its own /dev/fuse
-// immediately before mounting, which also works on macOS-hosted VMs.
-func (d *fuseStorageDriver) Preflight() error {
-	if !d.pluginInstalled() {
-		return storagePluginError(protocol.StoragePluginNotInstalled, fmt.Sprintf("storage plugin %q is not installed on this node; install the storage plugin or run without FUSE mounts", d.name))
-	}
-	return nil
+type archiveDriver struct{ path string }
+
+func (archiveDriver) Name() string { return protocol.StorageDriverJuiceFS }
+func (d archiveDriver) Installed() bool {
+	st, err := os.Lstat(d.path)
+	return err == nil && st.Mode().IsRegular() && st.Size() > 0
+}
+func (d archiveDriver) EnsureReady(ctx context.Context, ep protocol.GuestEndpoint, arch string) error {
+	return storage.EnsureJuiceFS(ctx, ep, d.path, arch)
 }
 
 func storagePluginError(code, message string) error {
 	return &protocol.StorageDiagnostic{Code: code, Message: message}
 }
 
-// The v1 wire format identifies a dataset by profile ID. Only historical
-// metadata engine schemes normalize to JuiceFS; unknown schemes fail closed.
-func storageDriverName(profile protocol.StorageProfile) string {
-	if profile.Driver != "" {
-		switch profile.Driver {
-		case protocol.StorageDriverLayerFS, protocol.StorageDriverJuiceFS, protocol.StorageDriverSSHFS, protocol.StorageDriverOSSFS:
-			return profile.Driver
-		default:
-			return ""
-		}
-	}
-	u, err := url.Parse(profile.MetaURL)
-	if err != nil {
-		return ""
-	}
-	switch u.Scheme {
-	case "", "redis", "rediss", "postgres", "postgresql", "sqlite3":
-		return protocol.StorageDriverJuiceFS
-	default:
-		return ""
-	}
+type storageRequirement struct {
+	driver   StorageDriver
+	required bool
+	targets  []string
+	failure  error
 }
 
-func (r StorageRegistry) resolve(mounts []protocol.Mount, profiles []protocol.StorageProfile) ([]StorageDriver, error) {
+// Group first, so an optional dataset cannot hide a required user of the
+// same artifact. Legacy archives and typed plugins are distinct artifacts.
+func (r StorageRegistry) resolve(mounts []protocol.Mount, profiles []protocol.StorageProfile) ([]*storageRequirement, error) {
 	byID := make(map[string]protocol.StorageProfile, len(profiles))
 	for _, p := range profiles {
 		byID[p.ID] = p
 	}
-	var drivers []StorageDriver
-	seen := make(map[string]bool)
-	seenTarget := make(map[string]bool)
+	var plan []*storageRequirement
+	groups := map[storageKey]*storageRequirement{}
+	seenTarget := map[string]bool{}
 	for _, m := range mounts {
-		if err := protocol.ValidateStorageMountTarget(m.Target); err != nil {
-			return nil, storagePluginError(protocol.InvalidMountTarget, err.Error())
+		p, ok := byID[m.Dataset]
+		if !ok || p.IsHostStorage() || protocol.ValidateStorageProfile(p) != nil {
+			return nil, storagePluginError(protocol.InvalidStorageDriver, "invalid or unavailable storage profile")
 		}
-		if seenTarget[m.Target] {
-			return nil, storagePluginError(protocol.InvalidMountTarget, "duplicate storage mount target")
+		if err := protocol.ValidateDatasetTarget(p, m.Target); err != nil || seenTarget[m.Target] {
+			return nil, storagePluginError(protocol.InvalidMountTarget, "invalid or duplicate storage mount target")
 		}
 		seenTarget[m.Target] = true
-		profile, ok := byID[m.Dataset]
-		if !ok {
-			return nil, storagePluginError(protocol.InvalidStorageDriver, "storage profile is unavailable")
+		key := typedPlugin(p.Driver)
+		if p.Driver == "" {
+			key = legacyJuiceFS
 		}
-		name := storageDriverName(profile)
-		if name == "" {
-			return nil, storagePluginError(protocol.InvalidStorageDriver, "invalid storage driver")
+		req := groups[key]
+		if req == nil {
+			req = &storageRequirement{driver: r[key]}
+			if req.driver == nil || req.driver.Name() != key.name || !req.driver.Installed() {
+				req.failure = storagePluginError(protocol.StoragePluginNotInstalled, fmt.Sprintf("storage plugin %q is not installed on this node", key.name))
+			}
+			groups[key] = req
+			plan = append(plan, req)
 		}
-		if seen[name] {
-			continue
+		req.required = req.required || m.Required
+		req.targets = append(req.targets, m.Target)
+		if m.Required && req.failure != nil {
+			return nil, req.failure
 		}
-		driver := r[name]
-		if driver == nil || driver.Name() != name || !driver.Installed() {
-			return nil, storagePluginError(protocol.StoragePluginNotInstalled, fmt.Sprintf("storage plugin %q is not installed on this node; install the storage plugin or run without FUSE mounts", name))
-		}
-		if profile.Driver != "" {
-			if preflight, ok := driver.(interface{ Preflight() error }); ok {
-				if err := preflight.Preflight(); err != nil {
-					return nil, err
-				}
+	}
+	return plan, nil
+}
+
+func installStorage(ctx context.Context, ep protocol.GuestEndpoint, arch string, plan []*storageRequirement) (map[string]error, error) {
+	skipped := map[string]error{}
+	for _, req := range plan {
+		err := req.failure
+		if err == nil {
+			if e := req.driver.EnsureReady(ctx, ep, arch); e != nil {
+				err = storagePluginError(protocol.StorageErrorCode(e, protocol.StorageInstallFailed), "guest storage installation failed")
 			}
 		}
-		seen[name] = true
-		drivers = append(drivers, driver)
+		if err == nil {
+			continue
+		}
+		if req.required {
+			return nil, err
+		}
+		for _, target := range req.targets {
+			skipped[target] = err
+		}
 	}
-	return drivers, nil
+	return skipped, nil
 }
 
 // The following methods expose the shared executor to focused node-side tests.
@@ -193,29 +183,9 @@ func (r StorageRegistry) typedDriver(p protocol.StorageProfile) (*fuseStorageDri
 	if p.Driver == "" {
 		return nil, storagePluginError(protocol.InvalidStorageDriver, "typed storage profile required")
 	}
-	driver, ok := r[p.Driver].(*fuseStorageDriver)
+	driver, ok := r[typedPlugin(p.Driver)].(*fuseStorageDriver)
 	if !ok || driver.name != p.Driver {
 		return nil, storagePluginError(protocol.StoragePluginNotInstalled, "requested storage plugin is unavailable")
 	}
 	return driver, nil
-}
-
-func (a *agent) ensureTypedStorageReady(ctx context.Context, ep protocol.GuestEndpoint, arch string, profiles []protocol.StorageProfile) error {
-	seen := map[string]bool{}
-	for _, p := range profiles {
-		if p.Driver == "" || seen[p.Driver] {
-			continue
-		}
-		driver, ok := a.storageByName[p.Driver].(interface {
-			EnsureTypedReady(context.Context, protocol.GuestEndpoint, string) error
-		})
-		if !ok {
-			return storagePluginError(protocol.StoragePluginNotInstalled, "typed storage plugin installer unavailable")
-		}
-		if err := driver.EnsureTypedReady(ctx, ep, arch); err != nil {
-			return err
-		}
-		seen[p.Driver] = true
-	}
-	return nil
 }

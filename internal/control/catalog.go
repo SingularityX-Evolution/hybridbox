@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/component"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
@@ -45,16 +46,39 @@ func (s *Server) visibleNodes(a actor, objects []storedObject) ([]protocol.Node,
 	return out, nil
 }
 
+// Project a copy so even historical URL fields cannot disclose credentials
+// or mutate a profile still needed by a node command.
 func publicStorageProfile(p protocol.StorageProfile) protocol.StorageProfile {
-	// Historical rows are untrusted input. Never reflect inline URL credentials
-	// even if an out-of-band writer bypassed current profile validation.
-	if u, err := url.Parse(p.MetaURL); err != nil {
-		p.MetaURL = ""
-	} else if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	clean := func(raw string) string {
+		u, err := url.Parse(raw)
+		if err != nil || u.Opaque != "" || u.Scheme == "" {
+			return ""
+		}
 		u.User = nil
-		u.RawQuery = ""
-		u.Fragment = ""
-		p.MetaURL = u.String()
+		u.ForceQuery = false
+		u.RawQuery, u.Fragment, u.RawFragment = "", "", ""
+		return u.String()
+	}
+	p.MetaURL = clean(p.MetaURL)
+	if p.LayerFS != nil {
+		c := *p.LayerFS
+		c.Endpoint = clean(c.Endpoint)
+		p.LayerFS = &c
+	}
+	if p.JuiceFS != nil {
+		c := *p.JuiceFS
+		c.Endpoint = clean(c.Endpoint)
+		p.JuiceFS = &c
+	}
+	if p.OSSFS != nil {
+		c := *p.OSSFS
+		c.Endpoint = clean(c.Endpoint)
+		p.OSSFS = &c
+	}
+	if p.SSHFS != nil && strings.ContainsAny(p.SSHFS.Host, "@/?#") {
+		c := *p.SSHFS
+		c.Host = ""
+		p.SSHFS = &c
 	}
 	return p
 }
