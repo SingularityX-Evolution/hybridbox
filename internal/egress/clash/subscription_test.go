@@ -1,6 +1,8 @@
 package clash
 
 import (
+	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -120,5 +122,28 @@ func TestSubscriptionRetryBudget(t *testing.T) {
 		} else if calls != 2 || err != nil || string(body) != "ok" {
 			t.Fatal("retry failed")
 		}
+	}
+}
+
+func TestManagedProxyShutdown(t *testing.T) {
+	signal := errors.New("parent stopped")
+	parent, stop := context.WithCancelCause(t.Context())
+	ctx, exited := context.WithCancelCause(parent)
+	stop(signal)
+	exited(unavailable)
+	if err := daemonResult(ctx, nil); err != nil {
+		t.Fatalf("graceful shutdown: %v", err)
+	}
+	failure := errors.New("daemon failed")
+	if daemonResult(ctx, failure) != failure {
+		t.Fatal("shutdown hid daemon failure")
+	}
+
+	parent, stop = context.WithCancelCause(t.Context())
+	ctx, exited = context.WithCancelCause(parent)
+	exited(unavailable)
+	stop(signal)
+	if daemonResult(ctx, nil) != unavailable {
+		t.Fatal("parent cancellation hid proxy exit")
 	}
 }

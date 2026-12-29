@@ -47,6 +47,16 @@ func (s *Server) cancelCreator(id string) {
 	}
 }
 
+func isCreatorSession(r *http.Request) bool {
+	return r.Method == http.MethodGet && r.URL.Path == protocol.CreatorSessionPath
+}
+
+func (s *Server) stopCreatorSessions() {
+	if s.stopCreators != nil {
+		s.stopCreators()
+	}
+}
+
 func (s *Server) serveCreator(w http.ResponseWriter, r *http.Request, a actor, project string) {
 	if a.node != nil || r.TLS == nil {
 		writeError(w, egressDenied())
@@ -78,12 +88,12 @@ func (s *Server) serveCreator(w http.ResponseWriter, r *http.Request, a actor, p
 	if s.mu.LockContext(ctx) != nil {
 		return
 	}
-	err = s.authorizeIdentity(r, &a, project)
+	err = s.authorizeIdentity(r.WithContext(ctx), &a, project)
 	if err == nil && (a.role != "owner" && a.role != "operator" || s.identityPolicy.closed.Load()) {
 		err = egressDenied()
 	}
 	if err == nil {
-		err = (creatorPolicy{s}).registerNode(nil, r, a, req, stream)
+		err = (creatorPolicy{s}).registerNode(nil, r.WithContext(ctx), a, req, stream)
 	}
 	s.mu.Unlock()
 	var receipt protocol.CreatorReceipt
@@ -131,7 +141,7 @@ func (s *Server) refreshCreator(ctx context.Context, r *http.Request, a actor, p
 		return false
 	}
 	defer s.mu.Unlock()
-	if c.closed.Load() || s.creators[id] != c || time.Since(c.seen) >= protocol.CreatorSessionTimeout || s.authorizeIdentity(r, &a, project) != nil || a.project != project || (a.role != "operator" && a.role != "owner") {
+	if c.closed.Load() || s.creators[id] != c || time.Since(c.seen) >= protocol.CreatorSessionTimeout || s.authorizeIdentity(r.WithContext(ctx), &a, project) != nil || a.project != project || (a.role != "operator" && a.role != "owner") {
 		return false
 	}
 	n, err := get[protocol.Node](s.store.db, "node", id)

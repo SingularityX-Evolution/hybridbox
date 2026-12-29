@@ -201,8 +201,8 @@ func Run(ctx context.Context, d *egress.Daemon, link, path, digest string) error
 	if (runtime.GOOS != "linux" && runtime.GOOS != "darwin") || d.Managed || d.Upstream != nil || os.Geteuid() <= 0 || !filepath.IsAbs(path) || len(digest) != 64 {
 		return unavailable
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	dir, err := os.MkdirTemp("", "hbx-clash-")
 	if err != nil {
 		return unavailable
@@ -273,8 +273,8 @@ func Run(ctx context.Context, d *egress.Daemon, link, path, digest string) error
 		return unavailable
 	}
 	done := make(chan struct{})
-	go func() { cmd.Wait(); cancel(); close(done) }()
-	defer func() { cancel(); <-done }()
+	go func() { cmd.Wait(); cancel(unavailable); close(done) }()
+	defer func() { cancel(nil); <-done }()
 	d.Upstream, err = egress.ParseUpstream("socks5h://hbx:" + secret + "@" + addr)
 	if err != nil {
 		return unavailable
@@ -294,8 +294,13 @@ func Run(ctx context.Context, d *egress.Daemon, link, path, digest string) error
 	if os.Remove(file) != nil {
 		return unavailable
 	}
-	err = d.Run(ctx)
-	if ctx.Err() != nil {
+	return daemonResult(ctx, d.Run(ctx))
+}
+
+// The first cancellation wins. A parent signal stops both processes normally;
+// a proxy exit must still fail closed even if shutdown follows immediately.
+func daemonResult(ctx context.Context, err error) error {
+	if context.Cause(ctx) == unavailable || ctx.Err() == context.DeadlineExceeded {
 		return unavailable
 	}
 	return err

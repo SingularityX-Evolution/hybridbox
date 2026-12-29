@@ -190,8 +190,7 @@ func (a *app) control(ctx context.Context, args []string) error {
 		return e
 	}
 	defer ln.Close()
-	server := &http.Server{Handler: s.Handler(), TLSConfig: tc, ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout: 30 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 60 * time.Second}
+	server := s.HTTPServer(tc)
 	fmt.Fprintf(a.errout, "Control listening with TLS on %s\n", ln.Addr())
 	if *deviceListen != "" {
 		deviceTLS, err := s.DeviceTLSConfig(strings.Split(*deviceNames, ","))
@@ -203,7 +202,7 @@ func (a *app) control(ctx context.Context, args []string) error {
 			return err
 		}
 		defer deviceListener.Close()
-		deviceServer := &http.Server{Handler: s.Handler(), TLSConfig: deviceTLS, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 60 * time.Second}
+		deviceServer := s.HTTPServer(deviceTLS)
 		shared, cancel := context.WithCancel(ctx)
 		defer cancel()
 		finished := make(chan error, 2)

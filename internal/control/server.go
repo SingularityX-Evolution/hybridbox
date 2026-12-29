@@ -356,9 +356,7 @@ func (s *Server) Close() error {
 		s.revocations.Close()
 		s.identityPolicy.closed.Store(true)
 		// Close must never wait on the business mutex.
-		if s.stopCreators != nil {
-			s.stopCreators()
-		}
+		s.stopCreatorSessions()
 		s.identityPolicy.invalidate()
 		if s.cancelM2 != nil {
 			s.cancelM2()
@@ -506,7 +504,15 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		a.relayReporter = true
 	} else if !public {
-		a, e = s.authenticate(r)
+		if isCreatorSession(r) {
+			// Keep the initial verifier bounded without applying its deadline
+			// to the upgraded connection. Heartbeats reauthenticate separately.
+			auth, cancel := context.WithTimeout(r.Context(), protocol.CreatorRegisterTimeout)
+			a, e = s.authenticate(r.WithContext(auth))
+			cancel()
+		} else {
+			a, e = s.authenticate(r)
+		}
 		if e != nil {
 			writeError(w, e)
 			return
@@ -555,7 +561,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		s.serveNodeEvents(w, r, a)
 		return
 	}
-	if r.Method == http.MethodGet && r.URL.Path == protocol.CreatorSessionPath {
+	if isCreatorSession(r) {
 		s.serveCreator(w, r, a, requestedProject)
 		return
 	}

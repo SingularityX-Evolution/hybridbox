@@ -30,6 +30,7 @@ type testGeneration struct {
 	closeFn     func() error
 }
 
+func (g *testGeneration) stopCreatorSessions()  {}
 func (g *testGeneration) Handler() http.Handler { return g.handler }
 func (g *testGeneration) Close() error {
 	g.closes.Add(1)
