@@ -63,7 +63,10 @@ func writeFakePlugin(t *testing.T, dir, driver, log string, secretValues []strin
 	}
 	script += "for file in \"$@\"; do\n"
 	script += "  if [ -f \"$file\" ]; then\n"
-	script += "    mode=$(stat -f '%Lp' \"$file\" 2>/dev/null || stat -c '%a' \"$file\")\n"
+	script += "    case \"$(uname -s)\" in\n"
+	script += "      Darwin) mode=$(stat -f '%Lp' \"$file\") || exit 1 ;;\n"
+	script += "      *) mode=$(stat -c '%a' \"$file\") || exit 1 ;;\n"
+	script += "    esac\n"
 	script += "    printf '%s\\n' \"$mode\" >> " + log + ".modes\n"
 	script += "  fi\ndone\n"
 	if driver == protocol.StorageDriverSSHFS {
