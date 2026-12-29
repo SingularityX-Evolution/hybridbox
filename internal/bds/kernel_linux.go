@@ -37,7 +37,7 @@ type linuxSlot struct {
 	rdev     uint64
 	remote   bool
 	seconds  uint64
-	previous queueLimits
+	receipt  string
 }
 
 func (s *linuxSlot) Rdev() uint64 { return s.rdev }
@@ -219,14 +219,13 @@ func (s *linuxSlot) configure(block, blocks, flags, seconds uint64) error {
 	if uint64(uintptr(blocks)) != blocks || blocks > (1<<63-1)/PageSize {
 		return ErrRange
 	}
+	// Only the successful socket owner may recover or change queue limits.
+	receipt := s.File.Name() + ".queue"
+	if err := prepareQueue(s.sys+"/queue", receipt, s.rdev, s.remote); err != nil {
+		return err
+	}
 	if s.remote {
-		// The verified device and the slot lock stay pinned across configuration.
-		// Set limits before NBD_DO_IT can publish the disk.
-		prev, err := readQueueLimits(s.sys + "/queue")
-		if err != nil {
-			return err
-		}
-		s.previous = prev
+		s.receipt = receipt
 		s.seconds = seconds
 	}
 	for _, op := range [][2]uintptr{{nbdSetBlockSize, uintptr(block)}, {nbdSetSizeBlocks, uintptr(blocks)}, {nbdSetFlags, uintptr(flags)}, {nbdSetTimeout, uintptr(seconds)}} {
@@ -250,8 +249,8 @@ func (s *linuxSlot) disconnect() error { return s.ioctl(nbdDisconnect, 0) }
 func (s *linuxSlot) clear() error      { return s.ioctl(nbdClearSock, 0) }
 func (s *linuxSlot) closeDevice() error {
 	var err error
-	if s.previous.max != 0 {
-		err = s.previous.apply(s.sys + "/queue")
+	if s.receipt != "" {
+		err = restoreQueue(s.sys+"/queue", s.receipt, s.rdev)
 	}
 	return errors.Join(err, s.device.Close())
 }

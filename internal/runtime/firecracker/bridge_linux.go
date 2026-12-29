@@ -33,7 +33,7 @@ func bridgePeer(c *net.UnixConn, uid int) (int32, error) {
 }
 func bridgeAddr(id string) *net.UnixAddr { return &net.UnixAddr{Name: "@hbx-" + id, Net: "unix"} }
 
-func startBridge(ctx context.Context, b protocol.Sandbox) (string, func(), error) {
+func (a *Adapter) startBridge(ctx context.Context, b protocol.Sandbox) (string, func(), error) {
 	source, ok := ctx.Value(sessionKey{}).(sessionSource)
 	if !ok || source.lifetime == nil || source.open == nil {
 		return "", nil, bds.ErrFenced
@@ -43,13 +43,22 @@ func startBridge(ctx context.Context, b protocol.Sandbox) (string, func(), error
 	if err != nil {
 		return "", nil, err
 	}
+	release, err := a.reserveDrive(b.ID)
+	if err != nil {
+		l.Close()
+		return "", nil, err
+	}
 	accepted := make(chan struct{})
 	go func() {
 		control, data, err := acceptBridge(l, b, bridgePeer)
-		close(accepted)
-		if err == nil {
-			_ = source.serve(control, data)
+		if err != nil {
+			release()
+			close(accepted)
+			return
 		}
+		defer release()
+		close(accepted)
+		_ = source.serve(control, data)
 	}()
 	// Join the handshake only. An established session outlives the launch.
 	return id, func() { l.Close(); <-accepted }, nil

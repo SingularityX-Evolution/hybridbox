@@ -435,7 +435,7 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 			if !pendingStartupLoaded {
 				candidates := map[string]struct{}{}
 				for _, obs := range req.Observations {
-					if obs.SandboxID != "" && (obs.Runtime.State == "absent" || obs.Runtime.State == "stopped") {
+					if obs.SandboxID != "" && (obs.Runtime.State == "absent" || obs.Runtime.State == "stopped" || obs.Runtime.State == "deleted" || obs.Runtime.State == "failed") {
 						candidates[obs.SandboxID] = struct{}{}
 					}
 				}
@@ -566,10 +566,10 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 					quotaBatch.MarkReleased(b.ID)
 				}
 			} else {
-				keepPendingQuota := (op.Action == "create" || op.Action == "start") &&
-					(res.State == "running" || res.State == "unknown") &&
-					b.Desired == "running" && (b.Observed == "absent" || b.Observed == "stopped")
-				retireStoppedVolume(&b, keepPendingQuota)
+				startupPending := (op.Action == "create" || op.Action == "start") &&
+					(res.State == "running" || res.State == "unknown")
+				keepPendingQuota := startupPending && b.Desired == "running" && (b.Observed == "absent" || b.Observed == "stopped")
+				retireStoppedVolume(&b, startupPending)
 				if err := s.recordRuntimeWithQuota(tx, b, res.State == "succeeded", b.UpdatedAt, quotaBatch, keepPendingQuota); err != nil {
 					return err
 				}
@@ -681,15 +681,17 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 				b.Readiness = "notready"
 			}
 			b.UpdatedAt = s.now()
-			keepPendingQuota := false
-			if b.Desired == "running" && (b.Observed == "absent" || b.Observed == "stopped") {
+			startupPending := false
+			if b.Desired == "running" && (b.Observed == "absent" || b.Observed == "stopped" ||
+				b.VolumeWriterEpoch != 0 && (b.Observed == "deleted" || b.Observed == "failed")) {
 				rev, err := activeStartupRevision(b.ID)
 				if err != nil {
 					return err
 				}
-				keepPendingQuota = rev == b.Revision
+				startupPending = rev == b.Revision
 			}
-			retireStoppedVolume(&b, keepPendingQuota)
+			keepPendingQuota := startupPending && (b.Observed == "absent" || b.Observed == "stopped")
+			retireStoppedVolume(&b, startupPending)
 			if err := s.recordRuntimeWithQuota(tx, b, !wasReady, b.UpdatedAt, quotaBatch, keepPendingQuota); err != nil {
 				return err
 			}
@@ -747,7 +749,7 @@ func validRuntime(v protocol.RuntimeState) bool {
 }
 
 // loadActiveStartupRevisions scans persisted operations only when an
-// observation reports absent/stopped for a desired-running sandbox, pre-filtering
+// terminal observation could retire a startup reservation, pre-filtering
 // raw JSON bytes by node, action, active state (pending/running/unknown, matching
 // command redispatch) and report sandbox IDs before unmarshalling.
 func loadActiveStartupRevisions(q querier, nodeID string, sandboxIDs map[string]struct{}) (map[string]int64, error) {

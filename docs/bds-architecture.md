@@ -118,12 +118,19 @@ lock. A stuck pid or unfinished worker is an error. Never force-clear a
 foreign device. Other operating systems reject attachment.
 
 Remote Firecracker volumes use a 60-second kernel request timeout. After
-binding the verified slot, the helper caps requests at 16 KiB and disables
+binding the verified slot, the helper limits requests to the larger of
+16 KiB and one native page, subject to the existing limit, and disables
 host read-ahead. It checks the limits again after capacity publication.
-Partition discovery on a stock NBD module can still generate real reads.
+A receipt in the run directory preserves the original limits for the next
+socket owner if a worker dies before restoring them. Partition discovery on
+a stock NBD module can still generate real reads.
 A failed or missing worker prevents readiness. When deleting crashed remote
 compute, the host requires a dead VMM, an unlocked session outside publication
-and an idle verified device. Deletion does not publish data or release a lease.
+and an idle verified device. A pre-attach receipt rules out device ownership.
+An interrupted attach without a device number requires all eligible slots
+to be idle. An abandoned seal also requires an inactive agent bridge and
+a marker older than the sealing budget plus five seconds.
+Deletion does not publish data or release a lease.
 Use explicit fence recovery for an unsealed volume.
 
 Both the BDS server and Linux NBD support `NBD_CMD_TRIM`. Firecracker v1.17.0

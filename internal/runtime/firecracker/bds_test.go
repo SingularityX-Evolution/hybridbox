@@ -344,7 +344,12 @@ func TestRemoteWorkerReadinessAndRetirement(t *testing.T) {
 	}{
 		{"dead", "ready 41", "", false, false, true},
 		{"failed", "failed", "", false, false, true},
+		{"starting", "starting", "", false, false, true},
+		{"starting-busy", "starting", "", false, true, false},
 		{"sealing", "sealing", "", false, false, false},
+		{"expired", "sealing", "", false, false, true},
+		{"expired-locked", "sealing", "", true, false, false},
+		{"expired-busy", "sealing", "", false, true, false},
 		{"publishing", "sealing", "", true, false, false},
 		{"locked", "failed", "", true, false, false},
 		{"active", "ready 41", "", false, true, false},
@@ -377,6 +382,12 @@ func TestRemoteWorkerReadinessAndRetirement(t *testing.T) {
 			if err = writeDriveMarker(path+".result", tc.marker); err != nil {
 				t.Fatal(err)
 			}
+			if strings.HasPrefix(tc.name, "expired") {
+				past := time.Now().Add(-((BDSDrive{}).sealBudget() + 6*time.Second))
+				if err = os.Chtimes(path+".result", past, past); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err = j.driveReady(t.Context(), j.r); err == nil {
 				t.Fatal("unexpected readiness")
 			}
@@ -408,4 +419,54 @@ func TestRemoteWorkerReadinessAndRetirement(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPreAttachFailureIgnoresOtherSlots(t *testing.T) {
+	j := newJailFixture(t, "")
+	j.r.CoW = protocol.CoWModeCopy
+	j.r.Sandbox.VolumeID = "vol-test"
+	j.r.Sandbox.Runtime = "linux-firecracker"
+	j.Config.AgentUID = 990
+	j.Config.BDSHelperSHA256 = ImageDigest([]byte("worker"))
+	j.Config.BDSSlots = []int{1, 2}
+	path := j.dataState(j.r)
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeDriveMarker(path+".result", "failed"); err != nil {
+		t.Fatal(err)
+	}
+	checks := 0
+	j.kernel.idleSlot = func(int, uint64) (io.Closer, error) { checks++; return nil, bds.ErrBusy }
+	for _, slot := range []string{"attaching", "none"} {
+		if err := writeDriveMarker(path+".slot", slot); err != nil {
+			t.Fatal(err)
+		}
+		err := j.delete(t.Context(), j.r)
+		if checks != 1 || (err == nil) != (slot == "none") {
+			t.Fatal(slot, checks, err)
+		}
+	}
+}
+
+func TestActiveBridgeBlocksDelete(t *testing.T) {
+	a := &Adapter{}
+	release, err := a.reserveDrive("box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.DeleteCompute(t.Context(), "box"); err == nil {
+		t.Fatal("deleted during active bridge")
+	}
+	other, err := a.reserveDrive("other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other()
+	release()
+	done, err := a.reserveDrive("box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done()
 }

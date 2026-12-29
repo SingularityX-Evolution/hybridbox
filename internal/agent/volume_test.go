@@ -243,3 +243,110 @@ func (c volumeReleaseRPC) Do(ctx context.Context, method, path string, body, out
 	}
 	return nil
 }
+
+// Retire the writer as soon as control sees stopped progress. The next
+// command snapshot can arrive before the terminal result is acknowledged.
+type retiringRuntime struct {
+	*fakeRuntime
+	progress func()
+}
+
+func (r retiringRuntime) Stop(ctx context.Context, id string, force bool) (protocol.RuntimeState, error) {
+	r.progress()
+	return r.fakeRuntime.Stop(ctx, id, force)
+}
+
+func (r retiringRuntime) DeleteCompute(ctx context.Context, id string) error {
+	r.progress()
+	return r.fakeRuntime.DeleteCompute(ctx, id)
+}
+
+func TestVolumeProgressReplay(t *testing.T) {
+	for _, action := range []string{"delete-compute", "stop", "force-stop"} {
+		t.Run(action, func(t *testing.T) {
+			a, rt, _, c := fixture(t)
+			c.Operation.Action = action
+			c.Sandbox.VolumeID, c.Sandbox.VolumeWriterEpoch = "vol-test", 3
+			c.Sandbox.Runtime, c.Sandbox.Desired = "linux-firecracker", "stopped"
+			if action == "delete-compute" {
+				c.Sandbox.Desired = "deleted"
+			}
+			a.desired.Commands = []protocol.Command{c}
+			a.desired.Sandboxes = nil
+			rt.state.State = "stopped"
+			calls := 0
+			a.runtimes[c.Sandbox.Runtime] = retiringRuntime{rt, func() {
+				calls++
+				progress := result(t, a, c.Operation.ID)
+				if progress.State != "running" || progress.Runtime.State != "stopped" || progress.Runtime.Reason != "LifecycleInProgress" {
+					t.Fatal(progress)
+				}
+				a.desired.Commands[0].Sandbox.VolumeWriterEpoch = 0
+				if !a.current(c) {
+					t.Fatal("retirement cancelled cleanup")
+				}
+			}}
+			for range 2 {
+				delete(a.pending, c.Operation.ID)
+				if err := a.reconcile(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if got := result(t, a, c.Operation.ID); got.State != "succeeded" {
+					t.Fatal(got)
+				}
+			}
+			if calls != 1 {
+				t.Fatal("repeated runtime mutation", calls)
+			}
+			// A crash before deletion can leave only the durable intent.
+			rt.state.State = "stopped"
+			a.journal.Operations[c.Operation.ID] = savedOperation{Command: c}
+			if err := a.reconcile(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if result(t, a, c.Operation.ID).State != "succeeded" {
+				t.Fatal("intent was stranded")
+			}
+		})
+	}
+}
+
+func TestVolumeStartupReservationChanged(t *testing.T) {
+	for _, action := range []string{"create", "start"} {
+		for _, state := range []string{"", "unknown", "failed", "succeeded"} {
+			t.Run(action+"/"+state, func(t *testing.T) {
+				a, rt, _, c := fixture(t)
+				c.Operation.Action = action
+				c.Sandbox.VolumeID, c.Sandbox.VolumeWriterEpoch = "vol-test", 3
+				c.Sandbox.Runtime = "linux-firecracker"
+				old := savedOperation{Command: c}
+				if state != "" {
+					old.Result = &protocol.OperationResult{OperationID: c.Operation.ID, State: state, Error: "previous"}
+				}
+				a.journal.Operations[c.Operation.ID] = old
+				a.desired.Commands = []protocol.Command{c}
+				a.desired.Commands[0].Sandbox.VolumeWriterEpoch = 0
+				a.desired.Sandboxes = nil
+				if a.current(c) {
+					t.Fatal("stale startup still authorized")
+				}
+				for range 2 {
+					if err := a.reconcile(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					got := result(t, a, c.Operation.ID)
+					if state == "failed" || state == "succeeded" {
+						if got.State != state || got.Error != "previous" {
+							t.Fatal(got)
+						}
+					} else if got.State != "failed" || got.Error != "AuthorizationChanged" {
+						t.Fatal(got)
+					}
+				}
+				if rt.starts+rt.creates != 0 {
+					t.Fatal("cancelled launch ran")
+				}
+			})
+		}
+	}
+}

@@ -2,6 +2,7 @@ package bds
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -9,7 +10,7 @@ import (
 )
 
 // A cold page can require multiple remote round trips. Bound each kernel
-// request to four pages and let the guest decide how much to prefetch.
+// request to four BDS pages or one larger native page.
 type queueLimits struct{ max, ahead uint64 }
 
 func queueValue(path string) (uint64, error) {
@@ -62,12 +63,50 @@ func (q queueLimits) apply(dir string) error {
 	return setQueueValue(filepath.Join(dir, "read_ahead_kb"), q.ahead)
 }
 
+// Keep the original limits in the root-owned run directory. A replacement
+// worker must restore them after binding the same device, even on a local
+// attach. A failed restoration retains the receipt for the next attempt.
+func restoreQueue(dir, receipt string, device uint64) error {
+	raw, err := os.ReadFile(receipt)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var saved queueLimits
+	var id uint64
+	if _, err := fmt.Sscanf(string(raw), "%d %d %d", &id, &saved.max, &saved.ahead); err != nil || id != device || saved.max == 0 {
+		return ErrRange
+	}
+	if err := saved.apply(dir); err != nil {
+		return err
+	}
+	return os.Remove(receipt)
+}
+
+func prepareQueue(dir, receipt string, device uint64, remote bool) error {
+	if err := restoreQueue(dir, receipt, device); err != nil || !remote {
+		return err
+	}
+	q, err := readQueueLimits(dir)
+	if err != nil {
+		return err
+	}
+	data := fmt.Appendf(nil, "%d %d %d", device, q.max, q.ahead)
+	return replace(filepath.Dir(receipt), filepath.Base(receipt), data, nil)
+}
+
+func remoteLimit(previous, pageKiB uint64) uint64 {
+	return min(previous, max(16, pageKiB))
+}
+
 func tuneRemoteQueue(dir string, seconds uint64) error {
 	prev, err := readQueueLimits(dir)
 	if err != nil {
 		return err
 	}
-	if err = (queueLimits{max: min(prev.max, 16)}).apply(dir); err != nil {
+	if err = (queueLimits{max: remoteLimit(prev.max, uint64(os.Getpagesize()/1024))}).apply(dir); err != nil {
 		return err
 	}
 	// Some kernels expose only NBD_SET_TIMEOUT.

@@ -291,11 +291,13 @@ func (h *Helper) startDrive(ctx context.Context, r fcRecord) error {
 	if err = writeDriveMarker(path+".sha256", h.Config.BDSHelperSHA256); err != nil {
 		return err
 	}
-	if err = os.Remove(path + ".slot"); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
 	if err = writeDriveMarker(path+".result", "starting"); err != nil {
 		return err
+	}
+	if r.Sandbox.VolumeID != "" {
+		if err = writeDriveMarker(path+".slot", "none"); err != nil {
+			return err
+		}
 	}
 	input, err := json.Marshal(driveInput{Bridge: h.bridge, Config: h.Config, ID: r.Sandbox.ID, PID: pid})
 	if err != nil {
@@ -427,28 +429,43 @@ func (h *Helper) deleteWithDrive(ctx context.Context, r fcRecord, remove func() 
 	if state == "stopped" {
 		return remove()
 	}
-	pid, parseErr := strconv.Atoi(strings.TrimPrefix(state, "ready "))
-	if state != "failed" && (parseErr != nil || pid <= 0 || state != "ready "+strconv.Itoa(pid)) {
-		return errors.New("BDS worker state does not permit deletion")
-	}
 	policy, _, err := h.drivePolicy(r)
 	if err != nil {
 		return err
 	}
+	switch state {
+	case "starting", "failed":
+	case "sealing":
+		info, err := os.Lstat(path + ".result")
+		if err != nil || !info.Mode().IsRegular() || time.Since(info.ModTime()) <= policy.sealBudget()+5*time.Second {
+			return errors.New("BDS publication may still be active")
+		}
+	default:
+		pid, err := strconv.Atoi(strings.TrimPrefix(state, "ready "))
+		if err != nil || pid <= 0 || state != "ready "+strconv.Itoa(pid) {
+			return errors.New("BDS worker state does not permit deletion")
+		}
+	}
 	slots := policy.Slots
 	var rdev uint64
 	data, err := os.ReadFile(path + ".slot")
-	if err == nil {
+	switch {
+	case errors.Is(err, os.ErrNotExist), err == nil && string(data) == "attaching":
+		// A legacy or interrupted attach may own any eligible slot.
+	case err != nil:
+		return err
+	case string(data) == "none":
+		if state != "starting" && state != "failed" {
+			return bds.ErrRange
+		}
+		return remove()
+	default:
 		var n int
 		if _, err = fmt.Sscanf(string(data), "%d %d", &n, &rdev); err != nil || rdev == 0 || !slices.Contains(slots, n) || string(data) != fmt.Sprintf("%d %d", n, rdev) {
 			return bds.ErrRange
 		}
 		slots = []int{n}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
 	}
-	// Older workers and failures before attach have no slot receipt. In that
-	// case every eligible slot must be verifiably idle.
 	guard := h.kernel.idleSlot
 	if guard == nil {
 		guard = bds.LockIdleKernelSlot

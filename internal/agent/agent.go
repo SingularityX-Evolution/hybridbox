@@ -839,6 +839,13 @@ func (a *agent) snapshot() (protocol.Desired, bool) {
 	defer a.mu.RUnlock()
 	return a.desired, !a.refreshed.IsZero() && time.Since(a.refreshed) <= policyTTL && (a.cfg.Limits == nil || (time.Now().Before(a.lease.ExpiresAt) && a.desired.LeaseEpoch == a.lease.Epoch))
 }
+
+// A startup is bound to one writer reservation. Cleanup may outlive its
+// retirement, but must never follow a transition to a different writer.
+func writerCompatible(action string, previous, next uint64) bool {
+	return previous == next || (action != "create" && action != "start" && next == 0)
+}
+
 func (a *agent) current(c protocol.Command) bool {
 	d, fresh := a.snapshot()
 	if !fresh {
@@ -846,7 +853,8 @@ func (a *agent) current(c protocol.Command) bool {
 	}
 	for _, v := range d.Commands {
 		if v.Operation.ID == c.Operation.ID && v.Sandbox.Revision == c.Sandbox.Revision && v.Sandbox.Generation == c.Sandbox.Generation &&
-			v.Sandbox.VolumeID == c.Sandbox.VolumeID && v.Sandbox.VolumeWriterEpoch == c.Sandbox.VolumeWriterEpoch && v.ResizeRecoveryOnly == c.ResizeRecoveryOnly {
+			v.Operation.Action == c.Operation.Action && v.Sandbox.ID == c.Sandbox.ID && v.Sandbox.VolumeID == c.Sandbox.VolumeID &&
+			writerCompatible(c.Operation.Action, c.Sandbox.VolumeWriterEpoch, v.Sandbox.VolumeWriterEpoch) && v.ResizeRecoveryOnly == c.ResizeRecoveryOnly {
 			return true
 		}
 	}

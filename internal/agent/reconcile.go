@@ -143,12 +143,9 @@ func (a *agent) command(parent context.Context, c protocol.Command) error {
 	if op.Action == "resize" {
 		return a.resizeStopped(parent, c)
 	}
-	if b.AccessRevoked && (op.Action == "create" || op.Action == "start" || op.Action == "snapshot-create") {
-		return a.finish(c, protocol.OperationResult{OperationID: op.ID, State: "failed", Error: "AccessRevoked", Runtime: protocol.RuntimeState{ID: b.ID, State: "unknown", Reason: "AccessRevoked"}})
-	}
 	if old, ok := a.journal.Operations[op.ID]; ok {
 		if old.Command.Operation.ExpectedRevision != op.ExpectedRevision || old.Command.Operation.Action != op.Action ||
-			old.Command.Sandbox.ID != b.ID || old.Command.Sandbox.VolumeID != b.VolumeID || old.Command.Sandbox.VolumeWriterEpoch != b.VolumeWriterEpoch ||
+			old.Command.Sandbox.ID != b.ID || old.Command.Sandbox.VolumeID != b.VolumeID ||
 			old.Command.Sandbox.Generation != b.Generation || old.Command.Sandbox.FromSnapshotID != b.FromSnapshotID || snapshotID(old.Command) != snapshotID(c) {
 			return errors.New("operation ID changed immutable command")
 		}
@@ -156,6 +153,14 @@ func (a *agent) command(parent context.Context, c protocol.Command) error {
 			a.queue(*old.Result)
 			return nil
 		}
+		// A progress report can retire the reservation before the terminal
+		// result reaches control. Only an unsettled intent needs authorization.
+		if !writerCompatible(op.Action, old.Command.Sandbox.VolumeWriterEpoch, b.VolumeWriterEpoch) {
+			return a.finish(c, protocol.OperationResult{OperationID: op.ID, State: "failed", Error: "AuthorizationChanged"})
+		}
+	}
+	if b.AccessRevoked && (op.Action == "create" || op.Action == "start" || op.Action == "snapshot-create") {
+		return a.finish(c, protocol.OperationResult{OperationID: op.ID, State: "failed", Error: "AccessRevoked", Runtime: protocol.RuntimeState{ID: b.ID, State: "unknown", Reason: "AccessRevoked"}})
 	}
 	if reason := snapshotRejection(c); reason != "" {
 		return a.finish(c, protocol.OperationResult{OperationID: op.ID, State: "failed", Error: reason})

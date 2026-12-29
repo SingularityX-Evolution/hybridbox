@@ -94,7 +94,12 @@ func (h *Helper) serveDrive(ctx context.Context, r fcRecord, in driveInput, proc
 		}
 		return runDrive(ctx, remote, policy,
 			func() error { return writeDriveMarker(marker, "sealing") },
-			func() (dataDevice, error) { return remote.attach(ctx, policy) },
+			func() (dataDevice, error) {
+				if err := writeDriveMarker(h.dataState(r)+".slot", "attaching"); err != nil {
+					return nil, err
+				}
+				return remote.attach(ctx, policy)
+			},
 			func(dev dataDevice) error { return h.serveDevice(ctx, r, in, proc, marker, dev, nil) })
 	}
 	// The local backend and WAL belong exclusively to this instance. No
