@@ -26,6 +26,7 @@ func NewID(prefix string) string {
 }
 
 type Capability struct {
+	BDS              bool              `json:"bds,omitempty"`
 	Runtime          string            `json:"runtime"`
 	Arch             string            `json:"arch"`
 	Available        bool              `json:"available"`
@@ -90,36 +91,45 @@ type Mount struct {
 	Required bool   `json:"required"`
 	ReadOnly bool   `json:"read_only"`
 }
+
+// CreateSandboxRequest shares the existing sandbox wire format.
+type CreateSandboxRequest = Sandbox
+
 type Sandbox struct {
-	FromSnapshotID   string            `json:"from_snapshot_id,omitempty"`
-	OrgID            string            `json:"org_id,omitempty"`
-	ID               string            `json:"id"`
-	Name             string            `json:"name"`
-	Project          string            `json:"project"`
-	Owner            string            `json:"owner"`
-	Access           *SandboxAccess    `json:"access,omitempty"`
-	NodeID           string            `json:"node_id"`
-	Runtime          string            `json:"runtime"`
-	Environment      Environment       `json:"environment"`
-	Resources        Resources         `json:"resources"`
-	NetworkPolicy    *NetworkPolicy    `json:"network_policy,omitempty"`
-	WorkloadIdentity *WorkloadIdentity `json:"workload_identity,omitempty"`
-	Mounts           []Mount           `json:"mounts,omitempty"`
-	TrustedLab       bool              `json:"trusted_lab"`
-	AccessRevoked    bool              `json:"access_revoked"`
-	Desired          string            `json:"desired"`
-	Observed         string            `json:"observed"`
-	Readiness        string            `json:"readiness"`
-	Reason           string            `json:"reason,omitempty"`
-	Revision         int64             `json:"revision"`
-	Generation       int64             `json:"generation"`
-	BootID           string            `json:"boot_id,omitempty"`
-	WorkDiskID       string            `json:"work_disk_id"`
-	ListeningPorts   []ListeningPort   `json:"listening_ports,omitempty"`
-	UpdatedAt        time.Time         `json:"updated_at"`
+	VolumeWriterEpoch uint64            `json:"volume_writer_epoch,omitempty"`
+	VolumeID          string            `json:"volume_id,omitempty"`
+	FromSnapshotID    string            `json:"from_snapshot_id,omitempty"`
+	OrgID             string            `json:"org_id,omitempty"`
+	ID                string            `json:"id"`
+	Name              string            `json:"name"`
+	Project           string            `json:"project"`
+	Owner             string            `json:"owner"`
+	Access            *SandboxAccess    `json:"access,omitempty"`
+	NodeID            string            `json:"node_id"`
+	Runtime           string            `json:"runtime"`
+	Environment       Environment       `json:"environment"`
+	Resources         Resources         `json:"resources"`
+	NetworkPolicy     *NetworkPolicy    `json:"network_policy,omitempty"`
+	WorkloadIdentity  *WorkloadIdentity `json:"workload_identity,omitempty"`
+	Mounts            []Mount           `json:"mounts,omitempty"`
+	TrustedLab        bool              `json:"trusted_lab"`
+	AccessRevoked     bool              `json:"access_revoked"`
+	Desired           string            `json:"desired"`
+	Observed          string            `json:"observed"`
+	Readiness         string            `json:"readiness"`
+	Reason            string            `json:"reason,omitempty"`
+	Revision          int64             `json:"revision"`
+	Generation        int64             `json:"generation"`
+	BootID            string            `json:"boot_id,omitempty"`
+	WorkDiskID        string            `json:"work_disk_id"`
+	ListeningPorts    []ListeningPort   `json:"listening_ports,omitempty"`
+	UpdatedAt         time.Time         `json:"updated_at"`
 }
 
 func (s Sandbox) Validate() error {
+	if s.VolumeID != "" && (!ValidVolumeID(s.VolumeID) || s.Runtime != "linux-firecracker") {
+		return fmt.Errorf("a valid volume ID and linux-firecracker are required")
+	}
 	if s.FromSnapshotID != "" && !ValidID(s.FromSnapshotID) {
 		return fmt.Errorf("invalid source snapshot ID")
 	}

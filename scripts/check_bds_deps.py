@@ -46,10 +46,12 @@ def check_bds_deps(go, os_name, arch, cgo):
 
 
 if __name__ == "__main__":
-    tool = sys.argv[1]
+    tool = sys.argv[1] if len(sys.argv) > 1 else "go"
     host, machine = subprocess.check_output(
         [tool, "env", "GOHOSTOS", "GOHOSTARCH"], text=True
     ).splitlines()
     check_bds_deps(tool, host, machine, "1")
+    check_bds_deps(tool, "darwin", "arm64", "0")
+    check_bds_deps(tool, "windows", "amd64", "0")
     for cpu in ("amd64", "arm64"):
         check_bds_deps(tool, "linux", cpu, "0")

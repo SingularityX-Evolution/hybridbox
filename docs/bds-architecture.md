@@ -1,13 +1,14 @@
 # Hybridbox Block Device Service (BDS) Architecture
 
-**Status** — Slice 3 adds a project volume catalog, distributed writer leases,
-an agent session using the pinned mTLS client, and `hbx volume`. The
+**Status** — Slice 4A connects `hbx create --volume` to Linux Firecracker,
+managed writer leases and a control-plane object proxy. The
 [engine](../internal/bds) still uses only the Go standard library. Default
 VM disks, filesystem plugins and control schema 3 remain unchanged.
 Real kernel, VM and cloud acceptance is pending.
 
 The build and verification scripts check the production and test dependency
-graphs of `internal/bds` on the host and on Linux for amd64 and arm64.
+graphs of `internal/bds` on the host and with cgo disabled for Linux
+amd64 and arm64, Darwin arm64 and Windows amd64.
 The engine may import the Go standard library and its own subpackages.
 Control-plane and runtime integrations stay outside that boundary.
 The lightweight CLI talks to the volume API without linking the engine.
@@ -125,7 +126,7 @@ driver forwards FUA based on the request flags, so a synthetic READ with
 FUA still fails. Verify actual request traces on the deployment kernel.
 
 The existing privileged host helper handles one JSON request and exits.
-Only a root-owned `bds_volumes` entry keyed by sandbox ID enables the
+For a local disk, a root-owned `bds_volumes` entry keyed by sandbox ID enables the
 [driver](../internal/runtime/firecracker/bds.go). Bind `owner`, `project`,
 `work_disk_id`, a 4 KiB-aligned byte `size`, approved `slots` and optional
 `seal_on_stop`. Require cold launch and a preloaded kernel NBD module.
@@ -138,8 +139,7 @@ the inherited descriptor. A missing or stale pin prevents startup. The
 Linux amd64 and arm64 binaries, their manifest hashes and their local
 build aliases come from the same stamped build as the host helper.
 The release contains 14 binaries plus the manifest and checksums.
-Neither a caller-selected device nor a new agent
-request is accepted. The child inherits a session lock and a descriptor
+Only the host policy selects device slots. The child inherits a session lock and a descriptor
 for the verified VMM process. Before reporting any result, it checks the
 inherited lock against the state inode, confirms exclusive ownership and
 rechecks host policy and VMM identity. Every `bds.state.result` rename is
@@ -147,8 +147,8 @@ followed by a directory sync. The child checks the host path and temporary
 jail node against the complete device number from the locked descriptor
 (NBD major 43 and exact minor). It submits an extra rate-limited `/drives/bds-data` with
 `cache_type: "Writeback"`, `is_root_device: false` and
-`is_read_only: false`, then unlinks the node. The existing file-backed
-rootfs, workspace and overlay drive order stays intact.
+`is_read_only: false`, then unlinks the node. Local drives preserve the existing file-backed
+rootfs, workspace and overlay drive order.
 
 The target barrier chain is **guest ext4 fsync → virtio-blk FLUSH →
 Firecracker Writeback host fsync → kernel NBD FLUSH → WAL sync →
@@ -165,12 +165,41 @@ uses that budget for upload, readback and head CAS even when the launch
 context was canceled. The parent allows one additional second for the
 final marker and lock release. A timeout never implies successful handoff.
 
-The privileged helper still uses a private directory backend under
-exclusive local WAL ownership at epoch 1. The agent's remote session API
-is independent of that fixed host policy. It keeps node and object-store
-credentials out of privileged launch requests. Automatic scheduling,
-passing a remote session to the privileged VMM and guest filesystem
-setup remain outside this interface.
+### Remote sandbox attachment
+
+Configure the control server with `--bds-config` pointing to a private
+regular JSON file. It contains `Endpoint` (HTTPS), `Region`, `Bucket`,
+`PathStyle` and a `Credentials` object with `AccessKey`, `SecretKey` and
+optional `SessionToken`. Keep this file only on the controller. The node's
+root-owned host policy needs `bds_slots` (a nonempty list of NBD slot
+numbers), a pinned `bds_helper_sha256` and distinct agent and VMM user IDs.
+Without this opt-in the node does not advertise remote volume support.
+The local `bds_volumes` map still uses a directory backend at epoch 1.
+A sandbox cannot select both policies.
+
+Use `hbx create --volume "$volume_id" --egress offline --node "$node"`
+with an approved Linux environment. The equivalent create field is
+`volume_id`. Control checks owner, project, node readiness, runtime and
+capability in the create or start transaction. It reserves the next epoch
+on the sandbox so a duplicate command cannot acquire another run's lease.
+The claim advances the catalog counter. Volume launches bypass warm guests
+and use a private rootfs copy. The helper verifies the workspace entry in
+the copy's mount table and moves it to `/dev/vdc`. It attaches the raw
+Writeback disk after rootfs and before workspace, targeting `/dev/vdb`.
+The guest owner handles formatting and mounting. Images with a different
+workspace layout are rejected. Ordinary launches retain their disk policy.
+
+The agent serves NBD and owns the per-epoch WAL, mTLS identity and renewer.
+The verified root child and agent authenticate both ends of two ephemeral
+Linux abstract Unix sockets using peer UID and PID checks. The first binds
+the sandbox, project, volume and work disk and carries the shutdown result.
+The second enters NBD transmission mode before kernel attachment. No key or
+access URL is copied to the jail or host helper. After VMM exit the child
+syncs the pinned block device, disconnects the kernel and requests handoff. The agent joins the NBD loop,
+rejects further mutations, flushes, seals, verifies publication, closes the
+WAL and sends a root-checked release. Only a confirmed release yields a
+successful reply to the child. Remote publication uses a separate 55-second
+budget. A missing reply or unexpected worker exit requires reconciliation.
 
 ## 2. Local WAL and bounded cache
 
@@ -313,11 +342,29 @@ epoch, parent, child and reachable bytes, then replaces that same generation
 conditionally. ETags are concurrency tokens. SHA-256 verifies content.
 
 [ManifestStore](../internal/bds/object.go) separates Current, Claim and
-CompareAndSwapManifest from blob storage. [OpenS3Volume](../internal/agent/volume.go)
+CompareAndSwapManifest from blob storage. [OpenRemoteVolume](../internal/agent/volume.go)
 binds this interface to authenticated control requests. The control
 database owns the head and lease. The object store holds immutable data
 and indexes. Delegation disables native GC until the authority can
 coordinate pins and deletion.
+
+### Scoped object proxy
+
+The [node adapter](../internal/bds/proxy.go) uses the same pinned mTLS
+transport as the catalog. The [controller](../internal/control/volume_objects.go)
+accepts only `/v1/nodes/self/volumes/<id>/objects/<sha256>`. It verifies
+the certificate, project, node process lease, sandbox binding and live writer
+epoch on every request and again before acknowledging storage I/O. Only
+the controller builds the prefix `bds/<project>/<volume-id>/`. The digest
+must be canonical lowercase hex. Nodes cannot list or delete objects.
+
+HEAD returns the length, or 204 for a verified absence. GET requires one
+bounded byte range and returns 206 with the exact bounds and total. PUT
+requires a bounded body, a matching SHA-256 and `If-None-Match: *`. A
+superseded in-flight upload can leave an unreachable immutable object.
+It cannot advance the head. Up to four transfers share the controller
+without holding the routing lock during storage I/O. The controller
+never forwards upstream headers, signed URLs or bucket diagnostics.
 
 ### Cold wake
 
@@ -377,7 +424,8 @@ hbx volume get "$volume_id" --json
 hbx volume delete "$volume_id" --yes
 ```
 
-Delete removes only detached, sealed catalog entries. Immutable objects
+Delete requires a detached, sealed volume and no remaining non-deleted
+sandbox reference. A stopped sandbox retains its reference. Immutable objects
 remain subject to retention policy. Recovery is a separate, destructive
 decision. First isolate the failed writer and confirm the loss of any
 unpublished writes is acceptable. Read the current epoch and use
@@ -546,7 +594,8 @@ Exclude out-of-band deletion and lifecycle rules from this namespace.
 | 1 · Engine | Isolated NBD stream, WAL, bounded cache, full sparse index, two reference stores and fenced seal | Real socket round trips, process kill, randomized torn tails, corruption rejection, concurrency and stale CAS tests |
 | 2 · Storage and Linux attachment | Local lease, S3/R2 adapter, compaction, guarded GC and opt-in Firecracker Writeback | Trace guest fsync through the kernel to WAL sync, verify FLUSH/FUA/discard, exercise disconnect and device reuse, recover ext4 after forced stops and measure tail latency |
 | 3 · Distributed volumes | Project catalog, writer leases, agent manifest authority, CLI and release assets | Verify lazy cold wake and lost replies in tests. Exercise partition and takeover on real Linux, Firecracker, S3 and R2 before deployment |
-| 4 · Scale and reclamation | Paged persistent index, versioned format migration, coordinated snapshot pins and fleet GC | Concurrent publish and sweep tests, old-root restores, bounded staging space, fault injection and rollback rehearsal |
+| 4A · Sandbox lifecycle | Scoped object proxy, cold launch, NBD handoff, stop and delete | Loopback mTLS and PostgreSQL handoff tests. Live Linux kernel, Firecracker drive order, forced stops and real S3/R2 buckets still require acceptance. |
+| 4B · Scale and reclamation | Paged persistent index, versioned format migration, coordinated snapshot pins and fleet GC | Concurrent publish and sweep tests, old-root restores, bounded staging space, fault injection and rollback rehearsal |
 | 5 · macOS attachment | Native Virtualization.framework NBD client on macOS 14+, common engine and lifecycle controls | Trace barriers and synchronization mode, test sleep, reconnect, stale identity rejection and recovery on native hardware |
 
 Keep the existing disk path available until each platform meets its gates.

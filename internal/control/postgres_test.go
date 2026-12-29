@@ -135,6 +135,7 @@ func TestPostgresLifecycle(t *testing.T) {
 		{"VolumeClaimContention", TestVolumeClaimContention},
 		{"VolumeIsolation", TestVolumeIsolation},
 		{"VolumeColdWake", TestVolumeColdWake},
+		{"VolumeSandboxHandoff", TestVolumeSandboxHandoff},
 		{"StorageProfiles", TestTypedStorageProfileAPIAndSecretOwnership},
 		{"StorageLegacy", TestStorageProfileLegacyCompatibilityAndFailClosedValidation},
 		{"StorageReplay", TestStorageLegacyReplayAndCatalog},

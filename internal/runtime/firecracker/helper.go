@@ -26,6 +26,7 @@ import (
 // HostConfig is loaded from a root-owned fixed path by sbx-host-helper. Neither
 // root state nor executable paths can be supplied in node requests.
 type HostConfig struct {
+	BDSSlots        []int               `json:"bds_slots,omitempty"`
 	BDSHelperSHA256 string              `json:"bds_helper_sha256,omitempty"`
 	BDSVolumes      map[string]BDSDrive `json:"bds_volumes,omitempty"`
 	RootUpdateMode  component.Mode      `json:"root_update_mode,omitempty"`
@@ -48,6 +49,7 @@ type HostConfig struct {
 	MaxVMs              int                  `json:"max_vms"`
 }
 type Helper struct {
+	bridge       string
 	verifiedBase bool
 	mode         protocol.CoWMode
 	blank        bool
@@ -177,6 +179,7 @@ func (h Helper) Handle(ctx context.Context, q Request) Response {
 			}
 		}
 		r.Capability.Available = true
+		r.Capability.BDS = h.remoteCapable()
 		r.Capability.NetworkIsolation = true
 		r.Capability.Reason = "dedicated netns with nftables default-drop"
 		capacity, err := runtimeutil.HostCapacity(h.Config.StateDir)
@@ -269,6 +272,12 @@ func (h Helper) dispatch(ctx context.Context, q Request) Response {
 			return r
 		}
 	}
+	if (q.Action == "create" || q.Action == "start") && q.Sandbox.VolumeID != "" {
+		if q.Blank || !h.Config.remoteEnabled() || !validBridge(q.Bridge) || q.CoW != protocol.CoWModeCopy || !protocol.ValidVolumeID(q.Sandbox.VolumeID) || q.Sandbox.Runtime != "linux-firecracker" {
+			return Response{Error: "invalid BDS launch policy"}
+		}
+		h.bridge = q.Bridge
+	}
 	if q.Action == "create" {
 		h.mode, e = h.resolveCoW(q.CoW)
 		if e == nil && q.Blank {
@@ -294,7 +303,7 @@ func (h Helper) dispatch(ctx context.Context, q Request) Response {
 	}
 	switch q.Action {
 	case "claim-blank":
-		if _, ok := h.Config.BDSVolumes[q.Sandbox.ID]; ok {
+		if _, ok := h.Config.BDSVolumes[q.Sandbox.ID]; ok || q.Sandbox.VolumeID != "" {
 			e = errors.New("BDS requires a cold launch")
 			break
 		}
@@ -302,7 +311,7 @@ func (h Helper) dispatch(ctx context.Context, q Request) Response {
 	case "discard-blank":
 		e = h.discardBlank(ctx, rec)
 	case "create", "start":
-		if rec.Blank != q.Blank || q.Action == "start" && rec.Blank {
+		if rec.Sandbox.VolumeID != q.Sandbox.VolumeID || rec.Blank != q.Blank || q.Action == "start" && rec.Blank {
 			e = errors.New("invalid pool lifecycle")
 			break
 		}
@@ -780,6 +789,13 @@ func (h *Helper) prepareDisks(ctx context.Context, r fcRecord) error {
 			return e
 		}
 		files := map[string]string{filepath.Join(h.dir(r.Sandbox.ID), "host_key"): "/etc/ssh/ssh_host_ed25519_key", filepath.Join(h.dir(r.Sandbox.ID), "host_key.pub"): "/etc/ssh/ssh_host_ed25519_key.pub", filepath.Join(h.dir(r.Sandbox.ID), "user_key.pub"): "/home/sbx/.ssh/authorized_keys"}
+		if r.Sandbox.VolumeID != "" {
+			src, err := h.workspaceTable(ctx, r, rootfs)
+			if err != nil {
+				return err
+			}
+			files[src] = "/etc/fstab"
+		}
 		for src, dst := range files {
 			if _, e = h.run(ctx, nil, "debugfs", "-w", "-R", "rm "+dst, rootfs); e != nil {
 				return e
@@ -793,7 +809,7 @@ func (h *Helper) prepareDisks(ctx context.Context, r fcRecord) error {
 			}
 			got, e := h.run(ctx, nil, "debugfs", "-R", "cat "+dst, rootfs)
 			if e != nil || !bytes.Equal(got, want) {
-				return errors.New("rootfs key injection verification failed")
+				return errors.New("rootfs file injection verification failed")
 			}
 		}
 		for dst, mode := range map[string]string{"/etc/ssh/ssh_host_ed25519_key": "0100600", "/home/sbx/.ssh/authorized_keys": "0100600"} {
@@ -1015,12 +1031,20 @@ func (h *Helper) start(ctx context.Context, r fcRecord, reservation *launchReser
 	// From this point capacity can verify the live VMM in its cgroup.
 	reservation.release()
 	for _, c := range h.bootCalls(r) {
+		if c.path == "/drives/bds-data" {
+			if e = h.startDrive(ctx, r); e != nil {
+				return state, e
+			}
+			continue
+		}
 		if e = API(ctx, socket, "PUT", c.path, c.body, nil); e != nil {
 			return state, e
 		}
 	}
-	if e = h.startDrive(ctx, r); e != nil {
-		return state, e
+	if r.Sandbox.VolumeID == "" {
+		if e = h.startDrive(ctx, r); e != nil {
+			return state, e
+		}
 	}
 	if vsock := vsockPayload(r.Sandbox.NetworkPolicy); vsock != nil {
 		if e = API(ctx, socket, "PUT", "/vsock", vsock, nil); e != nil {

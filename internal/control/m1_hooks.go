@@ -195,11 +195,16 @@ func (s *Server) m1Route(w http.ResponseWriter, r *http.Request, a actor) (bool,
 
 // ValidateEgressPolicy and ReserveQuota must leave no writes on 4xx.
 // Deferred dispatch commits cancellation in the same transaction.
-func (s *Server) reserveRun(tx *storeTx, a actor, b protocol.Sandbox) error {
-	if err := s.egress.ValidateEgressPolicy(tx, a, b); err != nil {
+func (s *Server) reserveRun(tx *storeTx, a actor, b *protocol.Sandbox) error {
+	if b.VolumeID != "" {
+		if err := s.admitVolume(tx, b); err != nil {
+			return err
+		}
+	}
+	if err := s.egress.ValidateEgressPolicy(tx, a, *b); err != nil {
 		return err
 	}
-	return s.tenant.ReserveQuota(tx, a, b)
+	return s.tenant.ReserveQuota(tx, a, *b)
 }
 
 func (s *Server) closeRun(tx *storeTx, b protocol.Sandbox, reason string, now time.Time) error {

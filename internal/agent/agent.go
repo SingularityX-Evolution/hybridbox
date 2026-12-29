@@ -841,7 +841,7 @@ func (a *agent) current(c protocol.Command) bool {
 	}
 	for _, v := range d.Commands {
 		if v.Operation.ID == c.Operation.ID && v.Sandbox.Revision == c.Sandbox.Revision && v.Sandbox.Generation == c.Sandbox.Generation &&
-			v.ResizeRecoveryOnly == c.ResizeRecoveryOnly {
+			v.Sandbox.VolumeID == c.Sandbox.VolumeID && v.Sandbox.VolumeWriterEpoch == c.Sandbox.VolumeWriterEpoch && v.ResizeRecoveryOnly == c.ResizeRecoveryOnly {
 			return true
 		}
 	}

@@ -39,18 +39,32 @@ type volumeWriter struct {
 	http *http.Client
 }
 
-func addVolumeWriter(t *testing.T, f *fixture) volumeWriter {
+func addVolumeWriter(t *testing.T, f *fixture, id string) volumeWriter {
 	t.Helper()
 	p := newPairing(t, f)
 	p.approve(t, f)
 	en := p.exchange(t, f)
 	device := pairClient(t, p, en)
 	l := acquireForTest(t, f, device)
-	box := protocol.Sandbox{ID: protocol.NewID("sbx"), NodeID: en.Node.ID, Project: en.Node.Project, Owner: "alice", Desired: "running"}
+	box := protocol.Sandbox{VolumeWriterEpoch: 1, VolumeID: id, Runtime: "linux-firecracker", ID: protocol.NewID("sbx"), NodeID: en.Node.ID, Project: en.Node.Project, Owner: "alice", Desired: "running"}
 	if err := put(f.s.store.db, "sandbox", box.ID, box); err != nil {
 		t.Fatal(err)
 	}
 	return volumeWriter{protocol.VolumeLeaseRequest{SandboxID: box.ID, NodeLeaseEpoch: l.Epoch, InstanceID: l.InstanceID, WriterEpoch: 1}, en.Node, device}
+}
+
+// Simulate the control scheduler reserving a specific epoch for a new run.
+func (n *volumeWriter) schedule(t *testing.T, f *fixture, epoch uint64) {
+	t.Helper()
+	box, err := get[protocol.Sandbox](f.s.store.db, "sandbox", n.SandboxID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.WriterEpoch = epoch
+	box.VolumeWriterEpoch = epoch
+	if err := put(f.s.store.db, "sandbox", box.ID, box); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func (n volumeWriter) post(t *testing.T, f *fixture, id, action string, want int) protocol.Volume {
@@ -70,7 +84,7 @@ func TestVolumeLeases(t *testing.T) {
 	now := time.Now()
 	f.s.now = func() time.Time { return now }
 	v := createTestVolume(t, f)
-	a, b := addVolumeWriter(t, f), addVolumeWriter(t, f)
+	a, b := addVolumeWriter(t, f, v.ID), addVolumeWriter(t, f, v.ID)
 	path := "/v1/volumes/" + v.ID
 	user := func(method, path string, body any, want int) protocol.Volume {
 		t.Helper()
@@ -113,7 +127,7 @@ func TestVolumeLeases(t *testing.T) {
 		t.Fatal(h)
 	}
 	a.post(t, f, v.ID, "claim", 409)
-	b.WriterEpoch = 2
+	b.schedule(t, f, 2)
 	second := b.post(t, f, v.ID, "claim", 200)
 	if second.Root != root.Root || second.WriterEpoch != 2 || second.Sequence != 1 {
 		t.Fatal(second)
@@ -132,12 +146,25 @@ func TestVolumeLeases(t *testing.T) {
 	if recovered.Unsealed || recovered.Root != root.Root || recovered.Sequence != 1 || recovered.AttachedNodeID != "" {
 		t.Fatal(recovered)
 	}
+	a.post(t, f, v.ID, "claim", 409)
+	a.schedule(t, f, 3)
 	third := a.post(t, f, v.ID, "claim", 200)
 	if third.WriterEpoch != 3 || third.Root != root.Root {
 		t.Fatal(third)
 	}
 	b.post(t, f, v.ID, "renew", 409)
 	a.post(t, f, v.ID, "release", 200)
+	user("DELETE", path, nil, 409)
+	for _, n := range []volumeWriter{a, b} {
+		box, err := get[protocol.Sandbox](f.s.store.db, "sandbox", n.SandboxID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		box.Observed, box.Desired = "deleted", "deleted"
+		if err := put(f.s.store.db, "sandbox", box.ID, box); err != nil {
+			t.Fatal(err)
+		}
+	}
 	user("DELETE", path, nil, 200)
 	user("GET", path, nil, 404)
 }
@@ -243,8 +270,8 @@ func (o *countedObjects) GetRange(ctx context.Context, k bds.Digest, off, n int6
 func TestVolumeColdWake(t *testing.T) {
 	f := newFixture(t, "operator")
 	v := createTestVolume(t, f)
-	a, b := addVolumeWriter(t, f), addVolumeWriter(t, f)
-	b.WriterEpoch = 2
+	a, b := addVolumeWriter(t, f, v.ID), addVolumeWriter(t, f, v.ID)
+	b.schedule(t, f, 2)
 	ctx := t.Context()
 	blobs := bds.NewMemoryBackend()
 	open := func(n volumeWriter, c agent.VolumeControl, dir string) (*agent.VolumeSession, *countedObjects) {
@@ -333,7 +360,7 @@ func TestVolumeColdWake(t *testing.T) {
 func TestVolumeClaimContention(t *testing.T) {
 	f := newFixture(t, "operator")
 	v := createTestVolume(t, f)
-	a, b := addVolumeWriter(t, f), addVolumeWriter(t, f)
+	a, b := addVolumeWriter(t, f, v.ID), addVolumeWriter(t, f, v.ID)
 	path := "/v1/nodes/self/volumes/" + v.ID + "/claim"
 	start := make(chan struct{})
 	results := make(chan int, 2)

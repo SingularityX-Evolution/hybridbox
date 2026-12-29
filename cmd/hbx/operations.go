@@ -111,6 +111,14 @@ func (a *app) create(ctx context.Context, args []string) error {
 	exitNode := fs.String("egress-node", "", "daemon ID or auto")
 	file := fs.String("clash-file", "", "private 0600 file with one proxy URL")
 	profile := fs.String("egress-profile", "", "sealed relay profile ID")
+	var volumeID string
+	fs.Func("volume", "attach a Block Device Service volume ID", func(id string) error {
+		if volumeID != "" || !protocol.ValidVolumeID(id) {
+			return usageError("specify one valid volume ID")
+		}
+		volumeID = id
+		return nil
+	})
 	var fromSnapshot string
 	fs.Func("from-snapshot", "restore the workspace from a snapshot ID", func(id string) error {
 		if !protocol.ValidID(id) {
@@ -157,7 +165,13 @@ func (a *app) create(ctx context.Context, args []string) error {
 		return e
 	}
 	defer c.Close()
-	n, e := placementNode(ctx, c, cfg.Project, *node, *runtime, env.Arch, *trusted)
+	if volumeID != "" {
+		if *runtime != "" && *runtime != "linux-firecracker" {
+			return usageError("--volume requires linux-firecracker")
+		}
+		*runtime = "linux-firecracker"
+	}
+	n, e := placementNode(ctx, c, cfg.Project, *node, *runtime, env.Arch, *trusted, volumeID != "")
 	if e != nil {
 		return e
 	}
@@ -174,7 +188,7 @@ func (a *app) create(ctx context.Context, args []string) error {
 		}
 		*runtime = names[0]
 	}
-	b := protocol.Sandbox{Name: name, FromSnapshotID: fromSnapshot, NodeID: n.ID, Runtime: *runtime, Environment: env, Resources: protocol.Resources{VCPU: *cpu, MemoryMiB: *memory, DiskGiB: *disk}, TrustedLab: *trusted}
+	b := protocol.CreateSandboxRequest{VolumeID: volumeID, Name: name, FromSnapshotID: fromSnapshot, NodeID: n.ID, Runtime: *runtime, Environment: env, Resources: protocol.Resources{VCPU: *cpu, MemoryMiB: *memory, DiskGiB: *disk}, TrustedLab: *trusted}
 	mountTargets := map[string]bool{}
 	addMount := func(dataset, target string) error {
 		if !protocol.ValidID(dataset) || protocol.ValidateStorageMountTarget(target) != nil || mountTargets[target] {

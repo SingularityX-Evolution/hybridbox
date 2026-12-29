@@ -31,6 +31,7 @@ type Adapter struct {
 	run   runtimeutil.Runner
 }
 type Request struct {
+	Bridge         string               `json:"bds_bridge,omitempty"`
 	TenantCapacity bool                 `json:"tenant_capacity,omitempty"`
 	CoW            protocol.CoWMode     `json:"cow,omitempty"`
 	Blank          bool                 `json:"blank,omitempty"`
@@ -178,6 +179,19 @@ func (a *Adapter) start(ctx context.Context, action string, s protocol.Sandbox, 
 	q := a.resourceRequest(action)
 	q.ID, q.Sandbox, q.HelperSHA256 = s.ID, s, helper.SHA256
 	q.Blank = blank
+	if s.VolumeID != "" {
+		if blank {
+			return protocol.RuntimeState{}, errors.New("BDS requires cold launch")
+		}
+		id, closeBridge, err := startBridge(ctx, s)
+		if err != nil {
+			return protocol.RuntimeState{}, err
+		}
+		defer closeBridge()
+		q.Bridge = id
+		// A private rootfs lets us move the workspace to vdc before first boot.
+		q.CoW = protocol.CoWModeCopy
+	}
 	r, e := a.call(ctx, q)
 	seeded := q.CoW == protocol.CoWModeOverlayRO || q.CoW == protocol.CoWModeReflink
 	if e == nil && seeded && r.VerifiedHelperSHA256 == helper.SHA256 && r.State.ID == s.ID &&

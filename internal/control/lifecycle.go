@@ -194,7 +194,7 @@ func (s *Server) saveOperation(a actor, scope, key, digest string, b protocol.Sa
 			}
 		}
 		if !deferred && (op.Action == "create" || op.Action == "start") {
-			if err := s.reserveRun(tx, a, b); err != nil {
+			if err := s.reserveRun(tx, a, &b); err != nil {
 				return err
 			}
 		}
@@ -234,7 +234,7 @@ func (s *Server) createSandbox(w http.ResponseWriter, r *http.Request, a actor) 
 		return err
 	}
 	defer s.releaseCreate(a.subject)
-	var b protocol.Sandbox
+	var b protocol.CreateSandboxRequest
 	if s.cfg.MaxInflightSandboxCreates > 0 || s.cfg.MaxInflightSandboxCreatesPerUser > 0 {
 		// Slow request bodies must not monopolize the writer or hide
 		// concurrent requests. Restore the caller's lock even on panic.
@@ -285,7 +285,7 @@ func (s *Server) createSandbox(w http.ResponseWriter, r *http.Request, a actor) 
 	if b.Project != "" && b.Project != a.project {
 		return fail(403, "forbidden", "wrong project")
 	}
-	if b.OrgID != "" || b.ID != "" || b.WorkDiskID != "" || b.Owner != "" || b.Revision != 0 || b.Generation != 0 || b.BootID != "" || b.Desired != "" || b.Observed != "" || b.Readiness != "" || b.AccessRevoked || b.Access != nil {
+	if b.VolumeWriterEpoch != 0 || b.OrgID != "" || b.ID != "" || b.WorkDiskID != "" || b.Owner != "" || b.Revision != 0 || b.Generation != 0 || b.BootID != "" || b.Desired != "" || b.Observed != "" || b.Readiness != "" || b.AccessRevoked || b.Access != nil {
 		return fail(400, "invalid_request", "server-managed sandbox fields must be omitted")
 	}
 	n, e := get[protocol.Node](s.store.db, "node", b.NodeID)

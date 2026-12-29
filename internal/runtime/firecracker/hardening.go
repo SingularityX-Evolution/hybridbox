@@ -157,6 +157,9 @@ func (h *Helper) bootCalls(r fcRecord) []bootCall {
 			"rx_rate_limiter": network.limiter(), "tx_rate_limiter": network.limiter(),
 		}},
 	}
+	if r.Sandbox.VolumeID != "" {
+		calls = slices.Insert(calls, 3, h.dataCall())
+	}
 	if r.overlay() {
 		if r.Origin == "" {
 			seed := drive("seed")

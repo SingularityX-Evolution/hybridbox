@@ -208,7 +208,7 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 					if _, err := tx.Exec("SAVEPOINT deferred_run"); err != nil {
 						return err
 					}
-					err := s.reserveRun(tx, requester, b)
+					err := s.reserveRun(tx, requester, &b)
 					var denied *apiError
 					if err != nil {
 						if !errors.As(err, &denied) || denied.status < 400 || denied.status >= 500 {

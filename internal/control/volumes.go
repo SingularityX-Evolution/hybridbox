@@ -117,6 +117,9 @@ func (s *Server) volumes(w http.ResponseWriter, r *http.Request, a actor) error 
 			if v.Unsealed || (v.State != protocol.VolumeAvailable && v.State != protocol.VolumeHibernated) {
 				return volumeConflict()
 			}
+			if err := volumeReferences(tx, id, "", 0); err != nil {
+				return err
+			}
 			if _, err := tx.Exec("DELETE FROM objects WHERE kind=$1 AND id=$2", volumeKind, id); err != nil {
 				return err
 			}
@@ -141,14 +144,23 @@ func detachVolume(v *protocol.Volume) {
 }
 
 func (s *Server) nodeVolume(w http.ResponseWriter, r *http.Request, a actor) error {
-	if r.Method != "POST" {
-		return fail(405, "method", "POST required")
+	if projects := r.Header.Values("X-HBX-Project"); len(projects) > 1 || len(projects) == 1 && strings.TrimSpace(projects[0]) != a.project {
+		return fail(403, "forbidden", "project mismatch")
 	}
 	if a.node.OwnerKind != "project" {
 		return fail(403, "forbidden", "managed node required")
 	}
 	id, action, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/v1/nodes/self/volumes/"), "/")
-	if !protocol.ValidVolumeID(id) || (action != "claim" && action != "renew" && action != "cas" && action != "release") {
+	if !protocol.ValidVolumeID(id) || r.URL.RawPath != "" || r.URL.RawQuery != "" {
+		return volumeNotFound()
+	}
+	if digest, ok := strings.CutPrefix(action, "objects/"); ok {
+		return s.volumeObject(w, r, a, id, digest)
+	}
+	if r.Method != "POST" {
+		return fail(405, "method", "POST required")
+	}
+	if action != "claim" && action != "renew" && action != "cas" && action != "release" {
 		return volumeNotFound()
 	}
 	var req protocol.VolumeLeaseRequest
@@ -162,30 +174,12 @@ func (s *Server) nodeVolume(w http.ResponseWriter, r *http.Request, a actor) err
 	// The control writer lock serializes the full transaction on both stores.
 	// Never use the in-memory lease cache for a publication predicate.
 	err := s.tx(func(tx *storeTx) error {
-		v, err := projectVolume(tx, id, a.project)
+		v, lease, box, err := s.writerBinding(tx, a, id, req)
 		if err != nil {
 			return err
 		}
 		nodeID := a.node.ID
-		lease, err := get[protocol.NodeLease](tx, "node-lease", nodeID)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return databaseUnavailable()
-		}
-		if err != nil || lease.InstanceID != req.InstanceID || lease.Epoch != req.NodeLeaseEpoch {
-			return volumeConflict()
-		}
-		box, err := get[protocol.Sandbox](tx, "sandbox", req.SandboxID)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return databaseUnavailable()
-		}
-		if err != nil || box.ID != req.SandboxID || box.NodeID != nodeID ||
-			s.projectOf(box.Project) != v.Project || box.AccessRevoked || box.Owner != v.Owner || box.Observed == "deleted" {
-			return fail(403, "forbidden", "sandbox not authorized for this volume")
-		}
 		now := s.now()
-		if !now.Before(lease.ExpiresAt) {
-			return volumeConflict()
-		}
 		if action == "claim" && (v.State == protocol.VolumeAvailable || v.State == protocol.VolumeHibernated) {
 			if box.Desired != "running" || v.Unsealed || v.WriterEpoch == math.MaxUint64 || req.WriterEpoch != v.WriterEpoch+1 {
 				return volumeConflict()
@@ -195,7 +189,7 @@ func (s *Server) nodeVolume(w http.ResponseWriter, r *http.Request, a actor) err
 			v.State, v.Unsealed = protocol.VolumeAttached, true
 			v.LeaseExpiresAt = volumeDeadline(now, lease)
 		} else {
-			if v.State != protocol.VolumeAttached || !v.Unsealed || v.AttachedNodeID != nodeID || v.AttachedSandboxID != req.SandboxID || v.NodeLeaseEpoch != lease.Epoch || v.WriterEpoch != req.WriterEpoch || !now.Before(v.LeaseExpiresAt) {
+			if !activeVolume(v, nodeID, lease, req, now) {
 				return volumeConflict()
 			}
 			switch action {
@@ -241,4 +235,108 @@ func volumeDeadline(now time.Time, l protocol.NodeLease) time.Time {
 		return l.ExpiresAt
 	}
 	return deadline
+}
+
+func (s *Server) writerBinding(tx *storeTx, a actor, id string, req protocol.VolumeLeaseRequest) (v protocol.Volume, lease protocol.NodeLease, box protocol.Sandbox, err error) {
+	v, err = projectVolume(tx, id, a.project)
+	if err != nil {
+		return v, lease, box, err
+	}
+	nodeID := a.node.ID
+	lease, err = get[protocol.NodeLease](tx, "node-lease", nodeID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return v, lease, box, databaseUnavailable()
+	}
+	if err != nil || lease.InstanceID != req.InstanceID || lease.Epoch != req.NodeLeaseEpoch {
+		return v, lease, box, volumeConflict()
+	}
+	box, err = get[protocol.Sandbox](tx, "sandbox", req.SandboxID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return v, lease, box, databaseUnavailable()
+	}
+	if err != nil || box.ID != req.SandboxID || box.NodeID != nodeID || box.VolumeID != id || box.Runtime != "linux-firecracker" ||
+		s.projectOf(box.Project) != v.Project || box.AccessRevoked || box.Owner != v.Owner || box.Observed == "deleted" {
+		return v, lease, box, fail(403, "forbidden", "sandbox not authorized for this volume")
+	}
+	if req.WriterEpoch == 0 || req.WriterEpoch != box.VolumeWriterEpoch {
+		return v, lease, box, volumeConflict()
+	}
+	now := s.now()
+	if !now.Before(lease.ExpiresAt) {
+		return v, lease, box, volumeConflict()
+	}
+
+	node, err := get[protocol.Node](tx, "node", nodeID)
+	if err != nil || node.Revoked || node.OwnerKind != "project" || s.projectOf(node.Project) != v.Project {
+		return v, lease, box, volumeConflict()
+	}
+	return v, lease, box, nil
+}
+func activeVolume(v protocol.Volume, node string, lease protocol.NodeLease, req protocol.VolumeLeaseRequest, now time.Time) bool {
+	return v.State == protocol.VolumeAttached && v.Unsealed && v.AttachedNodeID == node &&
+		v.AttachedSandboxID == req.SandboxID && v.NodeLeaseEpoch == lease.Epoch &&
+		v.WriterEpoch == req.WriterEpoch && now.Before(v.LeaseExpiresAt)
+}
+
+// A stopped sandbox keeps its reference but gives up exclusive use.
+func volumeReferences(tx *storeTx, id, starting string, epoch uint64) error {
+	boxes, err := list[protocol.Sandbox](tx, "sandbox")
+	if err != nil {
+		return databaseUnavailable()
+	}
+	for _, box := range boxes {
+		if box.VolumeID != id || box.Desired == "deleted" && box.Observed == "deleted" {
+			continue
+		}
+		if starting == "" || box.ID != starting && box.Desired == "running" && box.VolumeWriterEpoch == epoch {
+			return volumeConflict()
+		}
+	}
+	return nil
+}
+
+func (s *Server) admitVolume(tx *storeTx, b *protocol.Sandbox) error {
+	if !protocol.ValidVolumeID(b.VolumeID) || b.Runtime != "linux-firecracker" || !protocol.ValidID(b.Project) {
+		return fail(400, "invalid_volume", "invalid volume or runtime")
+	}
+	v, err := projectVolume(tx, b.VolumeID, b.Project)
+	if err != nil {
+		return err
+	}
+	if v.Owner != b.Owner {
+		return fail(403, "forbidden", "volume owner mismatch")
+	}
+	if v.Unsealed || v.WriterEpoch == math.MaxUint64 || v.State != protocol.VolumeAvailable && v.State != protocol.VolumeHibernated {
+		return volumeConflict()
+	}
+	node, err := get[protocol.Node](tx, "node", b.NodeID)
+	if err != nil || node.Revoked || node.OwnerKind != "project" || s.projectOf(node.Project) != b.Project || s.cfg.VolumeObjects == nil {
+		return volumeConflict()
+	}
+	// Recheck placement inside the writer transaction, including deferred
+	// starts. Do not open a second connection while holding the SQLite writer.
+	lease, err := get[protocol.NodeLease](tx, "node-lease", node.ID)
+	now := s.now()
+	if err != nil || lease.Epoch < 1 || !now.Before(lease.ExpiresAt) || node.AccessLeaseEpoch != lease.Epoch ||
+		node.AccessVerifiedAt.IsZero() || !s.online(node) || node.Status == nil || node.Status.Platform != "linux" ||
+		node.Status.Phase != "ready" || node.Limits == nil || node.Role == protocol.NodeRoleEgressOnly || node.Owner != b.Project ||
+		now.Sub(node.Status.CheckedAt) > nodeLeaseTTL || node.Status.CheckedAt.After(now.Add(time.Second)) {
+		return volumeConflict()
+	}
+	handover, err := loadHandover(tx, node)
+	if err != nil {
+		return err
+	}
+	if s.now().Before(handover.Expires) {
+		return volumeConflict()
+	}
+	for _, c := range node.Capabilities {
+		if c.BDS && c.Runtime == b.Runtime && c.Arch == b.Environment.Arch && c.Available && (c.NetworkIsolation || b.TrustedLab && s.cfg.TrustedLab) {
+			// Pin the authorized grant to this run. Replaying a command after
+			// recover-fence cannot acquire a successor epoch.
+			b.VolumeWriterEpoch = v.WriterEpoch + 1
+			return volumeReferences(tx, b.VolumeID, b.ID, b.VolumeWriterEpoch)
+		}
+	}
+	return fail(409, "capability_mismatch", "node cannot attach a BDS volume")
 }

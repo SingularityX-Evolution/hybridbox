@@ -4,15 +4,21 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/bds"
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/firecracker"
+	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
 )
 
 // VolumeBinding pins a writer to the exact execution lease and sandbox.
@@ -185,7 +191,7 @@ func (m *remoteManifest) renew(ctx context.Context, deadline time.Time, done cha
 // VolumeSession owns the renewal loop and one local mount. Close abandons
 // the writer without authorizing takeover. Hibernate is the clean handoff.
 type VolumeSession struct {
-	Volume    *bds.Volume
+	*bds.Volume
 	authority *remoteManifest
 	closeIdle func()
 	cancel    context.CancelFunc
@@ -194,15 +200,19 @@ type VolumeSession struct {
 	closed    bool
 }
 
-// OpenS3Volume uses the agent's pinned mTLS client for the authority.
-// Object credentials never enter the control request or the VM.
-func OpenS3Volume(ctx context.Context, c *client.Client, b VolumeBinding, dir string, cfg bds.S3Config) (*VolumeSession, error) {
+// OpenRemoteVolume binds both metadata and immutable I/O to the same
+// device certificate and writer lease. The node has no bucket credentials.
+func OpenRemoteVolume(ctx context.Context, c *client.Client, b VolumeBinding, dir string) (*VolumeSession, error) {
 	if c == nil {
 		return nil, bds.ErrRange
 	}
 	return OpenVolume(ctx, c, b, dir, func(store bds.ManifestStore) (bds.ObjectBackend, error) {
-		cfg.ManifestStore = store
-		return bds.NewS3Backend(cfg)
+		m := store.(*remoteManifest)
+		lease, err := json.Marshal(m.request())
+		if err != nil {
+			return nil, err
+		}
+		return &bds.ProxyBackend{ManifestStore: store, Path: "/v1/nodes/self/volumes/" + url.PathEscape(b.VolumeID) + "/objects", Lease: string(lease), Do: c.DoVolumeObject, Revoke: func() { m.revoke() }}, nil
 	})
 }
 
@@ -283,4 +293,35 @@ func (s *VolumeSession) Hibernate(ctx context.Context) error {
 	q.ExpectedRoot = &expected
 	_, err = s.authority.call(ctx, "release", q)
 	return err
+}
+
+func (s *VolumeSession) Size() uint64 { return s.authority.size }
+
+func (a *agent) withVolume(ctx context.Context, c protocol.Command) context.Context {
+	a.mu.RLock()
+	lifetime, lease := a.runContext, a.lease
+	a.mu.RUnlock()
+	b := c.Sandbox
+	binding := VolumeBinding{VolumeID: b.VolumeID, NodeID: b.NodeID, SandboxID: b.ID, InstanceID: a.instanceID, NodeLeaseEpoch: lease.Epoch, WriterEpoch: b.VolumeWriterEpoch}
+	return firecracker.WithVolume(ctx, lifetime, func() (firecracker.RemoteSession, error) {
+		if b.NodeID != a.cfg.Client.NodeID || !protocol.ValidVolumeID(b.VolumeID) || b.Runtime != "linux-firecracker" || lease.InstanceID != a.instanceID || b.VolumeWriterEpoch == 0 || !a.current(c) {
+			return nil, bds.ErrFenced
+		}
+		dir := a.cfg.StateDir
+		for _, part := range []string{"bds", b.VolumeID, strconv.FormatUint(binding.WriterEpoch, 10)} {
+			child := filepath.Join(dir, part)
+			if err := os.Mkdir(child, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+				return nil, err
+			}
+			info, err := os.Lstat(child)
+			if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+				return nil, bds.ErrRange
+			}
+			if err = runtimeutil.SyncDir(dir); err != nil {
+				return nil, err
+			}
+			dir = child
+		}
+		return OpenRemoteVolume(lifetime, a.control, binding, dir)
+	})
 }

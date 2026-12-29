@@ -27,6 +27,7 @@ func (a *app) control(ctx context.Context, args []string) error {
 	if args[0] == "serve" {
 		m2 = applyM2ControlFlags(fs)
 	}
+	objects := fs.String("bds-config", "", "private BDS object service JSON file")
 	state := fs.String("state", ".hbx/control", "private state directory")
 	output := fs.String("output", "", "new backup directory")
 	input := fs.String("input", "", "completed private logical backup directory")
@@ -158,6 +159,12 @@ func (a *app) control(ctx context.Context, args []string) error {
 	cfg := control.Config{EgressChoice: *choice, AllowNodePublicEgressProjects: commaList(*hosts), ManagedRelays: commaList(*relays), AllowInsecureProxyAuth: *insecure, Version: version, StateDir: *state, Issuer: *issuer, ClientID: *clientID, Project: *project, Members: roles, TrustedLab: *lab, OIDCConnectAddress: *connectAddress,
 		WorkloadTTLSeconds: *workloadTTL, WorkloadTrustDomain: *trustDomain, WorkloadCACN: *caCN,
 		WorkloadURNPrefix: *urnPrefix, WorkloadKeyPrefix: *keyPrefix}
+	if *objects != "" {
+		cfg.VolumeObjects, e = control.LoadVolumeObjects(*objects)
+		if e != nil {
+			return e
+		}
+	}
 	if e = m1(&cfg); e != nil {
 		return e
 	}

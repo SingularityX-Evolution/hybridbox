@@ -146,6 +146,19 @@ func TestCreateSendsRequestedResources(t *testing.T) {
 	if created.Name != "research" || created.NodeID != "node-one" || created.Runtime != "mac-vz" || created.Environment.ID != "ubuntu" || created.Resources.VCPU != 4 || created.Resources.MemoryMiB != 8192 || created.Resources.DiskGiB != 64 || idem != "stable-create-key" {
 		t.Fatalf("create request mismatch: %+v key=%q", created, idem)
 	}
+	args := []string{"create", "research", "--egress", "offline", "--no-wait", "--node", "node-one", "--environment", env, "--volume", "vol-data"}
+	if _, _, err = callRemoteCLI(config, args, ""); err != nil || created.VolumeID != "vol-data" || created.Runtime != "linux-firecracker" {
+		t.Fatalf("volume create: %+v %v", created, err)
+	}
+	for _, extra := range [][]string{{"--volume", "vol-two"}, {"--runtime", "mac-vz"}} {
+		if _, _, err = callRemoteCLI(config, append(args, extra...), ""); err == nil {
+			t.Fatal("invalid volume attachment accepted")
+		}
+	}
+	args[len(args)-1] = "../vol-data"
+	if _, _, err = callRemoteCLI(config, args, ""); err == nil {
+		t.Fatal("malformed volume accepted")
+	}
 	if _, _, err = callRemoteCLI(config, []string{"create", "research", "--node", "studio"}, ""); err == nil {
 		t.Fatal("create without runtime and environment accepted")
 	}

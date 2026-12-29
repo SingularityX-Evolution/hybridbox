@@ -31,6 +31,7 @@ func (r *driveRecorder) record(step string) error {
 func (r *driveRecorder) Rdev() uint64          { return 43<<8 | 1 }
 func (r *driveRecorder) Path() string          { return "/dev/nbd1" }
 func (r *driveRecorder) Done() <-chan struct{} { return nil }
+func (r *driveRecorder) Flush() error          { return r.record("flush") }
 func (r *driveRecorder) Disconnect() error     { return r.record("disconnect") }
 func (r *driveRecorder) Close() error          { return r.record("close") }
 func (r *driveRecorder) Seal(context.Context) (bds.Digest, error) {
@@ -43,12 +44,13 @@ func TestBDSDriveLifecycle(t *testing.T) {
 		seal bool
 		want []string
 	}{
-		{"", true, []string{"attach", "serve", "disconnect", "seal", "close"}},
-		{"", false, []string{"attach", "serve", "disconnect", "close"}},
+		{"", true, []string{"attach", "serve", "flush", "disconnect", "seal", "close"}},
+		{"", false, []string{"attach", "serve", "flush", "disconnect", "close"}},
 		{"attach", true, []string{"attach", "close"}},
 		{"serve", true, []string{"attach", "serve", "disconnect", "close"}},
-		{"disconnect", true, []string{"attach", "serve", "disconnect", "close"}},
-		{"seal", true, []string{"attach", "serve", "disconnect", "seal", "close"}},
+		{"flush", true, []string{"attach", "serve", "flush", "disconnect", "close"}},
+		{"disconnect", true, []string{"attach", "serve", "flush", "disconnect", "close"}},
+		{"seal", true, []string{"attach", "serve", "flush", "disconnect", "seal", "close"}},
 	} {
 		r := &driveRecorder{fail: tc.fail}
 		err := runDrive(t.Context(), r, BDSDrive{SealOnStop: tc.seal}, func() error { return nil }, func() (dataDevice, error) { return r, r.record("attach") }, func(dataDevice) error { return r.record("serve") })
@@ -242,7 +244,7 @@ func TestBDSSealBudget(t *testing.T) {
 		v := timedSeal{&driveRecorder{}}
 		d := BDSDrive{SealOnStop: true, SealTimeoutSeconds: 45}
 		err := runDrive(local, v, d, func() error { return v.record("sealing") }, func() (dataDevice, error) { return v, nil }, func(dataDevice) error { return nil })
-		if err != nil || local.Err() == nil || !slices.Equal(v.steps, []string{"disconnect", "sealing", "close"}) {
+		if err != nil || local.Err() == nil || !slices.Equal(v.steps, []string{"flush", "disconnect", "sealing", "close"}) {
 			t.Fatal(err, v.steps)
 		}
 	})
