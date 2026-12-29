@@ -7,7 +7,7 @@ This page is the authoritative list of what Hybridbox does today and what is pla
 
 ## Shipped
 
-`v0.3.0` (2026-12-27) adds independent SSH access and client setup commands alongside the port forwarding and stdio MCP server introduced in `v0.2.0`.
+`v0.3.2` (2026-12-29) adds component version reporting, optional signed updates, egress diagnostics, typed profiles for four FUSE drivers and the `hbx volume` command for the Block Device Service (BDS). BDS volumes do not yet attach to VMs automatically.
 
 | Capability | Since | Source | How to verify |
 | --- | --- | --- | --- |
@@ -32,6 +32,12 @@ This page is the authoritative list of what Hybridbox does today and what is pla
 | `hbx mcp init` configuration for five clients | `v0.3.0` | `cmd/hbx/mcp_init.go` | `hbx mcp init codex --dry-run` |
 | Creator-side web egress through the tunnel on Linux Firecracker and explicit egress choice on create and restore | `v0.3.0` | `docs/egress-choice.md` | [Creator-side egress](/en/docs/security/creator-egress/) |
 | Open registration limits and sandbox creation rate and concurrency limits | `v0.3.0` | `internal/control/admission.go` | `hbx control serve --help` |
+| Optional persistent console sessions | `v0.3.1` | `docs/web-console.md` | Check the configured idle and absolute limits |
+| Node capacity limits | `v0.3.1` | `cmd/hbx` | `hbx agent --help` |
+| Component versions and optional update advisories | `v0.3.2` | `docs/version-advisories.md` | `GET /v1/discovery` with an update policy |
+| Supervised signed updates | `v0.3.2` | `docs/upgrader-v2.md` | `hbx update --help` |
+| Typed FUSE storage profiles | `v0.3.2` | `docs/storage-plugins.md` | [Storage guide](/en/docs/guides/storage/) |
+| Block volume management and writer leases | `v0.3.2` | `docs/bds-architecture.md` | `hbx volume ls` |
 
 ## Roadmap
 

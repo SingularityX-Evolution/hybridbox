@@ -22,7 +22,11 @@ const TARGET_WORD = /target|threshold|目标|阈值/i;
 
 export function problems(text, file) {
   const found = [];
-  // Allow exact protocol identifiers in the storage field table only.
+  // Allow the exact driver list once in the release notes.
+  if (file === 'CHANGELOG.md') {
+    text = text.replace('`layerfs`, `juicefs`, `sshfs` and `ossfs`', '');
+  }
+  // Elsewhere, allow exact protocol identifiers only in the storage field table.
   // The same table appears in the published guide and English text export.
   const storageGuide = /^(?:sites\/docs\/content\/(?:en|zh)\/guides\/storage\.mdx|(?:en|zh)\/docs\/guides\/storage(?:\.md|\/index\.html)|llms-full\.txt)$/.test(file);
   if (storageGuide) {

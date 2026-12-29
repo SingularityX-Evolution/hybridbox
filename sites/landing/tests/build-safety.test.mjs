@@ -76,13 +76,16 @@ test('buildSite succeeds for new, empty, and marker-managed directories and writ
     await buildSite(empty);
     assert.deepEqual(await checkSite(empty), []);
 
-    // Landing JSON-LD softwareVersion matches the single VERSION constant.
+    // The root and localized pages describe the same release.
     for (const file of ['index.html', 'en/index.html', 'zh/index.html']) {
       const html = await readFile(join(empty, file), 'utf8');
       const match = html.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/);
       assert.ok(match, `${file} missing JSON-LD`);
       const app = JSON.parse(match[1])['@graph'].find((node) => node['@type'] === 'SoftwareApplication');
       assert.equal(app?.softwareVersion, VERSION);
+      assert.equal(app?.datePublished, RELEASE_DATE);
+      assert.ok(app?.releaseNotes?.includes('hbx volume'), file);
+      assert.equal(/\p{Script=Han}/u.test(app.releaseNotes), file.startsWith('zh/'), file);
       for (const flag of ['--egress creator', '--egress clash', '--egress relay', '--egress offline', 'proxy_public_web: true']) {
         assert.ok(html.includes(flag), `${file} missing ${flag}`);
       }
@@ -95,6 +98,9 @@ test('buildSite succeeds for new, empty, and marker-managed directories and writ
     const docs = ['en', 'zh'].flatMap(lang => pages.map(page => `${lang}/docs/${page}.md`));
     for (const file of ['llms.txt', 'llms-full.txt', ...docs]) {
       const body = await readFile(join(empty, file), 'utf8');
+      if (file.startsWith('llms')) {
+        for (const term of ['FUSE', 'BDS', 'hbx volume', '2026-12-27']) assert.ok(body.includes(term), `${file} missing ${term}`);
+      }
       for (const fact of [`v${VERSION}`, RELEASE_DATE, 'hbx ssh', 'hbx mcp init']) {
         assert.ok(body.includes(fact), `${file} missing ${fact}`);
       }
