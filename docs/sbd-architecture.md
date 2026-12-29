@@ -1,11 +1,10 @@
 # Hybridbox Elastic Block Device
 
-**Status** — Slice 1 is an isolated, standard-library Go engine in
-[internal/sbd](../internal/sbd). It exports a byte-addressable disk over NBD.
-Existing VM disks, filesystem plugins, clients and control-plane schemas are
-unchanged. The memory and directory stores are reference implementations.
-Cloud storage, VM attachment, lease renewal and garbage collection are future
-integration work.
+**Status** — Slice 2 adds a monotonic writer fence, an HTTPS S3/R2 backend,
+compaction, two-phase garbage collection and an opt-in Linux data drive.
+The [engine](../internal/sbd) uses only the Go standard library. Default VM
+disks, filesystem plugins, clients and the control schema remain unchanged.
+Native kernel, VM and cloud acceptance is pending.
 
 The central contract is the difference between **locally stable** and
 **published**. A client can observe three distinct milestones.
@@ -92,6 +91,69 @@ Use one private connection per export.
   waits for that entire prefix. A rejected admission is reported again by
   the next FLUSH. WAL append and sync failures stop further I/O until
   recovery. Invalid wire requests never enter the WAL.
+
+### Linux kernel and Firecracker attachment
+
+[AttachKernel](../internal/sbd/kernel_linux.go) requires a fenced mount
+and the host initial PID namespace so thread IDs match `/sys/block/nbdX/pid`.
+Both host policy and [attachment](../internal/sbd/kernel.go) validate the
+entire slot list (0 through 65535) before opening the first device.
+The driver locks a separate slot file and the device,
+checks its block identity against sysfs, and skips active or busy slots.
+A private Unix socketpair completes fixed newstyle negotiation before
+`NBD_SET_SOCK`. Only successful binding grants teardown rights. Configure
+4 KiB blocks, the negotiated flags and a request timeout (default 30 seconds,
+maximum five minutes). A pinned OS thread runs `NBD_DO_IT`. Check its thread
+ID against the published kernel pid. Cancellation, server loss or kernel
+exit initiates idempotent teardown. Disconnect, clear the socket, drain the
+server and ioctl, close the device, then check the pid under the separate
+lock. A stuck pid or unfinished worker is an error. Never force-clear a
+foreign device. Other operating systems reject attachment.
+
+The [Linux 6.12 driver](https://github.com/torvalds/linux/blob/v6.12/drivers/block/nbd.c)
+maps flush and discard requests to FLUSH and TRIM, forwards `REQ_FUA` in
+the upper flags word and constructs a zero-flag DISC. Its
+[UAPI](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/nbd.h)
+uses bit 16 for FUA. Preserve the strict READ and DISC rules above. The
+driver forwards FUA based on the request flags, so a synthetic READ with
+FUA still fails. Verify actual request traces on the deployment kernel.
+
+The existing privileged host helper handles one JSON request and exits.
+Only a root-owned `sbd_volumes` entry keyed by sandbox ID enables the
+[driver](../internal/runtime/firecracker/sbd.go). Bind `owner`, `project`,
+`work_disk_id`, a 4 KiB-aligned byte `size`, approved `slots` and optional
+`seal_on_stop`. Require cold launch and a preloaded kernel NBD module.
+Install the [private child](../cmd/sbx-firecracker-helper/main.go) as
+`/usr/local/libexec/sbx-firecracker-helper` under root ownership outside
+the agent's sudo policy. Neither a caller-selected device nor a new agent
+request is accepted. The child inherits a session lock and a descriptor
+for the verified VMM process. Before reporting any result, it checks the
+inherited lock against the state inode, confirms exclusive ownership and
+rechecks host policy and VMM identity. Every `sbd.state.result` rename is
+followed by a directory sync. The child checks the host path and temporary
+jail node against the complete device number from the locked descriptor
+(NBD major 43 and exact minor). It submits an extra rate-limited `/drives/sbd-data` with
+`cache_type: "Writeback"`, `is_root_device: false` and
+`is_read_only: false`, then unlinks the node. The existing file-backed
+rootfs, workspace and overlay drive order stays intact.
+
+The target barrier chain is **guest ext4 fsync → virtio-blk FLUSH →
+Firecracker Writeback host fsync → kernel NBD FLUSH → WAL sync →
+200-byte witness sync and directory sync → ACK**. A plain WRITE may still
+be buffered. Trace this chain before claiming guest durability. VMM exit
+also covers launch rollback and forced stops. Disconnect the NBD device,
+optionally seal after successful teardown and always close the volume.
+A failed or abandoned worker leaves a marker requiring reconciliation.
+The current 15-second stop budget covers a local directory backend.
+A five-second disconnect and ten-second seal can consume it all, even
+before accounting for forced VMM termination. Slice 3 must expand or
+split these budgets before enabling S3-backed `SealOnStop` to allow for
+upload, readback, retries and publication.
+
+The opt-in helper currently uses a private local directory store and renews
+under exclusive local WAL ownership at epoch 1. This supports single-host
+experiments within the dirty budget. Cloud handoff, distributed renewal,
+guest formatting and mounting, and automatic seal scheduling remain separate.
 
 ## 2. Local WAL and bounded cache
 
@@ -203,6 +265,42 @@ under the 64 MiB object cap, including tombstones. This limits the reference
 format to about 3.37 GiB of densely touched space. Larger volumes need a
 paged index before production use.
 
+### S3 and R2 storage
+
+[NewS3Backend](../internal/sbd/s3.go) takes an HTTPS endpoint, region
+(including R2's `auto`), bucket, prefix and path-style or virtual-hosted
+addressing. Use path-style addressing for IP literals or dotted bucket
+names. The signed and transmitted host is lowercase and omits port 443.
+Explicit ports must be decimal integers from 1 to 65535 without leading
+zeros. Use one dedicated prefix per native volume. Both segment and
+index blobs use `objects/<sha256>`. Native `head` extends the reference
+manifest with a generation and a sweep flag under the record checksum.
+Supply static credentials or refresh them per attempt, optionally with a
+session token. The client signs the exact escaped path, query, payload hash,
+host and operation headers with [SigV4](https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html).
+It uses bounded dial, TLS, response and request times, follows no redirects,
+and discards transport, credential and server diagnostics. Transient 429
+and 5xx responses allow at most three jittered retries under the context
+deadline with a capped Retry-After. Read and discard up to 4 KiB of those
+error bodies and of 404, 409 and 412 responses before closing to allow
+connection reuse. An uncertain DELETE forbids retry.
+
+Immutable PUT includes the exact content length, `X-Amz-Content-Sha256`
+and `If-None-Match: *`. On conflict, only a byte-identical verified
+readback counts as success. Range GET requires 206 and a single exact
+`Content-Range` matching the interval and HEAD size. Read at most the
+requested length plus one byte. Reject full-object fallback, wrong totals,
+truncation and extra data. A native claim creates conditionally or advances
+the epoch under `If-Match`. Publication reads the current ETag, validates
+epoch, parent, child and reachable bytes, then replaces that same generation
+conditionally. ETags are concurrency tokens. SHA-256 verifies content.
+
+[ManifestStore](../internal/sbd/object.go) separates Current, Claim and
+CompareAndSwapManifest from blob storage. A future PostgreSQL or SQLite
+authority must transact the epoch and parent predicates together, enforce
+lease validity and coordinate pins and deletion. Delegation disables native
+GC. No control-plane integration or schema migration is included.
+
 ### Cold wake
 
 A fresh writer fetches the manifest and verifies the root index. No segment
@@ -241,6 +339,30 @@ of a single record containing **both** epoch and root. A separate lease
 check followed by an unconditional object PUT has a race. Credentials for
 uploading immutable blobs must grant no right to replace a manifest or
 delete reachable data.
+
+### Local lease
+
+[LeaseFence](../internal/sbd/lease.go) measures elapsed monotonic time
+from construction. Wall time never extends a lease. A same-epoch renewal
+must extend the deadline. A higher epoch cancels existing bindings.
+An expired or revoked instance cannot be renewed. Revoke also cancels
+blocked connections, including negotiation. Strict read checks are the
+default on a fenced volume. `AllowStaleReads` relaxes only the read checks.
+An existing session can still read after TTL expiry without inheriting
+a write deadline. Revocation disconnects it even in this mode. Expiry
+before the first WAL write or before witness replacement leaves the
+previous data readable after any required tail rollback. Storage errors,
+failed truncation and ambiguous manifest CAS still poison the mount.
+
+Check WRITE, TRIM, FLUSH and Seal at admission, before mutation or CAS and
+before success. Check again at the NBD reply and limit blocked success
+writes to the remaining lease. Already fenced requests cannot enter the
+WAL or advance the manifest. Return EIO on a usable stream. Revocation
+can instead close the transport before a reply. A sync or conditional PUT
+already issued while valid may finish across expiry. Suppress success,
+retain recovery evidence and reconcile any ambiguous result. Local
+cancellation cannot recall an external commit. The authority must also
+fence takeover. Unfenced mounts are available for standalone engine use.
 
 ### Seal sequence
 
@@ -299,37 +421,54 @@ successful Seal, detach and a higher epoch, in that order.
 
 ### Two-phase remote garbage collection
 
-The first slice never deletes remote objects. A production collector must
-coordinate with publication, readers, retained snapshots and in-flight seals.
+[Compact](../internal/sbd/compact.go) uses the Seal cut and serialization
+lock. Repack nonzero live pages in logical order, staging at most one
+segment of page data. Dirty pages and TRIM tombstones shadow older extents.
+Verify all published bytes and use the same epoch and parent CAS. Keep the
+post-cut WAL suffix. When only physical packing changes, the sequence and
+chain stay fixed. Update the root in the witness without rotating or
+unlinking the same WAL filename. Recovery accepts this direct child only
+when the base chain matches.
 
-1. **Mark and quarantine.** Capture a consistent generation of all volume
-   heads, retained roots, active reader pins and pending publication leases.
-   Trace each complete index and its segment references. Record unreachable
-   candidates with the generation and a timestamp. Preserve them through a
-   grace period exceeding reader, retry and lease windows. Abort on a
-   missing index or incomplete inventory.
-2. **Revalidate and sweep.** Recompute reachability against current roots
-   and pins. Serialize each deletion decision with the authority so a new
-   seal cannot concurrently adopt a doomed object. Require unchanged object
-   identity, elapsed grace and absence from both live sets. Record each
-   decision and make retries idempotent. Bucket lifecycle rules alone cannot
-   enforce these checks.
+1. **Mark.** `PlanGC` is read-only. Validate every active and explicitly
+   retained root index, including references from other heads in a shared
+   reference store. Exclude each root and all its segments. Only objects
+   strictly older than the configured positive grace period can appear in
+   `Candidates`. Include all ancestor snapshots and reader pins in
+   `Retain`. Keep this retention set fixed or discard the plan.
+2. **Sweep.** Wait another full grace interval after marking. Explicitly
+   request at most 1,000 deletions per call. Repeat reachability and age
+   checks and require the same object digest and modification time.
+   Abort on missing references, corrupt indexes or inventory errors.
+   Plans are in memory. Losing a plan restarts both checks.
 
-Compaction rewrites live chunks from fragmented segments into fresh immutable
-segments. Rebuild a logically equivalent index, preserve holes and publish
-through the same epoch and parent checks under a new checkpoint. A conflict
-leaves the new objects eligible for later collection. Keep old objects while
-snapshots or readers still reference them. Budget bandwidth separately from
-foreground misses and suspend compaction under write pressure.
+Reference stores serialize deletion with publication and revalidate
+segments inside the CAS transaction. The [S3 collector](../internal/sbd/s3_gc.go)
+paginates ListObjectsV2 and acquires the observed head generation with
+If-Match before deleting. While sweeping, writers fail closed. Unlock
+advances the generation again, invalidating pre-sweep ETags. Cancellation
+before dispatch or between confirmed deletes triggers a bounded unlock
+independent of the caller's deadline. An unknown DELETE outcome leaves
+the head locked and returns `ErrSweepPending`. A lost unlock response also
+requires checking the head. No automatic lock expiry is safe.
+
+Before calling `S3Backend.ReconcileSweep(ctx, retain...)`, stop the old
+collector, confirm that outstanding deletes have settled and supply every
+retained root. Recovery verifies the active and retained indexes and all
+referenced segments, then clears the flag and advances the generation
+under the locked head's ETag. Missing or corrupt data blocks recovery.
+Delegated manifest stores require their own coordination. Provision accurate
+object timestamps and grace exceeding reader, retry and lease windows.
+Exclude out-of-band deletion and lifecycle rules from this namespace.
 
 ### Delivery slices and acceptance gates
 
 | Slice | Scope | Required evidence before advancing |
 | --- | --- | --- |
 | 1 · Engine | Isolated NBD stream, WAL, bounded cache, full sparse index, two reference stores and fenced seal | Real socket round trips, process kill, randomized torn tails, corruption rejection, concurrency and stale CAS tests |
-| 2 · Linux attachment | Explicit opt-in for new disks, one private NBD export per VM, restricted device allocation and Firecracker Writeback | Trace guest fsync through the kernel to WAL sync, verify FLUSH/FUA/discard, exercise disconnect and device reuse, recover ext4 after forced stops and measure tail latency |
-| 3 · Cloud publication | S3/R2 adapter, scoped credentials, durable lease authority, planned handoff, quota and seal scheduling | Cross-host cold wake with zero eager data reads, lost replies, partition and takeover drills, measured recovery point and range traffic |
-| 4 · Scale and reclamation | Paged persistent index, versioned format migration, compaction, two-phase GC and snapshot pins | Concurrent publish and sweep tests, old-root restores, bounded staging space, fault injection and rollback rehearsal |
+| 2 · Storage and Linux attachment | Local lease, S3/R2 adapter, compaction, guarded GC and opt-in Firecracker Writeback | Trace guest fsync through the kernel to WAL sync, verify FLUSH/FUA/discard, exercise disconnect and device reuse, recover ext4 after forced stops and measure tail latency |
+| 3 · Host and cloud acceptance | Real Linux nbd.ko and Firecracker, AWS S3 and R2 buckets, control-plane, agent and CLI wiring, distributed leases and scheduling | Cross-host cold wake with zero eager data reads, lost replies, partition and takeover drills, measured recovery point and range traffic |
+| 4 · Scale and reclamation | Paged persistent index, versioned format migration, coordinated snapshot pins and fleet GC | Concurrent publish and sweep tests, old-root restores, bounded staging space, fault injection and rollback rehearsal |
 | 5 · macOS attachment | Native Virtualization.framework NBD client on macOS 14+, common engine and lifecycle controls | Trace barriers and synchronization mode, test sleep, reconnect, stale identity rejection and recovery on native hardware |
 
 Keep the existing disk path available until each platform meets its gates.
@@ -345,8 +484,8 @@ sockets. They require neither a kernel NBD attachment nor cloud credentials.
 ```sh
 go test -p 4 -parallel 4 -race ./internal/sbd/...
 go test -p 4 -parallel 4 -race -count=50 -timeout=35m \
-  -run 'TestCrashRecovery|TestConcurrent|TestWriterEpochFence|TestProcessKill|TestColdReadFaults' \
-  ./internal/sbd/...
+  -run 'Test(LeaseFence|S3|Compact|Kernel|SBD|NBDCommandFlags)' \
+  ./internal/sbd/... ./internal/runtime/firecracker/...
 ```
 
 A process kill validates process recovery. Physical power loss, storage

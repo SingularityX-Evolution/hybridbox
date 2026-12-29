@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"time"
 )
 
 const (
@@ -162,6 +163,9 @@ type request struct {
 }
 
 func (v *Volume) execute(ctx context.Context, r request, data []byte) ([]byte, uint32) {
+	if v.opts.check(r.Command == cmdRead) != nil {
+		return nil, nbdEIO
+	}
 	if r.Flags & ^uint16(flagFUA) != 0 {
 		return nil, nbdEINVAL
 	}
@@ -211,6 +215,17 @@ func (v *Volume) execute(ctx context.Context, r request, data []byte) ([]byte, u
 // No structured replies, TLS or multi-connection support are negotiated.
 func (v *Volume) ServeConn(ctx context.Context, c net.Conn) error {
 	defer c.Close()
+	if f := v.opts.Fence; f != nil {
+		session, _, err := f.binding(v.opts.WriterEpoch)
+		if err != nil {
+			return err
+		}
+		child, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(session, func() { cancel(); c.Close() })
+		defer stop()
+		ctx = child
+	}
 	stop := context.AfterFunc(ctx, func() { c.Close() })
 	defer stop()
 	if serve, err := v.negotiate(c); err != nil || !serve {
@@ -243,6 +258,22 @@ func (v *Volume) ServeConn(ctx context.Context, c net.Conn) error {
 			}
 		}
 		buf, errno := v.execute(ctx, r, data)
+		// A blocked socket must not deliver a successful reply after expiry.
+		if f := v.opts.Fence; f != nil {
+			var deadline time.Time
+			if r.Command != cmdRead || !v.opts.AllowStaleReads {
+				now := time.Now()
+				_, left, err := f.binding(v.opts.WriterEpoch)
+				if err != nil {
+					buf, errno = nil, nbdEIO
+				} else {
+					deadline = now.Add(left)
+				}
+			}
+			if err := c.SetWriteDeadline(deadline); err != nil {
+				return err
+			}
+		}
 		reply := order.AppendUint32(nil, replyMagic)
 		reply = order.AppendUint32(reply, errno)
 		reply = order.AppendUint64(reply, r.Cookie)

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 )
 
 type Digest = [sha256.Size]byte
@@ -28,9 +29,15 @@ type Manifest struct {
 // CompareAndSwapManifest must check both predicates in the same transaction.
 // GetRange returns owned bytes. No method may treat missing data as a hole.
 type ObjectBackend interface {
+	ManifestStore
 	PutImmutable(context.Context, Digest, []byte) error
 	GetRange(ctx context.Context, key Digest, offset, length int64) ([]byte, error)
 	Head(context.Context, Digest) (int64, error)
+}
+
+// ManifestStore can move head transactions to an external authority while
+// immutable blobs remain in object storage.
+type ManifestStore interface {
 	Current(ctx context.Context, volumeID string) (Manifest, error)
 	Claim(ctx context.Context, volumeID string, size, writerEpoch uint64, create bool) (Manifest, error)
 	CompareAndSwapManifest(ctx context.Context, volumeID string, writerEpoch uint64, expectedParentRoot, newRoot Digest) error
@@ -65,7 +72,8 @@ func decodeRecord(data []byte, to any) error {
 
 // replace persists the contents before the name. Failure after rename has an
 // uncertain outcome, so a caller must never undo it by deleting the new file.
-func replace(dir, name string, data []byte) error {
+// A fence rejection from check always leaves the previous name intact.
+func replace(dir, name string, data []byte, check func() error) error {
 	f, err := os.CreateTemp(dir, ".pending-")
 	if err != nil {
 		return err
@@ -80,6 +88,11 @@ func replace(dir, name string, data []byte) error {
 	}
 	if err != nil {
 		return err
+	}
+	if check != nil {
+		if err = check(); err != nil {
+			return err
+		}
 	}
 	if err = os.Rename(f.Name(), filepath.Join(dir, name)); err != nil {
 		return err
@@ -106,13 +119,16 @@ type Faults struct {
 // shared by cooperating processes on one local filesystem. Both use the same
 // compare-and-swap path. The directory must be dedicated to this backend.
 type ReferenceBackend struct {
-	mu     sync.Mutex
-	dir    string
-	files  map[string][]byte
-	faults Faults
+	mu      sync.Mutex
+	dir     string
+	files   map[string][]byte
+	updated map[string]time.Time
+	faults  Faults
 }
 
-func NewMemoryBackend() *ReferenceBackend { return &ReferenceBackend{files: make(map[string][]byte)} }
+func NewMemoryBackend() *ReferenceBackend {
+	return &ReferenceBackend{files: make(map[string][]byte), updated: make(map[string]time.Time)}
+}
 
 func NewDirectoryBackend(dir string) (*ReferenceBackend, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -137,7 +153,7 @@ func (b *ReferenceBackend) transaction(ctx context.Context, fn func() error) err
 		}
 		defer lock.Close()
 	}
-	if err := ctx.Err(); err != nil {
+	if err := checkGuard(ctx); err != nil {
 		return err
 	}
 	return fn()
@@ -166,11 +182,12 @@ func (b *ReferenceBackend) read(name string, limit int64) ([]byte, error) {
 	return p, err
 }
 
-func (b *ReferenceBackend) write(name string, data []byte) error {
+func (b *ReferenceBackend) write(ctx context.Context, name string, data []byte) error {
 	if b.dir != "" {
-		return replace(b.dir, name, data)
+		return replace(b.dir, name, data, func() error { return checkGuard(ctx) })
 	}
 	b.files[name] = bytes.Clone(data)
+	b.updated[name] = time.Now()
 	return nil
 }
 
@@ -185,7 +202,7 @@ func (b *ReferenceBackend) PutImmutable(ctx context.Context, key Digest, data []
 		name := objectName(key)
 		prev, err := b.read(name, maxObject)
 		if errors.Is(err, os.ErrNotExist) {
-			return b.write(name, data)
+			return b.write(ctx, name, data)
 		}
 		if err != nil {
 			return err
@@ -299,7 +316,10 @@ func (b *ReferenceBackend) Claim(ctx context.Context, id string, size, epoch uin
 			}
 		}
 		m = Manifest{volumeKey(id), size, epoch, prev.Root}
-		return b.write(headName(id), checkedRecord(m))
+		if err := checkGuard(ctx); err != nil {
+			return err
+		}
+		return b.write(ctx, headName(id), checkedRecord(m))
 	})
 	return
 }
@@ -330,6 +350,24 @@ func (b *ReferenceBackend) CompareAndSwapManifest(ctx context.Context, id string
 		if err != nil || idx.Header.Parent != parent || idx.Header.Epoch != epoch {
 			return fmt.Errorf("%w: invalid child root", ErrCorrupt)
 		}
-		return b.write(headName(id), checkedRecord(m))
+		// Sweep may have run between verification and this transaction.
+		seen := make(map[Digest]bool)
+		for _, e := range idx.Pages {
+			if e.Slot == 0 || seen[e.Segment] {
+				continue
+			}
+			seen[e.Segment] = true
+			raw, err := b.read(objectName(e.Segment), segmentHeader+pagesPerSegment*PageSize)
+			if err != nil {
+				return err
+			}
+			if !equalHash(raw, e.Segment) {
+				return ErrCorrupt
+			}
+		}
+		if err := checkGuard(ctx); err != nil {
+			return err
+		}
+		return b.write(ctx, headName(id), checkedRecord(m))
 	})
 }
