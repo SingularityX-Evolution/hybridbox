@@ -33,11 +33,12 @@ import (
 )
 
 type Config struct {
-	UpdatePolicyFile                                                                  string   `json:"-"`
-	EgressChoice                                                                      string   `json:"egress_choice"`
-	AllowNodePublicEgressProjects                                                     []string `json:"allow_node_public_egress_projects"`
-	ManagedRelays                                                                     []string `json:"managed_relays"`
-	AllowInsecureProxyAuth                                                            bool     `json:"allow_insecure_proxy_auth"`
+	VolumeObjects                                                                     VolumeObjectFactory `json:"-"`
+	UpdatePolicyFile                                                                  string              `json:"-"`
+	EgressChoice                                                                      string              `json:"egress_choice"`
+	AllowNodePublicEgressProjects                                                     []string            `json:"allow_node_public_egress_projects"`
+	ManagedRelays                                                                     []string            `json:"managed_relays"`
+	AllowInsecureProxyAuth                                                            bool                `json:"allow_insecure_proxy_auth"`
 	RegistrationRPS, RegistrationSubjectRPS, SandboxCreateRPS                         float64
 	RegistrationBurst, RegistrationSubjectBurst, SandboxCreateBurst                   int
 	MaxOpenRegistrations, MaxInflightSandboxCreates, MaxInflightSandboxCreatesPerUser int
@@ -66,6 +67,7 @@ type Config struct {
 	RemoteFactories                      map[string]RemoteProviderFactory
 }
 type Server struct {
+	objectSlots        chan struct{}
 	updates            *component.Policy
 	admission          admissionState
 	cancelM2           context.CancelFunc
@@ -481,7 +483,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Body != http.NoBody {
-		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		r.Body = http.MaxBytesReader(w, r.Body, requestBodyLimit(r))
 	}
 	var a actor
 	var e error

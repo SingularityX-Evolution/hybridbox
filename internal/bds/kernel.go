@@ -38,6 +38,7 @@ func (cfg KernelConfig) Validate() error {
 // kernelSlot holds a separate advisory lock until after the block descriptor
 // closes. Linux removes the pid attribute only on the final config put.
 type kernelSlot interface {
+	flush() error
 	io.Closer
 	Rdev() uint64
 	pid() (int, error)
@@ -111,6 +112,33 @@ func attachKernel(ctx context.Context, v *Volume, cfg KernelConfig, k kernelOps,
 	if v == nil || v.opts.Fence == nil || cfg.Validate() != nil {
 		return nil, ErrRange
 	}
+	return attachSource(ctx, kernelSource{volume: v, size: v.opts.Size}, cfg, k, timeout)
+}
+
+type kernelSource struct {
+	volume *Volume
+	size   uint64
+	dial   func() (net.Conn, error)
+}
+
+func (s kernelSource) check() error {
+	// The peer fences each remote NBD request.
+	if s.volume == nil {
+		return nil
+	}
+	v := s.volume
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	if err := v.healthy(); err != nil {
+		return err
+	}
+	return v.opts.check(false)
+}
+
+func attachSource(ctx context.Context, source kernelSource, cfg KernelConfig, k kernelOps, timeout time.Duration) (*Attachment, error) {
+	if cfg.Validate() != nil || source.size == 0 || source.size%PageSize != 0 || (source.volume == nil && source.dial == nil) {
+		return nil, ErrRange
+	}
 	if cfg.RequestTimeout == 0 {
 		cfg.RequestTimeout = 30 * time.Second
 	}
@@ -118,13 +146,7 @@ func attachKernel(ctx context.Context, v *Volume, cfg KernelConfig, k kernelOps,
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		v.mu.RLock()
-		err := v.healthy()
-		v.mu.RUnlock()
-		if err != nil {
-			return nil, err
-		}
-		if err := v.opts.check(false); err != nil {
+		if err := source.check(); err != nil {
 			return nil, err
 		}
 		slot, err := k.lock(n)
@@ -135,7 +157,7 @@ func attachKernel(ctx context.Context, v *Volume, cfg KernelConfig, k kernelOps,
 			return nil, err
 		}
 		a := &Attachment{path: fmt.Sprintf("/dev/nbd%d", n), slot: slot, timeout: timeout, done: make(chan struct{})}
-		err = a.start(ctx, v, k, uint64((cfg.RequestTimeout+time.Second-1)/time.Second))
+		err = a.start(ctx, source, k, uint64((cfg.RequestTimeout+time.Second-1)/time.Second))
 		if err == nil {
 			return a, nil
 		}
@@ -149,7 +171,7 @@ func attachKernel(ctx context.Context, v *Volume, cfg KernelConfig, k kernelOps,
 	return nil, ErrBusy
 }
 
-func (a *Attachment) start(ctx context.Context, v *Volume, k kernelOps, seconds uint64) error {
+func (a *Attachment) start(ctx context.Context, source kernelSource, k kernelOps, seconds uint64) error {
 	pid, err := a.slot.pid()
 	if err != nil {
 		return err
@@ -157,22 +179,31 @@ func (a *Attachment) start(ctx context.Context, v *Volume, k kernelOps, seconds 
 	if pid != 0 {
 		return ErrBusy
 	}
-	server, client, err := k.pair()
-	if err != nil {
-		return err
+	var client net.Conn
+	if source.dial != nil {
+		client, err = source.dial()
+		if err != nil {
+			return err
+		}
+	} else {
+		var server net.Conn
+		server, client, err = k.pair()
+		if err != nil {
+			return err
+		}
+		serveCtx, cancel := context.WithCancel(context.Background())
+		a.served = make(chan struct{})
+		go func() { defer close(a.served); _ = source.volume.ServeConn(serveCtx, server) }()
+		a.cancel = cancel
 	}
 	defer client.Close()
-	serveCtx, cancel := context.WithCancel(context.Background())
-	a.served = make(chan struct{})
-	go func() { defer close(a.served); _ = v.ServeConn(serveCtx, server) }()
-	a.cancel = cancel
-	if err = handshake(client, v.opts.Size); err != nil {
+	if err = handshake(client, source.size); err != nil {
 		return err
 	}
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	if err = v.opts.check(false); err != nil {
+	if err = source.check(); err != nil {
 		return err
 	}
 	if err = a.slot.bind(client); err != nil {
@@ -180,7 +211,7 @@ func (a *Attachment) start(ctx context.Context, v *Volume, k kernelOps, seconds 
 	}
 	// From here on we own the kernel socket, even on partial setup failure.
 	a.exited = make(chan struct{})
-	if err = a.slot.configure(PageSize, v.opts.Size/PageSize, uint64(exportFlags), seconds); err != nil {
+	if err = a.slot.configure(PageSize, source.size/PageSize, uint64(exportFlags), seconds); err != nil {
 		close(a.exited)
 		return err
 	}
@@ -226,7 +257,7 @@ func (a *Attachment) start(ctx context.Context, v *Volume, k kernelOps, seconds 
 			return errors.New("bds: server disconnected")
 		default:
 		}
-		if err = v.opts.check(false); err != nil {
+		if err = source.check(); err != nil {
 			return err
 		}
 		go func() {
@@ -242,6 +273,9 @@ func (a *Attachment) start(ctx context.Context, v *Volume, k kernelOps, seconds 
 		return nil
 	}
 }
+
+// Flush drains buffered host writes while the kernel still owns the NBD socket.
+func (a *Attachment) Flush() error { return a.slot.flush() }
 
 func (a *Attachment) Disconnect() error {
 	a.once.Do(func() {

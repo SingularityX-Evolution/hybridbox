@@ -4,15 +4,22 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/bds"
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/firecracker"
+	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
 )
 
 // VolumeBinding pins a writer to the exact execution lease and sandbox.
@@ -185,24 +192,29 @@ func (m *remoteManifest) renew(ctx context.Context, deadline time.Time, done cha
 // VolumeSession owns the renewal loop and one local mount. Close abandons
 // the writer without authorizing takeover. Hibernate is the clean handoff.
 type VolumeSession struct {
-	Volume    *bds.Volume
+	*bds.Volume
 	authority *remoteManifest
 	closeIdle func()
+	retire    func()
 	cancel    context.CancelFunc
 	done      chan struct{}
 	mu        sync.Mutex
 	closed    bool
 }
 
-// OpenS3Volume uses the agent's pinned mTLS client for the authority.
-// Object credentials never enter the control request or the VM.
-func OpenS3Volume(ctx context.Context, c *client.Client, b VolumeBinding, dir string, cfg bds.S3Config) (*VolumeSession, error) {
+// OpenRemoteVolume binds both metadata and immutable I/O to the same
+// device certificate and writer lease. The node has no bucket credentials.
+func OpenRemoteVolume(ctx context.Context, c *client.Client, b VolumeBinding, dir string) (*VolumeSession, error) {
 	if c == nil {
 		return nil, bds.ErrRange
 	}
 	return OpenVolume(ctx, c, b, dir, func(store bds.ManifestStore) (bds.ObjectBackend, error) {
-		cfg.ManifestStore = store
-		return bds.NewS3Backend(cfg)
+		m := store.(*remoteManifest)
+		lease, err := json.Marshal(m.request())
+		if err != nil {
+			return nil, err
+		}
+		return &bds.ProxyBackend{ManifestStore: store, Path: "/v1/nodes/self/volumes/" + url.PathEscape(b.VolumeID) + "/objects", Lease: string(lease), Do: c.DoVolumeObject, Revoke: func() { m.revoke() }}, nil
 	})
 }
 
@@ -281,6 +293,74 @@ func (s *VolumeSession) Hibernate(ctx context.Context) error {
 	q := s.authority.request()
 	expected := encodedRoot(root)
 	q.ExpectedRoot = &expected
-	_, err = s.authority.call(ctx, "release", q)
-	return err
+	if _, err = s.authority.call(ctx, "release", q); err != nil {
+		return err
+	}
+	if s.retire != nil {
+		s.retire()
+	}
+	return nil
+}
+
+func (s *VolumeSession) Size() uint64 { return s.authority.size }
+
+func (a *agent) withVolume(ctx context.Context, c protocol.Command) context.Context {
+	a.mu.RLock()
+	lifetime, lease := a.runContext, a.lease
+	a.mu.RUnlock()
+	b := c.Sandbox
+	binding := VolumeBinding{VolumeID: b.VolumeID, NodeID: b.NodeID, SandboxID: b.ID, InstanceID: a.instanceID, NodeLeaseEpoch: lease.Epoch, WriterEpoch: b.VolumeWriterEpoch}
+	return firecracker.WithVolume(ctx, lifetime, func() (firecracker.RemoteSession, error) {
+		if b.NodeID != a.cfg.Client.NodeID || !protocol.ValidVolumeID(b.VolumeID) || b.Runtime != "linux-firecracker" || lease.InstanceID != a.instanceID || b.VolumeWriterEpoch == 0 || !a.current(c) {
+			return nil, bds.ErrFenced
+		}
+		return openManagedVolume(a.cfg.StateDir, binding, func(dir string) (*VolumeSession, error) {
+			return OpenRemoteVolume(lifetime, a.control, binding, dir)
+		})
+	})
+}
+
+// Only agent-owned epoch directories can be retired. Callers of OpenVolume
+// may supply other directories whose contents must survive a handoff.
+func openManagedVolume(stateDir string, b VolumeBinding, open func(string) (*VolumeSession, error)) (*VolumeSession, error) {
+	if !protocol.ValidVolumeID(b.VolumeID) || b.WriterEpoch == 0 {
+		return nil, bds.ErrRange
+	}
+	dir := stateDir
+	epoch := strconv.FormatUint(b.WriterEpoch, 10)
+	var info os.FileInfo
+	var err error
+	for _, part := range []string{"bds", b.VolumeID, epoch} {
+		child := filepath.Join(dir, part)
+		if err := os.Mkdir(child, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
+		info, err = os.Lstat(child)
+		if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+			return nil, bds.ErrRange
+		}
+		if err = runtimeutil.SyncDir(dir); err != nil {
+			return nil, err
+		}
+		dir = child
+	}
+	s, err := open(dir)
+	if err != nil {
+		return nil, err
+	}
+	s.retire = func() {
+		// Release is already committed. Leave unexpected local state alone
+		// and never turn a cleanup error into a failed handoff.
+		root, err := os.OpenRoot(filepath.Join(stateDir, "bds"))
+		if err == nil {
+			defer root.Close()
+			name := filepath.Join(b.VolumeID, epoch)
+			if current, err := root.Lstat(name); err == nil && os.SameFile(info, current) && root.RemoveAll(name) == nil {
+				_ = root.Remove(b.VolumeID) // Only succeeds if no other epoch remains.
+				return
+			}
+		}
+		log.Printf("volume_cleanup_incomplete volume=%s epoch=%d", b.VolumeID, b.WriterEpoch)
+	}
+	return s, nil
 }

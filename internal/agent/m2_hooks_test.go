@@ -163,3 +163,23 @@ func TestM2RestoreBeforeReadiness(t *testing.T) {
 		}
 	}
 }
+
+func TestBDSBypassPool(t *testing.T) {
+	a, rt, _, c := fixture(t)
+	c.Sandbox.Runtime = "linux-firecracker"
+	c.Sandbox.VolumeID = "vol-test"
+	c.Sandbox.VolumeWriterEpoch = 1
+	c.Sandbox.Environment.Kernel = "kernel"
+	c.Sandbox.Environment.KernelSHA256 = strings.Repeat("b", 64)
+	a.recipes[c.Sandbox.Environment.ID] = c.Sandbox.Environment
+	a.desired.Commands[0] = c
+	a.desired.Sandboxes[0] = c.Sandbox
+	pool := &poolFixture{fakeRuntime: rt}
+	a.runtimes[c.Sandbox.Runtime] = pool
+	if err := a.command(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+	if pool.claimed || rt.creates != 1 {
+		t.Fatal("expected one cold launch", result(t, a, c.Operation.ID))
+	}
+}

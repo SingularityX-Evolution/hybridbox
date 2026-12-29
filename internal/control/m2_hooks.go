@@ -156,6 +156,9 @@ func (s *Server) cancelOperation(tx *storeTx, op queuedOperation, reason string)
 	if err := s.cancelTransfer(tx, op.Operation); err != nil {
 		return err
 	}
+	if _, err := retireStartupVolume(tx, op.Operation); err != nil {
+		return err
+	}
 	op.State, op.Error, op.UpdatedAt = "cancelled", reason, s.now()
 	return put(tx, "operation", op.ID, op)
 }

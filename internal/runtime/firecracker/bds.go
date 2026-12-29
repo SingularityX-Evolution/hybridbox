@@ -10,10 +10,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/bds"
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
 )
 
@@ -43,6 +45,13 @@ func (d BDSDrive) sealBudget() time.Duration {
 
 func (h *Helper) drivePolicy(r fcRecord) (BDSDrive, bool, error) {
 	d, enabled := h.Config.BDSVolumes[r.Sandbox.ID]
+	if r.Sandbox.VolumeID != "" {
+		if enabled || !h.Config.remoteEnabled() || !protocol.ValidVolumeID(r.Sandbox.VolumeID) ||
+			r.Sandbox.Runtime != "linux-firecracker" || r.Blank || r.Origin != "" || r.CoW != protocol.CoWModeCopy {
+			return BDSDrive{}, true, errors.New("invalid remote BDS policy")
+		}
+		return BDSDrive{Slots: h.Config.BDSSlots, SealOnStop: true}, true, nil
+	}
 	if !enabled {
 		return d, false, nil
 	}
@@ -67,6 +76,7 @@ type dataDevice interface {
 	Path() string
 	Rdev() uint64
 	Done() <-chan struct{}
+	Flush() error
 	Disconnect() error
 }
 
@@ -88,6 +98,11 @@ func runDrive(ctx context.Context, v dataVolume, policy BDSDrive, beginSeal func
 		return err
 	}
 	err = serve(dev)
+	// VMM exit fences the guest. Flush the pinned host device before
+	// disconnecting, then join the server and seal its last WAL frame.
+	if err == nil {
+		err = dev.Flush()
+	}
 	if e := dev.Disconnect(); e != nil {
 		return errors.Join(err, e)
 	}
@@ -105,6 +120,7 @@ func runDrive(ctx context.Context, v dataVolume, policy BDSDrive, beginSeal func
 const driveBinary = "/usr/local/libexec/sbx-firecracker-helper"
 
 type driveInput struct {
+	Bridge string
 	Config HostConfig
 	ID     string
 	PID    int
@@ -191,6 +207,9 @@ func (h *Helper) waitDrive(ctx context.Context, r fcRecord, ready bool) error {
 		}
 		if !ready && held && !sealing && string(raw) == "sealing" {
 			policy := h.Config.BDSVolumes[r.Sandbox.ID]
+			if r.Sandbox.VolumeID != "" {
+				policy = BDSDrive{SealOnStop: true}
+			}
 			if !policy.SealOnStop || policy.sealBudget() == 0 {
 				return errors.New("unexpected BDS publication")
 			}
@@ -200,7 +219,7 @@ func (h *Helper) waitDrive(ctx context.Context, r fcRecord, ready bool) error {
 			sealing = true
 		}
 		if ready && held && bytes.HasPrefix(raw, []byte("ready ")) {
-			if _, enabled := h.Config.BDSVolumes[r.Sandbox.ID]; enabled {
+			if _, enabled := h.Config.BDSVolumes[r.Sandbox.ID]; enabled || r.Sandbox.VolumeID != "" {
 				measured, err := os.ReadFile(h.dataState(r) + ".sha256")
 				if err != nil || !runtimeutil.ValidSHA(h.Config.BDSHelperSHA256) || string(measured) != h.Config.BDSHelperSHA256 {
 					return errors.New("BDS helper digest mismatch")
@@ -263,7 +282,7 @@ func (h *Helper) startDrive(ctx context.Context, r fcRecord) error {
 	if err = writeDriveMarker(path+".result", "starting"); err != nil {
 		return err
 	}
-	input, err := json.Marshal(driveInput{h.Config, r.Sandbox.ID, pid})
+	input, err := json.Marshal(driveInput{Bridge: h.bridge, Config: h.Config, ID: r.Sandbox.ID, PID: pid})
 	if err != nil {
 		return err
 	}
@@ -281,4 +300,78 @@ func (h *Helper) startDrive(ctx context.Context, r fcRecord) error {
 	deadline, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	return h.waitDrive(deadline, r, true)
+}
+
+// Do not advertise a managed drive if the host cannot pin its worker or
+// prepare a private rootfs. Attachment rechecks both policy and device.
+func (h *Helper) remoteCapable() bool {
+	if !h.Config.remoteEnabled() || SecurePath(driveBinary) != nil {
+		return false
+	}
+	if _, err := exec.LookPath("debugfs"); err != nil {
+		return false
+	}
+	binary, err := os.OpenFile(driveBinary, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return false
+	}
+	defer binary.Close()
+	if runtimeutil.VerifyOpenFile(binary, h.Config.BDSHelperSHA256) != nil {
+		return false
+	}
+	for _, slot := range h.Config.BDSSlots {
+		info, err := os.Lstat(fmt.Sprintf("/dev/nbd%d", slot))
+		if err == nil && info.Mode()&os.ModeType == os.ModeDevice {
+			return true
+		}
+	}
+	return false
+}
+
+func validBridge(id string) bool {
+	return protocol.ValidID(id) && strings.HasPrefix(id, "bds-") && len(id) == 28
+}
+func (c HostConfig) remoteEnabled() bool {
+	return c.AgentUID >= 100 && c.AgentUID != c.UID && runtimeutil.ValidSHA(c.BDSHelperSHA256) && (bds.KernelConfig{Slots: c.BDSSlots}).Validate() == nil
+}
+
+// Preserve the approved image and the workspace mount. The raw volume must
+// never be mounted as the workspace or passed to automatic filesystem repair.
+func workspaceFstab(raw []byte) ([]byte, error) {
+	lines := strings.Split(string(raw), "\n")
+	found := false
+	for i, line := range lines {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || strings.HasPrefix(fields[0], "#") {
+			continue
+		}
+		if fields[0] == "/dev/vdc" {
+			return nil, errors.New("workspace device already assigned")
+		}
+		if fields[0] != "/dev/vdb" && (len(fields) < 2 || fields[1] != "/workspace") {
+			continue
+		}
+		if found || len(fields) < 3 || fields[0] != "/dev/vdb" || fields[1] != "/workspace" || fields[2] != "ext4" {
+			return nil, errors.New("unexpected workspace layout")
+		}
+		found = true
+		lines[i] = strings.Replace(line, "/dev/vdb", "/dev/vdc", 1)
+	}
+	if !found {
+		return nil, errors.New("missing workspace mount")
+	}
+	return []byte(strings.Join(lines, "\n")), nil
+}
+
+func (h *Helper) workspaceTable(ctx context.Context, r fcRecord, rootfs string) (string, error) {
+	original, err := h.run(ctx, nil, "debugfs", "-R", "cat /etc/fstab", rootfs)
+	if err != nil {
+		return "", err
+	}
+	table, err := workspaceFstab(original)
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(h.dir(r.Sandbox.ID), "workspace.fstab")
+	return path, runtimeutil.AtomicWrite(path, table, 0644)
 }

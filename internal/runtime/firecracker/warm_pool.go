@@ -18,6 +18,9 @@ var _ protocol.WarmPoolRuntime = (*Adapter)(nil)
 func (a *Adapter) WarmPoolStatus(context.Context) protocol.WarmPoolStatus { return a.pool.Status() }
 func (a *Adapter) Close() error                                           { return a.pool.Close() }
 func (a *Adapter) ClaimWarmVM(ctx context.Context, s protocol.Sandbox) (protocol.RuntimeState, bool, error) {
+	if s.VolumeID != "" {
+		return protocol.RuntimeState{}, false, nil
+	}
 	return a.pool.Claim(ctx, s)
 }
 func (a *Adapter) ConfigureWarmPool(ctx context.Context, specs []protocol.WarmPoolBucket, recipes map[string]protocol.Environment) error {

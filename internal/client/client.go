@@ -332,3 +332,20 @@ func loadDeviceIdentity(certFile, keyFile string) (tls.Certificate, error) {
 	}
 	return tls.X509KeyPair(certPEM, keyPEM)
 }
+
+// DoVolumeObject keeps binary transfers on the pinned device transport.
+// Only an origin-relative volume endpoint can use this client identity.
+func (c *Client) DoVolumeObject(req *http.Request) (*http.Response, error) {
+	if c.cfg.NodeID == "" || c.cfg.KeyFile == "" || req.URL.IsAbs() || req.URL.Host != "" || req.URL.RawQuery != "" || req.URL.RawPath != "" ||
+		!strings.HasPrefix(req.URL.Path, "/v1/nodes/self/volumes/") || strings.Contains(req.URL.Path, "..") {
+		return nil, errors.New("invalid volume object request")
+	}
+	r := req.Clone(req.Context())
+	u, err := url.Parse(c.cfg.URL + req.URL.Path)
+	if err != nil {
+		return nil, err
+	}
+	r.URL = u
+	r.Host = u.Host
+	return c.http.Do(r)
+}

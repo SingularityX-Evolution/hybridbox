@@ -45,7 +45,7 @@ func placementReady(n protocol.Node, project string, now time.Time) bool {
 	return checked.IsZero() || (now.Sub(checked) <= freshness && !checked.After(now.Add(time.Second)))
 }
 
-func placementNode(ctx context.Context, c *client.Client, project, node, runtime, arch string, trusted bool) (protocol.Node, error) {
+func placementNode(ctx context.Context, c *client.Client, project, node, runtime, arch string, trusted, volume bool) (protocol.Node, error) {
 	if node != "" {
 		return resolveNode(ctx, c, node)
 	}
@@ -57,6 +57,11 @@ func placementNode(ctx context.Context, c *client.Client, project, node, runtime
 	var choices []string
 	now := time.Now()
 	for _, n := range catalog.Nodes {
+		if volume && (n.OwnerKind != "project" || !slices.ContainsFunc(n.Capabilities, func(c protocol.Capability) bool {
+			return c.BDS && c.Runtime == "linux-firecracker" && c.Available && (arch == "" || arch == c.Arch) && (trusted || c.NetworkIsolation)
+		})) {
+			continue
+		}
 		if !placementReady(n, project, now) {
 			continue
 		}

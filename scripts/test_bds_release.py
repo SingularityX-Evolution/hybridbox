@@ -143,8 +143,9 @@ esac
 
     def test_bds_dependency_targets(self):
         result = self.build()
-        for target in ("darwin/arm64", "linux/amd64", "linux/arm64"):
-            self.assertIn(f"BDS dependency gate ok {target}", result.stdout)
+        self.assertIn("BDS dependency gate ok darwin/arm64 (CGO_ENABLED=1)", result.stdout)
+        for target in ("darwin/arm64", "windows/amd64", "linux/amd64", "linux/arm64"):
+            self.assertIn(f"BDS dependency gate ok {target} (CGO_ENABLED=0)", result.stdout)
         verify = (ROOT / "scripts/verify.sh").read_text()
         self.assertIn('python3 scripts/check_bds_deps.py "$go_bin"', verify)
 

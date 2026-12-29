@@ -87,6 +87,16 @@ func ServeDataDrive(ctx context.Context) (err error) {
 }
 
 func (h *Helper) serveDrive(ctx context.Context, r fcRecord, in driveInput, proc *os.File, policy BDSDrive, marker string) error {
+	if r.Sandbox.VolumeID != "" {
+		remote, err := connectDrive(in, r.Sandbox)
+		if err != nil {
+			return err
+		}
+		return runDrive(ctx, remote, policy,
+			func() error { return writeDriveMarker(marker, "sealing") },
+			func() (dataDevice, error) { return remote.attach(ctx, policy) },
+			func(dev dataDevice) error { return h.serveDevice(ctx, r, in, proc, marker, dev, nil) })
+	}
 	// The local backend and WAL belong exclusively to this instance. No
 	// network lease authority or automatic remote takeover is implied.
 	dir := filepath.Join(h.dir(in.ID), "bds")
@@ -135,33 +145,44 @@ func (h *Helper) serveDrive(ctx context.Context, r fcRecord, in driveInput, proc
 	}, func() (dataDevice, error) {
 		return bds.AttachKernel(ctx, v, bds.KernelConfig{Slots: policy.Slots})
 	}, func(dev dataDevice) error {
-		if e := h.putDataDrive(ctx, r, dev); e != nil {
+		return h.serveDevice(ctx, r, in, proc, marker, dev, func() error {
+			m, e := b.Current(ctx, in.ID)
+			if e != nil || m.WriterEpoch != 1 || f.Renew(1, ttl) != nil {
+				return bds.ErrFenced
+			}
+			return nil
+		})
+	})
+}
+
+func (h *Helper) serveDevice(ctx context.Context, r fcRecord, in driveInput, proc *os.File, marker string, dev dataDevice, renew func() error) error {
+	if e := h.putDataDrive(ctx, r, dev); e != nil {
+		return e
+	}
+	if e := writeDriveMarker(marker, "ready "+strconv.Itoa(in.PID)); e != nil {
+		return e
+	}
+	stopping, cancel := context.WithCancel(ctx)
+	exited := make(chan error, 1)
+	joined := make(chan struct{})
+	go func() { defer close(joined); exited <- h.waitForExit(stopping, proc) }()
+	defer func() { cancel(); <-joined }()
+	tick := time.NewTicker(10 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case e := <-exited:
 			return e
-		}
-		if e := writeDriveMarker(marker, "ready "+strconv.Itoa(in.PID)); e != nil {
-			return e
-		}
-		stopping, cancel := context.WithCancel(ctx)
-		exited := make(chan error, 1)
-		joined := make(chan struct{})
-		go func() { defer close(joined); exited <- h.waitForExit(stopping, proc) }()
-		defer func() { cancel(); <-joined }()
-		tick := time.NewTicker(ttl / 3)
-		defer tick.Stop()
-		for {
-			select {
-			case e := <-exited:
-				return e
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-dev.Done():
-				return errors.New("BDS device lost")
-			case <-tick.C:
-				m, e := b.Current(ctx, in.ID)
-				if e != nil || m.WriterEpoch != 1 || f.Renew(1, ttl) != nil {
-					return bds.ErrFenced
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-dev.Done():
+			return errors.New("BDS device lost")
+		case <-tick.C:
+			if renew != nil {
+				if err := renew(); err != nil {
+					return err
 				}
 			}
 		}
-	})
+	}
 }

@@ -147,7 +147,9 @@ func (a *agent) command(parent context.Context, c protocol.Command) error {
 		return a.finish(c, protocol.OperationResult{OperationID: op.ID, State: "failed", Error: "AccessRevoked", Runtime: protocol.RuntimeState{ID: b.ID, State: "unknown", Reason: "AccessRevoked"}})
 	}
 	if old, ok := a.journal.Operations[op.ID]; ok {
-		if old.Command.Operation.ExpectedRevision != op.ExpectedRevision || old.Command.Operation.Action != op.Action || old.Command.Sandbox.ID != b.ID || old.Command.Sandbox.Generation != b.Generation || old.Command.Sandbox.FromSnapshotID != b.FromSnapshotID || snapshotID(old.Command) != snapshotID(c) {
+		if old.Command.Operation.ExpectedRevision != op.ExpectedRevision || old.Command.Operation.Action != op.Action ||
+			old.Command.Sandbox.ID != b.ID || old.Command.Sandbox.VolumeID != b.VolumeID || old.Command.Sandbox.VolumeWriterEpoch != b.VolumeWriterEpoch ||
+			old.Command.Sandbox.Generation != b.Generation || old.Command.Sandbox.FromSnapshotID != b.FromSnapshotID || snapshotID(old.Command) != snapshotID(c) {
 			return errors.New("operation ID changed immutable command")
 		}
 		if old.Result != nil && (old.Result.State == "succeeded" || old.Result.State == "failed") {
@@ -255,6 +257,9 @@ func (a *agent) command(parent context.Context, c protocol.Command) error {
 	case "snapshot-create":
 		return a.exportSnapshot(ctx, rt, localCommand, state)
 	case "create", "start":
+		if b.VolumeID != "" {
+			ctx = a.withVolume(ctx, c)
+		}
 		switch state.State {
 		case "running": // No duplicate create after a lost response or agent restart.
 			if !state.Ready {
@@ -267,7 +272,9 @@ func (a *agent) command(parent context.Context, c protocol.Command) error {
 				err = errors.New("restored workspace is missing")
 			} else if op.Action == "create" {
 				var claimed bool
-				state, claimed, err = warmPoolClaim(ctx, rt, local)
+				if local.VolumeID == "" {
+					state, claimed, err = warmPoolClaim(ctx, rt, local)
+				}
 				if err == nil && !claimed {
 					state, err = rt.Create(ctx, local)
 				}
@@ -291,7 +298,7 @@ func (a *agent) command(parent context.Context, c protocol.Command) error {
 		if a.links != nil {
 			a.links.Sync(ctx, nil)
 		}
-		if state.Reason == "AllocationPending" || (state.State != "stopped" && state.State != "absent" && state.State != "deleted") {
+		if state.Reason == "AllocationPending" || local.VolumeID != "" && state.State == "stopped" || (state.State != "stopped" && state.State != "absent" && state.State != "deleted") {
 			if state.State == "running" && len(local.Mounts) > 0 && !a.ownsHostStorage(ctx, local) {
 				if ep, e := rt.Endpoint(ctx, b.ID); e == nil {
 					err = (storage.Manager{SecretDir: a.cfg.SecretDir}).UnmountProfiles(ctx, a.guest(ep), local, a.journal.Sandboxes[b.ID].Profiles)

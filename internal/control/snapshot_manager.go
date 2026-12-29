@@ -3347,6 +3347,9 @@ func (m *snapshotManagerImpl) abandonStalledAttempt(tx *storeTx, att snapshotOpA
 		if err := m.s.audit(tx, "control-gc", "operation.failed", qop.ID); err != nil {
 			return err
 		}
+		if _, err := retireStartupVolume(tx, qop.Operation); err != nil {
+			return err
+		}
 		if att.Action == "create" && wasPendingQuota {
 			if err := m.s.tenant.ReleaseQuota(tx, qop.SandboxID, "failed"); err != nil {
 				return err

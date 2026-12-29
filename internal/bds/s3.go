@@ -463,3 +463,16 @@ func (b *S3Backend) CompareAndSwapManifest(ctx context.Context, id string, epoch
 	_, err = b.setHead(ctx, h, tag)
 	return err
 }
+
+// Scoped shares the HTTPS pool while restricting requests to a child prefix.
+func (b *S3Backend) Scoped(prefix string) (*S3Backend, error) {
+	for _, part := range strings.Split(prefix, "/") {
+		if part == "" || part == "." || part == ".." || strings.ContainsAny(part, "\\?#%") {
+			return nil, ErrRange
+		}
+	}
+	child := *b
+	child.prefix += prefix + "/"
+	child.cfg.Prefix = child.prefix
+	return &child, nil
+}

@@ -71,6 +71,7 @@ func (s *testSlot) run(started chan<- int) error {
 	<-s.stop
 	return nil
 }
+func (s *testSlot) flush() error      { return nil }
 func (s *testSlot) disconnect() error { s.ops = append(s.ops, "disconnect"); return nil }
 func (s *testSlot) clear() error {
 	s.ops = append(s.ops, "clear")
@@ -155,4 +156,34 @@ func TestKernelValidateSlotsBeforeLock(t *testing.T) {
 		}
 	}
 	must(t, (KernelConfig{Slots: []int{0, 65535}}).Validate())
+}
+
+func TestKernelRemoteSocket(t *testing.T) {
+	o := options(t, NewMemoryBackend(), 1)
+	o.Fence = NewLeaseFence(1, time.Minute)
+	v := mount(t, o)
+	slots := testKernel{1: {}, 2: {}}
+	slots[1].owner.Store(12)
+	dialed := 0
+	done := make(chan struct{})
+	source := kernelSource{size: o.Size, dial: func() (net.Conn, error) {
+		dialed++
+		server, client, err := slots.pair()
+		if err != nil {
+			return nil, err
+		}
+		go func() { defer close(done); _ = v.ServeConn(t.Context(), server) }()
+		return client, nil
+	}}
+	a, err := attachSource(t.Context(), source, KernelConfig{Slots: []int{1, 2}}, slots, time.Second)
+	must(t, err)
+	if dialed != 1 || a.Path() != "/dev/nbd2" {
+		t.Fatal("connected before acquiring idle device")
+	}
+	must(t, a.Disconnect())
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("remote NBD connection leaked")
+	}
 }

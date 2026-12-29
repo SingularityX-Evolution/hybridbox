@@ -169,6 +169,17 @@ func (s *linuxSlot) run(started chan<- int) error {
 	started <- syscall.Gettid()
 	return s.ioctl(nbdDoIt, 0)
 }
+func (s *linuxSlot) flush() error       { return s.device.Sync() }
 func (s *linuxSlot) disconnect() error  { return s.ioctl(nbdDisconnect, 0) }
 func (s *linuxSlot) clear() error       { return s.ioctl(nbdClearSock, 0) }
 func (s *linuxSlot) closeDevice() error { return s.device.Close() }
+
+// AttachKernelConn binds a private, authenticated Unix socket served by a
+// separate lease holder. The caller must run in the initial PID namespace.
+// Dial is called only after locking and checking an idle slot.
+func AttachKernelConn(ctx context.Context, size uint64, cfg KernelConfig, dial func() (*net.UnixConn, error)) (*Attachment, error) {
+	if dial == nil {
+		return nil, ErrRange
+	}
+	return attachSource(ctx, kernelSource{size: size, dial: func() (net.Conn, error) { return dial() }}, cfg, linuxKernel{}, 5*time.Second)
+}
