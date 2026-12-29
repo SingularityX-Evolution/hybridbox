@@ -18,6 +18,7 @@ import (
 
 type generation interface {
 	Handler() http.Handler
+	stopCreatorSessions()
 	Close() error
 	writerLost(context.Context) (bool, error)
 }
@@ -129,6 +130,15 @@ func newSupervisor(parent context.Context, initial generation, tc *tls.Config, c
 func (s *Supervisor) TLSConfig() *tls.Config { return s.tls }
 func (s *Supervisor) Handler() http.Handler  { return s }
 
+// HTTPServer applies the same HTTP limits to the public and device listeners.
+func (s *Supervisor) HTTPServer(tc *tls.Config) *http.Server {
+	return &http.Server{
+		Handler: s.Handler(), TLSConfig: tc,
+		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second,
+		WriteTimeout: 60 * time.Second, IdleTimeout: 60 * time.Second,
+	}
+}
+
 func (s *Supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	if !s.accepting || s.closed || s.ctx.Err() != nil {
@@ -148,6 +158,12 @@ func (s *Supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.active.Add(1)
 	s.mu.Unlock()
 	defer s.active.Done()
+	// The creator handshake and each subsequent frame have their own
+	// budgets. A whole-request deadline would also kill healthy streams.
+	if isCreatorSession(r) {
+		g.Handler().ServeHTTP(w, r)
+		return
+	}
 	// Bound authentication/JWKS waits and abandoned HTTP requests. Store SQL
 	// deliberately retains its own driver deadlines and is never replayed.
 	ctx, cancel := context.WithTimeout(r.Context(), s.opts.requestTimeout)
@@ -161,6 +177,11 @@ func (s *Supervisor) retire() error {
 	g := s.current
 	s.current = nil
 	s.mu.Unlock()
+	// Close waits for active handlers before releasing the writer. Interrupt
+	// long-lived sessions first, including those still registering.
+	if g != nil {
+		g.stopCreatorSessions()
+	}
 	s.active.Wait()
 	if g != nil {
 		return g.Close()

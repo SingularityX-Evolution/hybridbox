@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -255,5 +256,120 @@ func TestCreatorDisconnectReadsOnlyTrackedGrants(t *testing.T) {
 	s.disconnectCreator(n.ID, c)
 	if id, err := get[string](s.store.db, "revoked-grant", g.ID); err != nil || id != g.ID {
 		t.Fatal("unrelated grant history blocked revocation")
+	}
+}
+
+// Exercise the production supervisor, TLS listener, client and daemon together.
+// The plain handler used by the WAN fixture has no supervisor request deadline.
+func TestCreatorSessionLifetime(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit time.Duration
+		acks  int
+	}{
+		{"short", 350 * time.Millisecond, 2},
+		{"production", 30 * time.Second, 18},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateEgressRelay()
+			f := newFixture(t, "operator")
+			cfg := f.cfg
+			cfg.StateDir = t.TempDir()
+			s, err := NewSupervisor(t.Context(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			g := s.current.(*Server)
+			api := s.HTTPServer(s.TLSConfig())
+			if api.ReadTimeout != s.opts.requestTimeout || api.ReadTimeout != 30*time.Second {
+				t.Fatal("unexpected production timeouts")
+			}
+			if tc.name == "short" {
+				api.ReadHeaderTimeout, api.ReadTimeout = tc.limit, tc.limit
+				api.WriteTimeout, api.IdleTimeout = tc.limit, tc.limit
+				s.opts.requestTimeout = tc.limit
+			}
+			loopback := net.JoinHostPort(f.http.Listener.Addr().(*net.TCPAddr).IP.String(), "0")
+			ln, err := net.Listen("tcp", loopback)
+			if err != nil {
+				t.Fatal(err)
+			}
+			go api.ServeTLS(ln, "", "")
+			defer api.Close()
+			dir := t.TempDir()
+			ca := filepath.Join(dir, "ca")
+			if err := client.WritePrivateFile(ca, g.caPEM); err != nil {
+				t.Fatal(err)
+			}
+			c, err := client.New(client.Config{URL: "https://" + ln.Addr().String(), CAFile: ca, Token: f.alice})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), time.Duration(tc.acks)*protocol.CreatorKeepalive+10*time.Second)
+			relay, err := transport.NewLocalRelay(ctx, loopback, loopback)
+			if err != nil {
+				cancel()
+				t.Fatal(err)
+			}
+			defer relay.Close()
+			type beat struct {
+				epoch string
+				at    time.Time
+			}
+			beats := make(chan beat, tc.acks+1)
+			c.OnRegistration = func(_ *url.URL, _ any, epoch string) {
+				select {
+				case beats <- beat{epoch, time.Now()}:
+				case <-ctx.Done():
+				}
+			}
+			d := egress.Daemon{Control: c, Region: relay.Region, NodeID: "creator", KeyPath: filepath.Join(dir, "key")}
+			done := make(chan error, 1)
+			go func() { done <- d.Run(ctx) }()
+			defer cancel()
+			var first *creatorSession
+			var start time.Time
+			var elapsed time.Duration
+			for i := 0; i <= tc.acks; i++ {
+				select {
+				case b := <-beats:
+					g.mu.Lock()
+					cur := g.creators[d.NodeID]
+					g.mu.Unlock()
+					if i == 0 {
+						first, start = cur, b.at
+					}
+					elapsed = b.at.Sub(start)
+					if b.epoch != "1" || cur == nil || cur != first || first.closed.Load() {
+						t.Fatalf("lost first session after %v at acknowledgement %d (epoch %s)", elapsed, i, b.epoch)
+					}
+				case err := <-done:
+					t.Fatalf("daemon exited: %v", err)
+				case <-ctx.Done():
+					t.Fatal("missing acknowledgement")
+				}
+			}
+			if elapsed < time.Duration(tc.acks)*2*time.Second {
+				t.Fatal("session did not span the full keepalive interval")
+			}
+			t.Logf("epoch 1, %d ACKs, no disconnects in %v", tc.acks, elapsed)
+			// A healthy, unbounded stream must not pin a retiring writer.
+			retired := make(chan error, 1)
+			go func() { retired <- s.Close() }()
+			select {
+			case err := <-retired:
+				if err != nil || !first.closed.Load() {
+					t.Fatalf("session not retired cleanly: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("supervisor blocked on live session")
+			}
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
