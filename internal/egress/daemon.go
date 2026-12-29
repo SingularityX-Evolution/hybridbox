@@ -111,6 +111,8 @@ type Daemon struct {
 	// Accepted runs only after the authenticated heartbeat response passed
 	// all existing validation. The observer must not block heartbeats.
 	Accepted func(instance string)
+	// Supervised children hold the local supervisor's exclusive handoff lock.
+	Supervised bool
 	// LegacySupervisor requires POST receipts at the old watchdog cadence.
 	LegacySupervisor bool
 	SessionAccepted  func(instance string)
@@ -429,6 +431,27 @@ func (d *Daemon) handle(ctx context.Context, b protocol.Sandbox, g protocol.Gran
 	})
 }
 
+func (d *Daemon) readDirectory(ctx context.Context, attempts int, handoff time.Time) (Directory, error) {
+	if !handoff.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, handoff)
+		defer cancel()
+	}
+	var directory Directory
+	if attempts > 0 && !retrySession(ctx, attempts-1) {
+		return directory, ctx.Err()
+	}
+	boot, stop := context.WithTimeout(ctx, protocol.CreatorRegisterTimeout)
+	defer stop()
+	start := time.Now()
+	err := d.Control.Do(boot, "GET", "/v1/egress/nodes", nil, &directory, "")
+	if err == nil {
+		err = boot.Err()
+	}
+	diag.Record(boot, "boot", start, err, 0)
+	return directory, err
+}
+
 // Run owns a single client and identity across non-overlapping generations.
 // No engine, handler or listener survives into the read-only recovery phase.
 func (d *Daemon) Run(parent context.Context) error {
@@ -437,31 +460,21 @@ func (d *Daemon) Run(parent context.Context) error {
 	}
 	d.setOffline()
 	var previous session
+	var handoff time.Time
 	var key string
 	attempts := 0
 	for generation := uint64(1); parent.Err() == nil; generation++ {
 		ctx := diag.Generation(parent, generation)
-		if attempts > 0 && !retrySession(ctx, attempts-1) {
-			return nil
-		}
 		// A supervised candidate starts drained and still needs its initial receipt.
-		if attempts > 0 && d.DrainStats().Draining {
+		if previous.peer != "" && attempts > 0 && d.DrainStats().Draining {
 			return errUnavailable
 		}
-		boot, stop := context.WithTimeout(ctx, protocol.CreatorRegisterTimeout)
-		var directory Directory
-		start := time.Now()
-		err := d.Control.Do(boot, "GET", "/v1/egress/nodes", nil, &directory, "")
-		if err == nil {
-			err = boot.Err()
-		}
-		diag.Record(boot, "boot", start, err, 0)
-		stop()
+		directory, err := d.readDirectory(ctx, attempts, handoff)
 		if parent.Err() != nil {
 			return nil
 		}
 		if err != nil {
-			if d.Managed || !transientSession(err) {
+			if d.Managed || !transientSession(err) || !handoff.IsZero() && !time.Now().Before(handoff) {
 				return errUnavailable
 			}
 			attempts++
@@ -514,12 +527,18 @@ func (d *Daemon) Run(parent context.Context) error {
 			return errUnavailable
 		}
 		if state == "connected" {
-			if previous.peer == "" && attempts == 0 {
+			if previous.peer == "" && d.Supervised {
+				// The local child exited, but its FIN may still be in flight.
+				if handoff.IsZero() {
+					handoff = time.Now().Add(protocol.CreatorSessionTimeout + 2*time.Second)
+				}
+			} else if previous.peer == "" && attempts == 0 {
 				return errUnavailable
 			}
 			attempts++
 			continue
 		}
+		handoff = time.Time{}
 		epoch := previous.epoch
 		err = d.runOnce(ctx, pub, &previous, stream)
 		if parent.Err() != nil {

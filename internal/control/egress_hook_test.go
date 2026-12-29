@@ -241,6 +241,21 @@ func testEncryptedCutoff(t *testing.T, jitter time.Duration, actions []string) {
 	// Drop a real committed heartbeat reply. No subsequent write is legal
 	// without a successful offline directory observation and a fresh instance.
 	legacy := slices.Contains(actions, "lost_reply")
+	if !legacy {
+		// Exercise both signal paths with unrelated grant history in the store.
+		if err := f.s.tx(func(tx *storeTx) error {
+			now := f.s.now().UTC()
+			for range 512 {
+				g := protocol.Grant{ID: protocol.NewID("grant"), Project: n.Project, Action: "exec", IssuedAt: now.Add(-time.Minute), ExpiresAt: now}
+				if err := put(tx, "grant", g.ID, g); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var drop, disconnected, committed atomic.Bool
 	var lostInstance, registering atomic.Value
 	var pauseHeartbeat, heartbeatCanceled atomic.Bool
@@ -741,6 +756,20 @@ func testEncryptedCutoff(t *testing.T, jitter time.Duration, actions []string) {
 				t.Fatalf("grant cutoff took %v", elapsed)
 			} else {
 				t.Logf("grant cutoff in %v", elapsed)
+			}
+			// The in-memory fence can deny a queued request before the
+			// disconnect transaction has acquired the lock and committed.
+			for {
+				f.s.mu.Lock()
+				revoked, err := get[string](f.s.store.db, "revoked-grant", g.ID)
+				f.s.mu.Unlock()
+				if err == nil && revoked == g.ID {
+					break
+				}
+				if time.Since(start) >= 900*time.Millisecond {
+					t.Fatal("disconnect did not publish the active grant revocation")
+				}
+				time.Sleep(time.Millisecond)
 			}
 		}
 		if action == "lost_reply" {

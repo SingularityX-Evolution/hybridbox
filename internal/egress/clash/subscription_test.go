@@ -96,7 +96,11 @@ func TestSubscriptionSkipsPlaceholder(t *testing.T) {
 func TestSubscriptionRetryBudget(t *testing.T) {
 	for _, status := range []int{403, 503, 504} {
 		calls := 0
-		body, err := fetchWith(t.Context(), "https://example.org/sub", nil, func(http.RoundTripper) http.RoundTripper {
+		body, err := fetchWith(t.Context(), "https://example.org/sub", nil, func(base http.RoundTripper) http.RoundTripper {
+			tr := base.(*http.Transport)
+			if tr.TLSHandshakeTimeout != 10*time.Second || tr.ResponseHeaderTimeout != 15*time.Second {
+				t.Fatal("missing subscription phase timeouts")
+			}
 			return redirectTransport(func(r *http.Request) (*http.Response, error) {
 				calls++
 				if d, ok := r.Context().Deadline(); !ok || time.Until(d) < 25*time.Second || time.Until(d) > 30*time.Second {

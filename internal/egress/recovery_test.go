@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
@@ -282,4 +283,46 @@ func TestRecoveryBoundaries(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The old stream never sends a FIN. No transport may start until the
+// directory reports that its lease expired.
+type occupiedDirectory struct {
+	*client.Client
+	reads int
+}
+
+func (c *occupiedDirectory) Do(_ context.Context, _, _ string, _, out any, _ string) error {
+	c.reads++
+	*out.(*Directory) = Directory{CreatorSession: true, GrantPublicKey: base64.StdEncoding.EncodeToString(make([]byte, 32)),
+		Nodes: []NodeStatus{{NodeID: "creator", Role: protocol.NodeRoleEgressOnly, Status: protocol.EgressTunnelStatus{
+			State: "connected", Mode: protocol.EgressModeCreator,
+		}}}}
+	return nil
+}
+
+func TestCreatorHandoffDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, supervised := range []bool{false, true} {
+			c := &occupiedDirectory{}
+			d := Daemon{Control: c, NodeID: "creator", Supervised: supervised, Region: &tailcfg.DERPRegion{}, KeyPath: "unused"}
+			if supervised {
+				d.StartDrain()
+			}
+			start := time.Now()
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			err := d.Run(ctx)
+			cancel()
+			if err != errUnavailable {
+				t.Fatalf("occupied directory: %v", err)
+			}
+			if supervised {
+				if time.Since(start) != protocol.CreatorSessionTimeout+2*time.Second || c.reads < 2 {
+					t.Fatalf("handoff waited %v over %d reads", time.Since(start), c.reads)
+				}
+			} else if c.reads != 1 || time.Since(start) != 0 {
+				t.Fatal("unmanaged daemon competed with another instance")
+			}
+		}
+	})
 }

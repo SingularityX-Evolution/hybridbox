@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/egress"
@@ -17,11 +18,33 @@ import (
 // Ownership is process-local. A restarted controller cannot accidentally
 // resurrect a stream from a recent database timestamp.
 type creatorSession struct {
+	closed   atomic.Bool
+	grants   map[string]time.Time // Committed IDs for this epoch, protected by Server.mu.
 	instance string
 	epoch    int64
 	seen     time.Time
 	status   egress.NodeStatus
 	cancel   context.CancelFunc
+}
+
+func (c *creatorSession) trackGrant(g protocol.Grant) {
+	if c.grants == nil {
+		c.grants = make(map[string]time.Time)
+	}
+	for id, expiry := range c.grants {
+		if !g.IssuedAt.Before(expiry) {
+			delete(c.grants, id)
+		}
+	}
+	c.grants[g.ID] = g.ExpiresAt
+}
+
+// Call under Server.mu only after committing the change in ownership.
+func (s *Server) cancelCreator(id string) {
+	if old := s.creators[id]; old != nil {
+		old.closed.Store(true)
+		old.cancel()
+	}
 }
 
 func (s *Server) serveCreator(w http.ResponseWriter, r *http.Request, a actor, project string) {
@@ -108,7 +131,7 @@ func (s *Server) refreshCreator(ctx context.Context, r *http.Request, a actor, p
 		return false
 	}
 	defer s.mu.Unlock()
-	if s.creators[id] != c || time.Since(c.seen) >= protocol.CreatorSessionTimeout || s.authorizeIdentity(r, &a, project) != nil || a.project != project || (a.role != "operator" && a.role != "owner") {
+	if c.closed.Load() || s.creators[id] != c || time.Since(c.seen) >= protocol.CreatorSessionTimeout || s.authorizeIdentity(r, &a, project) != nil || a.project != project || (a.role != "operator" && a.role != "owner") {
 		return false
 	}
 	n, err := get[protocol.Node](s.store.db, "node", id)
@@ -130,6 +153,8 @@ func (s *Server) refreshCreator(ctx context.Context, r *http.Request, a actor, p
 // Remove admission even if the store is down. Persist offline state and
 // publish revocations only for grants belonging to this generation.
 func (s *Server) disconnectCreator(id string, c *creatorSession) {
+	c.closed.Store(true)
+	c.cancel()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.creators[id] != c {
@@ -152,11 +177,17 @@ func (s *Server) disconnectCreator(id string, c *creatorSession) {
 		if err = put(tx, "node", id, n); err != nil {
 			return err
 		}
-		grants, err := list[protocol.Grant](tx, "grant")
+		now := s.now()
+		ids := make([]string, 0, len(c.grants))
+		for grantID, expiry := range c.grants {
+			if now.Before(expiry) {
+				ids = append(ids, grantID)
+			}
+		}
+		grants, err := loadGrantsByID(tx, ids)
 		if err != nil {
 			return err
 		}
-		now := s.now()
 		for _, g := range grants {
 			if g.Action == "egress" && g.TargetNodeID == id && g.TargetLeaseEpoch == c.epoch && now.Before(g.ExpiresAt) {
 				if err = s.revokeGrant(tx, g.ID); err != nil {

@@ -15,6 +15,10 @@ The endpoint exposes only the public relay name, numeric region and ports with g
 
 ## Choose an exit
 
+Creator sessions on `/v1/egress/session` require HTTPS at the control server
+(`r.TLS != nil`) and HTTP/1.1 `Upgrade: websocket`. Use TLS passthrough or
+re-encrypt the backend connection and forward the WebSocket upgrade headers.
+
 ```sh
 hbx daemon --node laptop --name 'My laptop' --derp-map "$DERP_MAP"
 # From a second terminal, with an approved environment on the compute node

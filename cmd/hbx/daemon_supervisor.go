@@ -65,6 +65,7 @@ func connectSupervisor(ctx context.Context, cancel context.CancelFunc, d *egress
 		return e
 	}
 	d.Ready = nil
+	d.Supervised = true
 	d.StartDrain()
 	const (
 		accepting int32 = iota
@@ -238,8 +239,8 @@ func (c *daemonChild) stopOrKill() error {
 }
 
 func waitForSessionExpiry(ctx context.Context) error {
-	// The server rejects a different instance while the previous creator
-	// heartbeat is live. Never compete for the same peer or relax NodeTimeout.
+	// Cover legacy POST leases here. Streaming children also wait for the
+	// previous session to disappear from the directory before registering.
 	select {
 	case <-ctx.Done():
 		return ctx.Err()

@@ -46,6 +46,8 @@ func fetchWith(ctx context.Context, raw string, protected []string, wrap func(ht
 	}
 	req.Header.Set("User-Agent", "hbx-subscription/1")
 	tr := &http.Transport{DisableKeepAlives: true, MaxResponseHeaderBytes: 32768, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			pinned, err := egress.PinEndpoints(ctx, addr, protected)
 			if err != nil {

@@ -130,8 +130,10 @@ func (d *Daemon) serveSession(gen *serviceGeneration, c creatorControl, req Regi
 			}
 		}
 	}()
-	tick := time.NewTicker(protocol.CreatorKeepalive)
-	defer tick.Stop()
+	// Pace probes from the last ACK so a delayed frame cannot bunch up
+	// with the next one. The generation deadline still fences a lost ACK.
+	timer := time.NewTimer(protocol.CreatorKeepalive)
+	defer timer.Stop()
 	pending := false
 	for {
 		select {
@@ -146,18 +148,17 @@ func (d *Daemon) serveSession(gen *serviceGeneration, c creatorControl, req Regi
 			if !pending {
 				return errUnavailable
 			}
-			pending = false
 			if !gen.acceptWithin(time.Now(), receipt.Epoch, false, protocol.CreatorSessionTimeout, protocol.CreatorSessionTimeout) {
 				return context.DeadlineExceeded
 			}
+			pending = false
 			notify()
-		case <-tick.C:
-			if !pending {
-				if err := ws.Write(gen.ctx, websocket.MessageBinary, nil); err != nil {
-					return err
-				}
-				pending = true
+			timer.Reset(protocol.CreatorKeepalive)
+		case <-timer.C:
+			if err := ws.Write(gen.ctx, websocket.MessageBinary, nil); err != nil {
+				return err
 			}
+			pending = true
 		}
 	}
 }
