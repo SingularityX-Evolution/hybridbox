@@ -41,6 +41,7 @@ import (
 	"tailscale.com/types/views"
 	"tailscale.com/wgengine"
 	"tailscale.com/wgengine/filter"
+	"tailscale.com/wgengine/magicsock"
 	"tailscale.com/wgengine/netstack"
 	"tailscale.com/wgengine/router"
 	"tailscale.com/wgengine/wgcfg"
@@ -189,8 +190,19 @@ func (n *nodeTransport) start(priv key.NodePrivate) (net.Listener, error) {
 	sys.Set(dialer)
 	sys.Set(new(mem.Store))
 	netns.SetEnabled(false) // same userspace networking mode as tailcat
+	setSubsystem := func(sub any) {
+		if mc, ok := sub.(*magicsock.Conn); ok {
+			// Seed the only possible home before wgengine subscribes to link
+			// changes. ForceSetNearestDERP must not race ReSTUN, which both
+			// SetDERPMap and the first SetPrivateKey start asynchronously.
+			// The key will connect to this home even if STUN is unavailable.
+			mc.SetDERPMapWithoutReSTUN(&tailcfg.DERPMap{Regions: n.regions})
+			mc.ForceSetNearestDERP(n.self.HomeDERP())
+		}
+		sys.Set(sub)
+	}
 	eng, err := wgengine.NewUserspaceEngine(n.relayLog, wgengine.Config{
-		NetMon: mon, Dialer: dialer, SetSubsystem: sys.Set, Metrics: sys.UserMetricsRegistry(), HealthTracker: sys.HealthTracker.Get(), EventBus: bus,
+		NetMon: mon, Dialer: dialer, SetSubsystem: setSubsystem, Metrics: sys.UserMetricsRegistry(), HealthTracker: sys.HealthTracker.Get(), EventBus: bus,
 		OnDERPRecv: n.receive, DERPAppName: "tailcat-server", ForceDiscoKey: n.disco,
 	})
 	if err != nil {
@@ -221,12 +233,10 @@ func (n *nodeTransport) start(priv key.NodePrivate) (net.Listener, error) {
 	if err := ns.Start(nil); err != nil {
 		return nil, err
 	}
-	mc.SetPrivateKey(priv)
-	mc.SetDERPMap(&tailcfg.DERPMap{Regions: n.regions})
 	mc.SetNetworkMap(n.self, nil)
-	// An unmeasurable home must still be selected before a dial adds
-	// another relay to the fallback set.
-	mc.ForceSetNearestDERP(n.self.HomeDERP())
+	if err := mc.SetPrivateKey(priv); err != nil {
+		return nil, err
+	}
 	eng.SetSelfNode(n.self)
 	ns.UpdateNetstackIPs(&netmap.NetworkMap{NodeKey: n.self.Key(), SelfNode: n.self})
 	mc.SetNetworkUp(true)
