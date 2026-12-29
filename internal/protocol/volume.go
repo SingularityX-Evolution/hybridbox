@@ -1,0 +1,79 @@
+package protocol
+
+import (
+	"encoding/hex"
+	"strings"
+	"time"
+)
+
+const (
+	MaxVolumeBytes   = 1 << 40
+	VolumeAvailable  = "available"
+	VolumeAttached   = "attached"
+	VolumeHibernated = "hibernated"
+)
+
+type Volume struct {
+	ID                string    `json:"id"`
+	Project           string    `json:"project"`
+	Name              string    `json:"name"`
+	Owner             string    `json:"owner"`
+	SizeBytes         uint64    `json:"size_bytes"`
+	State             string    `json:"state"`
+	AttachedSandboxID string    `json:"attached_sandbox_id,omitempty"`
+	AttachedNodeID    string    `json:"attached_node_id,omitempty"`
+	NodeLeaseEpoch    int64     `json:"node_lease_epoch,omitempty"`
+	WriterEpoch       uint64    `json:"writer_epoch"`
+	Root              string    `json:"root"`
+	Sequence          uint64    `json:"sequence"`
+	LeaseExpiresAt    time.Time `json:"lease_expires_at"`
+	Unsealed          bool      `json:"unsealed"`
+}
+
+type VolumeCreateRequest struct {
+	Name      string `json:"name"`
+	SizeBytes uint64 `json:"size_bytes"`
+}
+
+func (r VolumeCreateRequest) Valid() bool {
+	return ValidID(r.Name) && r.SizeBytes > 0 && r.SizeBytes <= MaxVolumeBytes && r.SizeBytes%4096 == 0
+}
+
+func ValidVolumeID(id string) bool {
+	return ValidID(id) && len(id) > 4 && strings.HasPrefix(id, "vol-")
+}
+
+// Empty identifies genesis. The all-zero digest is reserved by the block engine.
+func ValidVolumeRoot(root string) bool {
+	if root == "" {
+		return true
+	}
+	if len(root) != 64 || root == strings.Repeat("0", 64) || root != strings.ToLower(root) {
+		return false
+	}
+	_, err := hex.DecodeString(root)
+	return err == nil
+}
+
+type VolumeRecovery struct {
+	WriterEpoch uint64 `json:"writer_epoch"`
+}
+
+// The authenticated node ID comes exclusively from the device certificate.
+type VolumeLeaseRequest struct {
+	InstanceID         string  `json:"instance_id"`
+	NodeLeaseEpoch     int64   `json:"node_lease_epoch"`
+	SandboxID          string  `json:"sandbox_id"`
+	WriterEpoch        uint64  `json:"writer_epoch"`
+	ExpectedParentRoot *string `json:"expected_parent_root,omitempty"`
+	NewRoot            string  `json:"new_root,omitempty"`
+	ExpectedRoot       *string `json:"expected_root,omitempty"`
+}
+
+type VolumeLeaseResponse struct {
+	Volume
+	// Only a new grant may initialize an empty WAL. An idempotent reply
+	// permits recovery using an existing witness for this exact epoch.
+	NewWriter  bool      `json:"new_writer,omitempty"`
+	ServerTime time.Time `json:"server_time"`
+}

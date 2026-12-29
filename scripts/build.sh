@@ -17,6 +17,7 @@ test "$(scripts/go env GOVERSION)" = go1.27.2 || {
   exit 1
 }
 scripts/go mod verify
+python3 scripts/check_bds_deps.py scripts/go
 mkdir -p bin
 # Stamp all version-reporting components together. This falls back to "dev" outside a git checkout.
 hbx_version=$(git describe --tags --always --dirty 2>/dev/null || echo dev)
@@ -48,7 +49,7 @@ build_hbx() {
 # Check the client-only graph on Unix and the default graph on Windows.
 # Unix releases also include host commands, so build them without the tag.
 hbx_module=github.com/SingularityX-Evolution/hybridbox
-hbx_forbidden='control agent runtime onboarding hoststorage devidp websso guest snapshot warmpool'
+hbx_forbidden='control agent runtime onboarding hoststorage devidp websso guest snapshot warmpool bds'
 # hbx_has_line LIST LINE: exact whole-line match (grep -Fqx). Returns 0 when
 # LINE is present and 1 when absent; any grep failure (status >= 2) aborts.
 hbx_has_line() {
@@ -102,6 +103,7 @@ for target in darwin-arm64 linux-arm64 linux-amd64; do
   build_hbx "$target_os" "$target_arch"
   if [ "$target_os" = linux ]; then
     build_one "$target_os" "$target_arch" sbx-host-helper -ldflags "-X main.version=$hbx_version"
+    build_one "$target_os" "$target_arch" sbx-firecracker-helper -ldflags "-X main.version=$hbx_version"
     build_one "$target_os" "$target_arch" sbx-guest-helper -ldflags "-X main.version=$hbx_version"
   else
     build_one "$target_os" "$target_arch" sbx-runtime-smoke
@@ -117,7 +119,9 @@ root = pathlib.Path(sys.argv[1])
 native_os = {"Darwin": "darwin", "Linux": "linux"}.get(platform.system())
 native_arch = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "amd64"}.get(platform.machine())
 aliases = {
+    "sbx-firecracker-helper-linux-arm64": "linux-arm64/sbx-firecracker-helper",
     "sbx-guest-helper-linux-arm64": "linux-arm64/sbx-guest-helper",
+    "sbx-firecracker-helper-linux-amd64": "linux-amd64/sbx-firecracker-helper",
     "sbx-guest-helper-linux-amd64": "linux-amd64/sbx-guest-helper",
     "sbx-host-helper-linux-arm64": "linux-arm64/sbx-host-helper",
     "sbx-host-helper-linux-amd64": "linux-amd64/sbx-host-helper",

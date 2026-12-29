@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
@@ -13,7 +14,13 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/firecracker"
 )
 
+var version = "dev"
+
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--version" {
+		fmt.Println(version)
+		return
+	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer cancel()
 	if os.Geteuid() != 0 || len(os.Args) != 1 || firecracker.ServeDataDrive(ctx) != nil {

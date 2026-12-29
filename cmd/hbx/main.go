@@ -164,6 +164,8 @@ func (a *app) dispatch(ctx context.Context, args []string) error {
 		return a.sharing(ctx, args[0], args[1:])
 	case "nodes", "list", "operations", "catalog":
 		return a.list(ctx, args[0], args[1:])
+	case "volume":
+		return a.volume(ctx, args[1:])
 	case "snapshot":
 		return runSnapshotCommand(a, ctx, args[1:])
 	case "create":
@@ -211,6 +213,7 @@ Developer / Sandbox
   nodes | list              List project nodes or authorized sandboxes
   catalog                   Read the authorized node, VM, operation and storage directory
   operations [ID] [--wait]  Inspect asynchronous results
+  volume create|list|get|delete|recover-fence Manage block volumes
   snapshot create|list|get|delete              Manage workspace snapshots
   create [NAME] --egress creator|clash|relay|offline|host [--egress-node ID|auto] [--clash-file PATH] [--egress-profile ID]
                             [--node ID] [--runtime TYPE] [--env-id ID | --environment FILE] [--from-snapshot ID]

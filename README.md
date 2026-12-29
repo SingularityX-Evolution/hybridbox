@@ -38,6 +38,7 @@ Developers use `hbx` or the Web console to request sandboxes. The control plane 
 | **Multi-Tenant Organizations, Projects & Atomic Quotas (M1)** | Organizations, projects, `closed`/`oidc-domain`/`open` registration modes, RBAC (`owner`/`operator`/`viewer`), and single-writer transaction-atomic quota reservations across user/project/org | [m1-multi-tenant-metering.md](docs/m1-multi-tenant-metering.md) |
 | **Pure `int64` Authoritative Metering Ledger (M1)** | Append-only `metering_ledger` and `metering_balances` tracking exact integer resource units (`vcpu_seconds`, `memory_mib_seconds`, `relay_bytes`, `storage_mib_seconds`, `gpu_seconds`) with zero floating-point drift and strictly unit-only accounting | [m1-multi-tenant-metering.md](docs/m1-multi-tenant-metering.md) |
 | **CoW Disk & One-Way Warm Pool (M2)** | Linux shared read-only rootfs, bounded overlay and seed drive (optional XFS reflink), macOS APFS `clonefile(2)`, and offline single-use VMs. Enable prewarming with `hbx agent --warm-pool-config FILE`. Owners and operators can inspect a node with `hbx node warm-pool status --node ID` | [m2-cow-warmpool-snapshots.md](docs/m2-cow-warmpool-snapshots.md) |
+| **Block Device Service (BDS)** | Manage project volumes with `hbx volume`. Writer leases serialize publication, and sealed roots support lazy reads on a new host. | [BDS architecture](docs/bds-architecture.md) |
 | **Type A Cross-Platform Encrypted Snapshots (M2)** | Schema v3, canonical file trees (`filetree-cdc-v1`), encrypted local or S3-compatible storage, and `snapshot` and `create --from-snapshot` commands in every build | [m2-cow-warmpool-snapshots.md](docs/m2-cow-warmpool-snapshots.md) |
 
 ## Control database
@@ -100,7 +101,7 @@ bin/hbx --help
 
 Windows always builds a pure Go client. On Linux or macOS, use `CGO_ENABLED=0 go build -tags hbx_client_only -o bin/client/hbx ./cmd/hbx` for the same command set without database drivers or server, guest and runtime packages. New logins default to `~/.hbx/client.json`. Override it with `--config FILE` or `HBX_CONFIG` (the flag wins). For compatibility the CLI also checks `.hbx/client.json` and `.sbx/client.json` in the working directory, then `~/.sbx/client.json`. MCP stdio skips the working directory.
 
-For all four release targets, run `./scripts/build.sh` in a Git checkout with Python 3.12 (defaults to requiring 20 GiB free; override via `SBX_BUILD_MIN_FREE_GB=4` in CI). The script builds 12 binaries, checks client-only dependencies on every target, and writes SHA-256 checksums to `bin/manifest.json`. Windows receives only `hbx.exe`. On Apple Silicon, `python3 scripts/bootstrap.py` optionally installs the pinned Go toolchain inside the checkout.
+For all four release targets, run `./scripts/build.sh` in a Git checkout with Python 3.12 (defaults to requiring 20 GiB free; override via `SBX_BUILD_MIN_FREE_GB=4` in CI). The script builds 14 binaries, checks client-only dependencies on every target, and writes SHA-256 checksums to `bin/manifest.json`. Windows receives only `hbx.exe`. On Apple Silicon, `python3 scripts/bootstrap.py` optionally installs the pinned Go toolchain inside the checkout.
 
 ## Quickstart: Try the Control Plane Without a VM
 
@@ -224,7 +225,7 @@ python3 -m unittest discover -s scripts -p 'test_*.py'
 node --test sites/console/*.test.cjs sites/login/*.test.cjs
 ```
 
-[CI](.github/workflows/ci.yml) runs on pull requests and pushes to `main`. [Release workflow](.github/workflows/release.yml) publishes all 12 release binaries, `manifest.json`, and `SHA256SUMS` for SHA-256 verification on semantic `v*` tags. [Hardware acceptance & M2 benchmarks](docs/hybridbox-verification.md) require dedicated KVM / Apple Silicon hosts.
+[CI](.github/workflows/ci.yml) runs on pull requests and pushes to `main`. [Release workflow](.github/workflows/release.yml) publishes all 14 release binaries, `manifest.json`, and `SHA256SUMS` for SHA-256 verification on semantic `v*` tags. [Hardware acceptance & M2 benchmarks](docs/hybridbox-verification.md) require dedicated KVM / Apple Silicon hosts.
 
 ## Contributing & Security
 

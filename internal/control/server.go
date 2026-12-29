@@ -694,6 +694,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, a actor) error {
 	}
 	if a.node != nil {
 		switch {
+		case strings.HasPrefix(path, "/v1/nodes/self/volumes/"):
+			return s.nodeVolume(w, r, a)
 		case path == "/v1/nodes/self" && r.Method == "GET":
 			write(w, 200, s.nodeWithSummary(*a.node))
 			return nil
@@ -718,6 +720,9 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, a actor) error {
 		default:
 			return fail(403, "forbidden", "endpoint requires user identity")
 		}
+	}
+	if path == "/v1/volumes" || strings.HasPrefix(path, "/v1/volumes/") {
+		return s.volumes(w, r, a)
 	}
 	if handled, err := s.m2Route(w, r, a); handled || err != nil {
 		return err
