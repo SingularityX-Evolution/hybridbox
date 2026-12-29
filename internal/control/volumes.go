@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	volumeKind = "sbd-volume"
+	volumeKind = "bds-volume"
 	volumeTTL  = 15 * time.Second
 )
 

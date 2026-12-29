@@ -26,8 +26,8 @@ import (
 // HostConfig is loaded from a root-owned fixed path by sbx-host-helper. Neither
 // root state nor executable paths can be supplied in node requests.
 type HostConfig struct {
-	SBDHelperSHA256 string              `json:"sbd_helper_sha256,omitempty"`
-	SBDVolumes      map[string]SBDDrive `json:"sbd_volumes,omitempty"`
+	BDSHelperSHA256 string              `json:"bds_helper_sha256,omitempty"`
+	BDSVolumes      map[string]BDSDrive `json:"bds_volumes,omitempty"`
 	RootUpdateMode  component.Mode      `json:"root_update_mode,omitempty"`
 	protocol.VMLimits
 	SeccompLevel        *int                 `json:"seccomp_level,omitempty"`
@@ -294,8 +294,8 @@ func (h Helper) dispatch(ctx context.Context, q Request) Response {
 	}
 	switch q.Action {
 	case "claim-blank":
-		if _, ok := h.Config.SBDVolumes[q.Sandbox.ID]; ok {
-			e = errors.New("SBD requires a cold launch")
+		if _, ok := h.Config.BDSVolumes[q.Sandbox.ID]; ok {
+			e = errors.New("BDS requires a cold launch")
 			break
 		}
 		r.State, e = h.claimBlank(ctx, rec, q)

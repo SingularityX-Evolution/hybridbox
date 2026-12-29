@@ -12,9 +12,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/bds"
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
-	"github.com/SingularityX-Evolution/hybridbox/internal/sbd"
 )
 
 type volumeRPC func(context.Context, *protocol.VolumeLeaseResponse) error
@@ -31,7 +31,7 @@ func TestVolumeRenewal(t *testing.T) {
 				defer cancel()
 				calls := 0
 				const ttl = 12 * time.Second
-				m := remoteManifest{binding: VolumeBinding{VolumeID: "vol-test", NodeID: "node", SandboxID: "box", InstanceID: "agent", NodeLeaseEpoch: 4, WriterEpoch: 7}, size: 4096, fence: sbd.NewLeaseFence(7, ttl)}
+				m := remoteManifest{binding: VolumeBinding{VolumeID: "vol-test", NodeID: "node", SandboxID: "box", InstanceID: "agent", NodeLeaseEpoch: 4, WriterEpoch: 7}, size: 4096, fence: bds.NewLeaseFence(7, ttl)}
 				m.control = volumeRPC(func(ctx context.Context, r *protocol.VolumeLeaseResponse) error {
 					calls++
 					switch mode {
@@ -81,7 +81,7 @@ func TestVolumeRenewal(t *testing.T) {
 				default:
 					t.Fatal("controller did not stop")
 				}
-				if !errors.Is(m.fence.CheckWrite(7), sbd.ErrFenced) || m.fence.Renew(7, ttl) == nil {
+				if !errors.Is(m.fence.CheckWrite(7), bds.ErrFenced) || m.fence.Renew(7, ttl) == nil {
 					t.Fatal("writer revived")
 				}
 			})
@@ -90,7 +90,7 @@ func TestVolumeRenewal(t *testing.T) {
 }
 
 type volumePool struct {
-	*sbd.S3Backend
+	*bds.S3Backend
 	closes atomic.Int32
 }
 
@@ -118,11 +118,11 @@ func TestVolumeObjectPoolLifetime(t *testing.T) {
 			if mode == "mount" {
 				dir = filepath.Join(dir, "missing")
 			}
-			s, err := OpenVolume(t.Context(), volumeReleaseRPC{control, mode == "failed-release"}, b, dir, func(m sbd.ManifestStore) (sbd.ObjectBackend, error) {
+			s, err := OpenVolume(t.Context(), volumeReleaseRPC{control, mode == "failed-release"}, b, dir, func(m bds.ManifestStore) (bds.ObjectBackend, error) {
 				var err error
-				pool.S3Backend, err = sbd.NewS3Backend(sbd.S3Config{
+				pool.S3Backend, err = bds.NewS3Backend(bds.S3Config{
 					Endpoint: "https://objects.example.invalid", Bucket: "data", Region: "auto",
-					Credentials: sbd.S3Credentials{AccessKey: "test", SecretKey: "test"}, ManifestStore: m,
+					Credentials: bds.S3Credentials{AccessKey: "test", SecretKey: "test"}, ManifestStore: m,
 				})
 				return pool, err
 			})

@@ -54,6 +54,7 @@ for p in pathlib.Path("deploy/launchd").glob("*.plist"):
 print("shell, Python and launchd template syntax passed")
 PY
 "$go_bin" mod verify
+python3 scripts/check_bds_deps.py "$go_bin"
 python3 -m unittest discover -s scripts -p 'test_*.py'
 if ! command -v node >/dev/null 2>&1; then
   echo "node is required for web console/login tests" >&2

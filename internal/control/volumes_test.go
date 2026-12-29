@@ -18,9 +18,9 @@ import (
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/agent"
+	"github.com/SingularityX-Evolution/hybridbox/internal/bds"
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
-	"github.com/SingularityX-Evolution/hybridbox/internal/sbd"
 )
 
 func createTestVolume(t *testing.T, f *fixture) protocol.Volume {
@@ -220,21 +220,21 @@ func (n volumeWriter) control(t *testing.T, f *fixture) *client.Client {
 }
 
 type countedObjects struct {
-	sbd.ManifestStore
-	blobs *sbd.ReferenceBackend
+	bds.ManifestStore
+	blobs *bds.ReferenceBackend
 	gets  atomic.Int32
 	pages atomic.Int32
 }
 
-func (o *countedObjects) Head(ctx context.Context, k sbd.Digest) (int64, error) {
+func (o *countedObjects) Head(ctx context.Context, k bds.Digest) (int64, error) {
 	return o.blobs.Head(ctx, k)
 }
-func (o *countedObjects) PutImmutable(ctx context.Context, k sbd.Digest, data []byte) error {
+func (o *countedObjects) PutImmutable(ctx context.Context, k bds.Digest, data []byte) error {
 	return o.blobs.PutImmutable(ctx, k, data)
 }
-func (o *countedObjects) GetRange(ctx context.Context, k sbd.Digest, off, n int64) ([]byte, error) {
+func (o *countedObjects) GetRange(ctx context.Context, k bds.Digest, off, n int64) ([]byte, error) {
 	o.gets.Add(1)
-	if off > 0 && n == sbd.PageSize {
+	if off > 0 && n == bds.PageSize {
 		o.pages.Add(1)
 	}
 	return o.blobs.GetRange(ctx, k, off, n)
@@ -246,12 +246,12 @@ func TestVolumeColdWake(t *testing.T) {
 	a, b := addVolumeWriter(t, f), addVolumeWriter(t, f)
 	b.WriterEpoch = 2
 	ctx := t.Context()
-	blobs := sbd.NewMemoryBackend()
+	blobs := bds.NewMemoryBackend()
 	open := func(n volumeWriter, c agent.VolumeControl, dir string) (*agent.VolumeSession, *countedObjects) {
 		t.Helper()
 		binding := agent.VolumeBinding{VolumeID: v.ID, NodeID: n.node.ID, SandboxID: n.SandboxID, InstanceID: n.InstanceID, NodeLeaseEpoch: n.NodeLeaseEpoch, WriterEpoch: n.WriterEpoch}
 		objects := &countedObjects{blobs: blobs}
-		session, err := agent.OpenVolume(ctx, c, binding, dir, func(m sbd.ManifestStore) (sbd.ObjectBackend, error) {
+		session, err := agent.OpenVolume(ctx, c, binding, dir, func(m bds.ManifestStore) (bds.ObjectBackend, error) {
 			objects.ManifestStore = m
 			return objects, nil
 		})
@@ -273,8 +273,8 @@ func TestVolumeColdWake(t *testing.T) {
 	}
 	dir := t.TempDir()
 	one, _ := open(a, a.control(t, f), dir)
-	data := bytes.Repeat([]byte{0x5a}, sbd.PageSize)
-	off := v.SizeBytes - sbd.PageSize
+	data := bytes.Repeat([]byte{0x5a}, bds.PageSize)
+	off := v.SizeBytes - bds.PageSize
 	check(one.Volume.Write(ctx, 0, []byte("first"), false))
 	check(one.Volume.Write(ctx, off, data, false))
 	check(one.Volume.Flush())
@@ -295,9 +295,9 @@ func TestVolumeColdWake(t *testing.T) {
 		t.Fatal("eager reads", o.gets.Load(), o.pages.Load())
 	}
 	t.Logf("cold open: %d index GET, %d page GETs", o.gets.Load(), o.pages.Load())
-	hole := make([]byte, sbd.PageSize)
-	check(two.Volume.Read(ctx, sbd.PageSize, hole))
-	if !bytes.Equal(hole, make([]byte, sbd.PageSize)) || o.gets.Load() != 1 {
+	hole := make([]byte, bds.PageSize)
+	check(two.Volume.Read(ctx, bds.PageSize, hole))
+	if !bytes.Equal(hole, make([]byte, bds.PageSize)) || o.gets.Load() != 1 {
 		t.Fatal("hole fetched")
 	}
 	start := make(chan struct{})
@@ -305,7 +305,7 @@ func TestVolumeColdWake(t *testing.T) {
 	for range 16 {
 		readers.Go(func() {
 			<-start
-			page := make([]byte, sbd.PageSize)
+			page := make([]byte, bds.PageSize)
 			if err := two.Volume.Read(ctx, off, page); err != nil || !bytes.Equal(page, data) {
 				t.Errorf("cold read: %v", err)
 			}
@@ -321,7 +321,7 @@ func TestVolumeColdWake(t *testing.T) {
 	a.ExpectedParentRoot = &first.Root
 	a.NewRoot = strings.Repeat("a", 64)
 	a.post(t, f, v.ID, "cas", 409)
-	check(two.Volume.Write(ctx, 2*sbd.PageSize, []byte("second"), true))
+	check(two.Volume.Write(ctx, 2*bds.PageSize, []byte("second"), true))
 	check(two.Hibernate(ctx))
 	second := readVolume()
 	if !lost.dropped.Load() || second.Root == first.Root || second.Sequence != 2 || second.WriterEpoch != 2 || second.Unsealed {
@@ -358,13 +358,13 @@ func TestVolumeClaimContention(t *testing.T) {
 		writer = b
 	}
 	binding := agent.VolumeBinding{VolumeID: v.ID, NodeID: writer.node.ID, SandboxID: writer.SandboxID, InstanceID: writer.InstanceID, NodeLeaseEpoch: writer.NodeLeaseEpoch, WriterEpoch: 1}
-	session, err := agent.OpenVolume(t.Context(), writer.control(t, f), binding, t.TempDir(), func(m sbd.ManifestStore) (sbd.ObjectBackend, error) {
-		return &countedObjects{ManifestStore: m, blobs: sbd.NewMemoryBackend()}, nil
+	session, err := agent.OpenVolume(t.Context(), writer.control(t, f), binding, t.TempDir(), func(m bds.ManifestStore) (bds.ObjectBackend, error) {
+		return &countedObjects{ManifestStore: m, blobs: bds.NewMemoryBackend()}, nil
 	})
 	if session != nil {
 		_ = session.Close()
 	}
-	if !errors.Is(err, sbd.ErrConflict) {
+	if !errors.Is(err, bds.ErrConflict) {
 		t.Fatalf("active writer initialized a second WAL: %v", err)
 	}
 }

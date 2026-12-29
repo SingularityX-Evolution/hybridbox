@@ -45,7 +45,7 @@ func LocalHost() (*Helper, error) {
 // Emergency recovery must remain available when launch settings are broken.
 func readRecoveryConfig(config string) (HostConfig, error) {
 	var paths struct {
-		SBDVolumes  map[string]SBDDrive `json:"sbd_volumes,omitempty"`
+		BDSVolumes  map[string]BDSDrive `json:"bds_volumes,omitempty"`
 		CgroupV2    CgroupPolicy        `json:"cgroup_v2"`
 		StateDir    string              `json:"state_dir"`
 		Firecracker string              `json:"firecracker"`
@@ -53,7 +53,7 @@ func readRecoveryConfig(config string) (HostConfig, error) {
 	if err := runtimeutil.ReadJSON(config, &paths); err != nil {
 		return HostConfig{}, err
 	}
-	return HostConfig{StateDir: paths.StateDir, Firecracker: paths.Firecracker, CgroupV2: paths.CgroupV2, SBDVolumes: paths.SBDVolumes}, nil
+	return HostConfig{StateDir: paths.StateDir, Firecracker: paths.Firecracker, CgroupV2: paths.CgroupV2, BDSVolumes: paths.BDSVolumes}, nil
 }
 
 // A launch can hold the runtime lock for minutes while waiting for guest

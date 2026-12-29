@@ -10,9 +10,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/bds"
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
-	"github.com/SingularityX-Evolution/hybridbox/internal/sbd"
 )
 
 // VolumeBinding pins a writer to the exact execution lease and sandbox.
@@ -33,10 +33,10 @@ type remoteManifest struct {
 	control VolumeControl
 	size    uint64
 	fresh   bool
-	fence   *sbd.LeaseFence
+	fence   *bds.LeaseFence
 }
 
-var _ sbd.ManifestStore = (*remoteManifest)(nil)
+var _ bds.ManifestStore = (*remoteManifest)(nil)
 
 func (m *remoteManifest) request() protocol.VolumeLeaseRequest {
 	b := m.binding
@@ -47,7 +47,7 @@ func (m *remoteManifest) revoke() error {
 	if m.fence != nil {
 		m.fence.Revoke()
 	}
-	return sbd.ErrFenced
+	return bds.ErrFenced
 }
 
 func (m *remoteManifest) call(ctx context.Context, action string, q protocol.VolumeLeaseRequest) (protocol.VolumeLeaseResponse, error) {
@@ -85,38 +85,38 @@ func (m *remoteManifest) call(ctx context.Context, action string, q protocol.Vol
 	return r, nil
 }
 
-func (m *remoteManifest) Current(ctx context.Context, id string) (sbd.Manifest, error) {
+func (m *remoteManifest) Current(ctx context.Context, id string) (bds.Manifest, error) {
 	if id != m.binding.VolumeID {
-		return sbd.Manifest{}, sbd.ErrConflict
+		return bds.Manifest{}, bds.ErrConflict
 	}
 	r, err := m.call(ctx, "claim", m.request())
 	if err != nil {
-		return sbd.Manifest{}, err
+		return bds.Manifest{}, err
 	}
-	result := sbd.Manifest{ID: sha256.Sum256([]byte(id)), WriterEpoch: r.WriterEpoch, Size: r.SizeBytes}
+	result := bds.Manifest{ID: sha256.Sum256([]byte(id)), WriterEpoch: r.WriterEpoch, Size: r.SizeBytes}
 	if r.Root != "" {
 		_, err = hex.Decode(result.Root[:], []byte(r.Root))
 	}
 	return result, err
 }
 
-func (m *remoteManifest) Claim(ctx context.Context, id string, size, epoch uint64, create bool) (sbd.Manifest, error) {
+func (m *remoteManifest) Claim(ctx context.Context, id string, size, epoch uint64, create bool) (bds.Manifest, error) {
 	if !m.fresh || create || size != m.size || epoch != m.binding.WriterEpoch {
-		return sbd.Manifest{}, sbd.ErrConflict
+		return bds.Manifest{}, bds.ErrConflict
 	}
 	return m.Current(ctx, id)
 }
 
-func encodedRoot(d sbd.Digest) string {
-	if d == (sbd.Digest{}) {
+func encodedRoot(d bds.Digest) string {
+	if d == (bds.Digest{}) {
 		return ""
 	}
 	return hex.EncodeToString(d[:])
 }
 
-func (m *remoteManifest) CompareAndSwapManifest(ctx context.Context, id string, epoch uint64, parent, root sbd.Digest) error {
-	if id != m.binding.VolumeID || epoch != m.binding.WriterEpoch || parent == root || root == (sbd.Digest{}) {
-		return sbd.ErrConflict
+func (m *remoteManifest) CompareAndSwapManifest(ctx context.Context, id string, epoch uint64, parent, root bds.Digest) error {
+	if id != m.binding.VolumeID || epoch != m.binding.WriterEpoch || parent == root || root == (bds.Digest{}) {
+		return bds.ErrConflict
 	}
 	q := m.request()
 	p := encodedRoot(parent)
@@ -130,7 +130,7 @@ func (m *remoteManifest) CompareAndSwapManifest(ctx context.Context, id string, 
 	}
 	// A dropped response is ambiguous. Never replay the CAS or count a
 	// newer writer's identical bytes as confirmation of this publication.
-	if errors.Is(err, sbd.ErrFenced) || ctx.Err() != nil {
+	if errors.Is(err, bds.ErrFenced) || ctx.Err() != nil {
 		return err
 	}
 	current, probeErr := m.Current(ctx, id)
@@ -164,7 +164,7 @@ func (m *remoteManifest) renew(ctx context.Context, deadline time.Time, done cha
 		start := time.Now()
 		r, err := m.call(request, "renew", m.request())
 		cancel()
-		if errors.Is(err, sbd.ErrFenced) || ctx.Err() != nil || time.Until(deadline) <= 0 {
+		if errors.Is(err, bds.ErrFenced) || ctx.Err() != nil || time.Until(deadline) <= 0 {
 			return
 		}
 		if err != nil {
@@ -185,7 +185,7 @@ func (m *remoteManifest) renew(ctx context.Context, deadline time.Time, done cha
 // VolumeSession owns the renewal loop and one local mount. Close abandons
 // the writer without authorizing takeover. Hibernate is the clean handoff.
 type VolumeSession struct {
-	Volume    *sbd.Volume
+	Volume    *bds.Volume
 	authority *remoteManifest
 	closeIdle func()
 	cancel    context.CancelFunc
@@ -196,21 +196,21 @@ type VolumeSession struct {
 
 // OpenS3Volume uses the agent's pinned mTLS client for the authority.
 // Object credentials never enter the control request or the VM.
-func OpenS3Volume(ctx context.Context, c *client.Client, b VolumeBinding, dir string, cfg sbd.S3Config) (*VolumeSession, error) {
+func OpenS3Volume(ctx context.Context, c *client.Client, b VolumeBinding, dir string, cfg bds.S3Config) (*VolumeSession, error) {
 	if c == nil {
-		return nil, sbd.ErrRange
+		return nil, bds.ErrRange
 	}
-	return OpenVolume(ctx, c, b, dir, func(store sbd.ManifestStore) (sbd.ObjectBackend, error) {
+	return OpenVolume(ctx, c, b, dir, func(store bds.ManifestStore) (bds.ObjectBackend, error) {
 		cfg.ManifestStore = store
-		return sbd.NewS3Backend(cfg)
+		return bds.NewS3Backend(cfg)
 	})
 }
 
 // OpenVolume takes the lifetime context of the session. The factory must
 // delegate all head operations to the supplied store.
-func OpenVolume(ctx context.Context, c VolumeControl, b VolumeBinding, dir string, backend func(sbd.ManifestStore) (sbd.ObjectBackend, error)) (session *VolumeSession, err error) {
+func OpenVolume(ctx context.Context, c VolumeControl, b VolumeBinding, dir string, backend func(bds.ManifestStore) (bds.ObjectBackend, error)) (session *VolumeSession, err error) {
 	if !protocol.ValidVolumeID(b.VolumeID) || !protocol.ValidID(b.NodeID) || !protocol.ValidID(b.SandboxID) || !protocol.ValidID(b.InstanceID) || b.NodeLeaseEpoch < 1 || b.WriterEpoch == 0 || dir == "" || backend == nil || c == nil {
-		return nil, sbd.ErrRange
+		return nil, bds.ErrRange
 	}
 	m := &remoteManifest{binding: b, control: c}
 	objects, err := backend(m)
@@ -218,7 +218,7 @@ func OpenVolume(ctx context.Context, c VolumeControl, b VolumeBinding, dir strin
 		return nil, err
 	}
 	if objects == nil {
-		return nil, sbd.ErrRange
+		return nil, bds.ErrRange
 	}
 	// The factory owns a per-session transport. Leave the shared control
 	// client alone and drain the object pool only after its last operation.
@@ -238,11 +238,11 @@ func OpenVolume(ctx context.Context, c VolumeControl, b VolumeBinding, dir strin
 	}
 	deadline := start.Add(r.LeaseExpiresAt.Sub(r.ServerTime))
 	m.size, m.fresh = r.SizeBytes, r.NewWriter
-	m.fence = sbd.NewLeaseFence(b.WriterEpoch, time.Until(deadline))
+	m.fence = bds.NewLeaseFence(b.WriterEpoch, time.Until(deadline))
 	lifetime, cancel := context.WithCancel(ctx)
 	s := &VolumeSession{authority: m, cancel: cancel, done: make(chan struct{}), closeIdle: closeIdle}
 	go m.renew(lifetime, deadline, s.done)
-	v, err := sbd.Open(ctx, sbd.Options{Backend: objects, Directory: dir, VolumeID: b.VolumeID, Size: m.size, WriterEpoch: b.WriterEpoch, Fence: m.fence})
+	v, err := bds.Open(ctx, bds.Options{Backend: objects, Directory: dir, VolumeID: b.VolumeID, Size: m.size, WriterEpoch: b.WriterEpoch, Fence: m.fence})
 	if err != nil {
 		cancel()
 		<-s.done
@@ -269,7 +269,7 @@ func (s *VolumeSession) Hibernate(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return sbd.ErrFenced
+		return bds.ErrFenced
 	}
 	s.closed = true
 	defer s.closeIdle()

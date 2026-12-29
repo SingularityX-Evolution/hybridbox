@@ -245,6 +245,7 @@ var forbiddenClientDeps = []string{
 	"modernc.org/sqlite",
 	"github.com/jackc/pgx",
 	"github.com/firecracker-microvm/firecracker-go-sdk",
+	"github.com/SingularityX-Evolution/hybridbox/internal/bds",
 	"github.com/SingularityX-Evolution/hybridbox/internal/snapshot",
 	"github.com/SingularityX-Evolution/hybridbox/internal/warmpool",
 	"github.com/SingularityX-Evolution/hybridbox/internal/guest",

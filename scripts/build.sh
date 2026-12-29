@@ -17,6 +17,7 @@ test "$(scripts/go env GOVERSION)" = go1.27.2 || {
   exit 1
 }
 scripts/go mod verify
+python3 scripts/check_bds_deps.py scripts/go
 mkdir -p bin
 # Stamp all version-reporting components together. This falls back to "dev" outside a git checkout.
 hbx_version=$(git describe --tags --always --dirty 2>/dev/null || echo dev)
@@ -48,7 +49,7 @@ build_hbx() {
 # Check the client-only graph on Unix and the default graph on Windows.
 # Unix releases also include host commands, so build them without the tag.
 hbx_module=github.com/SingularityX-Evolution/hybridbox
-hbx_forbidden='control agent runtime onboarding hoststorage devidp websso guest snapshot warmpool sbd'
+hbx_forbidden='control agent runtime onboarding hoststorage devidp websso guest snapshot warmpool bds'
 # hbx_has_line LIST LINE: exact whole-line match (grep -Fqx). Returns 0 when
 # LINE is present and 1 when absent; any grep failure (status >= 2) aborts.
 hbx_has_line() {
