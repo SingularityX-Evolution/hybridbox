@@ -35,6 +35,7 @@ type Request struct {
 	Exec           *protocol.ExecRequest        `json:"exec,omitempty"`
 	Mount          *MountRequest                `json:"mount,omitempty"`
 	Network        []EndpointMapping            `json:"network,omitempty"`
+	StoragePlugin  string                       `json:"storage_plugin,omitempty"`
 }
 type LowPortForward struct {
 	Port     int `json:"port"`
@@ -42,14 +43,17 @@ type LowPortForward struct {
 }
 
 type MountRequest struct {
-	ID       string            `json:"id"`
-	MetaURL  string            `json:"meta_url,omitempty"`
-	Target   string            `json:"target"`
-	ReadOnly bool              `json:"read_only"`
-	Secrets  map[string]string `json:"secrets,omitempty"`
-	Network  []EndpointMapping `json:"network,omitempty"`
+	ID            string                       `json:"id"`
+	MetaURL       string                       `json:"meta_url,omitempty"`
+	Target        string                       `json:"target"`
+	ReadOnly      bool                         `json:"read_only"`
+	Secrets       map[string]string            `json:"secrets,omitempty"`
+	Network       []EndpointMapping            `json:"network,omitempty"`
+	Profile       *protocol.StorageProfile     `json:"profile,omitempty"`
+	PluginSecrets map[string]map[string]string `json:"plugin_secrets,omitempty"`
 }
 type Reply struct {
+	ErrorCode string `json:"error_code,omitempty"`
 	component.Build
 	SSHState       *protocol.SSHProjection       `json:"ssh_state,omitempty"`
 	HostKey        string                        `json:"host_key,omitempty"`
@@ -99,6 +103,8 @@ func Handle(ctx context.Context, req Request) Reply {
 		return handleWorkload(ctx, req)
 	case "juicefs-ready":
 		return installedJuiceFS()
+	case "storage-plugin-ready":
+		return installedStoragePlugin(req.StoragePlugin)
 	case "exec":
 		if os.Geteuid() == 0 && os.Getenv("SUDO_UID") != "" {
 			return Reply{Error: "sudo helper only permits storage management"}
@@ -119,14 +125,18 @@ func Handle(ctx context.Context, req Request) Reply {
 			return Reply{Error: "Linux boot identity unavailable"}
 		}
 		if _, err = os.Stat("/dev/fuse"); err != nil {
-			return Reply{Error: "FUSE device unavailable"}
+			return Reply{ErrorCode: protocol.FuseUnavailable, Error: "FUSE device unavailable"}
 		}
 		return Reply{BootID: strings.TrimSpace(string(boot))}
 	case "mount", "mount-health", "unmount":
 		if req.Mount == nil {
-			return Reply{Error: "mount request missing"}
+			return Reply{ErrorCode: protocol.InvalidStorageProfile, Error: "mount request missing"}
 		}
-		return handleMount(ctx, req.Action, *req.Mount)
+		reply := handleMount(ctx, req.Action, *req.Mount)
+		if reply.Error != "" && !protocol.ValidStorageErrorCode(reply.ErrorCode) {
+			reply.ErrorCode = map[string]string{"mount": protocol.StorageMountFailed, "mount-health": protocol.StorageMountUnavailable, "unmount": protocol.StorageUnmountFailed}[req.Action]
+		}
+		return reply
 	case "serve-storage-network":
 		if os.Geteuid() != 0 {
 			return Reply{Error: "storage network requires guest root"}

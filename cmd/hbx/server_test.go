@@ -68,6 +68,34 @@ func TestLoginEnrollmentAndCatalogWithRealTLS(t *testing.T) {
 			}
 		}
 	}
+	loggedIn, e := client.Load(config)
+	if e != nil {
+		t.Fatal(e)
+	}
+	api, e := client.NewCLI(loggedIn, "test")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer api.Close()
+	for _, ref := range []string{"oss-access", "oss-secret"} {
+		if e = api.Do(ctx, "POST", "/v1/storage-secrets", protocol.StorageSecret{ID: ref, Name: ref}, nil, ""); e != nil {
+			t.Fatal(e)
+		}
+	}
+	profileFile := filepath.Join(t.TempDir(), "storage.json")
+	profile := protocol.StorageProfile{ID: "shared", Name: "shared", Driver: protocol.StorageDriverOSSFS, OSSFS: &protocol.OSSFSConfig{Endpoint: "https://objects.example", Bucket: "agent-data", AccessKeyIDSecretRef: "oss-access", SecretAccessKeySecretRef: "oss-secret"}}
+	profileJSON, _ := json.Marshal(profile)
+	if e = os.WriteFile(profileFile, profileJSON, 0600); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = call([]string{"storage", "create", "--file", profileFile}, ""); e != nil {
+		t.Fatal(e)
+	}
+	for _, args := range [][]string{{"storage", "get", "shared"}, {"storage", "list"}} {
+		if _, e = call(args, ""); e != nil {
+			t.Fatal(e)
+		}
+	}
 	out, e := call([]string{"node", "enrollment", "create", "--project", "poc", "--ttl", "1m"}, "")
 	if e != nil {
 		t.Fatal(e)
@@ -111,7 +139,7 @@ func TestLoginEnrollmentAndCatalogWithRealTLS(t *testing.T) {
 	if e = os.WriteFile(envFile, data, 0600); e != nil {
 		t.Fatal(e)
 	}
-	args := []string{"create", "--egress", "offline", "--no-wait", "research", "--node", "studio", "--runtime", "mac-vz", "--environment", envFile, "--idempotency-key", "same-create-key"}
+	args := []string{"create", "--egress", "offline", "--no-wait", "research", "--node", "studio", "--runtime", "mac-vz", "--environment", envFile, "--storage", "shared=team", "--idempotency-key", "same-create-key"}
 	first, e := call(args, "")
 	if e != nil {
 		t.Fatal(e)
@@ -148,6 +176,9 @@ func TestLoginEnrollmentAndCatalogWithRealTLS(t *testing.T) {
 	var catalog protocol.Catalog
 	if e = json.Unmarshal([]byte(out), &catalog); e != nil || len(catalog.Nodes) != 1 || len(catalog.Sandboxes) != 1 || len(catalog.Operations) != 2 || catalog.Storage == nil {
 		t.Fatalf("catalog CLI did not return the aggregate directory: %s, err=%v", out, e)
+	}
+	if _, e = call([]string{"storage", "delete", "shared"}, ""); e == nil {
+		t.Fatal("in-use storage profile deleted")
 	}
 	for _, args := range [][]string{{"catalog", "unexpected"}, {"catalog", "--wait"}} {
 		if _, e = call(args, ""); e == nil {

@@ -29,6 +29,7 @@ type Config struct {
 	Client                                                               client.Config
 	HelperPath, JuiceFSPath, RuntimeStateDir, SecretDir, EnvironmentFile string
 	StorageEndpointsFile, HostStorageFile, HostHelperPath, LimaBinary    string
+	StoragePluginDir, StorageRuntimeDir, FuseDevicePath                  string
 	DERPMapURL                                                           string
 	DERPRegion                                                           *tailcfg.DERPRegion
 	PollInterval, CommandTimeout                                         time.Duration
@@ -103,6 +104,18 @@ func normalize(c Config) (Config, map[string]protocol.Environment, map[string][]
 	c.RuntimeStateDir, err = filepath.Abs(c.RuntimeStateDir)
 	if err != nil {
 		return fail(err)
+	}
+	for _, configured := range []*string{&c.StoragePluginDir, &c.StorageRuntimeDir, &c.FuseDevicePath} {
+		if *configured == "" {
+			continue
+		}
+		if strings.ContainsRune(*configured, 0) {
+			return fail(errors.New("invalid storage plugin path"))
+		}
+		*configured, err = filepath.Abs(*configured)
+		if err != nil {
+			return fail(errors.New("invalid storage plugin path"))
+		}
 	}
 	if c.PollInterval == 0 {
 		c.PollInterval = 5 * time.Second

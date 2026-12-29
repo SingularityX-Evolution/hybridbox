@@ -290,12 +290,17 @@ type ConnectHeader struct {
 	Renew    *StreamRenewal   `json:"renew,omitempty"`
 }
 type StorageProfile struct {
-	ID        string `json:"id"`
-	Project   string `json:"project"`
-	Name      string `json:"name"`
-	MetaURL   string `json:"meta_url"`
-	SecretRef string `json:"secret_ref,omitempty"`
-	ReadOnly  bool   `json:"read_only"`
+	ID        string         `json:"id"`
+	Project   string         `json:"project"`
+	Name      string         `json:"name"`
+	MetaURL   string         `json:"meta_url"`
+	SecretRef string         `json:"secret_ref,omitempty"`
+	ReadOnly  bool           `json:"read_only"`
+	Driver    string         `json:"driver,omitempty"`
+	LayerFS   *LayerFSConfig `json:"layerfs,omitempty"`
+	JuiceFS   *JuiceFSConfig `json:"juicefs,omitempty"`
+	SSHFS     *SSHFSConfig   `json:"sshfs,omitempty"`
+	OSSFS     *OSSFSConfig   `json:"ossfs,omitempty"`
 }
 type Report struct {
 	Status       *NodeStatus       `json:"status,omitempty"`

@@ -3,6 +3,8 @@ package control
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
+	"strings"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/component"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
@@ -44,11 +46,48 @@ func (s *Server) visibleNodes(a actor, objects []storedObject) ([]protocol.Node,
 	return out, nil
 }
 
+// Project a copy so even historical URL fields cannot disclose credentials
+// or mutate a profile still needed by a node command.
+func publicStorageProfile(p protocol.StorageProfile) protocol.StorageProfile {
+	clean := func(raw string) string {
+		u, err := url.Parse(raw)
+		if err != nil || u.Opaque != "" || u.Scheme == "" {
+			return ""
+		}
+		u.User = nil
+		u.ForceQuery = false
+		u.RawQuery, u.Fragment, u.RawFragment = "", "", ""
+		return u.String()
+	}
+	p.MetaURL = clean(p.MetaURL)
+	if p.LayerFS != nil {
+		c := *p.LayerFS
+		c.Endpoint = clean(c.Endpoint)
+		p.LayerFS = &c
+	}
+	if p.JuiceFS != nil {
+		c := *p.JuiceFS
+		c.Endpoint = clean(c.Endpoint)
+		p.JuiceFS = &c
+	}
+	if p.OSSFS != nil {
+		c := *p.OSSFS
+		c.Endpoint = clean(c.Endpoint)
+		p.OSSFS = &c
+	}
+	if p.SSHFS != nil && strings.ContainsAny(p.SSHFS.Host, "@/?#") {
+		c := *p.SSHFS
+		c.Host = ""
+		p.SSHFS = &c
+	}
+	return p
+}
+
 func visibleStorage(a actor, profiles []protocol.StorageProfile) []protocol.StorageProfile {
 	out := profiles[:0]
 	for _, p := range profiles {
 		if a.projects[p.Project] {
-			out = append(out, p)
+			out = append(out, publicStorageProfile(p))
 		}
 	}
 	return out

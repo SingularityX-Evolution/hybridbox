@@ -372,13 +372,15 @@ func (s *Server) createSandbox(w http.ResponseWriter, r *http.Request, a actor) 
 	if (b.Runtime == "linux-firecracker" || b.Runtime == "linux-gpu") && (b.Environment.Kernel == "" || !validDigest(b.Environment.KernelSHA256)) {
 		return fail(400, "invalid_environment", "Firecracker kernel and SHA256 required")
 	}
+	mountTargets := map[string]bool{}
 	for _, m := range b.Mounts {
 		if profile, err := get[protocol.StorageProfile](s.store.db, "storage", m.Dataset); err != nil || !s.inProject(a, profile.Project) {
 			return fail(400, "invalid_mount", "unknown storage profile")
 		}
-		if !validMount(m.Target) {
-			return fail(400, "invalid_mount", "mount target must be a directory below /data")
+		if !validMount(m.Target) || mountTargets[m.Target] {
+			return fail(400, "invalid_mount", "mount target must be a unique directory named /data/<mount_name>")
 		}
+		mountTargets[m.Target] = true
 	}
 	op := protocol.Operation{ID: protocol.NewID("op"), IdempotencyKey: key, Actor: a.subject, Project: b.Project, OrgID: b.OrgID, NodeID: n.ID, SandboxID: b.ID, Action: "create", ExpectedRevision: 1, State: "pending", CreatedAt: s.now(), UpdatedAt: s.now()}
 	if e = s.saveOperation(a, scope, key, digest, b, op); e != nil {
@@ -400,15 +402,7 @@ func validDigest(s string) bool {
 	return true
 }
 func validMount(p string) bool {
-	if !strings.HasPrefix(p, "/data/") || strings.ContainsAny(p, "\x00\n\r") {
-		return false
-	}
-	for _, v := range strings.Split(p, "/") {
-		if v == "." || v == ".." {
-			return false
-		}
-	}
-	return p != "/data/"
+	return protocol.ValidateStorageMountTarget(p) == nil
 }
 func (s *Server) action(w http.ResponseWriter, r *http.Request, a actor, id string) error {
 	b, e := get[protocol.Sandbox](s.store.db, "sandbox", id)
@@ -468,7 +462,7 @@ func (s *Server) action(w http.ResponseWriter, r *http.Request, a actor, id stri
 		return e
 	}
 	for _, op := range ops {
-		if op.SandboxID == id && (op.State == "pending" || op.State == "running" || op.State == "unknown") {
+		if op.SandboxID == id && operationOutstanding(op.State) {
 			return fail(409, "operation_pending", "reconcile outstanding operation before another action")
 		}
 	}
@@ -596,4 +590,8 @@ func (s *Server) applyLifecycleAction(b *protocol.Sandbox, action string) {
 	b.Revision++
 	b.UpdatedAt = s.now()
 	b.Reason = ""
+}
+
+func operationOutstanding(state string) bool {
+	return state == "pending" || state == "running" || state == "unknown"
 }

@@ -68,7 +68,7 @@ func sshFixture(t *testing.T) (protocol.GuestEndpoint, ssh.Signer) {
 									continue
 								}
 								var command struct{ Command string }
-								if ssh.Unmarshal(req.Payload, &command) != nil || command.Command != HelperPath {
+								if ssh.Unmarshal(req.Payload, &command) != nil || (command.Command != HelperPath && command.Command != "sudo -n -- "+HelperPath) {
 									_ = req.Reply(false, nil)
 									continue
 								}

@@ -146,6 +146,13 @@ func (s *SSH) InstallJuiceFS(ctx context.Context, archive []byte) (Reply, error)
 	return s.invokeWithLimit(ctx, "sudo -n -- "+HelperPath+" install-juicefs", bytes.NewReader(archive), maxHelperReplyBytes)
 }
 
+func (s *SSH) InstallStoragePlugin(ctx context.Context, driver string, raw []byte) (Reply, error) {
+	if !ValidStoragePluginDriver(driver) || len(raw) < 64 || len(raw) > maxStoragePluginBinary {
+		return Reply{}, errors.New("invalid storage plugin binary")
+	}
+	return s.invokeWithLimit(ctx, "sudo -n -- "+HelperPath+" install-storage-plugin "+driver, bytes.NewReader(raw), maxHelperReplyBytes)
+}
+
 func (s *SSH) invoke(ctx context.Context, command string, input io.Reader) (Reply, error) {
 	return s.invokeWithLimit(ctx, command, input, maxHelperReplyBytes)
 }
@@ -185,14 +192,31 @@ func (s *SSH) invokeWithLimit(ctx context.Context, command string, input io.Read
 	if out.truncated {
 		return reply, errors.New("guest helper response too large")
 	}
-	if err = json.Unmarshal(out.Bytes(), &reply); err != nil {
-		return reply, errors.New("invalid guest helper response")
-	}
-	if reply.Error != "" {
-		return reply, errors.New(reply.Error)
-	}
-	return reply, nil
+	return decodeHelperReply(out.Bytes())
 }
+
+func decodeHelperReply(raw []byte) (Reply, error) {
+	var reply Reply
+	if err := json.Unmarshal(raw, &reply); err != nil {
+		return Reply{}, errors.New("invalid guest helper response")
+	}
+	if !protocol.ValidStorageErrorCode(reply.ErrorCode) {
+		reply.ErrorCode = ""
+	}
+	return reply, reply.Err()
+}
+
+// Err accepts legacy replies without a code. Unknown codes never reach status.
+func (r Reply) Err() error {
+	if r.Error == "" {
+		return nil
+	}
+	if protocol.ValidStorageErrorCode(r.ErrorCode) {
+		return &protocol.StorageDiagnostic{Code: r.ErrorCode, Message: r.Error}
+	}
+	return errors.New(r.Error)
+}
+
 func (s *SSH) Run(ctx context.Context, r protocol.ExecRequest) (protocol.ExecResult, error) {
 	unknown := protocol.ExecResult{State: "unknown", ExitCode: -1}
 	reply, err := s.Call(ctx, Request{Action: "exec", Exec: &r})

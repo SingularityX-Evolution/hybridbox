@@ -2,6 +2,7 @@ package control
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -101,7 +102,7 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 		if op.Deferred {
 			revision++
 		}
-		if s.inProject(a, op.Project) && op.NodeID == a.node.ID && (op.State == "pending" || op.State == "running" || op.State == "unknown") && ok && op.ExpectedRevision == revision {
+		if s.inProject(a, op.Project) && op.NodeID == a.node.ID && operationOutstanding(op.State) && ok && op.ExpectedRevision == revision {
 			pending = append(pending, op)
 		}
 	}
@@ -259,6 +260,11 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 			c.Operation = op
 			for _, m := range b.Mounts {
 				p, e := get[protocol.StorageProfile](tx, "storage", m.Dataset)
+				// Cleanup can recover from the node journal even when an old
+				// control database has already released the profile.
+				if errors.Is(e, sql.ErrNoRows) && (op.Action == "delete-compute" || op.Action == "stop" || op.Action == "force-stop") {
+					continue
+				}
 				if e != nil {
 					return e
 				}
@@ -772,7 +778,7 @@ func loadActiveStartupRevisions(q querier, nodeID string, sandboxIDs map[string]
 			continue
 		}
 		if op.NodeID == nodeID && !op.Deferred &&
-			(op.State == "pending" || op.State == "running" || op.State == "unknown") &&
+			operationOutstanding(op.State) &&
 			(op.Action == "create" || op.Action == "start") {
 			if op.ExpectedRevision > out[op.SandboxID] {
 				out[op.SandboxID] = op.ExpectedRevision

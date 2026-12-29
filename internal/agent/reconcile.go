@@ -97,7 +97,7 @@ func (a *agent) reconcile(parent context.Context) error {
 				state, err = a.ready(ctx, local, state, saved.Profiles)
 				if err != nil {
 					state.Ready = false
-					state.Reason = "GuestOrStorageUnavailable"
+					state.Reason = protocol.StorageErrorCode(err, "GuestOrStorageUnavailable")
 				}
 			} else {
 				state.Ready = false
@@ -197,8 +197,18 @@ func (a *agent) command(parent context.Context, c protocol.Command) error {
 		// Host shares follow their own approval and cleanup path above.
 		if len(local.Mounts) > 0 && !hostProfiles(c.StorageProfiles) {
 			if _, err := a.storageByName.resolve(local.Mounts, c.StorageProfiles); err != nil {
-				state := protocol.RuntimeState{ID: b.ID, State: "unknown", Reason: "StoragePluginUnavailable"}
+				state := protocol.RuntimeState{ID: b.ID, State: "unknown", Reason: protocol.StorageErrorCode(err, "StoragePluginUnavailable")}
 				return a.finish(c, protocol.OperationResult{OperationID: op.ID, State: "failed", Error: err.Error(), Runtime: state})
+			}
+		}
+	}
+	// Preserve the original mount recipes across cleanup retries. A legacy
+	// journal with no profile snapshot can still use the command metadata.
+	if op.Action == "stop" || op.Action == "force-stop" || op.Action == "delete-compute" {
+		if saved.Sandbox.ID == b.ID {
+			local.Mounts = saved.Sandbox.Mounts
+			if len(saved.Profiles) > 0 {
+				c.StorageProfiles = saved.Profiles
 			}
 		}
 	}
@@ -284,7 +294,7 @@ func (a *agent) command(parent context.Context, c protocol.Command) error {
 		if state.Reason == "AllocationPending" || (state.State != "stopped" && state.State != "absent" && state.State != "deleted") {
 			if state.State == "running" && len(local.Mounts) > 0 && !a.ownsHostStorage(ctx, local) {
 				if ep, e := rt.Endpoint(ctx, b.ID); e == nil {
-					err = (storage.Manager{SecretDir: a.cfg.SecretDir}).UnmountAll(ctx, a.guest(ep), local)
+					err = (storage.Manager{SecretDir: a.cfg.SecretDir}).UnmountProfiles(ctx, a.guest(ep), local, a.journal.Sandboxes[b.ID].Profiles)
 				} else {
 					err = e
 				}
@@ -326,8 +336,8 @@ func (a *agent) command(parent context.Context, c protocol.Command) error {
 		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || e != nil || state.State == "unknown" || state.State == "starting" || state.State == "provisioning" {
 			resultState = "unknown"
 		}
-		state.Reason = "LifecycleOrReadinessFailed"
-		return a.finish(c, protocol.OperationResult{OperationID: op.ID, State: resultState, Error: "LifecycleOrReadinessFailed", Runtime: state})
+		state.Reason = protocol.StorageErrorCode(err, "LifecycleOrReadinessFailed")
+		return a.finish(c, protocol.OperationResult{OperationID: op.ID, State: resultState, Error: state.Reason, Runtime: state})
 	}
 	success := ((op.Action == "create" || op.Action == "start") && state.State == "running" && state.Ready && state.BootID != "") || ((op.Action == "stop" || op.Action == "force-stop") && state.State == "stopped") || (op.Action == "delete-compute" && state.State == "deleted")
 	if !success {
@@ -482,6 +492,9 @@ func (a *agent) ready(ctx context.Context, b protocol.Sandbox, state protocol.Ru
 	ssh := a.guest(ep)
 	boot, err := guestReady(ctx, ssh, &state)
 	if err != nil {
+		if len(b.Mounts) > 0 && strings.Contains(err.Error(), "FUSE device unavailable") {
+			return state, storagePluginError(protocol.FuseUnavailable, "guest FUSE device is unavailable")
+		}
 		return state, err
 	}
 	if state.BootID != "" && state.BootID != boot {
@@ -534,36 +547,55 @@ func (a *agent) ready(ctx context.Context, b protocol.Sandbox, state protocol.Ru
 			if err != nil {
 				return state, err
 			}
-			for _, driver := range drivers {
-				if err := driver.EnsureReady(ctx, ep, b.Environment.Arch); err != nil {
-					return state, err
-				}
+			manager.Unavailable, err = installStorage(ctx, ep, b.Environment.Arch, drivers)
+			if err != nil {
+				return state, err
 			}
 			results, e := manager.MountAll(ctx, ssh, b, profiles)
+			saved := a.journal.Sandboxes[b.ID]
+			saved.MountResults = results
+			a.journal.Sandboxes[b.ID] = saved
 			if e != nil {
 				a.closeForwards(b.ID)
 				return state, e
 			}
-			for _, result := range results {
-				if !result.Mounted {
-					state.Reason = "OptionalDatasetUnavailable"
+			// An optional failure must not leave an unused forwarding set.
+			active := map[string]bool{}
+			for _, r := range results {
+				if r.Mounted {
+					active[r.Dataset] = true
+				}
+			}
+			for _, r := range results {
+				key := b.ID + "/" + r.Dataset
+				if f := a.forwards[key]; f != nil && !active[r.Dataset] {
+					a.beginBridgeRebuild(b.ID, boot)
+					f.Close()
+					delete(a.forwards, key)
+					delete(a.forwardBoot, key)
+					a.endBridgeRebuildStorage(b.ID, key, boot, nil, false)
 				}
 			}
 			a.prepared[b.ID] = boot
 		}
-		// Profile read-only is enforced even when the original mount request was writable.
-		effective := b
-		effective.Mounts = append([]protocol.Mount(nil), b.Mounts...)
-		for i, m := range effective.Mounts {
-			for _, p := range profiles {
-				if p.ID == m.Dataset && p.ReadOnly {
-					effective.Mounts[i].ReadOnly = true
+		for _, result := range a.journal.Sandboxes[b.ID].MountResults {
+			if !result.Mounted && !result.Required {
+				state.Reason = "OptionalDatasetUnavailable"
+				if manager.Unavailable == nil {
+					manager.Unavailable = map[string]error{}
 				}
+				manager.Unavailable[result.Target] = storagePluginError(result.Code, result.Error)
 			}
 		}
-		if _, err = manager.Health(ctx, ssh, effective); err != nil {
+		health, err := manager.HealthProfiles(ctx, ssh, b, profiles)
+		if err != nil {
 			a.closeForwards(b.ID)
 			return state, err
+		}
+		for _, result := range health {
+			if !result.Mounted {
+				state.Reason = "OptionalDatasetUnavailable"
+			}
 		}
 	}
 	if err = a.ensureEgress(ctx, b, ep, boot); err != nil {
@@ -637,7 +669,7 @@ func (a *agent) suspendStorage(parent context.Context, b protocol.Sandbox, state
 	if err != nil {
 		return err
 	}
-	return (storage.Manager{SecretDir: a.cfg.SecretDir}).UnmountAll(ctx, a.guest(ep), saved.Sandbox)
+	return (storage.Manager{SecretDir: a.cfg.SecretDir}).UnmountProfiles(ctx, a.guest(ep), saved.Sandbox, saved.Profiles)
 }
 
 // Unmount first so healthy endpoint forwards remain available for FUSE flush.
@@ -668,7 +700,7 @@ func (a *agent) cleanupStorage(parent context.Context, reasons ...string) error 
 		}
 		ep, err := rt.Endpoint(ctx, saved.Sandbox.ID)
 		if err == nil {
-			err = (storage.Manager{SecretDir: a.cfg.SecretDir}).UnmountAll(ctx, a.guest(ep), saved.Sandbox)
+			err = (storage.Manager{SecretDir: a.cfg.SecretDir}).UnmountProfiles(ctx, a.guest(ep), saved.Sandbox, saved.Profiles)
 		}
 		if err != nil {
 			failed = true

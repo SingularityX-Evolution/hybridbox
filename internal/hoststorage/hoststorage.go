@@ -14,7 +14,7 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
-const Scheme = "host-readonly://"
+const Scheme = protocol.HostStorageScheme
 
 type Policy struct {
 	Project   string `json:"project"`
@@ -33,12 +33,13 @@ type Mount struct {
 	Policy  Policy `json:"policy"`
 }
 
-func IsProfile(p protocol.StorageProfile) bool { return strings.HasPrefix(p.MetaURL, Scheme) }
+func IsProfile(p protocol.StorageProfile) bool { return p.IsHostStorage() }
 func ValidateProfile(p protocol.StorageProfile) error {
-	if !protocol.ValidID(p.ID) || p.MetaURL != Scheme+p.ID || !p.ReadOnly || p.SecretRef != "" {
-		return errors.New("host-readonly profile requires an exact opaque ID, read-only policy and no secret")
+	if !p.IsHostStorage() {
+		return errors.New("host-readonly profile required")
 	}
-	return nil
+	_, err := protocol.NormalizeStorageProfile(p)
+	return err
 }
 
 func Load(filename string) (map[string]Policy, error) {

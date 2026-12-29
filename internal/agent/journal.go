@@ -7,9 +7,11 @@ import (
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
+	"github.com/SingularityX-Evolution/hybridbox/internal/storage"
 )
 
 type savedSandbox struct {
+	MountResults []storage.MountResult     `json:"mount_results,omitempty"`
 	RestoredFrom string                    `json:"restored_from,omitempty"`
 	Sandbox      protocol.Sandbox          `json:"sandbox"`
 	Profiles     []protocol.StorageProfile `json:"profiles"`

@@ -210,6 +210,7 @@ func (a *app) parseAgent(args []string, supervised *[]string) (agent.Config, err
 
 	helper := fs.String("helper", "", "verified guest helper binary")
 	juice := fs.String("juicefs", "", "optional official JuiceFS 1.3.1 archive (pinned SHA256)")
+	pluginDir := fs.String("storage-plugin-dir", "", "administrator-staged FUSE plugin directory")
 	runtimeState := fs.String("runtime-state", "", "short runtime state path")
 	secrets := fs.String("secrets", "", "node secret directory")
 	envs := fs.String("environments", "", "allowed environment manifests JSON array")
@@ -268,6 +269,7 @@ func (a *app) parseAgent(args []string, supervised *[]string) (agent.Config, err
 	cfg.WarmPoolConfig, cfg.CoWMode = *warmConfig, protocol.CoWMode(*cowMode)
 	cfg.HelperPath = *helper
 	cfg.JuiceFSPath = *juice
+	cfg.StoragePluginDir = *pluginDir
 	if *runtimeState != "" {
 		cfg.RuntimeStateDir = *runtimeState
 	}
