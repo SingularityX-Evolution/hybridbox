@@ -139,6 +139,14 @@ func TestVolumeReservationCleanup(t *testing.T) {
 				if load(box.ID).VolumeWriterEpoch != 1 {
 					t.Fatal("transient absence lost the reservation")
 				}
+				for _, progress := range []string{"running", "unknown"} {
+					report.Results = []protocol.OperationResult{{OperationID: op.ID, State: progress, Runtime: protocol.RuntimeState{ID: box.ID, State: "failed"}}}
+					code, raw = f.request(a.http, "", "POST", "/v1/nodes/self/reports", "", report)
+					decode[protocol.ReportReceipt](t, code, raw, 200)
+					if load(box.ID).VolumeWriterEpoch != 1 {
+						t.Fatal("unsettled startup retired the reservation", progress)
+					}
+				}
 				state := "absent"
 				if mode == "cancelled-start" {
 					state = "stopped"

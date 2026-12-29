@@ -9,6 +9,6 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
-func startBridge(context.Context, protocol.Sandbox) (string, func(), error) {
+func (a *Adapter) startBridge(context.Context, protocol.Sandbox) (string, func(), error) {
 	return "", nil, errors.New("BDS requires Linux Firecracker")
 }

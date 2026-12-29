@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,11 +19,12 @@ import (
 // Only package tests substitute kernel pseudo-files and process signaling.
 // No host configuration or agent request can select these paths.
 type kernelAccess struct {
-	cgroups string
-	proc    string
-	signal  func(*os.File) error
-	rmdir   func(string) error
-	device  func(string) (string, error)
+	idleSlot func(int, uint64) (io.Closer, error)
+	cgroups  string
+	proc     string
+	signal   func(*os.File) error
+	rmdir    func(string) error
+	device   func(string) (string, error)
 }
 
 func (h *Helper) cgroupRoot() string {

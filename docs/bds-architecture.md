@@ -109,13 +109,33 @@ The driver locks a separate slot file and the device,
 checks its block identity against sysfs, and skips active or busy slots.
 A private Unix socketpair completes fixed newstyle negotiation before
 `NBD_SET_SOCK`. Only successful binding grants teardown rights. Configure
-4 KiB blocks, the negotiated flags and a request timeout (default 30 seconds,
+4 KiB blocks, the negotiated flags and a request timeout (local default 30 seconds,
 maximum five minutes). A pinned OS thread runs `NBD_DO_IT`. Check its thread
 ID against the published kernel pid. Cancellation, server loss or kernel
 exit initiates idempotent teardown. Disconnect, clear the socket, drain the
 server and ioctl, close the device, then check the pid under the separate
 lock. A stuck pid or unfinished worker is an error. Never force-clear a
 foreign device. Other operating systems reject attachment.
+
+Remote Firecracker volumes use a 60-second kernel request timeout. After
+binding the verified slot, the helper limits requests to the larger of
+16 KiB and one native page, subject to the existing limit, and disables
+host read-ahead. It checks the limits again after capacity publication.
+A receipt in the run directory preserves the original limits for the next
+socket owner if a worker dies before restoring them. Partition discovery on
+a stock NBD module can still generate real reads.
+A failed or missing worker prevents readiness. When deleting crashed remote
+compute, the host requires a dead VMM, an unlocked session outside publication
+and an idle verified device. A pre-attach receipt rules out device ownership.
+An interrupted attach without a device number requires all eligible slots
+to be idle. An abandoned seal also requires an inactive agent bridge and
+a marker older than the sealing budget plus five seconds.
+Deletion does not publish data or release a lease.
+Use explicit fence recovery for an unsealed volume.
+
+Both the BDS server and Linux NBD support `NBD_CMD_TRIM`. Firecracker v1.17.0
+does not advertise `VIRTIO_BLK_F_DISCARD` to the guest. The guest reports
+`discard_max_bytes = 0`, so guest `fstrim` is unsupported on that version.
 
 The [Linux 6.12 driver](https://github.com/torvalds/linux/blob/v6.12/drivers/block/nbd.c)
 maps flush and discard requests to FLUSH and TRIM, forwards `REQ_FUA` in
@@ -145,7 +165,7 @@ inherited lock against the state inode, confirms exclusive ownership and
 rechecks host policy and VMM identity. Every `bds.state.result` rename is
 followed by a directory sync. The child checks the host path and temporary
 jail node against the complete device number from the locked descriptor
-(NBD major 43 and exact minor). It submits an extra rate-limited `/drives/bds-data` with
+(NBD major 43 and exact minor). It submits an extra rate-limited `/drives/bds_data` with
 `cache_type: "Writeback"`, `is_root_device: false` and
 `is_read_only: false`, then unlinks the node. Local drives preserve the existing file-backed
 rootfs, workspace and overlay drive order.

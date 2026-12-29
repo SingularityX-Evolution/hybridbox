@@ -143,12 +143,9 @@ func (a *agent) command(parent context.Context, c protocol.Command) error {
 	if op.Action == "resize" {
 		return a.resizeStopped(parent, c)
 	}
-	if b.AccessRevoked && (op.Action == "create" || op.Action == "start" || op.Action == "snapshot-create") {
-		return a.finish(c, protocol.OperationResult{OperationID: op.ID, State: "failed", Error: "AccessRevoked", Runtime: protocol.RuntimeState{ID: b.ID, State: "unknown", Reason: "AccessRevoked"}})
-	}
 	if old, ok := a.journal.Operations[op.ID]; ok {
 		if old.Command.Operation.ExpectedRevision != op.ExpectedRevision || old.Command.Operation.Action != op.Action ||
-			old.Command.Sandbox.ID != b.ID || old.Command.Sandbox.VolumeID != b.VolumeID || old.Command.Sandbox.VolumeWriterEpoch != b.VolumeWriterEpoch ||
+			old.Command.Sandbox.ID != b.ID || old.Command.Sandbox.VolumeID != b.VolumeID ||
 			old.Command.Sandbox.Generation != b.Generation || old.Command.Sandbox.FromSnapshotID != b.FromSnapshotID || snapshotID(old.Command) != snapshotID(c) {
 			return errors.New("operation ID changed immutable command")
 		}
@@ -156,6 +153,14 @@ func (a *agent) command(parent context.Context, c protocol.Command) error {
 			a.queue(*old.Result)
 			return nil
 		}
+		// A progress report can retire the reservation before the terminal
+		// result reaches control. Only an unsettled intent needs authorization.
+		if !writerCompatible(op.Action, old.Command.Sandbox.VolumeWriterEpoch, b.VolumeWriterEpoch) {
+			return a.finish(c, protocol.OperationResult{OperationID: op.ID, State: "failed", Error: "AuthorizationChanged"})
+		}
+	}
+	if b.AccessRevoked && (op.Action == "create" || op.Action == "start" || op.Action == "snapshot-create") {
+		return a.finish(c, protocol.OperationResult{OperationID: op.ID, State: "failed", Error: "AccessRevoked", Runtime: protocol.RuntimeState{ID: b.ID, State: "unknown", Reason: "AccessRevoked"}})
 	}
 	if reason := snapshotRejection(c); reason != "" {
 		return a.finish(c, protocol.OperationResult{OperationID: op.ID, State: "failed", Error: reason})
@@ -293,12 +298,19 @@ func (a *agent) command(parent context.Context, c protocol.Command) error {
 		}
 		if err == nil {
 			state, err = a.ready(ctx, local, state, c.StorageProfiles)
+			if err == nil && local.VolumeID != "" {
+				// The worker may have exited during the final guest checks.
+				_, err = rt.Endpoint(ctx, local.ID)
+			}
 		}
 	case "stop", "force-stop", "delete-compute":
 		if a.links != nil {
 			a.links.Sync(ctx, nil)
 		}
-		if state.Reason == "AllocationPending" || local.VolumeID != "" && state.State == "stopped" || (state.State != "stopped" && state.State != "absent" && state.State != "deleted") {
+		// Deletion verifies an already stopped remote drive under the host
+		// lock. Requiring another successful seal would strand a crashed VM.
+		confirmStop := local.VolumeID != "" && state.State == "stopped" && op.Action != "delete-compute"
+		if state.Reason == "AllocationPending" || confirmStop || (state.State != "stopped" && state.State != "absent" && state.State != "deleted") {
 			if state.State == "running" && len(local.Mounts) > 0 && !a.ownsHostStorage(ctx, local) {
 				if ep, e := rt.Endpoint(ctx, b.ID); e == nil {
 					err = (storage.Manager{SecretDir: a.cfg.SecretDir}).UnmountProfiles(ctx, a.guest(ep), local, a.journal.Sandboxes[b.ID].Profiles)

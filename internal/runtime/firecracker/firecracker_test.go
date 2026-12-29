@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -336,6 +337,18 @@ func TestRestartResetsJailerArtifactsButRetainsDisks(t *testing.T) {
 		t.Fatal("uncertain PID ownership permitted cleanup")
 	}
 }
+
+func checkDriveIDs(next http.Handler) http.Handler {
+	valid := regexp.MustCompile(`^[a-zA-Z0-9_]+$`)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if id, ok := strings.CutPrefix(r.URL.Path, "/drives/"); ok && !valid.MatchString(id) {
+			http.Error(w, "invalid Firecracker drive ID", http.StatusBadRequest)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func TestUnixAPIStatusAndBody(t *testing.T) {
 	dir, e := os.MkdirTemp("/tmp", "sbx-api-")
 	if e != nil {
@@ -347,7 +360,7 @@ func TestUnixAPIStatusAndBody(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/bad" {
 			http.Error(w, "denied", 400)
 			return
@@ -359,13 +372,28 @@ func TestUnixAPIStatusAndBody(t *testing.T) {
 		if e := json.NewDecoder(r.Body).Decode(&v); e != nil {
 			t.Error(e)
 		}
-		if v["action_type"] != "InstanceStart" {
+		if id, drive := strings.CutPrefix(r.URL.Path, "/drives/"); drive {
+			if v["drive_id"] != id {
+				t.Error("drive ID does not match API path", v)
+			}
+		} else if v["action_type"] != "InstanceStart" {
 			t.Error(v)
 		}
 		w.WriteHeader(204)
-	})}
+	})
+	server := &http.Server{Handler: checkDriveIDs(handler)}
 	go server.Serve(l)
 	defer server.Close()
+	drive := (&Helper{}).dataCall()
+	if err := API(t.Context(), socket, "PUT", drive.path, drive.body, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"bds-data", "bad.id", ""} {
+		err := API(t.Context(), socket, "PUT", "/drives/"+id, map[string]string{"drive_id": id}, nil)
+		if err == nil || !strings.Contains(err.Error(), "HTTP 400") {
+			t.Fatalf("invalid drive ID %q: %v", id, err)
+		}
+	}
 	if e = API(context.Background(), socket, "PUT", "/actions", map[string]string{"action_type": "InstanceStart"}, nil); e != nil {
 		t.Fatal(e)
 	}

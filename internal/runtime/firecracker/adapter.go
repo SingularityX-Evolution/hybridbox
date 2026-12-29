@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"sync"
 	"sync/atomic"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/component"
@@ -24,11 +25,12 @@ type Config struct {
 	Runner                 runtimeutil.Runner
 }
 type Adapter struct {
-	probe atomic.Pointer[component.Status]
-	cow   atomic.Value
-	pool  warmpool.Manager
-	cfg   Config
-	run   runtimeutil.Runner
+	drives sync.Map // sandbox IDs with an active bridge or deletion
+	probe  atomic.Pointer[component.Status]
+	cow    atomic.Value
+	pool   warmpool.Manager
+	cfg    Config
+	run    runtimeutil.Runner
 }
 type Request struct {
 	Bridge         string               `json:"bds_bridge,omitempty"`
@@ -183,7 +185,7 @@ func (a *Adapter) start(ctx context.Context, action string, s protocol.Sandbox, 
 		if blank {
 			return protocol.RuntimeState{}, errors.New("BDS requires cold launch")
 		}
-		id, closeBridge, err := startBridge(ctx, s)
+		id, closeBridge, err := a.startBridge(ctx, s)
 		if err != nil {
 			return protocol.RuntimeState{}, err
 		}
@@ -231,7 +233,22 @@ func (a *Adapter) Stop(ctx context.Context, id string, force bool) (protocol.Run
 	r, e := a.call(ctx, Request{Action: "stop", ID: id, Force: force})
 	return r.State, e
 }
+
+// The worker lock alone cannot exclude a seal still running in this agent
+// after the privileged helper died. Reserve the ID until the RPC returns.
+func (a *Adapter) reserveDrive(id string) (func(), error) {
+	if _, busy := a.drives.LoadOrStore(id, struct{}{}); busy {
+		return nil, errors.New("BDS session still active")
+	}
+	return func() { a.drives.Delete(id) }, nil
+}
+
 func (a *Adapter) DeleteCompute(ctx context.Context, id string) error {
+	release, err := a.reserveDrive(id)
+	if err != nil {
+		return err
+	}
+	defer release()
 	_, e := a.call(ctx, Request{Action: "delete", ID: id})
 	return e
 }

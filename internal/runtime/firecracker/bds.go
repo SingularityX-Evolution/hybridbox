@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -30,6 +31,9 @@ type BDSDrive struct {
 	SealOnStop         bool   `json:"seal_on_stop"`
 	SealTimeoutSeconds int    `json:"seal_timeout_seconds,omitempty"`
 }
+
+const remoteRequestTimeout = 60 * time.Second
+const driveUnavailable = "BDS worker is unavailable"
 
 const localStopBudget = 15 * time.Second
 
@@ -64,10 +68,15 @@ func (h *Helper) drivePolicy(r fcRecord) (BDSDrive, bool, error) {
 	return d, true, nil
 }
 
+// Firecracker resource IDs allow ASCII letters, digits and underscores.
+// The private block device path is independent of the API identifier.
+const dataDriveID = "bds_data"
+const dataDrivePath = "/drives/" + dataDriveID
+
 func (h *Helper) dataCall() bootCall {
 	disk, _ := h.Config.rates()
-	return bootCall{"/drives/bds-data", map[string]any{
-		"drive_id": "bds-data", "path_on_host": "/bds-data", "is_root_device": false,
+	return bootCall{dataDrivePath, map[string]any{
+		"drive_id": dataDriveID, "path_on_host": "/bds-data", "is_root_device": false,
 		"is_read_only": false, "cache_type": "Writeback", "rate_limiter": disk.limiter(),
 	}}
 }
@@ -218,6 +227,9 @@ func (h *Helper) waitDrive(ctx context.Context, r fcRecord, ready bool) error {
 			defer cancel()
 			sealing = true
 		}
+		if ready && (string(raw) == "failed" || string(raw) == "sealing" || string(raw) == "stopped") {
+			return errors.New(driveUnavailable)
+		}
 		if ready && held && bytes.HasPrefix(raw, []byte("ready ")) {
 			if _, enabled := h.Config.BDSVolumes[r.Sandbox.ID]; enabled || r.Sandbox.VolumeID != "" {
 				measured, err := os.ReadFile(h.dataState(r) + ".sha256")
@@ -281,6 +293,11 @@ func (h *Helper) startDrive(ctx context.Context, r fcRecord) error {
 	}
 	if err = writeDriveMarker(path+".result", "starting"); err != nil {
 		return err
+	}
+	if r.Sandbox.VolumeID != "" {
+		if err = writeDriveMarker(path+".slot", "none"); err != nil {
+			return err
+		}
 	}
 	input, err := json.Marshal(driveInput{Bridge: h.bridge, Config: h.Config, ID: r.Sandbox.ID, PID: pid})
 	if err != nil {
@@ -374,4 +391,107 @@ func (h *Helper) workspaceTable(ctx context.Context, r fcRecord, rootfs string) 
 	}
 	path := filepath.Join(h.dir(r.Sandbox.ID), "workspace.fstab")
 	return path, runtimeutil.AtomicWrite(path, table, 0644)
+}
+
+// A remote compute tombstone is independent of publication. Never turn an
+// orphaned session into a clean stop or erase its WAL. The caller holds the
+// sandbox lock and must have verified VMM exit before entering this path.
+func (h *Helper) deleteWithDrive(ctx context.Context, r fcRecord, remove func() error) error {
+	if r.Sandbox.VolumeID == "" {
+		if err := h.waitDrive(ctx, r, false); err != nil {
+			return err
+		}
+		return remove()
+	}
+	path := h.dataState(r)
+	lock, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		// A launch that never reached startDrive has no worker state.
+		for _, suffix := range []string{".result", ".slot"} {
+			if _, e := os.Lstat(path + suffix); !errors.Is(e, os.ErrNotExist) {
+				return errors.New("missing BDS worker lock")
+			}
+		}
+		return remove()
+	}
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(path + ".result")
+	if err != nil {
+		return err
+	}
+	state := string(raw)
+	if state == "stopped" {
+		return remove()
+	}
+	policy, _, err := h.drivePolicy(r)
+	if err != nil {
+		return err
+	}
+	switch state {
+	case "starting", "failed":
+	case "sealing":
+		info, err := os.Lstat(path + ".result")
+		if err != nil || !info.Mode().IsRegular() || time.Since(info.ModTime()) <= policy.sealBudget()+5*time.Second {
+			return errors.New("BDS publication may still be active")
+		}
+	default:
+		pid, err := strconv.Atoi(strings.TrimPrefix(state, "ready "))
+		if err != nil || pid <= 0 || state != "ready "+strconv.Itoa(pid) {
+			return errors.New("BDS worker state does not permit deletion")
+		}
+	}
+	slots := policy.Slots
+	var rdev uint64
+	data, err := os.ReadFile(path + ".slot")
+	switch {
+	case errors.Is(err, os.ErrNotExist), err == nil && string(data) == "attaching":
+		// A legacy or interrupted attach may own any eligible slot.
+	case err != nil:
+		return err
+	case string(data) == "none":
+		if state != "starting" && state != "failed" {
+			return bds.ErrRange
+		}
+		return remove()
+	default:
+		var n int
+		if _, err = fmt.Sscanf(string(data), "%d %d", &n, &rdev); err != nil || rdev == 0 || !slices.Contains(slots, n) || string(data) != fmt.Sprintf("%d %d", n, rdev) {
+			return bds.ErrRange
+		}
+		slots = []int{n}
+	}
+	guard := h.kernel.idleSlot
+	if guard == nil {
+		guard = bds.LockIdleKernelSlot
+	}
+	for _, slot := range slots {
+		release, err := guard(slot, rdev)
+		if err != nil {
+			return err
+		}
+		defer release.Close()
+	}
+	return remove()
+}
+
+func recordDriveSlot(marker string, dev dataDevice) error {
+	n, err := strconv.Atoi(strings.TrimPrefix(dev.Path(), "/dev/nbd"))
+	if err != nil || n < 0 || n > 65535 || dev.Path() != fmt.Sprintf("/dev/nbd%d", n) || dev.Rdev() == 0 {
+		return bds.ErrRange
+	}
+	return writeDriveMarker(strings.TrimSuffix(marker, ".result")+".slot", fmt.Sprintf("%d %d", n, dev.Rdev()))
+}
+
+func (h *Helper) driveReady(ctx context.Context, r fcRecord) error {
+	_, enabled, err := h.drivePolicy(r)
+	if err != nil || !enabled {
+		return err
+	}
+	return h.waitDrive(ctx, r, true)
 }
