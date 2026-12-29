@@ -38,8 +38,8 @@ func (o *PathObserver) home(id int) protocol.TransportPathStatus {
 		}
 		o.lastHome = id
 	}
-	o.status.HomeDERP = id
-	return o.status
+	o.status.HomeDERP = max(0, id)
+	return o.sanitizeLocked(o.status)
 }
 
 func (o *PathObserver) observeLocked(st protocol.TransportPathStatus) protocol.TransportPathStatus {

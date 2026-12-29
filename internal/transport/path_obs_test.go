@@ -430,3 +430,16 @@ func TestPathAndHomeChangesAreIndependent(t *testing.T) {
 		t.Fatal(s)
 	}
 }
+
+func TestHomeSanitizesInvalidRegion(t *testing.T) {
+	var o PathObserver
+	s := o.home(-1)
+	if s.HomeDERP != 0 || s.Kind != protocol.TransportPathUnknown || s.ObservedAt.IsZero() || s.Validate() != nil {
+		t.Fatalf("invalid zero-value observation: %+v", s)
+	}
+	o.home(1)
+	o.home(-2)
+	if s := o.home(2); s.HomeDERP != 2 || s.HomeDERPChanges != 1 {
+		t.Fatalf("invalid region counted as drift: %+v", s)
+	}
+}

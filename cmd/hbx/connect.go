@@ -193,10 +193,20 @@ func requestExecGrant(ctx context.Context, request func(context.Context) (protoc
 	for delay := 100 * time.Millisecond; ; delay = min(2*delay, 500*time.Millisecond) {
 		select {
 		case <-wait.Done():
-			return protocol.Connection{}, client.ErrListenerPending
 		case <-time.After(delay):
 		}
+		if err := ctx.Err(); err != nil {
+			return protocol.Connection{}, err
+		}
+		if wait.Err() != nil {
+			return protocol.Connection{}, client.ErrListenerPending
+		}
 		conn, err = request(wait)
+		// Only expiry of our own grant wait preserves the listener-pending
+		// proof. Keep independent RPC failures and server denials intact.
+		if errors.Is(err, context.DeadlineExceeded) && wait.Err() != nil && ctx.Err() == nil {
+			return protocol.Connection{}, client.ErrListenerPending
+		}
 		if !errors.Is(err, client.ErrListenerPending) {
 			return conn, err
 		}

@@ -450,7 +450,10 @@ func (s *Server) handle(parent context.Context, c net.Conn) {
 func (s *Server) handleWithPeer(parent context.Context, c net.Conn, peer string) {
 	parent = diag.Flow(parent)
 	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(15 * time.Second))
+	const headerTimeout = 15 * time.Second
+	if err := c.SetDeadline(time.Now().Add(headerTimeout)); err != nil {
+		return
+	}
 	var h protocol.ConnectHeader
 	if err := readFrame(c, &h); err != nil {
 		diag.Record(parent, "wire_read", time.Time{}, err, 0)
@@ -473,6 +476,15 @@ func (s *Server) handleWithPeer(parent context.Context, c net.Conn, peer string)
 	var sb protocol.Sandbox
 	var svc protocol.Service
 	if g.Action == "exec" && h.Exec != nil && validOperationPayload(g.Action, h) {
+		// The header may have consumed nearly all of its deadline. Keep the
+		// disconnect reader alive through admission and execution, but give
+		// rejection writes a fresh, short budget capped by the signed expiry.
+		if err := c.SetReadDeadline(g.ExpiresAt); err != nil {
+			return
+		}
+		if err := c.SetWriteDeadline(minTime(g.ExpiresAt, start.Add(headerTimeout))); err != nil {
+			return
+		}
 		// EOF while awaiting readiness must cancel the pending request too.
 		var stop context.CancelFunc
 		parent, stop = context.WithDeadline(parent, g.ExpiresAt)

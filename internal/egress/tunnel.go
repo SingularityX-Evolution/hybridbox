@@ -101,7 +101,9 @@ func bridgeWithFirstHeader(parent context.Context, wire, local net.Conn, initial
 			}
 			data := make([]byte, n)
 			if _, err := io.ReadFull(wire, data); err != nil {
-				diag.Record(ctx, "wire_read", start, err, 0)
+				if ctx.Err() == nil {
+					diag.Record(ctx, "wire_read", start, err, 0)
+				}
 				return
 			}
 			select {

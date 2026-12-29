@@ -590,7 +590,11 @@ func (o *PathObserver) sanitizeLocked(st protocol.TransportPathStatus) protocol.
 		st.FallbackReason = SanitizeFallbackReason(st.FallbackReason)
 	}
 	if st.ObservedAt.IsZero() {
-		st.ObservedAt = o.now().UTC()
+		now := o.now
+		if now == nil {
+			now = time.Now
+		}
+		st.ObservedAt = now().UTC()
 	}
 	return st
 }
