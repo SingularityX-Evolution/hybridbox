@@ -623,3 +623,29 @@ func TestSharedRelayEventsScopedToRegion(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestMapTransientRetry(t *testing.T) {
+	for _, status := range []int{403, 503, 504} {
+		var calls atomic.Int32
+		maps := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				w.WriteHeader(status)
+				return
+			}
+			json.NewEncoder(w).Encode(tailcfg.DERPMap{Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{1: proxyRegion()}})
+		}))
+		ci := &tailcat.ConnInfo{RegionID: 1}
+		p, err := prepareRelay(t.Context(), ci, maps.URL, false)
+		maps.Close()
+		if p != nil {
+			p.close()
+		}
+		if status == 403 {
+			if err == nil || calls.Load() != 1 {
+				t.Fatal("retried denial")
+			}
+		} else if err != nil || calls.Load() != 2 {
+			t.Fatal("relay map retry failed", err)
+		}
+	}
+}

@@ -140,7 +140,8 @@ func (s *Server) authorizeComponent(tx *storeTx, a actor, v component.Status) er
 	}
 	if v.Role == "daemon" {
 		h := creatorPolicy{s}
-		if !h.live(n) {
+		session, err := get[daemonLease](tx, "egress-session", n.ID)
+		if err != nil || !h.live(n, session) {
 			return denied
 		}
 		if a.node == nil {
@@ -150,8 +151,7 @@ func (s *Server) authorizeComponent(tx *storeTx, a actor, v component.Status) er
 		} else if !h.managed(n) {
 			return denied
 		}
-		session, err := get[daemonLease](tx, "egress-session", n.ID)
-		if err != nil || session.InstanceID != v.InstanceID || session.Epoch != v.LeaseEpoch || v.LeaseEpoch < 1 || session.OS != "" && session.OS != v.OS || session.Arch != "" && session.Arch != v.Arch {
+		if session.InstanceID != v.InstanceID || session.Epoch != v.LeaseEpoch || v.LeaseEpoch < 1 || session.OS != "" && session.OS != v.OS || session.Arch != "" && session.Arch != v.Arch {
 			return denied
 		}
 	} else if a.node == nil || n.Role == protocol.NodeRoleEgressOnly || v.NodeLeaseEpoch != 0 {

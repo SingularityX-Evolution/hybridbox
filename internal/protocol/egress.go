@@ -64,3 +64,19 @@ func (s EgressTunnelStatus) MarshalJSON() ([]byte, error) {
 	type wire EgressTunnelStatus
 	return json.Marshal(wire(s))
 }
+
+// CreatorSessionPath upgrades authenticated personal creators to a dedicated
+// TLS connection. A legacy directory omits the capability.
+const (
+	CreatorSessionPath     = "/v1/egress/session"
+	CreatorRegisterTimeout = 10 * time.Second
+	CreatorKeepalive       = 2 * time.Second
+	CreatorSessionTimeout  = 12 * time.Second
+)
+
+// CreatorReceipt is followed by empty binary keepalive/ack pairs.
+type CreatorReceipt struct {
+	Epoch  int64           `json:"epoch"`
+	Status json.RawMessage `json:"status,omitempty"`
+	Error  int             `json:"error,omitempty"`
+}

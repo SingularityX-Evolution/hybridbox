@@ -148,6 +148,7 @@ func New(c Config) (*Client, error) {
 	}
 	c.URL = strings.TrimRight(c.URL, "/")
 	tr := hosthttp.ControlTransport(tc)
+	tr.HTTP2 = &http.HTTP2Config{SendPingTimeout: 10 * time.Second, PingTimeout: 5 * time.Second}
 	var rt http.RoundTripper = tr
 	if tc.GetClientCertificate != nil {
 		device := new(deviceTransport)

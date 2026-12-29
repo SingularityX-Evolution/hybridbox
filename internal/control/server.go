@@ -67,6 +67,9 @@ type Config struct {
 	RemoteFactories                      map[string]RemoteProviderFactory
 }
 type Server struct {
+	creatorLife        context.Context
+	stopCreators       context.CancelFunc
+	creators           map[string]*creatorSession // protected by mu
 	objectSlots        chan struct{}
 	updates            *component.Policy
 	admission          admissionState
@@ -341,6 +344,7 @@ func newServer(parent context.Context, cfg Config, recovery bool) (*Server, erro
 		_ = st.close()
 		return nil, fmt.Errorf("initialize membership policy: %w", err)
 	}
+	s.creatorLife, s.stopCreators = context.WithCancel(parent)
 	remoteRetained = true
 	if err := s.startM2(parent); err != nil {
 		return nil, errors.Join(fmt.Errorf("initialize control services: %w", err), s.Close())
@@ -351,6 +355,10 @@ func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
 		s.revocations.Close()
 		s.identityPolicy.closed.Store(true)
+		// Close must never wait on the business mutex.
+		if s.stopCreators != nil {
+			s.stopCreators()
+		}
 		s.identityPolicy.invalidate()
 		if s.cancelM2 != nil {
 			s.cancelM2()
@@ -545,6 +553,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if a.node != nil && r.URL.Path == "/v1/nodes/self/events" && r.Method == http.MethodGet {
 		s.serveNodeEvents(w, r, a)
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.Path == protocol.CreatorSessionPath {
+		s.serveCreator(w, r, a, requestedProject)
 		return
 	}
 	queued := time.Now()

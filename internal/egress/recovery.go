@@ -71,17 +71,20 @@ func (gen *serviceGeneration) deadline() time.Time {
 	return gen.until
 }
 func (gen *serviceGeneration) accept(start time.Time, epoch int64, first bool) bool {
+	return gen.acceptWithin(start, epoch, first, checkTimeout, NodeTimeout)
+}
+func (gen *serviceGeneration) acceptWithin(start time.Time, epoch int64, first bool, budget, lifetime time.Duration) bool {
 	g := gen.gate
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.generation != gen || gen.ctx.Err() != nil || !time.Now().Before(start.Add(checkTimeout)) || !first && !time.Now().Before(gen.until) {
+	if g.generation != gen || gen.ctx.Err() != nil || !time.Now().Before(start.Add(budget)) || !first && !time.Now().Before(gen.until) {
 		return false
 	}
 	if gen.expiry != nil && !gen.expiry.Stop() {
 		return false
 	}
 	gen.epoch = epoch
-	gen.until = start.Add(NodeTimeout)
+	gen.until = start.Add(lifetime)
 	// Do not rely on the ticker, a callback, or a network operation returning.
 	gen.expiry = time.AfterFunc(time.Until(gen.until), func() {
 		diag.Mark(gen.ctx, "lease_timeout")

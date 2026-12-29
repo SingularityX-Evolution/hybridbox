@@ -24,6 +24,7 @@ func init() { newEgressPolicyHook = func(s *Server) egressPolicyHook { return cr
 var daemonName = regexp.MustCompile(`^[\p{L}\p{N} ._()-]{1,80}$`)
 
 type daemonLease struct {
+	Streaming  bool     `json:"streaming,omitempty"`
 	OS         string   `json:"os,omitempty"`
 	Arch       string   `json:"arch,omitempty"`
 	Features   []string `json:"features,omitempty"`
@@ -34,7 +35,11 @@ type daemonLease struct {
 
 func egressDenied() error { return fail(403, "egress_denied", "creator egress unavailable") }
 
-func (h creatorPolicy) live(n protocol.Node) bool {
+func (h creatorPolicy) live(n protocol.Node, l daemonLease) bool {
+	if l.Streaming {
+		c := h.s.creators[n.ID]
+		return c != nil && !c.closed.Load() && c.epoch == l.Epoch && c.instance == l.InstanceID && time.Since(c.seen) < protocol.CreatorSessionTimeout && !n.Revoked && n.Address != "" && n.PeerKey != "" && n.Role == protocol.NodeRoleEgressOnly && n.ComputeQuota != nil && *n.ComputeQuota == 0
+	}
 	age := h.s.now().Sub(n.LastSeen)
 	return n.Role == protocol.NodeRoleEgressOnly && n.ComputeQuota != nil && *n.ComputeQuota == 0 && h.s.online(n) && age >= 0 && age < egress.NodeTimeout
 }
@@ -109,14 +114,14 @@ func (h creatorPolicy) AllowEgressGrant(q querier, g protocol.Grant) error {
 		return egressDenied()
 	}
 	target, err := get[protocol.Node](q, "node", g.TargetNodeID)
-	if err != nil || !h.live(target) {
+	if err != nil {
 		return egressDenied()
 	}
 	if h.ValidateEgressPolicy(q, actor{project: g.Project}, b) != nil {
 		return egressDenied()
 	}
 	lease, err := get[daemonLease](q, "egress-session", g.TargetNodeID)
-	if err != nil || lease.Epoch < 1 || lease.Epoch != g.TargetLeaseEpoch {
+	if err != nil || !h.live(target, lease) || lease.Epoch < 1 || lease.Epoch != g.TargetLeaseEpoch {
 		return egressDenied()
 	}
 	if target.OwnerKind == "project" {
@@ -170,7 +175,7 @@ func (h creatorPolicy) status(n protocol.Node, l daemonLease) egress.NodeStatus 
 	state := "disconnected"
 	if n.Revoked {
 		state = "revoked"
-	} else if h.live(n) {
+	} else if h.live(n, l) {
 		state = "connected"
 	}
 	mode := protocol.EgressModeCreator
@@ -195,7 +200,7 @@ func (h creatorPolicy) nodes(w http.ResponseWriter, a actor) error {
 	if err != nil {
 		return databaseUnavailable()
 	}
-	out := egress.Directory{GrantPublicKey: h.s.publicKey(), Nodes: []egress.NodeStatus{}}
+	out := egress.Directory{CreatorSession: true, GrantPublicKey: h.s.publicKey(), Nodes: []egress.NodeStatus{}}
 	for _, n := range nodes {
 		if n.Role != protocol.NodeRoleEgressOnly || !h.s.inProject(a, n.Project) || (n.Owner != a.subject && !h.managed(n)) {
 			continue
@@ -219,6 +224,11 @@ func (h creatorPolicy) register(w http.ResponseWriter, r *http.Request, a actor)
 	if err := read(r, &req); err != nil {
 		return err
 	}
+	return h.registerNode(w, r, a, req, nil)
+}
+
+func (h creatorPolicy) registerNode(w http.ResponseWriter, r *http.Request, a actor, req egress.Registration, stream *creatorSession) error {
+	managed := a.node != nil
 	status := protocol.EgressTunnelStatus{ProxyKind: req.ProxyKind}
 	if (req.Name != "" && !daemonName.MatchString(req.Name)) || (req.OS != "" && (!protocol.ValidID(req.OS) || len(req.OS) > 24)) || (req.Arch != "" && (!protocol.ValidID(req.Arch) || len(req.Arch) > 24)) || len(req.Features) > 1 || len(req.Features) == 1 && req.Features[0] != "proxy_public_web" || !protocol.ValidID(req.NodeID) || !protocol.ValidID(req.InstanceID) ||
 		req.Role != protocol.NodeRoleEgressOnly || req.ComputeQuota != 0 ||
@@ -304,15 +314,16 @@ func (h creatorPolicy) register(w http.ResponseWriter, r *http.Request, a actor)
 			if err != nil {
 				return err
 			}
-			if h.live(n) && l.InstanceID != req.InstanceID {
+			if h.live(n, l) && (l.InstanceID != req.InstanceID || l.Streaming != (stream != nil)) {
 				return fail(409, "egress_busy", "creator already connected")
 			}
 		}
 		if req.Name != "" {
 			n.Name = req.Name
 		}
-		if l.OS != req.OS || l.Arch != req.Arch || !slices.Equal(l.Features, req.Features) || !h.live(n) || l.InstanceID != req.InstanceID || req.Address != n.Address || req.ProxyKind != l.ProxyKind {
+		if stream != nil || l.Streaming || l.OS != req.OS || l.Arch != req.Arch || !slices.Equal(l.Features, req.Features) || !h.live(n, l) || l.InstanceID != req.InstanceID || req.Address != n.Address || req.ProxyKind != l.ProxyKind {
 			l.OS, l.Arch, l.Features = req.OS, req.Arch, req.Features
+			l.Streaming = stream != nil
 			l.Epoch++
 			l.InstanceID, l.ProxyKind = req.InstanceID, req.ProxyKind
 			if err = put(tx, "egress-session", n.ID, l); err != nil {
@@ -332,6 +343,18 @@ func (h creatorPolicy) register(w http.ResponseWriter, r *http.Request, a actor)
 		return err
 	}
 	diag.Record(r.Context(), "commit", started, nil, 0)
+	h.s.cancelCreator(req.NodeID)
+	if stream != nil {
+		stream.epoch = epoch
+		stream.seen = time.Now()
+		stream.status = out
+		stream.status.Status.State = "connected"
+		if h.s.creators == nil {
+			h.s.creators = make(map[string]*creatorSession)
+		}
+		h.s.creators[req.NodeID] = stream
+		return nil
+	}
 	if h.s.componentEnabled() {
 		w.Header().Set("X-HBX-Egress-Epoch", strconv.FormatInt(epoch, 10))
 	}
@@ -357,6 +380,8 @@ func (h creatorPolicy) issue(w http.ResponseWriter, r *http.Request, a actor) er
 		return err
 	}
 	var conn protocol.Connection
+	var issued protocol.Grant
+	var stream *creatorSession
 	err = h.s.tx(func(tx *storeTx) error {
 		b, err := get[protocol.Sandbox](tx, "sandbox", req.SandboxID)
 		if err != nil || b.Project != a.project || b.NodeID != a.node.ID || b.Generation != req.Generation || b.NetworkPolicy == nil || b.NetworkPolicy.EgressNodeID != req.NodeID {
@@ -367,7 +392,7 @@ func (h creatorPolicy) issue(w http.ResponseWriter, r *http.Request, a actor) er
 			return egressDenied()
 		}
 		target, err := get[daemonLease](tx, "egress-session", n.ID)
-		if err != nil {
+		if err != nil || !h.live(n, target) {
 			return egressDenied()
 		}
 		rev, err := policyRevision(tx)
@@ -393,10 +418,19 @@ func (h creatorPolicy) issue(w http.ResponseWriter, r *http.Request, a actor) er
 		if err != nil {
 			return err
 		}
+		if target.Streaming {
+			stream, issued = h.s.creators[n.ID], g
+		}
 		return h.s.audit(tx, b.Owner, "egress.grant", g.ID)
 	})
 	if err != nil {
 		return err
+	}
+	if stream != nil {
+		stream.trackGrant(issued)
+		if stream.closed.Load() {
+			return egressDenied()
+		}
 	}
 	write(w, 201, conn)
 	return nil
@@ -466,6 +500,7 @@ func (h creatorPolicy) revoke(w http.ResponseWriter, r *http.Request, a actor) e
 	if a.node != nil || a.role == "viewer" || (req.NodeID == "") == (req.GrantID == "") {
 		return egressDenied()
 	}
+	var revoked protocol.Grant
 	err := h.s.tx(func(tx *storeTx) error {
 		id := req.NodeID
 		if id != "" {
@@ -500,6 +535,7 @@ func (h creatorPolicy) revoke(w http.ResponseWriter, r *http.Request, a actor) e
 			if err = h.s.revokeGrant(tx, id); err != nil {
 				return err
 			}
+			revoked = g
 		}
 		if err := bumpPolicy(tx); err != nil {
 			return err
@@ -508,6 +544,11 @@ func (h creatorPolicy) revoke(w http.ResponseWriter, r *http.Request, a actor) e
 	})
 	if err != nil {
 		return err
+	}
+	if req.NodeID != "" {
+		h.s.cancelCreator(req.NodeID)
+	} else if c := h.s.creators[revoked.TargetNodeID]; c != nil && c.epoch == revoked.TargetLeaseEpoch {
+		delete(c.grants, revoked.ID)
 	}
 	write(w, 200, map[string]bool{"revoked": true})
 	return nil

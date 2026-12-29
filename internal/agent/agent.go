@@ -280,6 +280,11 @@ func (a *agent) syncLoop(ctx context.Context, wake chan<- struct{}, failures <-c
 	var refreshSSH bool
 	for {
 		err := a.sync(ctx)
+		if errors.Is(err, context.DeadlineExceeded) {
+			// A live events stream can pin a half-open multiplexed connection.
+			// Retire the device pool before the next report and command poll.
+			a.control.Close()
+		}
 		if err != nil {
 			a.cancelDrain()
 			if a.watch.trial {

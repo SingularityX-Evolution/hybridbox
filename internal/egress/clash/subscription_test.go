@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestOnlyPinnedProxies(t *testing.T) {
@@ -89,5 +90,35 @@ func TestSubscriptionSkipsPlaceholder(t *testing.T) {
 	cfg, err := rewrite(t.Context(), raw, nil, 7891, "secret")
 	if err != nil || !strings.Contains(string(cfg), `"servername":"cdn.example"`) {
 		t.Fatal(err)
+	}
+}
+
+func TestSubscriptionRetryBudget(t *testing.T) {
+	for _, status := range []int{403, 503, 504} {
+		calls := 0
+		body, err := fetchWith(t.Context(), "https://example.org/sub", nil, func(base http.RoundTripper) http.RoundTripper {
+			tr := base.(*http.Transport)
+			if tr.TLSHandshakeTimeout != 10*time.Second || tr.ResponseHeaderTimeout != 15*time.Second {
+				t.Fatal("missing subscription phase timeouts")
+			}
+			return redirectTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if d, ok := r.Context().Deadline(); !ok || time.Until(d) < 25*time.Second || time.Until(d) > 30*time.Second {
+					t.Fatal("wrong subscription deadline")
+				}
+				code := status
+				if calls == 2 {
+					code = 200
+				}
+				return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+			})
+		})
+		if status == 403 {
+			if calls != 1 || err == nil {
+				t.Fatal("retried denial")
+			}
+		} else if calls != 2 || err != nil || string(body) != "ok" {
+			t.Fatal("retry failed")
+		}
 	}
 }

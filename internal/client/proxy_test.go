@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -210,5 +211,68 @@ func TestHTTPSProxyDoesNotUseControlTrust(t *testing.T) {
 	var unknown x509.UnknownAuthorityError
 	if err := c.Do(t.Context(), "GET", "/healthz", nil, nil, ""); !errors.As(err, &unknown) || !strings.Contains(err.Error(), "proxy TLS") {
 		t.Fatalf("expected independent proxy certificate failure: %v", err)
+	}
+}
+
+// Lose all upstream frames on one tunnel, including PING acknowledgements,
+// while leaving the TCP connection and outbound writes apparently healthy.
+type silentTunnel struct {
+	net.Conn
+	drop *atomic.Bool
+}
+
+func (c *silentTunnel) Read(b []byte) (int, error) {
+	for {
+		n, err := c.Conn.Read(b)
+		if !c.drop.Load() || err != nil {
+			return n, err
+		}
+	}
+}
+
+func TestHTTP2BlackholeEviction(t *testing.T) {
+	var drop atomic.Bool
+	s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 {
+			t.Error("missing HTTP/2")
+		}
+		if r.Method == "POST" {
+			drop.Store(true)
+		}
+		w.WriteHeader(200)
+	}))
+	s.EnableHTTP2 = true
+	cfg := Config{URL: "https://control.example.com"}
+	s.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: deviceIdentity(t, &cfg)}
+	s.StartTLS()
+	defer s.Close()
+	hits := testutil.ConnectProxy(t, "control.example.com:443", s.Listener.Addr().String())
+	cfg.CAFile = caFile(t, s)
+	c, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	tr := c.http.Transport.(*deviceTransport).current.Load()
+	if tr.HTTP2 == nil || tr.HTTP2.SendPingTimeout != 10*time.Second || tr.HTTP2.PingTimeout != 5*time.Second {
+		t.Fatal("missing ping policy")
+	}
+	tr.HTTP2.SendPingTimeout = 200 * time.Millisecond
+	tr.HTTP2.PingTimeout = 100 * time.Millisecond
+	dial := tr.DialContext
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dial(ctx, network, addr)
+		if err != nil || drop.Load() {
+			return conn, err
+		}
+		return &silentTunnel{conn, &drop}, nil
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err = c.Do(ctx, "POST", "/v1/nodes/self/reports", struct{}{}, nil, ""); err == nil || ctx.Err() != nil || !drop.Load() {
+		t.Fatal("dead connection not evicted by ping", err)
+	}
+	if err = c.Do(ctx, "GET", "/v1/nodes/self/commands", nil, nil, ""); err != nil || hits.Load() != 2 {
+		t.Fatal("poll did not use fresh tunnel", err, hits.Load())
 	}
 }

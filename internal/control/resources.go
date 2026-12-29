@@ -619,6 +619,7 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, a actor) error {
 		return e
 	}
 	for id := range revokedNodes {
+		s.cancelCreator(id)
 		s.evictNodeSSHReports(id)
 	}
 	for _, id := range clearPorts {

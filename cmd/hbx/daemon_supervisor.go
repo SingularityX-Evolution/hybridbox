@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/egress"
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/upgrader"
 )
 
@@ -24,13 +25,16 @@ const agentTrial = "HBX_AGENT_TRIAL"
 const agentRecovery = "HBX_AGENT_RECOVERY"
 const childNonce = "HBX_DAEMON_WATCH_NONCE"
 
+const sessionWatch = "HBX_DAEMON_SESSION_WATCH"
+
 type daemonBeat struct {
-	Identity upgrader.Identity
-	Sequence uint64
-	At       upgrader.Stamp
-	Drained  bool
-	Released bool
-	Agent    *upgrader.AgentCycle `json:",omitempty"`
+	Streaming bool `json:",omitempty"`
+	Identity  upgrader.Identity
+	Sequence  uint64
+	At        upgrader.Stamp
+	Drained   bool
+	Released  bool
+	Agent     *upgrader.AgentCycle `json:",omitempty"`
 }
 
 func runningDigest() (string, error) {
@@ -61,6 +65,7 @@ func connectSupervisor(ctx context.Context, cancel context.CancelFunc, d *egress
 		return e
 	}
 	d.Ready = nil
+	d.Supervised = true
 	d.StartDrain()
 	const (
 		accepting int32 = iota
@@ -102,7 +107,10 @@ func connectSupervisor(ctx context.Context, cancel context.CancelFunc, d *egress
 		}
 	}()
 	var seq uint64
-	d.Accepted = func(instance string) {
+	// Older parents require a receipt every 650 ms. Only negotiate streaming
+	// when the parent also understands the new acknowledgement cadence.
+	d.LegacySupervisor = os.Getenv(sessionWatch) != "1"
+	sendBeat := func(instance string, streaming bool) {
 		stamp, err := upgrader.SystemClock()
 		if err != nil {
 			cancel()
@@ -116,13 +124,15 @@ func connectSupervisor(ctx context.Context, cancel context.CancelFunc, d *egress
 		case forced:
 			drained = d.IdleFor(0)
 		}
-		beat := daemonBeat{Identity: upgrader.Identity{PID: os.Getpid(), Start: nonce, Instance: instance, Digest: digest}, Sequence: seq, At: stamp, Drained: drained}
+		beat := daemonBeat{Streaming: streaming, Identity: upgrader.Identity{PID: os.Getpid(), Start: nonce, Instance: instance, Digest: digest}, Sequence: seq, At: stamp, Drained: drained}
 		select {
 		case receipts <- beat:
 		default:
 			cancel()
 		}
 	}
+	d.Accepted = func(instance string) { sendBeat(instance, false) }
+	d.SessionAccepted = func(instance string) { sendBeat(instance, true) }
 	return nil
 }
 
@@ -141,7 +151,7 @@ type daemonChild struct {
 func launchDaemon(path string, args []string, digest string, stderr io.Writer, env ...string) (*daemonChild, error) {
 	c := &daemonChild{nonce: rand.Text(), stopGrace: 5 * time.Second, beats: make(chan daemonBeat, 4), done: make(chan struct{})}
 	cmd := exec.Command(path, args...)
-	cmd.Env = append(append(os.Environ(), childNonce+"="+c.nonce), env...)
+	cmd.Env = append(append(os.Environ(), childNonce+"="+c.nonce, sessionWatch+"=1"), env...)
 	input, e := cmd.StdinPipe()
 	if e != nil {
 		return nil, e
@@ -229,8 +239,8 @@ func (c *daemonChild) stopOrKill() error {
 }
 
 func waitForSessionExpiry(ctx context.Context) error {
-	// The server rejects a different instance while the previous creator
-	// heartbeat is live. Never compete for the same peer or relax NodeTimeout.
+	// Cover legacy POST leases here. Streaming children also wait for the
+	// previous session to disappear from the directory before registering.
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -280,7 +290,7 @@ func (w *supervisor) start(ctx context.Context, want string, env ...string) erro
 }
 
 // The monitoring process owns cmd.Wait. Every receipt comes from the
-// authenticated POST path of the specific child started by this process.
+// authenticated control session of the specific child started by this process.
 func (w *supervisor) trial(ctx context.Context, st *upgrader.State) error {
 	rollback := st.Journal.Phase == upgrader.AutoRollback
 	want := st.Highest.Digest
@@ -322,7 +332,11 @@ func (w *supervisor) trial(ctx context.Context, st *upgrader.State) error {
 		}
 		if trial == nil {
 			var e error
-			trial, e = w.s.Bind(st, beat.Identity, egress.NodeTimeout)
+			timeout := egress.NodeTimeout
+			if beat.Streaming {
+				timeout = protocol.CreatorSessionTimeout
+			}
+			trial, e = w.s.Bind(st, beat.Identity, timeout)
 			if e != nil {
 				return e
 			}

@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/egress"
@@ -37,19 +38,24 @@ func fetch(ctx context.Context, raw string, protected []string) ([]byte, error) 
 	return fetchWith(ctx, raw, protected, nil)
 }
 func fetchWith(ctx context.Context, raw string, protected []string, wrap func(http.RoundTripper) http.RoundTripper) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "GET", raw, nil)
 	if err != nil || !valid(req.URL) {
 		return nil, unavailable
 	}
 	req.Header.Set("User-Agent", "hbx-subscription/1")
 	tr := &http.Transport{DisableKeepAlives: true, MaxResponseHeaderBytes: 32768, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			pinned, err := egress.PinEndpoints(ctx, addr, protected)
 			if err != nil {
 				return nil, unavailable
 			}
+			var last error
 			for i, ip := range pinned {
-				budget := 15 * time.Second
+				budget := 30 * time.Second
 				if deadline, ok := ctx.Deadline(); ok {
 					budget = time.Until(deadline)
 				}
@@ -59,6 +65,10 @@ func fetchWith(ctx context.Context, raw string, protected []string, wrap func(ht
 				if err == nil {
 					return conn, nil
 				}
+				last = err
+			}
+			if last != nil {
+				return nil, last
 			}
 			return nil, unavailable
 		}}
@@ -67,27 +77,43 @@ func fetchWith(ctx context.Context, raw string, protected []string, wrap func(ht
 	if wrap != nil {
 		rt = wrap(tr)
 	}
-	c := http.Client{Transport: rt, Timeout: 15 * time.Second, CheckRedirect: func(next *http.Request, via []*http.Request) error {
+	redirects := 0
+	c := http.Client{Transport: rt, CheckRedirect: func(next *http.Request, via []*http.Request) error {
 		next.Header.Del("Referer")
-		if len(via) > 3 || !valid(next.URL) {
+		redirects++
+		if redirects > 3 || !valid(next.URL) {
 			return unavailable
 		}
 		return nil
 	}}
-	res, err := c.Do(req)
-	if err != nil {
-		return nil, unavailable
+	for attempt := 0; attempt < 2 && ctx.Err() == nil; attempt++ {
+		res, err := c.Do(req)
+		if err == nil {
+			if res.StatusCode == http.StatusOK {
+				body, readErr := io.ReadAll(io.LimitReader(res.Body, maxBody+1))
+				res.Body.Close()
+				if readErr == nil && len(body) <= maxBody {
+					return body, nil
+				}
+				clear(body)
+				if len(body) > maxBody || readErr == nil {
+					break
+				}
+				err = readErr
+			} else {
+				res.Body.Close()
+				if res.StatusCode == 502 || res.StatusCode == 503 || res.StatusCode == 504 {
+					continue
+				}
+				break
+			}
+		}
+		var ne net.Error
+		if !(errors.As(err, &ne) && ne.Timeout() || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+			break
+		}
 	}
-	defer res.Body.Close()
-	if res.StatusCode != 200 {
-		return nil, unavailable
-	}
-	body, err := io.ReadAll(io.LimitReader(res.Body, maxBody+1))
-	if err != nil || len(body) > maxBody {
-		clear(body)
-		return nil, unavailable
-	}
-	return body, nil
+	return nil, unavailable
 }
 
 // Never merge arbitrary YAML into the executable configuration. Use one
@@ -203,13 +229,13 @@ func Run(ctx context.Context, d *egress.Daemon, link, path, digest string) error
 		return unavailable
 	}
 	protected = append(protected, u.Hostname())
-	setup, stop := context.WithTimeout(ctx, 15*time.Second)
-	defer stop()
-	body, err := fetch(setup, strings.TrimSpace(link), protected)
+	body, err := fetch(ctx, strings.TrimSpace(link), protected)
 	if err != nil {
 		return unavailable
 	}
 	defer clear(body)
+	setup, stop := context.WithTimeout(ctx, 15*time.Second)
+	defer stop()
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return unavailable

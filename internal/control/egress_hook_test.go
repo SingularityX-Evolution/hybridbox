@@ -160,6 +160,9 @@ func (w egressCheckObserver) WriteHeader(status int) {
 func TestEgressEncryptedRevocationAndDaemonKill(t *testing.T) {
 	testEncryptedCutoff(t, 0, []string{"revoke", "lease", "lost_reply", "kill"})
 }
+func TestCreatorSessionKill(t *testing.T) {
+	testEncryptedCutoff(t, 0, []string{"revoke", "kill"})
+}
 func TestEgressEncryptedRevocationHeartbeatGap(t *testing.T) {
 	testEncryptedCutoff(t, 0, []string{"revoke", "delayed_lease", "lost_reply", "kill"})
 }
@@ -237,6 +240,22 @@ func testEncryptedCutoff(t *testing.T, jitter time.Duration, actions []string) {
 	checked := make(chan string)
 	// Drop a real committed heartbeat reply. No subsequent write is legal
 	// without a successful offline directory observation and a fresh instance.
+	legacy := slices.Contains(actions, "lost_reply")
+	if !legacy {
+		// Exercise both signal paths with unrelated grant history in the store.
+		if err := f.s.tx(func(tx *storeTx) error {
+			now := f.s.now().UTC()
+			for range 512 {
+				g := protocol.Grant{ID: protocol.NewID("grant"), Project: n.Project, Action: "exec", IssuedAt: now.Add(-time.Minute), ExpiresAt: now}
+				if err := put(tx, "grant", g.ID, g); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var drop, disconnected, committed atomic.Bool
 	var lostInstance, registering atomic.Value
 	var pauseHeartbeat, heartbeatCanceled atomic.Bool
@@ -256,7 +275,25 @@ func testEncryptedCutoff(t *testing.T, jitter time.Duration, actions []string) {
 			return
 		}
 		r.Body = io.NopCloser(bytes.NewReader(raw))
+		if r.URL.Path == protocol.CreatorSessionPath {
+			if legacy {
+				t.Error("unexpected upgrade on legacy control")
+			}
+			f.s.Handler().ServeHTTP(w, r)
+			return
+		}
 		if r.URL.Path == "/v1/egress/nodes" {
+			if legacy && r.Method == "GET" && !pauseHeartbeat.Load() && !committed.Load() {
+				rr := httptest.NewRecorder()
+				f.s.Handler().ServeHTTP(rr, r)
+				var directory egress.Directory
+				if json.Unmarshal(rr.Body.Bytes(), &directory) != nil {
+					t.Error("invalid directory")
+				}
+				directory.CreatorSession = false
+				write(w, rr.Code, directory)
+				return
+			}
 			// Simulate a descheduled control handler before heartbeat commit.
 			// Let the real watchdog expire and hold recovery reads until the
 			// test observes the grant decision during this gap.
@@ -357,12 +394,19 @@ func testEncryptedCutoff(t *testing.T, jitter time.Duration, actions []string) {
 		// Consume any old acknowledgement. A heartbeat may have expired
 		// while the previous stream was closing. Only poll the directory,
 		// never retry grant issuance or a failed stream.
-		if id, _ := registering.Load().(string); id != "" {
+		if id, _ := registering.Load().(string); legacy && id != "" {
 			if err := os.Remove(filepath.Join(dir, "ready-"+id)); err != nil && !errors.Is(err, os.ErrNotExist) {
 				t.Fatal(err)
 			}
 		}
 		for deadline := time.Now().Add(timeout); ; {
+			if !legacy {
+				f.s.mu.Lock()
+				if c := f.s.creators["creator"]; c != nil {
+					registering.Store(c.instance)
+				}
+				f.s.mu.Unlock()
+			}
 			id, _ := registering.Load().(string)
 			status, raw := f.request(f.client, f.alice, "GET", "/v1/egress/nodes", "", nil)
 			directory := decode[egress.Directory](t, status, raw, 200)
@@ -459,6 +503,32 @@ func testEncryptedCutoff(t *testing.T, jitter time.Duration, actions []string) {
 		}
 		// Keep reset/SOCKS adjacent. The lost-reply recovery below already
 		// waits for a new accepted instance before the kill probe.
+		if action == "kill" && !legacy {
+			// Drop the dedicated control socket before the final kill probe.
+			// Require a new generation just as after a lost legacy response.
+			f.s.mu.Lock()
+			old := f.s.creators[req.NodeID]
+			if old != nil {
+				old.cancel()
+			}
+			f.s.mu.Unlock()
+			if old == nil {
+				t.Fatal("missing creator session")
+			}
+			for deadline := time.Now().Add(5 * time.Second); ; {
+				f.s.mu.Lock()
+				current := f.s.creators[req.NodeID]
+				f.s.mu.Unlock()
+				if current != nil && current != old {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("session did not reconnect")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			waitCreator(5 * time.Second)
+		}
 		if action != "socks" && action != "kill" {
 			diag.Mark(streamCtx, "wait_ready")
 			waitCreator(5 * time.Second)
@@ -670,6 +740,37 @@ func testEncryptedCutoff(t *testing.T, jitter time.Duration, actions []string) {
 			t.Fatalf("%s took %v", action, elapsed)
 		} else {
 			t.Logf("%s closed guest and upstream in %v", action, elapsed)
+		}
+		if !legacy && (action == "kill" || action == "term") {
+			for {
+				status, raw = f.request(device, "", "POST", pathGrant, "", req)
+				if status == 403 && decode[protocol.APIError](t, status, raw, 403).Code == "egress_denied" {
+					break
+				}
+				if status != 201 || time.Since(start) >= 900*time.Millisecond {
+					t.Fatalf("offline grant status %d", status)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if elapsed := time.Since(start); elapsed >= 900*time.Millisecond {
+				t.Fatalf("grant cutoff took %v", elapsed)
+			} else {
+				t.Logf("grant cutoff in %v", elapsed)
+			}
+			// The in-memory fence can deny a queued request before the
+			// disconnect transaction has acquired the lock and committed.
+			for {
+				f.s.mu.Lock()
+				revoked, err := get[string](f.s.store.db, "revoked-grant", g.ID)
+				f.s.mu.Unlock()
+				if err == nil && revoked == g.ID {
+					break
+				}
+				if time.Since(start) >= 900*time.Millisecond {
+					t.Fatal("disconnect did not publish the active grant revocation")
+				}
+				time.Sleep(time.Millisecond)
+			}
 		}
 		if action == "lost_reply" {
 			if !committed.Load() {
