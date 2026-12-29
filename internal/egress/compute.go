@@ -15,6 +15,38 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
+// ConnectCreator bounds both transport setup and the admission reply. The
+// caller owns cancel on success. Only the grant and parent deadlines apply
+// after admission, so the setup timer cannot end a healthy stream.
+func ConnectCreator(parent context.Context, expires time.Time, connect func(context.Context) (net.Conn, error)) (context.Context, context.CancelFunc, net.Conn, error) {
+	ctx, cancel := context.WithDeadline(parent, expires)
+	start := time.Now()
+	const setupLimit = 4 * time.Second
+	timer := time.AfterFunc(setupLimit, cancel)
+	conn, err := connect(ctx)
+	stopped := timer.Stop()
+	now := time.Now()
+	if !stopped || !now.Before(start.Add(setupLimit)) || ctx.Err() != nil || !now.Before(expires) || err != nil {
+		switch {
+		case parent.Err() != nil:
+			diag.Mark(parent, "caller_cancel")
+		case !now.Before(expires):
+			diag.Mark(parent, "grant_expiry")
+		case !stopped || !now.Before(start.Add(setupLimit)):
+			diag.Record(parent, "connect_4s", start, context.DeadlineExceeded, 0)
+		default:
+			diag.Record(parent, "dial", start, err, 0)
+		}
+		cancel()
+		if conn != nil {
+			conn.Close()
+		}
+		return nil, nil, nil, errUnavailable
+	}
+
+	return ctx, cancel, conn, nil
+}
+
 // WatchComputeGrant fences a single stream independently of the creator's
 // pulses. Even a successful check that races revocation and consumes its
 // entire budget leaves a pending tick: two consecutive budgets fit in 720ms.

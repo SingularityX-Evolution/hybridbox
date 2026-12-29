@@ -234,7 +234,8 @@ func (d *nodeDialer) up(ctx context.Context, c *tailcat.Client, attempt func(con
 	defer cancel()
 	stop := context.AfterFunc(d.life, cancel)
 	defer stop()
-	// Map expansion and announcements share the original setup budget.
+	// Map expansion, announcement and TCP establishment share one budget.
+	// An acknowledged announcement does not prove that TCP is reachable.
 	setup, finishSetup := context.WithTimeout(ctx, 10*time.Second)
 	defer finishSetup()
 	defer func() {
@@ -270,8 +271,7 @@ func (d *nodeDialer) up(ctx context.Context, c *tailcat.Client, attempt func(con
 	if setup.Err() != nil {
 		return setup.Err()
 	}
-	finishSetup()
-	return attempt(ctx, p)
+	return attempt(setup, p)
 }
 
 // rearm serializes with lease replacement and last-handle close. Only the

@@ -14,6 +14,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/diag"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
@@ -86,4 +87,40 @@ func TestComputeWatchdogDeadline(t *testing.T) {
 		}
 		<-done
 	})
+}
+
+// A stream can stall before the TCP handshake or after writing the grant.
+// Neither case can use the parent lifetime while waiting for admission.
+func TestCreatorAdmissionStall(t *testing.T) {
+	for _, stage := range []string{"tcp", "wait_ok"} {
+		t.Run(stage, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				parent, stop := context.WithTimeout(t.Context(), 30*time.Second)
+				defer stop()
+				parent, timings := diag.CaptureTimings(parent)
+				start := time.Now()
+				calls := 0
+				_, _, conn, err := ConnectCreator(parent, start.Add(time.Minute), func(ctx context.Context) (net.Conn, error) {
+					calls++
+					diag.Mark(ctx, stage)
+					if stage == "tcp" {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					a, b := net.Pipe()
+					defer b.Close()
+					context.AfterFunc(ctx, func() { a.Close() })
+					_, readErr := a.Read(make([]byte, 1))
+					return nil, readErr
+				})
+				if err == nil || conn != nil || calls != 1 || time.Since(start) != 4*time.Second || parent.Err() != nil {
+					t.Fatal("setup exceeded its budget or affected its parent")
+				}
+				got := timings()
+				if len(got) != 2 || got[0].Stage != stage || got[1].Stage != "connect_4s" || got[1].Reason != "deadline" || got[1].DurationUS != 4_000_000 {
+					t.Fatal("missing setup stage or deadline")
+				}
+			})
+		})
+	}
 }

@@ -133,7 +133,11 @@ func Reason(err error) string {
 }
 func Mark(ctx context.Context, stage string) { Record(ctx, stage, time.Time{}, nil, 0) }
 func Record(ctx context.Context, stage string, start time.Time, err error, value int64) {
-	if !enabled || !allowed[stage] {
+	var trace *timeline
+	if ctx != nil {
+		trace, _ = ctx.Value(timelineKey{}).(*timeline)
+	}
+	if (!enabled && trace == nil) || !allowed[stage] {
 		return
 	}
 	now := time.Now()
@@ -147,6 +151,12 @@ func Record(ctx context.Context, stage string, start time.Time, err error, value
 			e.Reason = "denied"
 		case "wait_ready":
 			e.Reason = "transient_not_ready"
+		}
+	}
+	if trace != nil {
+		trace.add(e, start, now)
+		if !enabled {
+			return
 		}
 	}
 	var h *history

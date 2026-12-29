@@ -130,8 +130,11 @@ func TestNodeTransportLifecycle(t *testing.T) {
 	sibling := a.Client(b.Address())
 	defer sibling.Close()
 	attempts := 0
-	err = sibling.shared.up(ctx, sibling.tail, func(context.Context, *nodePeer) error {
+	err = sibling.shared.up(ctx, sibling.tail, func(attempt context.Context, _ *nodePeer) error {
 		attempts++
+		if deadline, ok := attempt.Deadline(); !ok || time.Until(deadline) > 10*time.Second {
+			t.Fatal("transport attempt escaped the setup budget")
+		}
 		if attempts == 1 {
 			return context.DeadlineExceeded
 		}
@@ -192,8 +195,11 @@ func TestNodeTransportLifecycle(t *testing.T) {
 	}
 	before := handshake()
 	attempts = 0
-	err = leased.shared.up(ctx, leased.tail, func(first context.Context, p *nodePeer) error {
+	err = leased.shared.up(ctx, leased.tail, func(attempt context.Context, p *nodePeer) error {
 		attempts++
+		if deadline, ok := attempt.Deadline(); !ok || time.Until(deadline) > 10*time.Second {
+			t.Fatal("transport attempt escaped the setup budget")
+		}
 		if attempts == 1 {
 			leasedSrc.tail.update.Lock()
 			single := p.epoch == 1 && len(p.handles) == 1
@@ -202,8 +208,8 @@ func TestNodeTransportLifecycle(t *testing.T) {
 				t.Fatal("expected a sole leased handle")
 			}
 			checkEcho(t, live)
-			<-first.Done()
-			return first.Err()
+			<-attempt.Done()
+			return attempt.Err()
 		}
 		return nil
 	})
