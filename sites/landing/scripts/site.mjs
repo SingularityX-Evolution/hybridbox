@@ -58,6 +58,11 @@ export function translate(html, dict) {
   return html;
 }
 
+const releaseSummary = {
+  en: `v${VERSION} (${RELEASE_DATE}) adds component version reporting, optional signed updates, egress diagnostics, typed profiles for four FUSE drivers and the hbx volume command for the Block Device Service (BDS). BDS volumes do not yet attach to VMs automatically.`,
+  zh: `v${VERSION}（${RELEASE_DATE}）新增组件版本上报、可选的签名更新、出网诊断、四种 FUSE 驱动的类型化配置和块设备服务（BDS）的 hbx volume 命令。BDS 卷暂不支持自动挂接到虚拟机。`,
+};
+
 function jsonLd(lang) {
   const org = `${ORIGIN}/#organization`, software = `${ORIGIN}/#software`;
   return JSON.stringify({
@@ -72,6 +77,7 @@ function jsonLd(lang) {
       {
         '@type': 'SoftwareApplication', '@id': software, name: 'Hybridbox', description: TEXT[lang].description,
         applicationCategory: 'DeveloperApplication', operatingSystem: 'Linux, macOS, Windows', softwareVersion: VERSION,
+        datePublished: RELEASE_DATE, releaseNotes: releaseSummary[lang],
         license: 'https://opensource.org/licenses/MIT', url: `${ORIGIN}/`, downloadUrl: `${REPO}/releases`,
         isAccessibleForFree: true, publisher: { '@id': org }, sameAs: [REPO],
       },
@@ -176,12 +182,11 @@ function sitemap(docs) {
 
 const hardwareSummary = 'cover three runs per path with preverified Linux images and a prepared Mac template. Claim times exclude prefill. On Linux KVM and Apple Silicon respectively, CoW cut median startup by 51.85% and 57.11%. Ready-pool claim p95 was 1234.41 ms and 582.84 ms. Both hosts passed the hardware gates. Linux missed the 500 ms stretch target.';
 
-const releaseSummary = `v${VERSION} (${RELEASE_DATE}) adds independent sandbox SSH (hbx ssh), five-client MCP setup (hbx mcp init), automatic JSON for piped inspection commands, startup improvements and configurable registration and sandbox creation limits.`;
-
 export const FACTS = `Hybridbox is an independent MIT-licensed open-source project on GitHub (${REPO}), not an internal or proprietary component. It runs AI coding agents and developer workloads in self-hosted microVM sandboxes on Linux and Apple Silicon Mac machines that you or your team own, managed by one control plane and one hbx CLI.
 
 Shipped (open source):
-- ${releaseSummary}
+- ${releaseSummary.en}
+- Use hbx ssh for sandbox access and hbx mcp init to configure an MCP client.
 - MIT license; one hbx CLI. Linux and macOS builds include client, node and control-plane commands; Windows builds include the client and the creator egress daemon.
 - Linux nodes: Firecracker v1.17.0 on KVM (amd64, arm64) with Jailer, seccomp, cgroup v2 and per-VM nftables.
 - Apple Silicon Mac nodes: Lima 2.2.1 with Apple Virtualization and a Seatbelt profile.
@@ -213,7 +218,7 @@ function llms(docs) {
 
 Hybridbox is an independent MIT-licensed open-source project on GitHub, not an internal or proprietary component. Shipped today: Linux Firecracker v1.17.0 and Apple Silicon Lima 2.2.1 nodes, creator-side web egress on both runtimes with a <1s fail-closed cut-off, Type A encrypted /workspace snapshots, multi-tenant quotas and metering, and a hosted Beta console. Roadmap only: M3 community compute pool (S0 workloads only), M4 GPU passthrough and memory snapshots. [Hardware measurements (2026-12-27)](${REPO}/blob/main/docs/benchmarks/v0.2-hardware/README.md) ${hardwareSummary}
 
-${releaseSummary}
+${releaseSummary.en} Use hbx ssh for sandbox access and hbx mcp init to configure an MCP client.
 
 ## Start here
 

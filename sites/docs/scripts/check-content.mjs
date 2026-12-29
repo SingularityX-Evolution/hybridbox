@@ -85,7 +85,7 @@ for (const lang of LANGS) {
   assert.ok(problems(storage, 'README.md').length, 'Driver exception must exclude other pages');
   const what = get('what-is-hybridbox'), e2b = get('compare/e2b'), egress = get('security/creator-egress'), threat = get('security/threat-model');
   if (lang === 'en') assert.ok(what.includes('Hybridbox is an independent MIT-licensed open-source project on GitHub, not an internal or proprietary component.'), 'identity statement');
-  for (const text of ['v0.1.0', 'v0.2.0', 'v0.3.0', 'M3', 'M4']) if (!what.includes(text)) failures.push(`${lang}/what-is-hybridbox: missing ${text}`);
+  for (const text of ['v0.1.0', 'v0.2.0', 'v0.3.0', 'v0.3.1', `v${VERSION}`, 'M3', 'M4']) if (!what.includes(text)) failures.push(`${lang}/what-is-hybridbox: missing ${text}`);
   for (const rel of ['compare/e2b', 'guides/mac-linux-sandbox-pool']) {
     const body = get(rel);
     for (const text of ['2026-12-27', 'docs/benchmarks/v0.2-hardware/README.md', 'p50', 'p95', ...timingRows]) {
@@ -112,7 +112,14 @@ for (const lang of LANGS) {
 // The README of this folder and the repository-level files follow the same rules.
 for (const file of ['sites/docs/README.md', 'README.md', 'CHANGELOG.md', 'llms.txt', 'docs/benchmarks/v0.2-hardware/README.md']) {
   if (!existsSync(join(REPO_ROOT, file))) { failures.push(`${file}: missing`); continue; }
-  failures.push(...problems(await readFile(join(REPO_ROOT, file), 'utf8'), file));
+  const raw = await readFile(join(REPO_ROOT, file), 'utf8');
+  failures.push(...problems(raw, file));
+  if (file === 'CHANGELOG.md') {
+    for (const word of ['layerfs', 'juicefs']) {
+      assert.ok(problems(raw + '\n' + word, file).length, 'Driver list exception must exclude prose');
+    }
+    assert.ok(problems(raw, 'README.md').length, 'Driver list exception must exclude other pages');
+  }
 }
 
 if (failures.length) {

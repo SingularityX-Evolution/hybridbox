@@ -3,7 +3,7 @@ title: CLI guide
 description: Sign in, select a project, create sandboxes, configure SSH and MCP clients, run commands and manage snapshots, sharing, port forwarding and usage with hbx.
 ---
 
-`hbx` is the single command-line tool for Hybridbox. Run `hbx --help` to see the commands in your build. This guide covers `v0.3.0` (2026-12-27).
+`hbx` is the single command-line tool for Hybridbox. Run `hbx --help` to see the commands in your build. This guide covers `v0.3.2` (2026-12-29).
 
 | Build | Commands |
 | --- | --- |
@@ -16,7 +16,7 @@ Exit codes distinguish runtime failure (`1`), usage (`2`), authentication or aut
 
 ## Install and verify
 
-Install `hbx` with the SHA-256 verified scripts in [Quickstart](/en/docs/quickstart/), or use the pinned `v0.3.0` manifests in [packaging/README.md](https://github.com/SingularityX-Evolution/hybridbox/blob/main/packaging/README.md) via a local Homebrew Tap or Scoop bucket (Hybridbox is not yet in official `homebrew-core` or Scoop `main`):
+Install `hbx` with the SHA-256 verified scripts in [Quickstart](/en/docs/quickstart/), or use the pinned `v0.3.2` manifests in [packaging/README.md](https://github.com/SingularityX-Evolution/hybridbox/blob/main/packaging/README.md) via a local Homebrew Tap or Scoop bucket (Hybridbox is not yet in official `homebrew-core` or Scoop `main`):
 
 ```sh
 # macOS (Apple Silicon) or Linux via a local Homebrew tap
@@ -32,7 +32,7 @@ scoop install .\packaging\scoop\hbx.json
 hbx version
 ```
 
-Check that `hbx version` reports `v0.3.0`. Generate completions with `hbx completion zsh` or substitute `bash`, `fish` or `powershell`. Use `hbx update --check` to check for updates. `hbx update` verifies the binary against the release’s `SHA256SUMS` before replacement.
+Check that `hbx version` reports `v0.3.2`. Generate completions with `hbx completion zsh` or substitute `bash`, `fish` or `powershell`. Use `hbx update --check` to check for updates. For unmanaged installations, `hbx update` verifies the binary against the release’s `SHA256SUMS` before replacement. [Managed updates](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/upgrader-v2.md) require separate enrollment and verify Ed25519 signatures.
 
 ## Sign in
 

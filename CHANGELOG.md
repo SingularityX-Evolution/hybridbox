@@ -6,7 +6,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-- The [Web SSO gateway](docs/web-console.md#sso-长会话) supports optional encrypted restart recovery, bounded idle and absolute lifetimes, and per-session OIDC refresh. The default browser lifetime remains one hour.
+## [0.3.2] - 2026-12-29
+
+### Updates and connectivity
+
+- Operators can enable component version reporting and publish [version advisories](docs/version-advisories.md) through `GET /v1/discovery` with `--update-policy-file`.
+- The opt-in [self-upgrader](docs/upgrader-v2.md) verifies signed updates against an offline Ed25519 root. In phase 1, the supervisor waits for the creator daemon to drain and watches for rollback during a 60-second trial. Phase 2 adds node agent handover after all VMs stop, with a lease epoch check. Unmanaged `hbx update` still checks `SHA256SUMS`.
+- Egress setup now has time budgets and diagnostic snapshots. The transport seeds the `magicsock` home relay before endpoint discovery to avoid a startup race. A readiness handshake lets the CLI retry `transient_not_ready` for `exec` only when the server confirms it has not dispatched the command.
+
+### Storage and release assets
+
+- Typed FUSE storage profiles support `layerfs`, `juicefs`, `sshfs` and `ossfs`. The bilingual console exposes driver-specific fields. [FUSE Adapter Protocol v1](docs/storage-plugins.md) includes optional Linux reference adapters.
+- The [Block Device Service (BDS)](docs/bds-architecture.md) adds a Go standard-library engine in `internal/bds` with NBD, local write-ahead log (WAL) recovery and S3 storage. A flush makes writes durable in the local WAL. Sealing publishes immutable data to object storage.
+- `hbx volume` manages volumes. Its `recover-fence` command discards unpublished writes and requires the previous writer to be offline. Distributed `WriterEpoch` leases use `bds-volume` objects in control schema 3 with no SQL DDL. Live validation with Linux `nbd.ko` and S3/R2 remains pending, as does automatic VMM attachment. Default VM disks are unchanged.
+- The release adds `sbx-firecracker-helper` for Linux amd64 and arm64, bringing the total to 14 binaries and 16 assets including `manifest.json` and `SHA256SUMS`.
+
+## [0.3.1] - 2026-12-28
+
+- The [Web SSO gateway](docs/web-console.md) supports optional seven-day persistent console sessions with encrypted restart recovery, idle and absolute limits, and per-session OIDC `refresh_token` rotation. The default browser lifetime remains one hour.
+- Scoped SSH key changes wake the agent to synchronize keys. `hbx create --wait` shows hints when sandbox creation takes longer than expected.
+- Node operators can set explicit VM count and disk capacity limits with `--max-vms` and `--max-disk-gib`.
+- `ssh-confirm` backs off during brief outages while enforcing explicit denials and hard deadlines. `ssh-status-v1` reports why an SSH session closed.
+- Control and DERP connections support host proxies and reuse TLS connections.
 
 ## [0.3.0] - 2026-12-27
 

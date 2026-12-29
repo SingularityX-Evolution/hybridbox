@@ -10,7 +10,7 @@
 - [Creator-side egress](https://hybridbox.singularity-x.ai/en/docs/security/creator-egress/)
 - [Threat model](https://hybridbox.singularity-x.ai/en/docs/security/threat-model/)
 
-[v0.3.0 (2026-12-27)](https://github.com/SingularityX-Evolution/hybridbox/blob/main/CHANGELOG.md) adds independent sandbox SSH (hbx ssh), five-client MCP setup (hbx mcp init), automatic JSON for piped inspection commands, startup improvements and configurable registration and sandbox creation limits. See the [CLI guide](https://hybridbox.singularity-x.ai/en/docs/guides/cli/).
+[v0.3.2 (2026-12-29)](https://github.com/SingularityX-Evolution/hybridbox/blob/main/CHANGELOG.md) adds component version reporting, optional signed updates, egress diagnostics, typed profiles for four FUSE drivers and the hbx volume command for the Block Device Service (BDS). BDS volumes do not yet attach to VMs automatically. Use hbx ssh for sandbox access and hbx mcp init to configure an MCP client. See the [CLI guide](https://hybridbox.singularity-x.ai/en/docs/guides/cli/).
 
 Shipped: Linux Firecracker v1.17.0 and Apple Silicon Lima 2.2.1 nodes, one hbx CLI, creator-side web egress on both runtimes (<1s fail-closed), Type A /workspace snapshots, multi-tenant quotas, hosted Beta console.
 Roadmap only (not available): M3 community compute pool (S0 workloads only), M4 GPU passthrough and memory snapshots.

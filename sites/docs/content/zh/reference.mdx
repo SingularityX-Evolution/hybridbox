@@ -7,7 +7,7 @@ description: Hybridbox 每项能力的已上线或路线图状态、首次出现
 
 ## 已上线
 
-`v0.3.0`（2026-12-27）在 `v0.2.0` 的端口转发与 stdio MCP 服务基础上，增加了独立 SSH 接入和客户端配置命令。
+`v0.3.2`（2026-12-29）新增组件版本上报、可选的签名更新、出网诊断、四种 FUSE 驱动的类型化配置和块设备服务（BDS）的 `hbx volume` 命令。BDS 卷暂不支持自动挂接到虚拟机。
 
 | 能力 | 起始版本 | 源码 | 验证方法 |
 | --- | --- | --- | --- |
@@ -32,6 +32,12 @@ description: Hybridbox 每项能力的已上线或路线图状态、首次出现
 | `hbx mcp init` 为五种客户端生成配置 | `v0.3.0` | `cmd/hbx/mcp_init.go` | `hbx mcp init codex --dry-run` |
 | Linux Firecracker 通过隧道使用创建者侧 Web 出网，创建和恢复时显式选择出口 | `v0.3.0` | `docs/egress-choice.md` | [创建者侧出网](/zh/docs/security/creator-egress/) |
 | 开放注册限额、沙箱创建速率与并发限制 | `v0.3.0` | `internal/control/admission.go` | `hbx control serve --help` |
+| 可选的持久化控制台会话 | `v0.3.1` | `docs/web-console.md` | 检查空闲超时和最长会话时间 |
+| 节点容量限制 | `v0.3.1` | `cmd/hbx` | `hbx agent --help` |
+| 组件版本与可选的更新提示 | `v0.3.2` | `docs/version-advisories.md` | 配置更新策略后查询 `GET /v1/discovery` |
+| 受监督的签名更新 | `v0.3.2` | `docs/upgrader-v2.md` | `hbx update --help` |
+| 类型化 FUSE 存储配置 | `v0.3.2` | `docs/storage-plugins.md` | [存储指南](/zh/docs/guides/storage/) |
+| 块存储卷管理与写租约 | `v0.3.2` | `docs/bds-architecture.md` | `hbx volume ls` |
 
 ## 路线图
 

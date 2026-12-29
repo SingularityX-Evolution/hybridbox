@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { join, relative } from 'node:path';
 import { ORIGIN, LANGS, loadDocs } from '../../docs/scripts/build.mjs';
 import { problems } from '../../docs/scripts/rules.mjs';
-import { DIST, TEXT, VERSION } from './site-config.mjs';
+import { DIST, TEXT, VERSION, RELEASE_DATE } from './site-config.mjs';
 
 const CRAWLERS = ['Googlebot', 'OAI-SearchBot', 'GPTBot', 'Claude-SearchBot', 'ClaudeBot', 'PerplexityBot'];
 const CANONICAL = ['what-is-hybridbox', 'compare/e2b', 'guides/mac-linux-sandbox-pool', 'security/creator-egress', 'security/threat-model'];
@@ -136,6 +136,8 @@ export async function checkSite(out) {
       for (const type of ['Organization', 'SoftwareSourceCode', 'SoftwareApplication']) if (!types.includes(type)) fail(`${where}: JSON-LD lacks ${type}`);
       const app = graph.find((node) => node['@type'] === 'SoftwareApplication');
       if (!app || app.softwareVersion !== VERSION) fail(`${where}: JSON-LD softwareVersion is "${app?.softwareVersion}", expected "${VERSION}"`);
+      const release = lang === 'zh' ? `v${VERSION}（${RELEASE_DATE}）` : `v${VERSION} (${RELEASE_DATE})`;
+      if (app?.datePublished !== RELEASE_DATE || !app?.releaseNotes?.startsWith(release)) fail(`${where}: missing localized release metadata`);
     } catch { fail(`${where}: JSON-LD does not parse`); }
     const h1 = attrOf(html, /<h1[^>]*>([\s\S]*?)<\/h1>/);
     if (h1 !== H1[lang]) fail(`${where}: h1 is "${h1}"`);
