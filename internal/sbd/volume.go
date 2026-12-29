@@ -75,6 +75,7 @@ func Open(ctx context.Context, o Options) (*Volume, error) {
 		owner.Close()
 		return nil, err
 	}
+	v.log.reclaim()
 	return v, nil
 }
 
@@ -402,7 +403,7 @@ func (v *Volume) Seal(ctx context.Context) (Digest, error) {
 	if v.fatal != nil {
 		return root, v.fatal
 	}
-	if err = v.log.rotate(root, s.index.Header, s.cut); err != nil {
+	if err = v.log.checkpoint(root, s.index.Header, s.cut); err != nil {
 		v.fatal = err
 		return root, err
 	}

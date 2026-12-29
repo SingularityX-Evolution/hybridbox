@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -144,6 +145,62 @@ func TestWitnessAndFrameIntegrity(t *testing.T) {
 	refuse(t, o)
 	must(t, os.Remove(state))
 	refuse(t, o)
+}
+
+// Include both the witness and the active generation in the evidence.
+func directoryImage(t *testing.T, dir string) map[string][]byte {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	must(t, err)
+	files := make(map[string][]byte)
+	for _, entry := range entries {
+		files[entry.Name()] = readFile(t, filepath.Join(dir, entry.Name()))
+	}
+	return files
+}
+
+func TestRecoveryReclaimsOrphans(t *testing.T) {
+	for _, fault := range []string{"none", "witness", "frame"} {
+		t.Run(fault, func(t *testing.T) {
+			o := options(t, NewMemoryBackend(), 1)
+			v := mount(t, o)
+			must(t, v.Write(t.Context(), 0, []byte("base"), false))
+			must(t, v.Write(t.Context(), PageSize, []byte("data"), false))
+			seal(t, v)
+			must(t, v.Write(t.Context(), 0, []byte("live"), true))
+			current := v.log.state.name()
+			must(t, v.Close())
+			o.Create = false
+			orphans := []string{".pending-left", ".rotate-left", "0000000000000000.wal", "0000000000000001.wal"}
+			keep := []string{"0000000000000003.wal", "0.wal", "bad00000000000zz.wal", "archive.wal.bak", "notes"}
+			for _, name := range append(orphans, keep...) {
+				must(t, os.WriteFile(filepath.Join(o.Directory, name), []byte(name), 0600))
+			}
+			if fault != "none" {
+				name := current
+				if fault == "witness" {
+					name = stateFile
+				}
+				path := filepath.Join(o.Directory, name)
+				image := readFile(t, path)
+				image[len(image)-1] ^= 1
+				must(t, os.WriteFile(path, image, 0600))
+			}
+			want := directoryImage(t, o.Directory)
+			if fault == "none" {
+				v = mount(t, o)
+				checkData(t, v, []byte("live"))
+				for _, name := range orphans {
+					delete(want, name)
+				}
+			} else {
+				refuse(t, o)
+			}
+			if got := directoryImage(t, o.Directory); !maps.EqualFunc(got, want, bytes.Equal) {
+				t.Fatal("unexpected changes to recovery files")
+			}
+		})
+	}
 }
 
 func TestProcessKill(t *testing.T) {

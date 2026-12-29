@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -61,16 +62,19 @@ func (b lostReply) CompareAndSwapManifest(ctx context.Context, id string, epoch 
 }
 
 func TestConcurrentSealRecovery(t *testing.T) {
-	for _, lost := range []bool{false, true} {
-		name := "success"
-		if lost {
-			name = "lost-reply"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		lost, torn bool
+	}{
+		{"success", false, false},
+		{"lost-reply", true, false},
+		{"lost-reply-torn-tail", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			b := NewMemoryBackend()
 			o := options(t, b, 1)
-			if lost {
+			if tc.lost {
 				o.Backend = lostReply{b}
 			}
 			v := mount(t, o)
@@ -99,10 +103,11 @@ func TestConcurrentSealRecovery(t *testing.T) {
 			}
 			must(t, v.Write(ctx, 0, []byte("two"), true))
 			must(t, v.Trim(ctx, PageSize, PageSize, true))
+			stableEnd := v.log.end
 			must(t, v.Write(ctx, 2*PageSize, []byte("end"), false))
 			unblock()
 			err := <-done
-			if lost {
+			if tc.lost {
 				if !errors.Is(err, os.ErrDeadlineExceeded) || v.Flush() == nil {
 					t.Fatal("ambiguous publication accepted further barriers")
 				}
@@ -110,16 +115,35 @@ func TestConcurrentSealRecovery(t *testing.T) {
 				must(t, err)
 			}
 			must(t, v.Close())
+			if tc.torn {
+				path := filepath.Join(o.Directory, v.log.state.name())
+				must(t, os.Truncate(path, stableEnd+frameHeader+PageSize/2))
+			}
 			o.Create = false
 			o.Backend = b
 			v = mount(t, o)
-			if v.log.state.Base != 2 || v.log.state.Stable != 4 || v.log.seq != 5 || len(v.dirty) != 3 {
+			wantSeq := uint64(5)
+			if tc.torn {
+				wantSeq = 4
+			}
+			if v.log.state.Base != 2 || v.log.state.Stable != 4 || v.log.seq != wantSeq || len(v.dirty) != int(wantSeq-2) {
 				t.Fatalf("bad generation: %+v", v.log.state)
 			}
 			want := make([]byte, o.Size)
 			copy(want, "two")
-			copy(want[2*PageSize:], "end")
+			if !tc.torn {
+				copy(want[2*PageSize:], "end")
+			}
 			checkData(t, v, want)
+			if tc.torn {
+				// A second open must see exactly the two durable suffix frames.
+				must(t, v.Close())
+				v = mount(t, o)
+				if v.log.end != 2*(PageSize+frameOverhead) || v.log.seq != 4 {
+					t.Fatalf("replayed torn generation: end=%d seq=%d", v.log.end, v.log.seq)
+				}
+				checkData(t, v, want)
+			}
 			b.SetFaults(Faults{})
 			seal(t, v)
 			if v.log.end != 0 || len(v.dirty) != 0 {

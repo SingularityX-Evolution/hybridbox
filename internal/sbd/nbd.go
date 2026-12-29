@@ -186,6 +186,9 @@ func (v *Volume) execute(ctx context.Context, r request, data []byte) ([]byte, u
 		case cmdTrim:
 			err = v.Trim(ctx, r.Offset, n, fua)
 		case cmdRead:
+			if fua {
+				return nil, nbdEINVAL
+			}
 			buf := make([]byte, r.Length)
 			if err = v.Read(ctx, r.Offset, buf); err == nil {
 				return buf, 0
@@ -222,7 +225,7 @@ func (v *Volume) ServeConn(ctx context.Context, c net.Conn) error {
 			return errProtocol
 		}
 		if r.Command == cmdDisc {
-			if r.Length != 0 || r.Offset != 0 || r.Flags & ^uint16(flagFUA) != 0 {
+			if r.Length != 0 || r.Offset != 0 || r.Flags != 0 {
 				return errProtocol
 			}
 			return nil

@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 )
 
 const (
@@ -48,6 +50,46 @@ func (w *wal) open() error {
 	return err
 }
 
+// reclaim runs only after a successful mount, under the directory lock.
+// An interrupted cleanup is safe to retry on the next successful mount.
+func (w *wal) reclaim() {
+	entries, err := os.ReadDir(w.dir)
+	if err != nil {
+		return
+	}
+	current := w.state.name()
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == current || !entry.Type().IsRegular() {
+			continue
+		}
+		if !strings.HasPrefix(name, ".pending-") && !strings.HasPrefix(name, ".rotate-") {
+			number, ok := strings.CutSuffix(name, ".wal")
+			if !ok || len(number) != 16 {
+				continue
+			}
+			base, err := strconv.ParseUint(number, 16, 64)
+			if err != nil || base >= w.state.Base {
+				continue
+			}
+		}
+		_ = os.Remove(filepath.Join(w.dir, name))
+	}
+}
+
+// Normal seals retire the old file immediately. Recovery defers retirement
+// until Open has validated and installed the complete recovered generation.
+func (w *wal) checkpoint(root Digest, h indexHeader, cut int64) error {
+	old := w.state.name()
+	if err := w.rotate(root, h, cut); err != nil {
+		return err
+	}
+	if err := os.Remove(filepath.Join(w.dir, old)); err != nil {
+		return err
+	}
+	return syncDir(w.dir)
+}
+
 // Switch generations only after remote CAS. The data file must be durable
 // under its new name before the witness can refer to it. Concurrent writes
 // after the snapshot are copied verbatim and keep their original sequence.
@@ -82,17 +124,11 @@ func (w *wal) rotate(root Digest, h indexHeader, cut int64) error {
 	if err = replace(w.dir, stateFile, checkedRecord(next)); err != nil {
 		return err
 	}
-	old, name := w.file, w.state.name()
+	old := w.file
 	w.file, w.state, w.end = f, next, w.end-cut
 	adopted = true
 	if old != nil {
-		if err = old.Close(); err != nil {
-			return err
-		}
-		if err = os.Remove(filepath.Join(w.dir, name)); err != nil {
-			return err
-		}
-		return syncDir(w.dir)
+		return old.Close()
 	}
 	return nil
 }

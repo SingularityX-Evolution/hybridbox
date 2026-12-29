@@ -203,6 +203,15 @@ func TestNegotiationAndBounds(t *testing.T) {
 	p.finish(errProtocol)
 }
 
+func TestNBDCommandFlags(t *testing.T) {
+	v := mount(t, options(t, NewMemoryBackend(), 1))
+	p := connect(t, v)
+	p.command(cmdRead, flagFUA, 0, 1, nil, nbdEINVAL)
+	p.command(cmdFlush, flagFUA, 0, 0, nil, 0)
+	p.submit(cmdDisc, flagFUA, 0, 0, nil)
+	p.finish(errProtocol)
+}
+
 func TestNBDRoundTrip(t *testing.T) {
 	b := NewMemoryBackend()
 	v := mount(t, options(t, b, 1))

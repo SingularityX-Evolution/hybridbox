@@ -103,6 +103,8 @@ func decodeIndex(m Manifest, data []byte) (index, error) {
 	return idx, nil
 }
 
+// Return ctx.Err() directly on interruption. A wrapped error records three
+// completed failures, even if the last waiter leaves before publication.
 func getVerified(ctx context.Context, b ObjectBackend, key Digest, off, n int64, want Digest) ([]byte, error) {
 	var err error
 	for range 3 {
@@ -111,6 +113,9 @@ func getVerified(ctx context.Context, b ObjectBackend, key Digest, off, n int64,
 		}
 		var data []byte
 		data, err = b.GetRange(ctx, key, off, n)
+		if canceled := ctx.Err(); canceled != nil {
+			return nil, canceled
+		}
 		if err == nil {
 			if int64(len(data)) == n && equalHash(data, want) {
 				return data, nil

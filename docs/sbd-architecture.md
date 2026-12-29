@@ -73,7 +73,10 @@ Use one private connection per export.
   offset` after validating the offset to avoid unsigned overflow.
 - Process commands in wire order. One volume mutation lock covers all
   overlapping ranges, including partial-page read-modify-write. Parallel
-  readers share a stable mapping. The server echoes the request cookie.
+  readers hold a shared lock across every page in a request, including
+  cold misses. This preserves one snapshot but can delay writers and
+  seals. A future multi-queue design must pin the mapping and validate
+  its generation before caching a result. The server echoes the request cookie.
   Oversized options above 1 MiB and oversized WRITE bodies cause a hard
   disconnect before allocation. Consume bounded invalid WRITE payloads
   before parsing another header. DISC has no reply or implicit seal.
@@ -81,6 +84,10 @@ Use one private connection per export.
   and `NBD_CMD_TRIM` each form one WAL frame. A full-page discard reads
   back as zero. Partial discards preserve both edges. With
   `NBD_CMD_FLAG_FUA`, wait for local durability before replying.
+  This export uses a stricter profile than the [NBD command flags
+  specification](https://github.com/NetworkBlockDevice/nbd/blob/master/doc/proto.md#command-flags).
+  READ with FUA returns EINVAL, DISC requires zero flags, and FLUSH
+  accepts FUA. Clients that set FUA on every request are incompatible.
   `NBD_CMD_FLUSH` captures the current sequence under the same lock and
   waits for that entire prefix. A rejected admission is reported again by
   the next FLUSH. WAL append and sync failures stop further I/O until
@@ -143,6 +150,9 @@ leave additional valid writes.
    epoch whose sequence lies within the durable prefix and whose chain
    matches the local frame at that sequence. Complete WAL rotation before
    resuming. Refuse divergent history. Keep the original evidence for repair.
+5. Only after successful recovery, use the exclusive directory lock to
+   reclaim temporary witness and rotation files and WAL generations older
+   than the installed base. Cleanup is best effort.
 
 The witness detects truncation even at a valid frame boundary. Checksums
 detect accidental corruption. The design assumes trusted local storage and
@@ -209,7 +219,9 @@ and the [R2 compatibility matrix](https://developers.cloudflare.com/r2/api/s3/ap
 An ETag alone is insufficient for chunk verification. Missing data, a short
 response or a bit flip exhausts a budget of three range attempts, returns
 `NBD_EIO` and quarantines the mount. No read error may turn into a
-successful zero fill. Cancellation aborts the operation. Investigate a
+successful zero fill. A canceled reader leaves the shared fetch running
+until its last waiter cancels. An abandoned fetch cannot populate the
+cache or replace a newer request. Investigate a
 quarantine and verify backend health before remounting.
 
 ## 4. Single-writer fencing and atomic publication
