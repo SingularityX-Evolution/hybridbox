@@ -174,6 +174,23 @@ test('the palette offers only what is allowed and finds commands in both languag
   for (const id of ['create', 'stop:web', 'start:job', 'terminal:web', 'addComputer', 'invite', 'share:web']) assert.ok(!ids().includes(id), id);
   ui.app.authorized = false; assert.deepEqual(plain(ids()), ['keys'], 'without a session only the person\'s own settings');
 });
+test('storage is searchable in both languages only while its button is available', () => {
+  const ui = ready(load());
+  const open = ui.node('storage-open');
+  let clicks = 0;
+  open.addEventListener('click', () => clicks++);
+  for (const title of require('./i18n.js').hbxWords['palette.storage']) {
+    const [command] = ui.work.search(ui.work.commands(), title);
+    assert.equal(command.id, 'storage');
+    command.run();
+  }
+  assert.equal(clicks, 2);
+  for (const key of ['hidden', 'disabled']) {
+    open[key] = true;
+    assert.ok(!ui.work.commands().some(item => item.id === 'storage'));
+    open[key] = false;
+  }
+});
 test('signing out or changing the workspace takes messages and their undo along', () => {
   const ui = ready(load()); let undone = 0; ui.work.notify('ana', {undo: () => undone++}); assert.equal(ui.node('toast').hidden, false);
   ui.work.forget(); assert.equal(ui.node('toast').hidden, true); ui.work.runUndo(); assert.equal(undone, 0);

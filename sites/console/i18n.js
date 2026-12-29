@@ -972,6 +972,7 @@ const hbxWords = {
   'palette.open': ['打开', 'Open'],
   'palette.create': ['创建实例', 'Create sandbox'],
   'palette.addComputer': ['添加计算节点', 'Add computer'],
+  'palette.storage': ['管理数据源', 'Manage storage profiles'],
   'palette.quotas': ['配额', 'Quotas'],
   'palette.invite': ['邀请成员', 'Invite people'],
   'palette.newTeam': ['新建团队工作空间', 'New team workspace'],

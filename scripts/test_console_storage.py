@@ -1,4 +1,6 @@
 """Exercise the HTTP boundary with a fake HTTPS control service."""
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 from unittest.mock import Mock, patch
 
@@ -86,9 +88,27 @@ class StorageHTTPTest(HTTPFixture):
         self.assertEqual(self.request('DELETE', ITEM, {'value': 'hidden'}, self.headers)[0], 400)
         self.assertEqual(self.request('POST', ITEM, PROFILE)[0], 405)
         self.assertEqual(self.request('POST', SECRETS, SECRET, {'Content-Type': 'text/plain'})[0], 415)
+        for length in ('0', '-1'):
+            status, _, error = self.request('POST', SECRETS, b'', {'Content-Length': length})
+            self.assertEqual((status, error['error']['code']), (400, 'invalid_length'))
         self.assertEqual(self.request('POST', PROFILES, b' ' * (console.MAX_BODY + 1))[0], 413)
         self.assertEqual(self.request('POST', SECRETS, b'{"id":"a","name":"a","name":"b"}')[0], 400)
         self.connection.request.assert_not_called()
+
+    def test_expired_local_control_token_does_not_expire_browser_session(self):
+        self.login()
+        self.upstream(401, {'code': 'unauthorized', 'message': 'private'})
+        status, _, result = self.request('GET', PROFILES)
+        self.assertEqual((status, result['error']['code']), (503, 'control_auth_expired'))
+        self.assertIn('dev.py up', result['error']['message'])
+        self.assertNotIn('private', str(result))
+        self.assertEqual(self.request('GET', '/api/session')[0], 200)
+
+    def test_projection_tolerates_incomplete_profiles(self):
+        for config in (None, [], 'private'):
+            self.assertEqual(console.public_storage(dict(PROFILE, layerfs=config), True)['layerfs'], {})
+        for row in ({}, {'id': None}, {'id': []}, {'driver': []}):
+            self.assertNotIn('meta_url', console.public_storage(dict(row, meta_url='host://private'), True))
 
     def test_reject_unknown_fields_plaintext_and_confused_drivers(self):
         self.login()
@@ -158,6 +178,47 @@ class StorageHTTPTest(HTTPFixture):
 
 
 class MountedCreateTest(ServiceFixture):
+    def assert_control_failure(self, status, code, expected, retained):
+        config = {'url': 'https://control.example.test', 'token': 'session-bearer', 'ca_file': 'test-ca'}
+        (self.state / 'alice.json').write_text(json.dumps(config))
+        body = dict(self.body(), mounts=[dict(profile_id='data', target='/data/data')])
+        with patch('console.ssl.create_default_context'), patch('console.http.client.HTTPSConnection') as connect:
+            response = connect.return_value.getresponse.return_value
+            response.status = status
+            response.read.return_value = json.dumps({'code': code, 'message': 'private'}).encode()
+            if not status:
+                connect.return_value.getresponse.side_effect = TimeoutError('private')
+            with self.assertRaises(console.APIError) as raised:
+                self.app.create(body)
+        error = raised.exception
+        self.assertEqual((error.status, error.code), expected)
+        self.assertNotIn('private', error.message)
+        self.assertEqual(len(self.lab.saved[0]['create_intents']), 1)
+        self.assertEqual(len(self.lab.data['create_intents']), int(retained))
+        self.assertEqual(self.lab.saved[-1]['create_intents'], self.lab.data['create_intents'])
+        self.assertEqual(bool(self.app.inventory(self.lab, [])['unresolved']), retained)
+
+    def test_local_auth_expiry_releases_intent(self):
+        self.assert_control_failure(401, 'invalid_token', (503, 'control_auth_expired'), False)
+
+    def test_sso_auth_expiry_remains_unauthorized_and_releases_intent(self):
+        self.app.user = dict(project='poc', subject='alice', role='owner')
+        self.assert_control_failure(401, 'unauthorized', (401, 'unauthorized'), False)
+
+    def test_deterministic_rejections_keep_codes_and_release_intents(self):
+        for status, code in [(400, 'invalid_mount'), (403, 'forbidden'), (404, 'not_found'),
+                             (409, 'quota_exceeded'), (429, 'rate_limited')]:
+            with self.subTest(status=status):
+                self.assert_control_failure(status, code, (status, code), False)
+
+    def test_uncertain_outcomes_retain_persisted_intent(self):
+        for status, code in [(500, 'internal'), (502, 'unknown'), (503, 'database_unavailable'), (None, 'timeout')]:
+            with self.subTest(status=status):
+                expected = {502: 'control_error', None: 'backend_unavailable'}.get(status, code)
+                self.assert_control_failure(status, code, (status or 503, expected), True)
+                self.lab.data['create_intents'].clear()
+                self.lab.saved.clear()
+
     def test_independent_mount_policy_and_idempotency(self):
         mounts = [dict(profile_id='data', target='/data/data'),
                   dict(profile_id='work', target='/data/output', required=False, read_only=False)]
@@ -192,6 +253,34 @@ class MountedCreateTest(ServiceFixture):
                          dict(egress_mode='relay', egress_profile_id='egp-test', proxy_public_web=True,
                               egress_node_id='exit', allow_public_internet=False))
         self.assertEqual(self.lab.data['create_intents'], [])
+
+    def test_malformed_probe_fails_closed(self):
+        for raw in ('private', None, '[]', 'null', '{}', '{"mounts":{}}', '{"mounts":[null]}',
+                    '{"mounts":[{"target":[],"options":1}]}'):
+            self.app.guest_exec = Mock(return_value=dict(state='completed', exit_code=0, stdout=raw))
+            result = self.app.mounts('sbx-owned')
+            self.assertEqual((result['state'], result['mounts'], result['healthy']), ('unknown', [], False))
+            self.assertNotIn('private', str(result))
+
+    def test_embedded_probe_reports_last_mount_and_both_read_only_flags(self):
+        self.lab.catalog[0]['boot_id'] = 'boot'
+        for vfs, superblock, expected in [('rw', 'rw', False), ('rw,nosuid', 'nodev,ro', True), ('ro,nodev', 'rw', True)]:
+            with self.subTest(vfs=vfs, superblock=superblock):
+                info = ('1 0 8:0 / /workspace ro - ext4 bottom ro\n'
+                        f'2 1 8:1 / /workspace {vfs} - fuse.sshfs top {superblock}\n')
+
+                def guest(_, argv):
+                    output = StringIO()
+                    with patch('builtins.open', side_effect=[StringIO(info), StringIO('boot')]), \
+                            patch('sys.argv', ['-c', argv[-1]]), patch('os.access', return_value=True), \
+                            patch('os.statvfs', return_value=Mock(f_blocks=2, f_frsize=8, f_bavail=1)), \
+                            redirect_stdout(output):
+                        exec(argv[-2], {})
+                    return dict(state='completed', exit_code=0, stdout=output.getvalue())
+
+                self.app.guest_exec = guest
+                row, = self.app.mounts('sbx-owned')['mounts']
+                self.assertEqual((row['filesystem'], row['read_only']), ('fuse.sshfs', expected))
 
     def test_probe_limits_results_to_declared_targets_and_drops_sources(self):
         self.lab.catalog[0]['mounts'] = [dict(dataset='reports', target='/data/input', required=True)]

@@ -46,7 +46,7 @@ function load(overrides = {}) {
   vm.runInContext(fs.readFileSync(__dirname + '/work.js', 'utf8'), context);
   vm.runInContext(source + '\nglobalThis.testing={nodeCreation,computerParts,renderComputer,openCreate,openNodePair,retryNodePair,nodePair,nodePairCommand,activeNodePairCommand,parseSupportedTargets,selectNodePlatform,sessionPlatformLabel,nodeDisplayState,nodeOnline,nodeRuntimeReady,nodeAccessReady,usableNode,setNodePairSession,renderNodePair,renderNodePending,approveNodePair,cancelNodePair,closeNodePair,pollNodePair,app,sendInput,connectTerminal,disposeTerminal,stopTerminal,encodeBytes,decodeBytes,bytes,canWrite,isOwner,canManageLimits,quotaLabel,renderMetrics,renderAdminControls,openLimits,saveLimits,showSSO,safeAvatarURL,formatIdentityName,discoverLogin,clearPrivateState,renderSandboxes,filteredSandboxes,routeFromSearch,applyInitialRoute,loginLocation,redirectToLogin,refresh,clampSidecarWidth,sidecarWidthMax,applySidecarWidth,syncSplitLayout,setSidecarWidth,setSidecarCollapsed,toggleSidecarCollapsed,resizeSidecarByKey,initSidecarLayout,fitTerminal,closeFilePreview,filteredFileEntries,parentDirectory,renderFiles,renderDetail,browse,changeTab,node:document.getElementById,setAPI:fn=>{api=fn;}};', context);
   vm.runInContext('Object.assign(testing, {renderNodes:(...args)=>renderNodes(...args),renderOperations:(...args)=>renderOperations(...args),checkMounts:(...args)=>checkMounts(...args),openShares:(...args)=>openShares(...args),closeShares:(...args)=>closeShares(...args),saveShare:(...args)=>saveShare(...args),revokeShare:(...args)=>revokeShare(...args),canAccess:(...args)=>canAccess(...args),lifecycle:(...args)=>lifecycle(...args),applySession:(...args)=>applySession(...args),switchWorkspace:(...args)=>switchWorkspace(...args),setWorkspaceMenuOpen:(...args)=>setWorkspaceMenuOpen(...args),openTeamDialog:(...args)=>openTeamDialog(...args),submitTeamCreate:(...args)=>submitTeamCreate(...args),slugifyWorkspaceName:(...args)=>slugifyWorkspaceName(...args),validWorkspaceSlug:(...args)=>validWorkspaceSlug(...args),changeView:(...args)=>changeView(...args),loadMembersView:(...args)=>loadMembersView(...args),loadMembersList:(...args)=>loadMembersList(...args),loadInvitesList:(...args)=>loadInvitesList(...args),updateMemberRole:(...args)=>updateMemberRole(...args),removeMember:(...args)=>removeMember(...args),createInvite:(...args)=>createInvite(...args),revokeInvite:(...args)=>revokeInvite(...args),clearLatestInvite:(...args)=>clearLatestInvite(...args),inviteFromSearch:(...args)=>inviteFromSearch(...args),hasInviteSearchParam:(...args)=>hasInviteSearchParam(...args),openInviteAccept:(...args)=>openInviteAccept(...args),acceptInvite:(...args)=>acceptInvite(...args),dismissInviteAccept:(...args)=>dismissInviteAccept(...args),refreshWorkspaceTelemetry:(...args)=>refreshWorkspaceTelemetry(...args),extractQuotaRows:(...args)=>extractQuotaRows(...args),extractMeteringSummary:(...args)=>extractMeteringSummary(...args),reconcileSessionFromServer:(...args)=>reconcileSessionFromServer(...args),isProjectScopedAPI:(...args)=>isProjectScopedAPI(...args),api:(...args)=>api(...args),clampListWidth:(...args)=>clampListWidth(...args),applyListWidth:(...args)=>applyListWidth(...args),setListWidth:(...args)=>setListWidth(...args),setListCollapsed:(...args)=>setListCollapsed(...args),toggleListCollapsed:(...args)=>toggleListCollapsed(...args),resizeListByKey:(...args)=>resizeListByKey(...args),initListLayout:(...args)=>initListLayout(...args),cancelFileRequest:(...args)=>cancelFileRequest(...args),observedProjectQuotaFloor:(...args)=>observedProjectQuotaFloor(...args),reconcileProjectQuotaUsage:(...args)=>reconcileProjectQuotaUsage(...args),renderControlPlaneQuotas:(...args)=>renderControlPlaneQuotas(...args),renderMembersTelemetry:(...args)=>renderMembersTelemetry(...args),renderInvites:(...args)=>renderInvites(...args),terminalScreenReaderEnabled:(...args)=>terminalScreenReaderEnabled(...args),setTerminalScreenReader:(...args)=>setTerminalScreenReader(...args),setupTerminal:(...args)=>setupTerminal(...args),select:(...args)=>select(...args),hbxWorkbench,openPreviewTab:(...args)=>openPreviewTab(...args),openPreviewNewWindow:(...args)=>openPreviewNewWindow(...args),safePreviewURL:(...args)=>safePreviewURL(...args),validatePreviewPort:(...args)=>validatePreviewPort(...args),normalizePreviewPath:(...args)=>normalizePreviewPath(...args),sandboxPorts:(...args)=>sandboxPorts(...args),renderPorts:(...args)=>renderPorts(...args),setCenterMenuOpen:(...args)=>setCenterMenuOpen(...args),membersState,invitesState,pendingInvite});', context);
-  vm.runInContext('Object.assign(testing, {openStorage, storageState, storageEditor, storageDetails, storageProfilePayload, readMountRows, mountRows, renderMounts});', context);
+  vm.runInContext('Object.assign(testing, {openStorage, loadStorage, disableActions, storageState, storageEditor, storageDetails, storageProfilePayload, readMountRows, mountRows, renderMounts});', context);
   return Object.assign(context.testing, {document, stored});
 }
 function terminal() { return {id: 'test-session', closed: false, ready: true, pendingBytes: 0, sending: Promise.resolve(), abort: new AbortController(), term: {options: {}}, observer: {disconnect() {}}}; }
@@ -4122,12 +4122,17 @@ test('Clash creates with an opaque profile and keeps credentials out of browser 
   assert.doesNotMatch(JSON.stringify([submitted, ui.app.createFingerprint, [...ui.stored]]), /synthetic/);
 });
 
-function storageUI() {
-  const ui = load({crypto: {randomUUID: () => 'storage-request'}});
+function storageUI(overrides = {}) {
+  const ui = load({crypto: {randomUUID: () => 'storage-request'}, ...overrides});
   onboardingOwner(ui);
   ui.app.data = {project: ui.app.user.project, nodes: [linuxNode('amd64')], storage: [], operations: [], sandboxes: []};
   ui.storageState.secrets = ['key', 'hosts'].map(id => ({id, name: id, project: ui.app.user.project}));
   ui.storageNodes = () => descendants(ui.node('storage-body'));
+  ui.storageButtons = () => ui.storageNodes().filter(node => node.tagName === 'BUTTON');
+  ui.document.body = ui.document.createElement('body');
+  ui.node('storage-dialog').append(ui.node('storage-body'), ui.node('storage-close'));
+  ui.node('storage-body').querySelector = selector => ui.storageNodes().find(node =>
+    !node.disabled && selector.includes(node.tagName.toLowerCase() + ':not([disabled])'));
   ui.field = name => ui.storageNodes().find(node => node.name === name);
   ui.submitStorage = () => ui.storageNodes().find(node => node.tagName === 'FORM').events.get('submit')({preventDefault() {}});
   ui.fill = values => { for (const [field, value] of Object.entries(values)) ui.field(field).value = value; };
@@ -4251,6 +4256,207 @@ test('the directory and profile inspector render text only and confirm typed rem
   ui.app.user.role = 'operator';
   ui.storageDetails(profile);
   assert.equal(buttons().length, 1);
+});
+
+test('staggered workspace conflicts during one directory load share one identity check', async () => {
+  const replies = [];
+  let checks = 0;
+  const ui = storageUI({fetch: path => {
+    if (path === '/api/session') {
+      checks++;
+      return {ok: false, status: 503, json: async () => ({error: 'unavailable'})};
+    }
+    return new Promise(resolve => replies.push(resolve));
+  }});
+  const pending = ui.openStorage();
+  assert.equal(replies.length, 2);
+  const conflict = {ok: false, status: 409, json: async () => ({error: {code: 'workspace_changed'}})};
+  ui.app.identityPendingSync = true;
+  replies[0](conflict);
+  await pending;
+  await new Promise(setImmediate);
+  assert.equal(checks, 1);
+  assert.equal(ui.app.syncingIdentity, false);
+  assert.equal(ui.app.identityPendingSync, true);
+  replies[1](conflict);
+  await new Promise(setImmediate);
+  assert.equal(ui.app.bindingDriftSeq, 2);
+  assert.equal(checks, 1);
+});
+
+test('late storage responses cannot update a blocked, signed-out or changed workspace', async () => {
+  for (const change of [app => app.identityPendingSync = true, app => app.authorized = false,
+    app => app.user.project = 'other', app => app.authEpoch++]) {
+    const ui = storageUI();
+    const {profiles, secrets} = ui.storageState, original = ui.app.data.storage;
+    ui.setAPI(async () => [{id: 'late', name: 'late'}]);
+    const pending = ui.openStorage();
+    change(ui.app);
+    await pending;
+    assert.equal(ui.storageState.profiles, profiles);
+    assert.equal(ui.storageState.secrets, secrets);
+    assert.equal(ui.app.data.storage, original);
+    assert.doesNotMatch(treeText(ui.node('storage-body')), /late/);
+  }
+});
+
+test('invalid collections and profile details never replace the storage directory or mount options', async () => {
+  for (const [id, profiles, secrets] of [['', {}, []], ['', [], null], ['', [null], []],
+    ['data', []], ['data', null], ['data', 'data'], ['data', {id: 'other'}]]) {
+    const ui = storageUI();
+    const before = {...ui.storageState}, original = ui.app.data.storage;
+    ui.setAPI(async path => path === '/api/storage-secrets' ? secrets : profiles);
+    ui.node('storage-dialog').showModal();
+    await ui.loadStorage(id);
+    assert.equal(ui.node('storage-error').hidden, false);
+    assert.equal(ui.storageState.profiles, before.profiles);
+    assert.equal(ui.storageState.secrets, before.secrets);
+    assert.equal(ui.app.data.storage, original);
+  }
+});
+
+test('a foreign profile, reference or detail starts one reconciliation without rendering the row', async () => {
+  for (const source of ['storage-profiles', 'storage-secrets', 'storage-profiles/data']) {
+    const ui = storageUI();
+    const row = {id: 'data', name: 'foreign-row', project: 'other'};
+    let checks = 0;
+    ui.setAPI(async path => {
+      if (path === '/api/session') { checks++; throw Error('unavailable'); }
+      if (path !== '/api/' + source) return [];
+      return source.endsWith('/data') ? row : [row];
+    });
+    ui.node('storage-dialog').showModal();
+    await ui.loadStorage(source.endsWith('/data') ? 'data' : '');
+    assert.equal(checks, 1);
+    assert.equal(ui.node('storage-dialog').open, false);
+    assert.equal(ui.storageState.profiles.length + ui.storageState.secrets.length, 0);
+    assert.doesNotMatch(treeText(ui.node('storage-body')), /foreign-row/);
+  }
+});
+
+test('same-project demotion removes editors and deletion controls and closes creation for viewers', () => {
+  for (const role of ['operator', 'viewer']) for (const view of ['editor', 'delete', 'confirm']) {
+    const ui = storageUI();
+    const profile = {id: 'data', name: 'reports', driver: 'layerfs'};
+    ui.app.data.storage = ui.storageState.profiles = [profile];
+    ui.node('create-dialog').showModal();
+    ui.node('mount-add').events.get('click')();
+    ui.node('storage-dialog').showModal();
+    if (view === 'editor') ui.storageEditor(true);
+    else ui.storageDetails(profile);
+    if (view === 'confirm') ui.storageButtons().at(-1).events.get('click')();
+    assert.equal(ui.storageButtons().length, 2);
+    ui.app.user.role = role;
+    ui.renderAdminControls();
+    assert.equal(ui.storageButtons().length, 1);
+    assert.ok(!ui.storageNodes().some(node => ['FORM', 'INPUT', 'SELECT', 'DL'].includes(node.tagName)));
+    assert.match(treeText(ui.node('storage-body')), /reports/);
+    assert.equal(ui.node('create-dialog').open, role === 'operator');
+    assert.equal(ui.mountRows.length, role === 'operator' ? 1 : 0);
+  }
+});
+
+test('disabling actions freezes storage controls and mount actions but permits closing', () => {
+  const ui = storageUI();
+  ui.node('storage-dialog').showModal();
+  ui.storageEditor(true);
+  const controls = ui.storageNodes().filter(node => ['BUTTON', 'INPUT', 'SELECT'].includes(node.tagName));
+  ui.document.querySelectorAll = selector => controls.filter(node => selector.includes('#storage-body ' + node.tagName.toLowerCase()));
+  ui.field('id').value = 'draft';
+  ui.field('driver').disabled = true;
+  ui.app.connected = false;
+  ui.disableActions();
+  ui.disableActions();
+  for (const id of ['storage-open', 'mount-add', 'mount-manage']) assert.equal(ui.node(id).disabled, true);
+  assert.ok(controls.length && controls.every(node => node.disabled));
+  assert.ok(!ui.node('storage-close').disabled);
+  ui.app.connected = true;
+  ui.renderAdminControls();
+  assert.equal(ui.field('id').value, 'draft');
+  assert.equal(ui.field('id').disabled, false);
+  assert.equal(ui.field('driver').disabled, true);
+});
+
+test('storage keeps focus inside after inspect, back, cancel, error, refresh, save and deletion', async () => {
+  const ui = storageUI();
+  ui.app.loading = true;
+  const profile = {id: 'data', name: 'reports', driver: 'layerfs'};
+  let fail = false, saved = false, deleted = false;
+  ui.setAPI(async (path, body, options) => {
+    if (fail) throw Error('unavailable');
+    if (options?.method === 'DELETE') { deleted = true; return {}; }
+    if (body) { saved = true; return {}; }
+    if (path === '/api/storage-profiles/data') return profile;
+    if (path === '/api/storage-secrets') return [{id: 'key'}];
+    return deleted ? [] : [profile];
+  });
+  const inside = () => assert.ok(ui.node('storage-dialog').contains(ui.document.activeElement));
+  const click = async index => {
+    const button = ui.storageButtons().at(index);
+    button.focus();
+    await button.events.get('click')();
+    inside();
+  };
+  await ui.openStorage();
+  assert.equal(ui.document.activeElement, ui.node('storage-close'));
+  await click(1);
+  await click(0);
+  assert.equal(ui.document.activeElement, ui.storageButtons()[0]);
+  await click(0);
+  assert.equal(ui.document.activeElement, ui.field('id'));
+  await click(0);
+  fail = true;
+  await click(1);
+  assert.equal(ui.node('storage-error').hidden, false);
+  fail = false;
+  await click(0);
+  await click(-1);
+  ui.fill({id: 'reference', name: 'reports'});
+  await ui.submitStorage();
+  assert.ok(saved);
+  inside();
+  await click(1);
+  await click(-1);
+  await click(0);
+  await click(-1);
+  await click(-1);
+  assert.ok(deleted);
+  assert.equal(ui.storageState.profiles.length, 0);
+});
+
+test('closing storage restores the nested mount opener or recovers focus from the body', async () => {
+  for (const nested of [true, false]) {
+    const ui = storageUI();
+    ui.setAPI(async () => []);
+    const opener = ui.node(nested ? 'mount-manage' : 'storage-open');
+    if (nested) {
+      ui.node('create-dialog').showModal();
+      opener.closest = selector => selector === 'dialog[open]' ? ui.node('create-dialog') : null;
+    }
+    opener.focus();
+    await opener.events.get('click')();
+    ui.node('storage-dialog').close();
+    if (!nested) ui.document.body.focus();
+    ui.node('storage-dialog').events.get('close')();
+    assert.equal(ui.document.activeElement, opener);
+    assert.equal(ui.storageState.opener, null);
+  }
+});
+
+test('both host schemes force required even when tampered with, while typed read-only mounts can be optional', () => {
+  const ui = storageUI();
+  ui.app.data.storage = [{id: 'one', meta_url: 'host://one'}, {id: 'two', meta_url: 'host-readonly://two'},
+    {id: 'typed', driver: 'juicefs', read_only: true}];
+  ui.node('mount-add').events.get('click')();
+  const row = ui.mountRows[0];
+  for (const id of ['one', 'typed', 'two']) {
+    row.profile.value = id;
+    row.profile.events.get('change')();
+    assert.equal(row.required.disabled, id !== 'typed');
+    if (id !== 'typed') assert.equal(row.required.checked, true);
+    row.required.checked = false;
+    assert.equal(ui.readMountRows()[0].required, id !== 'typed');
+  }
 });
 
 test('switching workspace discards in-flight data sources and unsaved mount rows', async () => {

@@ -207,7 +207,10 @@ STORAGE_REQUIRED = {
     'sshfs': ('host', 'user', 'remote_path', 'private_key_secret_ref'),
     'ossfs': ('endpoint', 'bucket', 'access_key_id_secret_ref', 'secret_access_key_secret_ref'),
 }
+CONTROL_AUTH_EXPIRED = 'The development sign-in has expired. Run dev.py up and try again.'
 STORAGE_ERRORS = {
+    'quota_exceeded': 'Free resources or ask the project owner to adjust the quota.',
+    'rate_limited': 'Too many requests. Wait a moment and try again.',
     'invalid_secret_ref': 'Storage secret reference is unavailable.',
     'profile_in_use': 'A sandbox or pending operation still references this profile.',
     'immutable_secret': 'Storage secret ID is unavailable.',
@@ -300,10 +303,10 @@ def public_storage(row, profile, summary=False):
         return result
     result['read_only'] = row.get('read_only', True) is not False
     driver = row.get('driver')
-    if driver in STORAGE_FIELDS:
+    if isinstance(driver, str) and driver in STORAGE_FIELDS:
         result['driver'] = driver
         if not summary:
-            config = row.get(driver, {})
+            config = row.get(driver) if isinstance(row.get(driver), dict) else {}
             result[driver] = {k: v for k, v in config.items() if k in STORAGE_FIELDS[driver]
                               and type(v) in (str, bool, int)
                               and (not k.endswith('_secret_ref') or valid_id(v))
@@ -311,7 +314,7 @@ def public_storage(row, profile, summary=False):
                               and (k != 'host' or not re.search(r'[@/?#\\]', str(v)))}
     elif not driver:
         # Historical metadata URLs can contain internal host names and local paths.
-        if row.get('meta_url') in ('host://' + row['id'], 'host-readonly://' + row['id']):
+        if isinstance(row.get('id'), str) and row.get('meta_url') in ('host://' + row['id'], 'host-readonly://' + row['id']):
             result['meta_url'] = row['meta_url']
         elif not summary and valid_id(row.get('secret_ref')):
             result['secret_ref'] = row['secret_ref']
@@ -449,6 +452,9 @@ class Console:
         try:
             connection.request(method, path, json.dumps(body).encode() if body is not None else None, headers)
             response = connection.getresponse()
+            # A local control login can expire while the browser session remains valid.
+            if response.status == 401 and not hasattr(self, 'user'):
+                raise APIError(503, 'control_auth_expired', CONTROL_AUTH_EXPIRED)
             raw = response.read(4 * 1024 * 1024 + 1)
             if len(raw) > 4 * 1024 * 1024:
                 raise APIError(502, 'backend_unavailable', 'Invalid control response.')
@@ -980,7 +986,8 @@ class Console:
                                  '--memory', str(memory), '--disk', '1', '--idempotency-key', key)
             except (APIError, RuntimeError) as error:
                 rejection = error if isinstance(error, APIError) else sizing_cli_error(str(error))
-                if rejection and rejection.status in (400, 403, 409):
+                if rejection and (rejection.status in (400, 401, 403, 404, 409, 429)
+                                  or rejection.code == 'control_auth_expired'):
                     lab.data['create_intents'].remove(intent)
                     lab.persist()
                     if rejection is not error:
@@ -1154,7 +1161,8 @@ def unescape(s): return re.sub(r'\\\\([0-7]{3})',lambda m: chr(int(m[1],8)),s)
 for line in open('/proc/self/mountinfo'):
  left,right=line.rstrip().split(' - ',1); a=left.split(); b=right.split()
  if unescape(a[4]) in targets:
-  item=dict(target=unescape(a[4]),filesystem=b[0],options=a[5],accessible=False)
+  ro='ro' in a[5].split(',') or (len(b)>2 and 'ro' in b[2].split(','))
+  item=dict(target=unescape(a[4]),filesystem=b[0],options='ro' if ro else 'rw',accessible=False)
   try:
    fs=os.statvfs(item['target']); item['accessible']=os.access(item['target'],os.R_OK|os.X_OK)
    item['total_bytes']=fs.f_blocks*fs.f_frsize; item['available_bytes']=fs.f_bavail*fs.f_frsize
@@ -1163,19 +1171,32 @@ for line in open('/proc/self/mountinfo'):
 print(json.dumps(dict(mounts=out,boot_id=open('/proc/sys/kernel/random/boot_id').read().strip())))
 """
         result = self.guest_exec(ident, ['python3', '-c', script, json.dumps(list(declarations))])
+        unknown = {**stamp, 'state': 'unknown', 'exit_code': -1, 'mounts': [], 'healthy': False,
+                   'error': 'Storage probe did not complete.'}
         if result['state'] != 'completed' or result['exit_code'] != 0 or result.get('truncated'):
-            return {**stamp, 'state': 'unknown', 'exit_code': -1, 'mounts': [], 'healthy': False,
-                    'error': 'Storage probe did not complete.'}
-        probe = json.loads(result['stdout'])
+            return unknown
+        try:
+            probe = json.loads(result.get('stdout'))
+        except (TypeError, ValueError, RecursionError):
+            return unknown
+        if not isinstance(probe, dict) or not isinstance(probe.get('mounts'), list):
+            return unknown
+        actual = {}
+        for item in probe['mounts']:
+            if (not isinstance(item, dict) or not isinstance(item.get('target'), str)
+                    or not isinstance(item.get('options'), str) or not isinstance(item.get('filesystem'), str)
+                    or not isinstance(item.get('accessible'), bool)):
+                return unknown
+            # Keep the last record for a covered mount, matching the path probed by statvfs.
+            actual[item['target']] = item
         current = self.owned(self.lab(), ident, 'use')
         if (any(current.get(k) != sandbox.get(k) for k in ('generation', 'boot_id', 'node_id'))
                 or current.get('observed') != 'running' or current.get('readiness') != 'ready'
                 or probe.get('boot_id') != sandbox.get('boot_id')):
             return {**stamp, 'state': 'unknown', 'exit_code': -1, 'mounts': [], 'healthy': False,
                     'error': '检查期间实例状态发生变化，请重新检查挂载。'}
-        actual = probe['mounts']
         rows = []
-        for item in actual:
+        for item in actual.values():
             if item['target'] not in declarations:
                 continue
             declaration = declarations.pop(item['target'], {})
@@ -1243,9 +1264,11 @@ class Handler(BaseHTTPRequestHandler):
         try:
             length, = self.headers.get_all('Content-Length', [])
             size = int(length)
+            if size <= 0:
+                raise ValueError
         except ValueError:
             raise APIError(400, 'invalid_length', '需要有效的请求长度')
-        if not 0 < size <= MAX_BODY:
+        if size > MAX_BODY:
             raise APIError(413, 'body_too_large', '请求超过限制')
         self.connection.settimeout(5)
         raw = self.rfile.read(size)
@@ -1378,7 +1401,7 @@ class Handler(BaseHTTPRequestHandler):
             message = str(error)
             auth = '401' in message or 'unauthorized' in message.lower() or 'invalid_token' in message
             self.respond(503, {'error': {'code': 'control_auth_expired' if auth else 'backend_unavailable',
-                         'message': '开发登录已过期，请运行 dev.py up 刷新登录后重试' if auth else
+                         'message': CONTROL_AUTH_EXPIRED if auth else
                          '后端请求未完成，请查看实例与操作记录；不要重复提交结果未知的操作'}})
 
     do_GET = do_POST = do_DELETE = dispatch

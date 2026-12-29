@@ -277,6 +277,23 @@ function canManageLimits() { return isOwner() && app.data?.limits?.can_manage ==
 function quotaLabel(value) { return value === null ? t('limit.none') : Number.isInteger(value) && value > 0 ? t('limit.max', {n: value}) : t('limit.unknown'); }
 function renderAdminControls() {
   $('storage-open').disabled = !app.connected || !app.authorized || isProjectBlocked();
+  if (!canWrite() && $('create-dialog').open) {
+    $('create-dialog').close();
+    clearMountRows();
+  }
+  $('mount-manage').disabled = !app.connected || !canWrite();
+  $('mount-add').disabled = $('mount-manage').disabled || !app.data?.storage?.length;
+  if ($('storage-dialog').open && !storageState.saving) {
+    if (storageState.writeControls && !canManageStorage()) storageDirectory();
+    if (storageState.paused && !$('storage-open').disabled) {
+      const controls = storageState.paused;
+      storageState.paused = null;
+      // Preserve the owner's draft and any fields that were disabled before the interruption.
+      if (storageState.writeControls && canManageStorage()) {
+        controls.forEach(control => { control.disabled = false; });
+      } else void loadStorage();
+    }
+  }
   const owner = isOwner(); const manageable = canManageLimits(); const inventory = owner ? app.data?.inventory : null;
   $('node-add-open').hidden = !owner; $('node-add-open').disabled = !owner || !app.connected;
   if (!owner && $('node-dialog').open) closeNodePair();
@@ -358,7 +375,18 @@ function actionButton(sandbox, action, {compact = false} = {}) {
   button.disabled = !canAccess(sandbox, 'manage') || !app.connected || !node?.online || node.revoked || sandbox.access_revoked || pending(sandbox) || (action === 'start' ? observed !== 'stopped' : observed !== 'running');
   button.addEventListener('click', () => lifecycle(sandbox, action)); return button;
 }
-function disableActions() { $('storage-open').disabled = true; app.sandboxSignature = app.nodeSignature = app.memberSignature = null; ['create-submit', 'create-open', 'terminal-connect', 'terminal-empty-connect', 'mount-refresh', 'files-refresh', 'files-up', 'file-search', 'limits-open', 'limits-save', 'limits-mode', 'limits-max', 'node-add-open', 'node-approve', 'node-pair-create', 'share-open', 'share-save', 'share-member', 'share-permission', 'invite-create-submit', 'invite-role', 'invite-ttl', 'invite-max-uses', 'members-refresh', 'team-submit', 'invite-accept-confirm'].forEach(id => { $(id).disabled = true; }); document.querySelectorAll('.row-actions button, #computer-actions button, #detail-lifecycle button, [data-root], #share-list button, #share-list select, #member-rows button, #member-rows select, #invite-rows button').forEach(button => { button.disabled = true; }); }
+function disableStorageActions() {
+  $('storage-open').disabled = $('mount-add').disabled = $('mount-manage').disabled = true;
+  const controls = document.querySelectorAll('#storage-body button, #storage-body input, #storage-body select');
+  if ($('storage-dialog').open) storageState.paused ??= [...controls].filter(control => !control.disabled);
+  controls.forEach(control => { control.disabled = true; });
+}
+function disableActions() {
+  disableStorageActions();
+  app.sandboxSignature = app.nodeSignature = app.memberSignature = null;
+  ['create-submit', 'create-open', 'terminal-connect', 'terminal-empty-connect', 'mount-refresh', 'files-refresh', 'files-up', 'file-search', 'limits-open', 'limits-save', 'limits-mode', 'limits-max', 'node-add-open', 'node-approve', 'node-pair-create', 'share-open', 'share-save', 'share-member', 'share-permission', 'invite-create-submit', 'invite-role', 'invite-ttl', 'invite-max-uses', 'members-refresh', 'team-submit', 'invite-accept-confirm'].forEach(id => { $(id).disabled = true; });
+  document.querySelectorAll('.row-actions button, #computer-actions button, #detail-lifecycle button, [data-root], #share-list button, #share-list select, #member-rows button, #member-rows select, #invite-rows button').forEach(button => { button.disabled = true; });
+}
 function formatGiB(mib) {
   if (!Number.isFinite(mib) || mib < 0) return '—';
   const gib = mib / 1024;
@@ -1771,15 +1799,18 @@ const storageRequired = {
 };
 const storageID = /^[a-z][a-z0-9-]{0,62}$/;
 const mountTarget = /^\/data\/[a-z][a-z0-9-]{0,62}$/;
-const storageState = {request: 0, saving: false, profiles: [], secrets: []};
+const storageState = {request: 0, saving: false, profiles: [], secrets: [], opener: null, writeControls: false, paused: null};
 const mountRows = [];
 
+function isHostStorage(profile) {
+  return /^host(?:-readonly)?:\/\//.test(profile?.meta_url);
+}
 function storageKind(profile) {
   if (profile.driver) return profile.driver;
-  return /^host(?:-readonly)?:\/\//.test(profile.meta_url) ? t('storage.host') : t('storage.legacy');
+  return isHostStorage(profile) ? t('storage.host') : t('storage.legacy');
 }
 function storageLocked(profile) {
-  return profile.read_only !== false || /^host(?:-readonly)?:\/\//.test(profile.meta_url);
+  return profile.read_only !== false || isHostStorage(profile);
 }
 function storageButton(key, action, style = 'button') {
   const button = el('button', style, t(key));
@@ -1883,6 +1914,9 @@ function canManageStorage() {
 }
 function clearStorage() {
   storageState.request++;
+  storageState.opener = null;
+  storageState.writeControls = false;
+  storageState.paused = null;
   storageState.profiles = [];
   storageState.secrets = [];
   storageState.saving = false;
@@ -1898,22 +1932,49 @@ function resetStorage() {
 }
 function storagePage(...nodes) {
   storageError(null);
+  storageState.writeControls = false;
+  storageState.paused = null;
   $('storage-body').replaceChildren(...nodes);
   $('storage-dialog').scrollTop = 0;
+  if (!app.connected || isProjectBlocked()) disableStorageActions();
+  if ($('storage-dialog').open && !$('storage-dialog').contains(document.activeElement)) {
+    const first = $('storage-body').querySelector('input:not([disabled]), select:not([disabled]), button:not([disabled])');
+    (first || $('storage-close')).focus();
+  }
 }
 async function loadStorage(id = '') {
   if (!app.authorized || isProjectBlocked() || storageState.saving) return;
+  const epoch = app.authEpoch, targetProject = app.user?.project || '', reconcileBudget = createReconcileBudget();
   const seq = ++storageState.request;
-  const current = () => seq === storageState.request && $('storage-dialog').open;
+  const current = () => epoch === app.authEpoch && seq === storageState.request && $('storage-dialog').open &&
+    app.authorized && !isProjectBlocked() && (app.user?.project || '') === targetProject;
+  const validate = rows => {
+    if (rows.some(row => mismatchProject(targetProject, row?.project))) {
+      if (consumeReconcileBudget(reconcileBudget)) {
+        void reconcileSessionFromServer(t('workspace.changedElsewhere'), {reconcileBudget});
+      }
+      throw problem('workspace.wrongData');
+    }
+    if (rows.some(row => !row || typeof row !== 'object' || Array.isArray(row) ||
+        typeof row.id !== 'string' || !storageID.test(row.id))) throw problem('error.invalidAnswer');
+  };
   storagePage(el('p', 'quiet', t('common.refreshing')));
   try {
     if (id) {
-      const profile = await api('/api/storage-profiles/' + encodeURIComponent(id));
-      if (current()) storageDetails(profile);
+      const profile = await api('/api/storage-profiles/' + encodeURIComponent(id), undefined, {reconcileBudget});
+      if (!current()) return;
+      validate([profile]);
+      if (profile.id !== id) throw problem('error.invalidAnswer');
+      storageDetails(profile);
       return;
     }
-    const [profiles, secrets] = await Promise.all([api('/api/storage-profiles'), api('/api/storage-secrets')]);
+    const [profiles, secrets] = await Promise.all([
+      api('/api/storage-profiles', undefined, {reconcileBudget}),
+      api('/api/storage-secrets', undefined, {reconcileBudget}),
+    ]);
     if (!current()) return;
+    if (!Array.isArray(profiles) || !Array.isArray(secrets)) throw problem('error.invalidAnswer');
+    validate([...profiles, ...secrets]);
     storageState.profiles = profiles;
     storageState.secrets = secrets;
     if (app.data) app.data.storage = profiles;
@@ -1929,6 +1990,7 @@ async function loadStorage(id = '') {
 function openStorage() {
   if (!app.authorized || !app.connected || isProjectBlocked()) return;
   text('storage-project', app.user?.project || app.data?.project || '');
+  storageState.opener = work.remember();
   $('storage-dialog').showModal();
   return loadStorage();
 }
@@ -1950,6 +2012,7 @@ async function saveStorage(path, body, form) {
     if (seq === storageState.request) {
       storageState.saving = false;
       $('storage-close').disabled = form.disabled = false;
+      if (!canManageStorage()) storageDirectory();
       storageError(error);
     }
   }
@@ -1982,8 +2045,10 @@ function storageDirectory() {
   section('storage.profiles', storageState.profiles, 'storage.newProfile', true);
   section('storage.secrets', storageState.secrets, 'storage.register', false);
   storagePage(root);
+  storageState.writeControls = canManageStorage();
 }
 function storageEditor(profile) {
+  if (!canManageStorage()) return;
   const form = el('form');
   const group = el('fieldset', 'storage-group');
   group.append(el('h3', '', t(profile ? 'storage.newProfile' : 'storage.register')),
@@ -2020,6 +2085,7 @@ function storageEditor(profile) {
     } catch (error) { storageError(error); }
   });
   storagePage(form);
+  storageState.writeControls = true;
   id.focus();
 }
 function storageDetails(profile) {
@@ -2052,6 +2118,7 @@ function storageDetails(profile) {
   }
   group.append(foot);
   storagePage(group);
+  storageState.writeControls = Boolean(profile.driver && canManageStorage());
 }
 
 function clearMountRows() {
@@ -2060,7 +2127,8 @@ function clearMountRows() {
 }
 function syncMountOptions() {
   const profiles = app.data?.storage || [];
-  $('mount-add').disabled = !profiles.length;
+  $('mount-manage').disabled = !app.connected || !canWrite();
+  $('mount-add').disabled = $('mount-manage').disabled || !profiles.length;
   text('mount-help', t(profiles.length ? 'storage.mountHelp' : 'storage.emptyProfiles'));
   for (const row of mountRows) {
     const selected = row.profile.value;
@@ -2089,6 +2157,8 @@ function addMountRow() {
     previous = profile.value ? '/data/' + profile.value : '';
     readOnly.disabled = !selected || storageLocked(selected);
     if (readOnly.disabled) readOnly.checked = true;
+    required.disabled = isHostStorage(selected);
+    if (required.disabled) required.checked = true;
   };
   const row = {profile, target, readOnly, required, sync};
   mountRows.push(row);
@@ -2107,14 +2177,20 @@ function readMountRows() {
     const target = row.target.value;
     if (!profile || !storageID.test(profile.id) || !mountTarget.test(target) || targets.has(target)) throw problem('error.code.invalid_mount');
     targets.add(target);
-    return {profile_id: profile.id, target, read_only: storageLocked(profile) || row.readOnly.checked, required: row.required.checked};
+    return {profile_id: profile.id, target, read_only: storageLocked(profile) || row.readOnly.checked,
+      required: isHostStorage(profile) || row.required.checked};
   });
 }
 $('storage-open').addEventListener('click', openStorage);
 $('mount-manage').addEventListener('click', openStorage);
 $('storage-close').addEventListener('click', () => $('storage-dialog').close());
 $('storage-dialog').addEventListener('cancel', event => { if (storageState.saving) event.preventDefault(); });
-$('storage-dialog').addEventListener('close', clearStorage);
+$('storage-dialog').addEventListener('close', () => {
+  if ($('storage-dialog').open) return;
+  const opener = storageState.opener;
+  clearStorage();
+  if (document.activeElement === document.body || opener?.node.closest?.('dialog[open]')) work.giveBack(opener);
+});
 $('mount-add').addEventListener('click', addMountRow);
 
 function openCreate(nodeID) {
