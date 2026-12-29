@@ -214,7 +214,7 @@ Developer / Sandbox
   snapshot create|list|get|delete              Manage workspace snapshots
   create [NAME] --egress creator|clash|relay|offline|host [--egress-node ID|auto] [--clash-file PATH] [--egress-profile ID]
                             [--node ID] [--runtime TYPE] [--env-id ID | --environment FILE] [--from-snapshot ID]
-                            [--cpu N] [--memory MIB] [--disk GIB] [--wait]
+                            [--storage PROFILE[=MOUNT_NAME|/data/MOUNT_NAME]] [--cpu N] [--memory MIB] [--disk GIB] [--wait]
   start|stop|force-stop|delete NAME [--no-wait] [--ready-timeout 5m]
   create, start, stop and delete wait by default. Use --yes (-y) for scripted deletes.
   resize NAME --cpu N --memory MIB [--wait]    Resize confirmed stopped compute
@@ -236,7 +236,7 @@ Developer / Sandbox
   port-forward NAME [LOCAL:]REMOTE [...]         Forward guest loopback port(s) locally
   service add NAME SERVICE --port PORT | service list
   link create SOURCE TARGET SERVICE --port PORT | link list | link revoke ID
-  storage add --file PROFILE.json | storage list
+  storage add|create --file PROFILE.json | storage list | storage get ID | storage delete ID
   usage | metering summary|ledger               Read resource usage
 
 Creator Egress

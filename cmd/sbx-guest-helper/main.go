@@ -48,6 +48,13 @@ func main() {
 			return
 		}
 	}
+	if len(os.Args) == 3 && os.Args[1] == "install-storage-plugin" {
+		if err := guest.InstallStoragePluginHelper(os.Args[2], os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "storage plugin installation rejected")
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) != 1 {
 		fmt.Fprintln(os.Stderr, "unsupported guest helper invocation")
 		os.Exit(1)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -22,6 +23,24 @@ func readJSON(path string, v any) error {
 	}
 	if e = json.Unmarshal(b, v); e != nil {
 		return fmt.Errorf("invalid JSON file %s", path)
+	}
+	return nil
+}
+
+func readStorageProfileJSON(path string, p *protocol.StorageProfile) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	dec := json.NewDecoder(f)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(p); err != nil {
+		return fmt.Errorf("invalid storage profile JSON")
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return fmt.Errorf("invalid storage profile JSON")
 	}
 	return nil
 }
@@ -111,8 +130,9 @@ func (a *app) create(ctx context.Context, args []string) error {
 	envID := fs.String("env-id", "", "advertised environment ID or image digest")
 	idem := fs.String("idempotency-key", "", "stable retry key")
 	writable := fs.Bool("writable", false, "allow writes to declared data mounts")
-	var mounts stringList
-	fs.Var(&mounts, "mount", "repeatable dataset=/data/path; required, read-only by default")
+	var mounts, storageMounts stringList
+	fs.Var(&mounts, "mount", "repeatable dataset=/data/name; required, read-only by default")
+	fs.Var(&storageMounts, "storage", "repeatable PROFILE[=MOUNT_NAME|/data/MOUNT_NAME]")
 	if e := parse(fs, args); e != nil {
 		return e
 	}
@@ -155,12 +175,39 @@ func (a *app) create(ctx context.Context, args []string) error {
 		*runtime = names[0]
 	}
 	b := protocol.Sandbox{Name: name, FromSnapshotID: fromSnapshot, NodeID: n.ID, Runtime: *runtime, Environment: env, Resources: protocol.Resources{VCPU: *cpu, MemoryMiB: *memory, DiskGiB: *disk}, TrustedLab: *trusted}
+	mountTargets := map[string]bool{}
+	addMount := func(dataset, target string) error {
+		if !protocol.ValidID(dataset) || protocol.ValidateStorageMountTarget(target) != nil || mountTargets[target] {
+			return usageError("storage mounts require a valid profile and unique /data/<mount_name> target")
+		}
+		mountTargets[target] = true
+		b.Mounts = append(b.Mounts, protocol.Mount{Dataset: dataset, Target: target, Required: true, ReadOnly: !*writable})
+		return nil
+	}
 	for _, v := range mounts {
 		parts := strings.SplitN(v, "=", 2)
 		if len(parts) != 2 {
-			return usageError("mount must be dataset=/data/path")
+			return usageError("mount must be dataset=/data/name")
 		}
-		b.Mounts = append(b.Mounts, protocol.Mount{Dataset: parts[0], Target: parts[1], Required: true, ReadOnly: !*writable})
+		if err := addMount(parts[0], parts[1]); err != nil {
+			return err
+		}
+	}
+	for _, v := range storageMounts {
+		parts := strings.SplitN(v, "=", 2)
+		if !protocol.ValidID(parts[0]) {
+			return usageError("storage must be PROFILE[=MOUNT_NAME|/data/MOUNT_NAME]")
+		}
+		target := "/data/" + parts[0]
+		if len(parts) == 2 {
+			target = parts[1]
+			if !strings.HasPrefix(target, "/data/") {
+				target = "/data/" + target
+			}
+		}
+		if err := addMount(parts[0], target); err != nil {
+			return err
+		}
 	}
 	if *idem == "" {
 		*idem = protocol.NewID("request")
@@ -340,18 +387,36 @@ func (a *app) resources(ctx context.Context, kind string, args []string) error {
 		}
 		return a.print(result)
 	case "storage":
-		if verb != "add" || *file == "" {
-			return usageError("storage add --file PROFILE.json")
+		switch verb {
+		case "get", "delete":
+			if fs.NArg() != 1 || !protocol.ValidID(fs.Arg(0)) || *file != "" {
+				return usageError("storage " + verb + " ID")
+			}
+			method := "GET"
+			if verb == "delete" {
+				method = "DELETE"
+			}
+			var result any
+			if e = c.Do(ctx, method, "/v1/storage-profiles/"+fs.Arg(0), nil, &result, ""); e != nil {
+				return e
+			}
+			return a.print(result)
+		case "add", "create":
+			if *file == "" || fs.NArg() != 0 {
+				return usageError("storage add|create --file PROFILE.json")
+			}
+			var p protocol.StorageProfile
+			if e = readStorageProfileJSON(*file, &p); e != nil {
+				return e
+			}
+			var result protocol.StorageProfile
+			if e = c.Do(ctx, "POST", "/v1/storage-profiles", p, &result, ""); e != nil {
+				return e
+			}
+			return a.print(result)
+		default:
+			return usageError("storage add|create --file PROFILE.json | storage list | storage get ID | storage delete ID")
 		}
-		var p protocol.StorageProfile
-		if e = readJSON(*file, &p); e != nil {
-			return e
-		}
-		var result protocol.StorageProfile
-		if e = c.Do(ctx, "POST", "/v1/storage-profiles", p, &result, ""); e != nil {
-			return e
-		}
-		return a.print(result)
 	}
 	return usageError("unsupported resource command")
 }

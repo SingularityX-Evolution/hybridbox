@@ -724,7 +724,7 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, a actor) error {
 	}
 	if r.Method == http.MethodGet {
 		switch path {
-		case "/v1/catalog", "/v1/nodes", "/v1/sandboxes", "/v1/operations", "/v1/storage-profiles", "/v1/services", "/v1/links":
+		case "/v1/catalog", "/v1/nodes", "/v1/sandboxes", "/v1/operations", "/v1/storage-profiles", "/v1/storage-secrets", "/v1/services", "/v1/links":
 			projects, err := s.tenant.VisibleProjectIDs(s.store.db, a)
 			if err != nil {
 				return err
@@ -874,6 +874,14 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, a actor) error {
 		return s.links(w, r, a)
 	case path == "/v1/storage-profiles":
 		return s.storageProfiles(w, r, a)
+	case path == "/v1/storage-secrets":
+		return s.storageSecrets(w, r, a)
+	case strings.HasPrefix(path, "/v1/storage-profiles/"):
+		id, ok := storageProfileID(path)
+		if !ok {
+			return fail(404, "not_found", "endpoint not found")
+		}
+		return s.storageProfileItem(w, r, a, id)
 	case path == "/v1/connections" && r.Method == "POST":
 		return s.connection(w, r, a)
 	case path == "/v1/revocations" && r.Method == "POST":

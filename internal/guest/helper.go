@@ -35,6 +35,7 @@ type Request struct {
 	Exec           *protocol.ExecRequest        `json:"exec,omitempty"`
 	Mount          *MountRequest                `json:"mount,omitempty"`
 	Network        []EndpointMapping            `json:"network,omitempty"`
+	StoragePlugin  string                       `json:"storage_plugin,omitempty"`
 }
 type LowPortForward struct {
 	Port     int `json:"port"`
@@ -42,12 +43,14 @@ type LowPortForward struct {
 }
 
 type MountRequest struct {
-	ID       string            `json:"id"`
-	MetaURL  string            `json:"meta_url,omitempty"`
-	Target   string            `json:"target"`
-	ReadOnly bool              `json:"read_only"`
-	Secrets  map[string]string `json:"secrets,omitempty"`
-	Network  []EndpointMapping `json:"network,omitempty"`
+	ID            string                       `json:"id"`
+	MetaURL       string                       `json:"meta_url,omitempty"`
+	Target        string                       `json:"target"`
+	ReadOnly      bool                         `json:"read_only"`
+	Secrets       map[string]string            `json:"secrets,omitempty"`
+	Network       []EndpointMapping            `json:"network,omitempty"`
+	Profile       *protocol.StorageProfile     `json:"profile,omitempty"`
+	PluginSecrets map[string]map[string]string `json:"plugin_secrets,omitempty"`
 }
 type Reply struct {
 	component.Build
@@ -99,6 +102,8 @@ func Handle(ctx context.Context, req Request) Reply {
 		return handleWorkload(ctx, req)
 	case "juicefs-ready":
 		return installedJuiceFS()
+	case "storage-plugin-ready":
+		return installedStoragePlugin(req.StoragePlugin)
 	case "exec":
 		if os.Geteuid() == 0 && os.Getenv("SUDO_UID") != "" {
 			return Reply{Error: "sudo helper only permits storage management"}

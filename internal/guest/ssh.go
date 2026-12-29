@@ -146,6 +146,13 @@ func (s *SSH) InstallJuiceFS(ctx context.Context, archive []byte) (Reply, error)
 	return s.invokeWithLimit(ctx, "sudo -n -- "+HelperPath+" install-juicefs", bytes.NewReader(archive), maxHelperReplyBytes)
 }
 
+func (s *SSH) InstallStoragePlugin(ctx context.Context, driver string, raw []byte) (Reply, error) {
+	if !ValidStoragePluginDriver(driver) || len(raw) < 64 || len(raw) > maxStoragePluginBinary {
+		return Reply{}, errors.New("invalid storage plugin binary")
+	}
+	return s.invokeWithLimit(ctx, "sudo -n -- "+HelperPath+" install-storage-plugin "+driver, bytes.NewReader(raw), maxHelperReplyBytes)
+}
+
 func (s *SSH) invoke(ctx context.Context, command string, input io.Reader) (Reply, error) {
 	return s.invokeWithLimit(ctx, command, input, maxHelperReplyBytes)
 }

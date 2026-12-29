@@ -482,6 +482,9 @@ func (a *agent) ready(ctx context.Context, b protocol.Sandbox, state protocol.Ru
 	ssh := a.guest(ep)
 	boot, err := guestReady(ctx, ssh, &state)
 	if err != nil {
+		if len(b.Mounts) > 0 && strings.Contains(err.Error(), "FUSE device unavailable") {
+			return state, storagePluginError(protocol.FuseUnavailable, "guest FUSE device is unavailable")
+		}
 		return state, err
 	}
 	if state.BootID != "" && state.BootID != boot {
@@ -539,6 +542,9 @@ func (a *agent) ready(ctx context.Context, b protocol.Sandbox, state protocol.Ru
 					return state, err
 				}
 			}
+			if err := a.ensureTypedStorageReady(ctx, ep, b.Environment.Arch, profiles); err != nil {
+				return state, err
+			}
 			results, e := manager.MountAll(ctx, ssh, b, profiles)
 			if e != nil {
 				a.closeForwards(b.ID)
@@ -561,7 +567,7 @@ func (a *agent) ready(ctx context.Context, b protocol.Sandbox, state protocol.Ru
 				}
 			}
 		}
-		if _, err = manager.Health(ctx, ssh, effective); err != nil {
+		if _, err = manager.HealthProfiles(ctx, ssh, effective, profiles); err != nil {
 			a.closeForwards(b.ID)
 			return state, err
 		}
@@ -637,7 +643,7 @@ func (a *agent) suspendStorage(parent context.Context, b protocol.Sandbox, state
 	if err != nil {
 		return err
 	}
-	return (storage.Manager{SecretDir: a.cfg.SecretDir}).UnmountAll(ctx, a.guest(ep), saved.Sandbox)
+	return (storage.Manager{SecretDir: a.cfg.SecretDir}).UnmountProfiles(ctx, a.guest(ep), saved.Sandbox, saved.Profiles)
 }
 
 // Unmount first so healthy endpoint forwards remain available for FUSE flush.
@@ -668,7 +674,7 @@ func (a *agent) cleanupStorage(parent context.Context, reasons ...string) error 
 		}
 		ep, err := rt.Endpoint(ctx, saved.Sandbox.ID)
 		if err == nil {
-			err = (storage.Manager{SecretDir: a.cfg.SecretDir}).UnmountAll(ctx, a.guest(ep), saved.Sandbox)
+			err = (storage.Manager{SecretDir: a.cfg.SecretDir}).UnmountProfiles(ctx, a.guest(ep), saved.Sandbox, saved.Profiles)
 		}
 		if err != nil {
 			failed = true

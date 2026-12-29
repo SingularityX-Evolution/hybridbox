@@ -3,6 +3,7 @@ package control
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/component"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
@@ -44,11 +45,25 @@ func (s *Server) visibleNodes(a actor, objects []storedObject) ([]protocol.Node,
 	return out, nil
 }
 
+func publicStorageProfile(p protocol.StorageProfile) protocol.StorageProfile {
+	// Historical rows are untrusted input. Never reflect inline URL credentials
+	// even if an out-of-band writer bypassed current profile validation.
+	if u, err := url.Parse(p.MetaURL); err != nil {
+		p.MetaURL = ""
+	} else if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		u.User = nil
+		u.RawQuery = ""
+		u.Fragment = ""
+		p.MetaURL = u.String()
+	}
+	return p
+}
+
 func visibleStorage(a actor, profiles []protocol.StorageProfile) []protocol.StorageProfile {
 	out := profiles[:0]
 	for _, p := range profiles {
 		if a.projects[p.Project] {
-			out = append(out, p)
+			out = append(out, publicStorageProfile(p))
 		}
 	}
 	return out

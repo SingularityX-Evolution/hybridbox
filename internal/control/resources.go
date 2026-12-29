@@ -5,7 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
-	"strings"
+	"reflect"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/authz"
@@ -175,28 +175,35 @@ func (s *Server) storageProfiles(w http.ResponseWriter, r *http.Request, a actor
 	if e := read(r, &v); e != nil {
 		return e
 	}
-	if !protocol.ValidID(v.ID) || !protocol.ValidID(v.Name) || (v.SecretRef != "" && !protocol.ValidID(v.SecretRef)) || (v.Project != "" && v.Project != a.project) {
+	if !protocol.ValidID(v.ID) || !protocol.ValidID(v.Name) || (v.Project != "" && v.Project != a.project) {
 		return fail(400, "invalid_request", "valid storage IDs and secret reference required")
 	}
-	u, e := url.Parse(v.MetaURL)
-	if e != nil || u.Scheme == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(v.MetaURL, "\n\r\x00") {
-		return fail(400, "invalid_request", "metadata URL must not include credentials, query or fragment")
-	}
-	switch u.Scheme {
-	case "redis", "rediss", "postgres", "postgresql", "sqlite3", "host-readonly":
-	default:
-		return fail(400, "invalid_request", "unsupported JuiceFS metadata scheme")
-	}
 	v.Project = a.project
+	if v.Driver == "" {
+		u, err := url.Parse(v.MetaURL)
+		if err != nil || u.User != nil {
+			return fail(400, "invalid_request", "legacy metadata URL user information is not accepted by this API")
+		}
+	}
 	if e := storage.ValidateProfile(v); e != nil {
 		return fail(400, "invalid_request", e.Error())
+	}
+	if e := s.validateStorageSecretRefs(v, a); e != nil {
+		return e
+	}
+	if v.Driver != "" {
+		normalized, err := protocol.NormalizeStorageProfile(v)
+		if err != nil {
+			return fail(400, "invalid_request", "invalid storage driver")
+		}
+		v = normalized
 	}
 	if old, e := get[protocol.StorageProfile](s.store.db, "storage", v.ID); e == nil {
 		if !s.inProject(a, old.Project) {
 			return fail(404, "not_found", "storage profile not found")
 		}
 		old.Project = s.projectOf(old.Project)
-		if old == v {
+		if reflect.DeepEqual(old, v) {
 			write(w, 200, old)
 			return nil
 		}
@@ -204,14 +211,14 @@ func (s *Server) storageProfiles(w http.ResponseWriter, r *http.Request, a actor
 	} else if !errors.Is(e, sql.ErrNoRows) {
 		return databaseUnavailable()
 	}
-	e = s.tx(func(tx *storeTx) error {
+	err := s.tx(func(tx *storeTx) error {
 		if e := put(tx, "storage", v.ID, v); e != nil {
 			return e
 		}
 		return s.audit(tx, a.subject, "storage.register", v.ID)
 	})
-	if e != nil {
-		return e
+	if err != nil {
+		return err
 	}
 	write(w, 201, v)
 	return nil

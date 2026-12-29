@@ -49,12 +49,37 @@ func ValidateMetaURL(raw string) error {
 	return nil
 }
 func ValidateMount(r MountRequest) error {
-	if !protocol.ValidID(r.ID) || !strings.HasPrefix(r.Target, "/data/") || filepath.Clean(r.Target) != r.Target || strings.ContainsAny(r.Target, "\x00\n\r\t") {
-		return errors.New("mount target must be a clean child of /data")
+	if !protocol.ValidID(r.ID) {
+		return errors.New("invalid storage dataset ID")
 	}
-	if r.MetaURL != "" {
-		if err := ValidateMetaURL(r.MetaURL); err != nil {
+	if r.Profile != nil {
+		if r.Profile.Driver == "" || r.Profile.ID != r.ID || r.MetaURL != "" || len(r.Secrets) != 0 {
+			return errors.New("invalid typed storage mount request")
+		}
+		if err := protocol.ValidateStorageMountTarget(r.Target); err != nil {
 			return err
+		}
+		if err := protocol.ValidateStorageProfile(*r.Profile); err != nil {
+			return errors.New("invalid typed storage profile")
+		}
+		allowed := map[string]bool{}
+		for _, ref := range r.Profile.SecretRefs() {
+			allowed[ref] = true
+		}
+		for ref, document := range r.PluginSecrets {
+			value, ok := document["VALUE"]
+			if !allowed[ref] || !ok || value == "" || len(document) != 1 || strings.ContainsRune(value, 0) || len(value) > 65536 {
+				return errors.New("invalid typed storage secret document")
+			}
+		}
+	} else {
+		if len(r.PluginSecrets) != 0 || !strings.HasPrefix(r.Target, "/data/") || filepath.Clean(r.Target) != r.Target || strings.ContainsAny(r.Target, "\x00\n\r\t") {
+			return errors.New("mount target must be a clean child of /data")
+		}
+		if r.MetaURL != "" {
+			if err := ValidateMetaURL(r.MetaURL); err != nil {
+				return err
+			}
 		}
 	}
 	if len(r.Network) > 0 {
@@ -87,6 +112,9 @@ func handleMount(parent context.Context, action string, r MountRequest) (reply R
 	}
 	ctx, cancel := context.WithTimeout(parent, 60*time.Second)
 	defer cancel()
+	if r.Profile != nil && r.Profile.Driver != "" {
+		return handleTypedPluginMount(ctx, action, r)
+	}
 	dir := mountDir(r)
 	unit := "sbx-jfs-" + filepath.Base(dir)
 	mounted, ro, err := mountStatus(r.Target)
@@ -394,7 +422,7 @@ func parseMountInfo(r io.Reader, target string) (bool, bool, error) {
 		if path != target {
 			continue
 		}
-		if right[0] != "fuse.juicefs" {
+		if !strings.HasPrefix(right[0], "fuse") {
 			return false, false, fmt.Errorf("target is occupied by another filesystem")
 		}
 		ro := false

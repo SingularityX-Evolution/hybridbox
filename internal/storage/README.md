@@ -1,6 +1,10 @@
 Storage integration contract
 ============================
 
+Explicitly typed LayerFS, JuiceFS, SSHFS and OSSFS profiles use the optional
+plugin contract in `docs/storage-plugins.md`. The legacy untyped JuiceFS path
+below remains unchanged for existing profiles.
+
 `Manager.MountAll` provisions only profiles belonging to the sandbox project.
 Profiles contain credential references; `LoadSecret` reads direct private JSON
 files inside a private secret directory. Credentials travel over pinned SSH stdin

@@ -571,8 +571,8 @@ func TestReconcileWithoutStoragePlugin(t *testing.T) {
 	for _, mounted := range []bool{false, true} {
 		a, rt, g, c := fixture(t)
 		a.storageByName = storageDrivers(a.cfg)
-		if len(a.storageByName) != 0 {
-			t.Fatal("unexpected default storage driver")
+		if len(a.storageByName) != 4 {
+			t.Fatal("typed storage drivers not registered")
 		}
 		if mounted {
 			c.Sandbox.Mounts = []protocol.Mount{{Dataset: "market", Target: "/data/market", Required: true}}
@@ -600,7 +600,7 @@ func TestReconcileWithoutStoragePlugin(t *testing.T) {
 func TestStorageRegistrySelectsEachRequestedDriverOnce(t *testing.T) {
 	a, _, _, _ := fixture(t)
 	legacy := &testStorageDriver{name: "juicefs"}
-	other := &testStorageDriver{name: "example"}
+	other := &testStorageDriver{name: "sshfs"}
 	a.storageByName = StorageRegistry{legacy.Name(): legacy, other.Name(): other}
 	if err := a.reconcile(t.Context()); err != nil {
 		t.Fatal(err)
@@ -608,9 +608,12 @@ func TestStorageRegistrySelectsEachRequestedDriverOnce(t *testing.T) {
 	if legacy.checks+legacy.ready+other.checks+other.ready != 0 {
 		t.Fatal("pure sandbox touched storage drivers")
 	}
-	drivers, err := a.storageByName.resolve([]protocol.Mount{{Dataset: "a"}, {Dataset: "b"}, {Dataset: "c"}}, []protocol.StorageProfile{{ID: "a", MetaURL: "redis://metadata/0"}, {ID: "b"}, {ID: "c", MetaURL: "example://volume"}})
+	drivers, err := a.storageByName.resolve([]protocol.Mount{{Dataset: "a", Target: "/data/a"}, {Dataset: "b", Target: "/data/b"}, {Dataset: "c", Target: "/data/c"}}, []protocol.StorageProfile{{ID: "a", MetaURL: "redis://metadata/0"}, {ID: "b"}, {ID: "c", Driver: "sshfs"}})
 	if err != nil || len(drivers) != 2 || drivers[0] != legacy || drivers[1] != other || legacy.checks != 1 || other.checks != 1 {
 		t.Fatalf("drivers: %v, %v", drivers, err)
+	}
+	if _, err := a.storageByName.resolve([]protocol.Mount{{Dataset: "bad", Target: "/data/bad"}}, []protocol.StorageProfile{{ID: "bad", MetaURL: "example://volume"}}); err == nil {
+		t.Fatal("unknown legacy driver did not fail closed")
 	}
 	archive := filepath.Join(t.TempDir(), "plugin.tar.gz")
 	r := storageDrivers(Config{JuiceFSPath: archive})

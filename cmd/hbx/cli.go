@@ -43,6 +43,8 @@ func autoJSON(args []string) bool {
 		return true
 	case "snapshot":
 		return sub == "list" || sub == "get"
+	case "storage":
+		return sub == "list" || sub == "get" || sub == "delete"
 	case "share", "remote":
 		return sub == "list"
 	case "node":
