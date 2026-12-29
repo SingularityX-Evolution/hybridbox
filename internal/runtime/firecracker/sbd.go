@@ -1,0 +1,175 @@
+package firecracker
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"syscall"
+	"time"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
+	"github.com/SingularityX-Evolution/hybridbox/internal/sbd"
+)
+
+// SBDDrive is a fixed host policy for an additional local data disk. The
+// one-shot host helper cannot own a socket after the start response.
+type SBDDrive struct {
+	Owner      string `json:"owner"`
+	Project    string `json:"project"`
+	WorkDiskID string `json:"work_disk_id"`
+	Size       uint64 `json:"size"`
+	Slots      []int  `json:"slots"`
+	SealOnStop bool   `json:"seal_on_stop"`
+}
+
+func (h *Helper) drivePolicy(r fcRecord) (SBDDrive, bool, error) {
+	d, enabled := h.Config.SBDVolumes[r.Sandbox.ID]
+	if !enabled {
+		return d, false, nil
+	}
+	if r.Blank || r.Origin != "" || d.Owner == "" || d.Owner != r.Sandbox.Owner || d.Project != r.Sandbox.Project || d.WorkDiskID == "" || d.WorkDiskID != r.Sandbox.WorkDiskID || d.Size == 0 || d.Size%sbd.PageSize != 0 || len(d.Slots) == 0 {
+		return d, true, errors.New("invalid SBD host policy or sandbox binding")
+	}
+	return d, true, nil
+}
+
+func (h *Helper) dataCall() bootCall {
+	disk, _ := h.Config.rates()
+	return bootCall{"/drives/sbd-data", map[string]any{
+		"drive_id": "sbd-data", "path_on_host": "/sbd-data", "is_root_device": false,
+		"is_read_only": false, "cache_type": "Writeback", "rate_limiter": disk.limiter(),
+	}}
+}
+
+type dataDevice interface {
+	Path() string
+	Done() <-chan struct{}
+	Disconnect() error
+}
+type dataVolume interface {
+	Seal(context.Context) (sbd.Digest, error)
+	Close() error
+}
+
+// The VM must release the block device before kernel teardown. Always
+// close the volume, even if setup, disconnect or publication fails.
+func runDrive(ctx context.Context, v dataVolume, seal bool, attach func() (dataDevice, error), serve func(dataDevice) error) (err error) {
+	defer func() { err = errors.Join(err, v.Close()) }()
+	dev, err := attach()
+	if err != nil {
+		return err
+	}
+	err = serve(dev)
+	if e := dev.Disconnect(); e != nil {
+		return errors.Join(err, e)
+	}
+	if err == nil && seal {
+		final, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		_, err = v.Seal(final)
+	}
+	return err
+}
+
+const driveBinary = "/usr/local/libexec/sbx-firecracker-helper"
+
+type driveInput struct {
+	Config HostConfig
+	ID     string
+	PID    int
+}
+
+func (h *Helper) dataState(r fcRecord) string { return filepath.Join(h.dir(r.Sandbox.ID), "sbd.state") }
+
+// A descriptor lock spans setup, serving and cleanup. The final state is
+// durable before the lock is dropped. A crashed owner leaves evidence.
+func (h *Helper) waitDrive(ctx context.Context, r fcRecord, ready bool) error {
+	f, err := os.OpenFile(h.dataState(r), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if errors.Is(err, os.ErrNotExist) && !ready {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	for {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
+		held := errors.Is(err, syscall.EWOULDBLOCK)
+		if err != nil && !held {
+			return err
+		}
+		raw, e := os.ReadFile(h.dataState(r) + ".result")
+		if e != nil && !errors.Is(e, os.ErrNotExist) {
+			return e
+		}
+		if ready && held && bytes.HasPrefix(raw, []byte("ready ")) {
+			pid, e := h.process(r)
+			if e != nil || string(raw) != "ready "+strconv.Itoa(pid) {
+				return errors.New("SBD owner mismatch")
+			}
+			return nil
+		}
+		if !held {
+			if !ready && string(raw) == "stopped" {
+				return nil
+			}
+			return errors.New("SBD worker exited without confirming the requested state")
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for SBD worker: %w", ctx.Err())
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+}
+
+func (h *Helper) startDrive(ctx context.Context, r fcRecord) error {
+	_, enabled, err := h.drivePolicy(r)
+	if !enabled || err != nil {
+		return err
+	}
+	if err = SecurePath(driveBinary); err != nil {
+		return err
+	}
+	pid, proc, err := h.ownedProcess(r)
+	if err != nil {
+		return err
+	}
+	defer proc.Close()
+	path := h.dataState(r)
+	lock, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return err
+	}
+	if err = runtimeutil.AtomicWrite(path+".result", []byte("starting"), 0600); err != nil {
+		return err
+	}
+	input, err := json.Marshal(driveInput{h.Config, r.Sandbox.ID, pid})
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(driveBinary)
+	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.Stdin = bytes.NewReader(input)
+	cmd.ExtraFiles = []*os.File{lock, proc}
+	if err = cmd.Start(); err != nil {
+		return errors.Join(err, runtimeutil.AtomicWrite(path+".result", []byte("stopped"), 0600))
+	}
+	go func() { _ = cmd.Wait() }()
+	// Drop the parent's copy before using the lock as a liveness check.
+	lock.Close()
+	deadline, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	return h.waitDrive(deadline, r, true)
+}

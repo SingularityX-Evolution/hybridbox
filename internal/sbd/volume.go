@@ -26,6 +26,8 @@ var (
 // volume requires a strictly newer epoch. Reopen a WAL with its original epoch.
 type Options struct {
 	Backend             ObjectBackend
+	Fence               *LeaseFence // required for kernel attachment
+	AllowStaleReads     bool        // bypass the lease only for reads
 	Directory, VolumeID string
 	Size, WriterEpoch   uint64
 	Create              bool
@@ -62,13 +64,25 @@ func Open(ctx context.Context, o Options) (*Volume, error) {
 		o.Size == 0 || o.Size%PageSize != 0 || o.WriterEpoch == 0 || o.CachePages < 1 || o.MaxWALBytes < frameOverhead+PageSize {
 		return nil, ErrRange
 	}
+	ctx, cancel, err := o.guarded(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer cancel()
 	owner, err := lockDirectory(o.Directory, true)
 	if err != nil {
 		return nil, err
 	}
 	v := &Volume{opts: o, owner: owner, cache: newCache(o.CachePages), dirty: make(map[uint64]page)}
 	v.log.dir = o.Directory
-	if err = v.mount(ctx); err != nil {
+	if o.Fence != nil {
+		v.log.check = func() error { return o.check(false) }
+	}
+	err = v.mount(ctx)
+	if err == nil {
+		err = o.check(false)
+	}
+	if err != nil {
 		if v.log.file != nil {
 			v.log.file.Close()
 		}
@@ -177,6 +191,9 @@ func (v *Volume) Read(ctx context.Context, off uint64, dst []byte) error {
 	if !v.valid(off, uint64(len(dst))) {
 		return ErrRange
 	}
+	if err := v.opts.check(true); err != nil {
+		return err
+	}
 	v.mu.RLock()
 	defer v.mu.RUnlock()
 	if err := v.healthy(); err != nil {
@@ -200,7 +217,7 @@ func (v *Volume) Read(ctx context.Context, off uint64, dst []byte) error {
 		dst = dst[n:]
 		off += uint64(n)
 	}
-	return nil
+	return v.opts.check(true)
 }
 
 func (v *Volume) Write(ctx context.Context, off uint64, data []byte, fua bool) error {
@@ -248,6 +265,9 @@ func (v *Volume) overlay(first uint64, data []byte, seq uint64) {
 }
 
 func (v *Volume) mutate(ctx context.Context, off, n uint64, data []byte, fua bool) (err error) {
+	if err = v.opts.check(false); err != nil {
+		return err
+	}
 	if !v.valid(off, n) {
 		return ErrRange
 	}
@@ -300,23 +320,46 @@ func (v *Volume) mutate(ctx context.Context, off, n uint64, data []byte, fua boo
 	} else {
 		copy(payload[start:end], data)
 	}
+	if err = v.opts.check(false); err != nil {
+		return err
+	}
+	before := v.log
 	if err = v.log.append(first, payload); err != nil {
 		v.fatal = err
 		return err
 	}
-	v.overlay(first, payload, v.log.seq)
+	// Roll back an uncommitted frame if the lease was lost during the
+	// append or while syncing the temporary witness. A committed witness
+	// must never be rolled back after an ambiguous acknowledgement.
 	if fua {
-		return v.barrier()
+		err = v.barrier()
+	} else {
+		err = v.opts.check(false)
 	}
-	return nil
+	if errors.Is(err, ErrFenced) && v.log.state.Stable == before.state.Stable {
+		if e := v.log.file.Truncate(before.end); e != nil {
+			v.fatal = e
+			return errors.Join(err, e)
+		}
+		v.log = before
+		return err
+	}
+	v.overlay(first, payload, v.log.seq)
+	if err != nil {
+		return err
+	}
+	return v.opts.check(false)
 }
 
 func (v *Volume) barrier() error {
+	if err := v.opts.check(false); err != nil {
+		return err
+	}
 	if err := v.log.sync(); err != nil {
 		v.fatal = err
 		return err
 	}
-	return nil
+	return v.opts.check(false)
 }
 
 // Flush waits for the current WAL high-water mark and durable witness.
@@ -331,6 +374,9 @@ func (v *Volume) Flush() error {
 	}
 	err := v.rejected
 	v.rejected = nil
+	if e := v.opts.check(false); e != nil {
+		return e
+	}
 	return err
 }
 
@@ -357,16 +403,28 @@ func (v *Volume) freeze() (snapshot, error) {
 // Seal publishes a locally stable snapshot. A failed upload leaves all pins
 // intact. A failed CAS may have committed remotely, so require reconciliation
 // on reopen before accepting further I/O.
-func (v *Volume) Seal(ctx context.Context) (Digest, error) {
+func (v *Volume) Seal(ctx context.Context) (Digest, error) { return v.publish(ctx, false) }
+
+func (v *Volume) publish(ctx context.Context, compact bool) (result Digest, err error) {
 	v.sealMu.Lock()
 	defer v.sealMu.Unlock()
+	ctx, cancel, err := v.opts.guarded(ctx)
+	if err != nil {
+		return Digest{}, err
+	}
+	defer cancel()
+	defer func() {
+		if e := v.opts.check(false); e != nil {
+			result, err = Digest{}, e
+		}
+	}()
 	s, err := v.freeze()
 	if err != nil {
 		return Digest{}, err
 	}
 	o := v.opts
 	parent := s.index.Header.Parent
-	if len(s.dirty) == 0 {
+	if len(s.dirty) == 0 && (!compact || parent == (Digest{})) {
 		m, err := o.Backend.Current(ctx, o.VolumeID)
 		if err != nil {
 			return Digest{}, err
@@ -376,7 +434,12 @@ func (v *Volume) Seal(ctx context.Context) (Digest, error) {
 		}
 		return parent, nil
 	}
-	if err = pack(ctx, o.Backend, s.index, s.dirty); err != nil {
+	if compact {
+		err = repack(ctx, o.Backend, s)
+	} else {
+		err = pack(ctx, o.Backend, s.index, s.dirty)
+	}
+	if err != nil {
 		return Digest{}, err
 	}
 	data, err := s.index.encode()
@@ -393,6 +456,9 @@ func (v *Volume) Seal(ctx context.Context) (Digest, error) {
 	if err = verifySegments(ctx, o.Backend, s.index); err != nil {
 		return Digest{}, err
 	}
+	if err = checkGuard(ctx); err != nil {
+		return Digest{}, err
+	}
 	err = o.Backend.CompareAndSwapManifest(ctx, o.VolumeID, o.WriterEpoch, parent, root)
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -402,6 +468,9 @@ func (v *Volume) Seal(ctx context.Context) (Digest, error) {
 	}
 	if v.fatal != nil {
 		return root, v.fatal
+	}
+	if err = o.check(false); err != nil {
+		return Digest{}, err
 	}
 	if err = v.log.checkpoint(root, s.index.Header, s.cut); err != nil {
 		v.fatal = err

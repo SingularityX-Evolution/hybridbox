@@ -207,7 +207,7 @@ func (h *Helper) panicStop(ctx context.Context, r fcRecord, destroy bool) (strin
 	// Attempt both isolation steps even on ownership or signal errors.
 	err := errors.Join(killErr, h.teardownNetwork(cleanup, r), h.removeVsock(r))
 	if killErr == nil {
-		err = errors.Join(err, h.retireGroup(cleanup, r))
+		err = errors.Join(err, h.waitDrive(cleanup, r, false), h.retireGroup(cleanup, r))
 	}
 	if live {
 		r.Unclean = true

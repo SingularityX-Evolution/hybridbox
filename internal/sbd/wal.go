@@ -34,6 +34,7 @@ type witness struct {
 }
 
 type wal struct {
+	check func() error
 	dir   string
 	file  *os.File
 	state witness
@@ -80,6 +81,19 @@ func (w *wal) reclaim() {
 // Normal seals retire the old file immediately. Recovery defers retirement
 // until Open has validated and installed the complete recovered generation.
 func (w *wal) checkpoint(root Digest, h indexHeader, cut int64) error {
+	if w.state.Base == h.Seq {
+		// Repacking an already sealed root leaves the WAL generation intact.
+		if cut != 0 || h.Chain != w.state.BaseChain {
+			return ErrCorrupt
+		}
+		next := w.state
+		next.Root = root
+		if err := replace(w.dir, stateFile, checkedRecord(next), w.check); err != nil {
+			return err
+		}
+		w.state = next
+		return nil
+	}
 	old := w.state.name()
 	if err := w.rotate(root, h, cut); err != nil {
 		return err
@@ -115,13 +129,18 @@ func (w *wal) rotate(root Digest, h indexHeader, cut int64) error {
 	if err = f.Sync(); err != nil {
 		return err
 	}
+	if w.check != nil {
+		if err = w.check(); err != nil {
+			return err
+		}
+	}
 	if err = os.Rename(f.Name(), filepath.Join(w.dir, next.name())); err != nil {
 		return err
 	}
 	if err = syncDir(w.dir); err != nil {
 		return err
 	}
-	if err = replace(w.dir, stateFile, checkedRecord(next)); err != nil {
+	if err = replace(w.dir, stateFile, checkedRecord(next), w.check); err != nil {
 		return err
 	}
 	old := w.file
@@ -142,7 +161,7 @@ func (w *wal) sync() error {
 	}
 	next := w.state
 	next.Stable, next.StableChain = w.seq, w.chain
-	if err := replace(w.dir, stateFile, checkedRecord(next)); err != nil {
+	if err := replace(w.dir, stateFile, checkedRecord(next), w.check); err != nil {
 		return err
 	}
 	w.state = next
@@ -176,6 +195,11 @@ func (w *wal) append(first uint64, payload []byte) error {
 	h.Write(header)
 	h.Write(payload)
 	digest := Digest(h.Sum(nil))
+	if w.check != nil {
+		if err := w.check(); err != nil {
+			return err
+		}
+	}
 	for _, part := range [][]byte{header, payload, digest[:]} {
 		if _, err := w.file.WriteAt(part, w.end); err != nil {
 			return err
@@ -255,7 +279,7 @@ func (v *Volume) replay() error {
 	h := v.index.Header
 	advanced := s.Root != v.root
 	if advanced {
-		if h.Parent != s.Root || h.Epoch != s.Epoch || h.Seq <= s.Base || h.Seq > s.Stable {
+		if h.Parent != s.Root || h.Epoch != s.Epoch || h.Seq < s.Base || (h.Seq == s.Base && h.Chain != s.BaseChain) || h.Seq > s.Stable {
 			return ErrConflict
 		}
 	} else if h.Seq != s.Base || h.Chain != s.BaseChain {
@@ -301,6 +325,9 @@ func (v *Volume) replay() error {
 		return ErrCorrupt
 	}
 	if advanced {
+		if h.Seq == s.Base {
+			return w.checkpoint(v.root, h, 0)
+		}
 		return w.rotate(v.root, h, cut)
 	}
 	return nil

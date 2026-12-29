@@ -1,0 +1,143 @@
+package sbd
+
+import (
+	"context"
+	"errors"
+	"net"
+	"slices"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type testKernel map[int]*testSlot
+type testSlot struct {
+	owner  atomic.Int32
+	stage  string
+	ops    []string
+	stop   chan struct{}
+	socket net.Conn
+}
+
+type kernelPeer struct {
+	net.Conn
+	bound bool
+}
+
+func (p *kernelPeer) Close() error {
+	if p.bound {
+		return nil
+	}
+	return p.Conn.Close()
+}
+func (k testKernel) pair() (net.Conn, net.Conn, error) {
+	a, b := net.Pipe()
+	return a, &kernelPeer{Conn: b}, nil
+}
+func (k testKernel) lock(n int) (kernelSlot, error) {
+	s := k[n]
+	if s == nil {
+		return nil, ErrBusy
+	}
+	s.stop = make(chan struct{})
+	s.ops = append(s.ops, "lock")
+	return s, nil
+}
+func (s *testSlot) pid() (int, error) { return int(s.owner.Load()), nil }
+func (s *testSlot) bind(c net.Conn) error {
+	s.ops = append(s.ops, "bind")
+	if s.stage == "busy" {
+		return ErrBusy
+	}
+	p := c.(*kernelPeer)
+	p.bound = true
+	s.socket = p.Conn
+	return nil
+}
+func (s *testSlot) configure(block, blocks, flags, seconds uint64) error {
+	s.ops = append(s.ops, "configure")
+	if s.stage == "configure" || block != 4096 || blocks != 16 || flags != 45 || seconds != 30 {
+		return ErrRange
+	}
+	return nil
+}
+func (s *testSlot) run(started chan<- int) error {
+	if s.stage == "run" {
+		return ErrRange
+	}
+	s.owner.Store(7)
+	started <- 7
+	<-s.stop
+	return nil
+}
+func (s *testSlot) disconnect() error { s.ops = append(s.ops, "disconnect"); return nil }
+func (s *testSlot) clear() error {
+	s.ops = append(s.ops, "clear")
+	close(s.stop)
+	return s.socket.Close()
+}
+func (s *testSlot) closeDevice() error {
+	s.ops = append(s.ops, "close")
+	if s.socket != nil && s.stage != "stuck" {
+		s.owner.Store(0)
+	}
+	return nil
+}
+func (s *testSlot) Close() error { s.ops = append(s.ops, "unlock"); return nil }
+
+func TestKernelLifecycle(t *testing.T) {
+	for _, stage := range []string{"configure", "run", "stuck", "cancel", "revoke", "success"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			o := options(t, NewMemoryBackend(), 1)
+			o.Fence = NewLeaseFence(1, time.Hour)
+			v := mount(t, o)
+			k := testKernel{1: {}, 2: {stage: "busy"}, 3: {stage: stage}}
+			k[1].owner.Store(42)
+			wait := time.Second
+			if stage == "stuck" {
+				wait = 100 * time.Millisecond
+			}
+			a, err := attachKernel(ctx, v, KernelConfig{Slots: []int{0, 1, 2, 3}}, k, wait)
+			if k[1].owner.Load() != 42 || !slices.Equal(k[1].ops, []string{"lock", "close", "unlock"}) || !slices.Equal(k[2].ops, []string{"lock", "bind", "close", "unlock"}) {
+				t.Fatal("touched a foreign slot")
+			}
+			if stage == "configure" || stage == "run" {
+				if a != nil || err == nil {
+					t.Fatal("no rollback")
+				}
+			} else {
+				must(t, err)
+				if a.Path() != "/dev/nbd3" {
+					t.Fatal(a.Path())
+				}
+				if stage == "cancel" || stage == "revoke" {
+					if stage == "cancel" {
+						cancel()
+					} else {
+						o.Fence.Revoke()
+					}
+					select {
+					case <-a.Done():
+					case <-time.After(2 * time.Second):
+						t.Fatal("stalled cleanup")
+					}
+				}
+				for range 2 {
+					err = a.Disconnect()
+					if stage == "stuck" {
+						if !errors.Is(err, ErrStuck) {
+							t.Fatal("claimed stuck slot was free")
+						}
+					} else {
+						must(t, err)
+					}
+				}
+			}
+			if !slices.Equal(k[3].ops, []string{"lock", "bind", "configure", "disconnect", "clear", "close", "unlock"}) {
+				t.Fatal(k[3].ops)
+			}
+		})
+	}
+}

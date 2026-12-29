@@ -26,7 +26,8 @@ import (
 // HostConfig is loaded from a root-owned fixed path by sbx-host-helper. Neither
 // root state nor executable paths can be supplied in node requests.
 type HostConfig struct {
-	RootUpdateMode component.Mode `json:"root_update_mode,omitempty"`
+	SBDVolumes     map[string]SBDDrive `json:"sbd_volumes,omitempty"`
+	RootUpdateMode component.Mode      `json:"root_update_mode,omitempty"`
 	protocol.VMLimits
 	SeccompLevel        *int                 `json:"seccomp_level,omitempty"`
 	SeccompFilter       string               `json:"seccomp_filter,omitempty"`
@@ -292,6 +293,10 @@ func (h Helper) dispatch(ctx context.Context, q Request) Response {
 	}
 	switch q.Action {
 	case "claim-blank":
+		if _, ok := h.Config.SBDVolumes[q.Sandbox.ID]; ok {
+			e = errors.New("SBD requires a cold launch")
+			break
+		}
 		r.State, e = h.claimBlank(ctx, rec, q)
 	case "discard-blank":
 		e = h.discardBlank(ctx, rec)
@@ -940,6 +945,14 @@ func (h *Helper) start(ctx context.Context, r fcRecord, reservation *launchReser
 	if e = h.allocateDisks(ctx, r); e != nil {
 		return state, e
 	}
+	if _, enabled, e := h.drivePolicy(r); enabled {
+		if e != nil {
+			return state, e
+		}
+		if e = h.waitDrive(ctx, r, false); e != nil {
+			return state, e
+		}
+	}
 	if e = h.setupNetwork(ctx, r); e != nil {
 		return state, e
 	}
@@ -1004,6 +1017,9 @@ func (h *Helper) start(ctx context.Context, r fcRecord, reservation *launchReser
 		if e = API(ctx, socket, "PUT", c.path, c.body, nil); e != nil {
 			return state, e
 		}
+	}
+	if e = h.startDrive(ctx, r); e != nil {
+		return state, e
 	}
 	if vsock := vsockPayload(r.Sandbox.NetworkPolicy); vsock != nil {
 		if e = API(ctx, socket, "PUT", "/vsock", vsock, nil); e != nil {
@@ -1097,6 +1113,14 @@ func (h *Helper) inspect(ctx context.Context, r fcRecord) (protocol.RuntimeState
 	s, err := h.vmmState(ctx, r)
 	if err != nil || s.State != "running" {
 		return s, err
+	}
+	if _, enabled, e := h.drivePolicy(r); enabled {
+		if e != nil {
+			return s, e
+		}
+		if e = h.waitDrive(ctx, r, true); e != nil {
+			return s, e
+		}
 	}
 	command := "set -e; cat /etc/hybridbox/sandbox-id /proc/sys/kernel/random/boot_id; mountpoint -q /workspace; test -x /usr/local/bin/sbx-guest-helper"
 	expected := r.Sandbox.ID
@@ -1370,7 +1394,7 @@ func (h *Helper) gracefulStop(parent context.Context, r fcRecord, grace time.Dur
 	state.State = "stopped"
 	cleanup, finish := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer finish()
-	return state, errors.Join(h.teardownNetwork(cleanup, r), h.removeVsock(r), h.retireGroup(cleanup, r), h.save(r))
+	return state, errors.Join(h.waitDrive(cleanup, r, false), h.teardownNetwork(cleanup, r), h.removeVsock(r), h.retireGroup(cleanup, r), h.save(r))
 }
 
 func (h *Helper) delete(ctx context.Context, r fcRecord) error {
@@ -1382,7 +1406,7 @@ func (h *Helper) delete(ctx context.Context, r fcRecord) error {
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return e
 	}
-	if err := errors.Join(h.teardownNetwork(ctx, r), h.removeVsock(r), h.retireGroup(ctx, r)); err != nil {
+	if err := errors.Join(h.waitDrive(ctx, r, false), h.teardownNetwork(ctx, r), h.removeVsock(r), h.retireGroup(ctx, r)); err != nil {
 		return err
 	}
 	if e := os.RemoveAll(filepath.Dir(h.root(r))); e != nil {
