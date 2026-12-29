@@ -72,7 +72,8 @@ func TestTailcatProxyUpgradeAndStream(t *testing.T) {
 		upgrades.Add(1)
 		upgrade.ServeHTTP(w, r)
 	}))
-	defer edge.Close()
+	// Stop accepting CONNECT retries and join proxy handlers before closing their backend.
+	t.Cleanup(edge.Close)
 	hits := testutil.ConnectProxy(t, "relay.example.com:9443", edge.Listener.Addr().String())
 	region := proxyRegion()
 	region.Nodes[0].CertName = fmt.Sprintf("sha256-raw:%x", sha256.Sum256(edge.Certificate().Raw))
@@ -280,7 +281,8 @@ func TestTailcatProxyMapRejectsWrongRelayCertificate(t *testing.T) {
 	edge := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Error("upgraded despite incorrect relay certificate")
 	}))
-	defer edge.Close()
+	// Stop accepting CONNECT retries and join proxy handlers before closing their backend.
+	t.Cleanup(edge.Close)
 	hits := testutil.ConnectProxy(t, "relay.example.com:9443", edge.Listener.Addr().String())
 	region := proxyRegion()
 	region.Nodes[0].CertName = "sha256-raw:" + strings.Repeat("0", 64)

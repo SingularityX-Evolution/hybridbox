@@ -73,8 +73,9 @@ type nodeTransport struct {
 }
 
 type nodePeer struct {
-	node tailcfg.NodeView
-	psk  tailcat.PresharedKey
+	node        tailcfg.NodeView
+	observation *PathObserver // guarded by nodeTransport.mu
+	psk         tailcat.PresharedKey
 	// Inbound peers use our listener PSK. Outbound peers use the destination
 	// PSK and may never initiate connections to our listener.
 	ready     chan struct{} // outbound only, closed on authenticated DERP ack

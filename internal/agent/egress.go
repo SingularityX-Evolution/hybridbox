@@ -393,6 +393,8 @@ type creatorDialer struct {
 	address string
 	epoch   int64
 	closed  bool
+	users   int
+	stale   bool
 }
 
 func (d *creatorDialer) close() {
@@ -412,7 +414,7 @@ func (d *creatorDialer) peer(address string, epoch int64) *transport.Client {
 	}
 	// A restarted creator can retain its address and key, but has lost
 	// its WireGuard session. Never carry a cached handshake across leases.
-	if d.client != nil && epoch < d.epoch {
+	if epoch < d.epoch {
 		return nil
 	}
 	if d.client == nil || address != d.address || epoch != d.epoch {
@@ -421,8 +423,26 @@ func (d *creatorDialer) peer(address string, epoch int64) *transport.Client {
 		}
 		d.address, d.epoch = address, epoch
 		d.client = d.agent.transport.ClientForLease(address, epoch)
+		d.users, d.stale = 0, false
 	}
+	d.users++
 	return d.client
+}
+
+// A failed setup or a broken wire taints the cached handle. Only retire it
+// after all siblings finish, and never invalidate a replacement lease.
+func (d *creatorDialer) release(peer *transport.Client, broken bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if peer != d.client || d.closed {
+		return
+	}
+	d.users--
+	d.stale = d.stale || broken
+	if d.users == 0 && d.stale {
+		d.client.Close()
+		d.client = nil
+	}
 }
 
 var errCreatorUnavailable = errors.New("creator tunnel unavailable")
@@ -435,7 +455,7 @@ func (d *creatorDialer) open(parent context.Context) (net.Conn, error) {
 	}
 	req := egress.GrantRequest{SandboxID: b.ID, Generation: b.Generation, NodeID: b.NetworkPolicy.EgressNodeID, SourcePeerKey: a.transport.PeerKey()}
 	var out protocol.Connection
-	request, stop := context.WithTimeout(parent, 5*time.Second)
+	request, stop := context.WithTimeout(parent, 3*time.Second)
 	start := time.Now()
 	requestErr := a.control.Do(request, "POST", a.leasePath("/v1/egress/grants"), req, &out, "")
 	deadline, _ := request.Deadline()
@@ -445,7 +465,7 @@ func (d *creatorDialer) open(parent context.Context) (net.Conn, error) {
 	if requestErr == nil && !time.Now().Before(deadline) {
 		requestErr = context.DeadlineExceeded
 	}
-	diag.Record(request, "grant_5s", start, requestErr, 0)
+	diag.Record(request, "grant_3s", start, requestErr, 0)
 	stop()
 	if requestErr != nil {
 		return nil, errCreatorUnavailable
@@ -461,10 +481,17 @@ func (d *creatorDialer) open(parent context.Context) (net.Conn, error) {
 	if !a.creatorGrantActive(g) {
 		return nil, errCreatorUnavailable
 	}
+	diag.Link(parent, g.ID)
 	peer := d.peer(out.Address, g.TargetLeaseEpoch)
 	if peer == nil {
 		return nil, errCreatorUnavailable
 	}
+	attached := false
+	defer func() {
+		if !attached {
+			d.release(peer, true)
+		}
+	}()
 	ctx, cancel, conn, err := connectCreator(parent, g.ExpiresAt, func(ctx context.Context) (net.Conn, error) { return peer.Connect(ctx, out.Grant) })
 	if err != nil {
 		return nil, err
@@ -475,7 +502,8 @@ func (d *creatorDialer) open(parent context.Context) (net.Conn, error) {
 		conn.Close()
 		return nil, errCreatorUnavailable
 	}
-	guarded := &creatorConn{Conn: conn, cancel: cancel}
+	attached = true
+	guarded := &creatorConn{Conn: conn, cancel: cancel, release: func(broken bool) { d.release(peer, broken) }}
 	context.AfterFunc(ctx, func() { conn.Close() })
 	go a.watchCreatorGrant(ctx, g, guarded)
 	return guarded, nil
@@ -485,18 +513,19 @@ func (d *creatorDialer) open(parent context.Context) (net.Conn, error) {
 func connectCreator(parent context.Context, expires time.Time, connect func(context.Context) (net.Conn, error)) (context.Context, context.CancelFunc, net.Conn, error) {
 	ctx, cancel := context.WithDeadline(parent, expires)
 	start := time.Now()
-	timer := time.AfterFunc(12*time.Second, cancel)
+	const setupLimit = 4 * time.Second
+	timer := time.AfterFunc(setupLimit, cancel)
 	conn, err := connect(ctx)
 	stopped := timer.Stop()
 	now := time.Now()
-	if !stopped || !now.Before(start.Add(12*time.Second)) || ctx.Err() != nil || !now.Before(expires) || err != nil {
+	if !stopped || !now.Before(start.Add(setupLimit)) || ctx.Err() != nil || !now.Before(expires) || err != nil {
 		switch {
 		case parent.Err() != nil:
 			diag.Mark(parent, "caller_cancel")
 		case !now.Before(expires):
 			diag.Mark(parent, "grant_expiry")
-		case !stopped || !now.Before(start.Add(12*time.Second)):
-			diag.Record(parent, "connect_12s", start, context.DeadlineExceeded, 0)
+		case !stopped || !now.Before(start.Add(setupLimit)):
+			diag.Record(parent, "connect_4s", start, context.DeadlineExceeded, 0)
 		default:
 			diag.Record(parent, "dial", start, err, 0)
 		}
@@ -513,35 +542,9 @@ func connectCreator(parent context.Context, expires time.Time, connect func(cont
 // Desired normally refreshes every five seconds. Check independently over
 // mTLS so that a revoked creator cannot extend a tunnel by sending pulses.
 func (a *agent) watchCreatorGrant(ctx context.Context, g protocol.Grant, c *creatorConn) {
-	defer c.Close()
-	tick := time.NewTicker(150 * time.Millisecond)
-	defer tick.Stop()
-	req := egress.CheckRequest{NodeID: g.TargetNodeID, SandboxID: g.TargetSandboxID, GrantID: g.ID}
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
-			if !a.creatorGrantActive(g) {
-				return
-			}
-			start := time.Now()
-			check, stop := context.WithTimeout(diag.Begin(ctx), 240*time.Millisecond)
-			deadline, _ := check.Deadline()
-			fence := context.AfterFunc(check, func() { c.Close() })
-			var out egress.CheckResult
-			err := a.control.Do(check, "POST", a.leasePath("/v1/egress/grants/check"), req, &out, "")
-			valid := fence() && err == nil && check.Err() == nil && time.Now().Before(deadline) && out.Grant == g
-			if !valid && err == nil {
-				err = errCreatorUnavailable
-			}
-			diag.Record(check, "compute_240ms", start, err, 0)
-			stop()
-			if !valid || !a.creatorGrantActive(g) {
-				return
-			}
-		}
-	}
+	egress.WatchComputeGrant(ctx, g, c, func() bool { return a.creatorGrantActive(g) }, func(check context.Context, req egress.CheckRequest, out *egress.CheckResult) error {
+		return a.control.Do(check, "POST", a.leasePath("/v1/egress/grants/check"), req, out, "")
+	})
 }
 
 func (a *agent) creatorGrantActive(g protocol.Grant) bool {
@@ -551,10 +554,37 @@ func (a *agent) creatorGrantActive(g protocol.Grant) bool {
 
 type creatorConn struct {
 	net.Conn
-	cancel context.CancelFunc
+	cancel  context.CancelFunc
+	once    sync.Once
+	release func(bool)
 }
 
-func (c *creatorConn) Close() error { c.cancel(); return c.Conn.Close() }
+func (c *creatorConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if err != nil && !errors.Is(err, io.EOF) {
+		c.close(true)
+	}
+	return n, err
+}
+func (c *creatorConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	if err != nil {
+		c.close(true)
+	}
+	return n, err
+}
+func (c *creatorConn) Close() error { return c.close(false) }
+func (c *creatorConn) close(broken bool) error {
+	var err error
+	c.once.Do(func() {
+		c.cancel()
+		err = c.Conn.Close()
+		if c.release != nil {
+			c.release(broken)
+		}
+	})
+	return err
+}
 
 // No secrets or caller-controlled shell fragments. Preserve unrelated global
 // environment entries; write owned files atomically without following symlinks.

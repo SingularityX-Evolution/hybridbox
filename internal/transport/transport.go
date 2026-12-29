@@ -177,7 +177,9 @@ func (s *Server) PathStatus() protocol.TransportPathStatus {
 	if s.tailClosed || s.tail == nil {
 		return s.obs.Status()
 	}
-	return s.obs.ObserveIPNStatus(s.tail.Status())
+	st := s.tail.Status()
+	s.obs.ObserveIPNStatus(st)
+	return s.obs.home(s.tail.observedHome(st))
 }
 
 // Client borrows the listener's encrypted transport. It must never start a
@@ -202,6 +204,20 @@ func (s *Server) ClientForLease(address string, epoch int64) *Client {
 
 func (s *Server) Run(ctx context.Context) error {
 	done := make(chan struct{})
+	if diag.Enabled() {
+		go func() {
+			tick := time.NewTicker(time.Second)
+			defer tick.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-tick.C:
+					recordPath(ctx, s.PathStatus())
+				}
+			}
+		}()
+	}
 	defer close(done)
 	go func() {
 		select {
@@ -370,7 +386,12 @@ func (s *Server) validate(ctx context.Context, g protocol.Grant, peer string) (p
 	} else {
 		sb, svc, err = s.cfg.Lookup(ctx, g.TargetSandboxID, g.ServiceID)
 	}
-	if err != nil {
+	var initial *PendingSnapshot
+	if g.Action == "exec" && errors.As(err, &initial) && initial.Epoch > 0 && initial.Epoch == g.TargetLeaseEpoch && initial.Project == g.Project {
+		return zero, svc, ErrReconcilePending
+	}
+	pending := g.Action == "exec" && errors.Is(err, ErrReconcilePending)
+	if err != nil && !pending {
 		return zero, svc, err
 	}
 	target := sb.NodeID == g.TargetNodeID
@@ -411,6 +432,9 @@ func (s *Server) validate(ctx context.Context, g protocol.Grant, peer string) (p
 	if err != nil {
 		return zero, svc, err
 	}
+	if pending {
+		return zero, svc, ErrReconcilePending
+	}
 	return sb, svc, nil
 }
 func (s *Server) handle(parent context.Context, c net.Conn) {
@@ -424,14 +448,17 @@ func (s *Server) handle(parent context.Context, c net.Conn) {
 }
 
 func (s *Server) handleWithPeer(parent context.Context, c net.Conn, peer string) {
+	parent = diag.Flow(parent)
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(15 * time.Second))
 	var h protocol.ConnectHeader
 	if err := readFrame(c, &h); err != nil {
+		diag.Record(parent, "wire_read", time.Time{}, err, 0)
 		return
 	}
 	g, err := authz.Verify(s.cfg.GrantPublicKey, h.Grant, time.Now())
 	if err != nil {
+		diag.Record(parent, "validation", time.Time{}, err, 0)
 		_ = writeFrame(c, response{Error: "authorization denied", Denied: true})
 		return
 	}
@@ -439,8 +466,30 @@ func (s *Server) handleWithPeer(parent context.Context, c net.Conn, peer string)
 		_ = writeFrame(c, s.sshStatus(g, peer, h))
 		return
 	}
-	sb, svc, err := s.validate(parent, g, peer)
-	diag.Record(parent, "validation", time.Time{}, err, 0)
+	start := time.Now()
+	if g.Action == "egress" {
+		diag.Link(parent, g.ID)
+	}
+	var sb protocol.Sandbox
+	var svc protocol.Service
+	if g.Action == "exec" && h.Exec != nil && validOperationPayload(g.Action, h) {
+		// EOF while awaiting readiness must cancel the pending request too.
+		var stop context.CancelFunc
+		parent, stop = context.WithDeadline(parent, g.ExpiresAt)
+		defer stop()
+		go func() { var extra [1]byte; _, _ = c.Read(extra[:]); stop() }()
+		sb, svc, err = s.validateExec(parent, g, peer)
+		if parent.Err() != nil {
+			return
+		}
+		if errors.Is(err, ErrExecNotReady) {
+			_ = writeFrame(c, response{Error: "transient_not_ready", Dispatched: new(bool)})
+			return
+		}
+	} else {
+		sb, svc, err = s.validate(parent, g, peer)
+	}
+	diag.Record(parent, "validation", start, err, 0)
 	if err != nil {
 		denied := !errors.Is(err, ErrPortForwardTemporaryUnavailable)
 		_ = writeFrame(c, response{Error: "authorization denied", Denied: denied})
@@ -541,7 +590,9 @@ func (s *Server) handleWithPeer(parent context.Context, c net.Conn, peer string)
 	}()
 	_ = c.SetDeadline(g.ExpiresAt)
 	if g.Action == "node-probe" {
-		_ = writeFrame(c, NodeProbeResult{Nonce: g.ProbeNonce, Version: protocol.Version})
+		path := s.probePath(g.SourcePeerKey)
+		recordPath(ctx, path)
+		_ = writeFrame(c, NodeProbeResult{Nonce: g.ProbeNonce, Version: protocol.Version, Path: &path})
 		return
 	}
 	if g.Action == "exec" {
@@ -549,9 +600,9 @@ func (s *Server) handleWithPeer(parent context.Context, c net.Conn, peer string)
 			_ = writeFrame(c, response{Error: "exec unavailable"})
 			return
 		}
-		// Exec has no subsequent client messages; EOF means the foreground
-		// caller disconnected. Cancel the guest operation, never replay it.
-		go func() { var extra [1]byte; _, _ = c.Read(extra[:]); cancel() }()
+		if ctx.Err() != nil || !time.Now().Before(g.ExpiresAt) {
+			return
+		}
 		diag.Mark(ctx, "dispatch")
 		result, err := s.cfg.Exec(ctx, sb, *h.Exec)
 		if err != nil {
@@ -589,6 +640,7 @@ func (s *Server) handleWithPeer(parent context.Context, c net.Conn, peer string)
 }
 
 type response struct {
+	Dispatched      *bool                `json:"dispatched,omitempty"`
 	SSHStatus       string               `json:"ssh_status,omitempty"`
 	OK              bool                 `json:"ok,omitempty"`
 	TerminalRenewal bool                 `json:"terminal_renewal,omitempty"`
@@ -808,7 +860,14 @@ func (c *Client) ObservePath(ctx context.Context) (protocol.TransportPathStatus,
 	c.mu.Lock()
 	obs := c.obs
 	c.mu.Unlock()
-	return obs.ObservePingResult(res, err), err
+	st := obs.ObservePingResult(res, err)
+	if c.shared != nil && c.shared.n.enter() {
+		n := c.shared.n
+		st = obs.home(n.observedHome(n.Status()))
+		n.workers.Done()
+	}
+	recordPath(ctx, st)
+	return st, err
 }
 
 // ProbeSTUNAndObserve checks STUN UDP reachability against stunAddr and records
@@ -995,6 +1054,10 @@ func (c *Client) Exec(ctx context.Context, g protocol.SignedGrant, req protocol.
 	if err = readFrame(conn, &r); err != nil {
 		return unknown, execError(ctx, "result_len", fmt.Errorf("execution result: %w", err))
 	}
+	if r.Dispatched != nil && !*r.Dispatched && r.Error == "transient_not_ready" && !r.OK && !r.Denied && r.Result == nil && !r.TerminalRenewal && !r.StreamRenewal && r.SSHStatus == "" {
+		diag.Record(ctx, "rejected_pre_dispatch", time.Time{}, ErrExecNotReady, 0)
+		return protocol.ExecResult{State: "not_dispatched", ExitCode: -1}, ErrExecNotReady
+	}
 	if r.Denied {
 		return unknown, execError(ctx, "rejected_pre_dispatch", errors.New("denied"))
 	}
@@ -1012,8 +1075,10 @@ func (c *Client) Connect(ctx context.Context, g protocol.SignedGrant) (net.Conn,
 		return nil, err
 	}
 	var r response
+	start := time.Now()
 	diag.Mark(ctx, "wait_ok")
 	if err = readFrame(conn, &r); err != nil {
+		diag.Record(ctx, "wait_ok", start, err, 0)
 		conn.Close()
 		return nil, err
 	}
@@ -1021,7 +1086,7 @@ func (c *Client) Connect(ctx context.Context, g protocol.SignedGrant) (net.Conn,
 		conn.Close()
 		return nil, errors.New("service connection denied: " + r.Error)
 	}
-	diag.Mark(ctx, "ok")
+	diag.Record(ctx, "ok", start, nil, 0)
 	return conn, nil
 }
 

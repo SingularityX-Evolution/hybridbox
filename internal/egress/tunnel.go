@@ -17,15 +17,23 @@ import (
 // unacknowledged data. A full window pauses only payload reads from the
 // application, leaving room on the wire for heartbeats and acknowledgements.
 const (
-	pulseInterval     = 80 * time.Millisecond
-	pulseTimeout      = 250 * time.Millisecond
-	localWriteTimeout = 30 * time.Second
-	maxPayload        = 16 << 10
-	windowFrames      = 16
-	delivered         = 0xffff
+	// The creator writes OK before the compute side can start its frame
+	// loop. Only that first header needs a full round trip plus scheduling.
+	// No proxy request can exist until the first payload is delivered.
+	creatorFirstHeader = 500 * time.Millisecond
+	pulseInterval      = 80 * time.Millisecond
+	pulseTimeout       = 250 * time.Millisecond
+	localWriteTimeout  = 30 * time.Second
+	maxPayload         = 16 << 10
+	windowFrames       = 16
+	delivered          = 0xffff
 )
 
 func bridgeStream(parent context.Context, wire, local net.Conn) {
+	bridgeWithFirstHeader(parent, wire, local, pulseTimeout)
+}
+
+func bridgeWithFirstHeader(parent context.Context, wire, local net.Conn, initial time.Duration) {
 	ctx, cancel := context.WithCancel(parent)
 	defer diag.Mark(ctx, "stream_close")
 	var workers sync.WaitGroup
@@ -48,22 +56,35 @@ func bridgeStream(parent context.Context, wire, local net.Conn) {
 
 	workers.Go(func() {
 		defer cancel()
-		first := true
+		firstPulse, firstHeader := true, true
 		var header [2]byte
 		for ctx.Err() == nil {
-			if wire.SetReadDeadline(time.Now().Add(pulseTimeout)) != nil {
+			if wire.SetReadDeadline(time.Now().Add(initial)) != nil {
 				return
 			}
+			start := time.Now()
 			if _, err := io.ReadFull(wire, header[:]); err != nil {
-				diag.Record(ctx, "wire_read", time.Time{}, err, 0)
+				if ctx.Err() == nil {
+					diag.Record(ctx, "wire_read", start, err, 0)
+				}
 				return
+			}
+			if firstHeader {
+				firstHeader = false
+				diag.Record(ctx, "first_frame", start, nil, 0)
+				if initial != pulseTimeout {
+					initial = pulseTimeout
+					if wire.SetReadDeadline(time.Now().Add(pulseTimeout)) != nil {
+						return
+					}
+				}
 			}
 			n := int(binary.BigEndian.Uint16(header[:]))
 			switch n {
 			case 0:
-				if first {
+				if firstPulse {
 					diag.Mark(ctx, "pulse")
-					first = false
+					firstPulse = false
 				}
 				continue
 			case delivered:
@@ -75,10 +96,12 @@ func bridgeStream(parent context.Context, wire, local net.Conn) {
 				continue
 			}
 			if n > maxPayload {
+				diag.Record(ctx, "wire_frame", start, io.ErrUnexpectedEOF, 0)
 				return
 			}
 			data := make([]byte, n)
 			if _, err := io.ReadFull(wire, data); err != nil {
+				diag.Record(ctx, "wire_read", start, err, 0)
 				return
 			}
 			select {
@@ -178,6 +201,9 @@ func bridgeStream(parent context.Context, wire, local net.Conn) {
 			return
 		}
 		if n, err := wire.Write(frame); err != nil || n != len(frame) {
+			if err == nil {
+				err = io.ErrShortWrite
+			}
 			diag.Record(ctx, "wire_write", time.Time{}, err, int64(n))
 			return
 		}
@@ -208,9 +234,11 @@ func ForwardCreator(ctx context.Context, l net.Listener, open func(context.Conte
 		go func() {
 			defer func() { <-slots }()
 			defer guest.Close()
-			stream, cancel := context.WithCancel(ctx)
+			stream, cancel := context.WithCancel(diag.Flow(ctx))
 			defer cancel()
+			start := time.Now()
 			wire, err := open(stream)
+			diag.Record(stream, "dial", start, err, 0)
 			if err != nil {
 				return
 			}
@@ -250,7 +278,7 @@ func servePreparedStream(parent context.Context, c Config, wire net.Conn, prepar
 	ctx, cancel := context.WithCancel(parent)
 	app, local := net.Pipe()
 	done := make(chan struct{})
-	go func() { defer close(done); defer cancel(); bridgeStream(ctx, wire, local) }()
+	go func() { defer close(done); defer cancel(); bridgeWithFirstHeader(ctx, wire, local, creatorFirstHeader) }()
 	defer func() { cancel(); app.Close(); <-done }()
 	if prepare != nil {
 		if err := prepare(ctx, &c); err != nil {

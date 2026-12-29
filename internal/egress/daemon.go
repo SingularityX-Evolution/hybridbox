@@ -365,7 +365,14 @@ func (d *Daemon) proxyConfig(policy *protocol.NetworkPolicy) Config {
 			}
 		}
 	}
-	return Config{Dialer: d.dialer, Policy: policy, Upstream: d.Upstream, DenyHosts: hosts}
+	cfg := Config{Dialer: d.dialer, Policy: policy, Upstream: d.Upstream, DenyHosts: hosts}
+	// Bound the local proxy greeting and first upstream dial independently
+	// of established streams and of the managed relay material fetch.
+	if !d.Managed {
+		cfg.ReadHeaderTimeout = 4 * time.Second
+		cfg.ConnectTimeout = 3 * time.Second
+	}
+	return cfg
 }
 
 func (d *Daemon) handle(ctx context.Context, b protocol.Sandbox, g protocol.Grant, wire net.Conn) error {

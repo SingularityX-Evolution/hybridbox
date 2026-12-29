@@ -232,6 +232,8 @@ type PathObserver struct {
 	derpRegionID       int
 	lastFallbackReason string
 	status             protocol.TransportPathStatus
+	lastPath           protocol.TransportPathKind
+	lastHome           int
 	lastSTUNSuccessRTT int64
 	lastSTUNSuccessAt  time.Time
 	lastSTUNProbeOK    bool
@@ -388,7 +390,8 @@ func (o *PathObserver) RecordDERPFallback(regionID int, reason string, rtt time.
 		r = o.effectiveFallbackReasonLocked()
 	}
 	o.lastFallbackReason = r
-	o.status = o.sanitizeLocked(protocol.TransportPathStatus{
+	o.status = o.observeLocked(protocol.TransportPathStatus{
+		HomeDERP:       o.status.HomeDERP,
 		Kind:           protocol.TransportPathDERPRelay,
 		STUNEnabled:    o.stunEnabled && !o.forceDERP,
 		DERPRegionID:   o.derpRegionID,
@@ -490,7 +493,7 @@ func (o *PathObserver) ObserveIPNStatus(st *ipnstate.Status) protocol.TransportP
 			next.ObservedAt = now
 		}
 	}
-	o.status = o.sanitizeLocked(next)
+	o.status = o.observeLocked(next)
 	return o.status
 }
 
@@ -518,7 +521,7 @@ func (o *PathObserver) ObservePingResult(res *ipnstate.PingResult, err error) pr
 		if prevKind != protocol.TransportPathP2PDirect {
 			next.ObservedAt = o.now().UTC()
 		}
-		o.status = o.sanitizeLocked(next)
+		o.status = o.observeLocked(next)
 		return o.status
 	}
 
@@ -542,7 +545,7 @@ func (o *PathObserver) ObservePingResult(res *ipnstate.PingResult, err error) pr
 			next.ObservedAt = o.now().UTC()
 		}
 	}
-	o.status = o.sanitizeLocked(next)
+	o.status = o.observeLocked(next)
 	return o.status
 }
 

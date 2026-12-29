@@ -167,21 +167,29 @@ func usageError(s string) error               { return &cliError{2, errors.New(s
 func missing(s string) error                  { return &cliError{4, errors.New(s)} }
 
 type errorDetail struct {
-	Outcome   string `json:"outcome,omitempty"`
-	Stage     string `json:"stage,omitempty"`
-	Reason    string `json:"reason,omitempty"`
-	Code      string `json:"code"`
-	Message   string `json:"message"`
-	Exit      int    `json:"exit_code"`
-	Retryable bool   `json:"retryable"`
-	Status    int    `json:"http_status,omitempty"`
-	Hint      string `json:"hint,omitempty"`
+	Dispatched *bool  `json:"dispatched,omitempty"`
+	Outcome    string `json:"outcome,omitempty"`
+	Stage      string `json:"stage,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+	Code       string `json:"code"`
+	Message    string `json:"message"`
+	Exit       int    `json:"exit_code"`
+	Retryable  bool   `json:"retryable"`
+	Status     int    `json:"http_status,omitempty"`
+	Hint       string `json:"hint,omitempty"`
 }
 
 func classify(err error) errorDetail {
 	var execution *transport.ExecError
 	if errors.As(err, &execution) {
 		return errorDetail{Code: "exec_unknown", Outcome: "unknown", Exit: 1, Retryable: false, Stage: execution.Stage(), Reason: execution.Reason(), Message: execution.Error()}
+	}
+	if errors.Is(err, client.ErrListenerPending) || errors.Is(err, transport.ErrExecNotReady) {
+		reason := "reconcile_pending"
+		if errors.Is(err, client.ErrListenerPending) {
+			reason = "listener_pending"
+		}
+		return errorDetail{Code: "transient_not_ready", Outcome: "not_dispatched", Dispatched: new(bool), Exit: 5, Retryable: true, Stage: "rejected_pre_dispatch", Reason: reason, Message: err.Error()}
 	}
 	d := errorDetail{Message: err.Error(), Exit: 1}
 	var cli *cliError

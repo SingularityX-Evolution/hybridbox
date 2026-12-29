@@ -667,3 +667,40 @@ func TestAppliedResultTakesPrecedenceOverRacingObservation(t *testing.T) {
 		t.Fatal("duplicate result suppressed fresh observed state")
 	}
 }
+
+func TestExecGrantListenerPendingOnlyForLiveLease(t *testing.T) {
+	f := newFixture(t, "operator")
+	n, c := f.readyNode()
+	op := f.create(n, "vm", f.bob, "create-key")
+	status, b := f.request(c, "", "POST", "/v1/nodes/self/reports", "", protocol.Report{Results: []protocol.OperationResult{{OperationID: op.ID, State: "succeeded", Runtime: protocol.RuntimeState{ID: op.SandboxID, State: "running", Ready: true, BootID: "boot-1"}}}})
+	decode[protocol.ReportReceipt](t, status, b, 200)
+	n.OwnerKind, n.Owner, n.Address, n.PeerKey = "project", f.cfg.Project, "", ""
+	if err := put(f.s.store.db, "node", n.ID, n); err != nil {
+		t.Fatal(err)
+	}
+	req := protocol.ConnectionRequest{SandboxID: op.SandboxID, Action: "exec", SourcePeerKey: key.NewNode().Public().String()}
+	for _, tc := range []struct {
+		revoked, live bool
+		status        int
+		code          string
+	}{
+		{false, true, 409, "transient_not_ready"}, {false, false, 409, "lease_required"}, {true, true, 403, "forbidden"},
+	} {
+		n.Revoked = tc.revoked
+		if err := put(f.s.store.db, "node", n.ID, n); err != nil {
+			t.Fatal(err)
+		}
+		l := protocol.NodeLease{InstanceID: "listener", Epoch: 3, ExpiresAt: time.Now()}
+		if tc.live {
+			l.ExpiresAt = l.ExpiresAt.Add(time.Minute)
+		}
+		if err := put(f.s.store.db, "node-lease", n.ID, l); err != nil {
+			t.Fatal(err)
+		}
+		status, b = f.request(f.client, f.bob, "POST", "/v1/connections", "", req)
+		got := decode[protocol.APIError](t, status, b, tc.status)
+		if got.Code != tc.code || bytes.Contains(b, []byte(`"dispatched":false`)) != (tc.code == "transient_not_ready") {
+			t.Fatal(got.Code)
+		}
+	}
+}

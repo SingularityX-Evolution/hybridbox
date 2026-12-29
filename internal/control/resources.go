@@ -339,6 +339,21 @@ func (s *Server) connection(w http.ResponseWriter, r *http.Request, a actor) err
 	if e == nil && !s.inProject(a, n.Project) {
 		return fail(404, "not_found", "node not found")
 	}
+	// Lease acquisition clears both listener fields. A live, eligible
+	// managed node in that interval cannot yet have received a command.
+	if e == nil && req.Action == "exec" && n.OwnerKind == "project" && n.Address == "" && n.PeerKey == "" {
+		if err := s.nodeEligible(n); err != nil {
+			return err
+		}
+		if _, err := s.currentNodeLease(n.ID); err != nil {
+			return err
+		}
+		write(w, http.StatusConflict, struct {
+			protocol.APIError
+			Dispatched bool `json:"dispatched"`
+		}{APIError: protocol.APIError{Code: "transient_not_ready", Message: "node listener pending"}})
+		return nil
+	}
 	if e != nil || !s.online(n) {
 		return fail(409, "node_offline", "target node unavailable")
 	}
