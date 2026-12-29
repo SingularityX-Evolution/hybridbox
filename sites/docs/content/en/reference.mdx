@@ -7,7 +7,7 @@ This page is the authoritative list of what Hybridbox does today and what is pla
 
 ## Shipped
 
-`v0.3.2` (2026-12-29) adds component version reporting, optional signed updates, egress diagnostics, typed profiles for four FUSE drivers and the `hbx volume` command for the Block Device Service (BDS). BDS volumes do not yet attach to VMs automatically.
+`v0.3.5` (2026-12-30) fixes creator egress startup. Before starting SSH reverse forwarding, `hbx agent` checks that the original Unix listener is open and its socket is private. The agent tracks each admitted stream until it closes. Unexpected accept errors log `creator_forward_failed` with only the sandbox ID and stage.
 
 | Capability | Since | Source | How to verify |
 | --- | --- | --- | --- |
@@ -15,7 +15,7 @@ This page is the authoritative list of what Hybridbox does today and what is pla
 | One `hbx` CLI; full build on Linux and macOS, client build on Windows | `v0.1.0` | `cmd/hbx` | `hbx --help` on each platform |
 | Linux nodes: Firecracker v1.17.0 on KVM, `amd64` and `arm64` | `v0.1.0` | `internal/runtime/firecracker` | Hardware acceptance on a KVM host (`docs/hybridbox-verification.md`) |
 | Apple Silicon nodes: Lima 2.2.1 with Apple Virtualization | `v0.1.0` | `internal/runtime/macvz` | Acceptance scripts in `scripts/acceptance/mac-vz` |
-| Creator-side egress on Apple Silicon Mac nodes, `200ms` heartbeat, `650ms` lease, `<1s` fail-closed | `v0.1.0` | `internal/egress/daemon.go:68-69`, `internal/control/egress_hook.go` | `go test ./internal/egress ./internal/control` |
+| Legacy creator-side egress on Apple Silicon Mac nodes, `200ms` heartbeat, `650ms` lease, `<1s` fail-closed | `v0.1.0` | `internal/egress/daemon.go:87-88`, `internal/control/egress_hook.go` | `go test ./internal/egress ./internal/control` |
 | Type A encrypted `/workspace` snapshots, cross-architecture restore | `v0.1.0` | `internal/snapshot`, `internal/control/snapshot_manager.go` | `scripts/acceptance/m2_cross_platform_snapshot.py` |
 | Organizations, projects, RBAC, atomic quotas, `int64` usage ledger | `v0.1.0` | `internal/control/tenant_impl.go`, `quota_impl.go`, `metering_impl.go` | `go test ./internal/control`, PostgreSQL 17 CI job |
 | Copy-on-write disks and one-way warm pool | `v0.1.0` | `internal/warmpool`, runtime packages | `hbx node warm-pool status --node ID` |
@@ -38,6 +38,12 @@ This page is the authoritative list of what Hybridbox does today and what is pla
 | Supervised signed updates | `v0.3.2` | `docs/upgrader-v2.md` | `hbx update --help` |
 | Typed FUSE storage profiles | `v0.3.2` | `docs/storage-plugins.md` | [Storage guide](/en/docs/guides/storage/) |
 | Block volume management and writer leases | `v0.3.2` | `docs/bds-architecture.md` | `hbx volume ls` |
+| Remote BDS volume attachment on Linux Firecracker | `v0.3.3` | `docs/bds-architecture.md` | Use [`hbx create --volume`](/en/docs/guides/cli/) and check for `/dev/vdb` in the guest |
+| Streaming creator sessions | `v0.3.3` | `docs/egress-choice.md` | Check the HTTP/1.1 WebSocket upgrade at `/v1/egress/session` over TLS |
+| Agent HTTP/2 recovery | `v0.3.3` | `internal/client/client.go`, `internal/agent/agent.go` | Check the `10s` idle and `5s` ping timeouts and transport rotation on sync timeout |
+| Long-lived creator sessions | `v0.3.4` | `internal/control/supervisor.go` | Check that a [healthy session](/en/docs/security/creator-egress/) keeps the same epoch beyond 30 seconds |
+| Managed Clash shutdown | `v0.3.4` | `internal/egress/clash/subscription.go` | Compare parent cancellation and unexpected proxy exit in `subscription_test.go` |
+| Creator egress listener validation and per-stream drain tracking | `v0.3.5` | `internal/agent/egress.go`, `internal/egress/tunnel.go` | See `TestCreatorListenerReadiness` and `TestCreatorStreamAdmission` |
 
 ## Roadmap
 

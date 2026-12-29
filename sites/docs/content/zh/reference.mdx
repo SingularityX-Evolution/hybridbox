@@ -7,7 +7,7 @@ description: Hybridbox 每项能力的已上线或路线图状态、首次出现
 
 ## 已上线
 
-`v0.3.2`（2026-12-29）新增组件版本上报、可选的签名更新、出网诊断、四种 FUSE 驱动的类型化配置和块设备服务（BDS）的 `hbx volume` 命令。BDS 卷暂不支持自动挂接到虚拟机。
+`v0.3.5`（2026-12-30）修复了创建者出网启动失败的问题。建立 SSH 反向转发前，`hbx agent` 会确认原始 Unix 监听器仍处于打开状态，且套接字仅限当前用户访问。节点代理逐条跟踪已接入的出站流，直至连接关闭。接入意外失败时，`creator_forward_failed` 日志只记录沙箱 ID 和失败阶段。
 
 | 能力 | 起始版本 | 源码 | 验证方法 |
 | --- | --- | --- | --- |
@@ -15,7 +15,7 @@ description: Hybridbox 每项能力的已上线或路线图状态、首次出现
 | 一个 `hbx` CLI；Linux 与 macOS 为完整版，Windows 为客户端版 | `v0.1.0` | `cmd/hbx` | 在各平台运行 `hbx --help` |
 | Linux 节点：KVM 上的 Firecracker v1.17.0，`amd64` 与 `arm64` | `v0.1.0` | `internal/runtime/firecracker` | 在 KVM 主机上做硬件验收（`docs/hybridbox-verification.md`） |
 | Apple Silicon 节点：Lima 2.2.1 + Apple Virtualization | `v0.1.0` | `internal/runtime/macvz` | `scripts/acceptance/mac-vz` 中的验收脚本 |
-| Apple Silicon Mac 节点上的创建者侧出网，`200ms` 心跳、`650ms` 租约、`<1s` Fail-Closed | `v0.1.0` | `internal/egress/daemon.go:68-69`、`internal/control/egress_hook.go` | `go test ./internal/egress ./internal/control` |
+| Apple Silicon Mac 节点上的旧版创建者侧出网，`200ms` 心跳、`650ms` 租约、`<1s` Fail-Closed | `v0.1.0` | `internal/egress/daemon.go:87-88`、`internal/control/egress_hook.go` | `go test ./internal/egress ./internal/control` |
 | Type A 加密 `/workspace` 快照，跨架构恢复 | `v0.1.0` | `internal/snapshot`、`internal/control/snapshot_manager.go` | `scripts/acceptance/m2_cross_platform_snapshot.py` |
 | 组织、项目、RBAC、原子配额、`int64` 用量账本 | `v0.1.0` | `internal/control/tenant_impl.go`、`quota_impl.go`、`metering_impl.go` | `go test ./internal/control` 与 PostgreSQL 17 CI 任务 |
 | 写时复制磁盘与单向预热池 | `v0.1.0` | `internal/warmpool` 与运行时包 | `hbx node warm-pool status --node ID` |
@@ -38,6 +38,12 @@ description: Hybridbox 每项能力的已上线或路线图状态、首次出现
 | 受监督的签名更新 | `v0.3.2` | `docs/upgrader-v2.md` | `hbx update --help` |
 | 类型化 FUSE 存储配置 | `v0.3.2` | `docs/storage-plugins.md` | [存储指南](/zh/docs/guides/storage/) |
 | 块存储卷管理与写租约 | `v0.3.2` | `docs/bds-architecture.md` | `hbx volume ls` |
+| Linux Firecracker 远程 BDS 卷挂接 | `v0.3.3` | `docs/bds-architecture.md` | 使用 [`hbx create --volume`](/zh/docs/guides/cli/)，在虚拟机内检查 `/dev/vdb` |
+| 创建者出网流式会话 | `v0.3.3` | `docs/egress-choice.md` | 确认 `/v1/egress/session` 在 TLS 连接上通过 HTTP/1.1 升级为 WebSocket |
+| 节点代理 HTTP/2 连接恢复 | `v0.3.3` | `internal/client/client.go`、`internal/agent/agent.go` | 核对 `10s` 空闲与 `5s` 探测超时设置，确认同步超时后替换连接池 |
+| 创建者长连接 | `v0.3.4` | `internal/control/supervisor.go` | 确认[健康会话](/zh/docs/security/creator-egress/)超过 30 秒后仍保持原租约纪元 |
+| 托管 Clash 停机处理 | `v0.3.4` | `internal/egress/clash/subscription.go` | 对照 `subscription_test.go` 中父进程取消与代理意外退出的测试 |
+| 创建者出网监听器校验与出站连接计数 | `v0.3.5` | `internal/agent/egress.go`、`internal/egress/tunnel.go` | 参见 `TestCreatorListenerReadiness` 和 `TestCreatorStreamAdmission` |
 
 ## 路线图
 

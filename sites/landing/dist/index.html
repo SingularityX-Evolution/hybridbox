@@ -166,7 +166,7 @@ $ hbx delete research --wait</span></code></pre>
   <div class="split">
     <div class="words">
       <h2 id="network-h" data-t="netH">Use your own network—not the node’s exit</h2>
-      <p data-t="netP">Linux Firecracker and Mac VZ nodes support creator egress. Run <code>hbx daemon</code> on your machine to route sandbox HTTP/HTTPS traffic through your network or local proxy. Proxy credentials stay on your machine. If the tunnel closes, traffic stops. <a href="https://hybridbox.singularity-x.ai/en/docs/security/creator-egress/">How creator egress works</a></p>
+      <p data-t="netP">Linux Firecracker and Mac VZ nodes support creator egress. Run <code>hbx daemon</code> on your machine to route sandbox HTTP/HTTPS traffic through your network or local proxy. Proxy credentials stay on your machine. If the tunnel closes, traffic stops. WebSocket sessions send a keepalive 2 seconds after each ACK and expire after 12 seconds without renewal. <a href="https://hybridbox.singularity-x.ai/en/docs/security/creator-egress/">How creator egress works</a></p>
       <details class="info"><summary data-t="more">More</summary><p data-t="netMoreInfo">Choose an exit on create or restore. Use <code>--egress creator</code> for your daemon, <code>--egress clash --clash-file FILE</code> for a new relay profile, <code>--egress relay --egress-profile ID</code> to reuse one, or <code>--egress offline</code> for no outbound access. Select a daemon with <code>--egress-node ID</code> if several are available. For public web access the CLI sets <code>proxy_public_web: true</code> on the tunnel for TCP ports 80 and 443.</p></details>
     </div>
     <div class="panel">
@@ -194,11 +194,11 @@ $ hbx delete research --wait</span></code></pre>
     </div>
   </figure>
   <div class="ruler">
-    <p class="ruler-head" data-t="netRuler">After the daemon stops, at one third of real speed</p>
+    <p class="ruler-head" data-t="netRuler">Legacy heartbeat demo at one third speed</p>
     <div class="ruler-line" aria-hidden="true"><i></i></div>
     <ol>
       <li data-t="net200">200 ms: a heartbeat is due</li>
-      <li data-t="net650">650 ms: the grant is dropped</li>
+      <li data-t="net650">650 ms: the lease expires</li>
       <li data-t="net1000">Under 1,000 ms: all closed</li>
     </ol>
   </div>

@@ -1,9 +1,9 @@
 ---
 title: Creator-side egress
-description: Send a Hybridbox sandbox's outbound HTTP/HTTPS traffic through hbx daemon on the creator's own machine. Proxy credentials never reach the compute node, and access fails closed in under one second with a 200ms heartbeat and a 650ms lease.
+description: Route sandbox HTTP/HTTPS traffic through your own machine. Learn how creator WebSocket sessions, legacy heartbeats and per-connection grant checks protect access.
 ---
 
-**Creator-side egress lets a sandbox reach the internet through the machine of the person who created it, not through the compute node.** You run `hbx daemon` on your laptop or workstation. The sandbox's outbound HTTP/HTTPS traffic travels through an authorized encrypted tunnel to that daemon, which connects directly or through your own local proxy. Your proxy address and credentials never leave your machine, and if the daemon stops, the sandbox loses outbound access in under one second instead of falling back to the node's network.
+**Creator-side egress routes sandbox HTTP/HTTPS traffic through your own machine.** Run `hbx daemon` on your laptop or workstation. It receives traffic over an authorized encrypted tunnel and connects directly or through your local proxy. Proxy credentials stay on your machine. If the tunnel closes, traffic stops without falling back to the compute node.
 
 ## Where it works today
 
@@ -31,24 +31,23 @@ By default a Hybridbox sandbox has no direct internet access. A node can offer a
 
 `hbx daemon` registers an `egress-only` node with `compute_quota = 0`. The control plane never schedules sandboxes on it, and only the same owner in the same project can bind a sandbox to it.
 
-## The `<1s` fail-closed guarantee
+## Session lifetime and connection checks
+
+When the control plane advertises streaming, a personal creator daemon opens an authenticated HTTP/1.1 WebSocket over TLS at `/v1/egress/session`. Since `v0.3.4`, the ordinary 30-second HTTP request deadline no longer interrupts a healthy stream. Authentication, registration and keepalive reads still have separate deadlines.
 
 | Mechanism | Value | Effect |
 | --- | --- | --- |
-| `HeartbeatInterval` | `200ms` | `hbx daemon` renews its egress lease five times a second |
-| `NodeTimeout` | `650ms` | A lease that is not renewed within 650 ms marks the daemon offline; new grants and re-checks are refused |
-| Grant check timeout | `400ms` | A grant check that does not answer in time is refused, not allowed |
-| Lease epoch | Monotonic | Restarting or reconnecting the daemon advances the epoch, so old grants stop working |
+| `CreatorKeepalive` | `2s` | The daemon waits two seconds after each ACK before sending the next keepalive |
+| `CreatorSessionTimeout` | `12s` | The session expires without renewal. A detected disconnect immediately blocks new grants |
+| Legacy `HeartbeatInterval` | `200ms` | The daemon sends periodic HTTP heartbeats |
+| Legacy `NodeTimeout` | `650ms` | Missing renewal marks the daemon offline and blocks grants and rechecks |
+| Grant check timeout | `400ms` | A failed or timed-out check closes the affected connection |
+| Lease epoch | Monotonic | Restarting or reconnecting advances the epoch and invalidates old grants |
 | Connection binding | `sandbox_id` + `generation` + source peer key | Stopping, revoking or restarting the sandbox closes its tunnels |
 
-The first two values are defined in the source at [internal/egress/daemon.go:68-69](https://github.com/SingularityX-Evolution/hybridbox/blob/main/internal/egress/daemon.go#L68-L69):
+Managed relays, legacy supervisors and controllers without streaming support use the legacy heartbeat path. Its `<1s` cutoff applies to that lease. An established WebSocket session never downgrades to legacy heartbeats. Each active connection has independent grant checks, so a valid session alone never authorizes traffic.
 
-```go
-HeartbeatInterval = 200 * time.Millisecond
-NodeTimeout       = 650 * time.Millisecond
-```
-
-Together they bound the cut-off: when the creator closes the laptop, loses the network or revokes access, active egress connections close in under one second. There is no fallback to the node's own internet connection.
+See the [streaming constants in internal/protocol/egress.go:73-74](https://github.com/SingularityX-Evolution/hybridbox/blob/main/internal/protocol/egress.go#L73-L74) and the [legacy constants in internal/egress/daemon.go:87-88](https://github.com/SingularityX-Evolution/hybridbox/blob/main/internal/egress/daemon.go#L87-L88).
 
 ## Credentials stay on your machine
 

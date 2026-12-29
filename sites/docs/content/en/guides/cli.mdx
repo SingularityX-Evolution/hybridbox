@@ -3,11 +3,11 @@ title: CLI guide
 description: Sign in, select a project, create sandboxes, configure SSH and MCP clients, run commands and manage snapshots, sharing, port forwarding and usage with hbx.
 ---
 
-`hbx` is the single command-line tool for Hybridbox. Run `hbx --help` to see the commands in your build. This guide covers `v0.3.2` (2026-12-29).
+`hbx` is the single command-line tool for Hybridbox. Run `hbx --help` to see the commands in your build. This guide covers `v0.3.5` (2026-12-30).
 
 | Build | Commands |
 | --- | --- |
-| Every build (macOS, Linux, Windows) | Sign-in, sandbox lifecycle, `exec`, `terminal`, snapshots, sharing, services, links, `port-forward`, `ssh`, `mcp` and `mcp init`, remote compute, `usage`, `metering summary` and `metering ledger`, `hbx daemon` |
+| Every build (macOS, Linux, Windows) | Sign-in, sandbox lifecycle, `exec`, `terminal`, `storage`, `volume`, `update`, snapshots, sharing, services, links, `port-forward`, `ssh`, `mcp` and `mcp init`, remote compute, `usage`, `metering summary` and `metering ledger`, `hbx daemon` |
 | Full Linux and macOS builds | All of the above plus `control`, `dev-idp`, `node`, `agent`, `doctor`, `tenant` and `metering adjust` |
 
 Place global flags on either side of the command before `--`. The aliases `ls`, `rm` and `forward` stand for `list`, `delete` and `port-forward`. Piped inspection commands emit JSON automatically. Use `-o text` to opt out or `--json` for explicit script output.
@@ -16,7 +16,7 @@ Exit codes distinguish runtime failure (`1`), usage (`2`), authentication or aut
 
 ## Install and verify
 
-Install `hbx` with the SHA-256 verified scripts in [Quickstart](/en/docs/quickstart/), or use the pinned `v0.3.2` manifests in [packaging/README.md](https://github.com/SingularityX-Evolution/hybridbox/blob/main/packaging/README.md) via a local Homebrew Tap or Scoop bucket (Hybridbox is not yet in official `homebrew-core` or Scoop `main`):
+Install `hbx` with the SHA-256 verified scripts in [Quickstart](/en/docs/quickstart/), or use the pinned `v0.3.5` manifests in [packaging/README.md](https://github.com/SingularityX-Evolution/hybridbox/blob/main/packaging/README.md) via a local Homebrew Tap or Scoop bucket (Hybridbox is not yet in official `homebrew-core` or Scoop `main`):
 
 ```sh
 # macOS (Apple Silicon) or Linux via a local Homebrew tap
@@ -32,7 +32,7 @@ scoop install .\packaging\scoop\hbx.json
 hbx version
 ```
 
-Check that `hbx version` reports `v0.3.2`. Generate completions with `hbx completion zsh` or substitute `bash`, `fish` or `powershell`. Use `hbx update --check` to check for updates. For unmanaged installations, `hbx update` verifies the binary against the release’s `SHA256SUMS` before replacement. [Managed updates](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/upgrader-v2.md) require separate enrollment and verify Ed25519 signatures.
+Check that `hbx version` reports `v0.3.5`. Generate completions with `hbx completion zsh` or substitute `bash`, `fish` or `powershell`. Use `hbx update --check` to check for updates. For unmanaged installations, `hbx update` verifies the binary against the release checksum file `SHA256SUMS` before replacement. [Managed updates](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/upgrader-v2.md) require separate enrollment and verify Ed25519 signatures.
 
 ## Sign in
 
@@ -66,6 +66,7 @@ hbx operations OP_ID --wait
 hbx delete dev-box --wait
 ```
 
+- On a Linux Firecracker node configured for the [Block Device Service (BDS)](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/bds-architecture.md), use `hbx volume ls` to find a volume ID, then run `hbx create --volume VOLUME_ID --node NODE --egress offline --wait`. The guest sees the raw data disk at `/dev/vdb` and the workspace disk at `/dev/vdc`. Mount the volume yourself. Only format a new, empty volume.
 - `--environment` takes a single environment JSON object; the node's allowlist is a separate array.
 - An explicit idempotency key lets you recover after a lost response. Keep the original key and check the operation instead of creating again.
 - `--wait` reports `unknown` as an error. An unknown result is never a licence to retry blindly.

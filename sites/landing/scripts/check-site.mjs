@@ -13,8 +13,8 @@ const CANONICAL = ['what-is-hybridbox', 'compare/e2b', 'guides/mac-linux-sandbox
 const H1 = { en: 'Share one computer. Use a whole cluster.', zh: '共享一台电脑，用上整个集群。' };
 // Facts that the first view must state in plain HTML, before any script runs.
 const FACTS = {
-  en: ['Linux and Apple Silicon Mac machines', 'hosted Beta console', 'roadmap (M3)', 'Firecracker v1.17.0', 'Lima 2.2.1', 'MIT License', 'hbx', 'creator egress', '200 ms', '650 ms'],
-  zh: ['Linux 与 Apple Silicon Mac 机器', '托管 Beta 控制台', '路线图中（M3）', 'Firecracker v1.17.0', 'Lima 2.2.1', 'MIT', 'hbx', '创建者出口', '200 毫秒', '650 毫秒'],
+  en: ['Linux and Apple Silicon Mac machines', 'hosted Beta console', 'roadmap (M3)', 'Firecracker v1.17.0', 'Lima 2.2.1', 'MIT License', 'hbx', 'creator egress', '2 seconds after each ACK', '12 seconds without renewal', 'Legacy heartbeat demo', '200 ms', '650 ms'],
+  zh: ['Linux 与 Apple Silicon Mac 机器', '托管 Beta 控制台', '路线图中（M3）', 'Firecracker v1.17.0', 'Lima 2.2.1', 'MIT', 'hbx', '创建者出口', 'ACK 后等 2 秒', '12 秒内未更新', '兼容版心跳演示', '200 毫秒', '650 毫秒'],
 };
 
 const sha = (data) => createHash('sha256').update(data).digest('hex');

@@ -23,12 +23,13 @@ Start with [What is Hybridbox?](/en/docs/what-is-hybridbox/) for a one-page over
 
 ## Shipped today vs roadmap
 
-| Shipped (open source, `v0.3.2`, released 2026-12-29) | Roadmap (not available yet) |
+| Shipped (open source, `v0.3.5`, released 2026-12-30) | Roadmap (not available yet) |
 | --- | --- |
 | MIT-licensed source on GitHub, one `hbx` CLI for macOS, Linux and Windows | **M3** — an open community compute pool, limited to `S0` public or sanitized workloads |
 | Linux nodes: Firecracker v1.17.0 on KVM, `amd64` and `arm64` | **M4** — GPU passthrough |
 | Apple Silicon Mac nodes: Lima 2.2.1 with Apple Virtualization | **M4** — Type B snapshots that include memory |
-| Creator-side web egress on Linux and Mac nodes with `<1s` fail-closed cut-off (`200ms` heartbeat, `650ms` lease) | |
+| Creator-side web egress on Linux and Mac nodes with authenticated WebSocket sessions over WAN links | |
+| Remote BDS data disks with `hbx create --volume` on configured Linux Firecracker nodes | |
 | Type A encrypted `/workspace` snapshots that restore across architectures | |
 | Organizations, projects, RBAC, atomic quotas and an `int64` usage ledger | |
 | Copy-on-write disks and an optional one-way warm pool | |
