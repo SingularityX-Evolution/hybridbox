@@ -30,6 +30,22 @@ Keep guest argv after `--`. Explicit environment entries override the file. Avoi
 
 Forward only to loopback. The example exposes guest port 3000 on local port 8080 until the foreground process stops. Inspect reported ports with `hbx get`. Outbound internet is closed by default. Respect network policy and reserved ports. Revocation and failed authorization renewal close access. Stop and recheck permissions if that happens.
 
+## Attach a storage instance
+
+```sh
+hbx storage plugins --json
+hbx storage plugins layerfs --json
+hbx storage create --from-json - --json
+hbx storage ls --driver layerfs --json
+hbx create analysis --egress offline --mount my-layerfs --json
+```
+
+Read `plugins` in display order. Skip entries where `instantiable` is false. Use `--offline` for local schemas only. Check the online `managed_credentials_supported` flag before sending credentials. Use the selected driver's `spec` as a template. Set a unique name (the default ID), fill in `config`, and supply the exact `credentials` keys from a trusted source via stdin. Never put values in shell arguments, history, chat, logs or a checked-in file. The API returns metadata only.
+
+For file inputs, use `hbx storage create --driver layerfs --name my-layerfs --config store_name=workspace --secret-file store_dsn=/private/store-dsn --json` or pass a JSON credential object with `--credentials-file -`. To rotate the same set of fields, use `hbx storage secret rotate SECRET_ID --credentials-file - --json`. Shared instances use the updated credentials at their next mount. For node-local credentials, register metadata with `hbx storage secret create --id local-dsn --name local-dsn`, provision the private VALUE document on the node, and use `--secret-ref store_dsn=local-dsn`.
+
+Use managed storage only with an S1 or S2 sandbox on a project-controlled node. The node administrator must provision the plugin and approve any required endpoint forwarding. Repeat `--mount ID[:/data/name][:ro|:rw][:optional]` for more instances. A bare ID requests a required, writable mount at `/data/ID`. The profile can enforce read-only access. Legacy `--storage` and `--mount ID=/data/name` stay read-only unless `--writable` is set. Inspect with `hbx storage get ID --json`. After confirming deletion and removing sandbox references, use `hbx storage rm ID --yes --json`.
+
 ## Preserve and release work
 
 ```sh

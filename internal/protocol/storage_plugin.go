@@ -34,16 +34,18 @@ const (
 	MaxStorageSecretValue = 64 << 10
 )
 
-// StorageSecret is project-scoped metadata for a node-provisioned secret. The
-// control plane never stores or returns the secret value in this record.
+// StorageSecret describes a project credential without its value or envelope.
 type StorageSecret struct {
-	ID      string `json:"id"`
-	Project string `json:"project"`
-	Name    string `json:"name"`
+	*StorageCredentialInfo
+	CredentialMode string `json:"credential_mode,omitempty"`
+	Driver         string `json:"driver,omitempty"`
+	ID             string `json:"id"`
+	Project        string `json:"project"`
+	Name           string `json:"name"`
 }
 
 // LayerFSConfig contains only public settings and secret references. Secret
-// documents are node-local JSON objects with a single VALUE field.
+// documents reach the guest as JSON objects with a single VALUE field.
 type LayerFSConfig struct {
 	StoreName          string `json:"store_name"`
 	Branch             string `json:"branch,omitempty"`
@@ -208,6 +210,9 @@ func ValidateStorageProfile(p StorageProfile) error {
 	if !ValidID(p.ID) || !ValidID(p.Name) || p.Project == "" {
 		return errors.New("invalid storage profile identity")
 	}
+	if !p.validCredentialBinding() {
+		return errors.New("invalid storage credential binding")
+	}
 	n, err := NormalizeStorageProfile(p)
 	if err != nil {
 		return err
@@ -280,7 +285,7 @@ func validateJuiceFS(c JuiceFSConfig) error {
 	if !validStorageName(c.VolumeName) || c.MetaURLSecretRef == "" {
 		return errors.New("juicefs volume_name and meta_url_secret_ref are required")
 	}
-	if c.StorageType != "" && !validArgument(c.StorageType, 64) {
+	if c.StorageType != "" && (len(c.StorageType) > 64 || !validStorageName(c.StorageType)) {
 		return errors.New("invalid juicefs storage type")
 	}
 	return validateObjectOptions(c.Endpoint, c.Bucket, c.AccessKeySecretRef, c.SecretKeySecretRef)
@@ -327,11 +332,11 @@ func validateOSSFS(c OSSFSConfig) error {
 	if !validBucket(c.Bucket) || c.AccessKeyIDSecretRef == "" || c.SecretAccessKeySecretRef == "" {
 		return errors.New("ossfs endpoint, bucket and credential references are required")
 	}
-	if c.Region != "" && !validArgument(c.Region, 64) {
+	if c.Region != "" && (len(c.Region) > 64 || !validStorageName(c.Region)) {
 		return errors.New("invalid ossfs region")
 	}
 	if c.Prefix != "" {
-		if len(c.Prefix) > 1024 || hasControl(c.Prefix) || strings.HasPrefix(c.Prefix, "/") || strings.HasPrefix(c.Prefix, "-") || path.Clean(c.Prefix) != c.Prefix || c.Prefix == "." || strings.HasPrefix(c.Prefix, "../") || strings.Contains(c.Prefix, "/../") {
+		if len(c.Prefix) > 1024 || hasControl(c.Prefix) || strings.HasPrefix(c.Prefix, "/") || strings.HasPrefix(c.Prefix, "-") || path.Clean(c.Prefix) != c.Prefix || c.Prefix == "." || c.Prefix == ".." || strings.HasPrefix(c.Prefix, "../") || strings.Contains(c.Prefix, "/../") {
 			return errors.New("invalid ossfs prefix")
 		}
 	}
@@ -343,12 +348,12 @@ func validateEndpoint(raw string) error {
 		return errors.New("invalid storage endpoint")
 	}
 	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") || !validHost(u.Hostname()) {
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil || strings.ContainsAny(raw, "?#,\\") || strings.HasSuffix(u.Host, ":") || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") || !validHost(u.Hostname()) {
 		return errors.New("storage endpoint must be an HTTP(S) origin without credentials, query or fragment")
 	}
 	if port := u.Port(); port != "" {
 		n, err := strconv.Atoi(port)
-		if err != nil || n < 1 || n > 65535 {
+		if err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
 			return errors.New("invalid storage endpoint port")
 		}
 	}
@@ -385,7 +390,7 @@ func validHost(s string) bool {
 	if !validArgument(s, 253) || strings.Contains(s, "..") {
 		return false
 	}
-	if net.ParseIP(strings.Trim(s, "[]")) != nil {
+	if net.ParseIP(s) != nil || (strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") && net.ParseIP(s[1:len(s)-1]) != nil) {
 		return true
 	}
 	for _, label := range strings.Split(s, ".") {
@@ -402,14 +407,14 @@ func validHost(s string) bool {
 }
 
 func validFingerprint(s string) bool {
-	if !validArgument(s, 256) || strings.ContainsAny(s, " \t") {
+	if !validArgument(s, 95) || strings.ContainsAny(s, " \t") {
 		return false
 	}
 	if strings.HasPrefix(s, "SHA256:") {
-		decoded, err := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(s, "SHA256:"))
+		decoded, err := base64.RawStdEncoding.Strict().DecodeString(strings.TrimPrefix(s, "SHA256:"))
 		return err == nil && len(decoded) == 32
 	}
-	if len(s) < 32 {
+	if len(strings.ReplaceAll(s, ":", "")) != 64 {
 		return false
 	}
 	for _, r := range s {

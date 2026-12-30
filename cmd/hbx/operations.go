@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"strings"
 
@@ -27,23 +26,6 @@ func readJSON(path string, v any) error {
 	return nil
 }
 
-func readStorageProfileJSON(path string, p *protocol.StorageProfile) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	dec := json.NewDecoder(f)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(p); err != nil {
-		return fmt.Errorf("invalid storage profile JSON")
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		return fmt.Errorf("invalid storage profile JSON")
-	}
-	return nil
-}
 func (a *app) list(ctx context.Context, kind string, args []string) error {
 	fs := a.flags(kind)
 	wait := fs.Bool("wait", false, "wait for operation outcome")
@@ -139,7 +121,8 @@ func (a *app) create(ctx context.Context, args []string) error {
 	idem := fs.String("idempotency-key", "", "stable retry key")
 	writable := fs.Bool("writable", false, "allow writes to declared data mounts")
 	var mounts, storageMounts stringList
-	fs.Var(&mounts, "mount", "repeatable dataset=/data/name; required, read-only by default")
+	tier := fs.String("security-tier", "", "sandbox security tier (s0, s1 or s2)")
+	fs.Var(&mounts, "mount", "repeatable ID[:/data/name][:ro|:rw][:optional] or legacy ID=/data/name")
 	fs.Var(&storageMounts, "storage", "repeatable PROFILE[=MOUNT_NAME|/data/MOUNT_NAME]")
 	if e := parse(fs, args); e != nil {
 		return e
@@ -188,22 +171,22 @@ func (a *app) create(ctx context.Context, args []string) error {
 		}
 		*runtime = names[0]
 	}
-	b := protocol.CreateSandboxRequest{VolumeID: volumeID, Name: name, FromSnapshotID: fromSnapshot, NodeID: n.ID, Runtime: *runtime, Environment: env, Resources: protocol.Resources{VCPU: *cpu, MemoryMiB: *memory, DiskGiB: *disk}, TrustedLab: *trusted}
+	b := protocol.CreateSandboxRequest{SecurityTier: *tier, VolumeID: volumeID, Name: name, FromSnapshotID: fromSnapshot, NodeID: n.ID, Runtime: *runtime, Environment: env, Resources: protocol.Resources{VCPU: *cpu, MemoryMiB: *memory, DiskGiB: *disk}, TrustedLab: *trusted}
 	mountTargets := map[string]bool{}
-	addMount := func(dataset, target string) error {
-		if !protocol.ValidID(dataset) || protocol.ValidateStorageMountTarget(target) != nil || mountTargets[target] {
+	addMount := func(m protocol.Mount) error {
+		if !protocol.ValidID(m.Dataset) || protocol.ValidateStorageMountTarget(m.Target) != nil || mountTargets[m.Target] {
 			return usageError("storage mounts require a valid profile and unique /data/<mount_name> target")
 		}
-		mountTargets[target] = true
-		b.Mounts = append(b.Mounts, protocol.Mount{Dataset: dataset, Target: target, Required: true, ReadOnly: !*writable})
+		mountTargets[m.Target] = true
+		b.Mounts = append(b.Mounts, m)
 		return nil
 	}
 	for _, v := range mounts {
-		parts := strings.SplitN(v, "=", 2)
-		if len(parts) != 2 {
-			return usageError("mount must be dataset=/data/name")
+		m, err := parseStorageMount(v, *writable)
+		if err != nil {
+			return err
 		}
-		if err := addMount(parts[0], parts[1]); err != nil {
+		if err := addMount(m); err != nil {
 			return err
 		}
 	}
@@ -219,7 +202,7 @@ func (a *app) create(ctx context.Context, args []string) error {
 				target = "/data/" + target
 			}
 		}
-		if err := addMount(parts[0], target); err != nil {
+		if err := addMount(protocol.Mount{Dataset: parts[0], Target: target, Required: true, ReadOnly: !*writable}); err != nil {
 			return err
 		}
 	}
@@ -336,7 +319,7 @@ func (a *app) resources(ctx context.Context, kind string, args []string) error {
 	verb := args[0]
 	fs := a.flags(kind + " " + verb)
 	port := fs.Int("port", 0, "service port or source loopback port")
-	file := fs.String("file", "", "storage profile JSON")
+
 	if e := parse(fs, args[1:]); e != nil {
 		return e
 	}
@@ -345,7 +328,7 @@ func (a *app) resources(ctx context.Context, kind string, args []string) error {
 		return e
 	}
 	defer c.Close()
-	endpoint := map[string]string{"service": "services", "link": "links", "storage": "storage-profiles"}[kind]
+	endpoint := map[string]string{"service": "services", "link": "links"}[kind]
 	if verb == "list" {
 		var v any
 		if e = c.Do(ctx, "GET", "/v1/"+endpoint, nil, &v, ""); e != nil {
@@ -400,37 +383,7 @@ func (a *app) resources(ctx context.Context, kind string, args []string) error {
 			return e
 		}
 		return a.print(result)
-	case "storage":
-		switch verb {
-		case "get", "delete":
-			if fs.NArg() != 1 || !protocol.ValidID(fs.Arg(0)) || *file != "" {
-				return usageError("storage " + verb + " ID")
-			}
-			method := "GET"
-			if verb == "delete" {
-				method = "DELETE"
-			}
-			var result any
-			if e = c.Do(ctx, method, "/v1/storage-profiles/"+fs.Arg(0), nil, &result, ""); e != nil {
-				return e
-			}
-			return a.print(result)
-		case "add", "create":
-			if *file == "" || fs.NArg() != 0 {
-				return usageError("storage add|create --file PROFILE.json")
-			}
-			var p protocol.StorageProfile
-			if e = readStorageProfileJSON(*file, &p); e != nil {
-				return e
-			}
-			var result protocol.StorageProfile
-			if e = c.Do(ctx, "POST", "/v1/storage-profiles", p, &result, ""); e != nil {
-				return e
-			}
-			return a.print(result)
-		default:
-			return usageError("storage add|create --file PROFILE.json | storage list | storage get ID | storage delete ID")
-		}
+
 	}
 	return usageError("unsupported resource command")
 }

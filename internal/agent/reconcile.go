@@ -533,7 +533,7 @@ func (a *agent) ready(ctx context.Context, b protocol.Sandbox, state protocol.Ru
 			}
 		}
 	}
-	manager := storage.Manager{SecretDir: a.cfg.SecretDir, PrepareNetwork: func(ctx context.Context, s protocol.Sandbox, p protocol.StorageProfile) ([]guest.EndpointMapping, error) {
+	manager := storage.Manager{SecretDir: a.cfg.SecretDir, ManagedCredentials: a.storageCredentials, PrepareNetwork: func(ctx context.Context, s protocol.Sandbox, p protocol.StorageProfile) ([]guest.EndpointMapping, error) {
 		approved := a.endpoints[p.ID]
 		if len(approved) == 0 {
 			return nil, nil

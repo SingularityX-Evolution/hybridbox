@@ -37,6 +37,7 @@ type Capability struct {
 	ResourceLimits   *NodeLimits       `json:"resource_limits,omitempty"`
 }
 type Node struct {
+	TrustTier      string             `json:"trust_tier,omitempty"`
 	VersionSummary *component.Summary `json:"version_summary,omitempty"`
 
 	Role             NodeRole         `json:"role,omitempty"`
@@ -86,6 +87,7 @@ type Environment struct {
 	HelperPath   string `json:"helper_path,omitempty"`
 }
 type Mount struct {
+	Driver   string `json:"driver,omitempty"`
 	Dataset  string `json:"dataset"`
 	Target   string `json:"target"`
 	Required bool   `json:"required"`
@@ -96,6 +98,7 @@ type Mount struct {
 type CreateSandboxRequest = Sandbox
 
 type Sandbox struct {
+	SecurityTier      string            `json:"security_tier,omitempty"`
 	VolumeWriterEpoch uint64            `json:"volume_writer_epoch,omitempty"`
 	VolumeID          string            `json:"volume_id,omitempty"`
 	FromSnapshotID    string            `json:"from_snapshot_id,omitempty"`
@@ -300,17 +303,20 @@ type ConnectHeader struct {
 	Renew    *StreamRenewal   `json:"renew,omitempty"`
 }
 type StorageProfile struct {
-	ID        string         `json:"id"`
-	Project   string         `json:"project"`
-	Name      string         `json:"name"`
-	MetaURL   string         `json:"meta_url"`
-	SecretRef string         `json:"secret_ref,omitempty"`
-	ReadOnly  bool           `json:"read_only"`
-	Driver    string         `json:"driver,omitempty"`
-	LayerFS   *LayerFSConfig `json:"layerfs,omitempty"`
-	JuiceFS   *JuiceFSConfig `json:"juicefs,omitempty"`
-	SSHFS     *SSHFSConfig   `json:"sshfs,omitempty"`
-	OSSFS     *OSSFSConfig   `json:"ossfs,omitempty"`
+	*StorageCredentialInfo
+	CredentialMode string         `json:"credential_mode,omitempty"`
+	SecretID       string         `json:"secret_id,omitempty"`
+	ID             string         `json:"id"`
+	Project        string         `json:"project"`
+	Name           string         `json:"name"`
+	MetaURL        string         `json:"meta_url"`
+	SecretRef      string         `json:"secret_ref,omitempty"`
+	ReadOnly       bool           `json:"read_only"`
+	Driver         string         `json:"driver,omitempty"`
+	LayerFS        *LayerFSConfig `json:"layerfs,omitempty"`
+	JuiceFS        *JuiceFSConfig `json:"juicefs,omitempty"`
+	SSHFS          *SSHFSConfig   `json:"sshfs,omitempty"`
+	OSSFS          *OSSFSConfig   `json:"ossfs,omitempty"`
 }
 type Report struct {
 	Status       *NodeStatus       `json:"status,omitempty"`

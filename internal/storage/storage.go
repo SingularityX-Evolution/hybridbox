@@ -21,6 +21,8 @@ type Caller interface {
 
 type Manager struct {
 	SecretDir string
+	// ManagedCredentials returns one ephemeral VALUE document per guest slot.
+	ManagedCredentials func(context.Context, protocol.Sandbox, protocol.StorageProfile) (map[string]map[string]string, error)
 	// Unavailable holds preflight and installation failures by mount target.
 	Unavailable map[string]error
 	// PrepareNetwork returns mappings from administrator-approved endpoint
@@ -136,10 +138,21 @@ func (m Manager) MountAll(ctx context.Context, caller Caller, sb protocol.Sandbo
 		}
 		if err == nil && p.Driver != "" {
 			secrets := map[string]map[string]string{}
-			for _, ref := range p.SecretRefs() {
-				secrets[ref], err = m.LoadPluginSecret(ref)
-				if err != nil {
-					break
+			if p.CredentialMode == protocol.StorageManaged {
+				if m.ManagedCredentials == nil {
+					err = errors.New("managed storage unavailable")
+				} else {
+					secrets, err = m.ManagedCredentials(ctx, sb, p)
+					if err == nil && len(secrets) != len(p.SecretRefs()) {
+						err = errors.New("incomplete managed storage credentials")
+					}
+				}
+			} else {
+				for _, ref := range p.SecretRefs() {
+					secrets[ref], err = m.LoadPluginSecret(ref)
+					if err != nil {
+						break
+					}
 				}
 			}
 			if err == nil {

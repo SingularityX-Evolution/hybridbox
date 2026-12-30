@@ -259,6 +259,14 @@ func (s *Server) createSandbox(w http.ResponseWriter, r *http.Request, a actor) 
 	} else if err := read(r, &b); err != nil {
 		return err
 	}
+	for _, m := range b.Mounts {
+		if m.Driver == protocol.StorageDriverNervaFS {
+			return previewDriver()
+		}
+	}
+	if b.SecurityTier != "" && b.SecurityTier != "s0" && b.SecurityTier != "s1" && b.SecurityTier != "s2" {
+		return fail(400, "invalid_security_tier", "choose s0, s1 or s2")
+	}
 	scope := "create"
 	if a.project != s.cfg.Project {
 		scope += "/" + a.project
@@ -374,9 +382,6 @@ func (s *Server) createSandbox(w http.ResponseWriter, r *http.Request, a actor) 
 	}
 	mountTargets := map[string]bool{}
 	for _, m := range b.Mounts {
-		if profile, err := get[protocol.StorageProfile](s.store.db, "storage", m.Dataset); err != nil || !s.inProject(a, profile.Project) {
-			return fail(400, "invalid_mount", "unknown storage profile")
-		}
 		if !validMount(m.Target) || mountTargets[m.Target] {
 			return fail(400, "invalid_mount", "mount target must be a unique directory named /data/<mount_name>")
 		}
@@ -487,6 +492,9 @@ func (s *Server) action(w http.ResponseWriter, r *http.Request, a actor, id stri
 		}
 		if !s.inProject(a, n.Project) || n.Role == protocol.NodeRoleEgressOnly {
 			return fail(404, "not_found", "node not found")
+		}
+		if err := s.validateStoragePlacement(s.store.db, &b); err != nil {
+			return err
 		}
 		if err := s.nodeEligible(n); err != nil {
 			return err

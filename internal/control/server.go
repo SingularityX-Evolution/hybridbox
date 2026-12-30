@@ -712,6 +712,12 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, a actor) error {
 	if a.relayReporter {
 		return fail(404, "not_found", "endpoint not found")
 	}
+	if path == "/v1/nodes/self/storage-credentials" {
+		if a.node == nil || r.Method != http.MethodPost {
+			return storageDenied()
+		}
+		return s.nodeStorageCredentials(w, r, a)
+	}
 	if a.node != nil {
 		switch {
 		case strings.HasPrefix(path, "/v1/nodes/self/volumes/"):
@@ -897,6 +903,11 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, a actor) error {
 		return s.services(w, r, a)
 	case path == "/v1/links":
 		return s.links(w, r, a)
+	case path == "/v1/storage-plugins" && r.Method == http.MethodGet:
+		write(w, 200, protocol.StoragePlugins(s.storageKEK() != nil))
+		return nil
+	case strings.HasPrefix(path, "/v1/storage-secrets/"):
+		return s.storageSecretItem(w, r, a, strings.TrimPrefix(path, "/v1/storage-secrets/"))
 	case path == "/v1/storage-profiles":
 		return s.storageProfiles(w, r, a)
 	case path == "/v1/storage-secrets":

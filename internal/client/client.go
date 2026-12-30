@@ -217,7 +217,7 @@ func (c *Client) Do(ctx context.Context, method, path string, body, out any, ide
 		if e != nil {
 			return e
 		}
-		if path == "/v1/egress/profiles" {
+		if path == "/v1/egress/profiles" || strings.HasPrefix(path, "/v1/storage-") {
 			private := &privateRequest{raw: b, remaining: b}
 			defer private.Close()
 			reader = private
