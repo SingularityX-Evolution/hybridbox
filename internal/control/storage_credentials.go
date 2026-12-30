@@ -280,6 +280,12 @@ func (s *Server) nodeStorageCredentials(w http.ResponseWriter, r *http.Request, 
 		(b.Observed != "running" && b.Observed != "provisioning" && b.Observed != "starting") {
 		return storageDenied()
 	}
+	if b.Observed != "running" {
+		revs, err := loadActiveStartupRevisions(db, req.NodeID, map[string]struct{}{b.ID: {}})
+		if rev, ok := revs[b.ID]; err != nil || !ok || rev != b.Revision {
+			return storageDenied()
+		}
+	}
 	p, err := get[protocol.StorageProfile](db, "storage", req.ProfileID)
 	if err != nil || p.ID != req.ProfileID || p.Project != b.Project || p.SecretID != req.SecretID || p.CredentialMode != protocol.StorageManaged || protocol.ValidateStorageProfile(p) != nil {
 		return storageDenied()

@@ -748,10 +748,10 @@ func validRuntime(v protocol.RuntimeState) bool {
 	}
 }
 
-// loadActiveStartupRevisions scans persisted operations only when an
-// terminal observation could retire a startup reservation, pre-filtering
+// loadActiveStartupRevisions checks startup reservations and credential
+// delivery against persisted operations, pre-filtering
 // raw JSON bytes by node, action, active state (pending/running/unknown, matching
-// command redispatch) and report sandbox IDs before unmarshalling.
+// command redispatch) and candidate sandbox IDs before unmarshalling.
 func loadActiveStartupRevisions(q querier, nodeID string, sandboxIDs map[string]struct{}) (map[string]int64, error) {
 	out := map[string]int64{}
 	if len(sandboxIDs) == 0 {

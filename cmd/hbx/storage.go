@@ -8,11 +8,11 @@ import (
 	"flag"
 	"io"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
@@ -219,21 +219,44 @@ func (a *app) storagePlugins(ctx context.Context, args []string) error {
 }
 
 func (a *app) storageInput(path string) ([]byte, error) {
-	var r io.Reader = a.in
-	if path != "-" {
-		f, err := os.Open(path)
+	var raw []byte
+	var err error
+	if path == "-" {
+		raw, err = io.ReadAll(io.LimitReader(a.in, protocol.MaxStorageRequest+1))
+	} else {
+		// Both JSON aliases can contain inline credentials. Check privacy
+		// before reading any file, even when it turns out to be metadata.
+		raw, err = client.ReadPrivateFile(path, protocol.MaxStorageRequest)
 		if err != nil {
-			return nil, storageUsage()
+			return nil, usageError("use a private regular file (0600, no symlinks, at most 64 KiB) for --secret-file or JSON input, or use --from-json -")
 		}
-		defer f.Close()
-		r = f
 	}
-	raw, err := io.ReadAll(io.LimitReader(r, protocol.MaxStorageRequest+1))
 	if err != nil || len(raw) == 0 || len(raw) > protocol.MaxStorageRequest || !utf8.Valid(raw) {
 		clear(raw)
 		return nil, usageError("storage input must be nonempty UTF-8 of at most 64 KiB")
 	}
 	return raw, nil
+}
+
+// Rotation has no driver argument. Shared field names use the same input
+// kind across drivers. Preserve multiline files byte for byte.
+func storageFileValue(key string, raw []byte) (string, error) {
+	for _, plugin := range protocol.StoragePlugins(false).Plugins {
+		for _, field := range plugin.SecretFields {
+			if field.Key != key {
+				continue
+			}
+			value := string(raw)
+			if field.InputKind == "password" {
+				value = strings.TrimRight(value, "\r\n")
+			}
+			if strings.TrimSpace(value) == "" {
+				return "", usageError("--secret-file requires a nonempty value")
+			}
+			return value, nil
+		}
+	}
+	return "", storageUsage()
 }
 
 func (a *app) storageJSON(path string, out any) error {
@@ -329,7 +352,7 @@ func (a *app) storageWrite(ctx context.Context, verb string, args []string, secr
 		len(files) > 0 && *document != "" || len(refs) > 0 && (len(files) > 0 || *document != "") {
 		return storageUsage()
 	}
-	if *id == "" {
+	if secret && *id == "" {
 		*id = *name
 	}
 	var profile profileInput
@@ -379,8 +402,11 @@ func (a *app) storageWrite(ctx context.Context, verb string, args []string, secr
 				clear(raw)
 				return storageUsage()
 			}
-			values[key] = string(raw)
+			values[key], err = storageFileValue(key, raw)
 			clear(raw)
+			if err != nil {
+				return err
+			}
 		}
 		if secret {
 			metadata.StorageSecret = protocol.StorageSecret{ID: *id, Name: *name, Driver: *driver}
@@ -405,11 +431,9 @@ func (a *app) storageWrite(ctx context.Context, verb string, args []string, secr
 	if metadata.Credentials != nil && len(metadata.Credentials) == 0 || profile.Credentials != nil && len(profile.Credentials) == 0 {
 		return storageUsage()
 	}
-	if !secret && profile.ID == "" {
-		profile.ID = profile.Name
-	}
+	// An omitted profile ID lets control disambiguate names across projects.
 	if rotate && len(values) == 0 || !rotate && secret && (!protocol.ValidID(metadata.ID) || !protocol.ValidID(metadata.Name)) ||
-		!secret && (!protocol.ValidID(profile.ID) || !protocol.ValidID(profile.Name)) {
+		!secret && (profile.ID != "" && !protocol.ValidID(profile.ID) || !protocol.ValidID(profile.Name)) {
 		return storageUsage()
 	}
 	c, _, err := a.open()

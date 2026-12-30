@@ -1,10 +1,66 @@
 package protocol
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
+	"encoding/pem"
 	"strings"
 	"testing"
+
+	"golang.org/x/crypto/ssh"
 )
+
+func TestStorageCredentialLineRules(t *testing.T) {
+	for _, plugin := range StoragePlugins(true).Plugins {
+		if !plugin.Instantiable {
+			continue
+		}
+		t.Run(plugin.Driver, func(t *testing.T) {
+			values := map[string]string{}
+			for _, field := range plugin.SecretFields {
+				values[field.Key] = rand.Text()
+			}
+			if plugin.Driver == StorageDriverSSHFS {
+				pub, priv, err := ed25519.GenerateKey(rand.Reader)
+				if err != nil {
+					t.Fatal("could not generate test key")
+				}
+				block, err := ssh.MarshalPrivateKey(priv, "")
+				if err != nil {
+					t.Fatal("could not encode test key")
+				}
+				key, err := ssh.NewPublicKey(pub)
+				if err != nil {
+					t.Fatal("could not encode test public key")
+				}
+				values["private_key"] = string(pem.EncodeToMemory(block))
+				host := string(ssh.MarshalAuthorizedKey(key))
+				values["known_hosts"] = "one.example " + host + "two.example " + host
+			}
+			if _, err := CheckStorageCredentials(plugin.Driver, values); err != nil {
+				t.Fatal("valid credential fields rejected")
+			}
+			for _, field := range plugin.SecretFields {
+				original := values[field.Key]
+				controls := []byte{0}
+				if field.InputKind == "password" {
+					for i := byte(1); i < 32; i++ {
+						controls = append(controls, i)
+					}
+					controls = append(controls, 127)
+				}
+				for _, control := range controls {
+					values[field.Key] = original + string(control)
+					if _, err := CheckStorageCredentials(plugin.Driver, values); err == nil || strings.Contains(err.Error(), original) {
+						t.Fatalf("unsafe handling of %s control byte %d", field.Key, control)
+					}
+				}
+				values[field.Key] = original
+			}
+		})
+	}
+}
 
 func validTypedProfiles() []StorageProfile {
 	return []StorageProfile{

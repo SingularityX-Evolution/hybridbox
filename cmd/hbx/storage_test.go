@@ -7,9 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
@@ -28,7 +30,7 @@ func TestStorageCLI(t *testing.T) {
 			_ = enc.Encode(map[string]string{"id": "first", "state": "deleted"})
 		case "POST /v1/storage-profiles":
 			var req profileInput
-			if json.NewDecoder(r.Body).Decode(&req) != nil || req.Driver != "layerfs" || string(req.Config["store_name"]) != `"data"` || req.Name != "first" || req.ID != "first" {
+			if json.NewDecoder(r.Body).Decode(&req) != nil || req.Driver != "layerfs" || string(req.Config["store_name"]) != `"data"` || req.Name != "first" || req.ID != "" {
 				t.Error("wrong profile payload")
 			}
 			if req.SecretRefs != nil {
@@ -38,7 +40,7 @@ func TestStorageCLI(t *testing.T) {
 			} else if req.Credentials["store_dsn"] != marker {
 				t.Error("wrong managed input")
 			}
-			_ = enc.Encode(protocol.StorageProfile{ID: req.ID, Driver: req.Driver})
+			_ = enc.Encode(protocol.StorageProfile{ID: req.Name, Driver: req.Driver})
 		case "PUT /v1/storage-secrets/shared":
 			var req struct {
 				Credentials map[string]string `json:"credentials"`
@@ -78,13 +80,14 @@ func TestStorageCLI(t *testing.T) {
 	spec, _ := json.Marshal(map[string]any{"name": "first", "driver": "layerfs", "config": map[string]string{"store_name": "data"}, "credentials": values})
 	runStorage(cfg, string(spec), "create", "--from-json", "-")
 	file := filepath.Join(t.TempDir(), "value")
-	if err := os.WriteFile(file, []byte(marker), 0600); err != nil {
+	if err := client.CreatePrivateFile(file, []byte(marker+"\r\n")); err != nil {
 		t.Fatal(err)
 	}
 	runStorage(cfg, "", "profile", "create", "--name", "first", "--driver", "layerfs", "--config", "store_name=data", "--secret-file", "store_dsn="+file)
 	runStorage(cfg, string(doc), "create", "--name", "first", "--driver", "layerfs", "--config=store_name=data", "--credentials-file", "-")
 	runStorage(cfg, "", "create", "--name", "first", "--driver", "layerfs", "--config", "store_name=data", "--secret-ref", "store_dsn=ref")
 	runStorage(cfg, string(doc), "secret", "rotate", "shared", "--credentials-file", "-")
+	runStorage(cfg, "", "secret", "rotate", "shared", "--secret-file", "store_dsn="+file)
 	if rows := runStorage(cfg, "", "ls", "--driver", "layerfs"); !strings.Contains(rows, "first") || strings.Contains(rows, "second") {
 		t.Fatal("driver filter failed")
 	}
@@ -96,6 +99,78 @@ func TestStorageCLI(t *testing.T) {
 		out, stderr, err := callRemoteCLI(cfg, args, "")
 		if err == nil || strings.Contains(out+stderr+err.Error(), marker) || !strings.Contains(stderr, "--secret-file") {
 			t.Fatal("unsafe argument handling")
+		}
+	}
+}
+
+func TestStorageCLIPrivateFiles(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX mode and symlink checks")
+	}
+	marker := rand.Text()
+	cfg := remoteCLIConfig(t, func(w http.ResponseWriter, r *http.Request) {
+		var p profileInput
+		if json.NewDecoder(r.Body).Decode(&p) != nil || p.ID != "custom" || p.Name != "first" || len(p.Credentials) != 0 {
+			t.Error("unexpected storage upload")
+		}
+		_ = json.NewEncoder(w).Encode(p.StorageProfile)
+	})
+	dir := t.TempDir()
+	base := []string{"storage", "create", "--json"}
+	flags := []string{"--driver", "layerfs", "--name", "first", "--config", "store_name=data"}
+	meta := map[string]any{"id": "custom", "name": "first", "driver": "layerfs", "config": map[string]string{"store_name": "data"}}
+	metadata, _ := json.Marshal(meta)
+	meta["credentials"] = map[string]string{"store_dsn": marker}
+	spec, _ := json.Marshal(meta)
+	creds, _ := json.Marshal(meta["credentials"])
+	for _, tc := range []struct {
+		option string
+		body   []byte
+		prefix string
+	}{
+		{"--secret-file", []byte(marker), "store_dsn="},
+		{"--credentials-file", creds, ""},
+		{"--from-json", spec, ""},
+		{"--file", metadata, ""},
+	} {
+		t.Run(tc.option, func(t *testing.T) {
+			path := filepath.Join(dir, tc.option)
+			link := path + "-link"
+			if os.WriteFile(path, tc.body, 0600) != nil || os.Symlink(path, link) != nil {
+				t.Fatal("could not prepare input")
+			}
+			check := func(file string, ok bool) {
+				t.Helper()
+				args := append([]string{}, base...)
+				if tc.option == "--secret-file" || tc.option == "--credentials-file" {
+					args = append(args, flags...)
+				}
+				out, stderr, err := callRemoteCLI(cfg, append(args, tc.option, tc.prefix+file), "")
+				if (err == nil) != ok || strings.Contains(out+stderr, marker) || strings.Contains(out+stderr, dir) || !ok && !strings.Contains(stderr, "0600") {
+					t.Fatal("file privacy or diagnostic mismatch")
+				}
+			}
+			check(link, false)
+			check(dir, false)
+			check(os.DevNull, false)
+			if tc.option == "--file" {
+				check(path, true)
+			}
+			if err := os.Chmod(path, 0644); err != nil {
+				t.Fatal("could not set public permissions")
+			}
+			check(path, false)
+		})
+	}
+	for _, contents := range []string{"\n", "\r\n", "   \t\r\n"} {
+		file := filepath.Join(dir, "blank")
+		if os.WriteFile(file, []byte(contents), 0600) != nil {
+			t.Fatal("could not prepare blank input")
+		}
+		args := append(append([]string{}, base...), flags...)
+		_, stderr, err := callRemoteCLI(cfg, append(args, "--secret-file", "store_dsn="+file), "")
+		if err == nil || !strings.Contains(stderr, "nonempty") {
+			t.Fatal("accepted a whitespace-only credential")
 		}
 	}
 }

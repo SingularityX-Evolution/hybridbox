@@ -135,8 +135,9 @@ func CheckStorageCredentials(driver string, values map[string]string) ([]string,
 		if !present && !f.Required {
 			continue
 		}
-		if value == "" || len(value) > MaxStorageSecretValue || strings.ContainsRune(value, 0) ||
-			driver == StorageDriverOSSFS && strings.ContainsAny(value, ":\r\n \t") {
+		if strings.TrimSpace(value) == "" || len(value) > MaxStorageSecretValue || strings.ContainsRune(value, 0) ||
+			f.InputKind == "password" && hasControl(value) ||
+			driver == StorageDriverOSSFS && strings.ContainsAny(value, ": ") {
 			return nil, invalid
 		}
 		keys = append(keys, f.Key)

@@ -1,7 +1,9 @@
 package control
 
 import (
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -157,6 +159,43 @@ func (s *Server) links(w http.ResponseWriter, r *http.Request, a actor) error {
 	write(w, 201, v)
 	return nil
 }
+
+// IDs are global, names are project-local. Resolve a prior implicit ID
+// before allocating another, even if the original collision has gone away.
+func (s *Server) defaultStorageProfileID(a actor, name string) (string, error) {
+	profiles, err := list[protocol.StorageProfile](s.store.db, "storage")
+	if err != nil {
+		return "", databaseUnavailable()
+	}
+	var existing string
+	occupied := false
+	for _, p := range profiles {
+		if !s.inProject(a, p.Project) {
+			occupied = occupied || p.ID == name
+			continue
+		}
+		if p.ID == name {
+			return name, nil
+		}
+		if p.Name == name {
+			if existing != "" {
+				return "", fail(409, "immutable_profile", "multiple profiles have this name, specify a profile ID")
+			}
+			existing = p.ID
+		}
+	}
+	if existing != "" {
+		return existing, nil
+	}
+	if !occupied {
+		return name, nil
+	}
+	var suffix [6]byte
+	rand.Read(suffix[:])
+	// ValidID allows 63 ASCII characters including the dash and 12 hex digits.
+	return name[:min(len(name), 50)] + "-" + hex.EncodeToString(suffix[:]), nil
+}
+
 func (s *Server) storageProfiles(w http.ResponseWriter, r *http.Request, a actor) error {
 	if r.Method == "GET" {
 		v, e := list[protocol.StorageProfile](s.store.db, "storage")
@@ -189,11 +228,17 @@ func (s *Server) storageProfiles(w http.ResponseWriter, r *http.Request, a actor
 	if v.StorageCredentialInfo != nil {
 		return fail(400, "invalid_request", "credential metadata is read-only")
 	}
-	if v.ID == "" && v.Driver != "" {
-		v.ID = v.Name
+	if !protocol.ValidID(v.Name) || (v.Project != "" && v.Project != a.project) {
+		return fail(400, "invalid_request", "valid storage IDs and secret reference required")
 	}
-
-	if !protocol.ValidID(v.ID) || !protocol.ValidID(v.Name) || (v.Project != "" && v.Project != a.project) {
+	if v.ID == "" && v.Driver != "" {
+		id, err := s.defaultStorageProfileID(a, v.Name)
+		if err != nil {
+			return err
+		}
+		v.ID = id
+	}
+	if !protocol.ValidID(v.ID) {
 		return fail(400, "invalid_request", "valid storage IDs and secret reference required")
 	}
 	v.Project = a.project

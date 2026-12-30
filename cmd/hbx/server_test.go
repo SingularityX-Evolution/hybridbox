@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -16,7 +17,9 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/control"
 	"github.com/SingularityX-Evolution/hybridbox/internal/devidp"
+	"github.com/SingularityX-Evolution/hybridbox/internal/guest"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/SingularityX-Evolution/hybridbox/internal/storage"
 )
 
 func TestLoginEnrollmentAndCatalogWithRealTLS(t *testing.T) {
@@ -289,5 +292,90 @@ func TestLoginDiscoveredClientAndHome(t *testing.T) {
 	}
 	if saved, err := client.Load("client.json"); err != nil || saved.Token == "" || saved.ClientID != cfg.ClientID {
 		t.Fatal("login with a bare config filename did not persist credentials", err)
+	}
+}
+
+type storageMountGuest struct{}
+
+func (storageMountGuest) Call(_ context.Context, req guest.Request) (guest.Reply, error) {
+	return guest.Reply{Mounted: req.Action == "mount" && len(req.Mount.Network) != 0}, nil
+}
+
+// Exercise the CLI wire payload through the same strict endpoint check the
+// agent runs before sending a managed mount to the guest.
+func TestStorageCLISecretFileMount(t *testing.T) {
+	for _, driver := range []string{"layerfs", "juicefs", "ossfs"} {
+		for label, ending := range map[string]string{"lf": "\n", "crlf": "\r\n"} {
+			t.Run(driver+"-"+label, func(t *testing.T) {
+				requests := make(chan profileInput, 1)
+				cfg := remoteCLIConfig(t, func(w http.ResponseWriter, r *http.Request) {
+					var input profileInput
+					if r.Method != "POST" || r.URL.Path != "/v1/storage-profiles" || json.NewDecoder(r.Body).Decode(&input) != nil {
+						w.WriteHeader(400)
+						return
+					}
+					requests <- input
+					_ = json.NewEncoder(w).Encode(protocol.StorageProfile{ID: input.Name})
+				})
+				args := []string{"storage", "create", "--json", "--driver", driver, "--name", "files", "--config", "endpoint=https://objects.example", "--config", "bucket=team-data"}
+				values := map[string]string{"access_key": rand.Text(), "secret_key": rand.Text()}
+				switch driver {
+				case "layerfs":
+					args = append(args, "--config", "store_name=files")
+					values["store_dsn"] = "postgres://db.example/" + rand.Text()
+				case "juicefs":
+					args = append(args, "--config", "volume_name=files")
+					values["meta_url"] = "postgres://db.example/" + rand.Text()
+				case "ossfs":
+					values = map[string]string{"access_key_id": rand.Text(), "secret_access_key": rand.Text()}
+				}
+				dir := t.TempDir()
+				for key, value := range values {
+					file := filepath.Join(dir, key)
+					if err := os.WriteFile(file, []byte(value+ending), 0600); err != nil {
+						t.Fatal("could not prepare secret file")
+					}
+					args = append(args, "--secret-file", key+"="+file)
+				}
+				out, stderr, err := callRemoteCLI(cfg, args, "")
+				if err != nil || len(requests) != 1 {
+					t.Fatal("storage create failed")
+				}
+				req := <-requests
+				keys, err := protocol.CheckStorageCredentials(driver, req.Credentials)
+				if err != nil || len(keys) != len(values) {
+					t.Fatal("invalid uploaded credential document")
+				}
+				p := req.StorageProfile
+				p.ID, p.Project, p.SecretID, p.CredentialMode = p.Name, "project", "bundle", protocol.StorageManaged
+				p.StorageCredentialInfo = &protocol.StorageCredentialInfo{HasCredentials: true, FieldKeys: keys}
+				refs, docs := map[string]string{}, map[string]map[string]string{}
+				for key, value := range values {
+					if req.Credentials[key] != value || strings.Contains(out+stderr, value) {
+						t.Fatal("credential was altered or echoed")
+					}
+					refs[key] = protocol.ManagedStorageRef(p.SecretID, key)
+					docs[refs[key]] = map[string]string{"VALUE": req.Credentials[key]}
+				}
+				if p.ConfigureStorage(req.Config, refs) != nil {
+					t.Fatal("invalid storage config")
+				}
+				manager := storage.Manager{
+					ManagedCredentials: func(context.Context, protocol.Sandbox, protocol.StorageProfile) (map[string]map[string]string, error) {
+						return docs, nil
+					},
+					PrepareNetwork: func(context.Context, protocol.Sandbox, protocol.StorageProfile) ([]guest.EndpointMapping, error) {
+						return []guest.EndpointMapping{
+							{Hostname: "db.example", Port: 5432, LoopbackIP: "127.80.0.1", ReversePort: 39001},
+							{Hostname: "objects.example", Port: 443, LoopbackIP: "127.80.0.2", ReversePort: 39002},
+						}, nil
+					},
+				}
+				sb := protocol.Sandbox{Project: p.Project, Mounts: []protocol.Mount{{Dataset: p.ID, Target: "/data/files", Required: true}}}
+				if _, err := manager.MountAll(t.Context(), storageMountGuest{}, sb, []protocol.StorageProfile{p}); err != nil {
+					t.Fatal("approved typed mount failed")
+				}
+			})
+		}
 	}
 }

@@ -3,6 +3,7 @@ package storage
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"os"
@@ -10,10 +11,75 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/guest"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
+
+func TestManagedStorageLegacyGuestProfile(t *testing.T) {
+	// Freeze the guest wire shape from before managed credentials.
+	type legacyProfile struct {
+		ID, Project, Name, Driver string
+		MetaURL                   string `json:"meta_url"`
+		SecretRef                 string `json:"secret_ref"`
+		ReadOnly                  bool   `json:"read_only"`
+		LayerFS                   *protocol.LayerFSConfig
+		JuiceFS                   *protocol.JuiceFSConfig
+		SSHFS                     *protocol.SSHFSConfig
+		OSSFS                     *protocol.OSSFSConfig
+	}
+	type legacyMount struct {
+		ID, Target    string
+		MetaURL       string `json:"meta_url"`
+		ReadOnly      bool   `json:"read_only"`
+		Secrets       map[string]string
+		Network       []guest.EndpointMapping
+		Profile       *legacyProfile
+		PluginSecrets map[string]map[string]string `json:"plugin_secrets"`
+	}
+	const id = "managed-bundle"
+	slot := protocol.ManagedStorageRef(id, "store_dsn")
+	p := protocol.StorageProfile{ID: "data", Name: "data", Project: "p", Driver: "layerfs", CredentialMode: protocol.StorageManaged, SecretID: id,
+		StorageCredentialInfo: &protocol.StorageCredentialInfo{HasCredentials: true, KEKID: "k1", FieldKeys: []string{"store_dsn"}, CreatedAt: time.Now(), UpdatedAt: time.Now()},
+		LayerFS:               &protocol.LayerFSConfig{StoreName: "data", StoreDSNSecretRef: slot}}
+	profiles := []protocol.StorageProfile{p}
+	sb := protocol.Sandbox{Project: p.Project, Mounts: []protocol.Mount{{Dataset: p.ID, Target: "/data/data", Required: true}}}
+	m := Manager{ManagedCredentials: func(_ context.Context, _ protocol.Sandbox, host protocol.StorageProfile) (map[string]map[string]string, error) {
+		if host.SecretID != id || host.CredentialMode != protocol.StorageManaged || host.StorageCredentialInfo == nil {
+			t.Fatal("credential binding stripped before host resolution")
+		}
+		return map[string]map[string]string{slot: {"VALUE": rand.Text()}}, nil
+	}}
+	var actions []string
+	caller := callerFunc(func(_ context.Context, req guest.Request) (guest.Reply, error) {
+		actions = append(actions, req.Action)
+		raw, err := json.Marshal(req.Mount)
+		defer clear(raw)
+		var mount legacyMount
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.DisallowUnknownFields()
+		if err != nil || decoder.Decode(&mount) != nil || mount.Profile == nil || mount.Profile.LayerFS == nil || mount.Profile.LayerFS.StoreDSNSecretRef != slot {
+			t.Fatal("incompatible legacy guest request", req.Action)
+		}
+		if (req.Action == "mount") != (mount.PluginSecrets[slot]["VALUE"] != "") || protocol.ValidateStorageProfile(*req.Mount.Profile) != nil {
+			t.Fatal("unexpected guest credential binding")
+		}
+		return guest.Reply{Mounted: req.Action != "unmount"}, nil
+	})
+	if _, err := m.MountAll(t.Context(), caller, sb, profiles); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.HealthProfiles(t.Context(), caller, sb, profiles); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.UnmountProfiles(t.Context(), caller, sb, profiles); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(actions, []string{"mount", "mount-health", "unmount"}) || !reflect.DeepEqual(profiles[0], p) {
+		t.Fatal("missing guest action or modified host profile")
+	}
+}
 
 func TestTypedMountUsesGuestRequestAndZeroizesSecrets(t *testing.T) {
 	dir := t.TempDir()

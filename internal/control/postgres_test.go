@@ -141,6 +141,8 @@ func TestPostgresLifecycle(t *testing.T) {
 		{"StorageMarketplace", TestStorageMarketplace},
 		{"ManagedStorageLifecycle", TestManagedStorageLifecycle},
 		{"ManagedStorageDelivery", TestManagedStorageDelivery},
+		{"ManagedStorageStartup", TestManagedStorageStartup},
+		{"StorageProfileTenantNames", TestStorageProfileTenantNames},
 		{"StorageLegacy", TestStorageProfileLegacyCompatibilityAndFailClosedValidation},
 		{"StorageReplay", TestStorageLegacyReplayAndCatalog},
 		{"StorageDeletion", TestStorageDeleteLifecycle},

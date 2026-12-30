@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,8 @@ import (
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/SingularityX-Evolution/hybridbox/internal/snapshot"
+	"github.com/tailscale/tailcat"
 )
 
 func safeStorageReply(t *testing.T, raw []byte, markers ...string) {
@@ -73,6 +76,12 @@ func TestStorageMarketplace(t *testing.T) {
 		safeStorageReply(t, raw, marker)
 		if decode[protocol.APIError](t, status, raw, 503).Code != "kek_not_configured" {
 			t.Fatal("missing KEK not reported")
+		}
+		body["credentials"] = map[string]string{"store_dsn": marker + "\n"}
+		status, raw = f.request(f.client, f.alice, "POST", path, "", body)
+		safeStorageReply(t, raw, marker)
+		if decode[protocol.APIError](t, status, raw, 400).Code != "invalid_credentials" {
+			t.Fatal("invalid single-line credential accepted")
 		}
 		for _, bad := range []any{map[string]any{marker: marker}, map[string]any{"name": strings.Repeat("x", protocol.MaxStorageRequest)}, map[string]any{"id": "data", "name": "data", "credentials": map[string]string{marker: marker}}} {
 			status, raw = f.request(f.client, f.alice, "POST", path, "", bad)
@@ -208,11 +217,33 @@ func TestManagedStorageLifecycle(t *testing.T) {
 }
 
 func TestManagedStorageDelivery(t *testing.T) {
-	f, _ := newSnapshotFixture(t, "viewer", 0, 0)
+	f, mgr := newSnapshotFixture(t, "viewer", 0, 0)
+	keys := map[string]string{}
+	activate := func(id string) {
+		t.Helper()
+		if keys[id] == "" {
+			var key [32]byte
+			rand.Read(key[:])
+			keys[id] = hex.EncodeToString(key[:])
+		}
+		spec, _ := json.Marshal(map[string]any{"active_key_id": id, "keys": keys})
+		defer clear(spec)
+		ring, err := snapshot.ParseKEKRing(spec)
+		if err != nil {
+			t.Fatal("invalid test keyring")
+		}
+		f.s.mu.Lock()
+		mgr.kek = ring
+		f.s.mu.Unlock()
+	}
+	activate("k1")
 	marker := rand.Text()
 	status, raw := f.request(f.client, f.alice, "POST", "/v1/storage-profiles", "", storageSpec("one", marker))
 	safeStorageReply(t, raw, marker)
 	p := decode[protocol.StorageProfile](t, status, raw, 201)
+	if p.StorageCredentialInfo == nil || p.KEKID != "k1" {
+		t.Fatal("initial KEK not recorded")
+	}
 	n, b := volumeNode(t, f, "", "mount")
 	other, _ := volumeNode(t, f, "", "other")
 	b.Mounts = []protocol.Mount{{Dataset: p.ID, Target: "/data/one", Required: true}}
@@ -315,14 +346,22 @@ func TestManagedStorageDelivery(t *testing.T) {
 		clear(data)
 		clear(got)
 	}
+	activate("k2")
+	fetch(n.http, "", proof(n), scope, 200)
 	updated := rand.Text()
 	status, raw = f.request(f.client, f.alice, "PUT", "/v1/storage-secrets/"+p.SecretID, "", map[string]any{"credentials": map[string]string{"store_dsn": updated}})
 	safeStorageReply(t, raw, marker, updated)
-	if status != 200 {
-		t.Fatal("rotation failed")
+	rotated := decode[protocol.StorageSecret](t, status, raw, 200)
+	if rotated.StorageCredentialInfo == nil || rotated.KEKID != "k2" {
+		t.Fatal("rotation did not use the new key")
 	}
+	delete(keys, "k1")
+	activate("k2")
 	marker = updated
 	fetch(n.http, "", proof(n), scope, 200)
+	historical := scope
+	historical.ProfileID, historical.SecretID = profiles["layerfs"].ID, profiles["layerfs"].SecretID
+	fetch(n.http, "", proof(n), historical, 403)
 	status, raw = f.request(n.http, "", "GET", "/v1/nodes/self/commands"+proof(n), "", nil)
 	safeStorageReply(t, raw, marker)
 	for _, values := range credentials {
@@ -357,7 +396,7 @@ func TestManagedStorageDelivery(t *testing.T) {
 		}
 		fetch(n.http, "", proof(n), wrong, 403)
 	}
-	for _, field := range []string{"s0", "stopped", "stopping", "revoked", "unassigned", "unmounted", "project"} {
+	for _, field := range []string{"s0", "stopped", "stopping", "revoked", "unassigned", "unmounted", "project", "revision"} {
 		changed := box
 		switch field {
 		case "s0":
@@ -372,6 +411,8 @@ func TestManagedStorageDelivery(t *testing.T) {
 			changed.NodeID = ""
 		case "unmounted":
 			changed.Mounts = nil
+		case "revision":
+			changed.Revision++
 		case "project":
 			changed.Project = "other"
 		}
@@ -414,5 +455,122 @@ func TestManagedStorageDelivery(t *testing.T) {
 	status, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes/"+box.ID+"/actions", "start-mount", protocol.ActionRequest{Action: "start", ExpectedRevision: stopped.Revision})
 	if status != 403 || !bytes.Contains(raw, []byte("managed_storage_requires_trusted_node")) {
 		t.Fatalf("S0 start status %d", status)
+	}
+}
+
+func TestManagedStorageStartup(t *testing.T) {
+	for _, tc := range []struct{ outcome, observed string }{
+		{"cancelled", "provisioning"}, {"failed", "provisioning"}, {"failed", "starting"},
+	} {
+		t.Run(tc.outcome+"-"+tc.observed, func(t *testing.T) {
+			f, _ := newSnapshotFixture(t, "viewer", 0, 0)
+			marker := rand.Text()
+			code, raw := f.request(f.client, f.alice, "POST", "/v1/storage-profiles", "", storageSpec("files", marker))
+			safeStorageReply(t, raw, marker)
+			p := decode[protocol.StorageProfile](t, code, raw, 201)
+			n, b := volumeNode(t, f, "", "startup")
+			// Keep the verified listener and lease live across all reports.
+			peer := tailcat.NewPrivateKey()
+			n.node.Address, n.node.PeerKey = string(peer.Public.Addr()), peer.Private.Public().String()
+			db := f.s.store.db
+			if err := put(db, "node", n.node.ID, n.node); err != nil {
+				t.Fatal("could not prepare listener")
+			}
+			b.Mounts = []protocol.Mount{{Dataset: p.ID, Target: "/data/files", Required: true}}
+			code, raw = f.request(f.client, f.alice, "POST", "/v1/sandboxes", protocol.NewID("create"), b)
+			op := decode[protocol.Operation](t, code, raw, 202)
+			box, err := get[protocol.Sandbox](db, "sandbox", op.SandboxID)
+			if err != nil || op.State != "pending" || box.Observed != "provisioning" {
+				t.Fatal("missing pending startup")
+			}
+			scope := protocol.StorageCredentialRequest{NodeID: n.node.ID, Project: box.Project, SandboxID: box.ID, Generation: box.Generation, ProfileID: p.ID, SecretID: p.SecretID}
+			path := fmt.Sprintf("/v1/nodes/self/storage-credentials?instance_id=%s&lease_epoch=%d", n.InstanceID, n.NodeLeaseEpoch)
+			fetch := func(want int) {
+				t.Helper()
+				status, data := f.request(n.http, "", "POST", path, "", scope)
+				defer clear(data)
+				if status != want || (want == 200 && !bytes.Contains(data, []byte(marker))) {
+					t.Fatalf("unexpected startup delivery status %d, want %d", status, want)
+				}
+				if want == 403 {
+					safeStorageReply(t, data, marker)
+				}
+			}
+			report := func(results ...protocol.OperationResult) {
+				t.Helper()
+				req := protocol.Report{InstanceID: n.InstanceID, LeaseEpoch: n.NodeLeaseEpoch, Address: n.node.Address, PeerKey: n.node.PeerKey, Results: results}
+				status, data := f.request(n.http, "", "POST", "/v1/nodes/self/reports", "", req)
+				receipt := decode[protocol.ReportReceipt](t, status, data, 200)
+				if !receipt.Accepted || receipt.AccessLeaseEpoch != n.NodeLeaseEpoch || !receipt.LeaseExpiresAt.After(receipt.ServerTime) {
+					t.Fatal("heartbeat lost the verified lease")
+				}
+			}
+			report()
+			fetch(200)
+			if tc.outcome == "cancelled" {
+				if err := f.s.tx(func(tx *storeTx) error {
+					op, err := get[queuedOperation](tx, "operation", op.ID)
+					if err != nil {
+						return err
+					}
+					return f.s.cancelOperation(tx, op, "authorization changed")
+				}); err != nil {
+					t.Fatal("could not cancel pending operation")
+				}
+			} else {
+				report(protocol.OperationResult{OperationID: op.ID, State: "failed", Runtime: protocol.RuntimeState{ID: box.ID, State: tc.observed}})
+			}
+			report()
+			saved, err := get[protocol.Operation](db, "operation", op.ID)
+			if err != nil || saved.State != tc.outcome {
+				t.Fatal("startup operation did not settle")
+			}
+			current, err := get[protocol.Sandbox](db, "sandbox", box.ID)
+			if err != nil || current.Desired != "running" || current.Observed != tc.observed || current.Revision != box.Revision || current.Generation != box.Generation || current.AccessRevoked {
+				t.Fatal("expected unchanged startup assignment")
+			}
+			fetch(403)
+		})
+	}
+}
+
+func TestStorageProfileTenantNames(t *testing.T) {
+	f := tenantFixture(t, protocol.RegistrationClosed, protocol.QuotaSpec{MaxActiveVCPU: 20})
+	other := addTenantProject(t, f, "files", true).ID
+	const path = "/v1/storage-profiles"
+	for _, name := range []string{"my-layerfs", strings.Repeat("a", 63)} {
+		t.Run(name, func(t *testing.T) {
+			var first string
+			for _, project := range []string{"poc", other} {
+				call := func(method, path string, body any, status int) []byte {
+					t.Helper()
+					return tenantCall(t, f, f.alice, project, method, path, body, status)
+				}
+				ref := protocol.NewID("local")
+				call("POST", "/v1/storage-secrets", protocol.StorageSecret{ID: ref, Name: ref}, 201)
+				spec := map[string]any{"name": name, "driver": "layerfs", "config": map[string]string{"store_name": "data"}, "secret_refs": map[string]string{"store_dsn": ref}}
+				p := tenantJSON[protocol.StorageProfile](t, call("POST", path, spec, 201))
+				if !protocol.ValidID(p.ID) || p.Project != project || p.Name != name || p.ID == first {
+					t.Fatal("profile did not receive a distinct valid ID")
+				}
+				if project == "poc" {
+					if p.ID != name {
+						t.Fatal("unoccupied default ID changed")
+					}
+					first = p.ID
+				} else {
+					spec["id"] = first
+					call("POST", path, spec, 404)
+					delete(spec, "id")
+					tenantCall(t, f, f.alice, "poc", "DELETE", path+"/"+first, nil, 200)
+				}
+				replay := tenantJSON[protocol.StorageProfile](t, call("POST", path, spec, 200))
+				if replay.ID != p.ID {
+					t.Fatal("retry allocated a second ID")
+				}
+				spec["config"] = map[string]string{"store_name": "different"}
+				call("POST", path, spec, 409)
+			}
+		})
 	}
 }
