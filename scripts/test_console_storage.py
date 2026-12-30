@@ -5,7 +5,7 @@ import json
 from unittest.mock import Mock, patch
 
 import console
-from test_console import HTTPFixture, ServiceFixture
+from test_console import FakeLab, HTTPFixture, ServiceFixture
 
 
 SECRET = {'id': 'dsn', 'name': 'database', 'project': 'poc'}
@@ -91,8 +91,117 @@ class StorageHTTPTest(HTTPFixture):
         for length in ('0', '-1'):
             status, _, error = self.request('POST', SECRETS, b'', {'Content-Length': length})
             self.assertEqual((status, error['error']['code']), (400, 'invalid_length'))
-        self.assertEqual(self.request('POST', PROFILES, b' ' * (console.MAX_BODY + 1))[0], 413)
+        self.assertEqual(self.request('POST', PROFILES, b' ' * (console.MAX_STORAGE_BODY + 1))[0], 413)
         self.assertEqual(self.request('POST', SECRETS, b'{"id":"a","name":"a","name":"b"}')[0], 400)
+        self.connection.request.assert_not_called()
+
+    def test_catalog_scoped_and_allowlisted(self):
+        self.login()
+        path = '/api/storage-plugins'
+        self.assertEqual(self.request('GET', path, headers={'X-HBX-Project': 'other'})[0], 409)
+        drivers = ['layerfs', 'nervafs', 'juicefs', 'ossfs', 'sshfs']
+        for supported in (False, True):
+            self.upstream(200, dict(managed_credentials_supported=supported, plugins=[
+                dict(driver=d, id=d, config_fields=[], secret_fields=[dict(key='store_dsn', value='hidden')],
+                     credentials='hidden', supported_credential_modes=['managed', 'node_local']) for d in drivers]))
+            status, _, data = self.request('GET', path)
+            self.assertEqual(status, 200)
+            self.assertIs(data['managed_credentials_supported'], supported)
+            self.assertEqual([p['driver'] for p in data['plugins']], drivers)
+            self.assertNotIn('hidden', str(data))
+            verb, route, _, headers = self.connection.request.call_args.args
+            self.assertEqual((verb, route, headers['X-HBX-Project']), ('GET', '/v1/storage-plugins', 'poc'))
+
+    def test_flat_profiles_secrets_rotation_and_redaction(self):
+        self.login()
+        meta = dict(driver='layerfs', credential_mode='managed', has_credentials=True,
+                    kek_id='k1', field_keys=['store_dsn'], created_at='today', updated_at='today')
+        secret = dict(SECRET, **meta)
+        profile = dict(PROFILE, **meta, secret_id='dsn', id='reports-123', layerfs={'store_name': 'reports'})
+        body = dict(driver='layerfs', name='reports', config={'store_name': 'reports'})
+        credentials = dict(store_dsn='x' * 18000)
+        headers = {**self.headers, 'Content-Type': 'application/json'}
+        for method, path, payload, expected in [
+                ('POST', PROFILES, dict(body, credentials=credentials), profile),
+                ('POST', PROFILES, dict(body, secret_id='dsn'), profile),
+                ('POST', PROFILES, dict(body, secret_refs={'store_dsn': 'dsn'}), PROFILE),
+                ('POST', SECRETS, dict(SECRET, driver='layerfs', credentials=credentials), secret),
+                ('PUT', SECRETS + '/dsn', dict(credentials=credentials), secret)]:
+            self.upstream(200, dict(expected, credentials=credentials, ciphertext='hidden', wrapped_dek='hidden'))
+            status, _, result = self.request(method, path, payload, headers)
+            self.assertEqual(status, 200)
+            self.assertTrue(result == expected)
+            verb, route, raw, sent = self.connection.request.call_args.args
+            self.assertEqual((verb, route, sent['X-HBX-Project']), (method, path.replace('/api/', '/v1/'), 'poc'))
+            self.assertTrue(json.loads(raw) == payload)
+            self.assertTrue(console.public_storage(result, path == PROFILES, summary=True).get('kek_id')
+                            == expected.get('kek_id'))
+
+    def test_managed_metadata_projection_and_mount_http(self):
+        self.login()
+        managed = dict(PROFILE, secret_id='credential-id', credential_mode='managed', kek_id='k1',
+                       has_credentials=True, field_keys=['store_dsn'], credentials='hidden',
+                       ciphertext='hidden', wrapped_dek='hidden')
+        self.upstream(200, [managed])
+        row, = self.request('GET', PROFILES)[2]
+        self.assertEqual(row['layerfs'], {'store_name': 'reports'})
+        self.assertNotIn('hidden', str(row))
+        self.assertEqual(row['field_keys'], ['store_dsn'])
+        self.app.create = console.Console.create.__get__(self.app)
+        self.app.lab = lambda: FakeLab(self.state, self.data)
+        path = '/api/sandboxes'
+        mounts = [dict(dataset='reports', driver='layerfs', required=True, read_only=False, target='/data/reports'),
+                  dict(dataset='logs', driver='ossfs', required=False, read_only=True, target='/data/archive')]
+        payload = dict(egress={'mode': 'offline'}, name='analysis', node_id='node-one', request_id='request-123',
+                       mounts=mounts, security_tier='s2')
+        self.assertEqual(self.request('POST', path, payload, {'X-HBX-Project': 'other'})[0], 409)
+        self.upstream(202, dict(id='op-new', sandbox_id='sbx-new', state='pending', action='create'))
+        with patch.object(console, 'ROOT', self.root), patch.object(console, 'disk_guard', return_value={}):
+            self.assertEqual(self.request('POST', path, payload)[0], 202)
+        verb, route, raw, headers = self.connection.request.call_args.args
+        self.assertEqual((verb, route, headers['X-HBX-Project']), ('POST', '/v1/sandboxes', 'poc'))
+        sent = json.loads(raw)
+        self.assertEqual((sent['security_tier'], sent['mounts']), ('s2', mounts))
+
+    def test_storage_write_caps_and_rotation_guards(self):
+        self.login()
+        headers = {**self.headers, 'Content-Type': 'application/json'}
+        path = SECRETS + '/dsn'
+        for changes in ({'X-CSRF-Token': ''}, {'Origin': ''}):
+            self.assertEqual(self.request('PUT', path, {}, {**headers, **changes})[0], 403)
+        self.assertEqual(self.request('PUT', path, {}, {**headers, 'X-HBX-Project': 'other'})[0], 409)
+        for wrong in (PROFILES, ITEM, SECRETS, '/api/state', '/api/storage-plugins', path + '/extra'):
+            self.assertEqual(self.request('PUT', wrong, {}, headers)[0], 404)
+        self.assertEqual(self.request('PUT', path, {'credentials': {}, 'extra': True}, headers)[0], 400)
+        self.app.user = {'project': 'poc', 'role': 'operator'}
+        self.assertEqual(self.request('PUT', path, {}, headers)[0], 403)
+        del self.app.user
+        self.connection.request.assert_not_called()
+        for method, route, payload, row in [
+                ('POST', PROFILES, dict(driver='layerfs', name='reports', config={'store_name': 'reports'}), PROFILE),
+                ('POST', SECRETS, dict(SECRET, driver='layerfs'), SECRET), ('PUT', path, {}, SECRET)]:
+            payload['credentials'] = dict(store_dsn='')
+            payload['credentials']['store_dsn'] = 'x' * (65536 - len(json.dumps(payload)))
+            self.upstream(200, row)
+            self.assertEqual(self.request(method, route, payload, headers)[0], 200)
+            self.assertLessEqual(len(self.connection.request.call_args.args[2]), 65536)
+            self.assertEqual(self.request(method, route, json.dumps(payload).encode() + b' ', headers)[0], 413)
+        self.assertEqual(self.request('POST', '/api/sandboxes', b' ' * 16385)[0], 413)
+
+    def test_credential_errors_are_safe(self):
+        self.login()
+        for code in ('storage_plugin_coming_soon', 'invalid_credentials', 'kek_not_configured', 'storage_in_use',
+                     'credential_fields_changed', 'managed_storage_requires_trusted_node', 'storage_credentials_denied'):
+            self.upstream(400, dict(code=code, message='hidden'))
+            _, _, data = self.request('POST', PROFILES, PROFILE)
+            self.assertEqual(data['error']['code'], code)
+            self.assertNotIn('hidden', str(data))
+        self.connection.reset_mock()
+        for extra in (dict(secret_id='dsn'), dict(secret_refs={}), dict(credential_mode='node_local'),
+                      dict(config={'store_dsn': 'hidden'}), dict(credentials={'unknown': 'hidden'})):
+            body = dict(driver='layerfs', name='reports', config={'store_name': 'reports'},
+                        credentials={'store_dsn': 'hidden'})
+            self.assertEqual(self.request('POST', PROFILES, {**body, **extra})[0], 400)
         self.connection.request.assert_not_called()
 
     def test_expired_local_control_token_does_not_expire_browser_session(self):
@@ -207,7 +316,7 @@ class MountedCreateTest(ServiceFixture):
 
     def test_deterministic_rejections_keep_codes_and_release_intents(self):
         for status, code in [(400, 'invalid_mount'), (403, 'forbidden'), (404, 'not_found'),
-                             (409, 'quota_exceeded'), (429, 'rate_limited')]:
+                             (409, 'quota_exceeded'), (429, 'rate_limited'), (503, 'kek_not_configured')]:
             with self.subTest(status=status):
                 self.assert_control_failure(status, code, (status, code), False)
 
@@ -235,6 +344,20 @@ class MountedCreateTest(ServiceFixture):
         self.assert_api('idempotency_conflict', self.app.create, self.body())
         self.assertEqual(self.app.create(dict(self.body(), mounts=mounts)), op)
         self.app.control_request.assert_called_once()
+
+    def test_marketplace_mounts_and_tier_fence(self):
+        mounts = [dict(dataset='docs', driver='layerfs', target='/data/docs', required=False, read_only=False),
+                  dict(dataset='logs', driver='ossfs', target='/data/archive', required=True, read_only=True)]
+        op = dict(id='op-new', sandbox_id='sbx-new', state='pending', action='create', idempotency_key='web-request-123')
+        self.app.control_request = Mock(return_value=(202, op))
+        body = dict(self.body(), mounts=mounts)
+        self.assert_api('storage_plugin_coming_soon', self.app.create, dict(body, mounts=[dict(mounts[0], driver='nervafs')]))
+        self.assert_api('invalid_security_tier', self.app.create, dict(body, security_tier='other'))
+        self.assertEqual(self.app.create(body), op)
+        sent = self.app.control_request.call_args.args[2]
+        self.assertEqual((sent['mounts'], sent['security_tier']), (mounts, 's1'))
+        self.lab.operations = [op]
+        self.assert_api('idempotency_conflict', self.app.create, dict(body, security_tier='s0'))
 
     def test_malformed_mounts_do_not_allocate(self):
         row = dict(profile_id='data', target='/data/data')

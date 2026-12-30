@@ -109,6 +109,7 @@ CONTENT_TYPES = {
     '.txt': 'text/plain; charset=utf-8',
 }
 MAX_BODY = 16 * 1024
+MAX_STORAGE_BODY = 64 * 1024
 ID = re.compile(r'^[a-z][a-z0-9-]{0,62}$')
 REQUEST = re.compile(r'^[a-zA-Z0-9-]{8,80}$')
 ACTIVE = ('pending', 'running', 'unknown')
@@ -209,6 +210,18 @@ STORAGE_REQUIRED = {
 }
 CONTROL_AUTH_EXPIRED = 'The development sign-in has expired. Run dev.py up and try again.'
 STORAGE_ERRORS = {
+    'storage_plugin_coming_soon': 'This storage plugin is not available yet.',
+    'kek_not_configured': 'Managed credentials require an active encryption key.',
+    'invalid_credentials': 'Check the credential fields for this driver.',
+    'credential_fields_changed': 'Replace exactly the original credential fields.',
+    'managed_storage_requires_trusted_node': 'Use S1 or S2 on a project-controlled node.',
+    'storage_credentials_denied': 'This assignment cannot access the credentials.',
+    'storage_in_use': 'A sandbox or operation still uses this storage.',
+    'node_local': 'Rotate node-local credentials on the node.',
+    'invalid_storage_driver': 'Unsupported storage driver.',
+    'invalid_storage_profile': 'Check the configuration fields for this driver.',
+    'invalid_security_tier': 'Choose a supported security tier.',
+    'body_too_large': 'Storage requests are limited to 64 KiB.',
     'quota_exceeded': 'Free resources or ask the project owner to adjust the quota.',
     'rate_limited': 'Too many requests. Wait a moment and try again.',
     'invalid_secret_ref': 'Storage secret reference is unavailable.',
@@ -251,22 +264,76 @@ def public_endpoint(value):
         return False
 
 
+STORAGE_DRIVERS = tuple(STORAGE_FIELDS)
+SECRET_FIELDS = {driver: {key.removesuffix('_secret_ref') for key in fields if key.endswith('_secret_ref')}
+                 for driver, fields in STORAGE_FIELDS.items()}
+ALL_SECRET_FIELDS = set().union(*SECRET_FIELDS.values())
+
+
+def check_credentials(values, allowed=ALL_SECRET_FIELDS):
+    if (not isinstance(values, dict) or not values or set(values) - allowed
+            or any(not isinstance(v, str) or not v.strip() for v in values.values())):
+        raise APIError(400, 'invalid_credentials', STORAGE_ERRORS['invalid_credentials'])
+
+
+def public_plugins(value):
+    if (not isinstance(value, dict) or not isinstance(value.get('plugins'), list)
+            or type(value.get('managed_credentials_supported')) is not bool):
+        raise APIError(502, 'backend_unavailable', 'Invalid catalog.')
+    plugins = []
+    for row in value['plugins']:
+        if not isinstance(row, dict) or row.get('driver') not in (*STORAGE_FIELDS, 'nervafs'):
+            raise APIError(502, 'backend_unavailable', 'Invalid plugin.')
+        plugin = {k: row[k] for k in ('id', 'driver', 'display_name', 'summary', 'status', 'featured',
+                                     'instantiable', 'default_mount_prefix') if type(row.get(k)) in (str, bool)}
+        plugin['supported_credential_modes'] = [mode for mode in row.get('supported_credential_modes', [])
+                                                if mode in ('managed', 'node_local')]
+        for fields in ('config_fields', 'secret_fields'):
+            plugin[fields] = [{k: field[k] for k in ('key', 'label', 'description', 'required', 'input_kind',
+                                                     'placeholder') if type(field.get(k)) in (str, bool)}
+                              for field in row.get(fields, []) if isinstance(field, dict)]
+        plugins.append(plugin)
+    return {'managed_credentials_supported': value['managed_credentials_supported'], 'plugins': plugins}
+
+
 def storage_payload(body, project, profile):
     invalid = APIError(400, 'invalid_request', STORAGE_ERRORS['invalid_request'])
-    if not valid_id(body.get('id')) or not valid_id(body.get('name')) or body.get('project', project) != project:
+    if (not valid_id(body.get('name')) or body.get('project', project) != project
+            or (('id' in body or not profile) and not valid_id(body.get('id')))):
         raise invalid
-    identity = ('id', 'name', 'project')
-    if not profile:
-        object_body(body, identity)
-        return dict(body, project=project)
+    identity = ('id', 'name', 'project', 'driver', 'credential_mode')
     driver = body.get('driver')
-    if not isinstance(driver, str) or driver not in STORAGE_FIELDS:
+    if driver == 'nervafs':
+        raise APIError(400, 'storage_plugin_coming_soon', STORAGE_ERRORS['storage_plugin_coming_soon'])
+    if (profile or 'driver' in body or 'credentials' in body) and driver not in STORAGE_DRIVERS:
         raise invalid
-    object_body(body, (*identity, 'driver', 'read_only', driver))
-    config = object_body(body.get(driver), STORAGE_FIELDS[driver])
+    managed = 'credentials' in body or 'secret_id' in body
+    mode = 'managed' if managed else 'node_local'
+    if body.get('credential_mode', mode) != mode:
+        raise invalid
+    if 'credentials' in body:
+        check_credentials(body['credentials'], SECRET_FIELDS[driver])
+    if not profile:
+        object_body(body, (*identity, 'credentials'))
+        return body if managed else dict(body, project=project)
     if type(body.get('read_only', True)) is not bool:
         raise invalid
-    if any(not config.get(key) for key in STORAGE_REQUIRED[driver]):
+    flat = 'config' in body
+    if flat:
+        object_body(body, (*identity, 'read_only', 'config', 'secret_refs', 'credentials', 'secret_id'))
+        config = object_body(body['config'], (k for k in STORAGE_FIELDS[driver] if not k.endswith('_secret_ref')))
+        if sum(k in body for k in ('secret_refs', 'credentials', 'secret_id')) != 1:
+            raise invalid
+        if 'secret_id' in body and not valid_id(body['secret_id']):
+            raise invalid
+        refs = object_body(body.get('secret_refs', {}), SECRET_FIELDS[driver])
+        if any(not valid_id(v) for v in refs.values()):
+            raise invalid
+        config = {**config, **{k + '_secret_ref': v for k, v in refs.items()}}
+    else:
+        object_body(body, (*identity, 'read_only', driver))
+        config = object_body(body.get(driver), STORAGE_FIELDS[driver])
+    if any(not config.get(k) for k in STORAGE_REQUIRED[driver] if not (managed and k.endswith('_secret_ref'))):
         raise invalid
     if bool(config.get('access_key_secret_ref')) != bool(config.get('secret_key_secret_ref')):
         raise invalid
@@ -285,9 +352,17 @@ def storage_payload(body, project, profile):
             raise invalid
         elif key == 'host' and re.search(r'[@/?#\\]', value):
             raise invalid
-    if driver == 'sshfs' and (config.get('strict_host_key_checking', 'yes') != 'yes' or
-                              bool(config.get('known_hosts_secret_ref')) == bool(config.get('host_key_fingerprint'))):
-        raise invalid
+    if driver == 'sshfs':
+        if config.get('strict_host_key_checking', 'yes') != 'yes':
+            raise invalid
+        if 'secret_id' not in body:
+            known_hosts = body['credentials'].get('known_hosts') if managed else config.get('known_hosts_secret_ref')
+            if bool(known_hosts) == bool(config.get('host_key_fingerprint')):
+                raise invalid
+    if flat:
+        # Do not inflate a full-size credential payload with implicit metadata.
+        # The verified project is already sent in the control request header.
+        return body
     return dict(body, project=project, read_only=body.get('read_only', True))
 
 
@@ -299,7 +374,18 @@ def storage_visible(row, profile, project):
 
 def public_storage(row, profile, summary=False):
     result = {k: row[k] for k in ('id', 'name', 'project') if isinstance(row.get(k), str)}
+    for key in ('kek_id', 'secret_id', 'created_at', 'updated_at'):
+        if isinstance(row.get(key), str):
+            result[key] = row[key]
+    if row.get('credential_mode') in ('managed', 'node_local'):
+        result['credential_mode'] = row['credential_mode']
+    if type(row.get('has_credentials')) is bool:
+        result['has_credentials'] = row['has_credentials']
+    if isinstance(row.get('field_keys'), list):
+        result['field_keys'] = [k for k in row['field_keys'] if isinstance(k, str) and k in ALL_SECRET_FIELDS]
     if not profile:
+        if row.get('driver') in STORAGE_DRIVERS:
+            result['driver'] = row['driver']
         return result
     result['read_only'] = row.get('read_only', True) is not False
     driver = row.get('driver')
@@ -309,7 +395,8 @@ def public_storage(row, profile, summary=False):
             config = row.get(driver) if isinstance(row.get(driver), dict) else {}
             result[driver] = {k: v for k, v in config.items() if k in STORAGE_FIELDS[driver]
                               and type(v) in (str, bool, int)
-                              and (not k.endswith('_secret_ref') or valid_id(v))
+                              and (not k.endswith('_secret_ref') or
+                                   (row.get('credential_mode') != 'managed' and valid_id(v)))
                               and (k != 'endpoint' or public_endpoint(v))
                               and (k != 'host' or not re.search(r'[@/?#\\]', str(v)))}
     elif not driver:
@@ -326,15 +413,19 @@ def storage_mounts(rows):
         raise APIError(400, 'invalid_mount', STORAGE_ERRORS['invalid_mount'])
     mounts, targets = [], set()
     for row in rows:
-        object_body(row, ('profile_id', 'target', 'read_only', 'required'))
-        ident, target = row.get('profile_id'), row.get('target')
-        if (not valid_id(ident) or not isinstance(target, str) or not target.startswith('/data/')
+        object_body(row, ('dataset', 'profile_id', 'target', 'read_only', 'required', 'driver'))
+        ident, target = row.get('dataset', row.get('profile_id')), row.get('target')
+        if row.get('driver') == 'nervafs':
+            raise APIError(400, 'storage_plugin_coming_soon', STORAGE_ERRORS['storage_plugin_coming_soon'])
+        if (('driver' in row and row['driver'] not in STORAGE_DRIVERS)
+                or ('dataset' in row and 'profile_id' in row) or not valid_id(ident)
+                or not isinstance(target, str) or not target.startswith('/data/')
                 or not valid_id(target[6:]) or target in targets
                 or any(type(row.get(k, True)) is not bool for k in ('read_only', 'required'))):
             raise APIError(400, 'invalid_mount', STORAGE_ERRORS['invalid_mount'])
         targets.add(target)
         mounts.append({'dataset': ident, 'target': target, 'read_only': row.get('read_only', True),
-                       'required': row.get('required', True)})
+                       'required': row.get('required', True), **({'driver': row['driver']} if 'driver' in row else {})})
     return mounts
 
 
@@ -450,7 +541,8 @@ class Console:
         context = ssl.create_default_context(cafile=cfg['ca_file'])
         connection = http.client.HTTPSConnection(origin.hostname, origin.port, context=context, timeout=30)
         try:
-            connection.request(method, path, json.dumps(body).encode() if body is not None else None, headers)
+            data = json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode() if body is not None else None
+            connection.request(method, path, data, headers)
             response = connection.getresponse()
             # A local control login can expire while the browser session remains valid.
             if response.status == 401 and not hasattr(self, 'user'):
@@ -482,8 +574,13 @@ class Console:
             raise APIError(403, 'forbidden', 'Project owner required.')
         if method == 'POST':
             body = storage_payload(body, project, profile)
+        if method == 'PUT':
+            object_body(body, ('credentials',))
+            check_credentials(body.get('credentials'))
         path = '/v1/storage-' + kind + ('/' + ident if ident else '')
         status, value = self.control_request(method, path, body)
+        if kind == 'plugins':
+            return status, public_plugins(value)
         if method == 'GET' and not ident:
             if not isinstance(value, list):
                 raise APIError(502, 'backend_unavailable', 'Invalid control response.')
@@ -494,7 +591,9 @@ class Console:
             if value.get('id') != ident or value.get('state') != 'deleted':
                 raise APIError(502, 'backend_unavailable', 'Invalid deletion response.')
             return status, {'id': ident, 'state': 'deleted'}
-        if value.get('id') != (ident or body['id']) or not storage_visible(value, profile, project):
+        expected = ident or body.get('id')
+        if (not valid_id(value.get('id')) or not storage_visible(value, profile, project)
+                or (value['id'] != expected if expected else value.get('name') != body.get('name'))):
             raise APIError(404, 'not_found', STORAGE_ERRORS['not_found'])
         return status, public_storage(value, profile)
 
@@ -903,8 +1002,14 @@ class Console:
         return {'id': profile['id']}
 
     def create(self, body):
-        object_body(body, ('name', 'node_id', 'request_id', 'vcpu', 'memory_mib', 'egress', 'mounts'))
+        object_body(body, ('name', 'node_id', 'request_id', 'vcpu', 'memory_mib', 'egress', 'mounts', 'security_tier'))
         mounts = storage_mounts(body.get('mounts', []))
+        # Keep legacy profile_id requests unchanged. Control also defaults any
+        # managed mount without an explicit tier to S1 at assignment time.
+        send_tier = 'security_tier' in body or any('dataset' in row for row in body.get('mounts', []))
+        tier = body.get('security_tier', 's1')
+        if tier not in ('s0', 's1', 's2'):
+            raise APIError(400, 'invalid_security_tier', STORAGE_ERRORS['invalid_security_tier'])
         choice = body.get('egress')
         if not isinstance(choice, dict) or choice.get('mode') not in ('creator', 'relay', 'offline'):
             raise APIError(400, 'egress_choice_required', '请选择网络出口')
@@ -936,7 +1041,8 @@ class Console:
             for op in operations:
                 if self.operation_key(op) == scope:
                     if (not intent or intent.get('name') != name or intent.get('node') != node or
-                            intent.get('egress', choice) != choice or intent.get('mounts', []) != mounts or
+                            intent.get('security_tier', 's1') != tier or intent.get('egress', choice) != choice or
+                            intent.get('mounts', []) != mounts or
                             (intent.get('vcpu', 2), intent.get('memory_mib', 2048)) != (cpu, memory)):
                         raise APIError(409, 'idempotency_conflict', '该请求 ID 已用于其他操作')
                     return op
@@ -964,12 +1070,14 @@ class Console:
                 environment = lab.path / 'environment.json'
             intent = {'actor': self.request_actor(), 'egress': choice, 'name': name, 'node': node, 'idempotency_key': key,
                       'vcpu': cpu, 'memory_mib': memory}
+            if send_tier:
+                intent['security_tier'] = tier
             if mounts:
                 intent['mounts'] = mounts
             lab.data.setdefault('create_intents', []).append(intent)
             lab.persist()  # Before POST; a lost response must not orphan compute.
             try:
-                if mounts:
+                if mounts or send_tier:
                     # CLI flags cannot express optional mounts or per-mount write policy.
                     policy = {'egress_mode': 'disabled', 'allow_public_internet': False}
                     if mode != 'offline':
@@ -979,6 +1087,8 @@ class Console:
                     payload = {'name': name, 'node_id': node, 'runtime': capability['runtime'],
                                'environment': load(environment), 'network_policy': policy, 'mounts': mounts,
                                'resources': {'vcpu': cpu, 'memory_mib': memory, 'disk_gib': 1}}
+                    if send_tier:
+                        payload['security_tier'] = tier
                     _, op = self.control_request('POST', '/v1/sandboxes', payload, key)
                 else:
                     op = lab.cli('create', name, *flags, '--no-wait', '--node', node, '--runtime', capability['runtime'],
@@ -987,7 +1097,7 @@ class Console:
             except (APIError, RuntimeError) as error:
                 rejection = error if isinstance(error, APIError) else sizing_cli_error(str(error))
                 if rejection and (rejection.status in (400, 401, 403, 404, 409, 429)
-                                  or rejection.code == 'control_auth_expired'):
+                                  or rejection.code in ('control_auth_expired', 'kek_not_configured')):
                     lab.data['create_intents'].remove(intent)
                     lab.persist()
                     if rejection is not error:
@@ -1257,7 +1367,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get('Sec-Fetch-Site') == 'cross-site':
             raise APIError(403, 'origin_denied', '不接受跨站请求')
 
-    def body(self):
+    def body(self, limit=MAX_BODY):
         if (self.headers.get('Transfer-Encoding') is not None or len(self.headers.get_all('Content-Type', [])) != 1
                 or self.headers.get_content_type() != 'application/json'):
             raise APIError(415, 'json_required', '请求必须是 JSON')
@@ -1268,7 +1378,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError
         except ValueError:
             raise APIError(400, 'invalid_length', '需要有效的请求长度')
-        if size > MAX_BODY:
+        if size > limit:
             raise APIError(413, 'body_too_large', '请求超过限制')
         self.connection.settimeout(5)
         raw = self.rfile.read(size)
@@ -1292,11 +1402,14 @@ class Handler(BaseHTTPRequestHandler):
                 sso.close_request(self.headers)
                 return self.respond(200, {'closed': True})
             delete = self.command == 'DELETE'
-            self.validate_origin(required=post or delete)
+            put = self.command == 'PUT'
+            self.validate_origin(required=post or delete or put)
             parsed = urlsplit(self.path)
             path = parsed.path
             if (delete or path.startswith('/api/storage-')) and self.path != path:
                 raise APIError(400, 'invalid_path', 'Invalid storage path.')
+            if put and not path.startswith('/api/storage-secrets/'):
+                raise APIError(404, 'not_found', 'Unknown route.')
             if delete and not path.startswith('/api/storage-profiles/'):
                 raise APIError(404, 'not_found', 'Unknown route.')
             if not post and getattr(sso, 'public_site_url', None):
@@ -1327,21 +1440,23 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200, {'csrf': c.csrf, 'preview_enabled': False}, cookie='sbx_console=' + c.session_token + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800')
             if not sso:
                 self.identity()
-            if post or delete:
+            if post or delete or put:
                 if not secrets.compare_digest(self.headers.get('X-CSRF-Token', ''), c.csrf):
                     raise APIError(403, 'csrf_denied', 'CSRF validation failed.')
             if path.startswith('/api/storage-'):
-                route = re.fullmatch(r'/api/storage-(secrets|profiles)(?:/([a-z][a-z0-9-]{0,62}))?', path)
-                if not route or (route[1] == 'secrets' and route[2]):
+                route = re.fullmatch(r'/api/storage-(plugins|secrets|profiles)(?:/([a-z][a-z0-9-]{0,62}))?', path)
+                if (not route or (route[1] == 'secrets' and route[2] and not put)
+                        or (route[1] == 'plugins' and (route[2] or post))):
                     raise APIError(404, 'not_found', 'Unknown storage route.')
                 if post and route[2]:
                     raise APIError(405, 'method', 'Unsupported method.')
                 if self.headers.get_all('X-HBX-Project', [c.active_project()]) != [c.active_project()]:
                     raise APIError(409, 'workspace_changed', 'Workspace changed.')
-                if not post and (self.headers.get('Transfer-Encoding') is not None or
-                                 self.headers.get_all('Content-Length', ['0']) != ['0']):
+                if not (post or put) and (self.headers.get('Transfer-Encoding') is not None or
+                                          self.headers.get_all('Content-Length', ['0']) != ['0']):
                     raise APIError(400, 'invalid_request', 'Unexpected request body.')
-                return self.respond(*c.storage(self.command, *route.groups(), self.body() if post else None))
+                body = self.body(MAX_STORAGE_BODY) if post or put else None
+                return self.respond(*c.storage(self.command, *route.groups(), body))
             sharing_route = re.fullmatch(r'/api/sandboxes/([a-z][a-z0-9-]{0,62})/shares(/revoke)?', path)
             if not post:
                 if path == '/api/session':
@@ -1372,6 +1487,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/egress/profiles':
                 return self.respond(201, c.egress_profile(body))
             if path == '/api/sandboxes':
+                if self.headers.get_all('X-HBX-Project', [c.active_project()]) != [c.active_project()]:
+                    raise APIError(409, 'workspace_changed', 'Workspace changed.')
                 return self.respond(202, c.create(body))
             terminal_route = re.fullmatch(r'/api/terminals/(term-[a-f0-9]{32})/(input|resize|close)', path)
             if terminal_route:
@@ -1404,7 +1521,7 @@ class Handler(BaseHTTPRequestHandler):
                          'message': CONTROL_AUTH_EXPIRED if auth else
                          '后端请求未完成，请查看实例与操作记录；不要重复提交结果未知的操作'}})
 
-    do_GET = do_POST = do_DELETE = dispatch
+    do_GET = do_POST = do_DELETE = do_PUT = dispatch
 
 
 def make_server(console, port=0):

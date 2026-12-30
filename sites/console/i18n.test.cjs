@@ -39,7 +39,8 @@ test('every key has a Chinese and an English text with the same values', () => {
 // Keys put together from a part that is only known while the console runs.
 const outcomes = ['running', 'succeeded', 'failed', 'cancelled', 'unknown'];
 const composed = {
-  'storage.field.': ['store_name', 'store_dsn_secret_ref', 'branch', 'endpoint', 'bucket', 'access_key_secret_ref', 'secret_key_secret_ref', 'volume_name', 'meta_url_secret_ref', 'storage_type', 'host', 'port', 'user', 'remote_path', 'private_key_secret_ref', 'known_hosts_secret_ref', 'host_key_fingerprint', 'access_key_id_secret_ref', 'secret_access_key_secret_ref', 'region', 'prefix', 'use_path_style'],
+  'market.summary.': ['layerfs', 'nervafs', 'juicefs', 'ossfs', 'sshfs'],
+  'storage.field.': ['store_dsn', 'meta_url', 'access_key', 'secret_key', 'access_key_id', 'secret_access_key', 'private_key', 'known_hosts', 'strict_host_key_checking', 'store_name', 'store_dsn_secret_ref', 'branch', 'endpoint', 'bucket', 'access_key_secret_ref', 'secret_key_secret_ref', 'volume_name', 'meta_url_secret_ref', 'storage_type', 'host', 'port', 'user', 'remote_path', 'private_key_secret_ref', 'known_hosts_secret_ref', 'host_key_fingerprint', 'access_key_id_secret_ref', 'secret_access_key_secret_ref', 'region', 'prefix', 'use_path_style'],
   'state.': ['running', 'stopped', 'creating', 'provisioning', 'starting', 'stopping', 'absent', 'deleted', 'deleting', 'unknown', 'pending', 'failed', 'ready', 'notready', 'degraded'],
   'action.': ['create', 'start', 'stop', 'resize', 'delete', 'suspend', 'resume', 'forceStop', 'deleteCompute', 'snapshotCreate'],
   'operation.': ['pending', 'queued', 'dispatched', ...outcomes],
@@ -50,7 +51,7 @@ const composed = {
   'work.step.': ['submitted', 'taken', 'started', 'ready', 'stopped', 'resized'], 'work.stepNow.': ['taken', 'started', 'ready', 'stopped', 'resized'],
   'work.stepState.': ['done', 'now', 'failed', 'check'],
   'work.event.': ['create', 'start', 'stop', 'resize'].flatMap(action => outcomes.map(outcome => action + '.' + outcome)),
-  'palette.': ['terminal', 'start', 'stop', 'files', 'ports', 'resize', 'share', 'retry', 'open', 'openNamed', 'create', 'addComputer', 'storage', 'quotas', 'invite', 'newTeam', 'refresh', 'collapseList', 'expandList', 'collapseSidecar', 'expandSidecar', 'enableScreenReader', 'disableScreenReader', 'logout', 'go.sandboxes', 'go.nodes', 'go.operations', 'go.members', 'keys', 'language', 'theme'],
+  'palette.': ['terminal', 'start', 'stop', 'files', 'ports', 'resize', 'share', 'retry', 'open', 'openNamed', 'create', 'addComputer', 'storage', 'storageNew', 'quotas', 'invite', 'newTeam', 'refresh', 'collapseList', 'expandList', 'collapseSidecar', 'expandSidecar', 'enableScreenReader', 'disableScreenReader', 'logout', 'go.sandboxes', 'go.nodes', 'go.operations', 'go.members', 'keys', 'language', 'theme'],
   'palette.group.': ['open', 'do', 'go', 'computers', 'workspaces'],
   'keys.': ['move', 'open', 'back', 'filter', 'terminal', 'leave', 'create', 'sandboxes', 'computers', 'activity', 'team', 'undo', 'palette', 'help'],
 };

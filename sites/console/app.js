@@ -165,7 +165,7 @@ async function loadExits() {
   $('exit-node').replaceChildren(...choices);
   showExit();
 }
-function canSubmitCreate() { return !!exitChoice() && canWrite() && app.connected && usableNode(nodeFor($('vm-node').value)); }
+function canSubmitCreate() { return !invalidMountTier() && !!exitChoice() && canWrite() && app.connected && usableNode(nodeFor($('vm-node').value)); }
 function pending(sandbox) { return app.busy.has(sandbox.id) || (app.data?.operations || []).some((op) => op.sandbox_id === sandbox.id && !finalOperations.has(lower(op.state))); }
 function isProjectBlocked() { return app.workspaceTransitioning || app.workspaceSwitching || app.reconcilingSession || app.identityPendingSync || app.selfMutationInFlight > 0; }
 function canWrite() { return app.authorized && !isProjectBlocked() && (app.authMode !== 'sso' || ['owner', 'operator'].includes(app.user?.role)); }
@@ -281,8 +281,9 @@ function renderAdminControls() {
     $('create-dialog').close();
     clearMountRows();
   }
-  $('mount-manage').disabled = !app.connected || !canWrite();
-  $('mount-add').disabled = $('mount-manage').disabled || !app.data?.storage?.length;
+  $('mount-add').disabled = !app.connected || !canWrite() || !app.data?.storage?.length;
+  marketControls();
+  if (app.view === 'storage' && !market.loaded && !market.loading && !market.failed && !$('storage-open').disabled) void loadMarket();
   if ($('storage-dialog').open && !storageState.saving) {
     if (storageState.writeControls && !canManageStorage()) storageDirectory();
     if (storageState.paused && !$('storage-open').disabled) {
@@ -376,6 +377,8 @@ function actionButton(sandbox, action, {compact = false} = {}) {
   button.addEventListener('click', () => lifecycle(sandbox, action)); return button;
 }
 function disableStorageActions() {
+  for (const group of document.querySelectorAll('.market-controls')) group.disabled = true;
+  $('market-create').disabled = $('market-refresh').disabled = true;
   $('storage-open').disabled = $('mount-add').disabled = $('mount-manage').disabled = true;
   const controls = document.querySelectorAll('#storage-body button, #storage-body input, #storage-body select');
   if ($('storage-dialog').open) storageState.paused ??= [...controls].filter(control => !control.disabled);
@@ -1205,14 +1208,16 @@ function routeFromSearch(search) {
   const params = new URLSearchParams(search);
   const rawTab = params.get('tab') === 'activity' ? 'operations' : params.get('tab');
   const work = parseWorkRoute(params.get('work'));
-  return {view: ['sandboxes', 'nodes', 'operations', 'members'].includes(params.get('view')) ? params.get('view') : 'sandboxes', sandbox: params.get('instance'), tab: ['overview', 'files', 'ports', 'storage', 'operations'].includes(rawTab) ? rawTab : 'overview', ...(work ? {work} : {})};
+  return {view: ['sandboxes', 'nodes', 'operations', 'storage', 'members'].includes(params.get('view')) ? params.get('view') : 'sandboxes', sandbox: params.get('instance'), tab: ['overview', 'files', 'ports', 'storage', 'operations'].includes(rawTab) ? rawTab : 'overview', ...(work ? {work} : {})};
 }
 function applyInitialRoute(search) {
   const initialRoute = routeFromSearch(search);
   const params = new URLSearchParams(search || '');
   const computer = params.get('computer');
   const validExplicitTab = ['overview', 'files', 'ports', 'storage', 'operations', 'activity'].includes(params.get('tab'));
+  if (initialRoute.view === 'storage') market.driver = params.get('plugin') || '';
   changeView(initialRoute.view);
+  if (initialRoute.view === 'storage') return;
   if (initialRoute.sandbox && app.data?.sandboxes.some(s => s.id === initialRoute.sandbox)) {
     select(initialRoute.sandbox);
     changeTab(initialRoute.tab, {reveal: validExplicitTab || initialRoute.tab !== 'overview'});
@@ -1245,6 +1250,8 @@ function syncRoute() {
   const url = new URL(location.href);
   url.searchParams.delete('view'); url.searchParams.delete('instance'); url.searchParams.delete('tab'); url.searchParams.delete('work'); url.searchParams.delete('computer'); url.hash = '';
   if (app.view !== 'sandboxes') url.searchParams.set('view', app.view);
+  url.searchParams.delete('plugin');
+  if (app.view === 'storage' && market.driver) url.searchParams.set('plugin', market.driver);
   if (app.view === 'sandboxes' && $('detail-dialog').open && app.selected) {
     url.searchParams.set('instance', app.selected);
     if (app.tab !== 'overview') url.searchParams.set('tab', app.tab);
@@ -1785,6 +1792,461 @@ function openResize(sandbox) {
   showSizing('resize', sandboxSizing(sandbox));
   $('resize-error').hidden = true; $('resize-dialog').showModal(); $('resize-cpu').focus();
 }
+// A catalog, its profiles and its references always belong to one request
+// generation. Never reuse a credential draft across workspace transitions.
+const market = {plugins: [], profiles: [], secrets: [], managed: false, request: 0, controller: null,
+  driver: '', filter: 'all', loading: false, saving: false, loaded: false, failed: false, quick: false, focusForm: false};
+
+function clearCredentials(root) {
+  for (const input of root.querySelectorAll('[data-credential]')) input.value = '';
+}
+function clearInstanceDialog() {
+  clearCredentials($('instance-body'));
+  $('instance-body').replaceChildren();
+  text('instance-heading', '');
+  market.quick = false;
+  if ($('instance-dialog').open) $('instance-dialog').close();
+}
+function resetMarket() {
+  market.controller?.abort();
+  market.request++;
+  Object.assign(market, {plugins: [], profiles: [], secrets: [], managed: false, driver: '', filter: 'all',
+    loading: false, saving: false, loaded: false, failed: false, focusForm: false, controller: null});
+  clearInstanceDialog();
+  clearCredentials($('market-body'));
+  $('market-body').replaceChildren();
+  for (const id of ['market-count', 'market-kek', 'market-project']) text(id, '');
+}
+function marketControls() {
+  const blocked = !app.authorized || !app.connected || isProjectBlocked();
+  $('market-create').hidden = !canWrite();
+  $('market-refresh').disabled = $('market-create').disabled = blocked || market.loading || market.saving;
+  $('instance-close').disabled = market.saving;
+  $('mount-manage').hidden = app.authMode === 'sso' && !isOwner();
+  $('mount-manage').disabled = !canManageStorage() || market.saving || app.createSubmitting;
+  for (const group of document.querySelectorAll('.market-controls')) group.disabled = blocked || market.saving;
+}
+function marketError(root, error) {
+  root.hidden = !error;
+  const key = 'error.code.' + error?.code;
+  bindText(root, !error ? '' : error.i18n || (error.code !== 'invalid_request' && Object.hasOwn(hbxWords, key)
+    ? t(key) : t('storage.invalidFields')));
+  if (error) root.scrollIntoView?.({block: 'nearest'});
+}
+function marketNotice() {
+  const root = el('p', 'field-error');
+  root.setAttribute('role', 'alert');
+  root.hidden = true;
+  return root;
+}
+function marketActive(seq, epoch, project) {
+  return seq === market.request && app.authEpoch === epoch && project === app.user?.project &&
+    app.authorized && !isProjectBlocked();
+}
+function activePlugin(p) { return p.instantiable === true && p.status === 'available' && p.driver !== 'nervafs'; }
+function pluginProfiles(plugin) { return market.profiles.filter(p => p.driver === plugin.driver); }
+function marketButton(label, run, style = 'button') {
+  const button = el('button', style, label);
+  button.type = 'button';
+  button.addEventListener('click', run);
+  return button;
+}
+function pluginPills(current, choose) {
+  const pills = el('div', 'market-pills');
+  for (const plugin of market.plugins.filter(activePlugin)) {
+    const button = marketButton(plugin.display_name, () => choose(plugin), 'market-pill');
+    button.setAttribute('aria-pressed', String(plugin.driver === current));
+    pills.append(button);
+  }
+  return pills;
+}
+async function loadMarket(quick = false, selectID = '') {
+  if (!app.authorized || !app.connected || isProjectBlocked() || market.saving) return;
+  market.controller?.abort();
+  const controller = market.controller = new AbortController();
+  const seq = ++market.request, epoch = app.authEpoch, project = app.user?.project;
+  const options = {signal: controller.signal, reconcileBudget: createReconcileBudget()};
+  const root = $(quick ? 'instance-body' : 'market-body');
+  market.loading = true;
+  market.failed = false;
+  marketControls();
+  clearCredentials(root);
+  root.replaceChildren(el('p', 'quiet', t('common.refreshing')));
+  try {
+    const [catalog, profiles, secrets] = await Promise.all(['plugins', 'profiles', 'secrets'].map(
+      kind => api('/api/storage-' + kind, undefined, options)));
+    if (!marketActive(seq, epoch, project)) return;
+    if (!Array.isArray(profiles) || !Array.isArray(secrets) || !Array.isArray(catalog?.plugins) ||
+        typeof catalog.managed_credentials_supported !== 'boolean' ||
+        !catalog.plugins.length || catalog.plugins.some(p => !p || !Object.hasOwn(pluginNames, p.driver) ||
+          !Array.isArray(p.config_fields) || !Array.isArray(p.secret_fields))) {
+      throw problem('error.invalidAnswer');
+    }
+    for (const row of [...profiles, ...secrets]) {
+      if (!row || typeof row.id !== 'string' || !storageID.test(row.id)) throw problem('error.invalidAnswer');
+      if (mismatchProject(project, row.project)) {
+        if (consumeReconcileBudget(options.reconcileBudget)) void reconcileSessionFromServer(t('workspace.changedElsewhere'), options);
+        throw problem('workspace.wrongData');
+      }
+    }
+    Object.assign(market, {plugins: catalog.plugins, managed: catalog.managed_credentials_supported,
+      profiles, secrets, loaded: true});
+    if (app.data) app.data.storage = profiles;
+    if ($('create-dialog').open) syncMountOptions();
+    if (quick) {
+      if (selectID) {
+        const created = profiles.find(p => p.id === selectID);
+        if (!created) throw problem('error.invalidAnswer');
+        pickMount(created);
+        clearInstanceDialog();
+        $('mount-manage').focus();
+      } else renderQuick(market.plugins.find(activePlugin));
+    }
+    if (app.view === 'storage' && (!quick || selectID)) {
+      if (market.focusForm) market.driver = market.plugins.find(activePlugin)?.driver || '';
+      renderMarket();
+      if (market.focusForm) $('market-body').querySelector('input[name=name]')?.focus();
+      market.focusForm = false;
+    }
+  } catch (error) {
+    if (marketActive(seq, epoch, project)) {
+      market.failed = !quick;
+      const notice = marketNotice();
+      root.replaceChildren(notice, storageButton('common.retry', () => loadMarket(quick, selectID)));
+      marketError(notice, error.i18n ? error : problem('error.read'));
+    }
+  } finally {
+    if (seq === market.request) { market.loading = false; marketControls(); }
+  }
+}
+async function writeInstance(path, method, body, notice, done) {
+  if (!canManageStorage() || market.saving || market.loading) return;
+  const seq = ++market.request, epoch = app.authEpoch, project = app.user?.project;
+  market.saving = true;
+  marketControls();
+  marketError(notice, null);
+  try {
+    const result = await api(path, body, {method});
+    if (!marketActive(seq, epoch, project)) return;
+    if (!result || typeof result.id !== 'string' || !storageID.test(result.id) ||
+        (method !== 'DELETE' && mismatchProject(project, result.project))) throw problem('error.invalidAnswer');
+    market.saving = false;
+    if (market.quick) {
+      await loadMarket(true, result.id);
+    } else {
+      clearInstanceDialog();
+      await loadMarket();
+    }
+    if (epoch === app.authEpoch && project === app.user?.project && !isProjectBlocked()) toast(t(done, {id: result.id}));
+  } catch (error) {
+    if (marketActive(seq, epoch, project)) marketError(notice, error);
+  } finally {
+    if (seq === market.request) { market.saving = false; marketControls(); }
+  }
+}
+function newStorageInstance() {
+  if (!canManageStorage() || market.saving) return;
+  if (app.view !== 'storage') changeView('storage');
+  if (market.loaded && !market.loading) {
+    const current = market.plugins.find(p => activePlugin(p) && p.driver === market.driver);
+    if (!current) showPlugin(market.plugins.find(activePlugin)?.driver);
+    $('market-body').querySelector('input[name=name]')?.focus();
+  } else market.focusForm = true;
+}
+function showPlugin(driver = '') {
+  if (market.saving || market.loading) return;
+  market.driver = driver;
+  renderMarket();
+  $('market-scroll').scrollTop = 0;
+}
+function pluginCard(plugin) {
+  const count = pluginProfiles(plugin).length, available = activePlugin(plugin);
+  const card = el('article', available ? 'plugin-card' : 'plugin-card preview');
+  card.dataset.driver = plugin.driver;
+  const head = el('header', 'market-head'), mark = el('span', 'plugin-mark');
+  mark.append(icon('plugin-' + plugin.driver));
+  head.append(mark, el('h2', '', plugin.display_name));
+  if (plugin.featured || !available) head.append(el('span', 'market-tag', t(available ? 'market.featured' : 'market.soon')));
+  const foot = el('footer', 'market-head');
+  const button = storageButton(!available ? 'market.soon' : count || !canManageStorage() ? 'market.manage' : 'market.configure',
+    () => showPlugin(plugin.driver), 'button' + (available && !count && canManageStorage() ? ' primary' : ''));
+  button.disabled = !available;
+  foot.append(el('span', 'quiet', t(available ? 'market.instances' : 'market.preview', {n: count})), button);
+  card.append(head, el('p', '', t('market.summary.' + plugin.driver)), foot);
+  return card;
+}
+function renderMarket() {
+  const body = $('market-body'), root = el('fieldset', 'storage-group market-controls');
+  clearCredentials(body);
+  const current = market.plugins.find(p => activePlugin(p) && p.driver === market.driver);
+  market.driver = current?.driver || '';
+  syncRoute();
+  text('market-project', app.user?.project || app.data?.project || '');
+  text('market-kek', t(market.managed ? 'market.available' : 'market.unavailable'));
+  text('market-count', t('market.instances', {n: market.profiles.length}));
+  const bar = el('div', 'market-head market-bar');
+  if (current) {
+    bar.append(storageButton('market.back', () => showPlugin(), 'text-button'),
+      pluginPills(current.driver, p => showPlugin(p.driver)));
+    root.append(bar, instanceList(current));
+    if (canManageStorage()) root.append(instanceForm(current));
+  } else {
+    const pills = el('div', 'market-pills');
+    for (const [id, label] of [['all', t('market.all', {n: market.plugins.length})], ['configured', t('storage.configured')], ['soon', t('market.soon')]]) {
+      const button = marketButton(label, () => { market.filter = id; renderMarket(); }, 'market-pill');
+      button.dataset.filter = id;
+      button.setAttribute('aria-pressed', String(market.filter === id));
+      pills.append(button);
+    }
+    bar.append(pills, el('span', market.managed ? 'market-tag' : 'quiet', t(market.managed ? 'market.available' : 'market.noKey')));
+    const grid = el('div', 'plugin-grid');
+    const plugins = market.plugins.filter(p => market.filter === 'all' ||
+      (market.filter === 'configured' ? pluginProfiles(p).length : !activePlugin(p)));
+    for (const plugin of plugins) grid.append(pluginCard(plugin));
+    root.append(bar, grid);
+    if (!plugins.length) root.append(el('p', 'quiet storage-empty', t('market.none')));
+  }
+  const advanced = el('details', 'market-advanced');
+  advanced.append(el('summary', '', t('market.advanced')), el('p', 'help', t('storage.metadata')),
+    storageButton('storage.manage', openStorage));
+  root.append(advanced);
+  body.replaceChildren(root);
+  marketControls();
+}
+function instanceList(plugin) {
+  const profiles = pluginProfiles(plugin);
+  const root = el('section', 'instance-list'), head = el('div', 'market-head');
+  head.append(el('h2', '', t('market.list', {plugin: plugin.display_name})),
+    el('span', 'quiet', t('market.instances', {n: profiles.length})));
+  root.append(head);
+  if (!profiles.length) root.append(el('p', 'quiet storage-empty', t('market.empty')));
+  for (const profile of profiles) {
+    const line = el('article', 'instance-row'), info = el('div', 'instance-info'), actions = el('div', 'market-actions');
+    const config = profile[plugin.driver] || {};
+    const summary = plugin.config_fields.filter(f => config[f.key] !== undefined).map(f =>
+      t('market.property', {key: t('storage.field.' + f.key), value: typeof config[f.key] === 'boolean' ?
+        t(config[f.key] ? 'market.yes' : 'market.no') : config[f.key]}));
+    const name = el('div', 'market-actions');
+    name.append(el('strong', '', profile.name));
+    if (profile.id !== profile.name) name.append(el('span', 'mono quiet', profile.id));
+    name.append(el('code', '', '/data/' + profile.id));
+    info.append(name, el('p', 'quiet', joined(' / ', summary)));
+    const managed = profile.credential_mode === 'managed';
+    actions.append(el('span', 'market-tag', managed ? t('market.key', {key: profile.kek_id}) : t('market.local')),
+      el('span', 'market-tag', t(storageLocked(profile) ? 'storage.readOnly' : 'storage.readWrite')));
+    const notice = marketNotice();
+    if (canManageStorage()) {
+      if (managed) {
+        const rotate = storageButton('market.rotate', () => openRotation(plugin, profile));
+        rotate.disabled = !market.managed;
+        actions.append(rotate);
+      }
+      actions.append(storageButton('storage.delete', () => {
+        const previous = [...actions.children];
+        const confirm = storageButton('storage.confirm', () => writeInstance('/api/storage-profiles/' + encodeURIComponent(profile.id),
+          'DELETE', undefined, notice, 'market.deleted'), 'button primary');
+        actions.replaceChildren(el('span', '', t('storage.confirmText', {id: profile.id})),
+          storageButton('common.cancel', () => { actions.replaceChildren(...previous); marketError(notice, null); }), confirm);
+        confirm.focus();
+      }, 'text-button'));
+    }
+    line.append(info, actions);
+    root.append(line, notice);
+  }
+  return root;
+}
+
+function schemaFields(parent, schema, {secret = false, refs, refDriver, rotation = false} = {}) {
+  const controls = {};
+  for (const field of schema) {
+    const {key, input_kind: kind} = field;
+    const label = t('storage.field.' + key);
+    const input = storageField(parent, key, label, {required: rotation || field.required,
+      checked: kind === 'boolean' ? false : undefined, multiline: kind === 'textarea' && !refs,
+      choices: refs ? [['', t('storage.chooseRef')], ...storageOptions(refs)] : undefined});
+    if (refs) input.dataset.refDriver = refDriver;
+    if (secret && !refs) {
+      input.dataset.credential = key;
+      input.autocomplete = 'new-password';
+      if (kind !== 'textarea') input.type = 'password';
+      attr(input, 'placeholder', t('market.enter', {label}));
+    } else if (!refs && kind !== 'boolean') {
+      if (kind === 'url') input.type = 'url';
+      if (key === 'strict_host_key_checking') { input.value = 'yes'; input.readOnly = true; }
+      if (field.placeholder) attr(input, 'placeholder', t('market.example', {example: field.placeholder}));
+    }
+    controls[key] = input;
+  }
+  return controls;
+}
+function fieldValues(fields) {
+  const result = {};
+  for (const [key, input] of Object.entries(fields)) {
+    if (input.required && !input.value.trim()) throw problem('storage.invalidFields');
+    if (input.type === 'checkbox') result[key] = input.checked;
+    else if (input.value) result[key] = input.type === 'number' ? Number(input.value) : input.value;
+  }
+  return result;
+}
+function validateInstance(config, values, driver) {
+  if (Boolean(values.access_key) !== Boolean(values.secret_key)) throw problem('storage.keyPair');
+  if (config.endpoint) {
+    const invalid = problem('storage.invalidEndpoint');
+    if (!/^https?:\/\/[^\s/?#@\\]+\/?$/i.test(config.endpoint)) throw invalid;
+    try { if (new URL(config.endpoint).port === '0') throw invalid; } catch { throw invalid; }
+  }
+  if (driver === 'sshfs') {
+    if (config.port != null && (!Number.isInteger(config.port) || config.port < 1 || config.port > 65535)) throw problem('storage.invalidPort');
+    const pin = config.host_key_fingerprint;
+    if (Boolean(values.known_hosts) === Boolean(pin) ||
+        (pin && !/^SHA256:[A-Za-z0-9+/]{43}$/.test(pin) && !/^[a-fA-F0-9]{64}$/.test(pin.replaceAll(':', '')))) throw problem('market.verify');
+  }
+}
+function instanceForm(plugin, rotation = null) {
+  const form = el('form', 'instance-form'), group = el('fieldset', 'storage-group market-controls');
+  form.noValidate = true;
+  form.autocomplete = 'off';
+  const notice = marketNotice();
+  const {driver, display_name: display, secret_fields: schema} = plugin;
+  let name, id, configInputs, readOnly, reuse, managed;
+  let credentials = {};
+  if (rotation) {
+    group.append(el('p', 'help', t('market.replace', {id: rotation.secret_id})));
+    const fields = el('div', 'storage-grid');
+    const keys = schema.filter(f => rotation.field_keys.includes(f.key));
+    credentials = schemaFields(fields, keys, {secret: true, rotation: true});
+    group.append(fields);
+  } else {
+    group.append(el('h2', '', t('market.new', {plugin: display})));
+    const grid = el('div', 'storage-grid');
+    name = storageField(grid, 'name', t('create.name'), {required: true});
+    id = storageField(grid, 'id', t('storage.id'));
+    attr(name, 'placeholder', t('market.example', {example: 'my-' + driver}));
+    attr(id, 'placeholder', t('market.auto'));
+    group.append(grid, el('p', 'help', t('storage.idHelp')));
+    const config = el('div', 'storage-grid');
+    configInputs = schemaFields(config, plugin.config_fields);
+    readOnly = storageField(config, 'read_only', t('market.readOnly'), {checked: true});
+    group.append(config);
+    const modes = el('div', 'market-actions mode-choice');
+    const choice = (mode, key, checked) => {
+      const label = el('label', 'check'), radio = el('input');
+      Object.assign(radio, {type: 'radio', name: 'credential_mode', value: mode, checked});
+      label.append(radio, el('span', '', t(key)));
+      modes.append(label);
+      return radio;
+    };
+    managed = choice('managed', 'market.managed', market.managed);
+    managed.disabled = !market.managed;
+    const local = choice('node_local', 'market.node', !market.managed);
+    const panel = el('div');
+    const chooseMode = () => {
+      clearCredentials(panel);
+      panel.replaceChildren();
+      reuse = null;
+      const fields = el('div', 'storage-grid');
+      const useKey = managed.checked && market.managed;
+      if (useKey) {
+        panel.append(el('p', 'help', t('market.writeOnly')));
+        const shared = market.secrets.filter(s => s.credential_mode === 'managed' && s.driver === driver);
+        if (shared.length) {
+          reuse = storageField(panel, 'secret_id', t('market.source'), {required: true,
+            choices: [['', t('market.fresh')], ...storageOptions(shared)]});
+        }
+        const changeSource = () => {
+          clearCredentials(fields);
+          fields.replaceChildren();
+          credentials = reuse?.value ? {} : schemaFields(fields, schema, {secret: true});
+          if (reuse?.value) fields.append(el('p', 'help storage-span', t('market.sharing')));
+        };
+        reuse?.addEventListener('change', changeSource);
+        changeSource();
+      } else {
+        const refs = market.secrets.filter(s => s.credential_mode !== 'managed' && (!s.driver || s.driver === driver));
+        credentials = schemaFields(fields, schema, {refs, refDriver: driver, secret: true});
+        panel.append(el('p', 'help', t('storage.metadata')), storageButton('market.refs', openStorage, 'text-button'));
+      }
+      panel.append(fields);
+      if (schema.some(f => f.key === 'access_key')) panel.append(el('p', 'help', t('storage.keyPair')));
+      if (driver === 'sshfs') panel.append(el('p', 'help', t('market.verify')));
+    };
+    managed.addEventListener('change', chooseMode);
+    local.addEventListener('change', chooseMode);
+    group.append(modes);
+    if (!market.managed) group.append(el('p', 'help', t('market.noKey')));
+    group.append(panel);
+    chooseMode();
+  }
+  const foot = el('footer', 'dialog-foot');
+  const submit = el('button', 'button primary', t(rotation ? 'market.rotate' : 'market.save'));
+  submit.type = 'submit';
+  foot.append(submit);
+  group.append(notice, foot);
+  form.append(group);
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    try {
+      const values = fieldValues(credentials);
+      if (rotation) return writeInstance('/api/storage-secrets/' + encodeURIComponent(rotation.secret_id),
+        'PUT', {credentials: values}, notice, 'market.rotated');
+      if (!storageID.test(name.value) || id.value && !storageID.test(id.value)) throw problem('storage.idHelp');
+      const config = fieldValues(configInputs);
+      const body = {driver, name: name.value, read_only: readOnly.checked, config};
+      if (id.value) body.id = id.value;
+      if (managed.checked && market.managed) {
+        if (reuse?.value) {
+          const shared = market.secrets.find(s => s.id === reuse.value && s.driver === driver && s.credential_mode === 'managed');
+          if (!shared) throw problem('storage.invalidFields');
+          body.secret_id = shared.id;
+          for (const key of shared.field_keys) values[key] = true;
+        } else body.credentials = values;
+      } else body.secret_refs = values;
+      validateInstance(config, values, driver);
+      return writeInstance('/api/storage-profiles', 'POST', body, notice, 'market.saved');
+    } catch (error) {
+      marketError(notice, error);
+    } finally {
+      for (const input of Object.values(credentials)) if (input.dataset.credential) input.value = '';
+    }
+  });
+  return form;
+}
+function renderQuick(plugin) {
+  const root = $('instance-body');
+  clearCredentials(root);
+  root.replaceChildren(pluginPills(plugin.driver, renderQuick), instanceForm(plugin));
+  $('instance-dialog').scrollTop = 0;
+}
+function openQuick() {
+  if (!canManageStorage() || !$('create-dialog').open || market.saving) return;
+  market.quick = true;
+  text('instance-heading', t('market.quick'));
+  $('instance-dialog').showModal();
+  return loadMarket(true);
+}
+function openRotation(plugin, profile) {
+  if (!canManageStorage() || !market.managed || typeof profile.secret_id !== 'string' ||
+      !storageID.test(profile.secret_id) || !Array.isArray(profile.field_keys) || !profile.field_keys.length) return;
+  text('instance-heading', t('market.rotateFor', {name: profile.name}));
+  $('instance-body').replaceChildren(instanceForm(plugin, profile));
+  $('instance-dialog').showModal();
+}
+function dismissInstance() {
+  if (market.saving) return;
+  if (market.quick && market.loading) {
+    market.request++;
+    market.controller?.abort();
+    market.loading = false;
+  }
+  clearInstanceDialog();
+  marketControls();
+}
+$('instance-close').addEventListener('click', dismissInstance);
+$('instance-dialog').addEventListener('cancel', event => { event.preventDefault(); dismissInstance(); });
+$('market-refresh').addEventListener('click', () => loadMarket());
+$('market-create').addEventListener('click', () => openCreate());
+$('mount-manage').addEventListener('click', openQuick);
+
 const storageDrivers = {
   layerfs: ['store_name', 'store_dsn_secret_ref', 'branch', 'endpoint', 'bucket', 'access_key_secret_ref', 'secret_key_secret_ref'],
   juicefs: ['volume_name', 'meta_url_secret_ref', 'storage_type', 'bucket', 'endpoint', 'access_key_secret_ref', 'secret_key_secret_ref'],
@@ -1799,7 +2261,7 @@ const storageRequired = {
 };
 const storageID = /^[a-z][a-z0-9-]{0,62}$/;
 const mountTarget = /^\/data\/[a-z][a-z0-9-]{0,62}$/;
-const storageState = {request: 0, saving: false, profiles: [], secrets: [], opener: null, writeControls: false, paused: null};
+const storageState = {request: 0, saving: false, changed: false, profileChanged: false, profiles: [], secrets: [], opener: null, writeControls: false, paused: null};
 const mountRows = [];
 
 function isHostStorage(profile) {
@@ -1813,24 +2275,25 @@ function storageLocked(profile) {
   return profile.read_only !== false || isHostStorage(profile);
 }
 function storageButton(key, action, style = 'button') {
-  const button = el('button', style, t(key));
-  button.type = 'button';
-  button.addEventListener('click', action);
-  return button;
+  return marketButton(t(key), action, style);
+}
+function fillChoices(control, choices) {
+  control.replaceChildren();
+  for (const [value, title] of choices) {
+    const option = el('option', '', title);
+    option.value = value;
+    control.append(option);
+  }
+  control.value = choices[0]?.[0] || '';
 }
 function storageField(parent, name, label, options = {}) {
   const {choices, checked, required = false} = options;
   const wrapper = el('label', checked === undefined ? 'storage-field' : 'check');
-  const control = el(choices ? 'select' : 'input');
+  const control = el(choices ? 'select' : options.multiline ? 'textarea' : 'input');
   control.name = name;
   control.required = required;
   if (choices) {
-    for (const [value, title] of choices) {
-      const option = el('option', '', title);
-      option.value = value;
-      control.append(option);
-    }
-    control.value = choices[0]?.[0] || '';
+    fillChoices(control, choices);
   } else if (checked !== undefined) {
     control.type = 'checkbox';
     control.checked = checked;
@@ -1851,7 +2314,7 @@ function storageOptions(rows) {
 function storageConfigFields(parent, driver) {
   parent.replaceChildren();
   const fields = {};
-  const refs = [['', t('storage.chooseRef')], ...storageOptions(storageState.secrets)];
+  const refs = [['', t('storage.chooseRef')], ...storageOptions(storageState.secrets.filter(s => !s.driver || s.driver === driver))];
   for (const name of storageDrivers[driver]) {
     if (['known_hosts_secret_ref', 'host_key_fingerprint'].includes(name)) continue;
     fields[name] = storageField(parent, name, t('storage.field.' + name), {
@@ -1920,12 +2383,14 @@ function clearStorage() {
   storageState.profiles = [];
   storageState.secrets = [];
   storageState.saving = false;
+  storageState.changed = storageState.profileChanged = false;
   $('storage-close').disabled = false;
   $('storage-body').replaceChildren();
   text('storage-project', '');
   storageError(null);
 }
 function resetStorage() {
+  resetMarket();
   if ($('storage-dialog').open) $('storage-dialog').close();
   clearStorage();
   clearMountRows();
@@ -1976,7 +2441,7 @@ async function loadStorage(id = '') {
     if (!Array.isArray(profiles) || !Array.isArray(secrets)) throw problem('error.invalidAnswer');
     validate([...profiles, ...secrets]);
     storageState.profiles = profiles;
-    storageState.secrets = secrets;
+    storageState.secrets = secrets.filter(s => s.credential_mode !== 'managed');
     if (app.data) app.data.storage = profiles;
     syncMountOptions();
     storageDirectory();
@@ -2005,6 +2470,8 @@ async function saveStorage(path, body, form) {
     await api(path, body, body === undefined ? {method: 'DELETE'} : {});
     if (seq !== storageState.request) return;
     storageState.saving = false;
+    storageState.changed = true;
+    if (path !== '/api/storage-secrets') storageState.profileChanged = true;
     $('storage-close').disabled = false;
     void refresh();
     await loadStorage();
@@ -2121,17 +2588,68 @@ function storageDetails(profile) {
   storageState.writeControls = Boolean(profile.driver && canManageStorage());
 }
 
+const pluginNames = {layerfs: 'LayerFS', nervafs: 'NervaFS', juicefs: 'JuiceFS', ossfs: 'OSSFS', sshfs: 'SSHFS'};
+function selectedManaged() {
+  return mountRows.some(row => app.data?.storage?.some(p => p.id === row.profile.value && p.credential_mode === 'managed'));
+}
+function invalidMountTier() { return $('security-tier').value === 's0' && selectedManaged(); }
+function updateMountSummary() {
+  text('mount-count', t('market.selected', {n: mountRows.length}));
+  $('mount-tier').hidden = !mountRows.length;
+  $('mount-trust').hidden = !selectedManaged();
+  $('mount-trust').className = invalidMountTier() ? 'field-error' : 'help';
+  text('mount-trust', t(invalidMountTier() ? 'error.code.managed_storage_requires_trusted_node' : 'market.trust'));
+  $('create-submit').disabled = app.createSubmitting || !canSubmitCreate();
+}
+$('security-tier').addEventListener('change', updateMountSummary);
+
+function pickMount(profile) {
+  if (!mountRows.some(row => row.picked && row.profile.value === profile.id)) {
+    const row = addMountRow(profile);
+    row.readOnly.checked = storageLocked(profile);
+  }
+  renderPicker();
+}
+function renderPicker() {
+  const picker = $('mount-picker');
+  picker.replaceChildren();
+  for (const profile of app.data?.storage || []) {
+    const row = mountRows.find(r => r.picked && r.profile.value === profile.id);
+    const item = el('div', 'mount-option');
+    const label = el('label', 'check'), check = el('input');
+    Object.assign(check, {type: 'checkbox', value: profile.id, checked: !!row});
+    const title = el('span', 'mount-title');
+    title.append(el('strong', '', pluginNames[profile.driver] || storageKind(profile)),
+      el('span', '', profile.name || profile.id));
+    if (profile.name !== profile.id) title.append(el('span', 'quiet mono', profile.id));
+    label.append(check, title);
+    check.addEventListener('change', () => {
+      if (check.checked) pickMount(profile);
+      else { mountRows.splice(mountRows.indexOf(row), 1); renderPicker(); }
+      picker.querySelector('input[value="' + profile.id + '"]')?.focus();
+    });
+    item.append(label);
+    if (row) item.append(row.root);
+    else item.append(el('span', 'quiet', t(storageLocked(profile) ? 'storage.readOnly' : 'storage.readWrite')));
+    picker.append(item);
+  }
+  updateMountSummary();
+}
+
 function clearMountRows() {
+  $('mount-picker').replaceChildren();
+  $('security-tier').value = 's1';
   mountRows.length = 0;
   $('create-mounts').replaceChildren();
 }
 function syncMountOptions() {
   const profiles = app.data?.storage || [];
-  $('mount-manage').disabled = !app.connected || !canWrite();
-  $('mount-add').disabled = $('mount-manage').disabled || !profiles.length;
+  $('mount-manage').disabled = !canManageStorage();
+  $('mount-add').disabled = !app.connected || !canWrite() || !profiles.length;
   text('mount-help', t(profiles.length ? 'storage.mountHelp' : 'storage.emptyProfiles'));
   for (const row of mountRows) {
     const selected = row.profile.value;
+    if (row.picked) { row.sync(); continue; }
     row.profile.replaceChildren();
     for (const [id, label] of storageOptions(profiles)) {
       const option = el('option', '', label);
@@ -2141,12 +2659,13 @@ function syncMountOptions() {
     row.profile.value = profiles.some(p => p.id === selected) ? selected : '';
     row.sync();
   }
+  renderPicker();
 }
-function addMountRow() {
+function addMountRow(picked) {
   const profiles = app.data?.storage || [];
   if (!profiles.length) return;
-  const root = el('div', 'storage-grid mount-row');
-  const profile = storageField(root, 'profile_id', t('storage.profile'), {required: true, choices: storageOptions(profiles)});
+  const root = el('div', picked ? 'mount-options' : 'storage-grid mount-row');
+  const profile = picked ? {value: picked.id} : storageField(root, 'profile_id', t('storage.profile'), {required: true, choices: storageOptions(profiles)});
   const target = storageField(root, 'target', t('storage.target'), {required: true});
   const readOnly = storageField(root, 'read_only', t('storage.readOnly'), {checked: true});
   const required = storageField(root, 'required', t('storage.mustMount'), {checked: true});
@@ -2160,41 +2679,65 @@ function addMountRow() {
     required.disabled = isHostStorage(selected);
     if (required.disabled) required.checked = true;
   };
-  const row = {profile, target, readOnly, required, sync};
+  const row = {profile, target, readOnly, required, sync, root, picked: !!picked};
   mountRows.push(row);
-  profile.addEventListener('change', sync);
   sync();
+  if (picked) {
+    attr(target, 'aria-label', t('storage.target'));
+    return row;
+  }
+  profile.addEventListener('change', () => { sync(); updateMountSummary(); });
   root.append(storageButton('storage.remove', () => {
     mountRows.splice(mountRows.indexOf(row), 1);
     root.remove();
+    updateMountSummary();
   }, 'text-button'));
   $('create-mounts').append(root);
+  updateMountSummary();
 }
 function readMountRows() {
+  if (invalidMountTier()) throw problem('error.code.managed_storage_requires_trusted_node');
   const targets = new Set();
   return mountRows.map(row => {
     const profile = app.data?.storage?.find(p => p.id === row.profile.value);
     const target = row.target.value;
     if (!profile || !storageID.test(profile.id) || !mountTarget.test(target) || targets.has(target)) throw problem('error.code.invalid_mount');
     targets.add(target);
-    return {profile_id: profile.id, target, read_only: storageLocked(profile) || row.readOnly.checked,
+    const identity = row.picked ? {dataset: profile.id, ...(profile.driver ? {driver: profile.driver} : {})} : {profile_id: profile.id};
+    return {...identity, target, read_only: storageLocked(profile) || row.readOnly.checked,
       required: isHostStorage(profile) || row.required.checked};
   });
 }
-$('storage-open').addEventListener('click', openStorage);
-$('mount-manage').addEventListener('click', openStorage);
 $('storage-close').addEventListener('click', () => $('storage-dialog').close());
 $('storage-dialog').addEventListener('cancel', event => { if (storageState.saving) event.preventDefault(); });
 $('storage-dialog').addEventListener('close', () => {
   if ($('storage-dialog').open) return;
   const opener = storageState.opener;
+  if (market.loaded && storageState.changed) {
+    // Registering a reference must not discard an in-progress instance draft.
+    if (!storageState.profileChanged) {
+      market.secrets = [...market.secrets.filter(s => s.credential_mode === 'managed'), ...storageState.secrets];
+      for (const select of document.querySelectorAll('select[data-ref-driver]')) {
+        const selected = select.value;
+        const refs = storageState.secrets.filter(s => !s.driver || s.driver === select.dataset.refDriver);
+        fillChoices(select, [['', t('storage.chooseRef')], ...storageOptions(refs)]);
+        if (refs.some(s => s.id === selected)) select.value = selected;
+      }
+    } else if (market.quick) void loadMarket(true);
+    else if (app.view === 'storage') void loadMarket();
+  }
   clearStorage();
   if (document.activeElement === document.body || opener?.node.closest?.('dialog[open]')) work.giveBack(opener);
 });
-$('mount-add').addEventListener('click', addMountRow);
+$('mount-add').addEventListener('click', () => addMountRow());
 
 function openCreate(nodeID) {
-  if (!canWrite() || !app.connected || !app.data?.nodes.some(usableNode)) return;
+  if (!canWrite() || !app.connected || !app.data) return;
+  const ready = app.data.nodes.some(usableNode);
+  if (!ready && app.view !== 'storage') return;
+  $('mount-no-node').hidden = ready;
+  $('vm-node').hidden = $('vm-node').disabled = !ready;
+  $('create-sizing-help').hidden = !ready;
   clearMountRows();
   syncMountOptions();
   loadExits();
@@ -2467,12 +3010,17 @@ async function lifecycle(sandbox, action) {
   finally { app.busy.delete(sandbox.id); renderSandboxes(); renderDetail(); }
 }
 function changeView(view) {
-  if (!['sandboxes', 'nodes', 'operations', 'members'].includes(view)) return;
+  if (!['sandboxes', 'nodes', 'operations', 'storage', 'members'].includes(view)) return;
   if (view === 'members' && !supportsWorkspaces()) view = 'sandboxes';
   const previousView = app.view;
+  if (previousView === 'storage' && view !== 'storage') resetMarket();
+  if (previousView !== 'storage' && view === 'storage') {
+    // A quick-create dialog can load a catalog without rendering the page.
+    market.loaded = market.failed = false;
+  }
   if (previousView === 'members' && view !== 'members') clearLatestInvite();
   app.view = view;
-  const names = {sandboxes: t('nav.sandboxes'), nodes: t('nav.computers'), operations: t('nav.activity'), members: t('nav.team')};
+  const names = {sandboxes: t('nav.sandboxes'), nodes: t('nav.computers'), operations: t('nav.activity'), storage: t('market.title'), members: t('nav.team')};
   for (const name of Object.keys(names)) $('view-' + name).hidden = name !== view;
   document.querySelectorAll('button[data-view]').forEach(button => { const active = button.dataset.view === view; button.classList.toggle('active', active); if (active) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current'); });
   $('main-content').dataset.view = view; text('breadcrumb', names[view]);
@@ -3047,7 +3595,10 @@ async function checkMounts() {
   finally { const live = app.data?.sandboxes.find(box => box.id === sandbox.id); if (epoch === app.authEpoch && canAccess(live, 'use') && identity(live) === targetIdentity) app.mounts.set(sandbox.id, record); app.busy.delete(`mounts:${sandbox.id}`); if (app.selected === sandbox.id) renderDetail(); }
 }
 
-document.querySelectorAll('button[data-view]').forEach(button => button.addEventListener('click', () => changeView(button.dataset.view)));
+document.querySelectorAll('button[data-view]').forEach(button => button.addEventListener('click', () => {
+  if (button.dataset.view === 'storage' && app.view === 'storage' && market.loaded) showPlugin();
+  else changeView(button.dataset.view);
+}));
 document.querySelectorAll('[data-tab]').forEach(button => { button.addEventListener('click', () => changeTab(button.dataset.tab)); button.addEventListener('keydown', event => { const tabs = [...document.querySelectorAll('[data-tab]')]; const index = tabs.indexOf(button); let next; if (event.key === 'ArrowRight') next = (index + 1) % tabs.length; if (event.key === 'ArrowLeft') next = (index + tabs.length - 1) % tabs.length; if (event.key === 'Home') next = 0; if (event.key === 'End') next = tabs.length - 1; if (next !== undefined) { event.preventDefault(); changeTab(tabs[next].dataset.tab); tabs[next].focus(); } }); });
 $('sandbox-grouping').addEventListener('change', () => { app.grouping = $('sandbox-grouping').value; try { localStorage.setItem('hbx.grouping', app.grouping); } catch { /* The choice lasts for this page. */ } renderSandboxes(); });
 function clearFilters() { $('sandbox-search').value = ''; $('sandbox-status').value = 'all'; renderSandboxes(); $('sandbox-search').focus(); }
@@ -3139,7 +3690,7 @@ $('create-close').addEventListener('click', () => $('create-dialog').close()); $
 $('create-form').addEventListener('submit', async event => {
   event.preventDefault(); const button = $('create-submit'); if (button.disabled || !canSubmitCreate()) return; button.disabled = true; app.createSubmitting = true; $('create-close').disabled = true; $('create-cancel').disabled = true; text('create-submit', t('common.sending')); $('create-error').hidden = true;
   try { const name = $('vm-name').value.trim(); const nodeID = $('vm-node').value; const sizing = readSizing('create', creationSizing()); const egress = exitChoice();
-    const mounts = readMountRows();
+    const mounts = readMountRows(), tier = mounts.length ? $('security-tier').value : '';
     if (egress.mode === 'relay') {
       if (!sealedExit) {
         const epoch = exitLoad;
@@ -3153,7 +3704,7 @@ $('create-form').addEventListener('submit', async event => {
       $('exit-url').value = '';
       egress.profile_id = sealedExit;
     }
-    const fingerprint = JSON.stringify([name, nodeID, sizing, egress, mounts]); if (app.createFingerprint && app.createFingerprint !== fingerprint) app.createRequest = crypto.randomUUID(); app.createFingerprint = fingerprint; const operation = await api('/api/sandboxes', {name, node_id: nodeID, egress, ...sizing, ...(mounts.length ? {mounts} : {}), request_id: app.createRequest}); $('create-dialog').close(); $('vm-name').value = ''; changeView('sandboxes'); toast(t('toast.creating', {name})); await refresh(); if (operation.sandbox_id && app.data.sandboxes.some(s => s.id === operation.sandbox_id)) select(operation.sandbox_id); }
+    const fingerprint = JSON.stringify([name, nodeID, sizing, egress, mounts, tier]); if (app.createFingerprint && app.createFingerprint !== fingerprint) app.createRequest = crypto.randomUUID(); app.createFingerprint = fingerprint; const operation = await api('/api/sandboxes', {name, node_id: nodeID, egress, ...sizing, ...(mounts.length ? {mounts, security_tier: tier} : {}), request_id: app.createRequest}); $('create-dialog').close(); $('vm-name').value = ''; changeView('sandboxes'); toast(t('toast.creating', {name})); await refresh(); if (operation.sandbox_id && app.data.sandboxes.some(s => s.id === operation.sandbox_id)) select(operation.sandbox_id); }
   catch (error) { text('create-error', errorText(error)); $('create-error').hidden = false; }
   finally { app.createSubmitting = false; $('create-close').disabled = false; $('create-cancel').disabled = false; button.disabled = !canSubmitCreate(); text('create-submit', t('create.submit')); }
 });
@@ -3334,6 +3885,7 @@ function clearIdentityPendingSync() {
 }
 function beginWorkspaceTransition() {
   const token = ++app.workspaceTransitionSeq;
+  resetMarket();
   const interruptedMembers = membersState.loading;
   const interruptedInvites = invitesState.loading;
   app.workspaceTransitioning = true;

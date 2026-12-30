@@ -52,6 +52,13 @@ async function fixture(browser, {role = 'owner', width = 1440, height = 900, loc
     'GET /auth/config': () => [200, {mode: 'sso', login_url: '/auth/login', provider_name: 'GitHub'}],
     'GET /api/session': () => [200, {csrf: 'fixture-csrf', user: {subject: 'user-1', preferred_username: 'chenyu', role, project}, workspaces: [{project_id: project, slug: 'studio', name: 'Studio', personal: false, role}], can_create_team: true}],
     'GET /api/state': () => [200, world.state],
+    'GET /api/storage-plugins': () => [200, {managed_credentials_supported: true,
+      plugins: ['layerfs', 'nervafs', 'juicefs', 'ossfs', 'sshfs'].map(driver => ({
+        driver, display_name: driver, featured: driver === 'layerfs', instantiable: driver !== 'nervafs',
+        status: driver === 'nervafs' ? 'coming_soon' : 'available', config_fields: [], secret_fields: [],
+      }))}],
+    'GET /api/storage-profiles': () => [200, world.state.storage],
+    'GET /api/storage-secrets': () => [200, []],
     'GET /api/egress/nodes': () => [200, []],
     'GET /api/members': () => [200, members],
     'GET /api/workspaces/members': () => [200, {members}],
@@ -230,7 +237,7 @@ for (const [width, height] of [[360, 740], [768, 1024], [1280, 800], [1920, 1080
     for (const [locale, colorScheme] of [['zh-CN', 'light'], ['en-US', 'dark']]) {
       const {page, world} = last = Object.assign(await fixture(browser, {width, height, locale, colorScheme, touch})); await world.open(); const bad = [];
       const look = async where => { await settle(page); for (const problem of await page.evaluate(inspect, {touch})) bad.push(where + ': ' + problem); };
-      await look('list'); for (const view of ['nodes', 'operations', 'members', 'sandboxes']) { await page.locator('.rail [data-view="' + view + '"]').click(); await page.waitForTimeout(150); await look(view); if (view === 'nodes') { await page.locator('[data-computer="node-1"]').click(); await page.waitForTimeout(150); await look('computer'); await page.keyboard.press('Escape'); } }
+      await look('list'); for (const view of ['nodes', 'storage', 'operations', 'members', 'sandboxes']) { await page.locator('.rail [data-view="' + view + '"]').click(); await page.waitForTimeout(150); await look(view); if (view === 'nodes') { await page.locator('[data-computer="node-1"]').click(); await page.waitForTimeout(150); await look('computer'); await page.keyboard.press('Escape'); } }
       for (const id of ['create', 'limits']) { await page.locator('#' + id + '-open').click(); await page.waitForTimeout(150); await look(id); await page.keyboard.press('Escape'); }
       await page.locator('[data-open="sbx-run"]').click(); await page.waitForTimeout(150); await look('sandbox'); for (const tab of ['files', 'storage', 'operations']) { await page.locator('#tab-' + tab).click(); await page.waitForTimeout(150); await look('tab ' + tab); }
       await page.locator('#share-open').click(); await page.waitForTimeout(150); await look('share'); await page.keyboard.press('Escape');
