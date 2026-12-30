@@ -46,7 +46,7 @@ func autoJSON(args []string) bool {
 	case "snapshot":
 		return sub == "list" || sub == "get"
 	case "storage":
-		return sub == "list" || sub == "get" || sub == "delete"
+		return sub == "plugins" || sub == "catalog" || sub == "ls" || sub == "list" || sub == "get" || sub == "rm" || sub == "delete"
 	case "share", "remote":
 		return sub == "list"
 	case "node":
@@ -65,7 +65,7 @@ func takesCommandValue(name string, rest []string) bool {
 		return false
 	}
 	switch strings.TrimLeft(name, "-") {
-	case "h", "help", "all", "all-users", "allow-trusted-lab", "check", "destroy-workdisk", "dev", "dry-run",
+	case "offline", "read-only", "h", "help", "all", "all-users", "allow-trusted-lab", "check", "destroy-workdisk", "dev", "dry-run",
 		"managed", "allow-insecure-proxy-auth", "force", "foreground", "no-browser", "no-wait", "pty", "stdin", "token-stdin",
 		"refresh-host-key", "remove", "trusted-lab", "unlimited-vms", "writable", "write", "y", "yes":
 		return false
@@ -119,6 +119,12 @@ func (a *app) globals(args []string) ([]string, error) {
 				format = true
 			} else {
 				a.quiet = on
+			}
+		case (name == "--config" || name == "-config") && storageConfigOption(rest, args, i, v, inline):
+			rest = append(rest, arg)
+			if !inline {
+				i++
+				rest = append(rest, args[i])
 			}
 		case name == "--config" || name == "-config" || name == "-o" || name == "--output" && !controlOutput:
 			if !inline {

@@ -122,6 +122,9 @@ func (a *app) dispatch(ctx context.Context, args []string) error {
 	if a.implicitConfig && a.config == "" && args[0] == "mcp" {
 		return usageError("mcp requires an absolute user home directory or explicit --config")
 	}
+	if args[0] == "storage" {
+		return a.storage(ctx, args[1:])
+	}
 	finish := a.versionNotice(ctx, args[0])
 	defer finish()
 	switch args[0] {
@@ -172,7 +175,7 @@ func (a *app) dispatch(ctx context.Context, args []string) error {
 		return a.create(ctx, args[1:])
 	case "start", "stop", "force-stop", "delete", "resize":
 		return a.action(ctx, args[0], args[1:])
-	case "service", "link", "storage":
+	case "service", "link":
 		return a.resources(ctx, args[0], args[1:])
 	case "ssh", "ssh-config", "ssh-proxy":
 		return a.sshCommand(ctx, args[0], args[1:])
@@ -217,6 +220,7 @@ Developer / Sandbox
   snapshot create|list|get|delete              Manage workspace snapshots
   create [NAME] --egress creator|clash|relay|offline|host [--egress-node ID|auto] [--clash-file PATH] [--egress-profile ID]
                             [--node ID] [--runtime TYPE] [--env-id ID | --environment FILE] [--from-snapshot ID]
+                            [--mount ID[:/data/name][:ro|:rw][:optional]] [--security-tier TIER]
                             [--storage PROFILE[=MOUNT_NAME|/data/MOUNT_NAME]] [--cpu N] [--memory MIB] [--disk GIB] [--wait]
   start|stop|force-stop|delete NAME [--no-wait] [--ready-timeout 5m]
   create, start, stop and delete wait by default. Use --yes (-y) for scripted deletes.
@@ -239,6 +243,9 @@ Developer / Sandbox
   port-forward NAME [LOCAL:]REMOTE [...]         Forward guest loopback port(s) locally
   service add NAME SERVICE --port PORT | service list
   link create SOURCE TARGET SERVICE --port PORT | link list | link revoke ID
+  storage plugins [DRIVER] [--offline] | storage ls [--driver DRIVER] | storage get ID | storage rm ID [--yes]
+  storage create --from-json FILE|- | --driver DRIVER --name NAME --config KEY=VALUE --secret-file KEY=FILE
+  storage secret create|list|get|rotate | storage profile create|list|get|delete
   storage add|create --file PROFILE.json | storage list | storage get ID | storage delete ID
   usage | metering summary|ledger               Read resource usage
 

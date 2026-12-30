@@ -136,6 +136,15 @@ func (s *SSH) Call(ctx context.Context, request Request) (Reply, error) {
 	if request.Action == "list-ports" {
 		limit = maxListPortsReplyBytes
 	}
+	if request.Mount != nil && len(request.Mount.PluginSecrets) > 0 {
+		// On cancellation the SSH session can still be reading stdin. Close
+		// the pipe and join its writer before wiping the serialized request.
+		input, output := io.Pipe()
+		done := make(chan struct{})
+		go func() { defer close(done); defer output.Close(); _, _ = output.Write(raw) }()
+		defer func() { _ = input.Close(); <-done; clear(raw) }()
+		return s.invokeWithLimit(ctx, command, input, limit)
+	}
 	return s.invokeWithLimit(ctx, command, bytes.NewReader(raw), limit)
 }
 

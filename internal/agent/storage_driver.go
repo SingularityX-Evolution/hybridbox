@@ -2,9 +2,11 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/fuseplugin"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
@@ -48,7 +50,11 @@ func storageDrivers(c Config) StorageRegistry {
 		fuseDevice = "/dev/fuse"
 	}
 	r := StorageRegistry{legacyJuiceFS: archiveDriver{path: c.JuiceFSPath}}
-	for _, name := range []string{protocol.StorageDriverLayerFS, protocol.StorageDriverJuiceFS, protocol.StorageDriverSSHFS, protocol.StorageDriverOSSFS} {
+	for _, plugin := range protocol.StoragePlugins(false).Plugins {
+		if !plugin.Instantiable {
+			continue
+		}
+		name := plugin.Driver
 		d := &fuseStorageDriver{
 			name:   name,
 			binary: filepath.Join(dir, name),
@@ -84,6 +90,43 @@ func (d archiveDriver) EnsureReady(ctx context.Context, ep protocol.GuestEndpoin
 
 func storagePluginError(code, message string) error {
 	return &protocol.StorageDiagnostic{Code: code, Message: message}
+}
+
+// Fetch only for the guest mount call. Neither the command nor the saved
+// sandbox carries credential values. Never fall back to local files.
+func (a *agent) storageCredentials(ctx context.Context, b protocol.Sandbox, p protocol.StorageProfile) (map[string]map[string]string, error) {
+	denied := storagePluginError(protocol.StorageMountFailed, "managed storage credentials unavailable")
+	if a.control == nil || a.cfg.Client.KeyFile == "" || a.cfg.Limits == nil || b.NodeID != a.cfg.Client.NodeID || b.Project != a.cfg.Client.Project ||
+		b.Project != p.Project || b.AccessRevoked || (b.SecurityTier != "s1" && b.SecurityTier != "s2") || p.CredentialMode != protocol.StorageManaged ||
+		!slices.ContainsFunc(b.Mounts, func(m protocol.Mount) bool { return m.Dataset == p.ID }) {
+		return nil, denied
+	}
+	scope := protocol.StorageCredentialRequest{Project: b.Project, NodeID: b.NodeID, SandboxID: b.ID, Generation: b.Generation, ProfileID: p.ID, SecretID: p.SecretID}
+	var raw json.RawMessage
+	err := a.control.Do(ctx, "POST", a.leasePath("/v1/nodes/self/storage-credentials"), scope, &raw, "")
+	defer clear(raw)
+	if err != nil {
+		return nil, denied
+	}
+	return storageDocuments(p, raw)
+}
+
+func storageDocuments(p protocol.StorageProfile, raw []byte) (map[string]map[string]string, error) {
+	invalid := storagePluginError(protocol.StorageMountFailed, "invalid managed storage credentials")
+	var values map[string]string
+	if json.Unmarshal(raw, &values) != nil {
+		return nil, invalid
+	}
+	defer clear(values)
+	keys, err := protocol.CheckStorageCredentials(p.Driver, values)
+	if err != nil || p.StorageCredentialInfo == nil || !slices.Equal(keys, p.FieldKeys) {
+		return nil, invalid
+	}
+	docs := make(map[string]map[string]string, len(keys))
+	for _, key := range keys {
+		docs[protocol.ManagedStorageRef(p.SecretID, key)] = map[string]string{"VALUE": values[key]}
+	}
+	return docs, nil
 }
 
 type storageRequirement struct {

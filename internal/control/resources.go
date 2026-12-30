@@ -1,7 +1,10 @@
 package control
 
 import (
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
@@ -156,6 +159,43 @@ func (s *Server) links(w http.ResponseWriter, r *http.Request, a actor) error {
 	write(w, 201, v)
 	return nil
 }
+
+// IDs are global, names are project-local. Resolve a prior implicit ID
+// before allocating another, even if the original collision has gone away.
+func (s *Server) defaultStorageProfileID(a actor, name string) (string, error) {
+	profiles, err := list[protocol.StorageProfile](s.store.db, "storage")
+	if err != nil {
+		return "", databaseUnavailable()
+	}
+	var existing string
+	occupied := false
+	for _, p := range profiles {
+		if !s.inProject(a, p.Project) {
+			occupied = occupied || p.ID == name
+			continue
+		}
+		if p.ID == name {
+			return name, nil
+		}
+		if p.Name == name {
+			if existing != "" {
+				return "", fail(409, "immutable_profile", "multiple profiles have this name, specify a profile ID")
+			}
+			existing = p.ID
+		}
+	}
+	if existing != "" {
+		return existing, nil
+	}
+	if !occupied {
+		return name, nil
+	}
+	var suffix [6]byte
+	rand.Read(suffix[:])
+	// ValidID allows 63 ASCII characters including the dash and 12 hex digits.
+	return name[:min(len(name), 50)] + "-" + hex.EncodeToString(suffix[:]), nil
+}
+
 func (s *Server) storageProfiles(w http.ResponseWriter, r *http.Request, a actor) error {
 	if r.Method == "GET" {
 		v, e := list[protocol.StorageProfile](s.store.db, "storage")
@@ -171,14 +211,83 @@ func (s *Server) storageProfiles(w http.ResponseWriter, r *http.Request, a actor
 	if e := requireOwner(a); e != nil {
 		return e
 	}
-	var v protocol.StorageProfile
-	if e := read(r, &v); e != nil {
-		return e
+	var req struct {
+		protocol.StorageProfile
+		Config      map[string]json.RawMessage `json:"config"`
+		SecretRefs  map[string]string          `json:"secret_refs"`
+		Credentials json.RawMessage            `json:"credentials"`
 	}
-	if !protocol.ValidID(v.ID) || !protocol.ValidID(v.Name) || (v.Project != "" && v.Project != a.project) {
+	if err := read(r, &req); err != nil {
+		return err
+	}
+	defer clear(req.Credentials)
+	v := req.StorageProfile
+	if v.Driver == protocol.StorageDriverNervaFS {
+		return previewDriver()
+	}
+	if v.StorageCredentialInfo != nil {
+		return fail(400, "invalid_request", "credential metadata is read-only")
+	}
+	if !protocol.ValidID(v.Name) || (v.Project != "" && v.Project != a.project) {
+		return fail(400, "invalid_request", "valid storage IDs and secret reference required")
+	}
+	if v.ID == "" && v.Driver != "" {
+		id, err := s.defaultStorageProfileID(a, v.Name)
+		if err != nil {
+			return err
+		}
+		v.ID = id
+	}
+	if !protocol.ValidID(v.ID) {
 		return fail(400, "invalid_request", "valid storage IDs and secret reference required")
 	}
 	v.Project = a.project
+	var secret protocol.StorageSecret
+	var env storageEnvelope
+	if req.Credentials != nil || v.SecretID != "" || v.CredentialMode == protocol.StorageManaged {
+		if v.Driver == "" || (v.CredentialMode != "" && v.CredentialMode != protocol.StorageManaged) ||
+			req.SecretRefs != nil || len(v.SecretRefs()) != 0 || (req.Credentials != nil && v.SecretID != "") {
+			return invalidCredentials()
+		}
+		if req.Credentials != nil {
+			secret = protocol.StorageSecret{ID: protocol.NewID("credential"), Name: v.Name, Project: v.Project, Driver: v.Driver}
+			var err error
+			env, err = s.sealStorageSecret(&secret, req.Credentials, true)
+			if err != nil {
+				return err
+			}
+		} else {
+			if !protocol.ValidID(v.SecretID) {
+				return invalidCredentials()
+			}
+			var err error
+			secret, err = get[protocol.StorageSecret](s.store.db, "storage-secret", v.SecretID)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return databaseUnavailable()
+			}
+			if err != nil || secret.ID != v.SecretID || secret.Project != a.project || secret.Driver != v.Driver || secret.StorageCredentialInfo == nil || secret.CredentialMode != protocol.StorageManaged {
+				return fail(400, "invalid_secret_ref", "storage secret reference is unavailable")
+			}
+			if s.storageKEK() == nil {
+				return noStorageKEK()
+			}
+		}
+		v.SecretID, v.CredentialMode, v.StorageCredentialInfo = secret.ID, protocol.StorageManaged, secret.StorageCredentialInfo
+		req.SecretRefs = map[string]string{}
+		for _, key := range secret.FieldKeys {
+			req.SecretRefs[key] = protocol.ManagedStorageRef(secret.ID, key)
+		}
+	} else {
+		if v.CredentialMode != "" && v.CredentialMode != protocol.StorageNodeLocal {
+			return invalidCredentials()
+		}
+		v.CredentialMode = ""
+	}
+	if req.Config != nil || req.SecretRefs != nil {
+		if err := v.ConfigureStorage(req.Config, req.SecretRefs); err != nil {
+			return fail(400, "invalid_storage_profile", err.Error())
+		}
+	}
 	if e := storage.ValidateProfile(v); e != nil {
 		return fail(400, "invalid_request", e.Error())
 	}
@@ -205,8 +314,10 @@ func (s *Server) storageProfiles(w http.ResponseWriter, r *http.Request, a actor
 			return fail(400, "invalid_request", "legacy metadata URL user information is not accepted by this API")
 		}
 	}
-	if e := s.validateStorageSecretRefs(v, a); e != nil {
-		return e
+	if v.CredentialMode != protocol.StorageManaged {
+		if e := s.validateStorageSecretRefs(v, a); e != nil {
+			return e
+		}
 	}
 	if lookup == nil {
 		if reflect.DeepEqual(old, v) {
@@ -216,6 +327,11 @@ func (s *Server) storageProfiles(w http.ResponseWriter, r *http.Request, a actor
 		return fail(409, "immutable_profile", "create a new profile ID to change storage configuration")
 	}
 	err := s.tx(func(tx *storeTx) error {
+		if req.Credentials != nil {
+			if err := storeManagedSecret(tx, secret, env); err != nil {
+				return err
+			}
+		}
 		if e := put(tx, "storage", v.ID, v); e != nil {
 			return e
 		}
@@ -224,7 +340,7 @@ func (s *Server) storageProfiles(w http.ResponseWriter, r *http.Request, a actor
 	if err != nil {
 		return err
 	}
-	write(w, 201, v)
+	write(w, 201, publicStorageProfile(v))
 	return nil
 }
 func (s *Server) connection(w http.ResponseWriter, r *http.Request, a actor) error {

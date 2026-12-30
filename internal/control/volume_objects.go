@@ -200,6 +200,9 @@ func (s *Server) volumeObject(w http.ResponseWriter, r *http.Request, a actor, i
 
 // Keep the ordinary JSON request limit even on neighboring volume routes.
 func requestBodyLimit(r *http.Request) int64 {
+	if strings.HasPrefix(r.URL.Path, "/v1/storage-") || r.URL.Path == "/v1/nodes/self/storage-credentials" {
+		return protocol.MaxStorageRequest
+	}
 	const prefix = "/v1/nodes/self/volumes/"
 	if r.Method == "PUT" && r.URL.RawPath == "" && strings.HasPrefix(r.URL.Path, prefix) {
 		id, key, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, prefix), "/objects/")

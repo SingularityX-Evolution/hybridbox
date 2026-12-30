@@ -21,6 +21,8 @@ type Caller interface {
 
 type Manager struct {
 	SecretDir string
+	// ManagedCredentials returns one ephemeral VALUE document per guest slot.
+	ManagedCredentials func(context.Context, protocol.Sandbox, protocol.StorageProfile) (map[string]map[string]string, error)
 	// Unavailable holds preflight and installation failures by mount target.
 	Unavailable map[string]error
 	// PrepareNetwork returns mappings from administrator-approved endpoint
@@ -113,6 +115,13 @@ func (m Manager) LoadPluginSecret(ref string) (map[string]string, error) {
 	return secret, nil
 }
 
+// Strict Protocol v1 helpers only need the resolved slots, never the
+// control plane's credential binding. Keep the host profile intact.
+func guestProfile(p protocol.StorageProfile) *protocol.StorageProfile {
+	p.StorageCredentialInfo, p.CredentialMode, p.SecretID = nil, "", ""
+	return &p
+}
+
 // MountAll reports every mount. Its error is non-nil if any required dataset is
 // unavailable. Optional failures remain visible and are never counted as ready.
 func (m Manager) MountAll(ctx context.Context, caller Caller, sb protocol.Sandbox, profiles []protocol.StorageProfile) ([]MountResult, error) {
@@ -136,17 +145,27 @@ func (m Manager) MountAll(ctx context.Context, caller Caller, sb protocol.Sandbo
 		}
 		if err == nil && p.Driver != "" {
 			secrets := map[string]map[string]string{}
-			for _, ref := range p.SecretRefs() {
-				secrets[ref], err = m.LoadPluginSecret(ref)
-				if err != nil {
-					break
+			if p.CredentialMode == protocol.StorageManaged {
+				if m.ManagedCredentials == nil {
+					err = errors.New("managed storage unavailable")
+				} else {
+					secrets, err = m.ManagedCredentials(ctx, sb, p)
+					if err == nil && len(secrets) != len(p.SecretRefs()) {
+						err = errors.New("incomplete managed storage credentials")
+					}
+				}
+			} else {
+				for _, ref := range p.SecretRefs() {
+					secrets[ref], err = m.LoadPluginSecret(ref)
+					if err != nil {
+						break
+					}
 				}
 			}
 			if err == nil {
 				effective := mount
 				effective.ReadOnly = effective.ReadOnly || p.ReadOnly
-				profile := p
-				request := guest.MountRequest{ID: p.ID, Target: mount.Target, ReadOnly: effective.ReadOnly, Profile: &profile, PluginSecrets: secrets}
+				request := guest.MountRequest{ID: p.ID, Target: mount.Target, ReadOnly: effective.ReadOnly, Profile: guestProfile(p), PluginSecrets: secrets}
 				if m.PrepareNetwork != nil {
 					request.Network, err = m.PrepareNetwork(ctx, sb, p)
 					if err != nil {
@@ -242,7 +261,7 @@ func (m Manager) HealthProfiles(ctx context.Context, caller Caller, sb protocol.
 		request := guest.MountRequest{ID: mount.Dataset, Target: mount.Target, ReadOnly: mount.ReadOnly || p.ReadOnly}
 		err := m.Unavailable[mount.Target]
 		if p.Driver != "" {
-			request.Profile = &p
+			request.Profile = guestProfile(p)
 			if err == nil && m.PrepareNetwork != nil {
 				request.Network, err = m.PrepareNetwork(ctx, sb, p)
 				if err != nil {
@@ -287,9 +306,8 @@ func (m Manager) UnmountProfiles(ctx context.Context, caller Caller, sb protocol
 	for _, mount := range mounts {
 		var err error
 		if p := byID[mount.Dataset]; p.Driver != "" {
-			profile := p
 			var reply guest.Reply
-			reply, err = caller.Call(ctx, guest.Request{Action: "unmount", Mount: &guest.MountRequest{ID: mount.Dataset, Target: mount.Target, ReadOnly: mount.ReadOnly || p.ReadOnly, Profile: &profile}})
+			reply, err = caller.Call(ctx, guest.Request{Action: "unmount", Mount: &guest.MountRequest{ID: mount.Dataset, Target: mount.Target, ReadOnly: mount.ReadOnly || p.ReadOnly, Profile: guestProfile(p)}})
 			if err == nil && reply.Error != "" {
 				err = errors.New("guest unmount failed")
 			}

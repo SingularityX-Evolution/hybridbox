@@ -49,6 +49,11 @@ func (s *Server) visibleNodes(a actor, objects []storedObject) ([]protocol.Node,
 // Project a copy so even historical URL fields cannot disclose credentials
 // or mutate a profile still needed by a node command.
 func publicStorageProfile(p protocol.StorageProfile) protocol.StorageProfile {
+	// Keep the metadata-only legacy catalog wire shape unchanged.
+	if p.Driver != "" && p.CredentialMode == "" {
+		p.CredentialMode = protocol.StorageNodeLocal
+	}
+
 	clean := func(raw string) string {
 		u, err := url.Parse(raw)
 		if err != nil || u.Opaque != "" || u.Scheme == "" {

@@ -74,6 +74,7 @@ func ServeHelper(ctx context.Context, in io.Reader, out io.Writer) error {
 
 func ServeVersionedHelper(ctx context.Context, in io.Reader, out io.Writer, version string) error {
 	raw, err := io.ReadAll(io.LimitReader(in, (8<<20)+1))
+	defer clear(raw)
 	if err != nil || len(raw) > 8<<20 {
 		return errors.New("helper request too large or unreadable")
 	}

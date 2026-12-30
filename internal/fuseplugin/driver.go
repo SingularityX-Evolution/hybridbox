@@ -73,21 +73,18 @@ func secretValue(secrets map[string]map[string]string, ref string) (string, erro
 	return value, nil
 }
 
-func writeSecret(dir, name, value string) (string, error) {
+func writeSecret(dir, name, value string) (*os.File, error) {
 	path := filepath.Join(dir, name)
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
-		return "", errors.New("cannot stage storage credential")
+		return nil, errors.New("cannot stage storage credential")
 	}
-	_, writeErr := io.WriteString(f, value)
-	closeErr := f.Close()
-	if writeErr != nil || closeErr != nil {
-		return "", errors.New("cannot stage storage credential")
+	if _, err := io.WriteString(f, value); err != nil || f.Chmod(0600) != nil {
+		_ = f.Truncate(0)
+		_ = f.Close()
+		return nil, errors.New("cannot stage storage credential")
 	}
-	if err := os.Chmod(path, 0600); err != nil {
-		return "", errors.New("cannot protect storage credential")
-	}
-	return path, nil
+	return f, nil
 }
 
 func (d *Driver) prepareTarget(target string) (string, error) {
@@ -185,17 +182,29 @@ func (d *Driver) Mount(ctx context.Context, p protocol.StorageProfile, mount pro
 		return errors.New("storage credential directory unavailable")
 	}
 
+	// Only the guest stages Protocol v1 files, under its private /run tree.
+	// Keep the original descriptors so a rename cannot redirect cleanup.
+	var files []*os.File
+	defer func() {
+		for _, f := range files {
+			truncateErr := f.Truncate(0)
+			if err := f.Close(); err != nil || truncateErr != nil {
+				retErr = errors.Join(retErr, ErrCredentialCleanup)
+			}
+		}
+	}()
 	args := []string{"mount"}
 	stage := func(ref, name, flag string) error {
 		value, err := secretValue(secrets, ref)
 		if err != nil {
 			return err
 		}
-		path, err := writeSecret(dir, name, value)
+		f, err := writeSecret(dir, name, value)
 		if err != nil {
 			return err
 		}
-		args = append(args, flag, path)
+		files = append(files, f)
+		args = append(args, flag, f.Name())
 		return nil
 	}
 	switch d.Name {

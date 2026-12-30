@@ -19,12 +19,8 @@ import (
 const maxStoragePluginBinary = fuseplugin.MaxBinarySize
 
 func ValidStoragePluginDriver(driver string) bool {
-	switch driver {
-	case protocol.StorageDriverLayerFS, protocol.StorageDriverJuiceFS, protocol.StorageDriverSSHFS, protocol.StorageDriverOSSFS:
-		return true
-	default:
-		return false
-	}
+	p, ok := protocol.LookupStoragePlugin(driver)
+	return ok && p.Instantiable
 }
 
 func StoragePluginPath(driver string) string {
