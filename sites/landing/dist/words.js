@@ -31,7 +31,7 @@ export const zh = {
   netRuler: '兼容版心跳演示：以三分之一的真实速度播放', net200: '200 毫秒：应收到心跳', net650: '650 毫秒：授权作废', net1000: '1,000 毫秒内：全部关闭',
 
   snapH: '在 Linux 与 Mac 节点间无缝迁移工作区', snapP: '快照是 <code>/workspace</code> 全部文件的加密副本，可在池内另一架构节点的新沙箱中直接恢复。<a href="https://hybridbox.singularity-x.ai/zh/docs/guides/storage/">查看快照文档</a>',
-  snapMoreInfo: '快照不包含系统注入的运行时密钥（<code>/run/sbx-secrets</code>）或外部挂载（<code>/data</code>），也不包含系统改动、内存和运行中的程序；你主动保存在 <code>/workspace</code> 中的文件会随工作区一并加密备份。快照存放在本地目录或兼容 S3 的存储里。',
+  snapMoreInfo: '快照不包含系统注入的运行时密钥（<code>/run/sbx-secrets</code>）或外部挂载（<code>/data</code>），也不包含系统改动、内存和运行中的程序；你主动保存在 <code>/workspace</code> 中的文件会随工作区一并加密备份。快照存放在本地目录或兼容 S3 的存储里。如需复用外部数据，创建沙箱时可选择已在存储插件市场配置的 FUSE 实例。',
   snapA: 'Linux 节点，amd64', snapB: 'Mac 节点，arm64', snapB0: '做一份快照', snapR0: '存储还是空的。',
 
   poolH: '提前预热纯净空机，用后即毁', poolP: '节点可提前启动几台零租户、断网状态的纯净虚拟机待命。每台只分配给一个沙箱，随沙箱一起销毁、绝不复用。默认关闭。', poolBlanks: '预热空机', poolYours: '你的沙箱', poolClaim: '创建沙箱', poolR0: '四台预热空机已待命。',

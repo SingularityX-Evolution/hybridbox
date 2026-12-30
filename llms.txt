@@ -10,7 +10,9 @@
 - [Creator-side egress](https://hybridbox.singularity-x.ai/en/docs/security/creator-egress/)
 - [Threat model](https://hybridbox.singularity-x.ai/en/docs/security/threat-model/)
 
-[v0.3.5 (2026-12-30)](https://github.com/SingularityX-Evolution/hybridbox/blob/main/CHANGELOG.md) fixes creator egress startup. The agent validates the Unix listener before SSH reverse forwarding and tracks each outbound stream until it closes. Unexpected accept failures log creator_forward_failed without connection details.
+[v0.3.6 (2026-12-30)](https://github.com/SingularityX-Evolution/hybridbox/blob/main/CHANGELOG.md) adds a FUSE storage plugin marketplace. Use hbx storage plugins to inspect the catalog, create multiple instances with KEK-managed credentials or node-local references, and bind them with repeated --mount options.
+
+v0.3.5 fixes creator egress startup. The agent validates the Unix listener before SSH reverse forwarding and tracks each outbound stream until it closes. Unexpected accept failures log creator_forward_failed without connection details.
 
 Since v0.3.4, healthy WebSocket sessions stay open beyond the 30-second HTTP deadline and an unexpected mihomo exit still blocks egress. Since v0.3.3, agents recover from stalled HTTP/2 connections and configured Linux Firecracker nodes support BDS disks via hbx volume ls and hbx create --volume VOLUME_ID --egress offline. Use hbx storage for FUSE profiles, hbx ssh for sandbox access and hbx mcp init to configure an MCP client. See the [CLI guide](https://hybridbox.singularity-x.ai/en/docs/guides/cli/).
 

@@ -7,6 +7,8 @@ This page is the authoritative list of what Hybridbox does today and what is pla
 
 ## Shipped
 
+`v0.3.6` (2026-12-30) adds a FUSE storage plugin marketplace. Use `hbx storage plugins` to inspect the catalog, create multiple instances with KEK-managed credentials or node-local references, and bind them with repeated `--mount` options.
+
 `v0.3.5` (2026-12-30) fixes creator egress startup. Before starting SSH reverse forwarding, `hbx agent` checks that the original Unix listener is open and its socket is private. The agent tracks each admitted stream until it closes. Unexpected accept errors log `creator_forward_failed` with only the sandbox ID and stage.
 
 | Capability | Since | Source | How to verify |
@@ -44,6 +46,7 @@ This page is the authoritative list of what Hybridbox does today and what is pla
 | Long-lived creator sessions | `v0.3.4` | `internal/control/supervisor.go` | Check that a [healthy session](/en/docs/security/creator-egress/) keeps the same epoch beyond 30 seconds |
 | Managed Clash shutdown | `v0.3.4` | `internal/egress/clash/subscription.go` | Compare parent cancellation and unexpected proxy exit in `subscription_test.go` |
 | Creator egress listener validation and per-stream drain tracking | `v0.3.5` | `internal/agent/egress.go`, `internal/egress/tunnel.go` | See `TestCreatorListenerReadiness` and `TestCreatorStreamAdmission` |
+| FUSE storage plugin marketplace, KEK-managed credentials and multiple mounts with `hbx create` | `v0.3.6` | `internal/protocol/storage_catalog.go`, `cmd/hbx/storage.go` | [Storage guide](/en/docs/guides/storage/) |
 
 ## Roadmap
 

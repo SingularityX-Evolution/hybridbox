@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-30
+
+- Open **Storage Plugins** in the console to browse five FUSE plugins, configure multiple instances per driver and select several mounts when creating a sandbox. Four drivers are available. NervaFS is a preview.
+- Project owners can create, share and rotate write-only credentials protected by a key encryption key (KEK). Node-local references remain supported. Only a trusted, assigned node can fetch managed credentials over mTLS for a bound mount. S0 sandboxes cannot use managed credentials.
+- Agents can inspect schemas with `hbx storage plugins --json`, pipe an instance specification to `hbx storage create --from-json -` and repeat `--mount` in `hbx create`. Keep credential values out of command arguments.
+
 ## [0.3.5] - 2026-12-30
 
 - Before starting SSH reverse forwarding for creator egress, `hbx agent` calls `PrepareCreator` synchronously on the original `*net.UnixListener`. This fixes a startup failure caused by wrapping the listener before validation.

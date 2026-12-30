@@ -60,6 +60,7 @@ Hybridbox 是 GitHub 上独立的 MIT 开源项目，不是任何内部或私有
 | `v0.3.3` | 2026-12-30 | 已配置 BDS 的 Linux Firecracker 节点可通过 `hbx create --volume` 挂接远程卷，创建者出网支持 WebSocket 会话，节点代理可在 HTTP/2 连接卡住后恢复 |
 | `v0.3.4` | 2026-12-30 | 创建者 WebSocket 会话不再每 30 秒被中断。控制面在写入端退出或服务关闭时清理会话。托管 Clash 可区分正常停机与 `mihomo` 意外退出。 |
 | `v0.3.5` | 2026-12-30 | 节点代理在建立 SSH 反向转发前校验创建者出网套接字，排空连接时逐条跟踪出站流，并对接入失败日志脱敏。 |
+| `v0.3.6` | 2026-12-30 | FUSE 存储插件市场、KEK 凭据托管与 `hbx create` 多实例挂载 |
 
 发行说明见 [CHANGELOG.md](https://github.com/SingularityX-Evolution/hybridbox/blob/main/CHANGELOG.md) 与 [GitHub Releases](https://github.com/SingularityX-Evolution/hybridbox/releases)。
 

@@ -7,6 +7,8 @@ description: Hybridbox 每项能力的已上线或路线图状态、首次出现
 
 ## 已上线
 
+`v0.3.6`（2026-12-30）新增 FUSE 存储插件市场。使用 `hbx storage plugins` 查看目录，为同一插件创建多个实例，选择 KEK 托管凭据或节点本地引用，再重复使用 `--mount` 挂载。
+
 `v0.3.5`（2026-12-30）修复了创建者出网启动失败的问题。建立 SSH 反向转发前，`hbx agent` 会确认原始 Unix 监听器仍处于打开状态，且套接字仅限当前用户访问。节点代理逐条跟踪已接入的出站流，直至连接关闭。接入意外失败时，`creator_forward_failed` 日志只记录沙箱 ID 和失败阶段。
 
 | 能力 | 起始版本 | 源码 | 验证方法 |
@@ -44,6 +46,7 @@ description: Hybridbox 每项能力的已上线或路线图状态、首次出现
 | 创建者长连接 | `v0.3.4` | `internal/control/supervisor.go` | 确认[健康会话](/zh/docs/security/creator-egress/)超过 30 秒后仍保持原租约纪元 |
 | 托管 Clash 停机处理 | `v0.3.4` | `internal/egress/clash/subscription.go` | 对照 `subscription_test.go` 中父进程取消与代理意外退出的测试 |
 | 创建者出网监听器校验与出站连接计数 | `v0.3.5` | `internal/agent/egress.go`、`internal/egress/tunnel.go` | 参见 `TestCreatorListenerReadiness` 和 `TestCreatorStreamAdmission` |
+| FUSE 存储插件市场、KEK 凭据托管与 `hbx create` 多实例挂载 | `v0.3.6` | `internal/protocol/storage_catalog.go`, `cmd/hbx/storage.go` | [存储指南](/zh/docs/guides/storage/) |
 
 ## 路线图
 
