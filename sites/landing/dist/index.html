@@ -209,7 +209,7 @@ $ hbx delete research --wait</span></code></pre>
     <h2 id="snapshots-h" data-t="snapH">Move your workspace across Linux and Mac</h2>
     <div>
       <p data-t="snapP">A snapshot is an encrypted copy of all files in <code>/workspace</code>. Restore it in a new sandbox on another architecture across the pool. <a href="https://hybridbox.singularity-x.ai/en/docs/guides/storage/">Snapshots in the docs</a></p>
-      <details class="info"><summary data-t="more">More</summary><p data-t="snapMoreInfo">Snapshots exclude injected runtime secrets (<code>/run/sbx-secrets</code>) and external mounts (<code>/data</code>), plus system changes, memory and running programs. Sensitive files you save inside <code>/workspace</code> are encrypted and included. The store is a folder or S3-compatible storage.</p></details>
+      <details class="info"><summary data-t="more">More</summary><p data-t="snapMoreInfo">Snapshots exclude injected runtime secrets (<code>/run/sbx-secrets</code>) and external mounts (<code>/data</code>), plus system changes, memory and running programs. Sensitive files you save inside <code>/workspace</code> are encrypted and included. The store is a folder or S3-compatible storage. To reuse external data, select FUSE instances from Storage Plugins when creating a sandbox.</p></details>
     </div>
   </div>
   <figure class="picture wide" id="snapshots-picture">

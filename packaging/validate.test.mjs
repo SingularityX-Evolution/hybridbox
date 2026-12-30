@@ -15,7 +15,7 @@ import {
 import { VERSION as SITE_VERSION } from '../sites/landing/scripts/site-config.mjs';
 
 test('checked-in manifests match the docs and landing page version', () => {
-  assert.equal(SITE_VERSION, '0.3.5');
+  assert.equal(SITE_VERSION, '0.3.6');
   const result = validatePackaging();
   assert.deepEqual(result.failures, []);
   assert.equal(result.version, SITE_VERSION);

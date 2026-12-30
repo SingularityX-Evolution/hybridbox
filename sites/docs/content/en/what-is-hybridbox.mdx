@@ -60,6 +60,7 @@ See [Core concepts](/en/docs/concepts/) for the objects and their lifecycles, an
 | `v0.3.3` | 2026-12-30 | Remote BDS disks with `hbx create --volume` on configured Linux Firecracker nodes, WebSocket sessions for creator egress and agent recovery from stalled HTTP/2 connections |
 | `v0.3.4` | 2026-12-30 | Healthy creator WebSocket sessions survive the 30-second HTTP deadline. Control drains sessions on writer retirement or shutdown. Managed Clash distinguishes a normal shutdown from an unexpected `mihomo` exit. |
 | `v0.3.5` | 2026-12-30 | The agent validates the creator egress socket before SSH reverse forwarding, tracks each outbound stream during drain and redacts accept errors. |
+| `v0.3.6` | 2026-12-30 | FUSE storage plugin marketplace, KEK-managed credentials and multiple mounts with `hbx create` |
 
 Release notes are in [CHANGELOG.md](https://github.com/SingularityX-Evolution/hybridbox/blob/main/CHANGELOG.md) and on [GitHub Releases](https://github.com/SingularityX-Evolution/hybridbox/releases).
 
