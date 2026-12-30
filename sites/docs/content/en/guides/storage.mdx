@@ -34,6 +34,18 @@ hbx create dev-box-2 --egress offline --node NODE --runtime mac-vz --environment
 
 Use a storage profile to mount data from an existing file system under `/data`. The profile describes how to connect. Each sandbox chooses its own mount target. Files in these mounts stay outside workspace snapshots.
 
+### Create instances in Storage Plugins
+
+Open **Storage Plugins** in the left rail or search for it in the command palette. The marketplace shows five plugins. The four drivers in the table below are available, with branch storage recommended. NervaFS is a coming-soon preview and cannot be configured or mounted. **Configured** counts only the current workspace. Choose one plugin and create separate instances for different branches, buckets or directories.
+
+A project owner supplies a name, an optional ID and the connection settings. Start names and IDs with a lowercase letter and use up to 63 lowercase letters, digits and hyphens. When omitting the ID, use the actual ID returned by the server. A read-only policy applies to every mount of that instance.
+
+### Choose credentials
+
+- **KEK Managed** is the default when `GET /v1/storage-plugins` reports `managed_credentials_supported=true`. Submit public `config` and write-only `credentials` together in one `POST /v1/storage-profiles`. A key encryption key (KEK) protects each data key. Responses expose only metadata and field names. Without an active KEK, choose node-local credentials. Managed writes fail with `kek_not_configured`.
+- Create managed credentials separately with `POST /v1/storage-secrets` or reuse a `secret_id` from the same project and driver. **Rotate credentials** sends only a `credentials` object with the original set of fields to `PUT /v1/storage-secrets/{id}`. Every instance sharing that secret uses the replacement on its next mount. Storage writes accept up to 64 KiB of JSON per request.
+- Use S1 or S2 on project-controlled computers. On every request over mTLS, the control plane checks the node identity, project, active lease, active startup operation or running state, and mounted profile. S0 and untrusted nodes cannot receive managed credentials. An ordinary VM host administrator can read runtime memory. Use only hosts you trust.
+
 ### Prepare the node
 
 Ask the node administrator to stage a verified executable named after the driver in the directory selected by `--storage-plugin-dir`. Use a Linux ELF64 adapter for the guest architecture (amd64 or arm64) implementing Hybridbox FUSE Adapter Protocol v1. A renamed upstream client cannot handle this contract. The node does not download adapters on demand. Check the guest helper, systemd, FUSE device and permissions, then test mount, access and unmount on disposable data.
@@ -50,24 +62,24 @@ Mounts start before the workload proxy. For offline sandboxes, approve each remo
 
 ### Register references and create a profile
 
-In **Data sources**, a project owner selects **Register reference**. A SecretRef points to an ID in the active project. The control plane stores only `id`, `name` and `project`. For example, register `reports-id` and `reports-key` for object storage. Never paste a password, private key or connection string into the console or a profile.
+Choose **Advanced: Node-local SecretRef** (`node_local`). Open **View or register node-local references** and select **Register reference**. For example, register `reports-id` and `reports-key` for object storage. The control plane stores only reference metadata. For API creation, use `secret_refs` to map credential fields to registered IDs. Keep secret values out of these fields and public settings.
 
 Separately, the administrator provisions `<reference>.json` on each eligible node in its private `--secrets` directory. Use a JSON object with a single nonempty string field named `VALUE`. Restrict the directory to mode 0700 and files to 0600 or stricter. Registration alone cannot supply these files.
 
-Choose **Create profile**, set an ID and name, and select one driver. The profile and each reference must belong to the same project.
+Select references in the same project. The table lists node-local driver fields. For flat configuration, remove the `_secret_ref` suffix to obtain the credential key.
 
 | Driver | Required fields | Options and checks |
 | --- | --- | --- |
 | `layerfs` | `store_name`, `store_dsn_secret_ref` | Branch, endpoint, bucket and paired access and secret key references |
 | `juicefs` | `volume_name`, `meta_url_secret_ref` | Storage type, endpoint, bucket and paired key references |
-| `sshfs` | Host, user, remote path, private key reference and exactly one known hosts reference or host key fingerprint | Port 22 by default, range 1–65535. Verify the host key independently. `StrictHostKeyChecking=yes` is mandatory. |
+| `sshfs` | Host, user, remote path, private key reference and exactly one known hosts reference or host key fingerprint | Port 22 by default, range 1-65535. Verify the host key independently. `StrictHostKeyChecking=yes` is mandatory. |
 | `ossfs` | Endpoint, bucket, `access_key_id_secret_ref`, `secret_access_key_secret_ref` | Region, relative prefix and path-style addressing |
 
 Use HTTP(S) origins without credentials, paths, queries or fragments. Profiles are immutable. Use a new ID for changes. The console shows legacy and host-readonly profiles for inspection only.
 
 ### Choose mount targets
 
-In **Create sandbox**, select **Add mount**, choose a profile and keep the default `/data/<profile-id>` or enter another unique target. Each target has one name under `/data`. Start with a lowercase letter and use up to 63 lowercase letters, digits and hyphens. A read-only profile always stays read-only. Clear **Required** to allow startup if this mount fails.
+In **Create sandbox**, select multiple instances across plugins. **New storage instance** keeps the draft and selects the saved instance automatically. For each mount, keep the default `/data/<profile-id>` or enter another unique target. Each target has one name under `/data`. Start with a lowercase letter and use up to 63 lowercase letters, digits and hyphens. A read-only profile always stays read-only. Clear **Required** to allow startup if this mount fails.
 
 For the CLI, save the following profile as `profile.json` after registering both references. Replace `NODE` and `ENV.json` with a prepared node and environment. The example mounts at `/data/input`.
 
@@ -93,7 +105,7 @@ hbx storage get reports
 hbx create data-box --node NODE --environment ENV.json --egress offline --storage reports=input --wait
 ```
 
-Repeat `--storage` to add more mounts. CLI mounts are required and default to read-only. Use `--writable` only when all selected profiles permit writes. The console lets you set access and readiness separately per mount.
+Repeat `--storage` to add more mounts. Legacy `--storage` mounts are required and default to read-only. Use `--mount` for per-instance choices in the [CLI guide](/en/docs/guides/cli/). Use `--writable` only when all selected profiles permit writes. The console lets you set access and readiness separately per mount.
 
 ### Check and retire a profile
 

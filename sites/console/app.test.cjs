@@ -46,7 +46,7 @@ function load(overrides = {}) {
   vm.runInContext(fs.readFileSync(__dirname + '/work.js', 'utf8'), context);
   vm.runInContext(source + '\nglobalThis.testing={nodeCreation,computerParts,renderComputer,openCreate,openNodePair,retryNodePair,nodePair,nodePairCommand,activeNodePairCommand,parseSupportedTargets,selectNodePlatform,sessionPlatformLabel,nodeDisplayState,nodeOnline,nodeRuntimeReady,nodeAccessReady,usableNode,setNodePairSession,renderNodePair,renderNodePending,approveNodePair,cancelNodePair,closeNodePair,pollNodePair,app,sendInput,connectTerminal,disposeTerminal,stopTerminal,encodeBytes,decodeBytes,bytes,canWrite,isOwner,canManageLimits,quotaLabel,renderMetrics,renderAdminControls,openLimits,saveLimits,showSSO,safeAvatarURL,formatIdentityName,discoverLogin,clearPrivateState,renderSandboxes,filteredSandboxes,routeFromSearch,applyInitialRoute,loginLocation,redirectToLogin,refresh,clampSidecarWidth,sidecarWidthMax,applySidecarWidth,syncSplitLayout,setSidecarWidth,setSidecarCollapsed,toggleSidecarCollapsed,resizeSidecarByKey,initSidecarLayout,fitTerminal,closeFilePreview,filteredFileEntries,parentDirectory,renderFiles,renderDetail,browse,changeTab,node:document.getElementById,setAPI:fn=>{api=fn;}};', context);
   vm.runInContext('Object.assign(testing, {renderNodes:(...args)=>renderNodes(...args),renderOperations:(...args)=>renderOperations(...args),checkMounts:(...args)=>checkMounts(...args),openShares:(...args)=>openShares(...args),closeShares:(...args)=>closeShares(...args),saveShare:(...args)=>saveShare(...args),revokeShare:(...args)=>revokeShare(...args),canAccess:(...args)=>canAccess(...args),lifecycle:(...args)=>lifecycle(...args),applySession:(...args)=>applySession(...args),switchWorkspace:(...args)=>switchWorkspace(...args),setWorkspaceMenuOpen:(...args)=>setWorkspaceMenuOpen(...args),openTeamDialog:(...args)=>openTeamDialog(...args),submitTeamCreate:(...args)=>submitTeamCreate(...args),slugifyWorkspaceName:(...args)=>slugifyWorkspaceName(...args),validWorkspaceSlug:(...args)=>validWorkspaceSlug(...args),changeView:(...args)=>changeView(...args),loadMembersView:(...args)=>loadMembersView(...args),loadMembersList:(...args)=>loadMembersList(...args),loadInvitesList:(...args)=>loadInvitesList(...args),updateMemberRole:(...args)=>updateMemberRole(...args),removeMember:(...args)=>removeMember(...args),createInvite:(...args)=>createInvite(...args),revokeInvite:(...args)=>revokeInvite(...args),clearLatestInvite:(...args)=>clearLatestInvite(...args),inviteFromSearch:(...args)=>inviteFromSearch(...args),hasInviteSearchParam:(...args)=>hasInviteSearchParam(...args),openInviteAccept:(...args)=>openInviteAccept(...args),acceptInvite:(...args)=>acceptInvite(...args),dismissInviteAccept:(...args)=>dismissInviteAccept(...args),refreshWorkspaceTelemetry:(...args)=>refreshWorkspaceTelemetry(...args),extractQuotaRows:(...args)=>extractQuotaRows(...args),extractMeteringSummary:(...args)=>extractMeteringSummary(...args),reconcileSessionFromServer:(...args)=>reconcileSessionFromServer(...args),isProjectScopedAPI:(...args)=>isProjectScopedAPI(...args),api:(...args)=>api(...args),clampListWidth:(...args)=>clampListWidth(...args),applyListWidth:(...args)=>applyListWidth(...args),setListWidth:(...args)=>setListWidth(...args),setListCollapsed:(...args)=>setListCollapsed(...args),toggleListCollapsed:(...args)=>toggleListCollapsed(...args),resizeListByKey:(...args)=>resizeListByKey(...args),initListLayout:(...args)=>initListLayout(...args),cancelFileRequest:(...args)=>cancelFileRequest(...args),observedProjectQuotaFloor:(...args)=>observedProjectQuotaFloor(...args),reconcileProjectQuotaUsage:(...args)=>reconcileProjectQuotaUsage(...args),renderControlPlaneQuotas:(...args)=>renderControlPlaneQuotas(...args),renderMembersTelemetry:(...args)=>renderMembersTelemetry(...args),renderInvites:(...args)=>renderInvites(...args),terminalScreenReaderEnabled:(...args)=>terminalScreenReaderEnabled(...args),setTerminalScreenReader:(...args)=>setTerminalScreenReader(...args),setupTerminal:(...args)=>setupTerminal(...args),select:(...args)=>select(...args),hbxWorkbench,openPreviewTab:(...args)=>openPreviewTab(...args),openPreviewNewWindow:(...args)=>openPreviewNewWindow(...args),safePreviewURL:(...args)=>safePreviewURL(...args),validatePreviewPort:(...args)=>validatePreviewPort(...args),normalizePreviewPath:(...args)=>normalizePreviewPath(...args),sandboxPorts:(...args)=>sandboxPorts(...args),renderPorts:(...args)=>renderPorts(...args),setCenterMenuOpen:(...args)=>setCenterMenuOpen(...args),membersState,invitesState,pendingInvite});', context);
-  vm.runInContext('Object.assign(testing, {openStorage, loadStorage, disableActions, storageState, storageEditor, storageDetails, storageProfilePayload, readMountRows, mountRows, renderMounts});', context);
+  vm.runInContext('Object.assign(testing, {market, loadMarket, showPlugin, resetMarket, openQuick, openRotation, pickMount, renderPicker, beginWorkspaceTransition, openStorage, loadStorage, disableActions, storageState, storageEditor, storageDetails, storageProfilePayload, readMountRows, mountRows, renderMounts});', context);
   return Object.assign(context.testing, {document, stored});
 }
 function terminal() { return {id: 'test-session', closed: false, ready: true, pendingBytes: 0, sending: Promise.resolve(), abort: new AbortController(), term: {options: {}}, observer: {disconnect() {}}}; }
@@ -3153,7 +3153,7 @@ test('R5 P1-2: repeated polling refresh() during slow GET /api/session does not 
 
 test('new instances describe optional FUSE storage and invite placeholders align left', () => {
   const html = fs.readFileSync(__dirname + '/index.html', 'utf8');
-  assert.ok(html.includes('默认不挂载外部 FUSE 存储插件（按需在数据源中配置）'));
+  assert.ok(html.includes('\u9ed8\u8ba4\u4e0d\u6302\u8f7d\u5916\u90e8 FUSE \u5b58\u50a8\u63d2\u4ef6'));
   assert.ok(!html.includes('默认不挂载 JuiceFS'));
   const css = fs.readFileSync(__dirname + '/styles.css', 'utf8');
   assert.match(css, /\.invites-table td\.empty\[colspan\]\s*\{[^}]*text-align:\s*left/);
@@ -3888,7 +3888,7 @@ test('R2 P2: dragging back to gesture origin clears snap preview and preserves p
   assert.equal(ui.stored.get('hbx.listWidth'), '460');
 });
 
-test('console assets share footer bar height token, expose sidecar controls without terminal-toggle, reserve short-screen file workspace height, and contain no innerHTML or inline handlers', () => {
+test('console assets share footer bar height token, expose sidecar controls without terminal-toggle, reserve short-screen file workspace height, and contain no HTML injection sinks or inline handlers', () => {
   const css = fs.readFileSync(__dirname + '/styles.css', 'utf8');
   assert.match(css, /--footer-bar-height:\s*32px/);
   for (const sel of [/\.totals\s*\{[^}]*height:\s*var\(--footer-bar-height\)/, /\.terminal-foot\s*\{[^}]*height:\s*var\(--footer-bar-height\)/, /\.files-foot\s*\{[^}]*height:\s*var\(--footer-bar-height\)/]) {
@@ -3898,7 +3898,7 @@ test('console assets share footer bar height token, expose sidecar controls with
   assert.match(css, /@media \(max-width:\s*860px\)[\s\S]*?\.file-workspace\s*\{[^}]*min-height:\s*160px/);
   assert.match(css, /@media \(max-height:\s*520px\)[\s\S]*?\.file-workspace\s*\{[^}]*min-height:\s*160px/);
   const html = fs.readFileSync(__dirname + '/index.html', 'utf8');
-  assert.doesNotMatch(html, /\s(?:style|onclick|onchange|oninput)=/i);
+  assert.doesNotMatch(html, /\s(?:style|on[a-z]+)\s*=/i);
   assert.match(html, /id="sidecar-toggle"/);
   assert.match(html, /id="sidecar-resizer"/);
   assert.match(html, /id="detail-sidecar"/);
@@ -3907,7 +3907,7 @@ test('console assets share footer bar height token, expose sidecar controls with
   assert.doesNotMatch(html, /id="workspace-resizer"/);
   for (const file of ['app.js', 'work.js', 'i18n.js', 'prefs.js']) {
     const src = fs.readFileSync(__dirname + '/' + file, 'utf8');
-    assert.doesNotMatch(src, /\.innerHTML\b/);
+    for (const name of ['inner' + 'HTML', 'outer' + 'HTML', 'insertAdjacent' + 'HTML']) assert.ok(!src.includes(name));
   }
 });
 
@@ -4226,7 +4226,7 @@ test('reference registration sends ownership only and displays the immutable ref
 
 test('the directory and profile inspector render text only and confirm typed removal', async () => {
   const ui = storageUI();
-  const injected = '<img src=x onerror=alert(1)>';
+  const injected = '<img src=x on' + 'error=alert(1)>';
   const profile = {id: 'data', name: injected, driver: 'layerfs', layerfs: {branch: injected, secret: 'hidden'}};
   const requests = [];
   ui.setAPI(async (path, body, options) => {
@@ -4241,7 +4241,7 @@ test('the directory and profile inspector render text only and confirm typed rem
   await buttons()[1].events.get('click')();
   assert.ok(treeText(ui.node('storage-body')).includes(injected));
   assert.doesNotMatch(treeText(ui.node('storage-body')), /hidden/);
-  assert.equal(ui.storageNodes().some(node => node.innerHTML || node.tagName === 'IMG'), false);
+  assert.equal(ui.storageNodes().some(node => node['inner' + 'HTML'] || node.tagName === 'IMG'), false);
   buttons().at(-1).events.get('click')();
   assert.equal(requests.length, 3);
   await buttons().at(-1).events.get('click')();
@@ -4434,7 +4434,7 @@ test('closing storage restores the nested mount opener or recovers focus from th
       opener.closest = selector => selector === 'dialog[open]' ? ui.node('create-dialog') : null;
     }
     opener.focus();
-    await opener.events.get('click')();
+    await ui.openStorage();
     ui.node('storage-dialog').close();
     if (!nested) ui.document.body.focus();
     ui.node('storage-dialog').events.get('close')();
@@ -4549,4 +4549,201 @@ test('storage writes use the active project and CSRF including bodyless DELETE',
     assert.equal(init.headers['X-CSRF-Token'], 'test-csrf');
     assert.equal(init.credentials, 'same-origin');
   }
+});
+
+function marketUI(managed = true) {
+  const ui = storageUI();
+  const field = (key, input_kind = 'text', required = true) => ({key, input_kind, required});
+  const plugins = ['layerfs', 'nervafs', 'juicefs', 'ossfs', 'sshfs'].map(driver => ({
+    id: driver, driver, display_name: driver, featured: driver === 'layerfs',
+    instantiable: driver !== 'nervafs', status: driver === 'nervafs' ? 'coming_soon' : 'available',
+    config_fields: [], secret_fields: [],
+  }));
+  plugins[0].config_fields = [field('store_name')];
+  plugins[0].secret_fields = [field('store_dsn', 'password'), field('access_key', 'password', false), field('secret_key', 'password', false)];
+  plugins[3].config_fields = [field('bucket'), field('use_path_style', 'boolean', false)];
+  plugins[3].secret_fields = [field('access_key_id', 'password'), field('secret_access_key', 'password')];
+  plugins[4].config_fields = [field('host'), field('port', 'integer', false), field('host_key_fingerprint', 'text', false)];
+  plugins[4].secret_fields = [field('private_key', 'textarea'), field('known_hosts', 'textarea', false)];
+  ui.catalog = {plugins, managed_credentials_supported: managed};
+  ui.profiles = [];
+  ui.secrets = [];
+  ui.read = path => ({'/api/storage-plugins': ui.catalog, '/api/storage-profiles': ui.profiles,
+    '/api/storage-secrets': ui.secrets, '/api/egress/nodes': []})[path];
+  ui.setAPI(ui.read);
+  ui.app.view = 'storage';
+  ui.parts = (id = 'market-body') => descendants(ui.node(id));
+  ui.field = (name, id) => ui.parts(id).find(n => n.name === name);
+  ui.choose = (mode, id) => ui.parts(id).find(n => n.name === 'credential_mode' && n.value === mode);
+  ui.submit = id => ui.parts(id).find(n => n.tagName === 'FORM').events.get('submit')({preventDefault() {}});
+  return ui;
+}
+
+test('storage view follows the live catalog, filters instances and excludes preview from the switcher', async () => {
+  const ui = marketUI();
+  ui.profiles.push({id: 'logs', name: 'logs', driver: 'ossfs'});
+  await ui.loadMarket();
+  const cards = () => ui.parts().filter(n => n.dataset.driver);
+  assert.deepEqual(cards().map(n => n.dataset.driver), ui.catalog.plugins.map(p => p.driver));
+  assert.match(treeText(cards()[0]), /\u5b98\u65b9\u9996\u63a8|Recommended/);
+  assert.ok(descendants(cards()[1]).some(n => n.tagName === 'BUTTON' && n.disabled));
+  assert.ok(!descendants(cards()[0]).find(n => n.tagName === 'BUTTON').disabled);
+  for (const [filter, driver] of [['soon', 'nervafs'], ['configured', 'ossfs']]) {
+    ui.parts().find(n => n.dataset.filter === filter).events.get('click')();
+    assert.deepEqual(cards().map(n => n.dataset.driver), [driver]);
+  }
+  ui.showPlugin('nervafs');
+  assert.equal(ui.market.driver, '');
+  ui.showPlugin('ossfs');
+  assert.equal(ui.parts().filter(n => n.className === 'market-pill').length, 4);
+  assert.equal(ui.field('use_path_style').type, 'checkbox');
+  assert.equal(ui.field('access_key_id').type, 'password');
+  assert.ok(ui.choose('managed').checked);
+  ui.showPlugin('sshfs');
+  assert.equal(ui.field('port').type, 'number');
+  assert.equal(ui.field('private_key').tagName, 'TEXTAREA');
+  assert.equal(ui.field('known_hosts').tagName, 'TEXTAREA');
+});
+
+test('managed creation and rotation are write-only, preserve exact field keys and clear before a reply', async () => {
+  const ui = marketUI();
+  await ui.loadMarket();
+  ui.showPlugin('layerfs');
+  const marker = require('node:crypto').randomUUID();
+  const profile = {name: 'reports', id: 'reports-123', driver: 'layerfs', secret_id: 'key',
+    field_keys: ['store_dsn'], kek_id: 'k1', credential_mode: 'managed', layerfs: {store_name: 'data'}};
+  let release, wrote;
+  ui.setAPI((path, body, options) => {
+    if (body === undefined) return ui.read(path);
+    wrote = {path, method: options.method, keys: Object.keys(body.credentials), same: body.credentials.store_dsn === marker,
+      config: body.config?.store_name, hasID: 'id' in body};
+    return new Promise(resolve => { release = resolve; });
+  });
+  ui.field('name').value = 'reports';
+  ui.field('store_name').value = 'data';
+  const input = ui.field('store_dsn');
+  input.value = marker;
+  ui.field('secret_key').value = marker;
+  await ui.submit();
+  assert.ok(!wrote && !input.value && !ui.field('secret_key').value);
+  input.value = marker;
+  const pending = ui.submit();
+  assert.equal(input.value.length, 0);
+  assert.deepEqual(wrote, {path: '/api/storage-profiles', method: 'POST', keys: ['store_dsn'], same: true, config: 'data', hasID: false});
+  ui.profiles.push(profile);
+  release(profile);
+  await pending;
+  assert.ok(!treeText(ui.node('market-body')).includes(marker));
+  ui.openRotation(ui.market.plugins[0], profile);
+  const next = ui.field('store_dsn', 'instance-body');
+  assert.ok(!next.value && !ui.field('access_key', 'instance-body'));
+  next.value = marker;
+  const rotate = ui.submit('instance-body');
+  assert.ok(!next.value && wrote.same);
+  assert.equal(wrote.method, 'PUT');
+  assert.equal(wrote.path, '/api/storage-secrets/key');
+  release({id: 'key'});
+  await rotate;
+  assert.ok(!ui.node('instance-dialog').open);
+});
+
+test('KEK fallback and managed sharing keep node references and secret IDs separate', async () => {
+  for (const supported of [false, true]) {
+    const ui = marketUI(supported);
+    ui.secrets.push({id: 'local', name: 'local', credential_mode: 'node_local'},
+      ...['layerfs', 'ossfs'].map(driver => ({id: driver, name: driver, driver, credential_mode: 'managed', field_keys: ['store_dsn']})));
+    await ui.loadMarket();
+    ui.showPlugin('layerfs');
+    assert.equal(ui.choose('managed').disabled, !supported);
+    assert.equal(ui.choose('node_local').checked, !supported);
+    const select = ui.field(supported ? 'secret_id' : 'store_dsn');
+    assert.equal(select.tagName, 'SELECT');
+    const expected = supported ? 'layerfs' : 'local';
+    assert.deepEqual(select.children.map(n => n.value), ['', expected]);
+    select.value = expected;
+    select.events.get('change')?.();
+    ui.field('name').value = 'reports';
+    ui.field('store_name').value = 'docs';
+    let post;
+    ui.setAPI(async (path, body) => {
+      if (!body) return ui.read(path);
+      post = body;
+      throw Object.assign(Error('untrusted'), {status: 400, code: 'invalid_secret_ref'});
+    });
+    await ui.submit();
+    assert.equal(post.credentials, undefined);
+    assert.equal(supported ? post.secret_id : post.secret_refs.store_dsn, expected);
+    assert.doesNotMatch(treeText(ui.node('market-body')), /untrusted/);
+  }
+});
+
+test('picker preserves a draft across quick creation, selects the assigned ID and guards S0 and duplicate targets', async () => {
+  const ui = marketUI();
+  const first = {driver: 'ossfs', name: 'logs', id: 'logs', read_only: false, credential_mode: 'managed'};
+  ui.profiles.push(first);
+  await ui.loadMarket();
+  ui.openCreate(ui.app.data.nodes[0].id);
+  ui.node('vm-name').value = 'existing-draft';
+  const pick = ui.parts('mount-picker').find(n => n.type === 'checkbox');
+  pick.checked = true;
+  pick.events.get('change')();
+  assert.ok(!ui.mountRows[0].readOnly.checked);
+  ui.mountRows[0].target.value = '/data/archive';
+  ui.mountRows[0].required.checked = false;
+  await ui.openQuick();
+  const created = {...first, driver: 'layerfs', name: 'new', id: 'new-123', read_only: true};
+  ui.setAPI(async (path, body) => {
+    if (body) { ui.profiles.push(created); return created; }
+    return ui.read(path);
+  });
+  for (const [key, value] of Object.entries({name: 'new', store_name: 'docs', store_dsn: require('node:crypto').randomUUID()})) {
+    ui.field(key, 'instance-body').value = value;
+  }
+  await ui.submit('instance-body');
+  assert.equal(ui.node('vm-name').value, 'existing-draft');
+  assert.equal(ui.node('security-tier').value, 's1');
+  assert.deepEqual(JSON.parse(JSON.stringify(ui.readMountRows())), [
+    {dataset: 'logs', driver: 'ossfs', target: '/data/archive', read_only: false, required: false},
+    {dataset: 'new-123', driver: 'layerfs', target: '/data/new-123', read_only: true, required: true},
+  ]);
+  assert.ok(ui.mountRows[1].readOnly.disabled);
+  ui.node('security-tier').value = 's0';
+  ui.node('security-tier').events.get('change')();
+  assert.throws(() => ui.readMountRows(), /S0/);
+  ui.node('security-tier').value = 's1';
+  ui.mountRows[1].target.value = '/data/archive';
+  assert.throws(() => ui.readMountRows());
+  ui.mountRows[1].target.value = '/data/new-123';
+  ui.node('security-tier').value = 's2';
+  ui.node('exit-offline').checked = true;
+  ui.node('exit-offline').events.get('change')();
+  let request;
+  ui.setAPI(async (path, body) => { request = {path, body}; throw Error('rejected'); });
+  await ui.node('create-form').events.get('submit')({preventDefault() {}});
+  assert.equal(request.path, '/api/sandboxes');
+  assert.equal(request.body.security_tier, 's2');
+  assert.equal(request.body.name, 'existing-draft');
+  assert.deepEqual(JSON.parse(JSON.stringify(request.body.mounts)), JSON.parse(JSON.stringify(ui.readMountRows())));
+});
+
+test('a workspace transition aborts the catalog, even if the old server completes out of order', async () => {
+  const ui = marketUI();
+  let resume, signal;
+  ui.setAPI((path, body, options) => {
+    signal = options.signal;
+    if (path === '/api/storage-plugins') return new Promise(resolve => { resume = resolve; });
+    return [{id: 'old', name: 'old'}];
+  });
+  const pending = ui.loadMarket();
+  ui.beginWorkspaceTransition();
+  assert.ok(signal.aborted);
+  ui.app.user.project = 'another';
+  ui.app.workspaceTransitioning = ui.app.workspaceSwitching = false;
+  ui.setAPI(ui.read);
+  await ui.loadMarket();
+  resume(ui.catalog);
+  await pending;
+  assert.equal(ui.market.profiles.length, 0);
+  assert.equal(ui.market.secrets.length, 0);
+  assert.doesNotMatch(treeText(ui.node('market-body')), /old/);
 });

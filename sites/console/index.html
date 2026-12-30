@@ -23,6 +23,11 @@
     <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="1.5"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></symbol>
     <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7V6a2 2 0 0 1 2-2h4.5l2 3H19a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></symbol>
+    <symbol id="plugin-layerfs" viewBox="0 0 24 24"><path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></symbol>
+    <symbol id="plugin-nervafs" viewBox="0 0 24 24"><circle cx="5" cy="5" r="3"/><circle cx="19" cy="5" r="3"/><circle cx="5" cy="19" r="3"/><circle cx="19" cy="19" r="3"/><path d="M5 8v8M19 8v8M7 7l10 10"/></symbol>
+    <symbol id="plugin-juicefs" viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="8" ry="3.5"/><path d="M4 6v12a8 3.5 0 0 0 16 0V6M4 12a8 3.5 0 0 0 16 0"/></symbol>
+    <symbol id="plugin-ossfs" viewBox="0 0 24 24"><path d="M3 5h18l-3 16H6zM3 5l9 10 9-10"/></symbol>
+    <symbol id="plugin-sshfs" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m6 9 3 3-3 3m6 0h5"/></symbol>
     <symbol id="i-drive" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 13.5h18M7 16.3h.01M11 16.3h.01"/></symbol>
     <symbol id="i-up" viewBox="0 0 24 24"><path d="m6 10 6-6 6 6M12 4v16"/></symbol>
     <symbol id="i-left" viewBox="0 0 24 24"><path d="m14 6-6 6 6 6"/></symbol>
@@ -55,7 +60,7 @@
     <nav data-i18n-label="nav.label" aria-label="控制台导航">
       <button class="rail-item" aria-current="page" data-view="sandboxes" data-i18n-label="nav.sandboxes" aria-label="实例"><svg class="icon" aria-hidden="true"><use href="#i-box"/></svg><span class="tip" aria-hidden="true"><span data-i18n="nav.sandboxes">实例</span> <kbd>g s</kbd></span><span class="rail-count" id="rail-count-sandboxes" aria-hidden="true"></span></button>
       <button class="rail-item" data-view="nodes" data-i18n-label="nav.computers" aria-label="计算节点"><svg class="icon" aria-hidden="true"><use href="#i-server"/></svg><span class="tip" aria-hidden="true"><span data-i18n="nav.computers">计算节点</span> <kbd>g c</kbd></span><span class="rail-count" id="rail-count-nodes" aria-hidden="true"></span></button>
-      <button class="rail-item" id="storage-open" type="button" aria-haspopup="dialog" disabled data-i18n-label="storage.manage" aria-label="数据源"><svg class="icon" aria-hidden="true"><use href="#i-drive"/></svg><span class="tip" aria-hidden="true" data-i18n="storage.manage">数据源</span></button>
+      <button class="rail-item" id="storage-open" type="button" data-view="storage" disabled data-i18n-label="market.title" aria-label="存储插件"><svg class="icon" aria-hidden="true"><use href="#i-drive"/></svg><span class="tip" aria-hidden="true" data-i18n="market.title">存储插件</span></button>
       <button class="rail-item" data-view="operations" data-i18n-label="nav.activity" aria-label="操作记录"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg><span class="tip" aria-hidden="true"><span data-i18n="nav.activity">操作记录</span> <kbd>g a</kbd></span><span class="rail-count" id="rail-count-operations" aria-hidden="true"></span></button>
       <button class="rail-item" id="nav-members" hidden data-view="members" data-i18n-label="nav.team" aria-label="团队"><svg class="icon" aria-hidden="true"><use href="#i-users"/></svg><span class="tip" aria-hidden="true"><span data-i18n="nav.team">团队</span> <kbd>g t</kbd></span><span class="rail-count" id="rail-count-members" aria-hidden="true"></span></button>
     </nav>
@@ -121,6 +126,21 @@
         <div class="scroll"><table class="table operations-table"><thead><tr><th scope="col" data-i18n="activity.what">操作</th><th scope="col" data-i18n="activity.result">结果</th><th scope="col" data-i18n="activity.started">开始</th><th scope="col" data-i18n="activity.duration">用时</th><th scope="col"><span class="sr-only" data-i18n="activity.actions">可用操作</span></th></tr></thead><tbody id="operation-rows"></tbody></table></div>
       </section>
 
+      <section id="view-storage" class="view" aria-labelledby="market-title" hidden>
+        <div class="scroll" id="market-scroll">
+          <div class="market-page">
+            <header class="market-head">
+              <div><h1 id="market-title" data-i18n="market.heading">FUSE 存储插件市场</h1><p class="quiet" data-i18n="market.intro">为工作区配置文件系统实例，创建沙箱时按需挂载。</p></div>
+              <div class="market-actions">
+                <button class="icon-button" id="market-refresh" type="button" data-i18n-label="common.refresh" aria-label="刷新"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button>
+                <button class="button" id="market-create" type="button" data-i18n="create.open">创建实例</button>
+              </div>
+            </header>
+            <div id="market-body"></div>
+          </div>
+        </div>
+        <footer class="totals"><span class="mono" id="market-project"></span><span id="market-count"></span><span id="market-kek"></span></footer>
+      </section>
       <section id="view-members" class="view" aria-labelledby="title-members" hidden>
         <header class="place-head"><h1 id="title-members" data-i18n="nav.team">团队</h1><span id="members-count" class="quiet"></span><div class="head-actions"><button id="members-refresh" class="icon-button" type="button" data-i18n-label="team.refresh" aria-label="刷新成员" data-i18n-title="team.refresh" title="刷新成员"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button></div></header>
         <div class="scroll team">
@@ -244,10 +264,15 @@
     <p id="storage-error" class="field-error" role="alert" hidden></p>
   </dialog>
 
-  <dialog id="create-dialog" class="dialog" aria-labelledby="create-title"><form id="create-form">
+  <dialog id="instance-dialog" class="dialog wide" aria-labelledby="instance-heading">
+    <header class="dialog-head"><h2 id="instance-heading"></h2><button id="instance-close" type="button" class="icon-button" data-i18n-label="common.close" aria-label="关闭"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></header>
+    <div id="instance-body"></div>
+  </dialog>
+  <dialog id="create-dialog" class="dialog wide" aria-labelledby="create-title"><form id="create-form">
     <header class="dialog-head"><h2 id="create-title" data-i18n="create.title">创建实例</h2><button id="create-close" class="icon-button" type="button" data-i18n-label="create.close" aria-label="关闭创建窗口"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></header>
     <label for="vm-name" data-i18n="create.name">名称</label><input id="vm-name" name="name" required pattern="[a-z][a-z0-9\-]{0,62}" maxlength="63" placeholder="my-sandbox" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="vm-name-help"><p id="vm-name-help" class="help" data-i18n="create.nameHelp">小写字母开头，可用数字和连字符。</p>
     <label for="vm-node" data-i18n="create.computer">计算节点</label><select id="vm-node" name="node_id" required></select>
+    <p id="mount-no-node" class="help" data-i18n="market.noNode" hidden>可先选择挂载。请在计算节点就绪后重新打开创建窗口。</p>
     <fieldset class="egress-choice">
       <legend data-i18n="create.egress.title">网络出口</legend>
       <label><input type="radio" id="exit-creator" name="exit" required><span data-i18n="create.egress.creator">我的 hbx daemon</span></label>
@@ -261,10 +286,15 @@
       <label><input type="radio" id="exit-offline" name="exit"><span data-i18n="create.egress.offline">离线（无公网）</span></label>
     </fieldset>
     <div class="pair"><div><label for="create-cpu">vCPU</label><input id="create-cpu" type="number" min="1" step="1" value="2" aria-describedby="create-sizing-help" required></div><div><label for="create-ram" data-i18n="create.memory">内存（MiB）</label><input id="create-ram" type="number" min="512" step="256" value="2048" aria-describedby="create-sizing-help" required></div></div>
-    <p id="create-sizing-help" class="help"></p><p class="help" data-i18n="create.note">工作盘 1 GiB，默认不挂载外部 FUSE 存储插件（按需在数据源中配置）。</p>
-    <div class="block-head"><h3 data-i18n="storage.mounts">存储挂载</h3><button id="mount-manage" type="button" class="text-button" data-i18n="storage.manage">数据源</button></div>
+    <p id="create-sizing-help" class="help"></p><p class="help" data-i18n="create.note">工作盘 1 GiB，默认不挂载外部 FUSE 存储插件。</p>
+    <div class="block-head mount-heading"><h3 data-i18n="storage.mounts">存储挂载</h3><span id="mount-count" class="quiet" role="status"></span><button id="mount-manage" type="button" class="text-button" data-i18n="market.quick">+ 新建存储实例</button></div>
+    <div id="mount-picker"></div>
     <div id="create-mounts"></div>
-    <button id="mount-add" type="button" class="button" data-i18n="storage.addMount">添加挂载</button>
+    <button id="mount-add" type="button" class="text-button" data-i18n="storage.addMount">添加其他挂载路径</button>
+    <div id="mount-tier" hidden><label for="security-tier" data-i18n="market.tier">安全等级</label>
+      <select id="security-tier"><option value="s1">S1</option><option value="s2">S2</option><option value="s0">S0</option></select>
+      <span class="help" id="mount-trust" hidden></span>
+    </div>
     <p id="mount-help" class="help"></p>
     <p id="create-error" class="field-error" role="alert" hidden></p>
     <footer class="dialog-foot"><button id="create-cancel" type="button" class="button" data-i18n="common.cancel">取消</button><button id="create-submit" type="submit" class="button primary" data-i18n="create.submit">创建并启动</button></footer>

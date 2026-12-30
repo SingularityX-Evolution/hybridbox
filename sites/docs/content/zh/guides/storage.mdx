@@ -34,6 +34,18 @@ hbx create dev-box-2 --egress offline --node NODE --runtime mac-vz --environment
 
 存储配置描述如何连接现有文件系统。每个沙箱可单独选择挂载到 `/data` 下的哪个目录。挂载中的文件不计入工作盘快照。
 
+### 在存储插件市场创建实例
+
+从左侧导航打开**存储插件**，也可以用命令面板搜索。市场展示五个插件。下表的四个驱动可用，分支存储是首推项，另有待发布的 NervaFS 预览，暂不能创建或挂载。**已配置**只统计当前工作区。选择插件后可为不同分支、存储桶或目录分别创建多个实例。
+
+项目所有者填写名称、可选 ID 和连接配置。名称和 ID 必须以小写字母开头，限 63 个小写字母、数字或连字符。省略 ID 时请使用服务端返回的实际 ID。只读策略会限制该实例的每次挂载。
+
+### 选择凭据来源
+
+- 当 `GET /v1/storage-plugins` 返回 `managed_credentials_supported=true` 时，默认选择 **KEK 加密托管**。在同一次 `POST /v1/storage-profiles` 中提供公开的 `config` 和只写的 `credentials`。控制面用密钥加密密钥（KEK）保护每条凭据的数据密钥。接口只返回元数据和字段名。没有活动 KEK 时只能选节点本地模式，托管请求会返回 `kek_not_configured`。
+- 可用 `POST /v1/storage-secrets` 单独创建托管凭据，或选择同一项目和驱动已有的 `secret_id`。选择**轮换凭据**时，`PUT /v1/storage-secrets/{id}` 只接收含原有全部字段的 `credentials`。所有共享实例在下次挂载时使用新值。每次存储写入的 JSON 上限为 64 KiB。
+- 仅在项目受控节点上使用 S1 或 S2 托管挂载。控制面每次通过 mTLS 核对节点身份、项目、有效租约、启动操作或运行状态以及挂载绑定。S0 和非受控节点不能接收凭据。普通虚拟机的宿主机管理员能查看运行时内存。请只把凭据交给可信主机。
+
 ### 准备节点
 
 请节点管理员在 `--storage-plugin-dir` 指定的目录中放置经过校验、以驱动名命名的可执行适配器。适配器必须是与实例架构（amd64 或 arm64）匹配的 Linux ELF64 文件，并实现 Hybridbox FUSE Adapter Protocol v1。直接给上游客户端改名无法满足协议要求。节点不会按需下载适配器。请检查实例助手、systemd、FUSE 设备和权限，并用临时数据测试挂载、访问及卸载。
@@ -50,11 +62,11 @@ python3 scripts/build_fuse_adapters.py --arch amd64 --output-dir ~/.hbx-node/plu
 
 ### 登记引用并创建配置
 
-项目所有者在**数据源**中选择**登记引用**。SecretRef 指向当前项目内的一个 ID。控制面只保存 `id`、`name` 和 `project`。例如，可以为对象存储登记 `reports-id` 和 `reports-key`。切勿把密码、私钥或连接字符串粘贴进控制台或存储配置。
+选择**高级：节点本地 SecretRef**（`node_local`），打开**查看或登记节点密钥引用**，选择**登记引用**。为对象存储登记 `reports-id` 和 `reports-key` 等引用，控制面仅保留元数据。通过 API 创建实例时，`secret_refs` 将每个凭据字段映射到一个引用 ID。不要在这些字段或公开配置中填写密钥值。
 
 管理员另行在每台候选节点的私有 `--secrets` 目录中准备 `<reference>.json`。JSON 对象只含一个名为 `VALUE` 的非空字符串字段。目录权限设为 0700，文件设为 0600 或更严格。登记引用不会自动生成这些文件。
 
-选择**新建存储配置**，填写 ID 和名称，选择一种驱动。配置与所有密钥引用必须属于同一项目。
+在实例表单中选择同项目的引用。下表列出节点本地模式的驱动字段。使用扁平配置时，去掉引用字段的 `_secret_ref` 后缀即可得到凭据字段名。
 
 | 驱动 | 必填项 | 可选项与检查 |
 | --- | --- | --- |
@@ -67,7 +79,7 @@ python3 scripts/build_fuse_adapters.py --arch amd64 --output-dir ~/.hbx-node/plu
 
 ### 选择挂载路径
 
-在**创建实例**中选择**添加挂载**，选中配置，可保留默认的 `/data/<profile-id>` 或填写其他不重复的目标。路径必须是 `/data` 下的单层目录。目录名以小写字母开头，仅含小写字母、数字和连字符，最多 63 个字符。只读配置始终只读。取消**必需**后，即使该挂载失败，实例仍可就绪。
+在**创建实例**中勾选多个存储实例，支持跨插件组合。点击**新建存储实例**会保留已填表单，保存后自动勾选新实例。每个挂载都可保留默认的 `/data/<profile-id>` 或填写其他不重复的目标。路径必须是 `/data` 下的单层目录。目录名以小写字母开头，仅含小写字母、数字和连字符，最多 63 个字符。只读配置始终只读。取消**必需**后，即使该挂载失败，实例仍可就绪。
 
 使用 CLI 时，先登记两个引用，再将下面的配置保存为 `profile.json`。把 `NODE` 和 `ENV.json` 替换为已准备好的节点和环境。示例会挂载到 `/data/input`。
 
@@ -93,7 +105,7 @@ hbx storage get reports
 hbx create data-box --node NODE --environment ENV.json --egress offline --storage reports=input --wait
 ```
 
-可重复指定 `--storage` 添加多个挂载。CLI 挂载均为必需，默认只读。建议仅在所选配置均允许写入时使用 `--writable`。控制台可以逐项设置读写权限及是否必需。
+可重复指定 `--storage` 添加多个挂载。旧版 `--storage` 挂载均为必需，默认只读。使用新版 `--mount` 可逐项指定，见 [CLI 指南](/zh/docs/guides/cli/)。建议仅在所选配置均允许写入时使用 `--writable`。控制台可以逐项设置读写权限及是否必需。
 
 ### 检查挂载与移除配置
 

@@ -185,6 +185,11 @@ test('storage is searchable in both languages only while its button is available
     command.run();
   }
   assert.equal(clicks, 2);
+  assert.ok(ui.work.commands().some(item => item.id === 'storageNew'));
+  ui.app.authMode = 'sso';
+  ui.app.user = {role: 'viewer', project: 'team'};
+  assert.ok(!ui.work.commands().some(item => item.id === 'storageNew'));
+  assert.ok(ui.work.commands().some(item => item.id === 'storage'));
   for (const key of ['hidden', 'disabled']) {
     open[key] = true;
     assert.ok(!ui.work.commands().some(item => item.id === 'storage'));

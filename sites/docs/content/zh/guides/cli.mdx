@@ -115,6 +115,29 @@ hbx snapshot delete SNAPSHOT_ID
 
 控制面需要配置快照存储与密钥，见[工作盘、快照与存储](/zh/docs/guides/storage/)。
 
+## 为沙箱绑定多个存储实例
+
+先用在线目录确认工作区是否支持 KEK。离线目录无需登录，可查看字段和 JSON 模板。五个插件中的四个可创建实例，包括 OSSFS 和 SSHFS，NervaFS 仍是预览。完整驱动表和节点要求见[存储指南](/zh/docs/guides/storage/)。
+
+项目所有者可通过标准输入传入含 `name`、`driver`、`config` 和只写 `credentials` 的 JSON 对象。以下示例假设第一份实例文件创建了 `reports`。含凭据的文件应为权限 0600 的普通文件。不要使用符号链接或在命令行中直接填写密钥。
+
+```sh
+hbx storage plugins --json
+hbx storage catalog ossfs --offline --json
+hbx storage create --from-json - --json < instance.json
+hbx storage create --driver ossfs --name weights --read-only \
+  --config endpoint=https://objects.example.org --config bucket=weights \
+  --secret-file access_key_id=./access-id --secret-file secret_access_key=./access-key --json
+hbx storage ls --driver ossfs --json
+hbx storage get weights --json
+hbx create analysis --egress offline --mount reports --mount weights:/data/models:ro:optional --json
+hbx storage secret rotate SECRET_ID --credentials-file - --json < credentials.json
+```
+
+请使用实际返回的实例 ID。单独指定 ID 时，挂载路径为 `/data/ID`，默认必需、请求可写，实例的只读策略优先。重复使用 `--mount ID[:/data/name][:ro|:rw][:optional]` 可分别设置路径和挂载策略。
+
+KEK 托管凭据要求项目受控节点和 S1 或 S2。S0 禁止使用。宿主机管理员能读取普通虚拟机运行时内存。将 `SECRET_ID` 换成 `get` 返回的 `secret_id`，轮换文件只含原有的凭据字段。所有共享实例下次挂载时使用新值。使用节点本地 SecretRef 时，通过 `--secret-ref` 传入已登记的引用 ID，在节点上轮换私有文件。确认已解除沙箱引用后，可用 `hbx storage rm weights --yes --json` 删除配置。
+
 ## 共享沙箱
 
 ```sh

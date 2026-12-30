@@ -38,7 +38,7 @@ Check that `hbx version` reports `v0.3.5`. Generate completions with `hbx comple
 
 Run `hbx login` to discover the issuer through `GET /v1/discovery` and save your login to `~/.hbx/client.json`. Check identity and config path with `hbx whoami`, list projects with `hbx project list`, switch with `hbx project use ID_OR_NAME` and clear the active login with `hbx logout`.
 
-For self-hosting, you can specify a separate file as below. Set `HBX_CONFIG` to that file for subsequent examples. `--config` takes precedence over `HBX_CONFIG`. Default reads try the home config first, then the working directory’s `.hbx/client.json` and `.sbx/client.json`, then `~/.sbx/client.json`. MCP stdio skips both working-directory fallbacks. JSON output omits saved login tokens and transport addresses.
+For self-hosting, you can specify a separate file as below. Set `HBX_CONFIG` to that file for subsequent examples. `--config` takes precedence over `HBX_CONFIG`. Default reads try the home config first, then the working directory's `.hbx/client.json` and `.sbx/client.json`, then `~/.sbx/client.json`. MCP stdio skips both working-directory fallbacks. JSON output omits saved login tokens and transport addresses.
 
 ```sh
 hbx --config CLIENT.json login --url https://control.your-domain.internal \
@@ -114,6 +114,29 @@ hbx snapshot delete SNAPSHOT_ID
 ```
 
 The control plane needs a snapshot store and key; see [Workspaces, snapshots and storage](/en/docs/guides/storage/).
+
+## Mount multiple storage instances
+
+Query the online catalog to check KEK support. Offline mode shows field schemas and a JSON skeleton without login. Four plugins, including OSSFS and SSHFS, support instances. NervaFS is a preview. See the [storage guide](/en/docs/guides/storage/) for the full driver table and node requirements.
+
+A project owner can stream an object with `name`, `driver`, `config` and write-only `credentials` on stdin. This example assumes that the first specification creates `reports`. Use regular files with mode 0600 for credential-bearing inputs. Avoid symlinks and never pass secret values on the command line.
+
+```sh
+hbx storage plugins --json
+hbx storage catalog ossfs --offline --json
+hbx storage create --from-json - --json < instance.json
+hbx storage create --driver ossfs --name weights --read-only \
+  --config endpoint=https://objects.example.org --config bucket=weights \
+  --secret-file access_key_id=./access-id --secret-file secret_access_key=./access-key --json
+hbx storage ls --driver ossfs --json
+hbx storage get weights --json
+hbx create analysis --egress offline --mount reports --mount weights:/data/models:ro:optional --json
+hbx storage secret rotate SECRET_ID --credentials-file - --json < credentials.json
+```
+
+Use the actual IDs returned. A bare ID requests a required writable mount at `/data/ID`. Read-only profiles always stay read-only. Repeat `--mount ID[:/data/name][:ro|:rw][:optional]` to set independent targets and policies.
+
+Managed credentials require S1 or S2 on a project-controlled node. S0 is blocked. Host administrators can read ordinary VM memory. Replace `SECRET_ID` with the `secret_id` from `get`. Supply only the original credential fields for rotation. All sharing instances pick up the change at the next mount. For a node-local SecretRef, use `--secret-ref` with a registered reference ID and rotate the private file on the node. After removing all sandbox references, confirm removal with `hbx storage rm weights --yes --json`.
 
 ## Share a sandbox
 
