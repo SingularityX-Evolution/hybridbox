@@ -849,7 +849,7 @@ class Console:
             'code': code,
             'recorded_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
-        line = (json.dumps(entry, separators=(',', ':'), ensure_ascii=False) + '\n').encode('utf-8')
+        line = ('\n' + json.dumps(entry, separators=(',', ':'), ensure_ascii=False) + '\n').encode('utf-8')
         try:
             with manifest_lock(lab.path):
                 lab.path.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -898,16 +898,81 @@ class Console:
             self._last_rejected_log_error = str(err)
         return combined
 
-    def prune_rejected_log(self, lab, healed_entries):
-        if not healed_entries:
-            return
+    def _credential_still_needed_on_disk(self, disk, entry_tuple, entry_volume_id=None):
+        """Return True when authoritative disk lab.json still holds an unhealed target for entry_tuple."""
+        if not isinstance(disk, dict):
+            return True
+        e_proj, e_actor, e_key, e_kind, e_aid = entry_tuple
+        if e_kind in ('sandbox_create', 'sandbox_start'):
+            action = 'create' if e_kind == 'sandbox_create' else 'start'
+            field = action + '_intents'
+            has_acknowledged_same_key = False
+            for item in (disk.get(field) or []):
+                if not isinstance(item, dict):
+                    continue
+                if item.get('idempotency_key') == e_key and self.operation_key(item, action)[0] == e_actor:
+                    if (item.get('attempt_id') == e_aid
+                            and item.get('pre_operation') is True
+                            and not item.get('operation_id')):
+                        return True
+                    if (item.get('pre_operation') is not True
+                            or item.get('operation_id')
+                            or item.get('dispatch_state') == 'acknowledged'):
+                        has_acknowledged_same_key = True
+            if e_kind == 'sandbox_create' and valid_volume_id(entry_volume_id) and not has_acknowledged_same_key:
+                for row in (disk.get('volume_receipts') or []):
+                    if (isinstance(row, dict)
+                            and row.get('project') == e_proj
+                            and row.get('actor') == e_actor
+                            and row.get('idempotency_key') == e_key
+                            and row.get('volume_id') == entry_volume_id
+                            and row.get('status') == 'created'):
+                        return True
+            return False
+        if e_kind == 'volume_create':
+            for row in (disk.get('volume_receipts') or []):
+                if (isinstance(row, dict)
+                        and row.get('project') == e_proj
+                        and row.get('actor') == e_actor
+                        and row.get('idempotency_key') == e_key
+                        and row.get('attempt_id') == e_aid
+                        and row.get('status') == 'creating_volume'
+                        and not valid_volume_id(row.get('volume_id'))):
+                    return True
+            return False
+        return True
+
+    def prune_rejected_log(self, lab, candidate_entries):
+        if not candidate_entries:
+            return set()
         path = self.rejected_log_path(lab)
         valid_kinds = ('sandbox_create', 'volume_create', 'sandbox_start')
         try:
             with manifest_lock(lab.path):
+                manifest_file = lab.path / 'lab.json'
+                if os.path.lexists(manifest_file):
+                    try:
+                        disk = load(manifest_file)
+                    except (OSError, ValueError) as err:
+                        self._last_rejected_log_error = str(err)
+                        return set()
+                    if not isinstance(disk, dict):
+                        self._last_rejected_log_error = 'existing lab.json is not a JSON object'
+                        return set()
+                else:
+                    disk = {}
+
                 if not path.is_file():
-                    return
+                    self._last_rejected_log_error = None
+                    return {
+                        k for k in candidate_entries
+                        if not self._credential_still_needed_on_disk(disk, k)
+                    }
+
                 kept = []
+                seen_in_file = set()
+                pruned_keys = set()
+                had_invalid = False
                 for raw_line in path.read_bytes().splitlines():
                     raw_line = raw_line.strip()
                     if not raw_line:
@@ -916,33 +981,44 @@ class Console:
                         decoded = raw_line.decode('utf-8')
                         row = json.loads(decoded)
                     except (UnicodeDecodeError, ValueError):
+                        had_invalid = True
                         continue
                     if (not isinstance(row, dict)
                             or row.get('kind') not in valid_kinds
                             or not isinstance(row.get('attempt_id'), str) or not row['attempt_id']):
+                        had_invalid = True
                         continue
                     key = (
                         row.get('project'), row.get('actor'), row.get('idempotency_key'),
                         row.get('kind'), row.get('attempt_id'),
                     )
-                    if key not in healed_entries:
+                    seen_in_file.add(key)
+                    if key in candidate_entries and not self._credential_still_needed_on_disk(disk, key, row.get('volume_id')):
+                        pruned_keys.add(key)
+                    else:
                         kept.append(decoded)
-                if not kept:
-                    path.unlink(missing_ok=True)
-                    _fsync_dir(lab.path)
-                else:
-                    tmp = path.with_suffix('.jsonl.tmp')
-                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                    try:
-                        _write_all(fd, ('\n'.join(kept) + '\n').encode('utf-8'))
-                        os.fsync(fd)
-                    finally:
-                        os.close(fd)
-                    tmp.replace(path)
-                    _fsync_dir(lab.path)
+                for k in candidate_entries - seen_in_file:
+                    if not self._credential_still_needed_on_disk(disk, k):
+                        pruned_keys.add(k)
+                if pruned_keys or had_invalid:
+                    if not kept:
+                        path.unlink(missing_ok=True)
+                        _fsync_dir(lab.path)
+                    else:
+                        tmp = path.with_suffix('.jsonl.tmp')
+                        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                        try:
+                            _write_all(fd, ('\n'.join(kept) + '\n').encode('utf-8'))
+                            os.fsync(fd)
+                        finally:
+                            os.close(fd)
+                        tmp.replace(path)
+                        _fsync_dir(lab.path)
             self._last_rejected_log_error = None
+            return pruned_keys
         except OSError as err:
             self._last_rejected_log_error = str(err)
+            return set()
 
     def persist_manifest(self, lab, *, removed_intent_scopes=(), removed_intent_uids=(),
                          removed_receipt_keys=(), removed_receipt_uids=(), merge_disk=True):
@@ -1306,8 +1382,8 @@ class Console:
                     removed_intent_uids=removed_uids,
                     removed_receipt_uids=removed_receipt_uids,
                 )
-                rejected_mem.difference_update(healed_rejected)
-                self.prune_rejected_log(lab, healed_rejected)
+                pruned = self.prune_rejected_log(lab, healed_rejected)
+                rejected_mem.difference_update(pruned)
                 unpersisted = getattr(lab, '_unpersisted_healed_keys', None)
                 if isinstance(unpersisted, set):
                     unpersisted.difference_update(healed_keys_this_pass)
@@ -1320,8 +1396,8 @@ class Console:
                     lab._unpersisted_healed_keys = unpersisted
                 unpersisted.update(healed_keys_this_pass)
         elif healed_rejected:
-            rejected_mem.difference_update(healed_rejected)
-            self.prune_rejected_log(lab, healed_rejected)
+            pruned = self.prune_rejected_log(lab, healed_rejected)
+            rejected_mem.difference_update(pruned)
 
     def reconcile_operation(self, body):
         """Explicit, authorized control-plane reconciliation without clearing dispatched unknowns."""

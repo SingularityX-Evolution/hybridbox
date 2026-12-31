@@ -1706,6 +1706,227 @@ class MultiTenantSSOVolumesR3Test(unittest.TestCase):
             self.assertEqual(st2, 409)
             self.assertEqual(body2['error']['code'], 'result_unknown')
 
+    def test_r5_p2_01_stale_snapshot_never_prunes_newly_written_rejection_credential(self):
+        nodes_json = json.dumps([self.remote_bds_node()])
+        stderr_429 = json.dumps({'error': {'code': 'transient', 'http_status': 429, 'exit_code': 75,
+                                           'message': 'control request failed (429 rate_limited): busy'}})
+        proj_dir = self.app.project_state('proj-mt')
+        cfg = self.path / 'client-r5-p201.json'
+        cfg.write_text('{}')
+
+        # Part A: sandbox_create — stale snapshot B reads empty manifest BEFORE A hits 429 + 2 cleanup OSErrors.
+        stale_b_sbx = console_sso.UserLab(proj_dir, cfg)
+        sbx_should_429 = True
+
+        def fake_run_sbx(cmd, **kwargs):
+            sub = cmd[4]
+            if sub in ('operations', 'list'):
+                return MagicMock(returncode=0, stdout='[]', stderr='')
+            if sub == 'nodes':
+                return MagicMock(returncode=0, stdout=nodes_json, stderr='')
+            if sub == 'volume' and cmd[5] == 'create':
+                return MagicMock(returncode=0, stdout=json.dumps({
+                    'id': 'vol-r5-sbx1', 'project': 'proj-mt', 'name': 's-vol',
+                    'size_bytes': 4 * console.GIB, 'state': 'available',
+                }), stderr='')
+            if sub == 'create':
+                if sbx_should_429:
+                    return MagicMock(returncode=75, stdout='', stderr=stderr_429)
+                return MagicMock(returncode=0, stdout=json.dumps({
+                    'id': 'op-r5-sbx-ok', 'action': 'create', 'actor': 'alice',
+                    'idempotency_key': cmd[cmd.index('--idempotency-key') + 1],
+                    'sandbox_id': 'sbx-r5-ok', 'state': 'pending',
+                }), stderr='')
+            raise AssertionError('unexpected cmd ' + repr(cmd))
+
+        real_persist = console_sso.UserLab.persist
+        p_sbx = 0
+
+        def fail_3_and_4(lab_self):
+            nonlocal p_sbx
+            p_sbx += 1
+            if p_sbx in (3, 4):
+                raise OSError('disk persist fail')
+            return real_persist(lab_self)
+
+        with patch('console_sso.subprocess.run', side_effect=fake_run_sbx), \
+             patch.object(console_sso.UserLab, 'persist', fail_3_and_4):
+            st1, body1 = self.http_req('POST', '/api/sandboxes', user='alice', body={
+                'name': 'r5-sbx-a', 'node_id': 'node-remote', 'egress': {'mode': 'offline'},
+                'auto_bds_volume': True, 'disk_gib': 4, 'request_id': 'req-r5-sbx-a',
+            })
+        self.assertEqual(st1, 503)
+        self.assertEqual(body1['volume_id'], 'vol-r5-sbx1')
+        self.assertTrue((proj_dir / 'rejected-intents.jsonl').is_file())
+
+        # Independent lock domain B runs reconcile(stale_b_sbx, []) -> MUST NOT prune A's credential!
+        helper_b = console.Console(proj_dir)
+        helper_b.user = {'subject': 'alice', 'role': 'operator', 'project': 'proj-mt'}
+        helper_b.reconcile(stale_b_sbx, [])
+        self.assertTrue((proj_dir / 'rejected-intents.jsonl').is_file())
+        creds_after_b = console.Console(proj_dir).load_rejected_intents(stale_b_sbx)
+        self.assertTrue(any(c[2] == 'web-req-r5-sbx-a' and c[3] == 'sandbox_create' for c in creds_after_b))
+
+        # Restart SSOConsole + HTTP server -> unrelated new-key create MUST succeed 202!
+        self.stop_manager()
+        self.start_manager()
+        sbx_should_429 = False
+        with patch('console_sso.subprocess.run', side_effect=fake_run_sbx):
+            st_new, body_new = self.http_req('POST', '/api/sandboxes', user='alice', body={
+                'name': 'r5-sbx-new', 'node_id': 'node-remote', 'egress': {'mode': 'offline'},
+                'request_id': 'req-r5-sbx-new',
+            })
+        self.assertEqual(st_new, 202)
+        self.assertEqual(body_new['id'], 'op-r5-sbx-ok')
+
+        # Part B: volume_create — stale snapshot B reads manifest BEFORE A hits volume create 429 + 2 cleanup OSErrors.
+        manifest_clean = json.loads((proj_dir / 'lab.json').read_text())
+        manifest_clean['create_intents'] = []
+        save(proj_dir / 'lab.json', manifest_clean)
+        stale_b_vol = console_sso.UserLab(proj_dir, cfg)
+        vol_should_429 = True
+
+        def fake_run_vol(cmd, **kwargs):
+            sub = cmd[4]
+            if sub in ('operations', 'list'):
+                return MagicMock(returncode=0, stdout='[]', stderr='')
+            if sub == 'nodes':
+                return MagicMock(returncode=0, stdout=nodes_json, stderr='')
+            if sub == 'volume' and cmd[5] == 'create':
+                if vol_should_429:
+                    return MagicMock(returncode=75, stdout='', stderr=stderr_429)
+                return MagicMock(returncode=0, stdout=json.dumps({
+                    'id': 'vol-r5-vok', 'project': 'proj-mt', 'name': 'v-vol',
+                    'size_bytes': 4 * console.GIB, 'state': 'available',
+                }), stderr='')
+            if sub == 'create':
+                return MagicMock(returncode=0, stdout=json.dumps({
+                    'id': 'op-r5-vol-ok', 'action': 'create', 'actor': 'alice',
+                    'idempotency_key': cmd[cmd.index('--idempotency-key') + 1],
+                    'sandbox_id': 'sbx-r5-vok', 'state': 'pending',
+                }), stderr='')
+            raise AssertionError('unexpected cmd ' + repr(cmd))
+
+        p_vol = 0
+
+        def fail_2_and_3(lab_self):
+            nonlocal p_vol
+            p_vol += 1
+            if p_vol in (2, 3):
+                raise OSError('vol cleanup fail')
+            return real_persist(lab_self)
+
+        vol_payload = {
+            'name': 'r5-vol-a', 'node_id': 'node-remote', 'egress': {'mode': 'offline'},
+            'auto_bds_volume': True, 'disk_gib': 4, 'request_id': 'req-r5-vol-a',
+        }
+        with patch('console_sso.subprocess.run', side_effect=fake_run_vol), \
+             patch.object(console_sso.UserLab, 'persist', fail_2_and_3):
+            st_v1, _ = self.http_req('POST', '/api/sandboxes', user='alice', body=vol_payload)
+        self.assertEqual(st_v1, 503)
+        self.assertTrue((proj_dir / 'rejected-intents.jsonl').is_file())
+
+        # Stale snapshot B runs reconcile -> MUST NOT prune volume_create credential!
+        helper_b2 = console.Console(proj_dir)
+        helper_b2.user = {'subject': 'alice', 'role': 'operator', 'project': 'proj-mt'}
+        helper_b2.reconcile(stale_b_vol, [])
+        self.assertTrue((proj_dir / 'rejected-intents.jsonl').is_file())
+        creds_vol = console.Console(proj_dir).load_rejected_intents(stale_b_vol)
+        self.assertTrue(any(c[2] == 'web-req-r5-vol-a' and c[3] == 'volume_create' for c in creds_vol))
+
+        # Restart SSOConsole + HTTP server -> retrying same key heals and returns 202!
+        self.stop_manager()
+        self.start_manager()
+        vol_should_429 = False
+        with patch('console_sso.subprocess.run', side_effect=fake_run_vol):
+            st_v2, body_v2 = self.http_req('POST', '/api/sandboxes', user='alice', body=vol_payload)
+        self.assertEqual(st_v2, 202)
+        self.assertEqual(body_v2['id'], 'op-r5-vol-ok')
+
+    def test_r5_p2_02_partial_unterminated_write_never_swallows_subsequent_appended_credential(self):
+        nodes_json = json.dumps([self.remote_bds_node()])
+        proj_dir = self.app.project_state('proj-mt')
+        cfg = self.path / 'client-r5-p202.json'
+        cfg.write_text('{}')
+        log_path = proj_dir / 'rejected-intents.jsonl'
+
+        def fake_run(cmd, **kwargs):
+            sub = cmd[4]
+            if sub in ('operations', 'list'):
+                return MagicMock(returncode=0, stdout='[]', stderr='')
+            if sub == 'nodes':
+                return MagicMock(returncode=0, stdout=nodes_json, stderr='')
+            if sub == 'create':
+                return MagicMock(returncode=0, stdout=json.dumps({
+                    'id': 'op-r5-p202-ok', 'action': 'create', 'actor': 'alice',
+                    'idempotency_key': cmd[cmd.index('--idempotency-key') + 1],
+                    'sandbox_id': 'sbx-r5-p202', 'state': 'pending',
+                }), stderr='')
+            raise AssertionError('unexpected cmd ' + repr(cmd))
+
+        # Case 1: os.write writes 12 bytes without newline then raises OSError -> subsequent append MUST be readable!
+        real_os_write = console.os.write
+        wrote_partial = [False]
+
+        def partial_then_fail(fd, data):
+            if not wrote_partial[0]:
+                wrote_partial[0] = True
+                real_os_write(fd, bytes(data)[:12])
+                raise OSError('disk full mid-write')
+            return real_os_write(fd, data)
+
+        lab = console_sso.UserLab(proj_dir, cfg)
+        helper = console.Console(proj_dir)
+        with patch('console.os.write', side_effect=partial_then_fail):
+            helper.record_rejected_intent(lab, 'proj-mt', 'alice', 'web-req-partial', kind='sandbox_create', attempt_id='aid-part1')
+        self.assertIsNotNone(helper._last_rejected_log_error)
+        self.assertTrue(log_path.is_file())
+        self.assertFalse(log_path.read_bytes().endswith(b'\n'))
+
+        # Subsequent normal append after unterminated partial bytes + stale intent on disk.
+        manifest = json.loads((proj_dir / 'lab.json').read_text())
+        manifest['create_intents'] = [{
+            'actor': 'alice', 'name': 'after-part', 'node': 'node-remote',
+            'idempotency_key': 'web-req-after-part', 'attempt_id': 'aid-after-part',
+            'pre_operation': True, 'dispatch_state': 'dispatched',
+        }]
+        save(proj_dir / 'lab.json', manifest)
+        helper.record_rejected_intent(lab, 'proj-mt', 'alice', 'web-req-after-part', kind='sandbox_create', attempt_id='aid-after-part')
+        self.assertIsNone(helper._last_rejected_log_error)
+
+        # Restart fresh SSOConsole -> new key MUST self-heal and return 202 (NOT 409 reconciliation_required!).
+        self.stop_manager()
+        self.start_manager()
+        with patch('console_sso.subprocess.run', side_effect=fake_run):
+            st1, body1 = self.http_req('POST', '/api/sandboxes', user='alice', body={
+                'name': 'new-after-part', 'node_id': 'node-remote', 'egress': {'mode': 'offline'},
+                'request_id': 'req-new-after-part',
+            })
+        self.assertEqual(st1, 202)
+        self.assertEqual(body1['id'], 'op-r5-p202-ok')
+
+        # Case 2: pre-existing unterminated invalid UTF-8 bytes b'\xff\xfe{"broken' -> subsequent append -> restart -> 202!
+        manifest2 = json.loads((proj_dir / 'lab.json').read_text())
+        manifest2['create_intents'] = [{
+            'actor': 'alice', 'name': 'after-utf8-head', 'node': 'node-remote',
+            'idempotency_key': 'web-req-after-badhead', 'attempt_id': 'aid-badhead',
+            'pre_operation': True, 'dispatch_state': 'dispatched',
+        }]
+        save(proj_dir / 'lab.json', manifest2)
+        log_path.write_bytes(b'\xff\xfe{"broken')
+        helper2 = console.Console(proj_dir)
+        helper2.record_rejected_intent(lab, 'proj-mt', 'alice', 'web-req-after-badhead', kind='sandbox_create', attempt_id='aid-badhead')
+
+        self.stop_manager()
+        self.start_manager()
+        with patch('console_sso.subprocess.run', side_effect=fake_run):
+            st2, body2 = self.http_req('POST', '/api/sandboxes', user='alice', body={
+                'name': 'new-after-badhead', 'node_id': 'node-remote', 'egress': {'mode': 'offline'},
+                'request_id': 'req-new-after-badhead',
+            })
+        self.assertEqual(st2, 202)
+        self.assertEqual(body2['id'], 'op-r5-p202-ok')
+
 
 if __name__ == '__main__':
     unittest.main()
