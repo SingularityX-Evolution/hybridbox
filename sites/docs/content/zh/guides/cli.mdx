@@ -66,7 +66,8 @@ hbx operations OP_ID --wait
 hbx delete dev-box --wait
 ```
 
-- 用 `hbx volume ls` 查看卷，选择支持 BDS 且与镜像兼容的 macOS VZ 或 Linux Firecracker 节点，执行 `hbx create --volume VOLUME_ID --node NODE --egress offline --wait` 创建沙箱。[BDS](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/bds-architecture.md) 会将 `/dev/vdb` 上的 ext4 卷自动挂载到 `/workspace`。切勿重新格式化已有卷。
+- BDS 已在控制面、Linux Firecracker 节点包及 macOS 14+ Lima（`mac-vz` 原生 VZ NBD）中默认启用。使用 `hbx create dev-box --egress offline --bds --disk 16 --wait` 可自动新建与 `--disk` 等大的 BDS 卷并挂载，或用 `hbx volume ls` 查看空闲卷后执行 `hbx create --volume VOLUME_ID --node NODE --egress offline --wait`（`--bds` 与 `--volume` 互斥）。[BDS](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/bds-architecture.md) 会将 `/dev/vdb`（`ext4`）自动挂载到 `/workspace`，仅对未初始化空卷首次格式化，绝不重格式化已有卷。若建卷成功但创建沙箱失败，错误信息会明确报告 `volume_id`，方便使用 `--volume` 重试或用 `hbx volume delete VOLUME_ID --yes` 清理。
+- 也可在 Web 控制台 `?view=volumes` 页面管理 BDS 云盘、在创建沙箱弹窗默认使用 BDS 云盘并执行显式二次确认的栅栏恢复。
 - `--environment` 接受单个环境 JSON 对象；节点白名单是另一个数组。
 - 显式幂等键让你在丢失响应后找回原操作。保留原键并查询操作，不要重新创建。
 - `--wait` 把 `unknown` 报告为错误。未知结果绝不意味着可以盲目重试。

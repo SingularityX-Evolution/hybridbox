@@ -733,6 +733,13 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			s.files(w, r, v, identity, identityTime)
 			return
 		}
+		if r.URL.Path == "/api/volumes" || strings.HasPrefix(r.URL.Path, "/api/volumes/") {
+			if r.ContentLength > 64<<10 {
+				fail(w, http.StatusRequestEntityTooLarge, "request body too large")
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+		}
 		// Stop on either a workspace change or a browser disconnect.
 		ctx, cancel := context.WithCancel(bridgeCtx)
 		defer cancel()

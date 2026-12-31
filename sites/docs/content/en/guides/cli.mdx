@@ -66,7 +66,8 @@ hbx operations OP_ID --wait
 hbx delete dev-box --wait
 ```
 
-- Use `hbx volume ls` and `hbx create --volume VOLUME_ID --node NODE --egress offline --wait` with a compatible BDS-capable macOS VZ or Linux Firecracker node. [BDS](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/bds-architecture.md) mounts the ext4 volume at `/workspace` from `/dev/vdb` automatically. Never reformat an existing volume.
+- BDS is enabled by default in the control plane, Linux Firecracker node packages, and macOS 14+ Lima (`mac-vz` native VZ NBD). Use `hbx create dev-box --egress offline --bds --disk 16 --wait` to create and attach a new BDS volume automatically, or `hbx volume ls` and `hbx create --volume VOLUME_ID --node NODE --egress offline --wait` to attach an existing idle volume (`--bds` and `--volume` are mutually exclusive). [BDS](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/bds-architecture.md) mounts `/dev/vdb` (`ext4`) at `/workspace` automatically, formats empty volumes once, and never reformats existing volumes. If volume creation succeeds and sandbox creation fails, the error reports `volume_id` so you can retry with `--volume` or remove it with `hbx volume delete VOLUME_ID --yes`.
+- You can also manage volumes, create sandboxes with default BDS volumes, and run two-step fence recovery in the Web console at `?view=volumes`.
 - `--environment` takes a single environment JSON object; the node's allowlist is a separate array.
 - An explicit idempotency key lets you recover after a lost response. Keep the original key and check the operation instead of creating again.
 - `--wait` reports `unknown` as an error. An unknown result is never a licence to retry blindly.

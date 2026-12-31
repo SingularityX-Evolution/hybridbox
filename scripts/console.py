@@ -111,9 +111,12 @@ CONTENT_TYPES = {
 MAX_BODY = 16 * 1024
 MAX_STORAGE_BODY = 64 * 1024
 ID = re.compile(r'^[a-z][a-z0-9-]{0,62}$')
+VOLUME_ID = re.compile(r'^vol-[a-z0-9-]{1,59}$')
 REQUEST = re.compile(r'^[a-zA-Z0-9-]{8,80}$')
 ACTIVE = ('pending', 'running', 'unknown')
 GIB = 1024**3
+MAX_VOLUME_GIB = 1024
+MAX_VOLUME_BYTES = MAX_VOLUME_GIB * GIB
 
 
 def static_asset(path, enterprise):
@@ -139,9 +142,9 @@ def static_asset(path, enterprise):
 
 
 class APIError(Exception):
-    def __init__(self, status, code, message):
+    def __init__(self, status, code, message, volume_id=None):
         super().__init__(message)
-        self.status, self.code, self.message = status, code, message
+        self.status, self.code, self.message, self.volume_id = status, code, message, volume_id
 
 
 SIZING_ERRORS = {
@@ -167,10 +170,32 @@ SIZING_ERRORS = {
 }
 
 
+VOLUME_ERRORS = {
+    'invalid_volume': 'Volume name or size is invalid.',
+    'volume_conflict': 'Volume is attached, referenced, or unsealed and cannot be changed right now.',
+    'not_found': 'Volume not found.',
+    'forbidden': 'Current account cannot perform this volume operation.',
+    'capability_mismatch': 'Target node does not support BDS volumes.',
+}
+
+
 def sizing_cli_error(message):
     match = re.search(r'control request failed \((400|403|409|503) ([a-z_]+)\):', message)
     if match and match[2] in SIZING_ERRORS:
         return APIError(int(match[1]), match[2], SIZING_ERRORS[match[2]])
+    return None
+
+
+def volume_cli_error(message):
+    match = re.search(r'control request failed \((400|403|404|409|503) ([a-z_]+)\):', message)
+    if match:
+        code = match[2]
+        if code in VOLUME_ERRORS:
+            return APIError(int(match[1]), code, VOLUME_ERRORS[code])
+        if code in STORAGE_ERRORS:
+            return APIError(int(match[1]), code, STORAGE_ERRORS[code])
+        if code in SIZING_ERRORS:
+            return APIError(int(match[1]), code, SIZING_ERRORS[code])
     return None
 
 
@@ -251,6 +276,22 @@ def unique_object(pairs):
 
 def valid_id(value):
     return isinstance(value, str) and ID.fullmatch(value) is not None
+
+
+def valid_volume_id(value):
+    return isinstance(value, str) and VOLUME_ID.fullmatch(value) is not None
+
+
+def node_bds_supported(node):
+    caps = (node or {}).get('capabilities') or []
+    return any(
+        isinstance(c, dict)
+        and c.get('bds') is True
+        and c.get('available') is True
+        and c.get('network_isolation') is True
+        and c.get('runtime') in ('mac-vz', 'linux-firecracker')
+        for c in caps
+    )
 
 
 def public_endpoint(value):
@@ -682,6 +723,7 @@ class Console:
                 sandbox['listening_ports'] = self.sandbox_listening_ports(sandbox)
             safe_nodes = [public_node(node)
                           | {'online': online(node), 'transport_connected': bool(node.get('peer_key') and node.get('address')),
+                             'bds': node_bds_supported(node), 'bds_supported': node_bds_supported(node),
                              'creation': self.creation_choice(lab, node)} for node in nodes]
             profiles = [public_storage(profile, True, summary=True) for profile in catalog['storage']
                         if storage_visible(profile, True, self.active_project())]
@@ -1001,8 +1043,123 @@ class Console:
             raise APIError(400, 'invalid_proxy', '代理地址不可用，请检查协议和中继配置') from None
         return {'id': profile['id']}
 
+    def list_volumes(self):
+        project = self.active_project()
+        lab = self.lab()
+        try:
+            raw_volumes = lab.cli('volume', 'ls') or []
+        except RuntimeError as error:
+            rejection = volume_cli_error(str(error))
+            if rejection:
+                raise rejection from None
+            raise
+        if not isinstance(raw_volumes, list):
+            raise APIError(502, 'backend_unavailable', 'Invalid volume listing.')
+        sandboxes = self.project_catalog(lab)
+        active_sandboxes = [s for s in sandboxes if str(s.get('observed') or '').lower() != 'deleted']
+        by_id = {s['id']: s for s in active_sandboxes if isinstance(s.get('id'), str)}
+        result = []
+        for row in raw_volumes:
+            if not isinstance(row, dict) or not valid_volume_id(row.get('id')):
+                continue
+            if row.get('project') and row['project'] != project:
+                continue
+            vol_id = row['id']
+            attached_id = row.get('attached_sandbox_id') if isinstance(row.get('attached_sandbox_id'), str) else ''
+            refs = [
+                {'id': s['id'], 'name': s.get('name', s['id']), 'observed': s.get('observed', '')}
+                for s in active_sandboxes
+                if s.get('volume_id') == vol_id or (attached_id and s.get('id') == attached_id)
+            ]
+            attached_name = by_id.get(attached_id, {}).get('name', '') if attached_id else ''
+            state = row.get('state') if isinstance(row.get('state'), str) else 'available'
+            unsealed = row.get('unsealed') is True
+            result.append({
+                'id': vol_id,
+                'name': row.get('name', ''),
+                'project': row.get('project', project),
+                'owner': row.get('owner', ''),
+                'size_bytes': row.get('size_bytes', 0),
+                'state': state,
+                'attached_sandbox_id': attached_id,
+                'attached_sandbox_name': attached_name,
+                'attached_node_id': row.get('attached_node_id', ''),
+                'writer_epoch': row.get('writer_epoch', 0),
+                'sequence': row.get('sequence', 0),
+                'root': row.get('root', ''),
+                'lease_expires_at': row.get('lease_expires_at', ''),
+                'unsealed': unsealed,
+                'in_use': bool(refs) or state == 'attached' or bool(attached_id),
+                'referenced_sandboxes': refs,
+            })
+        return result
+
+    def create_volume(self, body):
+        object_body(body, ('name', 'size_gib', 'size_bytes'))
+        name = body.get('name')
+        if not valid_id(name):
+            raise APIError(400, 'invalid_volume', 'Volume name must start with a lowercase letter and use up to 63 lowercase letters, digits or hyphens.')
+        has_gib = 'size_gib' in body
+        has_bytes = 'size_bytes' in body
+        if has_gib == has_bytes:
+            raise APIError(400, 'invalid_volume', 'Specify either size_gib (1-1024) or 4096-aligned size_bytes.')
+        if has_gib:
+            size_gib = body['size_gib']
+            if type(size_gib) is not int or not 1 <= size_gib <= MAX_VOLUME_GIB:
+                raise APIError(400, 'invalid_volume', 'size_gib must be an integer between 1 and 1024.')
+            size_bytes = size_gib * GIB
+        else:
+            size_bytes = body['size_bytes']
+            if type(size_bytes) is not int or not 0 < size_bytes <= MAX_VOLUME_BYTES or size_bytes % 4096:
+                raise APIError(400, 'invalid_volume', 'size_bytes must be a positive 4096-byte multiple up to 1 TiB.')
+        try:
+            vol = self.lab().cli('volume', 'create', '--name', name, '--size-bytes', str(size_bytes))
+        except RuntimeError as error:
+            rejection = volume_cli_error(str(error))
+            if rejection:
+                raise rejection from None
+            raise
+        if not isinstance(vol, dict) or not valid_volume_id(vol.get('id')):
+            raise APIError(502, 'backend_unavailable', 'Invalid volume creation response.')
+        return vol
+
+    def delete_volume(self, volume_id):
+        if not valid_volume_id(volume_id):
+            raise APIError(400, 'invalid_volume', 'Invalid volume ID.')
+        try:
+            result = self.lab().cli('volume', 'delete', volume_id, '--yes')
+        except RuntimeError as error:
+            rejection = volume_cli_error(str(error))
+            if rejection:
+                raise rejection from None
+            raise
+        if not isinstance(result, dict):
+            raise APIError(502, 'backend_unavailable', 'Invalid volume deletion response.')
+        return result
+
+    def recover_volume_fence(self, volume_id, body):
+        if not valid_volume_id(volume_id):
+            raise APIError(400, 'invalid_volume', 'Invalid volume ID.')
+        object_body(body, ('writer_epoch', 'confirm'))
+        if body.get('confirm') is not True:
+            raise APIError(400, 'invalid_request', 'Fence recovery requires explicit confirm: true.')
+        epoch = body.get('writer_epoch')
+        if type(epoch) is not int or not 1 <= epoch < 2**64:
+            raise APIError(400, 'invalid_request', 'writer_epoch must be a positive integer.')
+        try:
+            result = self.lab().cli('volume', 'recover-fence', volume_id, '--writer-epoch', str(epoch), '--yes')
+        except RuntimeError as error:
+            rejection = volume_cli_error(str(error))
+            if rejection:
+                raise rejection from None
+            raise
+        if not isinstance(result, dict):
+            raise APIError(502, 'backend_unavailable', 'Invalid fence recovery response.')
+        return result
+
     def create(self, body):
-        object_body(body, ('name', 'node_id', 'request_id', 'vcpu', 'memory_mib', 'egress', 'mounts', 'security_tier'))
+        object_body(body, ('name', 'node_id', 'request_id', 'vcpu', 'memory_mib', 'disk_gib', 'disk',
+                           'volume_id', 'auto_bds_volume', 'egress', 'mounts', 'security_tier'))
         mounts = storage_mounts(body.get('mounts', []))
         # Keep legacy profile_id requests unchanged. Control also defaults any
         # managed mount without an explicit tier to S1 at assignment time.
@@ -1010,6 +1167,23 @@ class Console:
         tier = body.get('security_tier', 's1')
         if tier not in ('s0', 's1', 's2'):
             raise APIError(400, 'invalid_security_tier', STORAGE_ERRORS['invalid_security_tier'])
+        auto_bds = body.get('auto_bds_volume', False)
+        if type(auto_bds) is not bool:
+            raise APIError(400, 'invalid_volume', 'auto_bds_volume must be a boolean.')
+        volume_id = body.get('volume_id')
+        if volume_id is not None and not valid_volume_id(volume_id):
+            raise APIError(400, 'invalid_volume', 'Invalid volume ID.')
+        if volume_id and auto_bds:
+            raise APIError(400, 'invalid_volume', 'Choose either volume_id or auto_bds_volume.')
+        if 'disk_gib' in body and 'disk' in body:
+            raise APIError(400, 'invalid_request', 'Specify either disk_gib or disk, not both.')
+        raw_disk = body.get('disk_gib', body.get('disk'))
+        if raw_disk is None:
+            disk_gib = 4 if auto_bds else 1
+        else:
+            if type(raw_disk) is not int or not 1 <= raw_disk <= MAX_VOLUME_GIB:
+                raise APIError(400, 'invalid_volume', 'disk_gib must be an integer between 1 and 1024.')
+            disk_gib = raw_disk
         choice = body.get('egress')
         if not isinstance(choice, dict) or choice.get('mode') not in ('creator', 'relay', 'offline'):
             raise APIError(400, 'egress_choice_required', '请选择网络出口')
@@ -1043,6 +1217,9 @@ class Console:
                     if (not intent or intent.get('name') != name or intent.get('node') != node or
                             intent.get('security_tier', 's1') != tier or intent.get('egress', choice) != choice or
                             intent.get('mounts', []) != mounts or
+                            intent.get('auto_bds_volume', False) != auto_bds or
+                            (not auto_bds and intent.get('volume_id') != volume_id) or
+                            intent.get('disk_gib', 1) != disk_gib or
                             (intent.get('vcpu', 2), intent.get('memory_mib', 2048)) != (cpu, memory)):
                         raise APIError(409, 'idempotency_conflict', '该请求 ID 已用于其他操作')
                     return op
@@ -1059,6 +1236,8 @@ class Console:
             vm_sizing(body, defaults=True, runtime=capability['runtime'])
             if (cpu, memory) != (2, 2048) and not capability.get('resource_sizing'):
                 raise APIError(409, 'resource_sizing_unavailable', SIZING_ERRORS['resource_sizing_unavailable'])
+            if (volume_id or auto_bds) and (capability.get('bds') is not True or capability['runtime'] not in ('mac-vz', 'linux-firecracker')):
+                raise APIError(409, 'capability_mismatch', VOLUME_ERRORS['capability_mismatch'])
             remote = self.remote_target(lab, chosen)
             if remote:
                 self.remote_capacity(lab, operations, chosen)
@@ -1068,8 +1247,29 @@ class Console:
                     raise APIError(409, 'environment_unavailable', '本机镜像与目标节点运行时不匹配')
                 self.capacity(lab, operations, new_disk=True)
                 environment = lab.path / 'environment.json'
+            created_volume_id = None
+            if auto_bds:
+                prefix = name[:59].rstrip('-') if len(name) + 4 > 63 else name
+                vol_name = (prefix or 'vol') + '-vol'
+                try:
+                    vol = lab.cli('volume', 'create', '--name', vol_name, '--size-bytes', str(disk_gib * GIB))
+                except RuntimeError as error:
+                    rejection = volume_cli_error(str(error))
+                    if rejection:
+                        raise rejection from None
+                    raise
+                if not isinstance(vol, dict) or not valid_volume_id(vol.get('id')):
+                    raise APIError(502, 'backend_unavailable', 'Invalid volume creation response.')
+                created_volume_id = vol['id']
+                volume_id = created_volume_id
             intent = {'actor': self.request_actor(), 'egress': choice, 'name': name, 'node': node, 'idempotency_key': key,
                       'vcpu': cpu, 'memory_mib': memory}
+            if disk_gib != 1:
+                intent['disk_gib'] = disk_gib
+            if auto_bds:
+                intent['auto_bds_volume'] = True
+            if volume_id:
+                intent['volume_id'] = volume_id
             if send_tier:
                 intent['security_tier'] = tier
             if mounts:
@@ -1086,22 +1286,37 @@ class Console:
                         policy['egress_profile_id'] = choice['profile_id']
                     payload = {'name': name, 'node_id': node, 'runtime': capability['runtime'],
                                'environment': load(environment), 'network_policy': policy, 'mounts': mounts,
-                               'resources': {'vcpu': cpu, 'memory_mib': memory, 'disk_gib': 1}}
+                               'resources': {'vcpu': cpu, 'memory_mib': memory, 'disk_gib': disk_gib}}
+                    if volume_id:
+                        payload['volume_id'] = volume_id
                     if send_tier:
                         payload['security_tier'] = tier
                     _, op = self.control_request('POST', '/v1/sandboxes', payload, key)
                 else:
-                    op = lab.cli('create', name, *flags, '--no-wait', '--node', node, '--runtime', capability['runtime'],
-                                 '--environment', str(environment), '--cpu', str(cpu),
-                                 '--memory', str(memory), '--disk', '1', '--idempotency-key', key)
+                    cli_args = ['create', name, *flags, '--no-wait', '--node', node, '--runtime', capability['runtime'],
+                                '--environment', str(environment), '--cpu', str(cpu),
+                                '--memory', str(memory), '--disk', str(disk_gib), '--idempotency-key', key]
+                    if volume_id:
+                        cli_args.extend(['--volume', volume_id])
+                    op = lab.cli(*cli_args)
             except (APIError, RuntimeError) as error:
-                rejection = error if isinstance(error, APIError) else sizing_cli_error(str(error))
+                rejection = error if isinstance(error, APIError) else (sizing_cli_error(str(error)) or volume_cli_error(str(error)))
                 if rejection and (rejection.status in (400, 401, 403, 404, 409, 429)
                                   or rejection.code in ('control_auth_expired', 'kek_not_configured')):
                     lab.data['create_intents'].remove(intent)
                     lab.persist()
+                    if created_volume_id:
+                        raise APIError(rejection.status, rejection.code,
+                                       f'{rejection.message} (volume_id: {created_volume_id})',
+                                       volume_id=created_volume_id) from error
                     if rejection is not error:
                         raise rejection from error
+                if created_volume_id:
+                    status = rejection.status if rejection else 503
+                    code = rejection.code if rejection else 'backend_unavailable'
+                    msg = rejection.message if rejection else 'Sandbox creation failed after creating volume.'
+                    raise APIError(status, code, f'{msg} (volume_id: {created_volume_id})',
+                                   volume_id=created_volume_id) from error
                 raise
             self.reconcile(lab, [op])
             if op['sandbox_id'] not in lab.data['sandboxes']:
@@ -1406,11 +1621,11 @@ class Handler(BaseHTTPRequestHandler):
             self.validate_origin(required=post or delete or put)
             parsed = urlsplit(self.path)
             path = parsed.path
-            if (delete or path.startswith('/api/storage-')) and self.path != path:
-                raise APIError(400, 'invalid_path', 'Invalid storage path.')
+            if (delete or path.startswith('/api/storage-') or path == '/api/volumes' or path.startswith('/api/volumes/')) and self.path != path:
+                raise APIError(400, 'invalid_path', 'Invalid request path.')
             if put and not path.startswith('/api/storage-secrets/'):
                 raise APIError(404, 'not_found', 'Unknown route.')
-            if delete and not path.startswith('/api/storage-profiles/'):
+            if delete and not (path.startswith('/api/storage-profiles/') or path.startswith('/api/volumes/')):
                 raise APIError(404, 'not_found', 'Unknown route.')
             if not post and getattr(sso, 'public_site_url', None):
                 if path in ('/', '/index.html'):
@@ -1457,6 +1672,32 @@ class Handler(BaseHTTPRequestHandler):
                     raise APIError(400, 'invalid_request', 'Unexpected request body.')
                 body = self.body(MAX_STORAGE_BODY) if post or put else None
                 return self.respond(*c.storage(self.command, *route.groups(), body))
+            if path == '/api/volumes' or path.startswith('/api/volumes/'):
+                if self.headers.get_all('X-HBX-Project', [c.active_project()]) != [c.active_project()]:
+                    raise APIError(409, 'workspace_changed', 'Workspace changed.')
+                if path == '/api/volumes':
+                    if self.command == 'GET':
+                        if (self.headers.get('Transfer-Encoding') is not None or
+                                self.headers.get_all('Content-Length', ['0']) != ['0']):
+                            raise APIError(400, 'invalid_request', 'Unexpected request body.')
+                        return self.respond(200, c.list_volumes())
+                    if post:
+                        return self.respond(201, c.create_volume(self.body(MAX_STORAGE_BODY)))
+                    raise APIError(405, 'method', 'Unsupported method.')
+                vol_route = re.fullmatch(r'/api/volumes/(vol-[a-z0-9-]{1,59})(?:/(recover-fence))?', path)
+                if not vol_route:
+                    raise APIError(400, 'invalid_volume', 'Invalid volume ID or route.')
+                vol_id, vol_action = vol_route.groups()
+                if vol_action == 'recover-fence':
+                    if not post:
+                        raise APIError(405, 'method', 'POST required.')
+                    return self.respond(200, c.recover_volume_fence(vol_id, self.body(MAX_STORAGE_BODY)))
+                if delete:
+                    if (self.headers.get('Transfer-Encoding') is not None or
+                            self.headers.get_all('Content-Length', ['0']) != ['0']):
+                        raise APIError(400, 'invalid_request', 'Unexpected request body.')
+                    return self.respond(200, c.delete_volume(vol_id))
+                raise APIError(405, 'method', 'Unsupported method.')
             sharing_route = re.fullmatch(r'/api/sandboxes/([a-z][a-z0-9-]{0,62})/shares(/revoke)?', path)
             if not post:
                 if path == '/api/session':
@@ -1511,7 +1752,13 @@ class Handler(BaseHTTPRequestHandler):
             object_body(body, ())
             return self.respond(200, c.mounts(ident))
         except (APIError, TerminalError) as error:
-            self.respond(error.status, {'error': {'code': error.code, 'message': error.message}})
+            err_body = {'code': error.code, 'message': error.message}
+            vol_id = getattr(error, 'volume_id', None)
+            if vol_id:
+                err_body['volume_id'] = vol_id
+                self.respond(error.status, {'error': err_body, 'volume_id': vol_id})
+            else:
+                self.respond(error.status, {'error': err_body})
         except (BrokenPipeError, ConnectionResetError):
             pass  # A disconnected execution is not retried.
         except Exception as error:

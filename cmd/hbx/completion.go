@@ -23,7 +23,7 @@ var subcommands = map[string]string{
 	"metering": "summary ledger --scope --metric", "usage": "--scope --from --to",
 	"egress": "nodes profile set --stdin --creator",
 	"daemon": "--node --name --derp-map --upstream-file --managed --relay-endpoints --deny-hosts --clash-subscription-file --mihomo --mihomo-sha256", "operations": "--wait",
-	"create": "--egress --egress-node --egress-profile --clash-file --node --env-id --runtime --environment --from-snapshot --volume --mount --security-tier --storage --writable --cpu --memory --disk --idempotency-key --wait --no-wait --ready-timeout",
+	"create": "--egress --egress-node --egress-profile --clash-file --node --env-id --runtime --environment --from-snapshot --bds --volume --mount --security-tier --storage --writable --cpu --memory --disk --idempotency-key --wait --no-wait --ready-timeout",
 	"exec":   "--env-file --env -e --timeout --stdin --cwd --pty", "terminal": "--cols --rows",
 	"connect": "--listen", "port-forward": "--bind --derp-map", "revoke": "--id --kind",
 	"node":    "enrollment join connect status list doctor service warm-pool drain panic-stop",

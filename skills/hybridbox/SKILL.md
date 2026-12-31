@@ -17,7 +17,7 @@ Use this workflow from Claude Code, Codex, Cursor, Antigravity or OpenCode. Chec
 ## Work in a sandbox
 
 ```sh
-hbx create dev --egress offline --json
+hbx create dev --egress offline --bds --disk 8 --json
 hbx get dev --json
 hbx exec dev --cwd /workspace -- pwd
 hbx exec dev --env-file ./test.env -e MODE=test -- sh -c 'printf "%s\n" "$MODE"'
@@ -25,6 +25,8 @@ hbx port-forward dev 8080:3000
 ```
 
 With one eligible node and one compatible environment, `create` infers placement. Omit the name to generate one. If choices are ambiguous, use `hbx create dev --egress offline --node NODE_ID --env-id ENV_ID` and specify `--runtime` if necessary. Record the returned `sandbox_id` and use it in place of `dev`. Check observed state and readiness before executing.
+
+BDS is enabled by default in the control plane, Linux Firecracker node packages, and macOS 14+ Lima (`mac-vz` native VZ NBD), mounting `/dev/vdb` (`ext4`) automatically at `/workspace` (formatting empty volumes once and never reformatting existing volumes). Pass `--bds` to auto-create a BDS volume sized to `--disk` GiB, or attach an existing idle volume with `--volume VOLUME_ID` (`--bds` and `--volume` are mutually exclusive). Manage volumes with `hbx volume ls|create|get|delete|recover-fence` or in the Web console at `?view=volumes`. If `hbx create --bds` creates a volume and sandbox creation subsequently fails, read `error.volume_id` from stderr JSON to retry with `--volume` or delete it explicitly after approval.
 
 Keep guest argv after `--`. Explicit environment entries override the file. Avoid secrets in arguments, output and logs. With `--json`, exec stdout and stderr bytes are Base64. Preserve the guest exit status. Never replay a command or terminal input after an unknown result.
 

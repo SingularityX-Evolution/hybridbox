@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
@@ -93,6 +94,7 @@ func (a *app) create(ctx context.Context, args []string) error {
 	exitNode := fs.String("egress-node", "", "daemon ID or auto")
 	file := fs.String("clash-file", "", "private 0600 file with one proxy URL")
 	profile := fs.String("egress-profile", "", "sealed relay profile ID")
+	bds := fs.Bool("bds", false, "create and attach a Block Device Service volume sized to --disk GiB")
 	var volumeID string
 	fs.Func("volume", "attach a Block Device Service volume ID", func(id string) error {
 		if volumeID != "" || !protocol.ValidVolumeID(id) {
@@ -130,6 +132,12 @@ func (a *app) create(ctx context.Context, args []string) error {
 	if fs.NArg() > 1 || fs.NArg() == 1 && !protocol.ValidID(fs.Arg(0)) || *environment != "" && *envID != "" || wait.timeout <= 0 || *cpu < 1 || *memory < 256 || *disk < 1 {
 		return usageError("create [NAME] [--env-id ID | --environment FILE] requires a valid name, resources and positive timeout")
 	}
+	if *bds && volumeID != "" {
+		return usageError("choose --bds or --volume")
+	}
+	if *bds && *disk > 1024 {
+		return usageError("--bds requires --disk between 1 and 1024 GiB")
+	}
 	if *mode == "" {
 		return usageError("choose --egress creator (hbx daemon), clash (proxy URL), relay or offline")
 	}
@@ -148,10 +156,11 @@ func (a *app) create(ctx context.Context, args []string) error {
 		return e
 	}
 	defer c.Close()
-	if volumeID != "" && *runtime != "" && !protocol.VolumeRuntime(*runtime) {
-		return usageError("--volume requires mac-vz or linux-firecracker")
+	useVolume := volumeID != "" || *bds
+	if useVolume && *runtime != "" && !protocol.VolumeRuntime(*runtime) {
+		return usageError("--bds and --volume require mac-vz or linux-firecracker")
 	}
-	n, e := placementNode(ctx, c, cfg.Project, *node, *runtime, env.Arch, *trusted, volumeID != "")
+	n, e := placementNode(ctx, c, cfg.Project, *node, *runtime, env.Arch, *trusted, useVolume)
 	if e != nil {
 		return e
 	}
@@ -162,11 +171,13 @@ func (a *app) create(ctx context.Context, args []string) error {
 		}
 	}
 	if *runtime == "" {
-		names := eligibleRuntimes(n, env.Arch, *trusted, volumeID != "")
+		names := eligibleRuntimes(n, env.Arch, *trusted, useVolume)
 		if len(names) != 1 {
 			return usageError("cannot infer a unique available runtime; check hbx catalog and pass --runtime")
 		}
 		*runtime = names[0]
+	} else if *bds && !slices.Contains(eligibleRuntimes(n, env.Arch, *trusted, true), *runtime) {
+		return usageError("selected node and runtime do not report BDS volume support")
 	}
 	b := protocol.CreateSandboxRequest{SecurityTier: *tier, VolumeID: volumeID, Name: name, FromSnapshotID: fromSnapshot, NodeID: n.ID, Runtime: *runtime, Environment: env, Resources: protocol.Resources{VCPU: *cpu, MemoryMiB: *memory, DiskGiB: *disk}, TrustedLab: *trusted}
 	mountTargets := map[string]bool{}
@@ -211,15 +222,47 @@ func (a *app) create(ctx context.Context, args []string) error {
 		return e
 	}
 	b.NetworkPolicy = policy
+	var createdVolumeID string
+	if *bds {
+		prefix := name
+		if len(prefix)+4 > 63 {
+			prefix = strings.TrimRight(prefix[:59], "-")
+		}
+		if prefix == "" {
+			prefix = "vol"
+		}
+		vol, err := c.CreateVolume(ctx, protocol.VolumeCreateRequest{
+			Name:      prefix + "-vol",
+			SizeBytes: uint64(*disk) << 30,
+		})
+		if err != nil {
+			return err
+		}
+		if !protocol.ValidVolumeID(vol.ID) {
+			return fmt.Errorf("volume create returned invalid ID %q", vol.ID)
+		}
+		createdVolumeID = vol.ID
+		b.VolumeID = vol.ID
+	}
 	if wait.wait && !wait.skip {
 		a.waitProgress("allocating sandbox %s", name)
 	}
 	var op protocol.Operation
 	if e = c.Do(ctx, "POST", "/v1/sandboxes", b, &op, *idem); e != nil {
-		return fmt.Errorf("create request %s: %w", *idem, e)
+		err := fmt.Errorf("create request %s: %w", *idem, e)
+		if createdVolumeID != "" {
+			return &volumeAttachedError{volumeID: createdVolumeID, err: err}
+		}
+		return err
 	}
 	if wait.wait && !wait.skip {
-		return a.waitCreate(ctx, c, op, name, wait.timeout)
+		if err := a.waitCreate(ctx, c, op, name, wait.timeout); err != nil {
+			if createdVolumeID != "" {
+				return &volumeAttachedError{volumeID: createdVolumeID, err: err}
+			}
+			return err
+		}
+		return nil
 	}
 	return a.print(op)
 }

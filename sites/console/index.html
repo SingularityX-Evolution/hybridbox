@@ -29,6 +29,7 @@
     <symbol id="plugin-ossfs" viewBox="0 0 24 24"><path d="M3 5h18l-3 16H6zM3 5l9 10 9-10"/></symbol>
     <symbol id="plugin-sshfs" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m6 9 3 3-3 3m6 0h5"/></symbol>
     <symbol id="i-drive" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 13.5h18M7 16.3h.01M11 16.3h.01"/></symbol>
+    <symbol id="i-volume" viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="8" ry="3.2"/><path d="M4 6v12c0 1.8 3.6 3.2 8 3.2s8-1.4 8-3.2V6"/><path d="M4 12c0 1.8 3.6 3.2 8 3.2s8-1.4 8-3.2"/></symbol>
     <symbol id="i-up" viewBox="0 0 24 24"><path d="m6 10 6-6 6 6M12 4v16"/></symbol>
     <symbol id="i-left" viewBox="0 0 24 24"><path d="m14 6-6 6 6 6"/></symbol>
     <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
@@ -61,6 +62,7 @@
       <button class="rail-item" aria-current="page" data-view="sandboxes" data-i18n-label="nav.sandboxes" aria-label="实例"><svg class="icon" aria-hidden="true"><use href="#i-box"/></svg><span class="tip" aria-hidden="true"><span data-i18n="nav.sandboxes">实例</span> <kbd>g s</kbd></span><span class="rail-count" id="rail-count-sandboxes" aria-hidden="true"></span></button>
       <button class="rail-item" data-view="nodes" data-i18n-label="nav.computers" aria-label="计算节点"><svg class="icon" aria-hidden="true"><use href="#i-server"/></svg><span class="tip" aria-hidden="true"><span data-i18n="nav.computers">计算节点</span> <kbd>g c</kbd></span><span class="rail-count" id="rail-count-nodes" aria-hidden="true"></span></button>
       <button class="rail-item" id="storage-open" type="button" data-view="storage" disabled data-i18n-label="market.title" aria-label="存储插件"><svg class="icon" aria-hidden="true"><use href="#i-drive"/></svg><span class="tip" aria-hidden="true" data-i18n="market.title">存储插件</span></button>
+      <button class="rail-item" id="volumes-open" type="button" data-view="volumes" disabled data-i18n-label="nav.volumes" aria-label="云盘 (BDS)"><svg class="icon" aria-hidden="true"><use href="#i-volume"/></svg><span class="tip" aria-hidden="true"><span data-i18n="nav.volumes">云盘 (BDS)</span> <kbd>g v</kbd></span></button>
       <button class="rail-item" data-view="operations" data-i18n-label="nav.activity" aria-label="操作记录"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg><span class="tip" aria-hidden="true"><span data-i18n="nav.activity">操作记录</span> <kbd>g a</kbd></span><span class="rail-count" id="rail-count-operations" aria-hidden="true"></span></button>
       <button class="rail-item" id="nav-members" hidden data-view="members" data-i18n-label="nav.team" aria-label="团队"><svg class="icon" aria-hidden="true"><use href="#i-users"/></svg><span class="tip" aria-hidden="true"><span data-i18n="nav.team">团队</span> <kbd>g t</kbd></span><span class="rail-count" id="rail-count-members" aria-hidden="true"></span></button>
     </nav>
@@ -140,6 +142,22 @@
           </div>
         </div>
         <footer class="totals"><span class="mono" id="market-project"></span><span id="market-count"></span><span id="market-kek"></span></footer>
+      </section>
+      <section id="view-volumes" class="view" aria-labelledby="volumes-title" hidden>
+        <div class="scroll" id="volumes-scroll">
+          <div class="market-page">
+            <header class="market-head">
+              <div><h1 id="volumes-title" data-i18n="volumes.heading">云盘 (BDS)</h1><p class="quiet" data-i18n="volumes.intro">按需挂载到沙箱 /workspace 的云端块设备，实例停止后休眠且不占计算节点磁盘。</p></div>
+              <div class="market-actions">
+                <button class="icon-button" id="volumes-refresh" type="button" data-i18n-label="common.refresh" aria-label="刷新"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button>
+                <button class="button primary" id="volumes-create-open" type="button" data-i18n="volumes.new">+ 新建云盘</button>
+              </div>
+            </header>
+            <p id="volumes-error" class="notice error" role="alert" hidden></p>
+            <div id="volumes-body"></div>
+          </div>
+        </div>
+        <footer class="totals"><span class="mono" id="volumes-project"></span><span id="volumes-count"></span></footer>
       </section>
       <section id="view-members" class="view" aria-labelledby="title-members" hidden>
         <header class="place-head"><h1 id="title-members" data-i18n="nav.team">团队</h1><span id="members-count" class="quiet"></span><div class="head-actions"><button id="members-refresh" class="icon-button" type="button" data-i18n-label="team.refresh" aria-label="刷新成员" data-i18n-title="team.refresh" title="刷新成员"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button></div></header>
@@ -286,7 +304,30 @@
       <label><input type="radio" id="exit-offline" name="exit"><span data-i18n="create.egress.offline">离线（无公网）</span></label>
     </fieldset>
     <div class="pair"><div><label for="create-cpu">vCPU</label><input id="create-cpu" type="number" min="1" step="1" value="2" aria-describedby="create-sizing-help" required></div><div><label for="create-ram" data-i18n="create.memory">内存（MiB）</label><input id="create-ram" type="number" min="512" step="256" value="2048" aria-describedby="create-sizing-help" required></div></div>
-    <p id="create-sizing-help" class="help"></p><p class="help" data-i18n="create.note">工作盘 1 GiB，默认不挂载外部 FUSE 存储插件。</p>
+    <p id="create-sizing-help" class="help"></p>
+    <fieldset class="egress-choice workspace-disk-choice" id="workspace-disk-fieldset">
+      <legend data-i18n="create.disk.title">/workspace 磁盘模式</legend>
+      <label><input type="radio" id="disk-mode-bds" name="workspace_disk" value="bds"><span data-i18n="create.disk.bds">BDS 云盘（推荐 · 休眠零占盘）</span><span id="disk-bds-unavailable" class="quiet" data-i18n="create.disk.bdsUnavailable" hidden>（当前节点不支持）</span></label>
+      <div id="disk-bds-options" class="disk-suboptions" hidden>
+        <label><input type="radio" id="bds-sub-auto" name="bds_sub" value="auto" checked><span data-i18n="create.disk.bdsAuto">自动新建云盘</span></label>
+        <div id="bds-auto-config" class="disk-auto-config">
+          <div class="market-pills" id="create-disk-presets">
+            <button type="button" class="market-pill" id="create-disk-4" data-create-disk="4">4 GiB</button>
+            <button type="button" class="market-pill" id="create-disk-8" data-create-disk="8" aria-pressed="true">8 GiB</button>
+            <button type="button" class="market-pill" id="create-disk-16" data-create-disk="16">16 GiB</button>
+            <button type="button" class="market-pill" id="create-disk-32" data-create-disk="32">32 GiB</button>
+          </div>
+          <label class="storage-field"><span data-i18n="create.disk.size">云盘容量（GiB）</span><input id="create-disk-gib" type="number" min="1" max="1024" step="1" value="8"></label>
+        </div>
+        <label><input type="radio" id="bds-sub-existing" name="bds_sub" value="existing"><span data-i18n="create.disk.bdsExisting">挂载已有空闲云盘</span></label>
+        <div id="bds-existing-config" class="disk-existing-config" hidden>
+          <select id="create-volume-id" data-i18n-label="create.disk.pickVolume" aria-label="选择空闲云盘"></select>
+          <p id="create-volume-note" class="help" hidden></p>
+        </div>
+      </div>
+      <label><input type="radio" id="disk-mode-local" name="workspace_disk" value="local"><span data-i18n="create.disk.local">节点本地工作盘</span></label>
+      <p id="workspace-disk-note" class="help" data-i18n="create.note">工作盘 1 GiB，默认不挂载外部 FUSE 存储插件。</p>
+    </fieldset>
     <div class="block-head mount-heading"><h3 data-i18n="storage.mounts">存储挂载</h3><span id="mount-count" class="quiet" role="status"></span><button id="mount-manage" type="button" class="text-button" data-i18n="market.quick">+ 新建存储实例</button></div>
     <div id="mount-picker"></div>
     <div id="create-mounts"></div>
@@ -367,6 +408,33 @@
     <p id="invite-accept-error" class="field-error" role="alert" hidden></p>
     <footer class="dialog-foot"><button id="invite-accept-dismiss" type="button" class="button" data-i18n="invite.later">暂不加入</button><button id="invite-accept-confirm" type="button" class="button primary" data-i18n="invite.accept">接受并切换</button></footer>
   </dialog>
+
+  <dialog id="volume-create-dialog" class="dialog" aria-labelledby="volume-create-title"><form id="volume-create-form" novalidate autocomplete="off">
+    <header class="dialog-head"><h2 id="volume-create-title" data-i18n="volumes.newTitle">新建云盘 (BDS)</h2><button id="volume-create-close" class="icon-button" type="button" data-i18n-label="common.close" aria-label="关闭"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></header>
+    <label for="vol-name" data-i18n="create.name">名称</label>
+    <input id="vol-name" name="name" required pattern="[a-z][a-z0-9\-]{0,62}" maxlength="63" data-i18n-placeholder="volumes.namePlaceholder" placeholder="例如 my-volume" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="vol-name-help">
+    <p id="vol-name-help" class="help" data-i18n="volumes.nameHelp">小写字母开头，可用数字和连字符，最多 63 个字符。</p>
+    <label for="vol-size" data-i18n="volumes.size">容量（GiB）</label>
+    <div class="market-pills" id="vol-size-presets">
+      <button type="button" class="market-pill" id="vol-size-4" data-vol-size="4">4 GiB</button>
+      <button type="button" class="market-pill" id="vol-size-8" data-vol-size="8" aria-pressed="true">8 GiB</button>
+      <button type="button" class="market-pill" id="vol-size-16" data-vol-size="16">16 GiB</button>
+      <button type="button" class="market-pill" id="vol-size-32" data-vol-size="32">32 GiB</button>
+    </div>
+    <input id="vol-size" name="size_gib" type="number" min="1" max="1024" step="1" value="8" required aria-describedby="vol-size-help">
+    <p id="vol-size-help" class="help" data-i18n="volumes.sizeHelp">支持 1–1024 GiB 整数容量。</p>
+    <p id="volume-create-error" class="field-error" role="alert" hidden></p>
+    <footer class="dialog-foot"><button id="volume-create-cancel" type="button" class="button" data-i18n="common.cancel">取消</button><button id="volume-create-submit" type="submit" class="button primary" data-i18n="volumes.createSubmit">创建云盘</button></footer>
+  </form></dialog>
+
+  <dialog id="volume-recover-dialog" class="dialog" aria-labelledby="volume-recover-title"><form id="volume-recover-form" novalidate>
+    <header class="dialog-head"><h2 id="volume-recover-title" data-i18n="volumes.recoverTitle">栅栏恢复</h2><button id="volume-recover-close" class="icon-button" type="button" data-i18n-label="common.close" aria-label="关闭"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></header>
+    <p class="notice error" data-i18n="volumes.recoverWarning">栅栏恢复会丢弃上一写入者尚未发布的本地数据。请先确认旧计算节点上的写入已完全停止，再执行恢复。</p>
+    <dl class="facts"><dt data-i18n="create.name">名称</dt><dd id="vol-recover-name">—</dd><dt data-i18n="volumes.id">云盘 ID</dt><dd class="mono" id="vol-recover-id">—</dd><dt data-i18n="volumes.recoverEpoch">写入代次（Writer Epoch）</dt><dd class="mono" id="vol-recover-epoch">—</dd></dl>
+    <label class="check"><input id="vol-recover-confirm" type="checkbox"><span data-i18n="volumes.recoverCheck">我已确认旧写入节点已停止，并接受丢弃未封存数据</span></label>
+    <p id="volume-recover-error" class="field-error" role="alert" hidden></p>
+    <footer class="dialog-foot"><button id="volume-recover-cancel" type="button" class="button" data-i18n="common.cancel">取消</button><button id="volume-recover-submit" type="submit" class="button primary" data-i18n="volumes.recoverSubmit" disabled>确认栅栏恢复</button></footer>
+  </form></dialog>
 
   <div id="toast" class="toast" role="status" hidden></div>
 </body>

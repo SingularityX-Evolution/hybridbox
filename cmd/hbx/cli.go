@@ -65,7 +65,7 @@ func takesCommandValue(name string, rest []string) bool {
 		return false
 	}
 	switch strings.TrimLeft(name, "-") {
-	case "offline", "read-only", "h", "help", "all", "all-users", "allow-trusted-lab", "check", "destroy-workdisk", "dev", "dry-run",
+	case "bds", "offline", "read-only", "h", "help", "all", "all-users", "allow-trusted-lab", "check", "destroy-workdisk", "dev", "dry-run",
 		"managed", "allow-insecure-proxy-auth", "force", "foreground", "no-browser", "no-wait", "pty", "stdin", "token-stdin",
 		"refresh-host-key", "remove", "trusted-lab", "unlimited-vms", "writable", "write", "y", "yes":
 		return false
@@ -176,6 +176,17 @@ func usagef(format string, args ...any) error { return &cliError{2, fmt.Errorf(f
 func usageError(s string) error               { return &cliError{2, errors.New(s)} }
 func missing(s string) error                  { return &cliError{4, errors.New(s)} }
 
+type volumeAttachedError struct {
+	volumeID string
+	err      error
+}
+
+func (e *volumeAttachedError) Error() string {
+	return fmt.Sprintf("%s (created volume_id=%s; reuse with --volume %s or delete with hbx volume delete %s --yes)", e.err.Error(), e.volumeID, e.volumeID, e.volumeID)
+}
+
+func (e *volumeAttachedError) Unwrap() error { return e.err }
+
 type errorDetail struct {
 	Dispatched *bool  `json:"dispatched,omitempty"`
 	Outcome    string `json:"outcome,omitempty"`
@@ -183,6 +194,7 @@ type errorDetail struct {
 	Reason     string `json:"reason,omitempty"`
 	Code       string `json:"code"`
 	Message    string `json:"message"`
+	VolumeID   string `json:"volume_id,omitempty"`
 	Exit       int    `json:"exit_code"`
 	Retryable  bool   `json:"retryable"`
 	Status     int    `json:"http_status,omitempty"`
@@ -202,6 +214,10 @@ func classify(err error) errorDetail {
 		return errorDetail{Code: "transient_not_ready", Outcome: "not_dispatched", Dispatched: new(bool), Exit: 5, Retryable: true, Stage: "rejected_pre_dispatch", Reason: reason, Message: err.Error()}
 	}
 	d := errorDetail{Message: err.Error(), Exit: 1}
+	var ve *volumeAttachedError
+	if errors.As(err, &ve) {
+		d.VolumeID = ve.volumeID
+	}
 	var cli *cliError
 	var api *client.Error
 	var ex *exitError

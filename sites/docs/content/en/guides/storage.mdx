@@ -3,9 +3,28 @@ title: Workspaces, snapshots and storage
 description: The /workspace disk, Type A encrypted cross-architecture snapshots, copy-on-write disks and optional external storage profiles in Hybridbox, and the limits of each.
 ---
 
-## The work disk
+## The work disk and BDS cloud volumes
 
 Every sandbox has a `/workspace` disk for code, environment files and build output. It survives a normal stop and a compute delete. Files you write outside `/workspace` live in the writable layer (Linux) or the system-disk clone (Mac) and are not part of snapshots.
+
+[Block Device Service (BDS)](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/bds-architecture.md) is enabled by default in the control plane, Linux Firecracker node packages, and macOS 14+ Lima (`mac-vz` native Virtualization.framework NBD). On both platforms, attaching a BDS volume presents `/dev/vdb` (`ext4`) and mounts it automatically at `/workspace`. Hybridbox formats an uninitialized empty volume on first boot and never reformats an existing volume. Stopped sandboxes hibernate their BDS volume with zero node disk usage.
+
+### Manage BDS volumes in the Web console and CLI
+
+- Open **Volumes (BDS)** (`?view=volumes`) in the left navigation rail (or search in `⌘K` / `Ctrl+K`) to create volumes (`4 / 8 / 16 / 32 GiB` presets or `1–1024 GiB`), copy volume IDs, inspect `Hibernated` / `Attached` status and `Epoch` / `Seq`, delete unreferenced idle volumes, or run an explicit two-step **Recover Fence** when an abnormal node shutdown leaves a volume `Unsealed`.
+- In **Create sandbox**, nodes reporting BDS capability default to **BDS Cloud Volume** (either auto-creating a new volume or attaching an existing idle volume). Nodes without BDS capability automatically fall back to the local node work disk.
+- From the CLI, pass `--bds` to automatically create and attach a volume sized to `--disk` GiB, or attach an existing volume with `--volume VOLUME_ID` (mutually exclusive):
+
+```sh
+hbx create dev-box --egress offline --bds --disk 16 --wait
+hbx volume ls --json
+hbx volume create data-vol --size-bytes 8589934592
+hbx create dev-box-2 --egress offline --volume VOLUME_ID --wait
+hbx volume delete VOLUME_ID --yes
+hbx volume recover-fence VOLUME_ID --writer-epoch EPOCH --yes
+```
+
+If `hbx create --bds` creates a volume and sandbox allocation fails afterward, the CLI and Web console keep the volume intact and report its `volume_id` so you can retry with `--volume` or delete it explicitly.
 
 ## Copy-on-write disks
 

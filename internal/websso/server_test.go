@@ -788,3 +788,84 @@ func TestRejectInvalidAvatarOrigins(t *testing.T) {
 		}
 	}
 }
+
+func TestVolumesProxyRoutes(t *testing.T) {
+	f := setup(t)
+	cookie, csrf := f.login("alice")
+	var gotMethod, gotPath string
+	f.observeBridge = func(r *http.Request) {
+		gotMethod, gotPath = r.Method, r.URL.Path
+	}
+
+	for _, tc := range []struct {
+		method, path, body string
+	}{
+		{"GET", "/api/volumes", ""},
+		{"POST", "/api/volumes", `{"name":"work","size_gib":8}`},
+		{"DELETE", "/api/volumes/vol-abc123", ""},
+		{"POST", "/api/volumes/vol-abc123/recover-fence", `{"writer_epoch":2,"confirm":true}`},
+	} {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			gotMethod, gotPath = "", ""
+			r := httptest.NewRequest(tc.method, f.s.cfg.PublicOrigin+tc.path, strings.NewReader(tc.body))
+			r.AddCookie(cookie)
+			r.Header.Set("Origin", f.s.cfg.PublicOrigin)
+			r.Header.Set("Sec-Fetch-Site", "same-origin")
+			r.Header.Set("X-HBX-Project", "test-project")
+			if tc.method != "GET" {
+				r.Header.Set("X-CSRF-Token", csrf)
+			}
+			if tc.body != "" {
+				r.Header.Set("Content-Type", "application/json")
+			}
+			w := httptest.NewRecorder()
+			f.s.Handler().ServeHTTP(w, r)
+			if w.Code != 200 || gotMethod != tc.method || gotPath != tc.path {
+				t.Fatalf("unexpected proxy result: code=%d got=%s %s body=%s", w.Code, gotMethod, gotPath, w.Body.String())
+			}
+			if f.forwarded.Get("Origin") != f.s.cfg.PublicOrigin || f.forwarded.Get("X-HBX-Project") != "test-project" || f.forwarded.Get("X-CSRF-Token") != csrf || f.forwarded.Get("X-Sbx-CSRF") != csrf {
+				t.Fatalf("missing forwarded security headers: %+v", f.forwarded)
+			}
+		})
+	}
+
+	// Missing CSRF on mutation must be rejected before reaching upstream.
+	gotMethod, gotPath = "", ""
+	for _, tc := range []struct{ method, path string }{
+		{"POST", "/api/volumes"},
+		{"DELETE", "/api/volumes/vol-abc123"},
+		{"POST", "/api/volumes/vol-abc123/recover-fence"},
+	} {
+		r := httptest.NewRequest(tc.method, f.s.cfg.PublicOrigin+tc.path, strings.NewReader(`{}`))
+		r.AddCookie(cookie)
+		r.Header.Set("Origin", f.s.cfg.PublicOrigin)
+		w := httptest.NewRecorder()
+		f.s.Handler().ServeHTTP(w, r)
+		if w.Code != 403 || gotMethod != "" {
+			t.Fatalf("%s %s without CSRF: code=%d reached=%s", tc.method, tc.path, w.Code, gotMethod)
+		}
+	}
+
+	// Mismatched project header must return 409 before reaching upstream.
+	r := httptest.NewRequest("GET", f.s.cfg.PublicOrigin+"/api/volumes", nil)
+	r.AddCookie(cookie)
+	r.Header.Set("X-HBX-Project", "other-project")
+	w := httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	if w.Code != 409 || gotMethod != "" {
+		t.Fatalf("project mismatch: code=%d reached=%s", w.Code, gotMethod)
+	}
+
+	// Request body exceeding 64 KiB must be rejected with 413 before reaching upstream.
+	oversized := `{"name":"` + strings.Repeat("a", 65<<10) + `"}`
+	r = httptest.NewRequest("POST", f.s.cfg.PublicOrigin+"/api/volumes", strings.NewReader(oversized))
+	r.AddCookie(cookie)
+	r.Header.Set("Origin", f.s.cfg.PublicOrigin)
+	r.Header.Set("X-CSRF-Token", csrf)
+	r.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	if w.Code != 413 || gotMethod != "" {
+		t.Fatalf("oversized body: code=%d reached=%s", w.Code, gotMethod)
+	}
+}
