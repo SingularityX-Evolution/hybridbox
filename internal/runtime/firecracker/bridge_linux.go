@@ -66,7 +66,7 @@ func (a *Adapter) startBridge(ctx context.Context, b protocol.Sandbox) (string, 
 
 type remoteDrive struct {
 	control, data *net.UnixConn
-	size          uint64
+	layout        workspaceLayout
 }
 
 func connectDrive(in driveInput, b protocol.Sandbox) (*remoteDrive, error) {
@@ -103,7 +103,7 @@ func connectDrive(in driveInput, b protocol.Sandbox) (*remoteDrive, error) {
 	if err = binary.Write(c, binary.BigEndian, bridgeBinding(b)); err != nil {
 		return nil, err
 	}
-	if err = binary.Read(c, binary.BigEndian, &d.size); err != nil || d.size == 0 || d.size > protocol.MaxVolumeBytes || d.size%bds.PageSize != 0 {
+	if err = binary.Read(c, binary.BigEndian, &d.layout); err != nil || d.layout.Size == 0 || d.layout.Size > protocol.MaxVolumeBytes || d.layout.Size%bds.PageSize != 0 || d.layout.Initialize && b.VolumeWriterEpoch != 1 {
 		return nil, bds.ErrRange
 	}
 	ok = true
@@ -111,7 +111,7 @@ func connectDrive(in driveInput, b protocol.Sandbox) (*remoteDrive, error) {
 }
 
 func (d *remoteDrive) attach(ctx context.Context, policy BDSDrive) (dataDevice, error) {
-	return bds.AttachKernelConn(ctx, d.size, bds.KernelConfig{Slots: policy.Slots, RequestTimeout: remoteRequestTimeout}, func() (*net.UnixConn, error) {
+	return bds.AttachKernelConn(ctx, d.layout.Size, bds.KernelConfig{Slots: policy.Slots, RequestTimeout: remoteRequestTimeout}, func() (*net.UnixConn, error) {
 		if d.data == nil {
 			return nil, bds.ErrFenced
 		}

@@ -19,6 +19,7 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/firecracker"
+	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/macvz"
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
 )
 
@@ -193,13 +194,14 @@ func (m *remoteManifest) renew(ctx context.Context, deadline time.Time, done cha
 // the writer without authorizing takeover. Hibernate is the clean handoff.
 type VolumeSession struct {
 	*bds.Volume
-	authority *remoteManifest
-	closeIdle func()
-	retire    func()
-	cancel    context.CancelFunc
-	done      chan struct{}
-	mu        sync.Mutex
-	closed    bool
+	initialize bool
+	authority  *remoteManifest
+	closeIdle  func()
+	retire     func()
+	cancel     context.CancelFunc
+	done       chan struct{}
+	mu         sync.Mutex
+	closed     bool
 }
 
 // OpenRemoteVolume binds both metadata and immutable I/O to the same
@@ -261,6 +263,7 @@ func OpenVolume(ctx context.Context, c VolumeControl, b VolumeBinding, dir strin
 		return nil, err
 	}
 	s.Volume = v
+	s.initialize = r.NewWriter && r.WriterEpoch == 1 && r.Root == "" && r.Sequence == 0
 	return s, nil
 }
 
@@ -302,6 +305,8 @@ func (s *VolumeSession) Hibernate(ctx context.Context) error {
 	return nil
 }
 
+func (s *VolumeSession) CanInitialize() bool { return s.initialize }
+
 func (s *VolumeSession) Size() uint64 { return s.authority.size }
 
 func (a *agent) withVolume(ctx context.Context, c protocol.Command) context.Context {
@@ -310,14 +315,21 @@ func (a *agent) withVolume(ctx context.Context, c protocol.Command) context.Cont
 	a.mu.RUnlock()
 	b := c.Sandbox
 	binding := VolumeBinding{VolumeID: b.VolumeID, NodeID: b.NodeID, SandboxID: b.ID, InstanceID: a.instanceID, NodeLeaseEpoch: lease.Epoch, WriterEpoch: b.VolumeWriterEpoch}
-	return firecracker.WithVolume(ctx, lifetime, func() (firecracker.RemoteSession, error) {
-		if b.NodeID != a.cfg.Client.NodeID || !protocol.ValidVolumeID(b.VolumeID) || b.Runtime != "linux-firecracker" || lease.InstanceID != a.instanceID || b.VolumeWriterEpoch == 0 || !a.current(c) {
+	open := func() (*VolumeSession, error) {
+		if b.NodeID != a.cfg.Client.NodeID || !protocol.ValidVolumeID(b.VolumeID) || !protocol.VolumeRuntime(b.Runtime) || lease.InstanceID != a.instanceID || b.VolumeWriterEpoch == 0 || !a.current(c) {
 			return nil, bds.ErrFenced
 		}
-		return openManagedVolume(a.cfg.StateDir, binding, func(dir string) (*VolumeSession, error) {
-			return OpenRemoteVolume(lifetime, a.control, binding, dir)
-		})
-	})
+		return OpenManagedRemoteVolume(lifetime, a.control, binding, a.cfg.StateDir)
+	}
+	if b.Runtime == "mac-vz" {
+		return macvz.WithVolume(ctx, lifetime, b, func() (macvz.RemoteSession, error) { return open() })
+	}
+	return firecracker.WithVolume(ctx, lifetime, func() (firecracker.RemoteSession, error) { return open() })
+}
+
+// OpenManagedRemoteVolume retires only the agent-owned epoch after release.
+func OpenManagedRemoteVolume(ctx context.Context, c *client.Client, b VolumeBinding, stateDir string) (*VolumeSession, error) {
+	return openManagedVolume(stateDir, b, func(dir string) (*VolumeSession, error) { return OpenRemoteVolume(ctx, c, b, dir) })
 }
 
 // Only agent-owned epoch directories can be retired. Callers of OpenVolume

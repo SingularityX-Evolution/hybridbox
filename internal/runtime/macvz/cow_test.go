@@ -33,6 +33,9 @@ type vzWarmRunner struct {
 
 func (f *vzWarmRunner) Run(_ context.Context, _ []string, in []byte, bin string, args ...string) ([]byte, error) {
 	cmd := args[len(args)-1]
+	if cmd == "--hbx-vz-nbd" {
+		return nil, errors.New("unpatched Lima")
+	}
 	switch bin {
 	case "ssh-keygen":
 		if err := os.WriteFile(cmd, []byte("new"), 0600); err != nil {

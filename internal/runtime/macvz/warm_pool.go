@@ -51,8 +51,22 @@ func (a *Adapter) finishBlank(ctx context.Context, r record) error {
 }
 
 func (a *Adapter) WarmPoolStatus(context.Context) protocol.WarmPoolStatus { return a.pool.Status() }
-func (a *Adapter) Close() error                                           { return a.pool.Close() }
+func (a *Adapter) Close() error {
+	err := a.pool.Close()
+	a.drives.Range(func(key, value any) bool {
+		if a.drives.CompareAndDelete(key, value) {
+			d := value.(*managedDrive)
+			d.listener.Close()
+			err = errors.Join(err, d.session.Close())
+		}
+		return true
+	})
+	return err
+}
 func (a *Adapter) ClaimWarmVM(ctx context.Context, s protocol.Sandbox) (protocol.RuntimeState, bool, error) {
+	if s.VolumeID != "" {
+		return protocol.RuntimeState{}, false, nil
+	}
 	return a.pool.Claim(ctx, s)
 }
 func (a *Adapter) ConfigureWarmPool(ctx context.Context, specs []protocol.WarmPoolBucket, recipes map[string]protocol.Environment) error {

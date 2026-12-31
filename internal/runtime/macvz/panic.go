@@ -117,7 +117,18 @@ func (a *Adapter) PanicStopLocked(ctx context.Context, id string, destroy bool) 
 	if err := a.write(r); err != nil {
 		return "", err
 	}
+	if r.VolumePending {
+		if _, err := a.waitStopped(ctx, r); err != nil {
+			return "", err
+		}
+		if err := a.finishDrive(ctx, &r, false); err != nil {
+			return "", err
+		}
+	}
 	if destroy {
+		if r.Sandbox.VolumeID != "" {
+			return "", errors.New("managed workspaces require volume deletion")
+		}
 		if err := a.destroyWorkspace(ctx, r); err != nil {
 			return "", err
 		}

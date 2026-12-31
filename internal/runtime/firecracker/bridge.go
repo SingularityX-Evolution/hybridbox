@@ -19,10 +19,15 @@ import (
 type RemoteSession interface {
 	ServeConn(context.Context, net.Conn) error
 	Size() uint64
+	CanInitialize() bool
 	Hibernate(context.Context) error
 	Close() error
 }
 
+type workspaceLayout struct {
+	Size       uint64
+	Initialize bool
+}
 type sessionKey struct{}
 type sessionSource struct {
 	lifetime context.Context
@@ -109,7 +114,7 @@ func (s sessionSource) serve(control, data net.Conn) error {
 		return err
 	}
 	defer session.Close()
-	if err = binary.Write(control, binary.BigEndian, session.Size()); err != nil {
+	if err = binary.Write(control, binary.BigEndian, workspaceLayout{session.Size(), session.CanInitialize()}); err != nil {
 		return err
 	}
 	if err = control.SetDeadline(time.Time{}); err != nil {

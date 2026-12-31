@@ -158,7 +158,7 @@ func (h *Helper) bootCalls(r fcRecord) []bootCall {
 		}},
 	}
 	if r.Sandbox.VolumeID != "" {
-		calls = slices.Insert(calls, 3, h.dataCall())
+		calls[3] = h.dataCall()
 	}
 	if r.overlay() {
 		if r.Origin == "" {

@@ -447,6 +447,7 @@ func linuxFixture(t *testing.T, origin, arch string) (*Release, func() SignedRel
 	r.Environment.Kernel = LinuxKernelURL(r.Environment.Image, arch)
 	r.Environment.KernelSHA256 = r.Environment.ImageSHA256
 	r.Artifacts[4].URL = r.Environment.Image
+	r.Artifacts = append(r.Artifacts, Artifact{Name: "firecracker-helper", URL: origin + "/downloads/sbx-firecracker-helper-linux-" + arch, SHA256: r.Environment.ImageSHA256, Size: 4, Format: "file"})
 	r.Artifacts[1] = Artifact{Name: "kernel", URL: r.Environment.Kernel, SHA256: r.Environment.KernelSHA256, Size: 4, Format: "file"}
 	pub, key, _ := ed25519.GenerateKey(rand.Reader)
 	sign := func() SignedRelease {

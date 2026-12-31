@@ -27,6 +27,7 @@ func (a *app) control(ctx context.Context, args []string) error {
 	if args[0] == "serve" {
 		m2 = applyM2ControlFlags(fs)
 	}
+	disableBDS := fs.Bool("disable-bds", false, "disable automatic BDS object storage")
 	objects := fs.String("bds-config", "", "private BDS object service JSON file")
 	state := fs.String("state", ".hbx/control", "private state directory")
 	output := fs.String("output", "", "new backup directory")
@@ -170,6 +171,12 @@ func (a *app) control(ctx context.Context, args []string) error {
 	}
 	if e = m2(&cfg); e != nil {
 		return e
+	}
+	if *objects == "" && !*disableBDS {
+		cfg.VolumeObjects, e = control.DefaultVolumeObjects(cfg)
+		if e != nil {
+			return e
+		}
 	}
 	if e = configureRemoteProvider(&cfg, *remoteProvider); e != nil {
 		return e

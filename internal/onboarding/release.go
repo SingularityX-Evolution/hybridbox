@@ -38,6 +38,7 @@ func requiredArtifactFiles(platform, arch string) map[string]string {
 		files["lima"] = "lima.tar.gz"
 	} else {
 		files["kernel"] = "vmlinux"
+		files["firecracker-helper"] = "sbx-firecracker-helper"
 	}
 	return files
 }
@@ -416,6 +417,9 @@ func hostRelease(en SignedRelease, platform, arch string) (Release, error) {
 const LinuxKernelPath = "/var/lib/hybridbox/images/vmlinux"
 
 func linuxHostFile(name string) string {
+	if name == "firecracker-helper" {
+		return "/usr/local/libexec/sbx-firecracker-helper"
+	}
 	if name == "kernel" {
 		return LinuxKernelPath
 	}

@@ -122,7 +122,10 @@ func TestCreateSendsRequestedResources(t *testing.T) {
 	config := remoteCLIConfig(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == "GET" && r.URL.Path == "/v1/nodes":
-			_ = json.NewEncoder(w).Encode([]protocol.Node{{ID: "node-one", Name: "studio"}})
+			_ = json.NewEncoder(w).Encode([]protocol.Node{
+				{ID: "node-one", Name: "studio", Capabilities: []protocol.Capability{{Runtime: "mac-vz", Arch: "arm64", BDS: true, Available: true, NetworkIsolation: true}}},
+				{ID: "node-two", Name: "linux", Capabilities: []protocol.Capability{{Runtime: "linux-firecracker", Arch: "arm64", BDS: true, Available: true, NetworkIsolation: true}}},
+			})
 		case r.Method == "POST" && r.URL.Path == "/v1/sandboxes":
 			if err := json.NewDecoder(r.Body).Decode(&created); err != nil {
 				t.Error(err)
@@ -147,10 +150,14 @@ func TestCreateSendsRequestedResources(t *testing.T) {
 		t.Fatalf("create request mismatch: %+v key=%q", created, idem)
 	}
 	args := []string{"create", "research", "--egress", "offline", "--no-wait", "--node", "node-one", "--environment", env, "--volume", "vol-data"}
-	if _, _, err = callRemoteCLI(config, args, ""); err != nil || created.VolumeID != "vol-data" || created.Runtime != "linux-firecracker" {
+	if _, _, err = callRemoteCLI(config, args, ""); err != nil || created.VolumeID != "vol-data" || created.Runtime != "mac-vz" {
 		t.Fatalf("volume create: %+v %v", created, err)
 	}
-	for _, extra := range [][]string{{"--volume", "vol-two"}, {"--runtime", "mac-vz"}} {
+	args[6] = "node-two"
+	if _, _, err = callRemoteCLI(config, args, ""); err != nil || created.VolumeID != "vol-data" || created.Runtime != "linux-firecracker" {
+		t.Fatalf("Linux volume create: %+v %v", created, err)
+	}
+	for _, extra := range [][]string{{"--volume", "vol-two"}, {"--runtime", "linux-gpu"}} {
 		if _, _, err = callRemoteCLI(config, append(args, extra...), ""); err == nil {
 			t.Fatal("invalid volume attachment accepted")
 		}

@@ -191,7 +191,7 @@ func (a *Adapter) start(ctx context.Context, action string, s protocol.Sandbox, 
 		}
 		defer closeBridge()
 		q.Bridge = id
-		// A private rootfs lets us move the workspace to vdc before first boot.
+		// Disable automatic repair and mount on the private rootfs.
 		q.CoW = protocol.CoWModeCopy
 	}
 	r, e := a.call(ctx, q)

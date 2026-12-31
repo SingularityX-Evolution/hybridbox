@@ -1,6 +1,6 @@
 #!/bin/sh
 # The packager inserts a pinned CLI and release digest per target.
-# This bootstrap downloads only the pinned CLI. The CLI verifies the signed
+# The bootstrap pins both the CLI and the Linux block worker. The CLI verifies the signed
 # component release, pairs this exact key, and installs the user Agent service.
 set -eu
 umask 077
@@ -75,7 +75,7 @@ case "$hbx_free_kib:$hbx_size" in *[!0-9:]*|:*) echo 'Cannot verify available di
 hbx_needed_kib=$((20971520 + (hbx_size + 1023) / 1024))
 [ "$hbx_free_kib" -ge "$hbx_needed_kib" ] || { echo 'CLI bootstrap would leave less than 20 GiB free; free reconstructible caches first.' >&2; exit 1; }
 hbx_temporary=$(mktemp -d "$hbx_state/.bootstrap.XXXXXXXX")
-trap 'rm -f "$hbx_temporary/hbx" "$hbx_temporary/release.json"; rmdir "$hbx_temporary" 2>/dev/null || true' 0
+trap 'rm -f "$hbx_temporary/hbx" "$hbx_temporary/worker" "$hbx_temporary/release.json"; rmdir "$hbx_temporary" 2>/dev/null || true' 0
 trap 'exit 130' INT
 trap 'exit 143' HUP TERM
 # Check the exact signed envelope pinned by this installer. The CLI verifies
@@ -128,6 +128,73 @@ mkdir -p "$hbx_state/bin"
 [ "$(directory_mode "$hbx_state/bin")" = 700 ] || { echo 'CLI directory must have mode 0700.' >&2; exit 1; }
 [ ! -e "$hbx_state/bin/hbx" ] || [ -f "$hbx_state/bin/hbx" ] || { echo 'Refusing non-file CLI path.' >&2; exit 1; }
 [ ! -L "$hbx_state/bin/hbx" ] || { echo 'Refusing existing CLI symlink.' >&2; exit 1; }
+# Firecracker installations already require an administrator-provisioned
+# jailer, host policy and dedicated agent account. Transport-only enrollment
+# never elevates. Never grant the agent a new sudoers rule.
+if [ -n "$hbx_driver" ] && [ -x /usr/local/libexec/sbx-host-helper ]; then
+    hbx_worker=/usr/local/libexec/sbx-firecracker-helper
+    if [ ! -f "$hbx_worker" ] || [ "$(sha256 "$hbx_worker")" != "$hbx_driver" ] ||
+       ! python3 -I -c 'import json, sys
+p = json.load(open("/etc/hybridbox/host-helper.json"))
+sys.exit(not (p.get("bds_helper_sha256") == sys.argv[1] and p.get("bds_slots")))' "$hbx_driver" 2>/dev/null; then
+        curl --fail --silent --show-error --proto '=https' --tlsv1.2 --max-time 180 --retry 3 --max-filesize 134217728 \
+            "$hbx_origin/downloads/sbx-firecracker-helper-$hbx_suffix" -o "$hbx_temporary/worker"
+        [ "$(sha256 "$hbx_temporary/worker")" = "$hbx_driver" ] || { echo 'BDS worker checksum mismatch.' >&2; exit 1; }
+        echo 'Administrator access required to install the pinned Firecracker block worker.' >&2
+        hbx_setup=$(cat <<'PY'
+import hashlib, json, os, pathlib, stat, sys, tempfile
+
+worker = pathlib.Path('/usr/local/libexec/sbx-firecracker-helper')
+policy = pathlib.Path('/etc/hybridbox/host-helper.json')
+for target in (worker, policy):
+    for parent in target.parents:
+        st = parent.lstat()
+        if st.st_uid or not stat.S_ISDIR(st.st_mode) or st.st_mode & 0o022:
+            raise SystemExit('Untrusted host configuration directory')
+st = policy.lstat()
+if st.st_uid or not stat.S_ISREG(st.st_mode) or st.st_mode & 0o022:
+    raise SystemExit('A root-owned Firecracker policy is required')
+cfg = json.loads(policy.read_bytes())
+if cfg['agent_uid'] != int(sys.argv[2]) or cfg['uid'] == cfg['agent_uid']:
+    raise SystemExit('Expected separate, matching agent and VMM accounts')
+with sys.stdin.buffer as source:
+    binary = source.read(134217729)
+if len(binary) > 134217728 or hashlib.sha256(binary).hexdigest() != sys.argv[1]:
+    raise SystemExit('BDS worker checksum mismatch')
+cfg['bds_helper_sha256'] = sys.argv[1]
+cfg.setdefault('bds_slots', list(range(16)))
+if not cfg['bds_slots']:
+    raise SystemExit('Empty BDS slot policy')
+
+def replace(path, data, mode, gid=0):
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+            f.flush()
+            os.fchown(fd, 0, gid)
+            os.fchmod(fd, mode)
+            os.fsync(fd)
+        os.replace(tmp, path)
+        directory = os.open(path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+replace(worker, binary, 0o755)
+replace(policy, (json.dumps(cfg, indent=2) + '\n').encode(), st.st_mode & 0o777, st.st_gid)
+PY
+)
+        sudo /usr/bin/python3 -I -c "$hbx_setup" "$hbx_driver" "$(id -u)" < "$hbx_temporary/worker"
+    fi
+    if [ ! -d /sys/module/nbd ]; then
+        sudo modprobe nbd nbds_max=16
+    fi
+fi
 chmod 700 "$hbx_temporary/hbx"
 mv -f "$hbx_temporary/hbx" "$hbx_state/bin/hbx"
 printf 'CLI: %s\nAfter connecting: %s node status\n' "$hbx_state/bin/hbx" "$hbx_state/bin/hbx"

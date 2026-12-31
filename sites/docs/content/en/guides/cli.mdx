@@ -66,7 +66,7 @@ hbx operations OP_ID --wait
 hbx delete dev-box --wait
 ```
 
-- On a Linux Firecracker node configured for the [Block Device Service (BDS)](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/bds-architecture.md), use `hbx volume ls` to find a volume ID, then run `hbx create --volume VOLUME_ID --node NODE --egress offline --wait`. The guest sees the raw data disk at `/dev/vdb` and the workspace disk at `/dev/vdc`. Mount the volume yourself. Only format a new, empty volume.
+- Use `hbx volume ls` and `hbx create --volume VOLUME_ID --node NODE --egress offline --wait` with a compatible BDS-capable macOS VZ or Linux Firecracker node. [BDS](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/bds-architecture.md) mounts the ext4 volume at `/workspace` from `/dev/vdb` automatically. Never reformat an existing volume.
 - `--environment` takes a single environment JSON object; the node's allowlist is a separate array.
 - An explicit idempotency key lets you recover after a lost response. Keep the original key and check the operation instead of creating again.
 - `--wait` reports `unknown` as an error. An unknown result is never a licence to retry blindly.

@@ -99,7 +99,7 @@ func (a *Adapter) measureCapacity(ctx context.Context, exclude string, tenant bo
 		known[r.Name] = true
 		dir := filepath.Join(a.home(), "_disks", r.Disk)
 		path := filepath.Join(dir, "datadisk")
-		if _, ok := workspaces[path]; !ok {
+		if _, ok := workspaces[path]; !ok && r.Sandbox.VolumeID == "" {
 			if _, diskErr := os.Stat(dir); diskErr == nil {
 				workspaces[path] = int64(r.Sandbox.Resources.DiskGiB) * gib
 			} else if !errors.Is(diskErr, os.ErrNotExist) {
@@ -111,6 +111,13 @@ func (a *Adapter) measureCapacity(ctx context.Context, exclude string, tenant bo
 		}
 		if r.Deleted {
 			continue
+		}
+		if r.Sandbox.VolumeID != "" && r.Allocation == nil {
+			system := filepath.Join(a.home(), r.Name, "disk")
+			workspaces[system] = 5 * gib
+			if r.VolumePending {
+				shared += volumeBudget
+			}
 		}
 		if r.SourceLabel != "" && !r.ClonePending {
 			shared += 5 * gib
@@ -197,7 +204,16 @@ func checkAdmission(limits protocol.NodeLimits, c protocol.NodeCapacity, s proto
 	return checkAdmissionBytes(limits, c, s, allocationDiskBytes(s, newCompute))
 }
 
+// Reserve the default 256 MiB WAL and a 64 MiB cache per live writer.
+const volumeBudget = 320 << 20
+
 func allocationDiskBytes(s protocol.Sandbox, newCompute bool) int64 {
+	if s.VolumeID != "" {
+		if newCompute {
+			return 5*gib + volumeBudget
+		}
+		return volumeBudget
+	}
 	if newCompute {
 		return (int64(s.Resources.DiskGiB) + 5) * gib
 	}

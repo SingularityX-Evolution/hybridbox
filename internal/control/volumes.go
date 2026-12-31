@@ -254,7 +254,7 @@ func (s *Server) writerBinding(tx *storeTx, a actor, id string, req protocol.Vol
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return v, lease, box, databaseUnavailable()
 	}
-	if err != nil || box.ID != req.SandboxID || box.NodeID != nodeID || box.VolumeID != id || box.Runtime != "linux-firecracker" ||
+	if err != nil || box.ID != req.SandboxID || box.NodeID != nodeID || box.VolumeID != id || !protocol.VolumeRuntime(box.Runtime) ||
 		s.projectOf(box.Project) != v.Project || box.AccessRevoked || box.Owner != v.Owner || box.Observed == "deleted" {
 		return v, lease, box, fail(403, "forbidden", "sandbox not authorized for this volume")
 	}
@@ -333,7 +333,7 @@ func volumeReferences(tx *storeTx, id, starting string, epoch uint64) error {
 }
 
 func (s *Server) admitVolume(tx *storeTx, b *protocol.Sandbox) error {
-	if !protocol.ValidVolumeID(b.VolumeID) || b.Runtime != "linux-firecracker" || !protocol.ValidID(b.Project) {
+	if !protocol.ValidVolumeID(b.VolumeID) || !protocol.VolumeRuntime(b.Runtime) || !protocol.ValidID(b.Project) {
 		return fail(400, "invalid_volume", "invalid volume or runtime")
 	}
 	v, err := projectVolume(tx, b.VolumeID, b.Project)
@@ -355,7 +355,8 @@ func (s *Server) admitVolume(tx *storeTx, b *protocol.Sandbox) error {
 	lease, err := get[protocol.NodeLease](tx, "node-lease", node.ID)
 	now := s.now()
 	if err != nil || lease.Epoch < 1 || !now.Before(lease.ExpiresAt) || node.AccessLeaseEpoch != lease.Epoch ||
-		node.AccessVerifiedAt.IsZero() || !s.online(node) || node.Status == nil || node.Status.Platform != "linux" ||
+		node.AccessVerifiedAt.IsZero() || !s.online(node) || node.Status == nil || (b.Runtime == "linux-firecracker" && node.Status.Platform != "linux") ||
+		(b.Runtime == "mac-vz" && (node.Status.Platform != "darwin" || b.Environment.Arch != "arm64")) ||
 		node.Status.Phase != "ready" || node.Limits == nil || node.Role == protocol.NodeRoleEgressOnly || node.Owner != b.Project ||
 		now.Sub(node.Status.CheckedAt) > nodeLeaseTTL || node.Status.CheckedAt.After(now.Add(time.Second)) {
 		return volumeConflict()

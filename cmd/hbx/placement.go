@@ -15,9 +15,12 @@ import (
 )
 
 func runtimes(n protocol.Node, arch string, trusted bool) []string {
+	return eligibleRuntimes(n, arch, trusted, false)
+}
+func eligibleRuntimes(n protocol.Node, arch string, trusted, volume bool) []string {
 	var names []string
 	for _, c := range n.Capabilities {
-		if c.Available && (c.NetworkIsolation || trusted) && (arch == "" || c.Arch == arch) && !slices.Contains(names, c.Runtime) {
+		if (!volume || c.BDS && protocol.VolumeRuntime(c.Runtime)) && c.Available && (c.NetworkIsolation || trusted) && (arch == "" || c.Arch == arch) && !slices.Contains(names, c.Runtime) {
 			names = append(names, c.Runtime)
 		}
 	}
@@ -57,15 +60,13 @@ func placementNode(ctx context.Context, c *client.Client, project, node, runtime
 	var choices []string
 	now := time.Now()
 	for _, n := range catalog.Nodes {
-		if volume && (n.OwnerKind != "project" || !slices.ContainsFunc(n.Capabilities, func(c protocol.Capability) bool {
-			return c.BDS && c.Runtime == "linux-firecracker" && c.Available && (arch == "" || arch == c.Arch) && (trusted || c.NetworkIsolation)
-		})) {
+		if volume && n.OwnerKind != "project" {
 			continue
 		}
 		if !placementReady(n, project, now) {
 			continue
 		}
-		names := runtimes(n, arch, trusted)
+		names := eligibleRuntimes(n, arch, trusted, volume)
 		if len(names) == 0 || runtime != "" && !slices.Contains(names, runtime) {
 			continue
 		}

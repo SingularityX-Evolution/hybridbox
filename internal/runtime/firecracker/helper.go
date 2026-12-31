@@ -386,8 +386,7 @@ func (h *Helper) resizeStopped(ctx context.Context, rec fcRecord, q Request) (pr
 	sys, sysErr := os.Lstat(filepath.Join(root, "rootfs.ext4"))
 	work, workErr := os.Lstat(filepath.Join(h.Config.StateDir, "workdisks", rec.Sandbox.WorkDiskID+".ext4"))
 	link, linkErr := os.Lstat(filepath.Join(root, "workspace.ext4"))
-	if sysErr != nil || workErr != nil || linkErr != nil || !sys.Mode().IsRegular() ||
-		!work.Mode().IsRegular() || !link.Mode().IsRegular() || !os.SameFile(work, link) {
+	if sysErr != nil || !sys.Mode().IsRegular() || rec.Sandbox.VolumeID == "" && (workErr != nil || linkErr != nil || !work.Mode().IsRegular() || !link.Mode().IsRegular() || !os.SameFile(work, link)) {
 		return state, fmt.Errorf("%w: existing system disk or owned work disk is unavailable", protocol.ErrResizeRejected)
 	}
 	if err = q.Resize.Validate(sized.Runtime); err == nil {
@@ -420,6 +419,7 @@ func (h *Helper) prepareHelperUpdate(rec fcRecord, q Request) (fcRecord, error) 
 	if !runtimeutil.ValidSHA(q.HelperSHA256) {
 		return rec, errors.New("validated guest helper SHA256 is required")
 	}
+	rec.Sandbox.VolumeWriterEpoch = q.Sandbox.VolumeWriterEpoch
 	rec.Sandbox.Environment.HelperPath = q.Sandbox.Environment.HelperPath
 	rec.HelperSHA256 = q.HelperSHA256
 	return rec, h.save(rec)
@@ -860,6 +860,18 @@ func (h *Helper) prepareDisks(ctx context.Context, r fcRecord) error {
 			return e
 		}
 	}
+	if r.Sandbox.VolumeID != "" {
+		// Never boot a pre-migration image that could still auto-mount vdc.
+		table, err := h.run(ctx, nil, "debugfs", "-R", "cat /etc/fstab", rootfs)
+		if err != nil {
+			return err
+		}
+		expected, err := workspaceFstab(table)
+		if err != nil || !bytes.Equal(expected, table) {
+			return errors.New("unsafe managed workspace mount table")
+		}
+		return errors.Join(os.Chown(rootfs, h.Config.UID, h.Config.GID), os.Chown(kernel, h.Config.UID, h.Config.GID))
+	}
 	work := filepath.Join(h.Config.StateDir, "workdisks", r.Sandbox.WorkDiskID+".ext4")
 	if e := os.MkdirAll(filepath.Dir(work), 0700); e != nil {
 		return e
@@ -1061,6 +1073,13 @@ func (h *Helper) start(ctx context.Context, r fcRecord, reservation *launchReser
 		return state, e
 	}
 	deadline := time.Now().Add(90 * time.Second)
+	if r.Sandbox.VolumeID != "" {
+		boot, cancel := context.WithDeadline(ctx, deadline)
+		defer cancel()
+		if err = h.mountWorkspace(boot, r); err != nil {
+			return state, err
+		}
+	}
 	for {
 		if err := h.checkLocalStop(r.Sandbox.ID, false); err != nil {
 			return state, err
@@ -1147,6 +1166,9 @@ func (h *Helper) inspect(ctx context.Context, r fcRecord) (protocol.RuntimeState
 		return s, nil
 	}
 	command := "set -e; cat /etc/hybridbox/sandbox-id /proc/sys/kernel/random/boot_id; mountpoint -q /workspace; test -x /usr/local/bin/sbx-guest-helper"
+	if r.Sandbox.VolumeID != "" {
+		command += "; " + runtimeutil.WorkspaceMounted
+	}
 	expected := r.Sandbox.ID
 	if r.Blank {
 		command = runtimeutil.BlankProbe

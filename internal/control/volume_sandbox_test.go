@@ -247,6 +247,14 @@ func TestVolumeSandboxHandoff(t *testing.T) {
 	other := createTestVolume(t, f)
 	a, first := volumeNode(t, f, v.ID, "first")
 	b, second := volumeNode(t, f, v.ID, "second")
+	first.Runtime = "mac-vz"
+	first.Environment.Kernel, first.Environment.KernelSHA256 = "", ""
+	a.node.Status.Platform = "darwin"
+	a.node.Capabilities[0].Runtime = first.Runtime
+	a.node.Status.Environments = []protocol.Environment{first.Environment}
+	if err := put(f.s.store.db, "node", a.node.ID, a.node); err != nil {
+		t.Fatal(err)
+	}
 	objects := &countedObjects{blobs: bds.NewMemoryBackend()}
 	unavailable := sha256.Sum256([]byte("unavailable"))
 	create := func(box protocol.Sandbox, token string, want int) protocol.Operation {
@@ -309,6 +317,9 @@ func TestVolumeSandboxHandoff(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { session.Close() })
+		if session.CanInitialize() != (epoch == 1) {
+			t.Fatal("invalid first-use permission")
+		}
 		n.report(t, f, op, "running")
 		return session
 	}

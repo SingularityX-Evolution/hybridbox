@@ -40,6 +40,7 @@ type Options struct {
 // publication, dropping mu while the backend processes an immutable snapshot.
 type Volume struct {
 	opts            Options
+	listener        *Listener
 	owner           *os.File
 	sealMu          sync.Mutex
 	mu              sync.RWMutex
@@ -156,6 +157,13 @@ func (v *Volume) mount(ctx context.Context) error {
 
 // Close releases local ownership without implicitly flushing or publishing.
 func (v *Volume) Close() error {
+	v.mu.Lock()
+	v.closing = true
+	l := v.listener
+	v.mu.Unlock()
+	if l != nil {
+		l.Close()
+	}
 	v.sealMu.Lock()
 	defer v.sealMu.Unlock()
 	v.mu.Lock()
@@ -504,7 +512,11 @@ func (v *Volume) SealAndClose(ctx context.Context) (root Digest, err error) {
 		return Digest{}, ErrFenced
 	}
 	v.closing = true
+	l := v.listener
 	v.mu.Unlock()
+	if l != nil {
+		l.Close()
+	}
 	defer func() { err = errors.Join(err, v.Close()) }()
 	if err = v.Flush(); err != nil {
 		return Digest{}, err

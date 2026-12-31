@@ -1,10 +1,10 @@
 # Hybridbox Block Device Service (BDS) Architecture
 
-**Status** — Slice 4A connects `hbx create --volume` to Linux Firecracker,
-managed writer leases and a control-plane object proxy. The
-[engine](../internal/bds) still uses only the Go standard library. Default
-VM disks, filesystem plugins and control schema 3 remain unchanged.
-Real kernel, VM and cloud acceptance is pending.
+**Status** — Managed workspaces use one ext4 volume at `/dev/vdb` on
+Linux Firecracker and macOS 14+ Apple silicon. The [engine](../internal/bds)
+uses only the Go standard library. Ordinary disks, filesystem plugins and
+control schema 3 remain unchanged. Guest images must match their runtime
+and architecture even when a data volume moves between architectures.
 
 The build and verification scripts check the production and test dependency
 graphs of `internal/bds` on the host and with cgo disabled for Linux
@@ -53,28 +53,32 @@ Trace the call through the host block layer to the NBD server before enabling
 this durability class. The I/O engine selection alone cannot establish that
 a guest barrier reached storage. On macOS 14 and later,
 [VZNetworkBlockDeviceStorageDeviceAttachment](https://developer.apple.com/documentation/virtualization/vznetworkblockdevicestoragedeviceattachment)
-provides the NBD client. Its synchronization mode, disconnects and automatic
-reconnects require separate acceptance tests. Bind every reconnect to the
-original volume and live lease. Reject a stale binding even if the device
-number or socket address has been reused.
+uses full synchronization and a 30-second timeout. Build the pinned Lima
+release with `scripts/build-lima-darwin.sh OUTPUT_DIRECTORY`. Its ad-hoc
+signature requests only virtualization. The adapter requires the exact
+`limactl --hbx-vz-nbd` response `hbx-vz-nbd-v1`. Each cold launch adds
+one IPv4 loopback destination port to its existing Seatbelt policy.
 
 ### Wire contract
 
 [ServeConn](../internal/bds/nbd.go) takes ownership of an already connected
 stream and follows the [NBD protocol](https://github.com/NetworkBlockDevice/nbd/blob/master/doc/proto.md).
-The caller supplies transport authentication, access control, deadlines and
-a connection limit. The reference engine has no public listener or TLS layer.
-Use one private connection per export.
+The Linux bridge authenticates peers before handing over a stream. On
+macOS, `ListenNBD` binds only to `127.0.0.1:0` and generates a fresh
+128-bit export token. Never log or persist its URL. The listener requires
+the token for INFO, GO and EXPORT_NAME, refuses LIST and closes on lease
+loss. Only an authenticated transition to transmission can replace a writer.
+It cancels, closes and joins the previous loop before acknowledging the next.
 
 - Fixed newstyle advertises `NBDMAGIC`, `IHAVEOPT`, fixed newstyle and
-  no-zeroes. `NBD_OPT_EXPORT_NAME` accepts the empty name or the bound
+  no-zeroes. On the private Linux stream `NBD_OPT_EXPORT_NAME` accepts the empty name or the bound
   `VolumeID` and honors the client's padding choice. `NBD_OPT_INFO` and
   `NBD_OPT_GO` return export information, optional block sizes and ACK.
   `NBD_OPT_ABORT` terminates negotiation. Unsupported options receive an
   error. Only simple transmission replies are used.
 - The transmission flags are `NBD_FLAG_HAS_FLAGS | NBD_FLAG_SEND_FLUSH |
   NBD_FLAG_SEND_FUA | NBD_FLAG_SEND_TRIM`. The minimum request unit is one
-  byte, preferred alignment is 4 KiB and the maximum request is 32 MiB.
+  byte on a private stream and 512 bytes on loopback, preferred alignment is 4 KiB and the maximum request is 32 MiB.
   The export size is a positive multiple of 4 KiB. Check `length <= size -
   offset` after validating the offset to avoid unsigned overflow.
 - Process commands in wire order. One volume mutation lock covers all
@@ -187,27 +191,45 @@ final marker and lock release. A timeout never implies successful handoff.
 
 ### Remote sandbox attachment
 
-Configure the control server with `--bds-config` pointing to a private
-regular JSON file. It contains `Endpoint` (HTTPS), `Region`, `Bucket`,
-`PathStyle` and a `Credentials` object with `AccessKey`, `SecretKey` and
-optional `SessionToken`. Keep this file only on the controller. The node's
-root-owned host policy needs `bds_slots` (a nonempty list of NBD slot
-numbers), a pinned `bds_helper_sha256` and distinct agent and VMM user IDs.
-Without this opt-in the node does not advertise remote volume support.
-The local `bds_volumes` map still uses a directory backend at epoch 1.
-A sandbox cannot select both policies.
+By default `hbx control serve` reuses the snapshot bucket, region, endpoint
+and snapshot or AWS credentials. Without a bucket it uses a private
+`<state>/bds-objects` directory. Conditional uploads use content digests,
+an atomic rename and read-back verification. All object keys stay under
+`bds/<project>/<volume-id>/`. Only the controller holds storage credentials.
+Use `--disable-bds` to turn off automatic selection. An explicit
+`--bds-config` takes precedence and points to a private regular JSON file
+with `Endpoint` (HTTPS), `Region`, `Bucket`, `PathStyle` and a `Credentials`
+object with `AccessKey`, `SecretKey` and optional `SessionToken`.
+
+The Linux release includes the Firecracker helper. Installation pins its
+digest and defaults to slots 0 through 15 in the root-owned host policy.
+The agent and VMM need distinct user IDs. A local `bds_volumes` policy
+cannot be combined with a remote workspace.
 
 Use `hbx create --volume "$volume_id" --egress offline --node "$node"`
-with an approved Linux environment. The equivalent create field is
-`volume_id`. Control checks owner, project, node readiness, runtime and
-capability in the create or start transaction. It reserves the next epoch
-on the sandbox so a duplicate command cannot acquire another run's lease.
-The claim advances the catalog counter. Volume launches bypass warm guests
-and use a private rootfs copy. The helper verifies the workspace entry in
-the copy's mount table and moves it to `/dev/vdc`. It attaches the raw
-Writeback disk after rootfs and before workspace, targeting `/dev/vdb`.
-The guest owner handles formatting and mounting. Images with a different
-workspace layout are rejected. Ordinary launches retain their disk policy.
+with a compatible environment. The equivalent create field is `volume_id`.
+Control checks owner, project, readiness, runtime, architecture and capability
+in the create or start transaction. It reserves the next epoch on the sandbox
+so a duplicate command cannot acquire another run's lease. The claim advances
+the catalog counter. Volume launches bypass warm guests and use a private
+system disk. Firecracker validates the image's workspace entry and disables
+automatic mounting in the private copy. Both drivers attach the managed
+volume immediately after rootfs. There is no second local workspace disk.
+
+The pinned guest channel checks the device capacity and mounts `/dev/vdb`
+as ext4 at `/workspace` with `nodev,nosuid` and owner `sbx:sbx`. A one-time
+format is allowed only on a new first claim with no published root or
+sequence, no ext4 magic at byte 1080, no detected signature and an all-zero
+first 4096 bytes. A failed probe or mount fails launch. Existing data is
+never reformatted on mount failure. Files and Type A snapshots continue to
+use the same path. A Type A snapshot contains the workspace tree, while a
+volume handoff preserves the entire ext4 device.
+
+On macOS, stop waits for the VMM and host agent to exit, retires the
+listener and drains all connections before sealing. The local stop budget
+is 15 seconds and remote publication has 55 seconds. A verified manifest
+CAS and release allow retirement of the local WAL. Loss of authority
+leaves unsealed evidence and cannot report a clean handoff.
 
 The agent serves NBD and owns the per-epoch WAL, mTLS identity and renewer.
 The verified root child and agent authenticate both ends of two ephemeral
@@ -616,7 +638,7 @@ Exclude out-of-band deletion and lifecycle rules from this namespace.
 | 3 · Distributed volumes | Project catalog, writer leases, agent manifest authority, CLI and release assets | Verify lazy cold wake and lost replies in tests. Exercise partition and takeover on real Linux, Firecracker, S3 and R2 before deployment |
 | 4A · Sandbox lifecycle | Scoped object proxy, cold launch, NBD handoff, stop and delete | Loopback mTLS and PostgreSQL handoff tests. Live Linux kernel, Firecracker drive order, forced stops and real S3/R2 buckets still require acceptance. |
 | 4B · Scale and reclamation | Paged persistent index, versioned format migration, coordinated snapshot pins and fleet GC | Concurrent publish and sweep tests, old-root restores, bounded staging space, fault injection and rollback rehearsal |
-| 5 · macOS attachment | Native Virtualization.framework NBD client on macOS 14+, common engine and lifecycle controls | Trace barriers and synchronization mode, test sleep, reconnect, stale identity rejection and recovery on native hardware |
+| 5A · Managed workspace | Pinned native VZ NBD on macOS 14+ and the same ext4 workspace on Linux | Run the opt-in native cold-boot test and independent kernel and cloud acceptance checks |
 
 Keep the existing disk path available until each platform meets its gates.
 User-configured FUSE mounts remain a separate storage plugin concern. This

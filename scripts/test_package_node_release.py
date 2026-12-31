@@ -136,6 +136,7 @@ class NodeReleaseTests(unittest.TestCase):
                                lima=source('lima', b'tar'), lima_checksums=source('sums', b'pins'))
         for arch in ('amd64', 'arm64'):
             for key, value in {'cli': source('cli-' + arch, elf(arch)), 'helper': source(arch, elf(arch)),
+                               'firecracker_helper': source('driver-' + arch, elf(arch)),
                                'kernel': source('kernel-' + arch, b'kernel'), 'juicefs': None,
                                'rootfs': source('root-' + arch, b'rootfs')}.items():
                 setattr(args, 'linux_' + arch + '_' + key, value)
@@ -159,7 +160,11 @@ class NodeReleaseTests(unittest.TestCase):
                 self.assertEqual(manifest['arch'], manifest['environment']['arch'])
                 runtime = 'kernel' if target.startswith('linux/') else 'lima'
                 self.assertEqual({item['name'] for item in manifest['artifacts']},
-                                 {'hbx', 'image', 'guest-helper', runtime})
+                                 {'hbx', 'image', 'guest-helper', runtime} |
+                                 ({'firecracker-helper'} if target.startswith('linux/') else set()))
+                if target.startswith('linux/'):
+                    driver = next(a for a in manifest['artifacts'] if a['name'] == 'firecracker-helper')
+                    self.assertIn('hbx_driver=' + driver['sha256'], (args.output / 'install.sh').read_text())
                 self.assertFalse(list(args.output.glob('juicefs*')))
                 for artifact in manifest['artifacts']:
                     name = artifact['url'].split('/')[-1]

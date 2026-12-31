@@ -25,8 +25,8 @@ from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 LIMA_NAME = 'lima-2.2.1-Darwin-arm64.tar.gz'
-LIMA_SHA = '9e9eacce88f37e185c346bad73aa6136f738d8cdf8c3bb23cd42b071824bc66e'
-LIMA_SUMS_SHA = '4805ceeb791229ecaddcde32bf04b14742f4d036b343ad5d8c478ba5d220fff2'
+LIMA_SHA = '5e9354c0a29c23a85ced15b97268836226a951592ea868167e77038320f6bccf'
+LIMA_SUMS_SHA = '86a743008f0788b32d473ff9964c1bd39c3352d043fc123364ab87caf8ca2288'
 ID = re.compile(r'^[a-z][a-z0-9-]{0,62}$')
 
 
@@ -81,9 +81,9 @@ def canonical(value):
 
 def lima_size(archive, sums):
     if digest(archive) != LIMA_SHA or digest(sums) != LIMA_SUMS_SHA:
-        raise ValueError('Lima package or upstream checksum file failed its pinned digest')
+        raise ValueError('Lima package or build checksum file failed its pinned digest')
     if LIMA_SHA + '  ' + LIMA_NAME not in sums.read_text():
-        raise ValueError('Pinned Lima file is absent from upstream SHA256SUMS')
+        raise ValueError('Pinned Lima file is absent from build checksums')
     total = 0
     found_binary = False
     found_guest = False
@@ -150,7 +150,7 @@ def signed(payload, private, openssl):
 TARGETS = ('darwin/arm64', 'linux/amd64', 'linux/arm64')
 
 
-def render_installer(template, version, checksum, size, public_origin, pins=None):
+def render_installer(template, version, checksum, size, public_origin, pins=None, drivers=None):
     pins = pins or {'darwin/arm64': (checksum, size, '')}
     cases = []
     for target, (sha, length, manifest_sha) in pins.items():
@@ -159,8 +159,11 @@ def render_installer(template, version, checksum, size, public_origin, pins=None
                 or manifest_sha and not re.fullmatch('[0-9a-f]{64}', manifest_sha)):
             raise ValueError('Invalid installer pin')
         suffix = target.replace('/', '-')
+        driver = (drivers or {}).get(target, '')
+        if driver and (not target.startswith('linux/') or not re.fullmatch('[0-9a-f]{64}', driver)):
+            raise ValueError('Invalid BDS helper pin')
         cases.append(f'    {target}) hbx_sha256={sha}; hbx_size={length}; '
-                     f'hbx_cli=/downloads/hbx-{suffix}; hbx_manifest={manifest_sha} ;;')
+                     f'hbx_cli=/downloads/hbx-{suffix}; hbx_manifest={manifest_sha}; hbx_driver={driver} ;;')
     if not ID.fullmatch(version):
         raise ValueError('Invalid release version')
     values = {'__HBX_VERSION__': version, '# __HBX_TARGETS__': '\n'.join(cases),
@@ -201,18 +204,21 @@ def components(args, target, relay, public_origin):
         def path(kind):
             return getattr(args, f'linux_{arch}_{kind}')
         sources = {'hbx': path('cli'), 'guest-helper': path('helper'),
-                   'image': path('rootfs'), 'kernel': path('kernel')}
+                   'image': path('rootfs'), 'kernel': path('kernel'),
+                   'firecracker-helper': path('firecracker_helper')}
         plugin = getattr(args, f'linux_{arch}_juicefs', None)
         # Target-specific basenames keep the gateway allowlist unambiguous,
         # even if both ARM64 releases use the same source inode.
         names = {'hbx': f'hbx-{suffix}', 'guest-helper': f'guest-helper-{suffix}',
                  'juicefs': f'juicefs-{suffix}.tar.gz', 'image': f'rootfs-{suffix}.ext4',
-                 'kernel': f'vmlinux-{suffix}'}
+                 'kernel': f'vmlinux-{suffix}', 'firecracker-helper': f'sbx-firecracker-helper-{suffix}'}
         environment_id = f'ubuntu-2404-{arch}'
     if plugin is not None:
         sources['juicefs'] = plugin
     sources = {k: regular(v) for k, v in sources.items()}
     check_binary(sources['hbx'], system, arch)
+    if system == 'linux':
+        check_binary(sources['firecracker-helper'], system, arch)
     check_binary(sources['guest-helper'], 'linux', arch)
     native_arch = {'x86_64': 'amd64', 'aarch64': 'arm64'}.get(platform.machine(), platform.machine())
     if (platform.system().lower(), native_arch) == (system, arch):
@@ -324,7 +330,8 @@ def package(args):
         for name, release in releases.items():
             write_private(staging / ('release-' + name.replace('/', '-') + '.json'), canonical(release))
         write_private(staging / 'install.sh', render_installer(ROOT / 'scripts/install-node.sh', args.version,
-                                                             pins[primary][0], pins[primary][1], public_origin, pins))
+                                                             pins[primary][0], pins[primary][1], public_origin, pins,
+                                                             {k: v.get('firecracker-helper', '') for k, v in digests.items()}))
         subprocess.run(['sh', '-n', str(staging / 'install.sh')], check=True, capture_output=True)
         if output.exists():
             previous = output.with_name(output.name + '.previous-' + str(time.time_ns()))
@@ -361,6 +368,7 @@ def main():
         cache = ROOT / '.cache/images'
         parser.add_argument(prefix + 'cli', type=Path, default=bindir / 'hbx')
         parser.add_argument(prefix + 'helper', type=Path, default=bindir / 'sbx-guest-helper')
+        parser.add_argument(prefix + 'firecracker-helper', type=Path, default=bindir / 'sbx-firecracker-helper')
         parser.add_argument(prefix + 'juicefs', type=Path, help='optional pinned JuiceFS archive for this target')
         parser.add_argument(prefix + 'rootfs', type=Path, default=cache / f'rootfs-linux-{arch}.ext4',
                             help='administrator-approved Firecracker rootfs, not a cloud disk image')
@@ -369,7 +377,7 @@ def main():
     parser.add_argument('--cli', type=Path, default=ROOT / 'bin/darwin-arm64/hbx')
     parser.add_argument('--helper', type=Path, default=ROOT / 'bin/linux-arm64/sbx-guest-helper')
     parser.add_argument('--lima', type=Path, default=ROOT / '.cache/node-downloads' / LIMA_NAME)
-    parser.add_argument('--lima-checksums', type=Path, default=ROOT / '.cache/node-downloads/SHA256SUMS')
+    parser.add_argument('--lima-checksums', type=Path, default=ROOT / '.cache/node-downloads' / (LIMA_NAME + '.sha256'))
     parser.add_argument('--juicefs', type=Path, help='optional pinned JuiceFS archive for macOS nodes')
     parser.add_argument('--image', type=Path, default=ROOT / '.cache/images/ubuntu-24.04-arm64.img')
     parser.add_argument('--environment-id', default='ubuntu-2404-arm64')
