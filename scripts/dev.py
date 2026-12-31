@@ -131,6 +131,10 @@ class Lab:
             action: [dict(item) for item in (self.data.get(action + '_intents') or []) if isinstance(item, dict)]
             for action in ('create', 'start')
         } if isinstance(self.data, dict) else {'create': [], 'start': []}
+        self._loaded_receipts = (
+            [dict(row) for row in (self.data.get('volume_receipts') or []) if isinstance(row, dict)]
+            if isinstance(self.data, dict) else []
+        )
 
     def persist(self):
         save(self.manifest, self.data)

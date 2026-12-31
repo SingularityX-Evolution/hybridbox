@@ -818,8 +818,12 @@ class VolumesServiceTest(ServiceFixture):
         with patch.object(self.app, 'persist_manifest', wraps=self.app.persist_manifest) as spy_pm:
             op_start = self.app.action('sbx-stopped', 'start', {'request_id': 'req-start-001'})
             self.assertEqual(op_start['id'], 'op-start')
-            spy_pm.assert_called_once()
-        self.assertTrue(self.lab.data['start_intents'][0].get('attempt_id'))
+            self.assertGreaterEqual(spy_pm.call_count, 2)
+        start_intent = self.lab.data['start_intents'][0]
+        self.assertTrue(start_intent.get('attempt_id'))
+        self.assertNotIn('pre_operation', start_intent)
+        self.assertEqual(start_intent.get('dispatch_state'), 'acknowledged')
+        self.assertEqual(start_intent.get('operation_id'), 'op-start')
 
     def test_r3_p2_02_lock_reread_failure_fails_closed_without_clobbering_newer_receipt(self):
         cfg = self.state / 'client.json'
@@ -984,6 +988,125 @@ class VolumesServiceTest(ServiceFixture):
         receipt2 = next(r for r in disk2['volume_receipts'] if r['idempotency_key'] == 'web-req-r3-p301')
         self.assertEqual(receipt2['status'], 'succeeded')
         self.assertIs(receipt2['terminal'], True)
+
+    def test_r4_p2_02_three_way_monotonic_intent_merge_blocks_succeeded_to_running_regression(self):
+        cfg = self.state / 'client.json'
+        cfg.write_text('{}')
+        self.app.lab = lambda: console_sso.UserLab(self.state, cfg)
+        init = json.loads((self.state / 'lab.json').read_text())
+        init['create_intents'] = [{
+            'actor': 'alice', 'name': 'mono-box', 'node': 'node-one',
+            'idempotency_key': 'web-req-r4-mono', 'attempt_id': 'aid-mono1',
+            'operation_state': 'pending', 'dispatch_state': 'acknowledged', 'operation_id': 'op-mono1',
+        }]
+        save(self.state / 'lab.json', init)
+
+        # Two independent UserLabs load the same pending intent.
+        lab_a = console_sso.UserLab(self.state, cfg)
+        lab_b = console_sso.UserLab(self.state, cfg)
+
+        # A observes succeeded and persists.
+        self.app.reconcile(lab_a, [{
+            'id': 'op-mono1', 'action': 'create', 'actor': 'alice',
+            'idempotency_key': 'web-req-r4-mono', 'sandbox_id': 'sbx-mono1', 'state': 'succeeded',
+        }])
+        # B subsequently observes stale running and reconciles.
+        self.app.reconcile(lab_b, [{
+            'id': 'op-mono1', 'action': 'create', 'actor': 'alice',
+            'idempotency_key': 'web-req-r4-mono', 'sandbox_id': 'sbx-mono1', 'state': 'running',
+        }])
+
+        disk = json.loads((self.state / 'lab.json').read_text())
+        row = next(i for i in disk['create_intents'] if i['idempotency_key'] == 'web-req-r4-mono')
+        self.assertEqual(row['operation_state'], 'succeeded')
+
+        # Subsequent new-key create with empty operations succeeds (NOT 409 reconciliation_required).
+        nodes_list = [project_bds_node('node-one', bds=True, owner_kind='project')]
+
+        def fake_run(cmd, **kwargs):
+            sub = cmd[4]
+            if sub in ('operations', 'list'):
+                return MagicMock(returncode=0, stdout='[]', stderr='')
+            if sub == 'nodes':
+                return MagicMock(returncode=0, stdout=json.dumps(nodes_list), stderr='')
+            if sub == 'create':
+                return MagicMock(returncode=0, stdout=json.dumps({
+                    'id': 'op-after-mono', 'action': 'create', 'actor': 'alice',
+                    'idempotency_key': 'web-req-r4-mono2', 'sandbox_id': 'sbx-mono2', 'state': 'pending',
+                }), stderr='')
+            raise AssertionError('unexpected cmd ' + repr(cmd))
+
+        with patch('console_sso.subprocess.run', side_effect=fake_run):
+            op = self.app.create({**self.body(), 'name': 'after-mono', 'request_id': 'req-r4-mono2'})
+            self.assertEqual(op['id'], 'op-after-mono')
+
+    def test_r4_p2_03_stale_snapshot_never_resurrects_deleted_creating_volume_receipt(self):
+        cfg = self.state / 'client.json'
+        cfg.write_text('{}')
+        self.app.lab = lambda: console_sso.UserLab(self.state, cfg)
+        init = json.loads((self.state / 'lab.json').read_text())
+        init['create_intents'] = [{
+            'actor': 'alice', 'name': 'hist-v', 'node': 'node-one',
+            'idempotency_key': 'web-req-hist-v', 'attempt_id': 'aid-hv1', 'operation_state': 'succeeded',
+        }]
+        save(self.state / 'lab.json', init)
+        nodes_list = [project_bds_node('node-one', bds=True, owner_kind='project')]
+        stderr_429 = json.dumps({'error': {'code': 'transient', 'http_status': 429, 'exit_code': 75,
+                                           'message': 'control request failed (429 rate_limited): busy'}})
+        stale_b = None
+        real_persist = console_sso.UserLab.persist
+        vol_429 = True
+
+        def capture_b_on_prepersist(lab_self):
+            nonlocal stale_b
+            real_persist(lab_self)
+            if stale_b is None and any(r.get('idempotency_key') == 'web-req-r4-p203' for r in lab_self.data.get('volume_receipts', [])):
+                stale_b = console_sso.UserLab(self.state, cfg)
+
+        def fake_run(cmd, **kwargs):
+            sub = cmd[4]
+            if sub in ('operations', 'list'):
+                return MagicMock(returncode=0, stdout='[]', stderr='')
+            if sub == 'nodes':
+                return MagicMock(returncode=0, stdout=json.dumps(nodes_list), stderr='')
+            if sub == 'volume' and cmd[5] == 'create':
+                if vol_429:
+                    return MagicMock(returncode=75, stdout='', stderr=stderr_429)
+                return MagicMock(returncode=0, stdout=json.dumps({
+                    'id': 'vol-r4p203', 'project': 'poc', 'name': 'v-vol',
+                    'size_bytes': 4 * console.GIB, 'state': 'available',
+                }), stderr='')
+            if sub == 'create':
+                return MagicMock(returncode=0, stdout=json.dumps({
+                    'id': 'op-r4p203', 'action': 'create', 'actor': 'alice',
+                    'idempotency_key': 'web-req-r4-p203', 'sandbox_id': 'sbx-r4p203', 'state': 'pending',
+                }), stderr='')
+            raise AssertionError('unexpected cmd ' + repr(cmd))
+
+        payload = {**self.body(), 'name': 'box-p203', 'auto_bds_volume': True, 'disk_gib': 4, 'request_id': 'req-r4-p203'}
+        with patch('console_sso.subprocess.run', side_effect=fake_run), \
+             patch.object(console_sso.UserLab, 'persist', capture_b_on_prepersist):
+            with self.assertRaises(console.APIError) as caught:
+                self.app.create(payload)
+            self.assertEqual(caught.exception.status, 429)
+
+        self.assertIsNotNone(stale_b)
+        self.assertTrue(any(r.get('idempotency_key') == 'web-req-r4-p203' for r in stale_b.data.get('volume_receipts', [])))
+
+        # B reconciles an unrelated historic op; A's deleted creating_volume receipt MUST NOT resurrect!
+        self.app.reconcile(stale_b, [{
+            'id': 'op-hv1', 'action': 'create', 'actor': 'alice',
+            'idempotency_key': 'web-req-hist-v', 'sandbox_id': 'sbx-hv1', 'state': 'succeeded',
+        }])
+        disk_after = json.loads((self.state / 'lab.json').read_text())
+        self.assertFalse(any(r.get('idempotency_key') == 'web-req-r4-p203' for r in disk_after.get('volume_receipts', [])))
+        self.assertIn('sbx-hv1', disk_after['sandboxes'])
+
+        # A retries the same key cleanly -> succeeds (NOT blocked by 409 result_unknown).
+        vol_429 = False
+        with patch('console_sso.subprocess.run', side_effect=fake_run):
+            op = self.app.create(payload)
+            self.assertEqual(op['id'], 'op-r4p203')
 
 
 def sso_token(subject):
@@ -1150,11 +1273,11 @@ class MultiTenantSSOVolumesR3Test(unittest.TestCase):
         manifest['create_intents'].append({
             'actor': 'alice', 'name': 'stuck-box', 'node': 'node-remote',
             'idempotency_key': 'web-req-mt-manual1', 'attempt_id': 'aid-man1',
-            'pre_operation': True, 'volume_id': 'vol-man1',
+            'pre_operation': True, 'dispatch_state': 'preparing', 'volume_id': 'vol-man1',
         })
         manifest.setdefault('volume_receipts', []).append({
             'project': 'proj-mt', 'actor': 'alice', 'idempotency_key': 'web-req-mt-manual1',
-            'fingerprint_hash': 'hm', 'status': 'created', 'volume_id': 'vol-man1',
+            'attempt_id': 'aid-vol-man1', 'fingerprint_hash': 'hm', 'status': 'created', 'volume_id': 'vol-man1',
             'updated_at': '2026-01-01T00:00:00+00:00', 'terminal': False,
         })
         save(proj_dir / 'lab.json', manifest)
@@ -1167,7 +1290,7 @@ class MultiTenantSSOVolumesR3Test(unittest.TestCase):
             # Another non-owner operator cannot reconcile alice's request -> 403.
             st_other, _ = self.http_req('POST', '/api/operations/reconcile', user='dave', body={'request_id': 'req-mt-manual1'})
             self.assertEqual(st_other, 403)
-            # Project owner CAN reconcile alice's stuck pre_operation intent -> 200 cleared + preserves vol-man1!
+            # Project owner CAN reconcile alice's provably unsent preparing intent -> 200 cleared + preserves vol-man1!
             st_own, body_own = self.http_req('POST', '/api/operations/reconcile', user='bob', body={'request_id': 'req-mt-manual1'})
             self.assertEqual(st_own, 200)
             self.assertEqual(body_own, {'status': 'cleared', 'volume_id': 'vol-man1'})
@@ -1180,7 +1303,8 @@ class MultiTenantSSOVolumesR3Test(unittest.TestCase):
             # When control plane reports a matching op, reconcile returns status='matched' with the operation!
             after_man['create_intents'].append({
                 'actor': 'alice', 'name': 'matched-box', 'node': 'node-remote',
-                'idempotency_key': 'web-req-mt-matched', 'attempt_id': 'aid-mat1', 'pre_operation': True,
+                'idempotency_key': 'web-req-mt-matched', 'attempt_id': 'aid-mat1',
+                'pre_operation': True, 'dispatch_state': 'dispatched',
             })
             save(proj_dir / 'lab.json', after_man)
             remote_ops.append({
@@ -1253,6 +1377,334 @@ class MultiTenantSSOVolumesR3Test(unittest.TestCase):
         self.assertEqual(status2, 202)
         self.assertEqual(resp2['id'], 'op-after-vol429')
         self.assertEqual(vol_create_calls, 2)
+
+    def test_r4_p1_01_attempt_bound_rejection_credentials_and_unpersisted_heal_gate(self):
+        nodes_json = json.dumps([self.remote_bds_node()])
+        stderr_429 = json.dumps({'error': {'code': 'transient', 'http_status': 429, 'exit_code': 75,
+                                           'message': 'control request failed (429 rate_limited): busy'}})
+        vol_should_429 = True
+        vol_create_calls = 0
+
+        def fake_run(cmd, **kwargs):
+            nonlocal vol_create_calls
+            sub = cmd[4]
+            if sub in ('operations', 'list'):
+                return MagicMock(returncode=0, stdout='[]', stderr='')
+            if sub == 'nodes':
+                return MagicMock(returncode=0, stdout=nodes_json, stderr='')
+            if sub == 'volume' and cmd[5] == 'create':
+                vol_create_calls += 1
+                if vol_should_429:
+                    return MagicMock(returncode=75, stdout='', stderr=stderr_429)
+                return MagicMock(returncode=0, stdout=json.dumps({
+                    'id': f'vol-r4p101-{vol_create_calls}', 'project': 'proj-mt', 'name': 'p101-vol',
+                    'size_bytes': 4 * console.GIB, 'state': 'available',
+                }), stderr='')
+            if sub == 'create':
+                return MagicMock(returncode=0, stdout=json.dumps({
+                    'id': 'op-r4p101', 'action': 'create', 'actor': 'alice',
+                    'idempotency_key': cmd[cmd.index('--idempotency-key') + 1],
+                    'sandbox_id': 'sbx-r4p101', 'state': 'pending',
+                }), stderr='')
+            raise AssertionError('unexpected cmd ' + repr(cmd))
+
+        real_persist = console_sso.UserLab.persist
+        persist_calls = 0
+
+        def fail_2_and_3(lab_self):
+            nonlocal persist_calls
+            persist_calls += 1
+            if persist_calls in (2, 3):
+                raise OSError('disk full on vol cleanup')
+            return real_persist(lab_self)
+
+        payload = {
+            'name': 'p101-box', 'node_id': 'node-remote', 'egress': {'mode': 'offline'},
+            'auto_bds_volume': True, 'disk_gib': 4, 'request_id': 'req-r4-p101-a',
+        }
+        with patch('console_sso.subprocess.run', side_effect=fake_run), \
+             patch.object(console_sso.UserLab, 'persist', fail_2_and_3):
+            st1, body1 = self.http_req('POST', '/api/sandboxes', user='alice', body=payload)
+        self.assertEqual(st1, 503)
+        self.assertEqual(body1['error']['code'], 'persistence_failed')
+        self.assertEqual(vol_create_calls, 1)
+
+        # Restart; inject failure on the heal persist inside reconcile() -> MUST hard-gate 503 with ZERO new volume creates!
+        self.stop_manager()
+        self.start_manager()
+        vol_should_429 = False
+
+        def fail_always(lab_self):
+            raise OSError('heal persist failed')
+
+        with patch('console_sso.subprocess.run', side_effect=fake_run), \
+             patch.object(console_sso.UserLab, 'persist', fail_always):
+            st_gate, body_gate = self.http_req('POST', '/api/sandboxes', user='alice', body=payload)
+        self.assertEqual(st_gate, 503)
+        self.assertEqual(body_gate['error']['code'], 'persistence_failed')
+        self.assertIs(body_gate['persistence_failed'], True)
+        self.assertEqual(vol_create_calls, 1)
+
+        # Now disk writes succeed, EXCEPT prune_rejected_log unlink fails so stale attempt_id stays in rejected-intents.jsonl.
+        real_unlink = Path.unlink
+
+        def fail_rejected_unlink(path_self, *args, **kwargs):
+            if path_self.name == 'rejected-intents.jsonl':
+                raise OSError('unlink blocked')
+            return real_unlink(path_self, *args, **kwargs)
+
+        with patch('console_sso.subprocess.run', side_effect=fake_run), \
+             patch.object(Path, 'unlink', fail_rejected_unlink):
+            st_ok, body_ok = self.http_req('POST', '/api/sandboxes', user='alice', body=payload)
+        self.assertEqual(st_ok, 202)
+        self.assertEqual(body_ok['id'], 'op-r4p101')
+        self.assertEqual(vol_create_calls, 2)
+
+        # Subsequent reconcile with EMPTY operations MUST NOT delete the new attempt's intent or create a 3rd volume!
+        proj_dir = self.app.project_state('proj-mt')
+        self.assertTrue((proj_dir / 'rejected-intents.jsonl').is_file())
+        with patch('console_sso.subprocess.run', side_effect=fake_run):
+            st_retry, body_retry = self.http_req('POST', '/api/sandboxes', user='alice', body=payload)
+        self.assertEqual(st_retry, 409)
+        self.assertEqual(body_retry['error']['code'], 'result_unknown')
+        self.assertEqual(vol_create_calls, 2)
+        manifest = json.loads((proj_dir / 'lab.json').read_text())
+        self.assertTrue(any(i.get('idempotency_key') == 'web-req-r4-p101-a' for i in manifest['create_intents']))
+
+        # Part C: sandbox_create rejection log unlink failure -> same-key retry gets 202 pending ->
+        # subsequent empty-operations reconcile MUST NOT remove the new acknowledged intent!
+        (proj_dir / 'rejected-intents.jsonl').unlink(missing_ok=True)
+        manifest['create_intents'] = []
+        save(proj_dir / 'lab.json', manifest)
+        sbx_should_429 = True
+
+        def fake_run_sbx(cmd, **kwargs):
+            sub = cmd[4]
+            if sub in ('operations', 'list'):
+                return MagicMock(returncode=0, stdout='[]', stderr='')
+            if sub == 'nodes':
+                return MagicMock(returncode=0, stdout=nodes_json, stderr='')
+            if sub == 'create':
+                if sbx_should_429:
+                    return MagicMock(returncode=75, stdout='', stderr=stderr_429)
+                return MagicMock(returncode=0, stdout=json.dumps({
+                    'id': 'op-r4p101-sbx2', 'action': 'create', 'actor': 'alice',
+                    'idempotency_key': 'web-req-r4-p101-sbx', 'sandbox_id': 'sbx-p101-2', 'state': 'pending',
+                }), stderr='')
+            raise AssertionError('unexpected cmd ' + repr(cmd))
+
+        p_calls_sbx = 0
+
+        def fail_sbx_cleanup(lab_self):
+            nonlocal p_calls_sbx
+            p_calls_sbx += 1
+            if p_calls_sbx in (2, 3):
+                raise OSError('sbx cleanup fail')
+            return real_persist(lab_self)
+
+        sbx_payload = {
+            'name': 'p101-sbx', 'node_id': 'node-remote', 'egress': {'mode': 'offline'},
+            'request_id': 'req-r4-p101-sbx',
+        }
+        with patch('console_sso.subprocess.run', side_effect=fake_run_sbx), \
+             patch.object(console_sso.UserLab, 'persist', fail_sbx_cleanup):
+            st_s1, _ = self.http_req('POST', '/api/sandboxes', user='alice', body=sbx_payload)
+        self.assertEqual(st_s1, 503)
+
+        self.stop_manager()
+        self.start_manager()
+        sbx_should_429 = False
+        with patch('console_sso.subprocess.run', side_effect=fake_run_sbx), \
+             patch.object(Path, 'unlink', fail_rejected_unlink):
+            st_s2, body_s2 = self.http_req('POST', '/api/sandboxes', user='alice', body=sbx_payload)
+        self.assertEqual(st_s2, 202)
+        self.assertEqual(body_s2['id'], 'op-r4p101-sbx2')
+        self.assertTrue((proj_dir / 'rejected-intents.jsonl').is_file())
+
+        # Empty-operations reconcile must prune only the stale attempt_id and keep the new acknowledged intent!
+        cfg = self.path / 'client-dummy-p101.json'
+        cfg.write_text('{}')
+        helper = console.Console(proj_dir)
+        helper.user = {'subject': 'alice', 'role': 'operator', 'project': 'proj-mt'}
+        lab_check = console_sso.UserLab(proj_dir, cfg)
+        helper.reconcile(lab_check, [])
+        manifest_after = json.loads((proj_dir / 'lab.json').read_text())
+        kept = [i for i in manifest_after['create_intents'] if i.get('idempotency_key') == 'web-req-r4-p101-sbx']
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0].get('operation_id'), 'op-r4p101-sbx2')
+        self.assertNotIn('pre_operation', kept[0])
+
+    def test_r4_p1_02_dispatched_timeout_reconcile_stays_unresolved_until_op_appears(self):
+        nodes_json = json.dumps([self.remote_bds_node()])
+        remote_ops = []
+        create_timeout = True
+
+        def fake_run(cmd, **kwargs):
+            sub = cmd[4]
+            if sub == 'operations':
+                return MagicMock(returncode=0, stdout=json.dumps(remote_ops), stderr='')
+            if sub == 'list':
+                return MagicMock(returncode=0, stdout='[]', stderr='')
+            if sub == 'nodes':
+                return MagicMock(returncode=0, stdout=nodes_json, stderr='')
+            if sub == 'volume' and cmd[5] == 'create':
+                return MagicMock(returncode=0, stdout=json.dumps({
+                    'id': 'vol-dispatched1', 'project': 'proj-mt', 'name': 'd-vol',
+                    'size_bytes': 4 * console.GIB, 'state': 'available',
+                }), stderr='')
+            if sub == 'create':
+                if create_timeout:
+                    raise subprocess.TimeoutExpired(cmd, 600)
+                raise AssertionError('create must not be re-invoked when op matches')
+            raise AssertionError('unexpected cmd ' + repr(cmd))
+
+        payload = {
+            'name': 'disp-box', 'node_id': 'node-remote', 'egress': {'mode': 'offline'},
+            'auto_bds_volume': True, 'disk_gib': 4, 'request_id': 'req-r4-p102-1',
+        }
+        with patch('console_sso.subprocess.run', side_effect=fake_run):
+            st1, body1 = self.http_req('POST', '/api/sandboxes', user='alice', body=payload)
+            self.assertEqual(st1, 503)
+            self.assertEqual(body1['volume_id'], 'vol-dispatched1')
+            self.assertIs(body1['uncertain'], True)
+
+            # operations is temporarily empty -> POST /api/operations/reconcile MUST return 'unresolved' and NOT clear!
+            st_rec, body_rec = self.http_req('POST', '/api/operations/reconcile', user='alice', body={'request_id': 'req-r4-p102-1'})
+            self.assertEqual(st_rec, 200)
+            self.assertEqual(body_rec, {'status': 'unresolved', 'volume_id': 'vol-dispatched1'})
+
+            proj_dir = self.app.project_state('proj-mt')
+            disk = json.loads((proj_dir / 'lab.json').read_text())
+            self.assertTrue(any(i.get('idempotency_key') == 'web-req-r4-p102-1' for i in disk['create_intents']))
+            rec = next(r for r in disk['volume_receipts'] if r['idempotency_key'] == 'web-req-r4-p102-1')
+            self.assertEqual(rec['status'], 'created')
+
+            # Original op later surfaces as running -> same-param retry returns original op (NOT 409 idempotency_conflict!).
+            remote_ops.append({
+                'id': 'op-disp-real', 'action': 'create', 'actor': 'alice',
+                'idempotency_key': 'web-req-r4-p102-1', 'sandbox_id': 'sbx-disp1', 'state': 'running',
+            })
+            create_timeout = False
+            st2, body2 = self.http_req('POST', '/api/sandboxes', user='alice', body=payload)
+            self.assertEqual(st2, 202)
+            self.assertEqual(body2['id'], 'op-disp-real')
+
+    def test_r4_p2_01_rejected_log_shared_lock_and_corrupt_utf8_tail_isolation(self):
+        proj_dir = self.app.project_state('proj-mt')
+        cfg = self.path / 'client-dummy.json'
+        cfg.write_text('{}')
+        lab = console_sso.UserLab(proj_dir, cfg)
+        helper = console.Console(proj_dir)
+
+        # Record two entries under manifest_lock, then interleave concurrent record + prune.
+        helper.record_rejected_intent(lab, 'proj-mt', 'alice', 'web-req-old', kind='sandbox_create', attempt_id='aid-old')
+        in_prune = threading.Event()
+        release_prune = threading.Event()
+        real_read_bytes = Path.read_bytes
+
+        def slow_read_bytes(path_self):
+            data = real_read_bytes(path_self)
+            if path_self.name == 'rejected-intents.jsonl' and not in_prune.is_set():
+                in_prune.set()
+                release_prune.wait(2)
+            return data
+
+        def run_prune():
+            with patch.object(Path, 'read_bytes', slow_read_bytes):
+                helper.prune_rejected_log(lab, {('proj-mt', 'alice', 'web-req-old', 'sandbox_create', 'aid-old')})
+
+        t_prune = threading.Thread(target=run_prune)
+        t_prune.start()
+        self.assertTrue(in_prune.wait(2))
+        t_append = threading.Thread(
+            target=helper.record_rejected_intent,
+            args=(lab, 'proj-mt', 'alice', 'web-req-new'),
+            kwargs={'kind': 'sandbox_create', 'attempt_id': 'aid-new'},
+        )
+        t_append.start()
+        time.sleep(0.05)
+        release_prune.set()
+        t_prune.join(3)
+        t_append.join(3)
+
+        # Concurrent append waited on manifest_lock and MUST survive on disk after prune removed old line!
+        fresh_helper = console.Console(proj_dir)
+        loaded_disk = fresh_helper.load_rejected_intents(lab)
+        self.assertEqual(loaded_disk, {('proj-mt', 'alice', 'web-req-new', 'sandbox_create', 'aid-new')})
+        self.assertEqual((proj_dir / 'rejected-intents.jsonl').stat().st_mode & 0o777, 0o600)
+
+        # Append truncated invalid UTF-8 bytes at tail -> restart -> unrelated new key MUST return 202 (NOT 503!).
+        manifest = json.loads((proj_dir / 'lab.json').read_text())
+        manifest['create_intents'].append({
+            'actor': 'alice', 'name': 'stale-utf8', 'node': 'node-remote',
+            'idempotency_key': 'web-req-new', 'attempt_id': 'aid-new',
+            'pre_operation': True, 'dispatch_state': 'dispatched',
+        })
+        save(proj_dir / 'lab.json', manifest)
+        with open(proj_dir / 'rejected-intents.jsonl', 'ab') as fh:
+            fh.write(b'\xff\xfe{"broken')
+
+        self.stop_manager()
+        self.start_manager()
+        nodes_json = json.dumps([self.remote_bds_node()])
+
+        def fake_run(cmd, **kwargs):
+            sub = cmd[4]
+            if sub in ('operations', 'list'):
+                return MagicMock(returncode=0, stdout='[]', stderr='')
+            if sub == 'nodes':
+                return MagicMock(returncode=0, stdout=nodes_json, stderr='')
+            if sub == 'create':
+                return MagicMock(returncode=0, stdout=json.dumps({
+                    'id': 'op-utf8-ok', 'action': 'create', 'actor': 'alice',
+                    'idempotency_key': 'web-req-after-utf8', 'sandbox_id': 'sbx-utf8', 'state': 'pending',
+                }), stderr='')
+            raise AssertionError('unexpected cmd ' + repr(cmd))
+
+        with patch('console_sso.subprocess.run', side_effect=fake_run):
+            st, body = self.http_req('POST', '/api/sandboxes', user='alice', body={
+                'name': 'after-utf8', 'node_id': 'node-remote', 'egress': {'mode': 'offline'},
+                'request_id': 'req-after-utf8',
+            })
+        self.assertEqual(st, 202)
+        self.assertEqual(body['id'], 'op-utf8-ok')
+
+    def test_r4_p3_01_volume_create_timeout_reconcile_returns_unresolved_not_cleared(self):
+        nodes_json = json.dumps([self.remote_bds_node()])
+
+        def fake_run(cmd, **kwargs):
+            sub = cmd[4]
+            if sub in ('operations', 'list'):
+                return MagicMock(returncode=0, stdout='[]', stderr='')
+            if sub == 'nodes':
+                return MagicMock(returncode=0, stdout=nodes_json, stderr='')
+            if sub == 'volume' and cmd[5] == 'create':
+                raise subprocess.TimeoutExpired(cmd, 600)
+            raise AssertionError('unexpected cmd ' + repr(cmd))
+
+        payload = {
+            'name': 'vto-box', 'node_id': 'node-remote', 'egress': {'mode': 'offline'},
+            'auto_bds_volume': True, 'disk_gib': 4, 'request_id': 'req-r4-p301-1',
+        }
+        with patch('console_sso.subprocess.run', side_effect=fake_run):
+            st1, body1 = self.http_req('POST', '/api/sandboxes', user='alice', body=payload)
+            self.assertEqual(st1, 503)
+            self.assertIs(body1['uncertain'], True)
+
+            # Reconcile MUST return 'unresolved' (NOT 'cleared'), leave disk unchanged, and retry stays 409 result_unknown.
+            st_rec, body_rec = self.http_req('POST', '/api/operations/reconcile', user='alice', body={'request_id': 'req-r4-p301-1'})
+            self.assertEqual(st_rec, 200)
+            self.assertEqual(body_rec, {'status': 'unresolved', 'volume_id': None})
+
+            proj_dir = self.app.project_state('proj-mt')
+            disk = json.loads((proj_dir / 'lab.json').read_text())
+            rec = next(r for r in disk['volume_receipts'] if r['idempotency_key'] == 'web-req-r4-p301-1')
+            self.assertEqual(rec['status'], 'creating_volume')
+            self.assertIsNone(rec['volume_id'])
+
+            st2, body2 = self.http_req('POST', '/api/sandboxes', user='alice', body=payload)
+            self.assertEqual(st2, 409)
+            self.assertEqual(body2['error']['code'], 'result_unknown')
 
 
 if __name__ == '__main__':

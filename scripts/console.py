@@ -8,6 +8,7 @@ The private console-access.json contains a one-use browser bootstrap URL.
 import argparse
 import base64
 import datetime
+import errno
 import fcntl
 import hashlib
 import http.client
@@ -121,6 +122,19 @@ MAX_VOLUME_BYTES = MAX_VOLUME_GIB * GIB
 MAX_TERMINAL_RECEIPTS = 256
 RECEIPT_RETENTION_SECONDS = 24 * 3600
 FINAL_OPERATION_STATES = ('succeeded', 'failed', 'cancelled')
+OP_STATE_RANK = {
+    'unknown': 0,
+    'pending': 1,
+    'running': 2,
+    'succeeded': 3,
+    'failed': 3,
+    'cancelled': 3,
+}
+DISPATCH_STATE_RANK = {
+    'preparing': 0,
+    'dispatched': 1,
+    'acknowledged': 2,
+}
 RECEIPT_STATUS_RANK = {
     'creating_volume': 1,
     'created': 2,
@@ -416,6 +430,48 @@ def receipt_matches_fingerprint(receipt, fingerprint, fp_hash):
     return receipt.get('fingerprint') == fingerprint
 
 
+def receipt_uid(row):
+    return (
+        row.get('project'),
+        row.get('actor'),
+        row.get('idempotency_key'),
+        row.get('attempt_id') or '',
+    )
+
+
+def _write_all(fd, data):
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError('short write')
+        written += n
+
+
+def _fsync_dir(directory):
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError as err:
+        if err.errno not in (errno.EINVAL, errno.EBADF, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise
+    finally:
+        os.close(dir_fd)
+
+
+def _receipt_progress(row):
+    return (
+        RECEIPT_STATUS_RANK.get(row.get('status'), 2 if row.get('volume_id') else 0),
+        bool(row.get('volume_id')),
+        row.get('terminal') is True,
+        row.get('updated_at', ''),
+    )
+
+
 def compact_volume_receipts(receipts, now=None, protected_keys=()):
     """Keep active/retryable receipts intact and bound archived terminal receipts."""
     if not isinstance(receipts, list):
@@ -442,6 +498,8 @@ def compact_volume_receipts(receipts, now=None, protected_keys=()):
                 'updated_at': row.get('updated_at') or now.isoformat(),
                 'terminal': True,
             }
+            if row.get('attempt_id'):
+                entry['attempt_id'] = row['attempt_id']
             terminal.append(entry)
         else:
             active.append(row)
@@ -455,28 +513,54 @@ def compact_volume_receipts(receipts, now=None, protected_keys=()):
     return active + terminal
 
 
-def merge_volume_receipts(disk_receipts, mem_receipts, removed_keys=(), protected_keys=()):
-    """Merge volume receipts by (project, actor, idempotency_key), preferring the more-progressed state."""
-    removed = set(removed_keys)
+def merge_volume_receipts(disk_receipts, mem_receipts, *, loaded_receipts=None,
+                          removed_keys=(), removed_uids=(), protected_keys=()):
+    """Three-way baseline merge of volume receipts preventing resurrection of deleted receipts."""
+    removed_k = set(removed_keys)
+    removed_u = set(removed_uids)
+    has_baseline = isinstance(loaded_receipts, list)
+    loaded_uids = {receipt_uid(r) for r in loaded_receipts if isinstance(r, dict)} if has_baseline else set()
+    mem_list = [r for r in (mem_receipts or []) if isinstance(r, dict)]
+    mem_by_uid = {receipt_uid(r): r for r in mem_list}
+    disk_list = [r for r in (disk_receipts or []) if isinstance(r, dict)]
+    disk_uids = {receipt_uid(r) for r in disk_list}
+
     merged = {}
-    for source in (disk_receipts or [], mem_receipts or []):
-        if not isinstance(source, list):
+    for row in disk_list:
+        rkey = (row.get('project'), row.get('actor'), row.get('idempotency_key'))
+        uid = receipt_uid(row)
+        if rkey in removed_k or uid in removed_u:
             continue
-        for row in source:
-            if not isinstance(row, dict):
-                continue
-            rkey = (row.get('project'), row.get('actor'), row.get('idempotency_key'))
-            if rkey in removed:
-                continue
-            prev = merged.get(rkey)
-            if prev is None:
-                merged[rkey] = dict(row)
-                continue
-            prev_rank = RECEIPT_STATUS_RANK.get(prev.get('status'), 2 if prev.get('volume_id') else 0)
-            row_rank = RECEIPT_STATUS_RANK.get(row.get('status'), 2 if row.get('volume_id') else 0)
-            if (row_rank, bool(row.get('volume_id')), row.get('updated_at', '')) >= (
-                    prev_rank, bool(prev.get('volume_id')), prev.get('updated_at', '')):
-                merged[rkey] = dict(row)
+        if has_baseline and uid in loaded_uids and uid not in mem_by_uid:
+            continue
+        candidate = dict(row)
+        if uid in mem_by_uid:
+            mem_row = mem_by_uid[uid]
+            if _receipt_progress(mem_row) >= _receipt_progress(candidate):
+                candidate = dict(mem_row)
+        prev = merged.get(rkey)
+        if prev is None or _receipt_progress(candidate) >= _receipt_progress(prev):
+            merged[rkey] = candidate
+
+    for row in mem_list:
+        rkey = (row.get('project'), row.get('actor'), row.get('idempotency_key'))
+        uid = receipt_uid(row)
+        if rkey in removed_k or uid in removed_u or uid in disk_uids:
+            continue
+        # Never resurrect a receipt that was present when this lab loaded but removed on disk.
+        if has_baseline and uid in loaded_uids:
+            continue
+        prev = merged.get(rkey)
+        if prev is None:
+            merged[rkey] = dict(row)
+            continue
+        prev_uid = receipt_uid(prev)
+        if prev_uid != uid and has_baseline and prev_uid not in loaded_uids:
+            # Disk already holds a newer attempt that this lab never saw.
+            continue
+        if _receipt_progress(row) >= _receipt_progress(prev):
+            merged[rkey] = dict(row)
+
     return compact_volume_receipts(list(merged.values()), protected_keys=protected_keys)
 
 
@@ -734,6 +818,7 @@ class Console:
         self.exec_slots = threading.BoundedSemaphore(2)
         self.terminals = Terminals(self.validate_terminal, lambda: time.monotonic() - self.created > 8 * 3600)
         self._confirmed_rejected_intents = set()
+        self._last_rejected_log_error = None
 
     def rejected_intents(self):
         manager = getattr(self, 'manager', None)
@@ -750,93 +835,117 @@ class Console:
     def rejected_log_path(self, lab):
         return lab.path / 'rejected-intents.jsonl'
 
-    def record_rejected_intent(self, lab, project, actor, key, *, kind, volume_id=None, code=''):
-        self.rejected_intents().add((project, actor, key, kind))
+    def record_rejected_intent(self, lab, project, actor, key, *, kind, attempt_id, volume_id=None, code=''):
+        if not isinstance(attempt_id, str) or not attempt_id:
+            raise ValueError('attempt_id is required for rejected intent records')
+        self.rejected_intents().add((project, actor, key, kind, attempt_id))
         entry = {
             'project': project,
             'actor': actor,
             'idempotency_key': key,
             'kind': kind,
+            'attempt_id': attempt_id,
             'volume_id': volume_id,
             'code': code,
             'recorded_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
-        line = (json.dumps(entry, separators=(',', ':'), ensure_ascii=False) + '\n').encode()
+        line = (json.dumps(entry, separators=(',', ':'), ensure_ascii=False) + '\n').encode('utf-8')
         try:
-            lab.path.mkdir(parents=True, exist_ok=True, mode=0o700)
-            fd = os.open(self.rejected_log_path(lab), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            try:
-                os.write(fd, line)
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-        except OSError:
-            pass
+            with manifest_lock(lab.path):
+                lab.path.mkdir(parents=True, exist_ok=True, mode=0o700)
+                fd = os.open(self.rejected_log_path(lab), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                try:
+                    _write_all(fd, line)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                _fsync_dir(lab.path)
+            self._last_rejected_log_error = None
+        except OSError as err:
+            self._last_rejected_log_error = str(err)
 
     def load_rejected_intents(self, lab):
         combined = set()
+        valid_kinds = ('sandbox_create', 'volume_create', 'sandbox_start')
         for entry in self.rejected_intents():
-            if isinstance(entry, tuple) and len(entry) == 4:
+            if (isinstance(entry, tuple) and len(entry) == 5
+                    and entry[3] in valid_kinds
+                    and isinstance(entry[4], str) and entry[4]):
                 combined.add(entry)
-            elif isinstance(entry, tuple) and len(entry) == 3:
-                combined.add((*entry, 'sandbox_create'))
         path = self.rejected_log_path(lab)
         try:
-            if path.is_file():
-                for raw_line in path.read_text().splitlines():
-                    raw_line = raw_line.strip()
-                    if not raw_line:
-                        continue
-                    try:
-                        row = json.loads(raw_line)
-                    except ValueError:
-                        continue
-                    if (isinstance(row, dict)
-                            and isinstance(row.get('project'), str)
-                            and isinstance(row.get('actor'), str)
-                            and isinstance(row.get('idempotency_key'), str)
-                            and row.get('kind') in ('sandbox_create', 'volume_create')):
-                        combined.add((row['project'], row['actor'], row['idempotency_key'], row['kind']))
-        except OSError:
-            pass
+            with manifest_lock(lab.path):
+                if path.is_file():
+                    for raw_line in path.read_bytes().splitlines():
+                        raw_line = raw_line.strip()
+                        if not raw_line:
+                            continue
+                        try:
+                            row = json.loads(raw_line.decode('utf-8'))
+                        except (UnicodeDecodeError, ValueError):
+                            continue
+                        if (isinstance(row, dict)
+                                and isinstance(row.get('project'), str) and row['project']
+                                and isinstance(row.get('actor'), str) and row['actor']
+                                and isinstance(row.get('idempotency_key'), str) and row['idempotency_key']
+                                and row.get('kind') in valid_kinds
+                                and isinstance(row.get('attempt_id'), str) and row['attempt_id']):
+                            combined.add((
+                                row['project'], row['actor'], row['idempotency_key'],
+                                row['kind'], row['attempt_id'],
+                            ))
+        except OSError as err:
+            self._last_rejected_log_error = str(err)
         return combined
 
     def prune_rejected_log(self, lab, healed_entries):
         if not healed_entries:
             return
         path = self.rejected_log_path(lab)
+        valid_kinds = ('sandbox_create', 'volume_create', 'sandbox_start')
         try:
             with manifest_lock(lab.path):
                 if not path.is_file():
                     return
                 kept = []
-                for raw_line in path.read_text().splitlines():
+                for raw_line in path.read_bytes().splitlines():
                     raw_line = raw_line.strip()
                     if not raw_line:
                         continue
                     try:
-                        row = json.loads(raw_line)
-                    except ValueError:
+                        decoded = raw_line.decode('utf-8')
+                        row = json.loads(decoded)
+                    except (UnicodeDecodeError, ValueError):
                         continue
-                    key = (row.get('project'), row.get('actor'), row.get('idempotency_key'), row.get('kind'))
+                    if (not isinstance(row, dict)
+                            or row.get('kind') not in valid_kinds
+                            or not isinstance(row.get('attempt_id'), str) or not row['attempt_id']):
+                        continue
+                    key = (
+                        row.get('project'), row.get('actor'), row.get('idempotency_key'),
+                        row.get('kind'), row.get('attempt_id'),
+                    )
                     if key not in healed_entries:
-                        kept.append(raw_line)
+                        kept.append(decoded)
                 if not kept:
                     path.unlink(missing_ok=True)
+                    _fsync_dir(lab.path)
                 else:
                     tmp = path.with_suffix('.jsonl.tmp')
                     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                     try:
-                        os.write(fd, ('\n'.join(kept) + '\n').encode())
+                        _write_all(fd, ('\n'.join(kept) + '\n').encode('utf-8'))
                         os.fsync(fd)
                     finally:
                         os.close(fd)
                     tmp.replace(path)
-        except OSError:
-            pass
+                    _fsync_dir(lab.path)
+            self._last_rejected_log_error = None
+        except OSError as err:
+            self._last_rejected_log_error = str(err)
 
     def persist_manifest(self, lab, *, removed_intent_scopes=(), removed_intent_uids=(),
-                         removed_receipt_keys=(), merge_disk=True):
+                         removed_receipt_keys=(), removed_receipt_uids=(), merge_disk=True):
         """Persist lab.json under a cross-process file lock, failing closed on read errors."""
         removed_intents = set(removed_intent_scopes)
         removed_uids = set(removed_intent_uids)
@@ -865,6 +974,7 @@ class Console:
                         raise OSError('existing lab.json is not a JSON object')
 
             loaded_intents = getattr(lab, '_loaded_intents', None)
+            loaded_receipts = getattr(lab, '_loaded_receipts', None)
             if isinstance(disk, dict):
                 # Merge sandboxes additively from authoritative disk state.
                 merged_sandboxes = list(disk.get('sandboxes', []))
@@ -873,14 +983,14 @@ class Console:
                         merged_sandboxes.append(box_id)
                 lab.data['sandboxes'] = merged_sandboxes
 
-                # Merge create_intents / start_intents with disk as authority to prevent resurrection.
+                # Three-way monotonic merge of create_intents / start_intents with disk as authority.
                 for action in ('create', 'start'):
                     field = action + '_intents'
                     mem_list = [item for item in lab.data.get(field, []) if isinstance(item, dict)]
                     mem_by_uid = {self.intent_uid(item, action): item for item in mem_list}
-                    loaded_uids = (
-                        {self.intent_uid(item, action) for item in loaded_intents.get(action, [])}
-                        if isinstance(loaded_intents, dict) else set()
+                    loaded_by_uid = (
+                        {self.intent_uid(item, action): item for item in loaded_intents.get(action, [])}
+                        if isinstance(loaded_intents, dict) else {}
                     )
                     merged_intents = []
                     seen_uids = set()
@@ -890,22 +1000,43 @@ class Console:
                         uid = self.intent_uid(disk_item, action)
                         scope = self.operation_key(disk_item, action)
                         if (scope in removed_intents or uid in removed_uids
-                                or (uid in loaded_uids and uid not in mem_by_uid)):
+                                or (uid in loaded_by_uid and uid not in mem_by_uid)):
                             continue
                         entry = dict(disk_item)
                         if uid in mem_by_uid:
                             mem_item = mem_by_uid[uid]
-                            for key_name in ('operation_state', 'sandbox_id', 'volume_id'):
-                                if key_name in mem_item and mem_item[key_name] is not None:
+                            base_item = loaded_by_uid.get(uid) or {}
+                            # operation_state advances monotonically and never regresses from final state.
+                            disk_state = entry.get('operation_state')
+                            mem_state = mem_item.get('operation_state')
+                            if (mem_state is not None
+                                    and mem_state != base_item.get('operation_state')
+                                    and disk_state not in FINAL_OPERATION_STATES
+                                    and OP_STATE_RANK.get(mem_state, -1) > OP_STATE_RANK.get(disk_state, -1)):
+                                entry['operation_state'] = mem_state
+                            # dispatch_state advances monotonically: preparing -> dispatched -> acknowledged.
+                            disk_disp = entry.get('dispatch_state')
+                            mem_disp = mem_item.get('dispatch_state')
+                            if (mem_disp is not None
+                                    and DISPATCH_STATE_RANK.get(mem_disp, -1) > DISPATCH_STATE_RANK.get(disk_disp, -1)):
+                                entry['dispatch_state'] = mem_disp
+                            # Preserve established identifiers; only fill missing fields from new changes.
+                            for key_name in ('operation_id', 'sandbox_id', 'volume_id'):
+                                if not entry.get(key_name) and mem_item.get(key_name):
                                     entry[key_name] = mem_item[key_name]
-                            if 'pre_operation' in entry and 'pre_operation' not in mem_item:
+                            # Once cleared or acknowledged/finalized, pre_operation must never return.
+                            if 'pre_operation' in entry and (
+                                    'pre_operation' not in mem_item
+                                    or entry.get('dispatch_state') == 'acknowledged'
+                                    or entry.get('operation_id')
+                                    or entry.get('operation_state') in FINAL_OPERATION_STATES):
                                 entry.pop('pre_operation', None)
                         merged_intents.append(entry)
                         seen_uids.add(uid)
                     for mem_item in mem_list:
                         uid = self.intent_uid(mem_item, action)
                         scope = self.operation_key(mem_item, action)
-                        if uid in seen_uids or uid in loaded_uids or uid in removed_uids or scope in removed_intents:
+                        if uid in seen_uids or uid in loaded_by_uid or uid in removed_uids or scope in removed_intents:
                             continue
                         merged_intents.append(dict(mem_item))
                         seen_uids.add(uid)
@@ -920,7 +1051,9 @@ class Console:
                 lab.data['volume_receipts'] = merge_volume_receipts(
                     disk.get('volume_receipts', []),
                     lab.data.get('volume_receipts', []),
+                    loaded_receipts=loaded_receipts,
                     removed_keys=removed_receipt_keys,
+                    removed_uids=removed_receipt_uids,
                     protected_keys=protected_keys,
                 )
             elif 'volume_receipts' in lab.data:
@@ -937,6 +1070,9 @@ class Console:
                 action: [dict(item) for item in lab.data.get(action + '_intents', []) if isinstance(item, dict)]
                 for action in ('create', 'start')
             }
+            lab._loaded_receipts = [
+                dict(row) for row in lab.data.get('volume_receipts', []) if isinstance(row, dict)
+            ]
 
     def lab(self):
         return Lab(self.state)
@@ -1050,10 +1186,10 @@ class Console:
         project = self.active_project()
         rejected_mem = self.rejected_intents()
         rejected_all = self.load_rejected_intents(lab)
-        removed_scopes = set()
         removed_uids = set()
-        removed_receipts = set()
+        removed_receipt_uids = set()
         healed_rejected = set()
+        healed_keys_this_pass = set()
         changed = False
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
@@ -1067,16 +1203,26 @@ class Console:
                     op_scopes.add(scope)
                 if scope[0] and scope in intents:
                     intent = intents[scope]
-                    if 'state' in op and intent.get('operation_state') != op['state']:
-                        intent['operation_state'] = op['state']
+                    op_state = op.get('state')
+                    cur_state = intent.get('operation_state')
+                    if (op_state is not None
+                            and cur_state not in FINAL_OPERATION_STATES
+                            and OP_STATE_RANK.get(op_state, -1) > OP_STATE_RANK.get(cur_state, -1)):
+                        intent['operation_state'] = op_state
                         changed = True
-                    if intent.get('sandbox_id') != op['sandbox_id']:
+                    if op.get('id') and not intent.get('operation_id'):
+                        intent['operation_id'] = op['id']
+                        changed = True
+                    if op.get('sandbox_id') and intent.get('sandbox_id') != op['sandbox_id']:
                         intent['sandbox_id'] = op['sandbox_id']
+                        changed = True
+                    if intent.get('dispatch_state') != 'acknowledged':
+                        intent['dispatch_state'] = 'acknowledged'
                         changed = True
                     if 'pre_operation' in intent:
                         intent.pop('pre_operation', None)
                         changed = True
-                    if op['sandbox_id'] not in lab.data['sandboxes']:
+                    if op.get('sandbox_id') and op['sandbox_id'] not in lab.data['sandboxes']:
                         lab.data['sandboxes'].append(op['sandbox_id'])
                         changed = True
                 # Mark non-terminal volume receipts terminal once the matching create op finishes.
@@ -1089,68 +1235,96 @@ class Console:
                         receipt['updated_at'] = now_iso
                         self.upsert_volume_receipt(lab, receipt)
                         changed = True
-            # Self-heal intents whose definite sandbox rejection failed cleanup persist earlier.
-            kept_creates = []
-            for item in lab.data.get('create_intents', []):
-                scope = self.operation_key(item, 'create')
-                entry = (project, scope[0], scope[3], 'sandbox_create')
-                if entry in rejected_all:
-                    if scope not in op_scopes:
-                        removed_scopes.add(scope)
-                        removed_uids.add(self.intent_uid(item, 'create'))
+
+            # Self-heal ONLY exact attempt_id matches for rejected sandbox_create / sandbox_start / volume_create.
+            for entry in sorted(rejected_all):
+                e_proj, e_actor, e_key, e_kind, e_aid = entry
+                if e_proj != project or not e_aid:
+                    continue
+                if e_kind in ('sandbox_create', 'sandbox_start'):
+                    action = 'create' if e_kind == 'sandbox_create' else 'start'
+                    field = action + '_intents'
+                    items = lab.data.get(field, [])
+                    matched_idx = None
+                    for idx, item in enumerate(items):
+                        if (isinstance(item, dict)
+                                and item.get('attempt_id') == e_aid
+                                and item.get('idempotency_key') == e_key
+                                and self.operation_key(item, action)[0] == e_actor):
+                            matched_idx = idx
+                            break
+                    if matched_idx is None:
+                        # Stale credential whose attempt is already gone; prune without touching newer attempts.
                         healed_rejected.add(entry)
-                        changed = True
                         continue
-                    healed_rejected.add(entry)
-                kept_creates.append(item)
-            if len(kept_creates) != len(lab.data.get('create_intents', [])):
-                lab.data['create_intents'] = kept_creates
-            for entry in list(healed_rejected):
-                if entry[3] != 'sandbox_create':
-                    continue
-                if (entry[1], 'create', None, entry[2]) in op_scopes:
-                    continue
-                receipt = self.find_volume_receipt(lab, entry[0], entry[1], entry[2])
-                if receipt is not None and receipt.get('status') != 'rejected':
-                    receipt['status'] = 'rejected'
-                    receipt['updated_at'] = now_iso
-                    self.upsert_volume_receipt(lab, receipt)
-                    changed = True
-            # Self-heal unallocated creating_volume receipts whose volume_create definite 4xx cleanup failed.
-            for entry in rejected_all:
-                if entry[0] != project or entry[3] != 'volume_create':
-                    continue
-                receipt = self.find_volume_receipt(lab, entry[0], entry[1], entry[2])
-                if receipt is not None and receipt.get('status') == 'creating_volume' and not valid_volume_id(receipt.get('volume_id')):
-                    self.remove_volume_receipt(lab, entry[0], entry[1], entry[2])
-                    removed_receipts.add((entry[0], entry[1], entry[2]))
-                    healed_rejected.add(entry)
-                    changed = True
-                elif receipt is None:
-                    healed_rejected.add(entry)
+                    item = items[matched_idx]
+                    scope = self.operation_key(item, action)
+                    if item.get('pre_operation') is True and not item.get('operation_id') and scope not in op_scopes:
+                        items.pop(matched_idx)
+                        removed_uids.add(('aid', e_aid))
+                        healed_rejected.add(entry)
+                        healed_keys_this_pass.add((e_proj, e_actor, e_key))
+                        changed = True
+                        if e_kind == 'sandbox_create':
+                            receipt = self.find_volume_receipt(lab, e_proj, e_actor, e_key)
+                            if receipt is not None and receipt.get('status') == 'created':
+                                receipt['status'] = 'rejected'
+                                receipt['updated_at'] = now_iso
+                                self.upsert_volume_receipt(lab, receipt)
+                    else:
+                        # Attempt was acknowledged or already backed by an op; prune stale credential safely.
+                        healed_rejected.add(entry)
+                elif e_kind == 'volume_create':
+                    receipts = lab.data.get('volume_receipts', [])
+                    matched_idx = None
+                    for idx, row in enumerate(receipts):
+                        if (isinstance(row, dict)
+                                and row.get('project') == e_proj
+                                and row.get('actor') == e_actor
+                                and row.get('idempotency_key') == e_key
+                                and row.get('attempt_id') == e_aid):
+                            matched_idx = idx
+                            break
+                    if matched_idx is None:
+                        healed_rejected.add(entry)
+                        continue
+                    row = receipts[matched_idx]
+                    if row.get('status') == 'creating_volume' and not valid_volume_id(row.get('volume_id')):
+                        receipts.pop(matched_idx)
+                        removed_receipt_uids.add((e_proj, e_actor, e_key, e_aid))
+                        healed_rejected.add(entry)
+                        healed_keys_this_pass.add((e_proj, e_actor, e_key))
+                        changed = True
+                    else:
+                        healed_rejected.add(entry)
 
         apply_reconcile()
         if changed:
             try:
                 self.persist_manifest(
                     lab,
-                    removed_intent_scopes=removed_scopes,
                     removed_intent_uids=removed_uids,
-                    removed_receipt_keys=removed_receipts,
+                    removed_receipt_uids=removed_receipt_uids,
                 )
                 rejected_mem.difference_update(healed_rejected)
-                rejected_mem.difference_update({(e[0], e[1], e[2]) for e in healed_rejected})
                 self.prune_rejected_log(lab, healed_rejected)
+                unpersisted = getattr(lab, '_unpersisted_healed_keys', None)
+                if isinstance(unpersisted, set):
+                    unpersisted.difference_update(healed_keys_this_pass)
             except OSError:
-                # Keep healed in-memory state so unrelated allocations are not permanently blocked;
-                # retain healed_rejected to retry healing on next persist.
-                pass
+                # Hard gate: record unpersisted heals on this lab so create() refuses new volume
+                # allocation for the same key until cleanup persists cleanly.
+                unpersisted = getattr(lab, '_unpersisted_healed_keys', None)
+                if not isinstance(unpersisted, set):
+                    unpersisted = set()
+                    lab._unpersisted_healed_keys = unpersisted
+                unpersisted.update(healed_keys_this_pass)
         elif healed_rejected:
             rejected_mem.difference_update(healed_rejected)
             self.prune_rejected_log(lab, healed_rejected)
 
     def reconcile_operation(self, body):
-        """Explicit, authorized control-plane reconciliation for a stuck pre-operation request_id."""
+        """Explicit, authorized control-plane reconciliation without clearing dispatched unknowns."""
         object_body(body, ('request_id',))
         key = request_key(body)
         project = self.active_project()
@@ -1177,57 +1351,114 @@ class Console:
                 matching_intents = authorized_intents
                 matching_receipts = authorized_receipts
             actors = {self.operation_key(i, a)[0] for a, i in matching_intents} | {r.get('actor') for r in matching_receipts if r.get('actor')}
+            known_op_ids = {i.get('operation_id') for _, i in matching_intents if isinstance(i.get('operation_id'), str) and i['operation_id']}
+            pre_intent_uids = {self.intent_uid(i, a) for a, i in matching_intents}
+            pre_unconfirmed_receipt_uids = {
+                receipt_uid(r) for r in matching_receipts
+                if r.get('status') == 'creating_volume' and not valid_volume_id(r.get('volume_id'))
+            }
+
             operations = lab.cli('operations') or []
             self.reconcile(lab, operations)
             for op in operations:
                 op_actor, _, _, op_key = self.operation_key(op)
-                if op_key == key and op_actor in actors:
+                if (op_key == key and op_actor in actors) or (op.get('id') and op['id'] in known_op_ids):
                     return {'status': 'matched', 'operation': op}
-            # Authoritative control-plane query succeeded and confirmed no operation exists for this key.
-            removed_uids = set()
-            removed_scopes = set()
-            blocked_submitted = False
-            for action in ('create', 'start'):
-                field = action + '_intents'
-                kept = []
-                for item in lab.data.get(field, []):
-                    if isinstance(item, dict) and item.get('idempotency_key') == key and self.operation_key(item, action)[0] in actors:
-                        if item.get('pre_operation') is True:
-                            removed_uids.add(self.intent_uid(item, action))
-                            removed_scopes.add(self.operation_key(item, action))
-                            continue
-                        blocked_submitted = True
-                    kept.append(item)
-                if field in lab.data:
-                    lab.data[field] = kept
-            if blocked_submitted and not removed_uids:
-                raise APIError(
-                    409,
-                    'reconciliation_required',
-                    'Allocation intent was already submitted to the control plane and cannot be cleared automatically.',
-                )
+
+            # Compute known volume_id from current receipts/intents.
             vol_id = None
-            now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-            receipt_changed = False
             for actor_id in sorted(actors):
                 receipt = self.find_volume_receipt(lab, project, actor_id, key)
                 if receipt is not None and valid_volume_id(receipt.get('volume_id')):
                     vol_id = receipt['volume_id']
-                    if receipt.get('status') == 'created':
-                        receipt['status'] = 'rejected'
-                        receipt['updated_at'] = now_iso
-                        self.upsert_volume_receipt(lab, receipt)
-                        receipt_changed = True
-            if removed_uids or receipt_changed:
-                self.persist_manifest(
-                    lab,
-                    removed_intent_scopes=removed_scopes,
-                    removed_intent_uids=removed_uids,
+                    break
+            if vol_id is None:
+                for _, item in matching_intents:
+                    if valid_volume_id(item.get('volume_id')):
+                        vol_id = item['volume_id']
+                        break
+
+            # If reconcile() healed a rejection credential in memory but failed to persist it, report 503.
+            unpersisted = getattr(lab, '_unpersisted_healed_keys', set())
+            if any((project, a, key) in unpersisted for a in actors):
+                raise APIError(
+                    503,
+                    'persistence_failed',
+                    'Reconciliation cleanup could not be persisted; retry once local storage recovers.',
+                    volume_id=vol_id,
+                    persistence_failed=True,
                 )
-                healed = {(project, a, key, 'sandbox_create') for a in actors}
-                self.rejected_intents().difference_update(healed)
-                self.prune_rejected_log(lab, healed)
-            return {'status': 'cleared', 'volume_id': vol_id}
+
+            # Never clear dispatched (possibly accepted) intents on an empty operations list!
+            # Only provably unsent ('preparing') or already finalized intents may be cleared here.
+            removed_uids = set()
+            cleared_preparing_actors = set()
+            for action in ('create', 'start'):
+                field = action + '_intents'
+                kept = []
+                for item in lab.data.get(field, []):
+                    if (isinstance(item, dict)
+                            and item.get('idempotency_key') == key
+                            and self.operation_key(item, action)[0] in actors):
+                        if item.get('dispatch_state') == 'preparing':
+                            removed_uids.add(self.intent_uid(item, action))
+                            cleared_preparing_actors.add(self.operation_key(item, action)[0])
+                            continue
+                        if item.get('operation_state') in FINAL_OPERATION_STATES:
+                            removed_uids.add(self.intent_uid(item, action))
+                            continue
+                    kept.append(item)
+                if field in lab.data:
+                    lab.data[field] = kept
+
+            now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            receipt_changed = False
+            for actor_id in sorted(cleared_preparing_actors):
+                receipt = self.find_volume_receipt(lab, project, actor_id, key)
+                if receipt is not None and valid_volume_id(receipt.get('volume_id')) and receipt.get('status') == 'created':
+                    receipt['status'] = 'rejected'
+                    receipt['updated_at'] = now_iso
+                    self.upsert_volume_receipt(lab, receipt)
+                    receipt_changed = True
+
+            if removed_uids or receipt_changed:
+                self.persist_manifest(lab, removed_intent_uids=removed_uids)
+
+            post_intent_uids = set()
+            still_unresolved_intents = []
+            for action in ('create', 'start'):
+                for item in lab.data.get(action + '_intents', []):
+                    if (isinstance(item, dict)
+                            and item.get('idempotency_key') == key
+                            and self.operation_key(item, action)[0] in actors):
+                        post_intent_uids.add(self.intent_uid(item, action))
+                        if item.get('operation_state') not in FINAL_OPERATION_STATES:
+                            still_unresolved_intents.append(item)
+            post_unconfirmed_receipts = [
+                r for r in lab.data.get('volume_receipts', [])
+                if (isinstance(r, dict)
+                    and r.get('project') == project
+                    and r.get('actor') in actors
+                    and r.get('idempotency_key') == key
+                    and r.get('status') == 'creating_volume'
+                    and not valid_volume_id(r.get('volume_id')))
+            ]
+            if still_unresolved_intents or post_unconfirmed_receipts:
+                return {'status': 'unresolved', 'volume_id': vol_id}
+
+            did_clear = (
+                bool(removed_uids)
+                or bool(pre_intent_uids - post_intent_uids)
+                or bool(pre_unconfirmed_receipt_uids - {receipt_uid(r) for r in post_unconfirmed_receipts})
+            )
+            if did_clear:
+                return {'status': 'cleared', 'volume_id': vol_id}
+            if any(
+                (r := self.find_volume_receipt(lab, project, a, key)) is not None and r.get('status') == 'rejected'
+                for a in actors
+            ):
+                return {'status': 'rejected', 'volume_id': vol_id}
+            return {'status': 'unresolved', 'volume_id': vol_id}
 
     def project_catalog(self, lab, catalog=None):
         """Local demo manifests narrow access; enterprise overrides with verified RBAC."""
@@ -1878,6 +2109,15 @@ class Console:
             try:
                 operations = lab.cli('operations') or []
                 self.reconcile(lab, operations)
+                if (project, actor, key) in getattr(lab, '_unpersisted_healed_keys', set()):
+                    raise APIError(
+                        503,
+                        'persistence_failed',
+                        'Previous rejection cleanup has not been persisted yet; retry once local storage recovers.',
+                        volume_id=known_volume_id,
+                        uncertain=False,
+                        persistence_failed=True,
+                    )
                 intent = dict(self.allocation_intents(lab)).get(scope)
                 receipt = self.find_volume_receipt(lab, project, actor, key)
                 for cand in (
@@ -2002,12 +2242,14 @@ class Console:
             now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
             pending_receipt = receipt
             if auto_bds and not created_volume_id:
-                # Pre-persist a pending volume receipt BEFORE invoking volume create.
+                # Pre-persist a pending volume receipt bound to a unique attempt_id BEFORE volume create.
                 # If disk write fails here, abort with zero volume creation side effects.
+                vol_attempt_id = secrets.token_hex(8)
                 pending_receipt = {
                     'project': project,
                     'actor': actor,
                     'idempotency_key': key,
+                    'attempt_id': vol_attempt_id,
                     'fingerprint': fingerprint,
                     'fingerprint_hash': fp_hash,
                     'status': 'creating_volume',
@@ -2035,7 +2277,7 @@ class Console:
                         vol_cleanup_ok = False
                         for _ in range(2):
                             try:
-                                self.persist_manifest(lab, removed_receipt_keys={(project, actor, key)})
+                                self.persist_manifest(lab, removed_receipt_uids={(project, actor, key, vol_attempt_id)})
                                 vol_cleanup_ok = True
                                 break
                             except OSError:
@@ -2043,7 +2285,7 @@ class Console:
                         if not vol_cleanup_ok:
                             self.record_rejected_intent(
                                 lab, project, actor, key,
-                                kind='volume_create', volume_id=None, code=rejection.code,
+                                kind='volume_create', attempt_id=vol_attempt_id, volume_id=None, code=rejection.code,
                             )
                             raise APIError(
                                 503,
@@ -2061,8 +2303,10 @@ class Console:
                 created_volume_id = vol['id']
             if created_volume_id:
                 volume_id = created_volume_id
+            intent_attempt_id = secrets.token_hex(8)
             intent = {'actor': actor, 'egress': choice, 'name': name, 'node': node, 'idempotency_key': key,
-                      'vcpu': cpu, 'memory_mib': memory, 'attempt_id': secrets.token_hex(8), 'pre_operation': True}
+                      'vcpu': cpu, 'memory_mib': memory, 'attempt_id': intent_attempt_id,
+                      'pre_operation': True, 'dispatch_state': 'dispatched'}
             intent_uid_val = self.intent_uid(intent, 'create')
             if disk_gib != 1:
                 intent['disk_gib'] = disk_gib
@@ -2128,6 +2372,13 @@ class Console:
                 for item in lab.data.get('create_intents', []):
                     if self.intent_uid(item, 'create') == intent_uid_val:
                         item.pop('pre_operation', None)
+                        item['dispatch_state'] = 'acknowledged'
+                        if isinstance(op, dict) and op.get('id'):
+                            item['operation_id'] = op['id']
+                        if isinstance(op, dict) and op.get('state'):
+                            item['operation_state'] = op['state']
+                        if isinstance(op, dict) and op.get('sandbox_id'):
+                            item['sandbox_id'] = op['sandbox_id']
                 if created_volume_id and pending_receipt is not None:
                     op_state = op.get('state') if isinstance(op, dict) else None
                     if op_state in FINAL_OPERATION_STATES:
@@ -2141,9 +2392,7 @@ class Console:
                 self.reconcile(lab, [op])
                 if op['sandbox_id'] not in lab.data['sandboxes']:
                     lab.data['sandboxes'].append(op['sandbox_id'])
-                    self.persist_manifest(lab)
-                elif created_volume_id and pending_receipt is not None:
-                    self.persist_manifest(lab)
+                self.persist_manifest(lab)
                 return op
             except Exception as error:
                 rejection = error if isinstance(error, APIError) else (
@@ -2167,17 +2416,17 @@ class Console:
                     cleanup_ok = False
                     for _ in range(2):
                         try:
-                            self.persist_manifest(lab, removed_intent_scopes={scope}, removed_intent_uids={intent_uid_val})
+                            self.persist_manifest(lab, removed_intent_uids={intent_uid_val})
                             cleanup_ok = True
                             break
                         except OSError:
                             pass
                     if not cleanup_ok:
-                        # Record definite rejection durably so subsequent reconcile self-heals the stale
-                        # pre_operation intent even across manager restarts without blocking new keys.
+                        # Record definite rejection bound to attempt_id so reconcile self-heals only this attempt.
                         self.record_rejected_intent(
                             lab, project, actor, key,
-                            kind='sandbox_create', volume_id=created_volume_id, code=rejection.code,
+                            kind='sandbox_create', attempt_id=intent_attempt_id,
+                            volume_id=created_volume_id, code=rejection.code,
                         )
                         msg = (f'Sandbox creation was rejected ({rejection.code}), but cleanup state could not be persisted; '
                                'retry once local storage recovers.')
@@ -2268,10 +2517,65 @@ class Console:
                         raise APIError(409, 'node_unavailable', '目标节点不在当前目录中')
                     self.remote_target(lab, chosen, sandbox)
                     self.remote_capacity(lab, ops, chosen)
-                lab.data.setdefault('start_intents', []).append({
+                start_attempt_id = secrets.token_hex(8)
+                start_intent = {
                     'actor': self.request_actor(), 'sandbox_id': ident, 'idempotency_key': key,
-                    'attempt_id': secrets.token_hex(8), 'pre_operation': True})
+                    'attempt_id': start_attempt_id, 'pre_operation': True, 'dispatch_state': 'dispatched',
+                }
+                start_uid = self.intent_uid(start_intent, 'start')
+                lab.data.setdefault('start_intents', []).append(start_intent)
                 self.persist_manifest(lab)
+                try:
+                    op = lab.cli(action, ident, '--no-wait', '--idempotency-key', key)
+                except Exception as error:
+                    rejection = error if isinstance(error, APIError) else (
+                        parse_cli_error(str(error), volume_command=False) or sizing_cli_error(str(error))
+                    )
+                    definite = (
+                        rejection is not None
+                        and (rejection.status in (400, 401, 403, 404, 409, 422, 429)
+                             or rejection.code in ('control_auth_expired', 'kek_not_configured'))
+                    )
+                    if definite:
+                        lab.data['start_intents'] = [
+                            item for item in lab.data.get('start_intents', [])
+                            if self.intent_uid(item, 'start') != start_uid
+                        ]
+                        cleanup_ok = False
+                        for _ in range(2):
+                            try:
+                                self.persist_manifest(lab, removed_intent_uids={start_uid})
+                                cleanup_ok = True
+                                break
+                            except OSError:
+                                pass
+                        if not cleanup_ok:
+                            self.record_rejected_intent(
+                                lab, self.active_project(), self.request_actor(), key,
+                                kind='sandbox_start', attempt_id=start_attempt_id, code=rejection.code,
+                            )
+                            raise APIError(
+                                503,
+                                'persistence_failed',
+                                f'Sandbox start was rejected ({rejection.code}), but cleanup state could not be persisted; retry once local storage recovers.',
+                                uncertain=False,
+                                persistence_failed=True,
+                            ) from error
+                        if rejection is not error:
+                            raise rejection from error
+                    raise
+                for item in lab.data.get('start_intents', []):
+                    if self.intent_uid(item, 'start') == start_uid:
+                        item.pop('pre_operation', None)
+                        item['dispatch_state'] = 'acknowledged'
+                        if isinstance(op, dict) and op.get('id'):
+                            item['operation_id'] = op['id']
+                        if isinstance(op, dict) and op.get('state'):
+                            item['operation_state'] = op['state']
+                if isinstance(op, dict) and op.get('sandbox_id'):
+                    self.reconcile(lab, [op])
+                self.persist_manifest(lab)
+                return op
             elif sandbox['observed'] != 'running':
                 raise APIError(409, 'invalid_state', '只有运行中的实例可停止')
             return lab.cli(action, ident, '--no-wait', '--idempotency-key', key)
