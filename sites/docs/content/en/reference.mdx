@@ -7,6 +7,10 @@ This page is the authoritative list of what Hybridbox does today and what is pla
 
 ## Shipped
 
+`v0.3.8` (2026-12-31) enables online `AutoSeal` (`128 MiB` cache, `256 MiB` WAL) in `hbx agent` with `admissionMu` serialization and lock-free NBD listener interruption so `mkfs.ext4` and sustained writes on default `>= 4 GiB` BDS volumes checkpoint cleanly without `ErrFull`.
+
+`v0.3.7` (2026-12-31) enables BDS cloud volumes by default across Linux Firecracker and Apple Silicon Mac VZ (`/dev/vdb` mounted at `/workspace`), adding `hbx create --bds` and Web console **Volumes (BDS)** management with BDS selected by default on BDS-eligible nodes.
+
 `v0.3.6` (2026-12-30) adds a FUSE storage plugin marketplace. Use `hbx storage plugins` to inspect the catalog, create multiple instances with KEK-managed credentials or node-local references, and bind them with repeated `--mount` options.
 
 `v0.3.5` (2026-12-30) fixes creator egress startup. Before starting SSH reverse forwarding, `hbx agent` checks that the original Unix listener is open and its socket is private. The agent tracks each admitted stream until it closes. Unexpected accept errors log `creator_forward_failed` with only the sandbox ID and stage.
@@ -47,6 +51,8 @@ This page is the authoritative list of what Hybridbox does today and what is pla
 | Managed Clash shutdown | `v0.3.4` | `internal/egress/clash/subscription.go` | Compare parent cancellation and unexpected proxy exit in `subscription_test.go` |
 | Creator egress listener validation and per-stream drain tracking | `v0.3.5` | `internal/agent/egress.go`, `internal/egress/tunnel.go` | See `TestCreatorListenerReadiness` and `TestCreatorStreamAdmission` |
 | FUSE storage plugin marketplace, KEK-managed credentials and multiple mounts with `hbx create` | `v0.3.6` | `internal/protocol/storage_catalog.go`, `cmd/hbx/storage.go` | [Storage guide](/en/docs/guides/storage/) |
+| Default BDS cloud volumes on Linux Firecracker and Apple Silicon Mac VZ, `hbx create --bds`, and Web console **Volumes (BDS)** management | `v0.3.7` | `cmd/hbx/create.go`, `sites/console` | [Storage guide](/en/docs/guides/storage/) |
+| BDS online `AutoSeal` (`128 MiB` cache, `256 MiB` WAL) and lock-free NBD shutdown interruption | `v0.3.8` | `internal/bds/volume.go`, `internal/bds/listener.go`, `internal/agent/volume.go` | `go test -race ./internal/bds ./internal/agent` |
 
 ## Roadmap
 

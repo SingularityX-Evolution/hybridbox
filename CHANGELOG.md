@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.8] - 2026-12-31
+
+- `hbx agent` now opens BDS volumes with online `AutoSeal` enabled (`CachePages` set to `128 MiB`, `MaxWALBytes` set to `256 MiB`) so large formatting and journal writes such as `mkfs.ext4` on `2-4 GiB`+ volumes checkpoint cleanly without hitting `ErrFull`.
+- BDS serializes online checkpointing and `SealAndClose` with `admissionMu` and interrupts the NBD listener lock-free before waiting on active connections so shutdown cannot deadlock against concurrent NBD writes.
+
+## [0.3.7] - 2026-12-31
+
+- Enables Block Device Service (BDS) by default across the control plane, Linux Firecracker node packages, and Apple Silicon Mac VZ (`Lima` 2.2.1 NBD), presenting `/dev/vdb` (`ext4`) automatically mounted at `/workspace` and hibernating with zero node disk usage on stop.
+- Adds **Volumes (BDS)** (`?view=volumes`) to the Web console for volume creation, status and epoch/sequence inspection, two-step fence recovery, and deletion, with **BDS Cloud Volume** selected by default when creating sandboxes on BDS-eligible project nodes.
+- Adds `hbx create --bds` to auto-create and attach a BDS volume sized to `--disk` GiB alongside existing `hbx create --volume VOLUME_ID`. Superseded by `v0.3.8` for default `>= 4 GiB` `mkfs.ext4` formatting.
+
 ## [0.3.6] - 2026-12-30
 
 - Open **Storage Plugins** in the console to browse five FUSE plugins, configure multiple instances per driver and select several mounts when creating a sandbox. Four drivers are available. NervaFS is a preview.

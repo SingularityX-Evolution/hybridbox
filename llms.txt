@@ -10,7 +10,9 @@
 - [Creator-side egress](https://hybridbox.singularity-x.ai/en/docs/security/creator-egress/)
 - [Threat model](https://hybridbox.singularity-x.ai/en/docs/security/threat-model/)
 
-[v0.3.6 (2026-12-30)](https://github.com/SingularityX-Evolution/hybridbox/blob/main/CHANGELOG.md) adds a FUSE storage plugin marketplace. Use hbx storage plugins to inspect the catalog, create multiple instances with KEK-managed credentials or node-local references, and bind them with repeated --mount options.
+[v0.3.8 (2026-12-31)](https://github.com/SingularityX-Evolution/hybridbox/blob/main/CHANGELOG.md) enables BDS online AutoSeal (128 MiB cache, 256 MiB WAL) on top of v0.3.7 default BDS cloud volumes for Linux Firecracker and Apple Silicon Mac VZ (/dev/vdb mounted at /workspace), hbx create --bds, and Web console Volumes (BDS) management.
+
+v0.3.6 adds a FUSE storage plugin marketplace. Use hbx storage plugins to inspect the catalog, create multiple instances with KEK-managed credentials or node-local references, and bind them with repeated --mount options.
 
 v0.3.5 fixes creator egress startup. The agent validates the Unix listener before SSH reverse forwarding and tracks each outbound stream until it closes. Unexpected accept failures log creator_forward_failed without connection details.
 
