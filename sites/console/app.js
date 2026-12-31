@@ -79,7 +79,8 @@ async function api(path, body, options = {}) {
     const message = parsed && result && typeof result === 'object' ? (result.error && typeof result.error === 'object' ? result.error.message : result.error) : '';
     const code = parsed && result && typeof result === 'object' ? (result.error && typeof result.error === 'object' ? result.error.code : result.code) : '';
     const volumeId = parsed && result && typeof result === 'object' ? (result.volume_id || (result.error && typeof result.error === 'object' ? result.error.volume_id : '')) : '';
-    const error = new Error(message || String(t('error.http', {status: response.status}))); error.status = response.status; error.withoutDetail = !message; error.reading = reading; if (typeof code === 'string' && code) error.code = code; if (typeof volumeId === 'string' && volumeId) error.volumeId = volumeId;
+    const uncertain = Boolean(parsed && result && typeof result === 'object' && (result.uncertain === true || (result.error && typeof result.error === 'object' && result.error.uncertain === true)));
+    const error = new Error(message || String(t('error.http', {status: response.status}))); error.status = response.status; error.withoutDetail = !message; error.reading = reading; if (typeof code === 'string' && code) error.code = code; if (typeof volumeId === 'string' && volumeId) error.volumeId = volumeId; if (uncertain) error.uncertain = true;
     if (response.status === 409 && projectScoped && app.authorized && app.authMode === 'sso' && /workspace[_\s-]*changed/i.test(`${code || ''} ${message || ''}`)) {
       error.workspaceChanged = true;
       app.bindingDriftSeq++;
@@ -142,12 +143,20 @@ function nodeSupportsBDS(node) {
   if (choice) return capabilities.some(c => c.runtime === choice.runtime && c.arch === choice.arch && c.bds === true);
   return capabilities.some(c => c.bds === true);
 }
+function nodeBDSEligible(node) {
+  if (!node) return false;
+  if (typeof node.bds_eligible === 'boolean') return node.bds_eligible;
+  if (node.owner_kind && node.owner_kind !== 'project') return false;
+  return nodeSupportsBDS(node);
+}
 const volumeIDPattern = /^vol-[a-z0-9-]{1,59}$/;
-const volumesState = {items: [], loading: false, loaded: false, failed: false, saving: false, request: 0, controller: null, signature: null, confirmDelete: null, recoverTarget: null};
-const createVolumeState = {items: [], loading: false, loaded: false, request: 0, controller: null, userPickedLocal: false};
+const volumesState = {items: [], loading: false, loaded: false, failed: false, saving: false, loadSeq: 0, mutateSeq: 0, controller: null, signature: null, confirmDelete: null, recoverTarget: null};
+const createVolumeState = {items: [], loading: false, loaded: false, request: 0, controller: null, userPickedLocal: false, bdsLostWarning: false};
 function createDiskChoice() {
   const node = nodeFor($('vm-node').value);
-  if ($('disk-mode-bds').checked && nodeSupportsBDS(node)) {
+  if ($('disk-mode-local').checked) return {mode: 'local'};
+  if ($('disk-mode-bds').checked) {
+    if (!nodeBDSEligible(node)) return null;
     if ($('bds-sub-existing').checked) {
       const volumeId = $('create-volume-id').value;
       return volumeIDPattern.test(volumeId) ? {mode: 'bds-existing', volume_id: volumeId} : null;
@@ -156,7 +165,7 @@ function createDiskChoice() {
     if (!Number.isInteger(size) || size < 1 || size > 1024) return null;
     return {mode: 'bds-auto', disk_gib: size};
   }
-  return {mode: 'local'};
+  return null;
 }
 function syncCreateDiskPresets(size) {
   for (const preset of [4, 8, 16, 32]) $('create-disk-' + preset).setAttribute('aria-pressed', String(Number(size) === preset));
@@ -171,19 +180,19 @@ function renderCreateVolumeSelect() {
     note.hidden = true;
     return;
   }
-  const idle = createVolumeState.items.filter(v => !volumeReferenced(v));
-  if (!idle.length) {
+  const attachable = createVolumeState.items.filter(volumeAttachable);
+  if (!attachable.length) {
     const opt = el('option', '', t('create.disk.noIdle'));
     opt.value = ''; select.append(opt); select.disabled = true;
     text('create-volume-note', t('create.disk.noIdle')); note.hidden = false;
   } else {
     select.disabled = false;
     note.hidden = true;
-    for (const vol of idle) {
+    for (const vol of attachable) {
       const opt = el('option', '', `${vol.name || vol.id} (${formatVolumeSize(vol.size_bytes)}) · ${vol.id}`);
       opt.value = vol.id; select.append(opt);
     }
-    select.value = idle.some(v => v.id === selected) ? selected : idle[0].id;
+    select.value = attachable.some(v => v.id === selected) ? selected : attachable[0].id;
   }
 }
 async function loadCreateVolumes() {
@@ -214,18 +223,33 @@ async function loadCreateVolumes() {
     }
   }
 }
-function syncCreateDiskMode({reset = false} = {}) {
+function syncCreateDiskMode({reset = false, fromRefresh = false} = {}) {
   const node = nodeFor($('vm-node').value);
-  const supported = nodeSupportsBDS(node);
-  $('disk-mode-bds').disabled = !supported;
-  $('disk-bds-unavailable').hidden = supported;
-  if (reset) createVolumeState.userPickedLocal = false;
-  if (!supported) {
-    $('disk-mode-bds').checked = false;
-    $('disk-mode-local').checked = true;
-    text('workspace-disk-note', t('create.disk.localFallback'));
+  const eligible = nodeBDSEligible(node);
+  const rawBDS = nodeSupportsBDS(node);
+  $('disk-mode-bds').disabled = !eligible;
+  $('disk-bds-unavailable').hidden = eligible;
+  if (reset) {
+    createVolumeState.userPickedLocal = false;
+    createVolumeState.bdsLostWarning = false;
+  }
+  if (!eligible) {
+    if (fromRefresh && $('disk-mode-bds').checked) {
+      // Never silently downgrade an active BDS selection to local disk on polling refresh.
+      // Preserve user input, pause submission, and require explicit re-confirmation.
+      createVolumeState.bdsLostWarning = true;
+      text('workspace-disk-note', t('create.disk.bdsLost'));
+    } else {
+      createVolumeState.bdsLostWarning = false;
+      $('disk-mode-bds').checked = false;
+      $('disk-mode-local').checked = true;
+      text('workspace-disk-note', rawBDS && node?.owner_kind && node.owner_kind !== 'project'
+        ? t('create.disk.personalNodeFallback')
+        : t('create.disk.localFallback'));
+    }
   } else {
-    if (reset || (!$('disk-mode-bds').checked && !createVolumeState.userPickedLocal)) {
+    createVolumeState.bdsLostWarning = false;
+    if (reset || (!fromRefresh && !$('disk-mode-bds').checked && !createVolumeState.userPickedLocal)) {
       $('disk-mode-bds').checked = true;
       $('disk-mode-local').checked = false;
     }
@@ -237,10 +261,13 @@ function syncCreateDiskMode({reset = false} = {}) {
     }
     text('workspace-disk-note', $('disk-mode-bds').checked ? t('create.disk.bdsHelp') : t('create.disk.localNote'));
   }
-  const showBDS = supported && $('disk-mode-bds').checked;
+  const showBDS = $('disk-mode-bds').checked && (eligible || createVolumeState.bdsLostWarning);
+  const autoActive = eligible && $('disk-mode-bds').checked && $('bds-sub-auto').checked;
   $('disk-bds-options').hidden = !showBDS;
   $('bds-auto-config').hidden = !showBDS || !$('bds-sub-auto').checked;
   $('bds-existing-config').hidden = !showBDS || !$('bds-sub-existing').checked;
+  // Disable hidden capacity input so native browser constraint validation never blocks local/existing submit.
+  $('create-disk-gib').disabled = !autoActive;
   renderCreateVolumeSelect();
   $('create-submit').disabled = app.createSubmitting || !canSubmitCreate();
 }
@@ -2515,8 +2542,49 @@ function volumeReferenced(vol) {
   if (vol.in_use === true || vol.state === 'attached' || Boolean(vol.attached_sandbox_id) || vol.unsealed === true) return true;
   return (app.data?.sandboxes || []).some(s => lower(s.observed) !== 'deleted' && (s.volume_id === vol.id || (vol.attached_sandbox_id && s.id === vol.attached_sandbox_id)));
 }
-function volumesActive(seq, epoch, project) {
-  return seq === volumesState.request && app.authEpoch === epoch && project === app.user?.project && app.authorized && !isProjectBlocked();
+function volumeDeletable(vol) {
+  if (!vol) return false;
+  if (vol.deletable === false) return false;
+  if (vol.unsealed === true || vol.state === 'attached' || Boolean(vol.attached_sandbox_id)) return false;
+  if (Array.isArray(vol.referenced_sandboxes) && vol.referenced_sandboxes.length > 0) return false;
+  return !(app.data?.sandboxes || []).some(s => lower(s.observed) !== 'deleted' && s.volume_id === vol.id);
+}
+function volumeAttachable(vol) {
+  if (!vol) return false;
+  if (vol.attachable === false) return false;
+  if (vol.owner && app.user?.subject && vol.owner !== app.user.subject) return false;
+  if (vol.unsealed === true || vol.state === 'attached' || Boolean(vol.attached_sandbox_id) || vol.lease_active === true) return false;
+  const liveRef = (app.data?.sandboxes || []).some(s => {
+    const obs = lower(s.observed);
+    return s.volume_id === vol.id && obs !== 'stopped' && obs !== 'deleted';
+  });
+  return !liveRef;
+}
+function volumeRecoverEligible(vol) {
+  if (!vol) return false;
+  if (typeof vol.recover_eligible === 'boolean') return vol.recover_eligible;
+  if (vol.unsealed !== true || vol.state !== 'attached' || !(Number(vol.writer_epoch) > 0)) return false;
+  const exp = Date.parse(vol.lease_expires_at || '');
+  const refNow = Date.parse(vol.server_time || '') || Date.now();
+  if (Number.isFinite(exp) && exp > 0) return refNow >= exp;
+  return true;
+}
+function volumeHealthyWriter(vol) {
+  return Boolean(vol && vol.state === 'attached' && vol.unsealed === true && !volumeRecoverEligible(vol));
+}
+function volumesReadActive(seq, epoch, project) {
+  return seq === volumesState.loadSeq && app.authEpoch === epoch && project === app.user?.project && app.authorized && !isProjectBlocked();
+}
+function volumesWriteActive(seq, epoch, project) {
+  return seq === volumesState.mutateSeq && app.authEpoch === epoch && project === app.user?.project && app.authorized && !isProjectBlocked();
+}
+function abortVolumeRead() {
+  if (volumesState.controller) {
+    volumesState.controller.abort();
+    volumesState.controller = null;
+  }
+  volumesState.loadSeq++;
+  volumesState.loading = false;
 }
 function volumeControls() {
   const blocked = !app.authorized || !app.connected || isProjectBlocked();
@@ -2529,12 +2597,12 @@ function volumeControls() {
   }
 }
 function resetVolumes() {
-  volumesState.controller?.abort();
+  abortVolumeRead();
   createVolumeState.controller?.abort();
-  volumesState.request++;
+  volumesState.mutateSeq++;
   createVolumeState.request++;
   Object.assign(volumesState, {items: [], loading: false, loaded: false, failed: false, saving: false, controller: null, signature: null, confirmDelete: null, recoverTarget: null});
-  Object.assign(createVolumeState, {items: [], loading: false, loaded: false, controller: null, userPickedLocal: false});
+  Object.assign(createVolumeState, {items: [], loading: false, loaded: false, controller: null, userPickedLocal: false, bdsLostWarning: false});
   if ($('volume-create-dialog').open) $('volume-create-dialog').close();
   if ($('volume-recover-dialog').open) $('volume-recover-dialog').close();
   $('volumes-body').replaceChildren();
@@ -2545,7 +2613,7 @@ async function loadVolumes({silent = false} = {}) {
   if (!app.authorized || !app.connected || isProjectBlocked() || volumesState.saving) return;
   volumesState.controller?.abort();
   const controller = volumesState.controller = new AbortController();
-  const seq = ++volumesState.request, epoch = app.authEpoch, project = app.user?.project;
+  const seq = ++volumesState.loadSeq, epoch = app.authEpoch, project = app.user?.project;
   const options = {signal: controller.signal, reconcileBudget: createReconcileBudget()};
   volumesState.loading = true;
   volumesState.failed = false;
@@ -2555,7 +2623,7 @@ async function loadVolumes({silent = false} = {}) {
   }
   try {
     const items = await api('/api/volumes', undefined, options);
-    if (!volumesActive(seq, epoch, project)) return;
+    if (!volumesReadActive(seq, epoch, project)) return;
     if (!Array.isArray(items)) throw problem('error.invalidAnswer');
     for (const row of items) {
       if (!row || typeof row.id !== 'string' || !volumeIDPattern.test(row.id)) throw problem('error.invalidAnswer');
@@ -2569,7 +2637,7 @@ async function loadVolumes({silent = false} = {}) {
     text('volumes-error', ''); $('volumes-error').hidden = true;
     if (app.view === 'volumes') renderVolumes();
   } catch (error) {
-    if (volumesActive(seq, epoch, project) && !error?.aborted) {
+    if (volumesReadActive(seq, epoch, project) && !error?.aborted) {
       volumesState.failed = true;
       text('volumes-error', errorText(error)); $('volumes-error').hidden = false;
       if (!volumesState.loaded) {
@@ -2577,7 +2645,11 @@ async function loadVolumes({silent = false} = {}) {
       }
     }
   } finally {
-    if (seq === volumesState.request) { volumesState.loading = false; volumeControls(); }
+    if (seq === volumesState.loadSeq) {
+      volumesState.loading = false;
+      if (volumesState.controller === controller) volumesState.controller = null;
+      volumeControls();
+    }
   }
 }
 function renderVolumes() {
@@ -2616,7 +2688,10 @@ function renderVolumes() {
       head.append(idWrap, el('span', 'market-tag mono', formatVolumeSize(vol.size_bytes)));
       const stateKey = vol.state === 'attached' ? 'attached' : vol.state === 'hibernated' ? 'hibernated' : 'available';
       head.append(badge(stateKey === 'attached' ? 'running' : 'stopped', t('volumes.state.' + stateKey)));
-      if (vol.unsealed === true) head.append(badge('failed', t('volumes.unsealed')));
+      const recoverReady = volumeRecoverEligible(vol);
+      const healthyWriter = volumeHealthyWriter(vol);
+      if (recoverReady) head.append(badge('failed', t('volumes.unsealed')));
+      else if (healthyWriter) head.append(el('span', 'market-tag', t('volumes.activeWriter')));
       info.append(head);
 
       const meta = el('div', 'volume-meta');
@@ -2631,16 +2706,20 @@ function renderVolumes() {
 
       const actions = el('div', 'market-actions');
       if (writable) {
-        if (vol.unsealed === true) {
+        if (recoverReady || healthyWriter) {
           const recoverBtn = el('button', 'button', t('volumes.recover'));
           recoverBtn.type = 'button';
           recoverBtn.dataset.key = 'vol-recover:' + vol.id;
-          recoverBtn.disabled = volumesState.saving;
-          recoverBtn.addEventListener('click', () => openVolumeRecover(vol));
+          recoverBtn.disabled = !recoverReady || volumesState.saving;
+          if (!recoverReady) {
+            attr(recoverBtn, 'title', t('volumes.recoverLeaseActive'));
+            attr(recoverBtn, 'aria-label', live`${t('volumes.recover')}: ${t('volumes.recoverLeaseActive')}`);
+          }
+          recoverBtn.addEventListener('click', () => { if (volumeRecoverEligible(vol)) openVolumeRecover(vol); });
           actions.append(recoverBtn);
         }
-        const blocked = volumeReferenced(vol);
-        if (volumesState.confirmDelete === vol.id && !blocked) {
+        const canDelete = volumeDeletable(vol);
+        if (volumesState.confirmDelete === vol.id && canDelete) {
           const confirmBtn = el('button', 'button primary', t('volumes.confirm'));
           confirmBtn.type = 'button';
           confirmBtn.dataset.key = 'vol-confirm:' + vol.id;
@@ -2655,8 +2734,8 @@ function renderVolumes() {
           const delBtn = el('button', 'text-button', t('volumes.delete'));
           delBtn.type = 'button';
           delBtn.dataset.key = 'vol-delete:' + vol.id;
-          delBtn.disabled = blocked || volumesState.saving;
-          if (blocked) {
+          delBtn.disabled = !canDelete || volumesState.saving;
+          if (!canDelete) {
             attr(delBtn, 'title', t('volumes.deleteBlocked'));
             attr(delBtn, 'aria-label', live`${t('volumes.delete')}: ${t('volumes.deleteBlocked')}`);
           }
@@ -2676,6 +2755,7 @@ function syncVolSizePresets(size) {
 function openVolumeCreate() {
   if (!canWrite() || !app.connected || volumesState.saving) return;
   text('volume-create-error', ''); $('volume-create-error').hidden = true;
+  $('volume-create-submit').disabled = $('volume-create-cancel').disabled = $('volume-create-close').disabled = false;
   if (!$('volume-create-dialog').open) {
     $('vol-name').value = '';
     $('vol-size').value = '8';
@@ -2696,60 +2776,73 @@ async function submitVolumeCreate(event) {
   const size = Number($('vol-size').value);
   if (!storageID.test(name)) { text('volume-create-error', t('volumes.invalidName')); $('volume-create-error').hidden = false; return; }
   if (!Number.isInteger(size) || size < 1 || size > 1024) { text('volume-create-error', t('volumes.invalidSize')); $('volume-create-error').hidden = false; return; }
-  const seq = ++volumesState.request, epoch = app.authEpoch, project = app.user?.project;
+  abortVolumeRead();
+  const mseq = ++volumesState.mutateSeq, epoch = app.authEpoch, project = app.user?.project;
   volumesState.saving = true;
   $('volume-create-submit').disabled = $('volume-create-cancel').disabled = $('volume-create-close').disabled = true;
   text('volume-create-error', ''); $('volume-create-error').hidden = true;
   volumeControls();
+  let created = null;
   try {
-    const created = await api('/api/volumes', {name, size_gib: size});
-    if (!volumesActive(seq, epoch, project)) return;
+    created = await api('/api/volumes', {name, size_gib: size});
+    if (!volumesWriteActive(mseq, epoch, project)) return;
     if (!created || typeof created.id !== 'string' || !volumeIDPattern.test(created.id)) throw problem('error.invalidAnswer');
-    volumesState.saving = false;
-    $('volume-create-dialog').close();
-    $('vol-name').value = '';
-    toast(t('volumes.created', {id: created.id}));
-    await loadVolumes({silent: true});
   } catch (error) {
-    if (volumesActive(seq, epoch, project)) {
+    if (volumesWriteActive(mseq, epoch, project)) {
       text('volume-create-error', errorText(error)); $('volume-create-error').hidden = false;
     }
+    created = null;
   } finally {
-    if (seq === volumesState.request) {
+    if (mseq === volumesState.mutateSeq) {
       volumesState.saving = false;
       $('volume-create-submit').disabled = $('volume-create-cancel').disabled = $('volume-create-close').disabled = false;
       volumeControls();
     }
   }
+  if (created && volumesWriteActive(mseq, epoch, project)) {
+    $('volume-create-dialog').close();
+    $('vol-name').value = '';
+    toast(t('volumes.created', {id: created.id}));
+    await loadVolumes({silent: true});
+  }
 }
 async function deleteVolume(id) {
   if (!canWrite() || !app.connected || volumesState.saving || !volumeIDPattern.test(id)) return;
-  const seq = ++volumesState.request, epoch = app.authEpoch, project = app.user?.project;
+  abortVolumeRead();
+  const mseq = ++volumesState.mutateSeq, epoch = app.authEpoch, project = app.user?.project;
   volumesState.saving = true;
   text('volumes-error', ''); $('volumes-error').hidden = true;
   volumeControls(); renderVolumes();
+  let ok = false;
   try {
     await api('/api/volumes/' + encodeURIComponent(id), undefined, {method: 'DELETE'});
-    if (!volumesActive(seq, epoch, project)) return;
+    if (!volumesWriteActive(mseq, epoch, project)) return;
     volumesState.confirmDelete = null;
-    volumesState.saving = false;
-    toast(t('volumes.deleted', {id}));
-    await loadVolumes({silent: true});
+    ok = true;
   } catch (error) {
-    if (volumesActive(seq, epoch, project)) {
+    if (volumesWriteActive(mseq, epoch, project)) {
       text('volumes-error', errorText(error)); $('volumes-error').hidden = false;
     }
   } finally {
-    if (seq === volumesState.request) { volumesState.saving = false; volumeControls(); renderVolumes(); }
+    if (mseq === volumesState.mutateSeq) {
+      volumesState.saving = false;
+      volumeControls();
+      renderVolumes();
+    }
+  }
+  if (ok && volumesWriteActive(mseq, epoch, project)) {
+    toast(t('volumes.deleted', {id}));
+    await loadVolumes({silent: true});
   }
 }
 function openVolumeRecover(vol) {
-  if (!canWrite() || !app.connected || volumesState.saving || !vol || !volumeIDPattern.test(vol.id)) return;
+  if (!canWrite() || !app.connected || volumesState.saving || !vol || !volumeIDPattern.test(vol.id) || !volumeRecoverEligible(vol)) return;
   volumesState.recoverTarget = {id: vol.id, name: vol.name || vol.id, writer_epoch: Number(vol.writer_epoch)};
   text('vol-recover-name', volumesState.recoverTarget.name);
   text('vol-recover-id', volumesState.recoverTarget.id);
   text('vol-recover-epoch', String(volumesState.recoverTarget.writer_epoch));
   $('vol-recover-confirm').checked = false;
+  $('volume-recover-cancel').disabled = $('volume-recover-close').disabled = false;
   $('volume-recover-submit').disabled = true;
   text('volume-recover-error', ''); $('volume-recover-error').hidden = true;
   $('volume-recover-dialog').showModal();
@@ -2764,30 +2857,39 @@ async function submitVolumeRecover(event) {
   event.preventDefault();
   const target = volumesState.recoverTarget;
   if (!canWrite() || !app.connected || volumesState.saving || !target || !$('vol-recover-confirm').checked) return;
-  const seq = ++volumesState.request, epoch = app.authEpoch, project = app.user?.project;
+  const live = volumesState.items.find(v => v.id === target.id);
+  if (live && (!volumeRecoverEligible(live) || Number(live.writer_epoch) !== target.writer_epoch)) {
+    text('volume-recover-error', t('volumes.recoverLeaseActive')); $('volume-recover-error').hidden = false;
+    return;
+  }
+  abortVolumeRead();
+  const mseq = ++volumesState.mutateSeq, epoch = app.authEpoch, project = app.user?.project;
   volumesState.saving = true;
   $('volume-recover-submit').disabled = $('volume-recover-cancel').disabled = $('volume-recover-close').disabled = true;
   text('volume-recover-error', ''); $('volume-recover-error').hidden = true;
   volumeControls();
+  let ok = false;
   try {
     await api(`/api/volumes/${encodeURIComponent(target.id)}/recover-fence`, {writer_epoch: target.writer_epoch, confirm: true});
-    if (!volumesActive(seq, epoch, project)) return;
-    volumesState.saving = false;
+    if (!volumesWriteActive(mseq, epoch, project)) return;
     volumesState.recoverTarget = null;
-    $('volume-recover-dialog').close();
-    toast(t('volumes.recovered', {id: target.id}));
-    await loadVolumes({silent: true});
+    ok = true;
   } catch (error) {
-    if (volumesActive(seq, epoch, project)) {
+    if (volumesWriteActive(mseq, epoch, project)) {
       text('volume-recover-error', errorText(error)); $('volume-recover-error').hidden = false;
     }
   } finally {
-    if (seq === volumesState.request) {
+    if (mseq === volumesState.mutateSeq) {
       volumesState.saving = false;
       $('volume-recover-cancel').disabled = $('volume-recover-close').disabled = false;
       $('volume-recover-submit').disabled = !$('vol-recover-confirm').checked;
       volumeControls();
     }
+  }
+  if (ok && volumesWriteActive(mseq, epoch, project)) {
+    $('volume-recover-dialog').close();
+    toast(t('volumes.recovered', {id: target.id}));
+    await loadVolumes({silent: true});
   }
 }
 $('volumes-refresh').addEventListener('click', () => loadVolumes());
@@ -3163,7 +3265,7 @@ function openCreate(nodeID) {
   if (nodeID && app.data.nodes.some(node => node.id === nodeID && usableNode(node))) $('vm-node').value = nodeID;
   $('create-cpu').value = '2'; $('create-ram').value = '2048'; showSizing('create', creationSizing());
   syncCreateDiskMode({reset: true});
-  if (nodeSupportsBDS(nodeFor($('vm-node').value))) void loadCreateVolumes();
+  if (nodeBDSEligible(nodeFor($('vm-node').value))) void loadCreateVolumes();
   $('create-submit').disabled = app.createSubmitting || !canSubmitCreate();
   app.createRequest = crypto.randomUUID(); app.createFingerprint = null; $('create-error').hidden = true; $('create-dialog').showModal(); $('vm-name').focus();
 }
@@ -3389,6 +3491,7 @@ async function refresh({allowReconcile = true, allowMembersLoad = true, reconcil
       $('file-list').replaceChildren(); $('file-breadcrumbs').replaceChildren(); closeFilePreview(); app.selected = null; $('detail-dialog').close();
     }
     renderDetail(); if ($('share-dialog').open) renderShareControls();
+    if ($('create-dialog').open) syncCreateDiskMode({fromRefresh: true});
     syncConnectionControls({skipAdmin: true});
     $('connection').replaceChildren(icon('s-running'), el('span', '', t('connection.ok', {time: clock(new Date())})));
     $('connection').classList.remove('stale');
@@ -3437,7 +3540,7 @@ function changeView(view) {
   if (view === 'members' && !supportsWorkspaces()) view = 'sandboxes';
   const previousView = app.view;
   if (previousView === 'storage' && view !== 'storage') resetMarket();
-  if (previousView === 'volumes' && view !== 'volumes') { volumesState.controller?.abort(); volumesState.confirmDelete = null; }
+  if (previousView === 'volumes' && view !== 'volumes') { abortVolumeRead(); volumesState.confirmDelete = null; }
   if (previousView !== 'storage' && view === 'storage') {
     // A quick-create dialog can load a catalog without rendering the page.
     market.loaded = market.failed = false;
@@ -4116,11 +4219,11 @@ $('create-open').addEventListener('click', () => openCreate());
 $('vm-node').addEventListener('change', () => {
   showSizing('create', creationSizing());
   syncCreateDiskMode();
-  if (nodeSupportsBDS(nodeFor($('vm-node').value)) && !createVolumeState.loaded && !createVolumeState.loading) void loadCreateVolumes();
+  if (nodeBDSEligible(nodeFor($('vm-node').value)) && !createVolumeState.loaded && !createVolumeState.loading) void loadCreateVolumes();
   $('create-submit').disabled = app.createSubmitting || !canSubmitCreate();
 });
 $('disk-mode-bds').addEventListener('change', () => { if ($('disk-mode-bds').checked) { createVolumeState.userPickedLocal = false; if (!createVolumeState.loaded && !createVolumeState.loading) void loadCreateVolumes(); } syncCreateDiskMode(); });
-$('disk-mode-local').addEventListener('change', () => { if ($('disk-mode-local').checked) createVolumeState.userPickedLocal = true; syncCreateDiskMode(); });
+$('disk-mode-local').addEventListener('change', () => { if ($('disk-mode-local').checked) { createVolumeState.userPickedLocal = true; createVolumeState.bdsLostWarning = false; } syncCreateDiskMode(); });
 $('bds-sub-auto').addEventListener('change', () => syncCreateDiskMode());
 $('bds-sub-existing').addEventListener('change', () => { if ($('bds-sub-existing').checked && !createVolumeState.loaded && !createVolumeState.loading) void loadCreateVolumes(); syncCreateDiskMode(); });
 $('create-volume-id').addEventListener('change', () => { $('create-submit').disabled = app.createSubmitting || !canSubmitCreate(); });
@@ -4152,8 +4255,13 @@ $('create-form').addEventListener('submit', async event => {
     const fingerprint = JSON.stringify([name, nodeID, sizing, egress, mounts, tier, diskPayload]); if (app.createFingerprint && app.createFingerprint !== fingerprint) app.createRequest = crypto.randomUUID(); app.createFingerprint = fingerprint; const operation = await api('/api/sandboxes', {name, node_id: nodeID, egress, ...sizing, ...diskPayload, ...(mounts.length ? {mounts, security_tier: tier} : {}), request_id: app.createRequest}); $('create-dialog').close(); $('vm-name').value = ''; changeView('sandboxes'); toast(t('toast.creating', {name})); await refresh(); if (operation.sandbox_id && app.data.sandboxes.some(s => s.id === operation.sandbox_id)) select(operation.sandbox_id); }
   catch (error) {
     if (error?.volumeId) {
-      text('create-error', live`${errorText(error)} ${t('volumes.createdHint', {id: error.volumeId})}`);
-      void loadCreateVolumes();
+      const uncertain = Boolean(error.uncertain || error.code === 'result_unknown' || !error.status || error.status >= 500);
+      if (uncertain) {
+        text('create-error', live`${errorText(error)} ${t('volumes.createdUncertainHint', {id: error.volumeId})}`);
+      } else {
+        text('create-error', live`${errorText(error)} ${t('volumes.createdHint', {id: error.volumeId})}`);
+        void loadCreateVolumes();
+      }
     } else {
       text('create-error', errorText(error));
     }

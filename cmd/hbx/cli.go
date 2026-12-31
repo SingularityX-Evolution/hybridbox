@@ -177,12 +177,20 @@ func usageError(s string) error               { return &cliError{2, errors.New(s
 func missing(s string) error                  { return &cliError{4, errors.New(s)} }
 
 type volumeAttachedError struct {
-	volumeID string
-	err      error
+	volumeID       string
+	operationID    string
+	definiteReject bool
+	err            error
 }
 
 func (e *volumeAttachedError) Error() string {
-	return fmt.Sprintf("%s (created volume_id=%s; reuse with --volume %s or delete with hbx volume delete %s --yes)", e.err.Error(), e.volumeID, e.volumeID, e.volumeID)
+	if e.definiteReject {
+		return fmt.Sprintf("%s (created volume_id=%s; sandbox was rejected, so you may reuse with --volume %s or delete with hbx volume delete %s --yes)", e.err.Error(), e.volumeID, e.volumeID, e.volumeID)
+	}
+	if e.operationID != "" {
+		return fmt.Sprintf("%s (created volume_id=%s; outcome is unconfirmed — do not reuse or delete the volume yet; inspect hbx operations %s --wait and hbx volume get %s first)", e.err.Error(), e.volumeID, e.operationID, e.volumeID)
+	}
+	return fmt.Sprintf("%s (created volume_id=%s; outcome is unconfirmed — do not reuse or delete the volume yet; inspect hbx operations and hbx volume get %s first)", e.err.Error(), e.volumeID, e.volumeID)
 }
 
 func (e *volumeAttachedError) Unwrap() error { return e.err }

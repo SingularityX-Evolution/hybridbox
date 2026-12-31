@@ -46,7 +46,7 @@ function load(overrides = {}) {
   vm.runInContext(fs.readFileSync(__dirname + '/work.js', 'utf8'), context);
   vm.runInContext(source + '\nglobalThis.testing={nodeCreation,computerParts,renderComputer,openCreate,openNodePair,retryNodePair,nodePair,nodePairCommand,activeNodePairCommand,parseSupportedTargets,selectNodePlatform,sessionPlatformLabel,nodeDisplayState,nodeOnline,nodeRuntimeReady,nodeAccessReady,usableNode,setNodePairSession,renderNodePair,renderNodePending,approveNodePair,cancelNodePair,closeNodePair,pollNodePair,app,sendInput,connectTerminal,disposeTerminal,stopTerminal,encodeBytes,decodeBytes,bytes,canWrite,isOwner,canManageLimits,quotaLabel,renderMetrics,renderAdminControls,openLimits,saveLimits,showSSO,safeAvatarURL,formatIdentityName,discoverLogin,clearPrivateState,renderSandboxes,filteredSandboxes,routeFromSearch,applyInitialRoute,loginLocation,redirectToLogin,refresh,clampSidecarWidth,sidecarWidthMax,applySidecarWidth,syncSplitLayout,setSidecarWidth,setSidecarCollapsed,toggleSidecarCollapsed,resizeSidecarByKey,initSidecarLayout,fitTerminal,closeFilePreview,filteredFileEntries,parentDirectory,renderFiles,renderDetail,browse,changeTab,node:document.getElementById,setAPI:fn=>{api=fn;}};', context);
   vm.runInContext('Object.assign(testing, {renderNodes:(...args)=>renderNodes(...args),renderOperations:(...args)=>renderOperations(...args),checkMounts:(...args)=>checkMounts(...args),openShares:(...args)=>openShares(...args),closeShares:(...args)=>closeShares(...args),saveShare:(...args)=>saveShare(...args),revokeShare:(...args)=>revokeShare(...args),canAccess:(...args)=>canAccess(...args),lifecycle:(...args)=>lifecycle(...args),applySession:(...args)=>applySession(...args),switchWorkspace:(...args)=>switchWorkspace(...args),setWorkspaceMenuOpen:(...args)=>setWorkspaceMenuOpen(...args),openTeamDialog:(...args)=>openTeamDialog(...args),submitTeamCreate:(...args)=>submitTeamCreate(...args),slugifyWorkspaceName:(...args)=>slugifyWorkspaceName(...args),validWorkspaceSlug:(...args)=>validWorkspaceSlug(...args),changeView:(...args)=>changeView(...args),loadMembersView:(...args)=>loadMembersView(...args),loadMembersList:(...args)=>loadMembersList(...args),loadInvitesList:(...args)=>loadInvitesList(...args),updateMemberRole:(...args)=>updateMemberRole(...args),removeMember:(...args)=>removeMember(...args),createInvite:(...args)=>createInvite(...args),revokeInvite:(...args)=>revokeInvite(...args),clearLatestInvite:(...args)=>clearLatestInvite(...args),inviteFromSearch:(...args)=>inviteFromSearch(...args),hasInviteSearchParam:(...args)=>hasInviteSearchParam(...args),openInviteAccept:(...args)=>openInviteAccept(...args),acceptInvite:(...args)=>acceptInvite(...args),dismissInviteAccept:(...args)=>dismissInviteAccept(...args),refreshWorkspaceTelemetry:(...args)=>refreshWorkspaceTelemetry(...args),extractQuotaRows:(...args)=>extractQuotaRows(...args),extractMeteringSummary:(...args)=>extractMeteringSummary(...args),reconcileSessionFromServer:(...args)=>reconcileSessionFromServer(...args),isProjectScopedAPI:(...args)=>isProjectScopedAPI(...args),api:(...args)=>api(...args),clampListWidth:(...args)=>clampListWidth(...args),applyListWidth:(...args)=>applyListWidth(...args),setListWidth:(...args)=>setListWidth(...args),setListCollapsed:(...args)=>setListCollapsed(...args),toggleListCollapsed:(...args)=>toggleListCollapsed(...args),resizeListByKey:(...args)=>resizeListByKey(...args),initListLayout:(...args)=>initListLayout(...args),cancelFileRequest:(...args)=>cancelFileRequest(...args),observedProjectQuotaFloor:(...args)=>observedProjectQuotaFloor(...args),reconcileProjectQuotaUsage:(...args)=>reconcileProjectQuotaUsage(...args),renderControlPlaneQuotas:(...args)=>renderControlPlaneQuotas(...args),renderMembersTelemetry:(...args)=>renderMembersTelemetry(...args),renderInvites:(...args)=>renderInvites(...args),terminalScreenReaderEnabled:(...args)=>terminalScreenReaderEnabled(...args),setTerminalScreenReader:(...args)=>setTerminalScreenReader(...args),setupTerminal:(...args)=>setupTerminal(...args),select:(...args)=>select(...args),hbxWorkbench,openPreviewTab:(...args)=>openPreviewTab(...args),openPreviewNewWindow:(...args)=>openPreviewNewWindow(...args),safePreviewURL:(...args)=>safePreviewURL(...args),validatePreviewPort:(...args)=>validatePreviewPort(...args),normalizePreviewPath:(...args)=>normalizePreviewPath(...args),sandboxPorts:(...args)=>sandboxPorts(...args),renderPorts:(...args)=>renderPorts(...args),setCenterMenuOpen:(...args)=>setCenterMenuOpen(...args),membersState,invitesState,pendingInvite});', context);
-  vm.runInContext('Object.assign(testing, {market, loadMarket, showPlugin, resetMarket, openQuick, openRotation, pickMount, renderPicker, beginWorkspaceTransition, openStorage, loadStorage, disableActions, storageState, storageEditor, storageDetails, storageProfilePayload, readMountRows, mountRows, renderMounts, nodeSupportsBDS, volumesState, createVolumeState, loadVolumes, renderVolumes, resetVolumes, openVolumeCreate, openVolumeRecover, syncCreateDiskMode, loadCreateVolumes, createDiskChoice});', context);
+  vm.runInContext('Object.assign(testing, {market, loadMarket, showPlugin, resetMarket, openQuick, openRotation, pickMount, renderPicker, beginWorkspaceTransition, openStorage, loadStorage, disableActions, storageState, storageEditor, storageDetails, storageProfilePayload, readMountRows, mountRows, renderMounts, nodeSupportsBDS, nodeBDSEligible, volumeDeletable, volumeAttachable, volumeRecoverEligible, volumesState, createVolumeState, loadVolumes, renderVolumes, resetVolumes, openVolumeCreate, openVolumeRecover, syncCreateDiskMode, loadCreateVolumes, createDiskChoice});', context);
   return Object.assign(context.testing, {document, stored});
 }
 function terminal() { return {id: 'test-session', closed: false, ready: true, pendingBytes: 0, sending: Promise.resolve(), abort: new AbortController(), term: {options: {}}, observer: {disconnect() {}}}; }
@@ -4762,8 +4762,10 @@ test('volumes view renders states, unsealed fence recovery, delete guards, and p
   };
   const calls = [];
   const volumes = [
-    {id: 'vol-attached1', name: 'dev-vol', project: 'proj-a', size_bytes: 16 * 1024 ** 3, state: 'attached', attached_sandbox_id: 'sbx-1', attached_sandbox_name: 'gpu-dev', writer_epoch: 4, sequence: 19, unsealed: true, in_use: true},
-    {id: 'vol-idle2', name: 'cold-vol', project: 'proj-a', size_bytes: 8 * 1024 ** 3, state: 'hibernated', writer_epoch: 2, sequence: 7, unsealed: false, in_use: false},
+    {id: 'vol-attached1', name: 'dev-vol', project: 'proj-a', owner: 'alice', size_bytes: 16 * 1024 ** 3, state: 'attached', attached_sandbox_id: 'sbx-1', attached_sandbox_name: 'gpu-dev', writer_epoch: 4, sequence: 19, unsealed: true, recover_eligible: true, in_use: true, deletable: false, attachable: false},
+    {id: 'vol-healthy2', name: 'healthy-vol', project: 'proj-a', owner: 'alice', size_bytes: 8 * 1024 ** 3, state: 'attached', attached_sandbox_id: 'sbx-1', attached_sandbox_name: 'gpu-dev', writer_epoch: 2, sequence: 9, unsealed: true, lease_active: true, recover_eligible: false, in_use: true, deletable: false, attachable: false},
+    {id: 'vol-idle2', name: 'cold-vol', project: 'proj-a', owner: 'alice', size_bytes: 8 * 1024 ** 3, state: 'hibernated', writer_epoch: 2, sequence: 7, unsealed: false, recover_eligible: false, in_use: false, deletable: true, attachable: true},
+    {id: 'vol-avail3', name: 'fresh-vol', project: 'proj-a', owner: 'alice', size_bytes: 4 * 1024 ** 3, state: 'available', writer_epoch: 0, sequence: 0, unsealed: false, recover_eligible: false, in_use: false, deletable: true, attachable: true},
   ];
   ui.setAPI(async (path, body, options = {}) => {
     calls.push({method: options.method || (body === undefined ? 'GET' : 'POST'), path, body});
@@ -4798,9 +4800,11 @@ test('volumes view renders states, unsealed fence recovery, delete guards, and p
   const delAttached = buttons.find(b => b.dataset.key === 'vol-delete:vol-attached1');
   const delIdle = buttons.find(b => b.dataset.key === 'vol-delete:vol-idle2');
   const recoverBtn = buttons.find(b => b.dataset.key === 'vol-recover:vol-attached1');
+  const recoverHealthy = buttons.find(b => b.dataset.key === 'vol-recover:vol-healthy2');
   assert.equal(delAttached.disabled, true);
   assert.equal(delIdle.disabled, false);
-  assert.ok(recoverBtn);
+  assert.equal(recoverBtn.disabled, false);
+  assert.equal(recoverHealthy.disabled, true);
 
   // Explicit two-step Recover Fence requires checkbox before submit.
   recoverBtn.events.get('click')();
@@ -4828,6 +4832,135 @@ test('volumes view renders states, unsealed fence recovery, delete guards, and p
   await ui.node('volume-create-form').events.get('submit')({preventDefault() {}});
   const createCall = calls.find(c => c.path === '/api/volumes' && c.method === 'POST');
   assert.deepEqual(JSON.parse(JSON.stringify(createCall.body)), {name: 'in-progress-draft', size_gib: 16});
+
+  // Second consecutive New Volume dialog open must keep submit/cancel/close enabled!
+  ui.openVolumeCreate();
+  assert.equal(ui.node('volume-create-submit').disabled, false);
+  assert.equal(ui.node('volume-create-cancel').disabled, false);
+  assert.equal(ui.node('volume-create-close').disabled, false);
+  ui.node('vol-name').value = 'second-volume';
+  await ui.node('volume-create-form').events.get('submit')({preventDefault() {}});
+  ui.openVolumeCreate();
+  assert.equal(ui.node('volume-create-submit').disabled, false);
+  assert.equal(ui.node('volume-create-cancel').disabled, false);
+  assert.equal(ui.node('volume-create-close').disabled, false);
+});
+
+test('overlapping volume GET and failing write does not wedge loading or polling', async () => {
+  const ui = load();
+  ui.app.authorized = ui.app.connected = true;
+  ui.app.authMode = 'sso';
+  ui.app.user = {subject: 'alice', role: 'owner', project: 'proj-a'};
+  ui.app.view = 'volumes';
+  let finishGet, getSignal;
+  ui.setAPI((path, body, options = {}) => {
+    if (path === '/api/volumes' && body === undefined) {
+      getSignal = options.signal;
+      return new Promise(resolve => { finishGet = resolve; });
+    }
+    if (path === '/api/volumes' && body) {
+      return Promise.reject(Object.assign(new Error('quota'), {status: 409, code: 'quota_exceeded'}));
+    }
+    return {};
+  });
+  const pendingGet = ui.loadVolumes();
+  assert.equal(ui.volumesState.loading, true);
+  ui.openVolumeCreate();
+  ui.node('vol-name').value = 'race-vol';
+  ui.node('vol-size').value = '8';
+  await ui.node('volume-create-form').events.get('submit')({preventDefault() {}});
+  assert.equal(getSignal.aborted, true);
+  finishGet([]);
+  await pendingGet;
+  assert.equal(ui.volumesState.loading, false);
+  assert.equal(ui.volumesState.saving, false);
+  assert.equal(ui.node('volumes-refresh').disabled, false);
+  assert.equal(ui.node('volume-create-submit').disabled, false);
+});
+
+test('polling capability loss pauses BDS submit instead of silently submitting local disk, and hidden capacity input is disabled', async () => {
+  let seq = 0;
+  const ui = load({crypto: {randomUUID: () => 'req-poll-' + (++seq)}});
+  ui.app.authorized = ui.app.connected = true;
+  ui.app.authMode = 'sso';
+  ui.app.user = {subject: 'alice', role: 'owner', project: 'proj-a'};
+  const makeNode = (bds, ownerKind = 'project') => ({
+    id: 'node-bds', name: 'mac-bds', online: true, revoked: false, owner_kind: ownerKind,
+    bds, bds_supported: bds, bds_eligible: bds && ownerKind === 'project',
+    status: {phase: 'ready'}, access_verified_at: new Date().toISOString(), access_lease_epoch: 1,
+    capabilities: [{runtime: 'mac-vz', arch: 'arm64', available: true, network_isolation: true, bds}],
+    creation: {runtime: 'mac-vz', arch: 'arm64', environment_id: 'ubuntu-arm64'},
+  });
+  let stateData = {project: 'proj-a', nodes: [makeNode(true)], sandboxes: [], operations: [], storage: []};
+  ui.app.data = stateData;
+  let submitted = null;
+  ui.setAPI(async (path, body) => {
+    if (path === '/api/egress/nodes') return [];
+    if (path === '/api/volumes') {
+      return [
+        {id: 'vol-alice1', name: 'alice-vol', project: 'proj-a', owner: 'alice', size_bytes: 8 * 1024 ** 3, state: 'hibernated', unsealed: false, deletable: false, attachable: true},
+        {id: 'vol-bob1', name: 'bob-vol', project: 'proj-a', owner: 'bob', size_bytes: 8 * 1024 ** 3, state: 'available', unsealed: false, deletable: true, attachable: false},
+      ];
+    }
+    if (path === '/api/state') return stateData;
+    if (path === '/api/sandboxes') { submitted = body; return {id: 'op-1', sandbox_id: 'sbx-1'}; }
+    return {};
+  });
+
+  // 1) Auto-create 16 GiB mode + refresh drops BDS: must NOT downgrade to local or allow submit!
+  ui.openCreate('node-bds');
+  await new Promise(resolve => setImmediate(resolve));
+  ui.node('vm-name').value = 'box-poll';
+  ui.node('exit-offline').checked = true;
+  ui.node('exit-offline').events.get('change')();
+  ui.node('create-disk-16').events.get('click')();
+  assert.equal(ui.node('create-disk-gib').disabled, false);
+
+  stateData = {project: 'proj-a', nodes: [makeNode(false)], sandboxes: [], operations: [], storage: []};
+  await ui.refresh();
+  assert.equal(ui.node('disk-mode-bds').checked, true);
+  assert.equal(ui.node('disk-mode-local').checked, false);
+  assert.equal(ui.node('create-disk-gib').value, '16');
+  assert.equal(ui.createDiskChoice(), null);
+  assert.equal(ui.node('create-submit').disabled, true);
+  await ui.node('create-form').events.get('submit')({preventDefault() {}});
+  assert.equal(submitted, null);
+
+  // Explicit switch to local disk disables hidden invalid capacity input and enables submit.
+  ui.node('create-disk-gib').value = '1025';
+  ui.node('disk-mode-bds').checked = false;
+  ui.node('disk-mode-local').checked = true;
+  ui.node('disk-mode-local').events.get('change')();
+  assert.equal(ui.node('create-disk-gib').disabled, true);
+  assert.equal(ui.node('create-disk-gib').value, '1025');
+  assert.deepEqual(JSON.parse(JSON.stringify(ui.createDiskChoice())), {mode: 'local'});
+  assert.equal(ui.node('create-submit').disabled, false);
+
+  // 2) Existing volume mode: Bob's idle volume excluded, Alice's stopped-sandbox volume included; refresh drops BDS pauses submit!
+  stateData = {project: 'proj-a', nodes: [makeNode(true)], sandboxes: [], operations: [], storage: []};
+  ui.app.data = stateData;
+  ui.openCreate('node-bds');
+  await new Promise(resolve => setImmediate(resolve));
+  const options = ui.node('create-volume-id').children.map(o => o.value);
+  assert.deepEqual(options, ['vol-alice1']);
+  ui.node('bds-sub-auto').checked = false;
+  ui.node('bds-sub-existing').checked = true;
+  ui.node('bds-sub-existing').events.get('change')();
+  assert.equal(ui.node('create-disk-gib').disabled, true);
+  stateData = {project: 'proj-a', nodes: [makeNode(false)], sandboxes: [], operations: [], storage: []};
+  await ui.refresh();
+  assert.equal(ui.node('disk-mode-bds').checked, true);
+  assert.equal(ui.createDiskChoice(), null);
+  assert.equal(ui.node('create-submit').disabled, true);
+
+  // 3) Personal/legacy node with bds=true but bds_eligible=false defaults to Local disk honestly.
+  stateData = {project: 'proj-a', nodes: [makeNode(true, 'legacy_member')], sandboxes: [], operations: [], storage: []};
+  ui.app.data = stateData;
+  ui.openCreate('node-bds');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ui.node('disk-mode-bds').disabled, true);
+  assert.equal(ui.node('disk-mode-local').checked, true);
+  assert.equal(ui.node('create-disk-gib').disabled, true);
 });
 
 test('workspace transition aborts in-flight volumes request and prevents cross-project pollution', async () => {
@@ -4871,9 +5004,10 @@ test('create sandbox modal defaults to BDS when node supports BDS, falls back to
   ui.app.data = {project: 'proj-a', nodes: [bdsNode, legacyNode], sandboxes: [], operations: [], storage: []};
   let submitted = null;
   let failWithVolume = false;
+  let failUncertain = false;
   ui.setAPI(async (path, body) => {
     if (path === '/api/egress/nodes') return [];
-    if (path === '/api/volumes') return [{id: 'vol-idle9', name: 'shared-work', project: 'proj-a', size_bytes: 16 * 1024 ** 3, state: 'hibernated', unsealed: false, in_use: false}];
+    if (path === '/api/volumes') return [{id: 'vol-idle9', name: 'shared-work', project: 'proj-a', owner: 'alice', size_bytes: 16 * 1024 ** 3, state: 'hibernated', unsealed: false, in_use: false, attachable: true}];
     if (path === '/api/sandboxes') {
       submitted = body;
       if (failWithVolume) {
@@ -4881,6 +5015,14 @@ test('create sandbox modal defaults to BDS when node supports BDS, falls back to
         err.status = 409;
         err.code = 'node_capacity';
         err.volumeId = 'vol-orphan77';
+        throw err;
+      }
+      if (failUncertain) {
+        const err = new Error('timeout');
+        err.status = 503;
+        err.code = 'backend_unavailable';
+        err.volumeId = 'vol-uncertain88';
+        err.uncertain = true;
         throw err;
       }
       return {id: 'op-1', sandbox_id: 'sbx-1'};
@@ -4929,6 +5071,19 @@ test('create sandbox modal defaults to BDS when node supports BDS, falls back to
   assert.equal(ui.node('create-error').hidden, false);
   assert.match(ui.node('create-error').textContent, /vol-orphan77/);
   failWithVolume = false;
+
+  // Uncertain 503 failure with volumeId shows conservative inspect-first message (not reuse/delete).
+  failUncertain = true;
+  ui.openCreate('node-bds');
+  await new Promise(resolve => setImmediate(resolve));
+  ui.node('vm-name').value = 'box-uncertain';
+  ui.node('exit-offline').checked = true;
+  ui.node('exit-offline').events.get('change')();
+  await ui.node('create-form').events.get('submit')({preventDefault() {}});
+  assert.equal(ui.node('create-error').hidden, false);
+  assert.match(ui.node('create-error').textContent, /vol-uncertain88/);
+  assert.doesNotMatch(ui.node('create-error').textContent, /Retrying this form/);
+  failUncertain = false;
 
   // Node with bds: false automatically falls back to Local node disk with honest note.
   ui.openCreate('node-local');

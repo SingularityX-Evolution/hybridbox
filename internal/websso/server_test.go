@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -856,7 +857,7 @@ func TestVolumesProxyRoutes(t *testing.T) {
 		t.Fatalf("project mismatch: code=%d reached=%s", w.Code, gotMethod)
 	}
 
-	// Request body exceeding 64 KiB must be rejected with 413 before reaching upstream.
+	// Request body exceeding 64 KiB (known length) must be rejected with 413 before reaching upstream.
 	oversized := `{"name":"` + strings.Repeat("a", 65<<10) + `"}`
 	r = httptest.NewRequest("POST", f.s.cfg.PublicOrigin+"/api/volumes", strings.NewReader(oversized))
 	r.AddCookie(cookie)
@@ -867,5 +868,49 @@ func TestVolumesProxyRoutes(t *testing.T) {
 	f.s.Handler().ServeHTTP(w, r)
 	if w.Code != 413 || gotMethod != "" {
 		t.Fatalf("oversized body: code=%d reached=%s", w.Code, gotMethod)
+	}
+
+	// Unknown-length (chunked) body > 64 KiB must also return 413 before reaching upstream.
+	gotMethod, gotPath = "", ""
+	chunkedOver := `{"name":"` + strings.Repeat("b", (64<<10)-10) + `"}`
+	if len(chunkedOver) <= 64<<10 {
+		t.Fatalf("expected payload > 64 KiB, got %d", len(chunkedOver))
+	}
+	r = httptest.NewRequest("POST", f.s.cfg.PublicOrigin+"/api/volumes", io.NopCloser(strings.NewReader(chunkedOver)))
+	r.ContentLength = -1
+	r.AddCookie(cookie)
+	r.Header.Set("Origin", f.s.cfg.PublicOrigin)
+	r.Header.Set("X-CSRF-Token", csrf)
+	r.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	if w.Code != 413 || gotMethod != "" {
+		t.Fatalf("unknown-length oversized body: code=%d reached=%s", w.Code, gotMethod)
+	}
+
+	// Unknown-length body of exactly 64 KiB must succeed and reach upstream with exact ContentLength.
+	gotMethod, gotPath = "", ""
+	var gotUpstreamLen int64
+	f.observeBridge = func(req *http.Request) {
+		gotMethod, gotPath = req.Method, req.URL.Path
+		b, _ := io.ReadAll(req.Body)
+		gotUpstreamLen = int64(len(b))
+	}
+	exactPrefix := `{"name":"`
+	exactSuffix := `"}`
+	exact64K := exactPrefix + strings.Repeat("c", (64<<10)-len(exactPrefix)-len(exactSuffix)) + exactSuffix
+	if len(exact64K) != 64<<10 {
+		t.Fatalf("expected exact 64 KiB payload, got %d", len(exact64K))
+	}
+	r = httptest.NewRequest("POST", f.s.cfg.PublicOrigin+"/api/volumes", io.NopCloser(strings.NewReader(exact64K)))
+	r.ContentLength = -1
+	r.AddCookie(cookie)
+	r.Header.Set("Origin", f.s.cfg.PublicOrigin)
+	r.Header.Set("X-CSRF-Token", csrf)
+	r.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	if w.Code != 200 || gotMethod != "POST" || gotPath != "/api/volumes" || gotUpstreamLen != 64<<10 {
+		t.Fatalf("exact 64 KiB unknown-length body: code=%d got=%s %s len=%d body=%s", w.Code, gotMethod, gotPath, gotUpstreamLen, w.Body.String())
 	}
 }

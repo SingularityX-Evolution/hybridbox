@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -135,6 +136,9 @@ func (a *app) create(ctx context.Context, args []string) error {
 	if *bds && volumeID != "" {
 		return usageError("choose --bds or --volume")
 	}
+	if *bds && *idem != "" {
+		return usageError("--bds cannot be combined with --idempotency-key; create the volume first with hbx volume create and retry with --volume")
+	}
 	if *bds && *disk > 1024 {
 		return usageError("--bds requires --disk between 1 and 1024 GiB")
 	}
@@ -163,6 +167,9 @@ func (a *app) create(ctx context.Context, args []string) error {
 	n, e := placementNode(ctx, c, cfg.Project, *node, *runtime, env.Arch, *trusted, useVolume)
 	if e != nil {
 		return e
+	}
+	if *bds && n.OwnerKind != "project" {
+		return usageError("--bds requires a project-managed node (owner_kind=project)")
 	}
 	if *environment == "" {
 		env, e = advertised(n, *envID)
@@ -251,14 +258,16 @@ func (a *app) create(ctx context.Context, args []string) error {
 	if e = c.Do(ctx, "POST", "/v1/sandboxes", b, &op, *idem); e != nil {
 		err := fmt.Errorf("create request %s: %w", *idem, e)
 		if createdVolumeID != "" {
-			return &volumeAttachedError{volumeID: createdVolumeID, err: err}
+			var apiErr *client.Error
+			definite := errors.As(e, &apiErr) && apiErr.Status >= 400 && apiErr.Status < 500
+			return &volumeAttachedError{volumeID: createdVolumeID, definiteReject: definite, err: err}
 		}
 		return err
 	}
 	if wait.wait && !wait.skip {
 		if err := a.waitCreate(ctx, c, op, name, wait.timeout); err != nil {
 			if createdVolumeID != "" {
-				return &volumeAttachedError{volumeID: createdVolumeID, err: err}
+				return &volumeAttachedError{volumeID: createdVolumeID, operationID: op.ID, definiteReject: false, err: err}
 			}
 			return err
 		}

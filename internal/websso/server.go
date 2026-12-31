@@ -2,6 +2,7 @@
 package websso
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -734,11 +735,27 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if r.URL.Path == "/api/volumes" || strings.HasPrefix(r.URL.Path, "/api/volumes/") {
-			if r.ContentLength > 64<<10 {
-				fail(w, http.StatusRequestEntityTooLarge, "request body too large")
-				return
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				if r.ContentLength > 64<<10 {
+					fail(w, http.StatusRequestEntityTooLarge, "request body too large")
+					return
+				}
+				raw, err := io.ReadAll(io.LimitReader(r.Body, (64<<10)+1))
+				if err != nil {
+					fail(w, http.StatusBadRequest, "invalid request body")
+					return
+				}
+				if len(raw) > 64<<10 {
+					fail(w, http.StatusRequestEntityTooLarge, "request body too large")
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(raw))
+				r.ContentLength = int64(len(raw))
+				r.TransferEncoding = nil
+				r.GetBody = func() (io.ReadCloser, error) {
+					return io.NopCloser(bytes.NewReader(raw)), nil
+				}
 			}
-			r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 		}
 		// Stop on either a workspace change or a browser disconnect.
 		ctx, cancel := context.WithCancel(bridgeCtx)
