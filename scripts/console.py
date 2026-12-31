@@ -875,8 +875,12 @@ class Console:
         path = self.rejected_log_path(lab)
         try:
             with manifest_lock(lab.path):
-                if path.is_file():
-                    for raw_line in path.read_bytes().splitlines():
+                try:
+                    raw_bytes = path.read_bytes()
+                except FileNotFoundError:
+                    raw_bytes = None
+                if raw_bytes is not None:
+                    for raw_line in raw_bytes.splitlines():
                         raw_line = raw_line.strip()
                         if not raw_line:
                             continue
@@ -950,19 +954,18 @@ class Console:
         try:
             with manifest_lock(lab.path):
                 manifest_file = lab.path / 'lab.json'
-                if os.path.lexists(manifest_file):
-                    try:
-                        disk = load(manifest_file)
-                    except (OSError, ValueError) as err:
-                        self._last_rejected_log_error = str(err)
-                        return set()
-                    if not isinstance(disk, dict):
-                        self._last_rejected_log_error = 'existing lab.json is not a JSON object'
-                        return set()
-                else:
-                    disk = {}
+                try:
+                    disk = load(manifest_file)
+                except (OSError, ValueError) as err:
+                    self._last_rejected_log_error = str(err)
+                    return set()
+                if not isinstance(disk, dict):
+                    self._last_rejected_log_error = 'existing lab.json is not a JSON object'
+                    return set()
 
-                if not path.is_file():
+                try:
+                    raw_bytes = path.read_bytes()
+                except FileNotFoundError:
                     self._last_rejected_log_error = None
                     return {
                         k for k in candidate_entries
@@ -973,7 +976,7 @@ class Console:
                 seen_in_file = set()
                 pruned_keys = set()
                 had_invalid = False
-                for raw_line in path.read_bytes().splitlines():
+                for raw_line in raw_bytes.splitlines():
                     raw_line = raw_line.strip()
                     if not raw_line:
                         continue
@@ -1030,24 +1033,14 @@ class Console:
             manifest_file = lab.path / 'lab.json'
             disk = None
             if merge_disk:
-                if os.path.lexists(manifest_file):
-                    try:
-                        disk = load(manifest_file)
-                    except (OSError, ValueError) as error:
-                        raise OSError('failed to read existing lab.json under lock') from error
-                    if not isinstance(disk, dict):
-                        raise OSError('existing lab.json is not a JSON object')
-                else:
-                    try:
-                        disk = load(manifest_file)
-                    except FileNotFoundError:
-                        if os.path.lexists(manifest_file):
-                            raise OSError('failed to read existing lab.json under lock') from None
-                        disk = None
-                    except (OSError, ValueError) as error:
-                        raise OSError('failed to read existing lab.json under lock') from error
-                    if disk is not None and not isinstance(disk, dict):
-                        raise OSError('existing lab.json is not a JSON object')
+                try:
+                    disk = load(manifest_file)
+                except FileNotFoundError:
+                    disk = None
+                except (OSError, ValueError) as error:
+                    raise OSError('failed to read existing lab.json under lock') from error
+                if disk is not None and not isinstance(disk, dict):
+                    raise OSError('existing lab.json is not a JSON object')
 
             loaded_intents = getattr(lab, '_loaded_intents', None)
             loaded_receipts = getattr(lab, '_loaded_receipts', None)

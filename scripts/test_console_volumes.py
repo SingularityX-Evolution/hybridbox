@@ -2,6 +2,7 @@
 import base64
 import copy
 import datetime
+import errno
 import http.client
 import json
 from pathlib import Path
@@ -1926,6 +1927,180 @@ class MultiTenantSSOVolumesR3Test(unittest.TestCase):
             })
         self.assertEqual(st2, 202)
         self.assertEqual(body2['id'], 'op-r5-p202-ok')
+
+    def test_r6_p2_01_prune_never_falls_back_to_empty_dict_on_lstat_eio_or_missing_manifest(self):
+        nodes_json = json.dumps([self.remote_bds_node()])
+        stderr_429 = json.dumps({'error': {'code': 'transient', 'http_status': 429, 'exit_code': 75,
+                                           'message': 'control request failed (429 rate_limited): busy'}})
+        proj_dir = self.app.project_state('proj-mt')
+        cfg = self.path / 'client-r6-p201.json'
+        cfg.write_text('{}')
+        log_path = proj_dir / 'rejected-intents.jsonl'
+        real_persist = console_sso.UserLab.persist
+        real_lstat = console.os.lstat
+        real_load = console.load
+
+        # Part 1a: sandbox_create — stale snapshot B hits EIO on os.lstat and on load during prune ->
+        # prune_rejected_log MUST return set() and preserve both disk log and in-memory credentials!
+        stale_b_sbx = console_sso.UserLab(proj_dir, cfg)
+        sbx_429 = True
+
+        def fake_run_sbx(cmd, **kwargs):
+            sub = cmd[4]
+            if sub in ('operations', 'list'):
+                return MagicMock(returncode=0, stdout='[]', stderr='')
+            if sub == 'nodes':
+                return MagicMock(returncode=0, stdout=nodes_json, stderr='')
+            if sub == 'volume' and cmd[5] == 'create':
+                return MagicMock(returncode=0, stdout=json.dumps({
+                    'id': 'vol-r6-sbx1', 'project': 'proj-mt', 'name': 's-vol',
+                    'size_bytes': 4 * console.GIB, 'state': 'available',
+                }), stderr='')
+            if sub == 'create':
+                if sbx_429:
+                    return MagicMock(returncode=75, stdout='', stderr=stderr_429)
+                return MagicMock(returncode=0, stdout=json.dumps({
+                    'id': 'op-r6-sbx-ok', 'action': 'create', 'actor': 'alice',
+                    'idempotency_key': cmd[cmd.index('--idempotency-key') + 1],
+                    'sandbox_id': 'sbx-r6-ok', 'state': 'pending',
+                }), stderr='')
+            raise AssertionError('unexpected cmd ' + repr(cmd))
+
+        p_sbx = 0
+
+        def fail_3_and_4(lab_self):
+            nonlocal p_sbx
+            p_sbx += 1
+            if p_sbx in (3, 4):
+                raise OSError('sbx cleanup fail')
+            return real_persist(lab_self)
+
+        with patch('console_sso.subprocess.run', side_effect=fake_run_sbx), \
+             patch.object(console_sso.UserLab, 'persist', fail_3_and_4):
+            st1, _ = self.http_req('POST', '/api/sandboxes', user='alice', body={
+                'name': 'r6-sbx-a', 'node_id': 'node-remote', 'egress': {'mode': 'offline'},
+                'auto_bds_volume': True, 'disk_gib': 4, 'request_id': 'req-r6-sbx-a',
+            })
+        self.assertEqual(st1, 503)
+        self.assertTrue(log_path.is_file())
+
+        def eio_on_lab_lstat(path, *args, **kwargs):
+            if Path(path).name == 'lab.json':
+                raise OSError(errno.EIO, 'input/output error')
+            return real_lstat(path, *args, **kwargs)
+
+        def eio_on_lab_load(path):
+            if Path(path).name == 'lab.json':
+                raise OSError(errno.EIO, 'input/output error')
+            return real_load(path)
+
+        helper_b = console.Console(proj_dir)
+        helper_b.user = {'subject': 'alice', 'role': 'operator', 'project': 'proj-mt'}
+        loaded_creds = helper_b.load_rejected_intents(stale_b_sbx)
+        helper_b.rejected_intents().update(loaded_creds)
+
+        # Even if os.lstat raises EIO, prune_rejected_log reads lab.json directly and keeps needed credential.
+        with patch('console.os.lstat', side_effect=eio_on_lab_lstat):
+            pruned_lstat = helper_b.prune_rejected_log(stale_b_sbx, loaded_creds)
+        self.assertEqual(pruned_lstat, set())
+        self.assertTrue(log_path.is_file())
+
+        # If load(lab.json) raises EIO during reconcile(stale_b_sbx, []), prune returns set() and preserves log + memory!
+        with patch('console.load', side_effect=eio_on_lab_load):
+            helper_b.reconcile(stale_b_sbx, [])
+        self.assertTrue(log_path.is_file())
+        self.assertEqual(helper_b.rejected_intents(), loaded_creds)
+
+        # Restart fresh SSOConsole + HTTP server -> unrelated new key MUST succeed 202!
+        self.stop_manager()
+        self.start_manager()
+        sbx_429 = False
+        with patch('console_sso.subprocess.run', side_effect=fake_run_sbx):
+            st_new, body_new = self.http_req('POST', '/api/sandboxes', user='alice', body={
+                'name': 'r6-sbx-new', 'node_id': 'node-remote', 'egress': {'mode': 'offline'},
+                'request_id': 'req-r6-sbx-new',
+            })
+        self.assertEqual(st_new, 202)
+        self.assertEqual(body_new['id'], 'op-r6-sbx-ok')
+
+        # Part 1b: volume_create — stale snapshot B hits EIO during prune -> restart -> same-key retry returns 202!
+        manifest_clean = json.loads((proj_dir / 'lab.json').read_text())
+        manifest_clean['create_intents'] = []
+        save(proj_dir / 'lab.json', manifest_clean)
+        stale_b_vol = console_sso.UserLab(proj_dir, cfg)
+        vol_429 = True
+
+        def fake_run_vol(cmd, **kwargs):
+            sub = cmd[4]
+            if sub in ('operations', 'list'):
+                return MagicMock(returncode=0, stdout='[]', stderr='')
+            if sub == 'nodes':
+                return MagicMock(returncode=0, stdout=nodes_json, stderr='')
+            if sub == 'volume' and cmd[5] == 'create':
+                if vol_429:
+                    return MagicMock(returncode=75, stdout='', stderr=stderr_429)
+                return MagicMock(returncode=0, stdout=json.dumps({
+                    'id': 'vol-r6-vok', 'project': 'proj-mt', 'name': 'v-vol',
+                    'size_bytes': 4 * console.GIB, 'state': 'available',
+                }), stderr='')
+            if sub == 'create':
+                return MagicMock(returncode=0, stdout=json.dumps({
+                    'id': 'op-r6-vol-ok', 'action': 'create', 'actor': 'alice',
+                    'idempotency_key': cmd[cmd.index('--idempotency-key') + 1],
+                    'sandbox_id': 'sbx-r6-vok', 'state': 'pending',
+                }), stderr='')
+            raise AssertionError('unexpected cmd ' + repr(cmd))
+
+        p_vol = 0
+
+        def fail_2_and_3(lab_self):
+            nonlocal p_vol
+            p_vol += 1
+            if p_vol in (2, 3):
+                raise OSError('vol cleanup fail')
+            return real_persist(lab_self)
+
+        vol_payload = {
+            'name': 'r6-vol-a', 'node_id': 'node-remote', 'egress': {'mode': 'offline'},
+            'auto_bds_volume': True, 'disk_gib': 4, 'request_id': 'req-r6-vol-a',
+        }
+        with patch('console_sso.subprocess.run', side_effect=fake_run_vol), \
+             patch.object(console_sso.UserLab, 'persist', fail_2_and_3):
+            st_v1, _ = self.http_req('POST', '/api/sandboxes', user='alice', body=vol_payload)
+        self.assertEqual(st_v1, 503)
+        self.assertTrue(log_path.is_file())
+
+        helper_b2 = console.Console(proj_dir)
+        helper_b2.user = {'subject': 'alice', 'role': 'operator', 'project': 'proj-mt'}
+        vol_creds = helper_b2.load_rejected_intents(stale_b_vol)
+        with patch('console.os.lstat', side_effect=eio_on_lab_lstat), \
+             patch('console.load', side_effect=eio_on_lab_load):
+            helper_b2.reconcile(stale_b_vol, [])
+        self.assertTrue(log_path.is_file())
+        self.assertEqual(console.Console(proj_dir).load_rejected_intents(stale_b_vol), vol_creds)
+
+        self.stop_manager()
+        self.start_manager()
+        vol_429 = False
+        with patch('console_sso.subprocess.run', side_effect=fake_run_vol):
+            st_v2, body_v2 = self.http_req('POST', '/api/sandboxes', user='alice', body=vol_payload)
+        self.assertEqual(st_v2, 202)
+        self.assertEqual(body_v2['id'], 'op-r6-vol-ok')
+
+        # Part 2: missing lab.json (FileNotFoundError) MUST abort prune, return set(), and keep rejected-intents.jsonl!
+        helper_miss = console.Console(proj_dir)
+        helper_miss.record_rejected_intent(stale_b_vol, 'proj-mt', 'alice', 'web-req-missing-m', kind='sandbox_create', attempt_id='aid-miss1')
+        self.assertTrue(log_path.is_file())
+        saved_manifest_bytes = (proj_dir / 'lab.json').read_bytes()
+        try:
+            (proj_dir / 'lab.json').unlink()
+            pruned_missing = helper_miss.prune_rejected_log(
+                stale_b_vol, {('proj-mt', 'alice', 'web-req-missing-m', 'sandbox_create', 'aid-miss1')},
+            )
+            self.assertEqual(pruned_missing, set())
+            self.assertTrue(log_path.is_file())
+        finally:
+            (proj_dir / 'lab.json').write_bytes(saved_manifest_bytes)
 
 
 if __name__ == '__main__':
