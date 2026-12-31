@@ -66,6 +66,9 @@ func (h creatorPolicy) migrate(w http.ResponseWriter, r *http.Request, a actor) 
 		if err != nil || n.Revoked {
 			return egressDenied()
 		}
+		if b.Capsule != nil || (b.NetworkPolicy != nil && b.NetworkPolicy.Locality != nil) {
+			return egressDenied()
+		}
 		b.NetworkPolicy = &protocol.NetworkPolicy{EgressMode: protocol.EgressModeCreator, EgressNodeID: req.Creator, ProxyPublicWeb: true}
 		if err = h.s.checkSandboxFeatures(n, b); err != nil {
 			return err
@@ -115,7 +118,7 @@ func (h creatorPolicy) validateRelay(q querier, n protocol.Node, b protocol.Sand
 		return egressDenied()
 	}
 	p, err := get[sealedProfile](q, "egress-profile", b.NetworkPolicy.EgressProfileID)
-	if err != nil || p.Project != b.Project || p.Owner != b.Owner || p.ID != b.NetworkPolicy.EgressProfileID {
+	if err != nil || p.Project != b.Project || p.Owner != b.Owner || p.ID != b.NetworkPolicy.EgressProfileID || (p.Kind == "logical" && b.NetworkPolicy.Locality == nil) {
 		return egressDenied()
 	}
 	return nil
@@ -134,12 +137,22 @@ func (h creatorPolicy) profile(w http.ResponseWriter, r *http.Request, a actor) 
 	if err := read(r, &req); err != nil {
 		return err
 	}
-	u, err := egress.ManagedUpstream(req.URL, h.s.cfg.AllowInsecureProxyAuth)
-	if err != nil {
-		return fail(400, "invalid_proxy", "invalid or prohibited proxy address")
+	p := sealedProfile{ID: protocol.NewID("egp"), Owner: a.subject, Project: a.project, Kind: "proxy", CreatedAt: h.s.now().UTC()}
+	if req.LogicalID != "" {
+		if a.role != "owner" || len(req.URL) != 0 || !egress.LogicalEndpoint(req.LogicalID) {
+			return egressDenied()
+		}
+		p.Kind = "logical"
+		p.Fingerprint = hash(req.LogicalID)[:16]
+		req.URL = []byte(req.LogicalID)
+	} else {
+		u, err := egress.ManagedUpstream(req.URL, h.s.cfg.AllowInsecureProxyAuth)
+		if err != nil {
+			return fail(400, "invalid_proxy", "invalid or prohibited proxy address")
+		}
+		defer u.Clear()
+		p.Fingerprint = u.Fingerprint()
 	}
-	defer u.Clear()
-	p := sealedProfile{ID: protocol.NewID("egp"), Owner: a.subject, Project: a.project, Kind: "proxy", Fingerprint: u.Fingerprint(), CreatedAt: h.s.now().UTC()}
 	// Idempotent CLI retries use a scoped opaque key, never a URL digest.
 	if r.Header.Get("Idempotency-Key") != "" {
 		key, err := idempotencyKey(r)
@@ -185,7 +198,7 @@ func (h creatorPolicy) profile(w http.ResponseWriter, r *http.Request, a actor) 
 			}
 			raw, err := old.open(m.kek)
 			defer clear(raw)
-			if err != nil || old.Owner != a.subject || old.Project != a.project || subtle.ConstantTimeCompare(req.URL, raw) != 1 {
+			if err != nil || old.Owner != a.subject || old.Project != a.project || old.Kind != p.Kind || subtle.ConstantTimeCompare(req.URL, raw) != 1 {
 				return fail(409, "idempotency_conflict", "profile request changed")
 			}
 			status = http.StatusOK
@@ -228,6 +241,14 @@ func (h creatorPolicy) material(w http.ResponseWriter, r *http.Request, a actor)
 		return egressDenied()
 	}
 	defer clear(raw)
+	if p.Kind == "logical" {
+		if b.NetworkPolicy.Locality == nil || b.NetworkPolicy.Locality.Check(b.NetworkPolicy) != nil || !egress.LogicalEndpoint(string(raw)) || !h.s.now().Before(g.ExpiresAt) {
+			return egressDenied()
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		write(w, 200, egress.ProfileRequest{LogicalID: string(raw)})
+		return nil
+	}
 	u, err := egress.ManagedUpstream(raw, h.s.cfg.AllowInsecureProxyAuth)
 	defer u.Clear()
 	if err != nil || !h.s.now().Before(g.ExpiresAt) {

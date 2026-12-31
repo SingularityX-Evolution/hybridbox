@@ -207,7 +207,10 @@ func (s *Server) reserveRun(tx *storeTx, a actor, b *protocol.Sandbox) error {
 	if err := s.egress.ValidateEgressPolicy(tx, a, *b); err != nil {
 		return err
 	}
-	return s.tenant.ReserveQuota(tx, a, *b)
+	if err := s.tenant.ReserveQuota(tx, a, *b); err != nil {
+		return err
+	}
+	return persistCapsule(tx, b)
 }
 
 func (s *Server) closeRun(tx *storeTx, b protocol.Sandbox, reason string, now time.Time) error {

@@ -305,6 +305,15 @@ func TestTunnelEligible(t *testing.T) {
 	if !Eligible(b) {
 		t.Fatal("relay must retain offline hardware")
 	}
+	b.Runtime = "linux-firecracker"
+	b.Project = "stage"
+	b.NetworkPolicy.Locality = &protocol.LocalityProfile{ID: "locked", Project: b.Project, Version: 1, Country: "MY", EgressProfileID: b.NetworkPolicy.EgressProfileID, EgressNodeID: b.NetworkPolicy.EgressNodeID, Timezone: "Asia/Kuala_Lumpur", Locale: "ms_MY.UTF-8", IPv6Deny: true, DNSMode: "remote-doh"}
+	if err := b.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if Eligible(b) {
+		t.Fatal("locality requires cold boot")
+	}
 }
 
 func TestPauseWaitsForBuilderAndClaimWithoutDiscard(t *testing.T) {

@@ -99,6 +99,7 @@ type CreateSandboxRequest = Sandbox
 
 type Sandbox struct {
 	SecurityTier      string            `json:"security_tier,omitempty"`
+	Capsule           *CapsuleBinding   `json:"capsule,omitempty"`
 	VolumeWriterEpoch uint64            `json:"volume_writer_epoch,omitempty"`
 	VolumeID          string            `json:"volume_id,omitempty"`
 	FromSnapshotID    string            `json:"from_snapshot_id,omitempty"`
@@ -131,7 +132,24 @@ type Sandbox struct {
 
 func VolumeRuntime(name string) bool { return name == "linux-firecracker" || name == "mac-vz" }
 
+// HasLocality also catches incomplete bindings before any warm or clone path.
+func (s Sandbox) HasLocality() bool {
+	return s.Capsule != nil || s.NetworkPolicy != nil && s.NetworkPolicy.Locality != nil
+}
+
 func (s Sandbox) Validate() error {
+	if n := s.NetworkPolicy; n != nil && n.Locality != nil {
+		if !VolumeRuntime(s.Runtime) || s.TrustedLab || (s.Project != "" && s.Project != n.Locality.Project) {
+			return fmt.Errorf("locality requires isolated Firecracker or Mac VZ in the bound project")
+		}
+		// Create requests have no writer epoch until control binds the volume.
+		if s.VolumeID != "" && s.VolumeWriterEpoch != 0 && s.Capsule == nil {
+			return fmt.Errorf("locality writer requires a capsule binding")
+		}
+	}
+	if c := s.Capsule; c != nil && (c.Validate() != nil || c.VolumeID != s.VolumeID || c.Project != s.Project || s.NetworkPolicy == nil || s.NetworkPolicy.Locality == nil || *s.NetworkPolicy.Locality != c.Profile) {
+		return fmt.Errorf("invalid capsule binding")
+	}
 	if s.VolumeID != "" && (!ValidVolumeID(s.VolumeID) || !VolumeRuntime(s.Runtime)) {
 		return fmt.Errorf("a valid volume ID and a BDS runtime are required")
 	}

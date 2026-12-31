@@ -45,6 +45,9 @@ func (h creatorPolicy) live(n protocol.Node, l daemonLease) bool {
 }
 
 func (h creatorPolicy) ValidateEgressPolicy(q querier, a actor, b protocol.Sandbox) error {
+	if err := verifyLocality(q, b); err != nil {
+		return err
+	}
 	p := b.NetworkPolicy
 	if p == nil || !p.EgressMode.Tunnel() {
 		return nil
@@ -73,6 +76,9 @@ func (h creatorPolicy) ValidateEgressPolicy(q querier, a actor, b protocol.Sandb
 	}
 	if p.ProxyPublicWeb {
 		l, err := get[daemonLease](q, "egress-session", n.ID)
+		if p.Locality != nil && (err != nil || !slices.Contains(l.Features, "locality_v1")) {
+			return egressDenied()
+		}
 		if err != nil || !slices.Contains(l.Features, "proxy_public_web") {
 			return fail(409, "egress_daemon_outdated", "upgrade hbx daemon for proxy_public_web")
 		}
@@ -230,7 +236,7 @@ func (h creatorPolicy) register(w http.ResponseWriter, r *http.Request, a actor)
 func (h creatorPolicy) registerNode(w http.ResponseWriter, r *http.Request, a actor, req egress.Registration, stream *creatorSession) error {
 	managed := a.node != nil
 	status := protocol.EgressTunnelStatus{ProxyKind: req.ProxyKind}
-	if (req.Name != "" && !daemonName.MatchString(req.Name)) || (req.OS != "" && (!protocol.ValidID(req.OS) || len(req.OS) > 24)) || (req.Arch != "" && (!protocol.ValidID(req.Arch) || len(req.Arch) > 24)) || len(req.Features) > 1 || len(req.Features) == 1 && req.Features[0] != "proxy_public_web" || !protocol.ValidID(req.NodeID) || !protocol.ValidID(req.InstanceID) ||
+	if (req.Name != "" && !daemonName.MatchString(req.Name)) || (req.OS != "" && (!protocol.ValidID(req.OS) || len(req.OS) > 24)) || (req.Arch != "" && (!protocol.ValidID(req.Arch) || len(req.Arch) > 24)) || len(req.Features) > 2 || len(req.Features) > 0 && req.Features[0] != "proxy_public_web" || len(req.Features) == 2 && (!managed || req.Features[1] != "locality_v1") || !protocol.ValidID(req.NodeID) || !protocol.ValidID(req.InstanceID) ||
 		req.Role != protocol.NodeRoleEgressOnly || req.ComputeQuota != 0 ||
 		req.ProxyKind == "" || status.Validate() != nil || len(req.Address) > 16384 ||
 		transport.ValidateAddress(req.Address, req.PeerKey) != nil {

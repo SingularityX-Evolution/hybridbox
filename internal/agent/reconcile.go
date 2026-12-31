@@ -277,7 +277,7 @@ func (a *agent) command(parent context.Context, c protocol.Command) error {
 				err = errors.New("restored workspace is missing")
 			} else if op.Action == "create" {
 				var claimed bool
-				if local.VolumeID == "" {
+				if local.VolumeID == "" && !local.HasLocality() {
 					state, claimed, err = warmPoolClaim(ctx, rt, local)
 				}
 				if err == nil && !claimed {
@@ -487,6 +487,13 @@ func (a *agent) observeWorkload(b protocol.Sandbox, r protocol.RuntimeState, wor
 	a.mu.Unlock()
 }
 func (a *agent) ready(ctx context.Context, b protocol.Sandbox, state protocol.RuntimeState, profiles []protocol.StorageProfile) (protocol.RuntimeState, error) {
+	if rt, ok := a.runtimes[b.Runtime].(interface{ CheckLocality(protocol.Sandbox) error }); ok {
+		if err := rt.CheckLocality(b); err != nil {
+			a.closeForwards(b.ID)
+			state.Ready = false
+			return state, err
+		}
+	}
 	if hostProfiles(profiles) || a.ownsHostStorage(ctx, b) {
 		return a.readyHostStorage(ctx, b, state, profiles)
 	}
@@ -509,8 +516,11 @@ func (a *agent) ready(ctx context.Context, b protocol.Sandbox, state protocol.Ru
 		return state, err
 	}
 	ssh := a.guest(ep)
-	boot, err := guestReady(ctx, ssh, &state)
+	boot, err := readyWithCapsule(ctx, ssh, &state, b.Capsule)
 	if err != nil {
+		if b.HasLocality() {
+			a.closeForwards(b.ID)
+		}
 		if len(b.Mounts) > 0 && strings.Contains(err.Error(), "FUSE device unavailable") {
 			return state, storagePluginError(protocol.FuseUnavailable, "guest FUSE device is unavailable")
 		}

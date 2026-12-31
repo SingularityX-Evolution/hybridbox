@@ -279,6 +279,18 @@ func (s *Server) targetPort(ctx context.Context, host, port string) ([]netip.Add
 	return ips, nil
 }
 func (s *Server) dial(ctx context.Context, network, address string) (_ net.Conn, failure error) {
+	if u := s.cfg.Upstream; u != nil && u.local != nil && (s.cfg.Policy == nil || s.cfg.Policy.Locality == nil) {
+		return nil, errUnavailable
+	}
+	if n := s.cfg.Policy; n != nil && n.Locality != nil {
+		if !s.cfg.localityVerified || n.Locality.Check(n) != nil || s.cfg.Upstream == nil || (s.cfg.Upstream.kind != "https" && s.cfg.Upstream.local == nil) {
+			return nil, errUnavailable
+		}
+		h, port, err := net.SplitHostPort(address)
+		if err != nil || port != "443" || net.ParseIP(h) != nil {
+			return nil, errUnavailable
+		}
+	}
 	start := time.Now()
 	defer func() { diag.Record(ctx, "target_dial", start, failure, 0) }()
 	if network != "tcp" {
@@ -306,6 +318,21 @@ func (s *Server) dial(ctx context.Context, network, address string) (_ net.Conn,
 		return nil, e
 	}
 	if u := s.cfg.Upstream; u != nil {
+		if u.local != nil {
+			if _, err := netip.ParseAddr(host); err == nil || !strings.Contains(host, ".") {
+				return nil, errUnavailable
+			}
+			resolved, err := u.local.lookup(dialCtx, s.cfg.Dialer, host)
+			if err != nil || len(resolved) == 0 {
+				return nil, errUnavailable
+			}
+			for _, a := range resolved {
+				if _, err := s.targetPort(dialCtx, a.String(), port); err != nil {
+					return nil, errUnavailable
+				}
+			}
+			host = resolved[0].String()
+		}
 		conn, err := u.dial(dialCtx, s.cfg.Dialer, host, port)
 		if err != nil {
 			return nil, errDialFailed

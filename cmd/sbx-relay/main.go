@@ -32,7 +32,17 @@ var configureRelayReporting = func(ctx context.Context, opts *transport.EdgeRela
 	return nil
 }
 
+var runLocality func(context.Context, []string) error
+
 func run() error {
+	if len(os.Args) > 1 && os.Args[1] == "locality" {
+		if runLocality == nil {
+			return fmt.Errorf("locality relay unavailable on this system")
+		}
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer cancel()
+		return runLocality(ctx, os.Args[2:])
+	}
 	httpAddress := flag.String("http", "127.0.0.1:0", "loopback DERP HTTP endpoint (served over ephemeral TLS)")
 	stunAddress := flag.String("stun", "", "STUN UDP endpoint (local default 127.0.0.1:0, reserved in edge mode)")
 	disableSTUN := flag.Bool("disable-stun", false, "disable edge STUN")

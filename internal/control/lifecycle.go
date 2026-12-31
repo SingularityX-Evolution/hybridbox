@@ -267,6 +267,9 @@ func (s *Server) createSandbox(w http.ResponseWriter, r *http.Request, a actor) 
 	if b.SecurityTier != "" && b.SecurityTier != "s0" && b.SecurityTier != "s1" && b.SecurityTier != "s2" {
 		return fail(400, "invalid_security_tier", "choose s0, s1 or s2")
 	}
+	if b.Capsule != nil {
+		return volumeConflict()
+	}
 	scope := "create"
 	if a.project != s.cfg.Project {
 		scope += "/" + a.project

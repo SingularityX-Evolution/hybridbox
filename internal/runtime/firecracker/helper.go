@@ -833,6 +833,9 @@ func (h *Helper) prepareDisks(ctx context.Context, r fcRecord) error {
 		if e != nil || strings.TrimSpace(string(got)) != r.Sandbox.ID {
 			return errors.New("rootfs identity injection verification failed")
 		}
+		if err := h.capsuleFiles(ctx, r, rootfs, true); err != nil {
+			return err
+		}
 		if e = h.reserveRootFS(rootfs); e != nil {
 			return e
 		}
@@ -842,6 +845,8 @@ func (h *Helper) prepareDisks(ctx context.Context, r fcRecord) error {
 		rootfs = finalRootfs
 	} else if e != nil {
 		return e
+	} else if err := h.capsuleFiles(ctx, r, rootfs, false); err != nil {
+		return err
 	} else if e = h.reserveRootFS(rootfs); e != nil {
 		return e
 	}

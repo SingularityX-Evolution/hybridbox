@@ -19,6 +19,7 @@ import (
 // Config's resolver/dialer hooks are for controlled tests and embedding. Do not
 // expose them, proxy targets, or deny-policy changes to untrusted VM callers.
 type Config struct {
+	localityVerified  bool
 	Upstream          *Upstream
 	Policy            *protocol.NetworkPolicy
 	Listen            string

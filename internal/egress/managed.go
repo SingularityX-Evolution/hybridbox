@@ -9,6 +9,8 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
 type SecretURL []byte
@@ -27,7 +29,8 @@ func (SecretURL) String() string   { return "[redacted]" }
 func (SecretURL) GoString() string { return "[redacted]" }
 
 type ProfileRequest struct {
-	URL SecretURL `json:"url"`
+	LogicalID string    `json:"logical_id,omitempty"`
+	URL       SecretURL `json:"url"`
 }
 type Profile struct {
 	ID              string `json:"id"`
@@ -111,16 +114,36 @@ func approvedEndpoint(all, allowed []string) string {
 	return ""
 }
 func (d *Daemon) upstream(ctx context.Context, req CheckRequest, protected []string) (*Upstream, error) {
+	return d.upstreamForPolicy(ctx, req, protected, nil)
+}
+func (d *Daemon) upstreamForPolicy(ctx context.Context, req CheckRequest, protected []string, profile *protocol.LocalityProfile) (*Upstream, error) {
 	var material ProfileRequest
 	defer func() { clear(material.URL) }()
 	if d.Control.Do(ctx, "POST", "/v1/egress/profiles/material"+d.proof, req, &material, "") != nil {
+		return nil, errUnavailable
+	}
+	if d.local != nil {
+		if profile == nil || !d.Managed || d.local.id != material.LogicalID || len(material.URL) != 0 || profile.EgressNodeID != d.NodeID {
+			return nil, errUnavailable
+		}
+		return d.local.upstream(), nil
+	}
+	if material.LogicalID != "" {
 		return nil, errUnavailable
 	}
 	u, err := ManagedUpstream(material.URL, true)
 	if err != nil {
 		return nil, errUnavailable
 	}
-	all, err := PinEndpoints(ctx, u.address, protected)
+	var resolver Resolver = net.DefaultResolver
+	if profile != nil {
+		if !strictEndpoint(profile, u, d.Endpoints) {
+			u.Clear()
+			return nil, errUnavailable
+		}
+		resolver = noLocalDNS{}
+	}
+	all, err := pinEndpoints(ctx, u.address, protected, resolver)
 	pinned := approvedEndpoint(all, d.Endpoints)
 	if err != nil || pinned == "" {
 		u.Clear()
