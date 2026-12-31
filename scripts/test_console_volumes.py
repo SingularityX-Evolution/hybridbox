@@ -899,6 +899,90 @@ class VolumesServiceTest(ServiceFixture):
             self.assertEqual(op['id'], 'op-reused')
         self.assertEqual(vol_create_calls, 1)
 
+    def test_r7_p2_01_persist_manifest_merge_disk_rejects_enoent_and_json_null_without_overwriting(self):
+        cfg = self.state / 'client.json'
+        cfg.write_text('{}')
+        self.app.lab = lambda: console_sso.UserLab(self.state, cfg)
+        init = json.loads((self.state / 'lab.json').read_text())
+        init['create_intents'] = [{
+            'actor': 'alice', 'name': 'hist', 'node': 'node-one',
+            'idempotency_key': 'web-req-hist-r7', 'operation_state': 'succeeded',
+        }]
+        init['volume_receipts'] = [{
+            'project': 'poc', 'actor': 'alice', 'idempotency_key': 'web-req-r7-a',
+            'attempt_id': 'aid-r7-a', 'fingerprint_hash': 'ha', 'status': 'rejected', 'volume_id': 'vol-id1',
+            'updated_at': '2026-01-01T00:00:00+00:00', 'terminal': False,
+        }]
+        save(self.state / 'lab.json', init)
+        stale_b = console_sso.UserLab(self.state, cfg)
+
+        nodes_list = [project_bds_node('node-one', bds=True, owner_kind='project')]
+        stderr_429 = json.dumps({'error': {'code': 'transient', 'http_status': 429, 'exit_code': 75,
+                                           'message': 'control request failed (429 rate_limited): busy'}})
+        vol_create_calls = 0
+        fail_create = True
+
+        def fake_run(cmd, **kwargs):
+            nonlocal vol_create_calls
+            sub = cmd[4]
+            if sub in ('operations', 'list'):
+                return MagicMock(returncode=0, stdout='[]', stderr='')
+            if sub == 'nodes':
+                return MagicMock(returncode=0, stdout=json.dumps(nodes_list), stderr='')
+            if sub == 'volume' and cmd[5] == 'create':
+                vol_create_calls += 1
+                return MagicMock(returncode=0, stdout=json.dumps({
+                    'id': f'vol-id{vol_create_calls + 1}', 'project': 'poc', 'name': 'b-vol',
+                    'size_bytes': 4 * console.GIB, 'state': 'available',
+                }), stderr='')
+            if sub == 'create':
+                if fail_create:
+                    return MagicMock(returncode=75, stdout='', stderr=stderr_429)
+                return MagicMock(returncode=0, stdout=json.dumps({
+                    'id': 'op-reused-r7', 'sandbox_id': 'sbx-reused-r7', 'state': 'pending', 'action': 'create',
+                }), stderr='')
+            raise AssertionError('unexpected cmd ' + repr(cmd))
+
+        req_b_body = {**self.body(), 'name': 'box-r7-b', 'auto_bds_volume': True, 'disk_gib': 4, 'request_id': 'req-r7-b002'}
+        with patch('console_sso.subprocess.run', side_effect=fake_run):
+            with self.assertRaises(console.APIError) as caught:
+                self.app.create(req_b_body)
+            self.assertEqual((caught.exception.status, caught.exception.volume_id), (429, 'vol-id2'))
+        self.assertEqual(vol_create_calls, 1)
+
+        # Case 1: single FileNotFoundError on lock re-read -> ZERO writes, disk retains req-b (vol-id2), retry reuses vol-id2!
+        real_load = console.load
+        enoent_once = [True]
+
+        def enoent_load(path):
+            if enoent_once[0] and Path(path).name == 'lab.json':
+                enoent_once[0] = False
+                raise FileNotFoundError(errno.ENOENT, 'transient missing', str(path))
+            return real_load(path)
+
+        with patch('console.load', side_effect=enoent_load), \
+             patch.object(console_sso.UserLab, 'persist', wraps=console_sso.UserLab.persist) as spy_persist:
+            self.app.reconcile(stale_b, [{'id': 'op-hr7', 'action': 'create', 'actor': 'alice',
+                                         'idempotency_key': 'web-req-hist-r7', 'sandbox_id': 'sbx-hr7', 'state': 'succeeded'}])
+            self.assertEqual(spy_persist.call_count, 0)
+
+        disk_receipts = {r['idempotency_key']: r['volume_id'] for r in json.loads((self.state / 'lab.json').read_text())['volume_receipts']}
+        self.assertEqual(disk_receipts, {'web-req-r7-a': 'vol-id1', 'web-req-r7-b002': 'vol-id2'})
+
+        fail_create = False
+        with patch('console_sso.subprocess.run', side_effect=fake_run):
+            op = self.app.create(req_b_body)
+            self.assertEqual(op['id'], 'op-reused-r7')
+        self.assertEqual(vol_create_calls, 1)
+
+        # Case 2: literal JSON null in lab.json -> persist_manifest MUST raise OSError and leave file untouched!
+        (self.state / 'lab.json').write_text('null\n')
+        with patch.object(console_sso.UserLab, 'persist', wraps=console_sso.UserLab.persist) as spy_persist2:
+            with self.assertRaisesRegex(OSError, 'existing lab.json is not a JSON object'):
+                self.app.persist_manifest(stale_b)
+            self.assertEqual(spy_persist2.call_count, 0)
+        self.assertEqual((self.state / 'lab.json').read_text(), 'null\n')
+
     def test_r3_p2_03_retry_operations_timeout_preserves_persisted_volume_id(self):
         cfg = self.state / 'client.json'
         cfg.write_text('{}')

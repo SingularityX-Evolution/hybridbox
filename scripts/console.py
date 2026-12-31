@@ -1035,11 +1035,9 @@ class Console:
             if merge_disk:
                 try:
                     disk = load(manifest_file)
-                except FileNotFoundError:
-                    disk = None
                 except (OSError, ValueError) as error:
                     raise OSError('failed to read existing lab.json under lock') from error
-                if disk is not None and not isinstance(disk, dict):
+                if not isinstance(disk, dict):
                     raise OSError('existing lab.json is not a JSON object')
 
             loaded_intents = getattr(lab, '_loaded_intents', None)
