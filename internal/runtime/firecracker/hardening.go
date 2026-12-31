@@ -135,6 +135,9 @@ func (h *Helper) bootCalls(r fcRecord) []bootCall {
 	// Avoid synchronous serial writes for routine boot messages. Kernel
 	// diagnostics remain in the guest ring buffer.
 	args := console + " quiet root=/dev/vda rw ip=172.30.0.2::172.30.0.1:255.255.255.252:sbx:eth0:off"
+	if n := r.Sandbox.NetworkPolicy; n != nil && n.Locality != nil && n.Locality.IPv6Deny {
+		args += " ipv6.disable=1"
+	}
 	if c := r.Sandbox.Capsule; c != nil {
 		args = strings.Replace(args, ":sbx:eth0:off", ":"+c.Hostname+":eth0:off", 1)
 	}
