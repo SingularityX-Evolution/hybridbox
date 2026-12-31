@@ -66,6 +66,9 @@ func (h creatorPolicy) migrate(w http.ResponseWriter, r *http.Request, a actor) 
 		if err != nil || n.Revoked {
 			return egressDenied()
 		}
+		if b.Capsule != nil || (b.NetworkPolicy != nil && b.NetworkPolicy.Locality != nil) {
+			return egressDenied()
+		}
 		b.NetworkPolicy = &protocol.NetworkPolicy{EgressMode: protocol.EgressModeCreator, EgressNodeID: req.Creator, ProxyPublicWeb: true}
 		if err = h.s.checkSandboxFeatures(n, b); err != nil {
 			return err

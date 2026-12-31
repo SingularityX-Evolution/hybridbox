@@ -224,6 +224,25 @@ func TestEgressOwnerExceptionAndStoppedMigration(t *testing.T) {
 	if err = put(db, "egress-session", exit.ID, daemonLease{Features: []string{"proxy_public_web"}}); err != nil {
 		t.Fatal(err)
 	}
+	// The same request must be refused for a stopped locality-only sandbox,
+	// even though the legacy migration below is otherwise valid.
+	locked := b
+	locked.ID = "sbx-locked"
+	locked.WorkDiskID = "work-locked"
+	p := protocol.LocalityProfile{ID: "locked", Project: b.Project, Version: 1, Country: "MY", EgressProfileID: "egp-approved", EgressNodeID: "relay", Timezone: "Asia/Kuala_Lumpur", Locale: "ms_MY.UTF-8", IPv6Deny: true, DNSMode: "remote-doh"}
+	locked.Runtime = "linux-firecracker"
+	locked.NetworkPolicy = &protocol.NetworkPolicy{Locality: &p, EgressMode: protocol.EgressModeRelay, EgressProfileID: p.EgressProfileID, EgressNodeID: p.EgressNodeID, ProxyPublicWeb: true}
+	if locked.VolumeID != "" || locked.Capsule != nil || locked.Validate() != nil {
+		t.Fatal("invalid locality fixture")
+	}
+	if err = put(db, "sandbox", locked.ID, locked); err != nil {
+		t.Fatal(err)
+	}
+	status, _ = f.request(f.client, f.alice, "POST", "/v1/egress/set", "", map[string]any{"sandbox_id": locked.ID, "revision": locked.Revision, "creator": exit.ID})
+	after, err := get[protocol.Sandbox](db, "sandbox", locked.ID)
+	if status != 403 || err != nil || after.Revision != locked.Revision || after.Generation != locked.Generation || after.NetworkPolicy == nil || after.NetworkPolicy.Locality == nil || *after.NetworkPolicy.Locality != p {
+		t.Fatal("locality downgrade", status, err)
+	}
 	status, raw = f.request(f.client, f.alice, "POST", "/v1/egress/set", "", map[string]any{"sandbox_id": b.ID, "revision": b.Revision, "creator": exit.ID})
 	decode[map[string]bool](t, status, raw, 200)
 	updated, err := get[protocol.Sandbox](db, "sandbox", b.ID)

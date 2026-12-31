@@ -279,6 +279,15 @@ func (s *Server) targetPort(ctx context.Context, host, port string) ([]netip.Add
 	return ips, nil
 }
 func (s *Server) dial(ctx context.Context, network, address string) (_ net.Conn, failure error) {
+	if n := s.cfg.Policy; n != nil && n.Locality != nil {
+		if !s.cfg.localityVerified || n.Locality.Check(n) != nil || s.cfg.Upstream == nil || s.cfg.Upstream.kind != "https" {
+			return nil, errUnavailable
+		}
+		h, port, err := net.SplitHostPort(address)
+		if err != nil || port != "443" || net.ParseIP(h) != nil {
+			return nil, errUnavailable
+		}
+	}
 	start := time.Now()
 	defer func() { diag.Record(ctx, "target_dial", start, failure, 0) }()
 	if network != "tcp" {

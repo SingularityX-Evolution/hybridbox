@@ -61,6 +61,7 @@ printf '' > /etc/machine-id
 apt-get clean
 rm -f /usr/sbin/policy-rc.d
 GUEST
+chroot "$stage/root" /usr/bin/python3 - < "$(dirname "$0")/prepare-locale.py"
 install -m 755 "$helper" "$stage/root/usr/local/bin/sbx-guest-helper"
 if [[ ${4:-} == --with-juicefs ]]; then
     python3 - "$out/juicefs.tar.gz" "$stage/root/usr/local/bin/juicefs" <<'PY'

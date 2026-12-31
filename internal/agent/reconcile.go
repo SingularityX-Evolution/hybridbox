@@ -509,7 +509,7 @@ func (a *agent) ready(ctx context.Context, b protocol.Sandbox, state protocol.Ru
 		return state, err
 	}
 	ssh := a.guest(ep)
-	boot, err := guestReady(ctx, ssh, &state)
+	boot, err := readyWithCapsule(ctx, ssh, &state, b.Capsule)
 	if err != nil {
 		if len(b.Mounts) > 0 && strings.Contains(err.Error(), "FUSE device unavailable") {
 			return state, storagePluginError(protocol.FuseUnavailable, "guest FUSE device is unavailable")

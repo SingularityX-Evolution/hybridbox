@@ -9,6 +9,8 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
 type SecretURL []byte
@@ -111,6 +113,9 @@ func approvedEndpoint(all, allowed []string) string {
 	return ""
 }
 func (d *Daemon) upstream(ctx context.Context, req CheckRequest, protected []string) (*Upstream, error) {
+	return d.upstreamForPolicy(ctx, req, protected, nil)
+}
+func (d *Daemon) upstreamForPolicy(ctx context.Context, req CheckRequest, protected []string, profile *protocol.LocalityProfile) (*Upstream, error) {
 	var material ProfileRequest
 	defer func() { clear(material.URL) }()
 	if d.Control.Do(ctx, "POST", "/v1/egress/profiles/material"+d.proof, req, &material, "") != nil {
@@ -120,7 +125,15 @@ func (d *Daemon) upstream(ctx context.Context, req CheckRequest, protected []str
 	if err != nil {
 		return nil, errUnavailable
 	}
-	all, err := PinEndpoints(ctx, u.address, protected)
+	var resolver Resolver = net.DefaultResolver
+	if profile != nil {
+		if !strictEndpoint(profile, u, d.Endpoints) {
+			u.Clear()
+			return nil, errUnavailable
+		}
+		resolver = noLocalDNS{}
+	}
+	all, err := pinEndpoints(ctx, u.address, protected, resolver)
 	pinned := approvedEndpoint(all, d.Endpoints)
 	if err != nil || pinned == "" {
 		u.Clear()

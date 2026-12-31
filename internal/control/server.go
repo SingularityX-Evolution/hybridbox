@@ -747,6 +747,9 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, a actor) error {
 			return fail(403, "forbidden", "endpoint requires user identity")
 		}
 	}
+	if path == "/v1/locality-profiles" {
+		return s.createLocality(w, r, a)
+	}
 	if path == "/v1/volumes" || strings.HasPrefix(path, "/v1/volumes/") {
 		return s.volumes(w, r, a)
 	}

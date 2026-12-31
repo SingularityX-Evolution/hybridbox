@@ -93,13 +93,14 @@ const (
 var errUnavailable = errors.New("creator egress authorization unavailable")
 
 type Daemon struct {
-	Name      string
-	Managed   bool
-	Protected []string
-	Endpoints []string
-	proof     string
-	dialer    Dialer
-	Control   interface {
+	LocalityProbe LocalityProbe
+	Name          string
+	Managed       bool
+	Protected     []string
+	Endpoints     []string
+	proof         string
+	dialer        Dialer
+	Control       interface {
 		Do(context.Context, string, string, any, any, string) error
 	}
 	NodeID     string
@@ -420,11 +421,18 @@ func (d *Daemon) handle(ctx context.Context, b protocol.Sandbox, g protocol.Gran
 		if d.Managed {
 			fetch, stop := context.WithTimeout(ctx, 5*time.Second)
 			defer stop()
-			u, err := d.upstream(fetch, CheckRequest{NodeID: d.NodeID, SandboxID: b.ID, GrantID: g.ID}, cfg.DenyHosts)
+			u, err := d.upstreamForPolicy(fetch, CheckRequest{NodeID: d.NodeID, SandboxID: b.ID, GrantID: g.ID}, cfg.DenyHosts, b.NetworkPolicy.Locality)
 			if err != nil || u == nil {
 				return errUnavailable
 			}
 
+			if p := b.NetworkPolicy.Locality; p != nil {
+				if !strictEndpoint(p, u, d.Endpoints) || guardLocality(ctx, cancel, wire, *p, u.address, g.TargetGeneration, d.LocalityProbe) != nil {
+					u.Clear()
+					return errUnavailable
+				}
+				cfg.localityVerified = true
+			}
 			cfg.Upstream = u
 		}
 		return nil
@@ -602,6 +610,9 @@ func (d *Daemon) runOnce(parent context.Context, pub ed25519.PublicKey, previous
 		}
 		d.proof = "?instance_id=" + req.InstanceID + "&lease_epoch=" + strconv.FormatInt(lease.Epoch, 10)
 		req.ProxyKind = "managed"
+		if d.LocalityProbe != nil {
+			req.Features = append(req.Features, "locality_v1")
+		}
 	}
 
 	failed = make(chan struct{})

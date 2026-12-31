@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"runtime"
 	"time"
 
@@ -10,6 +11,25 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/guest"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
+
+// Capsule guests must verify the controller's binding in the same ready RPC.
+// Older helpers reject the unknown field rather than starting workloads.
+func readyWithCapsule(ctx context.Context, ssh guestAPI, state *protocol.RuntimeState, c *protocol.CapsuleBinding) (string, error) {
+	if c == nil {
+		return guestReady(ctx, ssh, state)
+	}
+	reply, err := ssh.Call(ctx, guest.Request{Action: "ready", Capsule: c})
+	if err != nil {
+		return "", err
+	}
+	if reply.Error != "" || reply.BootID == "" {
+		return "", errors.New("capsule guest readiness failed")
+	}
+	if reply.Build.Normalize() {
+		state.HelperBuild = &reply.Build
+	}
+	return reply.BootID, nil
+}
 
 // Consume the existing pinned SSH ready response. No extra guest round trip.
 func guestReady(ctx context.Context, ssh guestAPI, state *protocol.RuntimeState) (string, error) {

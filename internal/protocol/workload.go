@@ -133,14 +133,15 @@ func IsBlockedGuestPort(port int, policy *NetworkPolicy) bool {
 }
 
 type NetworkPolicy struct {
-	ProxyPublicWeb      bool           `json:"proxy_public_web,omitempty"`
-	EgressProfileID     string         `json:"egress_profile_id,omitempty"`
-	EgressMode          EgressMode     `json:"egress_mode,omitempty"`
-	EgressNodeID        string         `json:"egress_node_id,omitempty"`
-	AllowPublicInternet bool           `json:"allow_public_internet"`
-	L4Allowlist         []L4Endpoint   `json:"l4_allowlist,omitempty"`
-	PreferVsock         bool           `json:"prefer_vsock,omitempty"`
-	VsockForwards       []VsockForward `json:"vsock_forwards,omitempty"`
+	Locality            *LocalityProfile `json:"locality,omitempty"`
+	ProxyPublicWeb      bool             `json:"proxy_public_web,omitempty"`
+	EgressProfileID     string           `json:"egress_profile_id,omitempty"`
+	EgressMode          EgressMode       `json:"egress_mode,omitempty"`
+	EgressNodeID        string           `json:"egress_node_id,omitempty"`
+	AllowPublicInternet bool             `json:"allow_public_internet"`
+	L4Allowlist         []L4Endpoint     `json:"l4_allowlist,omitempty"`
+	PreferVsock         bool             `json:"prefer_vsock,omitempty"`
+	VsockForwards       []VsockForward   `json:"vsock_forwards,omitempty"`
 }
 
 type L4Endpoint struct {
@@ -155,6 +156,11 @@ type VsockForward struct {
 }
 
 func (p NetworkPolicy) Validate() error {
+	if p.Locality != nil {
+		if err := p.Locality.Check(&p); err != nil {
+			return err
+		}
+	}
 	if p.EgressMode == EgressModeRelay {
 		if !ValidID(p.EgressProfileID) || !strings.HasPrefix(p.EgressProfileID, "egp-") || p.AllowPublicInternet || len(p.L4Allowlist) > 0 {
 			return fmt.Errorf("relay requires an isolated profile")

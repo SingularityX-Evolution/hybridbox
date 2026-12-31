@@ -25,6 +25,7 @@ const MaxOutput = 4 << 20
 var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 type Request struct {
+	Capsule        *protocol.CapsuleBinding     `json:"capsule,omitempty"`
 	SSHKeys        *protocol.SSHProjection      `json:"ssh_keys,omitempty"`
 	WarmClaim      *WarmClaim                   `json:"warm_claim,omitempty"`
 	LowPortForward *LowPortForward              `json:"low_port_forward,omitempty"`
@@ -121,6 +122,9 @@ func Handle(ctx context.Context, req Request) Reply {
 		}
 		return Reply{ListeningPorts: ListListeningPorts()}
 	case "ready":
+		if req.Capsule != nil && VerifyCapsule(*req.Capsule) != nil {
+			return Reply{Error: "capsule verification failed"}
+		}
 		boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
 		if err != nil {
 			return Reply{Error: "Linux boot identity unavailable"}

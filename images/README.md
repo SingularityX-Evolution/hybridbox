@@ -26,6 +26,18 @@ It records installed guest package versions and output SHA256. `build-kernel.sh`
 enables built-in virtio, ext4, FUSE and kernel IP setup. Package resolution at image
 build time is recorded, not claimed bit-reproducible; release only the hashed output.
 
+### Ubuntu locale files for Firecracker
+
+Both image builders run `prepare-locale.py` inside the guest chroot. It keeps
+`/etc/default/locale` as a regular file and points `/etc/locale.conf` back to it.
+If Ubuntu forces the opposite link at boot, the builder copies the effective
+`debian.conf` into `/etc/tmpfiles.d/` and removes the force flag on that rule
+alone. This preserves the locale written to each private disk before boot.
+Proxy updates use `/etc/environment` independently.
+
+Rebuild older images and refresh their digests before using capsule bindings.
+If the guest locale differs from the binding, the guest helper refuses readiness.
+
 ## Developer & AI agent toolchain base image
 
 `dev-toolchain.json` and `build-dev-toolchain.sh` define a read-only golden base

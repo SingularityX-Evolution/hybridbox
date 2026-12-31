@@ -373,7 +373,10 @@ func (s *Server) admitVolume(tx *storeTx, b *protocol.Sandbox) error {
 			// Pin the authorized grant to this run. Replaying a command after
 			// recover-fence cannot acquire a successor epoch.
 			b.VolumeWriterEpoch = v.WriterEpoch + 1
-			return volumeReferences(tx, b.VolumeID, b.ID, b.VolumeWriterEpoch)
+			if err := volumeReferences(tx, b.VolumeID, b.ID, b.VolumeWriterEpoch); err != nil {
+				return err
+			}
+			return bindCapsule(tx, v, b)
 		}
 	}
 	return fail(409, "capability_mismatch", "node cannot attach a BDS volume")

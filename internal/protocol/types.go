@@ -99,6 +99,7 @@ type CreateSandboxRequest = Sandbox
 
 type Sandbox struct {
 	SecurityTier      string            `json:"security_tier,omitempty"`
+	Capsule           *CapsuleBinding   `json:"capsule,omitempty"`
 	VolumeWriterEpoch uint64            `json:"volume_writer_epoch,omitempty"`
 	VolumeID          string            `json:"volume_id,omitempty"`
 	FromSnapshotID    string            `json:"from_snapshot_id,omitempty"`
@@ -132,6 +133,14 @@ type Sandbox struct {
 func VolumeRuntime(name string) bool { return name == "linux-firecracker" || name == "mac-vz" }
 
 func (s Sandbox) Validate() error {
+	if n := s.NetworkPolicy; n != nil && n.Locality != nil {
+		if s.Runtime != "linux-firecracker" || s.TrustedLab || (s.Project != "" && s.Project != n.Locality.Project) {
+			return fmt.Errorf("locality requires isolated Firecracker in the bound project")
+		}
+	}
+	if c := s.Capsule; c != nil && (c.Validate() != nil || c.VolumeID != s.VolumeID || c.Project != s.Project || s.NetworkPolicy == nil || s.NetworkPolicy.Locality == nil || *s.NetworkPolicy.Locality != c.Profile) {
+		return fmt.Errorf("invalid capsule binding")
+	}
 	if s.VolumeID != "" && (!ValidVolumeID(s.VolumeID) || !VolumeRuntime(s.Runtime)) {
 		return fmt.Errorf("a valid volume ID and a BDS runtime are required")
 	}

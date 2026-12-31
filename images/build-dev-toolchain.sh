@@ -852,6 +852,8 @@ if [ "$cow_hook_status" = "enabled" ]; then
     "$cow_hook"
 fi
 
+chroot "$stage/root" /usr/bin/python3 - < "$script_dir/prepare-locale.py"
+
 # Strictly verify installed user UID/GID, toolchain versions, and secret dir
 # permissions against the recipe before finalizing.
 chroot "$stage/root" /bin/bash -se \
