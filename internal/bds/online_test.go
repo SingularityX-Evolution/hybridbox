@@ -388,3 +388,200 @@ func TestAutoSealLargeZeroJournal(t *testing.T) {
 		t.Fatal("cold payload mismatch")
 	}
 }
+
+type contextHookBackend struct {
+	ObjectBackend
+	onPut func(ctx context.Context, key Digest, data []byte) error
+	onGet func(ctx context.Context, key Digest, offset, length int64) ([]byte, bool, error)
+}
+
+func (b *contextHookBackend) PutImmutable(ctx context.Context, key Digest, data []byte) error {
+	if b.onPut != nil {
+		if err := b.onPut(ctx, key, data); err != nil {
+			return err
+		}
+	}
+	return b.ObjectBackend.PutImmutable(ctx, key, data)
+}
+
+func (b *contextHookBackend) GetRange(ctx context.Context, key Digest, offset, length int64) ([]byte, error) {
+	if b.onGet != nil {
+		if data, handled, err := b.onGet(ctx, key, offset, length); handled {
+			return data, err
+		}
+	}
+	return b.ObjectBackend.GetRange(ctx, key, offset, length)
+}
+
+func TestAutoSealDrainCancellation(t *testing.T) {
+	t.Run("SealAndCloseTimeoutInterruptsBlockedCheckpoint", func(t *testing.T) {
+		base := NewMemoryBackend()
+		entered := make(chan struct{})
+		var once sync.Once
+		backend := &contextHookBackend{
+			ObjectBackend: base,
+			onPut: func(reqCtx context.Context, _ Digest, _ []byte) error {
+				once.Do(func() { close(entered) })
+				<-reqCtx.Done()
+				return reqCtx.Err()
+			},
+		}
+		o := options(t, backend, 1)
+		o.AutoSeal = true
+		o.CachePages = 4
+		o.Fence = NewLeaseFence(1, time.Hour)
+		v := mount(t, o)
+		// Independent uncancelled parent context; shutdown must interrupt via
+		// retireListener without external listener cancellation.
+		l, err := v.ListenNBD(context.Background())
+		must(t, err)
+		t.Cleanup(func() { l.Close() })
+
+		p := listenerPeer(t, l)
+		p.option(optName, []byte(l.token))
+		p.read(10)
+
+		initial := bytes.Repeat([]byte{0x31}, 3*PageSize)
+		p.command(cmdWrite, 0, 0, uint32(len(initial)), initial, 0)
+
+		patch := bytes.Repeat([]byte{0x7a}, 512)
+		p.submit(cmdWrite, 0, 0, uint32(len(patch)), patch)
+
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("checkpoint did not enter PutImmutable")
+		}
+
+		sealCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		_, err = v.SealAndClose(sealCtx)
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("expected non-nil error from timed-out SealAndClose")
+		}
+		if elapsed >= 250*time.Millisecond {
+			t.Fatalf("SealAndClose took too long to interrupt blocked checkpoint: %v", elapsed)
+		}
+	})
+
+	t.Run("CloseInterruptsBlockedPartialPageReadback", func(t *testing.T) {
+		base := NewMemoryBackend()
+		entered := make(chan struct{})
+		var once sync.Once
+		backend := &contextHookBackend{
+			ObjectBackend: base,
+			onGet: func(reqCtx context.Context, _ Digest, offset, length int64) ([]byte, bool, error) {
+				if offset == 12 && length == PageSize {
+					once.Do(func() { close(entered) })
+					<-reqCtx.Done()
+					return nil, true, reqCtx.Err()
+				}
+				return nil, false, nil
+			},
+		}
+		o := options(t, backend, 1)
+		o.AutoSeal = true
+		o.CachePages = 4
+		o.Fence = NewLeaseFence(1, time.Hour)
+		v := mount(t, o)
+		l, err := v.ListenNBD(context.Background())
+		must(t, err)
+		t.Cleanup(func() { l.Close() })
+
+		p := listenerPeer(t, l)
+		p.option(optName, []byte(l.token))
+		p.read(10)
+
+		initial := bytes.Repeat([]byte{0x42}, 3*PageSize)
+		p.command(cmdWrite, 0, 0, uint32(len(initial)), initial, 0)
+
+		patch := bytes.Repeat([]byte{0x8b}, 512)
+		p.submit(cmdWrite, 0, 0, uint32(len(patch)), patch)
+
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("partial-page overwrite did not enter GetRange readback")
+		}
+
+		start := time.Now()
+		err = v.Close()
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("expected nil from Close(), got %v", err)
+		}
+		if elapsed >= 250*time.Millisecond {
+			t.Fatalf("Close() took too long to interrupt blocked partial-page readback: %v", elapsed)
+		}
+	})
+
+	t.Run("SealAndCloseDrainsAdmittedCheckpointWhenContextAlive", func(t *testing.T) {
+		base := NewMemoryBackend()
+		entered := make(chan struct{})
+		var once sync.Once
+		backend := &contextHookBackend{
+			ObjectBackend: base,
+			onPut: func(reqCtx context.Context, _ Digest, _ []byte) error {
+				hit := false
+				once.Do(func() {
+					hit = true
+					close(entered)
+				})
+				if !hit {
+					return nil
+				}
+				timer := time.NewTimer(20 * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+					return nil
+				case <-reqCtx.Done():
+					return reqCtx.Err()
+				}
+			},
+		}
+		o := options(t, backend, 1)
+		o.AutoSeal = true
+		o.CachePages = 4
+		o.Fence = NewLeaseFence(1, time.Hour)
+		v := mount(t, o)
+		l, err := v.ListenNBD(context.Background())
+		must(t, err)
+		t.Cleanup(func() { l.Close() })
+
+		p := listenerPeer(t, l)
+		p.option(optName, []byte(l.token))
+		p.read(10)
+
+		initial := bytes.Repeat([]byte{0x55}, 3*PageSize)
+		p.command(cmdWrite, 0, 0, uint32(len(initial)), initial, 0)
+
+		patch := bytes.Repeat([]byte{0x9c}, 512)
+		p.submit(cmdWrite, 0, 0, uint32(len(patch)), patch)
+
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("checkpoint did not enter PutImmutable")
+		}
+
+		sealCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		root, err := v.SealAndClose(sealCtx)
+		must(t, err)
+		if root == (Digest{}) {
+			t.Fatal("expected non-empty sealed root")
+		}
+
+		cold := mount(t, options(t, base, 2))
+		got := make([]byte, len(initial))
+		must(t, cold.Read(context.Background(), 0, got))
+		want := append([]byte(nil), initial...)
+		copy(want[:len(patch)], patch)
+		if !bytes.Equal(got, want) {
+			t.Fatal("cold mount did not observe admitted partial-page overwrite")
+		}
+	})
+}

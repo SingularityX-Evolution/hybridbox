@@ -24,17 +24,27 @@ func (l *Listener) URL() string           { return "nbd://" + l.ln.Addr().String
 func (l *Listener) Port() int             { return l.ln.Addr().(*net.TCPAddr).Port }
 func (l *Listener) Done() <-chan struct{} { return l.done }
 
-// Close stops admission, interrupts handshakes and joins every transmission.
-func (l *Listener) Close() {
+func (l *Listener) interrupt() {
 	l.cancel()
 	l.ln.Close()
+}
+
+// Close stops admission, interrupts handshakes and joins every transmission.
+func (l *Listener) Close() {
+	l.interrupt()
 	<-l.done
 }
 
 func (v *Volume) ListenNBD(parent context.Context) (*Listener, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.listener != nil || v.closing || v.owner == nil || parent.Err() != nil || v.opts.Fence == nil {
+	if v.closing || v.owner == nil || parent.Err() != nil || v.opts.Fence == nil {
+		return nil, ErrFenced
+	}
+	v.listenerMu.Lock()
+	busy := v.listener != nil || v.listenerRetired
+	v.listenerMu.Unlock()
+	if busy {
 		return nil, ErrFenced
 	}
 	lease, _, err := v.opts.Fence.binding(v.opts.WriterEpoch)
@@ -49,7 +59,15 @@ func (v *Volume) ListenNBD(parent context.Context) (*Listener, error) {
 	}
 	ctx, cancel := context.WithCancel(parent)
 	l := &Listener{ln: ln, token: hex.EncodeToString(token[:]), cancel: cancel, done: make(chan struct{})}
+	v.listenerMu.Lock()
+	if v.listener != nil || v.listenerRetired {
+		v.listenerMu.Unlock()
+		cancel()
+		ln.Close()
+		return nil, ErrFenced
+	}
 	v.listener = l
+	v.listenerMu.Unlock()
 	go l.serve(ctx, lease, v)
 	return l, nil
 }

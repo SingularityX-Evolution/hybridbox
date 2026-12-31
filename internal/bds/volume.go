@@ -41,7 +41,9 @@ type Options struct {
 // publication, dropping mu while the backend processes an immutable snapshot.
 type Volume struct {
 	opts            Options
+	listenerMu      sync.Mutex // leaf lock for listener registration and lock-free interruption
 	listener        *Listener
+	listenerRetired bool
 	owner           *os.File
 	admissionMu     sync.Mutex // auto-seal writers, flush barriers and final admission close
 	sealMu          sync.Mutex
@@ -157,15 +159,25 @@ func (v *Volume) mount(ctx context.Context) error {
 	return v.replay()
 }
 
+func (v *Volume) retireListener(interrupt bool) *Listener {
+	v.listenerMu.Lock()
+	v.listenerRetired = true
+	l := v.listener
+	v.listenerMu.Unlock()
+	if interrupt && l != nil {
+		l.interrupt()
+	}
+	return l
+}
+
 // Close releases local ownership without implicitly flushing or publishing.
 func (v *Volume) Close() error {
-	v.mu.Lock()
-	v.closing = true
-	l := v.listener
-	v.mu.Unlock()
-	if l != nil {
+	if l := v.retireListener(true); l != nil {
 		l.Close()
 	}
+	v.mu.Lock()
+	v.closing = true
+	v.mu.Unlock()
 	v.sealMu.Lock()
 	defer v.sealMu.Unlock()
 	v.mu.Lock()
@@ -573,7 +585,9 @@ func (v *Volume) publish(ctx context.Context, compact bool) (result Digest, err 
 // A concurrent write must either be included in this root or fail. The
 // caller may release the distributed lease only after a nil return error.
 func (v *Volume) SealAndClose(ctx context.Context) (root Digest, err error) {
+	stopCancel := context.AfterFunc(ctx, func() { v.retireListener(true) })
 	l, ok := v.stopAdmissions()
+	stopCancel()
 	if !ok {
 		return Digest{}, ErrFenced
 	}
@@ -582,6 +596,9 @@ func (v *Volume) SealAndClose(ctx context.Context) (root Digest, err error) {
 	}
 	defer func() { err = errors.Join(err, v.Close()) }()
 	if err = v.Flush(); err != nil {
+		return Digest{}, err
+	}
+	if err = ctx.Err(); err != nil {
 		return Digest{}, err
 	}
 	return v.Seal(ctx)
@@ -598,5 +615,5 @@ func (v *Volume) stopAdmissions() (*Listener, bool) {
 		return nil, false
 	}
 	v.closing = true
-	return v.listener, true
+	return v.retireListener(false), true
 }
