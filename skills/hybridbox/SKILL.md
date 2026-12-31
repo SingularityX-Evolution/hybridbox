@@ -17,7 +17,7 @@ Use this workflow from Claude Code, Codex, Cursor, Antigravity or OpenCode. Chec
 ## Work in a sandbox
 
 ```sh
-hbx create dev --egress offline --json
+hbx create dev --egress offline --bds --disk 8 --json
 hbx get dev --json
 hbx exec dev --cwd /workspace -- pwd
 hbx exec dev --env-file ./test.env -e MODE=test -- sh -c 'printf "%s\n" "$MODE"'
@@ -25,6 +25,8 @@ hbx port-forward dev 8080:3000
 ```
 
 With one eligible node and one compatible environment, `create` infers placement. Omit the name to generate one. If choices are ambiguous, use `hbx create dev --egress offline --node NODE_ID --env-id ENV_ID` and specify `--runtime` if necessary. Record the returned `sandbox_id` and use it in place of `dev`. Check observed state and readiness before executing.
+
+BDS is enabled by default in the control plane, Linux Firecracker node packages, and macOS 14+ Lima (`mac-vz` native VZ NBD), and requires a project-managed node (`owner_kind=project`) reporting BDS capability. Both platforms mount `/dev/vdb` (`ext4`) automatically at `/workspace` (formatting empty volumes once and never reformatting existing volumes). Pass `--bds` to auto-create a BDS volume sized to `--disk` GiB, or attach an existing volume you own with `--volume VOLUME_ID` (`--bds` is mutually exclusive with `--volume` and cannot be combined with `--idempotency-key`; for stable retries, run `hbx volume create` first and pass `--volume` with `--idempotency-key`). Manage volumes with `hbx volume ls|create|get|delete|recover-fence` or in the Web console at `?view=volumes`. Before running `hbx volume recover-fence`, confirm the prior writer has stopped completely — fence recovery discards unpublished data. If `hbx create --bds` creates a volume and sandbox creation fails, read `error.volume_id` from stderr JSON: on a definite 4xx rejection you may retry with `--volume` or delete it with approval; on a timeout, 5xx, or unconfirmed wait outcome, inspect `hbx operations OP_ID --wait` and `hbx volume get VOLUME_ID` first and never immediately reuse or delete the volume.
 
 Keep guest argv after `--`. Explicit environment entries override the file. Avoid secrets in arguments, output and logs. With `--json`, exec stdout and stderr bytes are Base64. Preserve the guest exit status. Never replay a command or terminal input after an unknown result.
 

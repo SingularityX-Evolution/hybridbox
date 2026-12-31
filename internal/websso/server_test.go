@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -786,5 +787,205 @@ func TestRejectInvalidAvatarOrigins(t *testing.T) {
 			s.Close()
 			t.Errorf("accepted avatar origin %q", raw)
 		}
+	}
+}
+
+func TestVolumesProxyRoutes(t *testing.T) {
+	f := setup(t)
+	cookie, csrf := f.login("alice")
+	var gotMethod, gotPath string
+	f.observeBridge = func(r *http.Request) {
+		gotMethod, gotPath = r.Method, r.URL.Path
+	}
+
+	for _, tc := range []struct {
+		method, path, body string
+	}{
+		{"GET", "/api/volumes", ""},
+		{"POST", "/api/volumes", `{"name":"work","size_gib":8}`},
+		{"DELETE", "/api/volumes/vol-abc123", ""},
+		{"POST", "/api/volumes/vol-abc123/recover-fence", `{"writer_epoch":2,"confirm":true}`},
+	} {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			gotMethod, gotPath = "", ""
+			r := httptest.NewRequest(tc.method, f.s.cfg.PublicOrigin+tc.path, strings.NewReader(tc.body))
+			r.AddCookie(cookie)
+			r.Header.Set("Origin", f.s.cfg.PublicOrigin)
+			r.Header.Set("Sec-Fetch-Site", "same-origin")
+			r.Header.Set("X-HBX-Project", "test-project")
+			if tc.method != "GET" {
+				r.Header.Set("X-CSRF-Token", csrf)
+			}
+			if tc.body != "" {
+				r.Header.Set("Content-Type", "application/json")
+			}
+			w := httptest.NewRecorder()
+			f.s.Handler().ServeHTTP(w, r)
+			if w.Code != 200 || gotMethod != tc.method || gotPath != tc.path {
+				t.Fatalf("unexpected proxy result: code=%d got=%s %s body=%s", w.Code, gotMethod, gotPath, w.Body.String())
+			}
+			if f.forwarded.Get("Origin") != f.s.cfg.PublicOrigin || f.forwarded.Get("X-HBX-Project") != "test-project" || f.forwarded.Get("X-CSRF-Token") != csrf || f.forwarded.Get("X-Sbx-CSRF") != csrf {
+				t.Fatalf("missing forwarded security headers: %+v", f.forwarded)
+			}
+		})
+	}
+
+	// Missing CSRF on mutation must be rejected before reaching upstream.
+	gotMethod, gotPath = "", ""
+	for _, tc := range []struct{ method, path string }{
+		{"POST", "/api/volumes"},
+		{"DELETE", "/api/volumes/vol-abc123"},
+		{"POST", "/api/volumes/vol-abc123/recover-fence"},
+	} {
+		r := httptest.NewRequest(tc.method, f.s.cfg.PublicOrigin+tc.path, strings.NewReader(`{}`))
+		r.AddCookie(cookie)
+		r.Header.Set("Origin", f.s.cfg.PublicOrigin)
+		w := httptest.NewRecorder()
+		f.s.Handler().ServeHTTP(w, r)
+		if w.Code != 403 || gotMethod != "" {
+			t.Fatalf("%s %s without CSRF: code=%d reached=%s", tc.method, tc.path, w.Code, gotMethod)
+		}
+	}
+
+	// Mismatched project header must return 409 before reaching upstream.
+	r := httptest.NewRequest("GET", f.s.cfg.PublicOrigin+"/api/volumes", nil)
+	r.AddCookie(cookie)
+	r.Header.Set("X-HBX-Project", "other-project")
+	w := httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	if w.Code != 409 || gotMethod != "" {
+		t.Fatalf("project mismatch: code=%d reached=%s", w.Code, gotMethod)
+	}
+
+	// Request body exceeding 64 KiB (known length) must be rejected with 413 before reaching upstream.
+	oversized := `{"name":"` + strings.Repeat("a", 65<<10) + `"}`
+	r = httptest.NewRequest("POST", f.s.cfg.PublicOrigin+"/api/volumes", strings.NewReader(oversized))
+	r.AddCookie(cookie)
+	r.Header.Set("Origin", f.s.cfg.PublicOrigin)
+	r.Header.Set("X-CSRF-Token", csrf)
+	r.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	if w.Code != 413 || gotMethod != "" {
+		t.Fatalf("oversized body: code=%d reached=%s", w.Code, gotMethod)
+	}
+
+	// Unknown-length (chunked) body > 64 KiB must also return 413 before reaching upstream.
+	gotMethod, gotPath = "", ""
+	chunkedOver := `{"name":"` + strings.Repeat("b", (64<<10)-10) + `"}`
+	if len(chunkedOver) <= 64<<10 {
+		t.Fatalf("expected payload > 64 KiB, got %d", len(chunkedOver))
+	}
+	r = httptest.NewRequest("POST", f.s.cfg.PublicOrigin+"/api/volumes", io.NopCloser(strings.NewReader(chunkedOver)))
+	r.ContentLength = -1
+	r.AddCookie(cookie)
+	r.Header.Set("Origin", f.s.cfg.PublicOrigin)
+	r.Header.Set("X-CSRF-Token", csrf)
+	r.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	if w.Code != 413 || gotMethod != "" {
+		t.Fatalf("unknown-length oversized body: code=%d reached=%s", w.Code, gotMethod)
+	}
+
+	// Unknown-length body of exactly 64 KiB must succeed and reach upstream with exact ContentLength.
+	gotMethod, gotPath = "", ""
+	var gotUpstreamLen int64
+	f.observeBridge = func(req *http.Request) {
+		gotMethod, gotPath = req.Method, req.URL.Path
+		b, _ := io.ReadAll(req.Body)
+		gotUpstreamLen = int64(len(b))
+	}
+	exactPrefix := `{"name":"`
+	exactSuffix := `"}`
+	exact64K := exactPrefix + strings.Repeat("c", (64<<10)-len(exactPrefix)-len(exactSuffix)) + exactSuffix
+	if len(exact64K) != 64<<10 {
+		t.Fatalf("expected exact 64 KiB payload, got %d", len(exact64K))
+	}
+	r = httptest.NewRequest("POST", f.s.cfg.PublicOrigin+"/api/volumes", io.NopCloser(strings.NewReader(exact64K)))
+	r.ContentLength = -1
+	r.AddCookie(cookie)
+	r.Header.Set("Origin", f.s.cfg.PublicOrigin)
+	r.Header.Set("X-CSRF-Token", csrf)
+	r.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	if w.Code != 200 || gotMethod != "POST" || gotPath != "/api/volumes" || gotUpstreamLen != 64<<10 {
+		t.Fatalf("exact 64 KiB unknown-length body: code=%d got=%s %s len=%d body=%s", w.Code, gotMethod, gotPath, gotUpstreamLen, w.Body.String())
+	}
+
+	// GET /api/volumes with > 64 KiB body (known or unknown length) must return 413 before reaching upstream.
+	gotMethod, gotPath = "", ""
+	r = httptest.NewRequest("GET", f.s.cfg.PublicOrigin+"/api/volumes", strings.NewReader(oversized))
+	r.AddCookie(cookie)
+	w = httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	if w.Code != 413 || gotMethod != "" {
+		t.Fatalf("GET oversized known-length body: code=%d reached=%s", w.Code, gotMethod)
+	}
+	r = httptest.NewRequest("GET", f.s.cfg.PublicOrigin+"/api/volumes", io.NopCloser(strings.NewReader(chunkedOver)))
+	r.ContentLength = -1
+	r.AddCookie(cookie)
+	w = httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	if w.Code != 413 || gotMethod != "" {
+		t.Fatalf("GET oversized unknown-length body: code=%d reached=%s", w.Code, gotMethod)
+	}
+
+	// GET /api/volumes with non-empty small body must be rejected with 400 before reaching upstream.
+	r = httptest.NewRequest("GET", f.s.cfg.PublicOrigin+"/api/volumes", strings.NewReader(`{}`))
+	r.AddCookie(cookie)
+	w = httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	if w.Code != 400 || gotMethod != "" {
+		t.Fatalf("GET non-empty body: code=%d reached=%s", w.Code, gotMethod)
+	}
+
+	// Normal bodyless GET /api/volumes still succeeds.
+	r = httptest.NewRequest("GET", f.s.cfg.PublicOrigin+"/api/volumes", nil)
+	r.AddCookie(cookie)
+	w = httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	if w.Code != 200 || gotMethod != "GET" || gotPath != "/api/volumes" {
+		t.Fatalf("bodyless GET /api/volumes: code=%d got=%s %s", w.Code, gotMethod, gotPath)
+	}
+
+	// POST /api/operations/reconcile enforces the same 64 KiB cap (known and unknown length) and forwards valid bodies.
+	gotMethod, gotPath, gotUpstreamLen = "", "", 0
+	r = httptest.NewRequest("POST", f.s.cfg.PublicOrigin+"/api/operations/reconcile", strings.NewReader(`{"request_id":"req-reconcile1"}`))
+	r.Header.Set("Origin", f.s.cfg.PublicOrigin)
+	r.Header.Set("X-CSRF-Token", csrf)
+	r.AddCookie(cookie)
+	w = httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	if w.Code != 200 || gotMethod != "POST" || gotPath != "/api/operations/reconcile" {
+		t.Fatalf("POST /api/operations/reconcile: code=%d got=%s %s body=%s", w.Code, gotMethod, gotPath, w.Body.String())
+	}
+	gotMethod, gotPath = "", ""
+	r = httptest.NewRequest("POST", f.s.cfg.PublicOrigin+"/api/operations/reconcile", strings.NewReader(oversized))
+	r.Header.Set("Origin", f.s.cfg.PublicOrigin)
+	r.Header.Set("X-CSRF-Token", csrf)
+	r.AddCookie(cookie)
+	w = httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	if w.Code != 413 || gotMethod != "" {
+		t.Fatalf("POST /api/operations/reconcile oversized known-length: code=%d reached=%s", w.Code, gotMethod)
+	}
+	r = httptest.NewRequest("POST", f.s.cfg.PublicOrigin+"/api/operations/reconcile", io.NopCloser(strings.NewReader(chunkedOver)))
+	r.ContentLength = -1
+	r.Header.Set("Origin", f.s.cfg.PublicOrigin)
+	r.Header.Set("X-CSRF-Token", csrf)
+	r.AddCookie(cookie)
+	w = httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	if w.Code != 413 || gotMethod != "" {
+		t.Fatalf("POST /api/operations/reconcile oversized unknown-length: code=%d reached=%s", w.Code, gotMethod)
+	}
+	r = httptest.NewRequest("GET", f.s.cfg.PublicOrigin+"/api/operations/reconcile", strings.NewReader(`{}`))
+	r.AddCookie(cookie)
+	w = httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	if w.Code != 400 || gotMethod != "" {
+		t.Fatalf("GET /api/operations/reconcile non-empty body: code=%d reached=%s", w.Code, gotMethod)
 	}
 }

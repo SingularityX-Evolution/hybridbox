@@ -3,9 +3,31 @@ title: 工作盘、快照与存储
 description: Hybridbox 的 /workspace 工作盘、Type A 加密跨架构快照、写时复制磁盘与可选外部存储配置，以及各自的边界。
 ---
 
-## 工作盘
+## 工作盘与 BDS 云盘
 
 每个沙箱都有一块 `/workspace` 工作盘，存放代码、环境文件与构建产物。正常停止与删除计算后都会保留。写在 `/workspace` 之外的文件位于可写层（Linux）或系统盘克隆（Mac），不属于快照。
+
+[块设备服务（BDS）](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/bds-architecture.md)已在控制面、Linux Firecracker 节点包以及 macOS 14+ Lima（`mac-vz` 原生 VZ NBD）中默认启用。挂载 BDS 云盘要求计算节点为**项目托管节点**（`owner_kind=project`）且上报支持 BDS；个人或旧版非项目托管节点不能挂载 BDS 云盘。双端均统一将 BDS 云盘呈现为 `/dev/vdb`（`ext4`）并自动挂载到 `/workspace`：仅对未初始化的空卷在首次启动时格式化，绝不重格式化已有卷；实例停止后云盘自动休眠，不占用计算节点本地磁盘。
+
+### 在 Web 控制台与 CLI 管理 BDS 云盘
+
+- 从左侧主导航打开 **云盘 (BDS)**（`?view=volumes`），或在 `⌘K` / `Ctrl+K` 命令面板中直达，可新建云盘（`4 / 8 / 16 / 32 GiB` 快捷规格或 `1–1024 GiB` 自定义）、复制 Volume ID、查看**可用**/**已休眠**/**挂载中**状态（含关联沙箱名）与 `Epoch` / `Seq`、删除无未删除沙箱引用的空闲云盘，或在节点异常且写入租约已过期导致云盘处于**未封存**状态时执行带二次确认的**栅栏恢复**（健康运行中的挂载卷租约仍在有效期内，不可执行栅栏恢复）。
+- 在**创建实例**弹窗中，当所选节点满足 BDS 项目托管资格时，默认选中 **BDS 云盘（推荐 · 休眠零占盘）**（支持自动新建云盘或挂载本人拥有的可挂载云盘）；当节点不支持 BDS 或非项目托管节点时，自动回退为**节点本地工作盘**并给出说明。
+- 在 CLI 中，传入 `--bds` 可自动新建与 `--disk` GiB 等大的 BDS 云盘并挂载至 `/workspace`，或使用 `--volume VOLUME_ID` 挂载已有卷（`--bds` 与 `--volume` 互斥，且不可与显式 `--idempotency-key` 同时使用；如需带稳定幂等键重试，请先用 `hbx volume create` 建卷，再配合 `--volume` 与 `--idempotency-key` 重试）：
+
+```sh
+hbx create dev-box --egress offline --bds --disk 16 --wait
+hbx volume ls --json
+hbx volume create data-vol --size-bytes 8589934592
+hbx create dev-box-2 --egress offline --volume VOLUME_ID --wait
+hbx volume delete VOLUME_ID --yes
+# 执行前须先确认旧写入者已彻底停止；栅栏恢复会丢弃未发布数据。
+hbx volume recover-fence VOLUME_ID --writer-epoch EPOCH --yes
+```
+
+若自动建卷成功但后续沙箱创建失败，CLI 与控制台不会静默删除该卷，而是在错误中返回 `volume_id`：
+- 若为**确定拒绝**（如 `409` 容量不足或 `429` 限流），沙箱未被创建，可使用 `--volume VOLUME_ID`（或保留当前 Web 表单重试复用该卷）或显式删除。
+- 若为**结果未知或超时**（如 `5xx`、等待超时、`202` 异步待定或 `result_unknown`），**切勿**立即复用或删除该卷，请先通过 `hbx operations OP_ID --wait` 与 `hbx volume get VOLUME_ID`（或控制台操作记录与云盘页面）核对确认无活跃写者与沙箱引用后再处理。
 
 ## 写时复制磁盘
 

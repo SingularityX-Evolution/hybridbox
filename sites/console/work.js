@@ -274,6 +274,9 @@ const work = (() => {
         add('do', 'storage', press('storage-open'), {also: 'FUSE'});
         if (canManageStorage() && !market.saving) add('do', 'storageNew', newStorageInstance, {also: 'FUSE'});
       }
+      if (ready('volumes-open') && canWrite() && typeof openVolumeCreate === 'function') {
+        add('do', 'volumesNew', () => { changeView('volumes'); openVolumeCreate(); }, {also: 'BDS volume disk'});
+      }
       if (canManageLimits() && ready('limits-open')) add('do', 'quotas', press('limits-open'));
       if (isOwner() && supportsWorkspaces() && !invitesState.unsupported) add('do', 'invite', () => { changeView('members'); $('invite-role').focus(); });
       if (supportsWorkspaces() && app.canCreateTeam && !isProjectBlocked()) add('do', 'newTeam', openTeamDialog);
@@ -281,7 +284,7 @@ const work = (() => {
       if ((app.view === 'sandboxes' && $('detail-dialog').open || app.view === 'nodes' && $('computer-dialog').open) && typeof toggleListCollapsed === 'function') add('do', app.listCollapsed ? 'expandList' : 'collapseList', () => toggleListCollapsed());
       if (app.view === 'sandboxes' && $('detail-dialog').open && typeof toggleSidecarCollapsed === 'function') add('do', app.sidecarCollapsed ? 'expandSidecar' : 'collapseSidecar', () => toggleSidecarCollapsed());
       if (typeof terminalScreenReaderEnabled === 'function' && typeof setTerminalScreenReader === 'function') add('do', terminalScreenReaderEnabled() ? 'disableScreenReader' : 'enableScreenReader', () => setTerminalScreenReader(!terminalScreenReaderEnabled()));
-      for (const [view, hint] of [['sandboxes', 'g s'], ['nodes', 'g c'], ['operations', 'g a'], ['members', 'g t']]) if (view !== 'members' || supportsWorkspaces()) add('go', 'go.' + view, () => changeView(view), {hint});
+      for (const [view, hint] of [['sandboxes', 'g s'], ['nodes', 'g c'], ['volumes', 'g v'], ['operations', 'g a'], ['members', 'g t']]) if (view !== 'members' || supportsWorkspaces()) add('go', 'go.' + view, () => changeView(view), {hint, ...(view === 'volumes' ? {also: 'BDS volume disk'} : {})});
       for (const node of app.data?.nodes || []) {
         add('computers', 'computer', () => selectComputer(node.id), {id: 'node:' + node.id, label: t('palette.computer', {name: node.name}), also: node.id, detail: nodeDisplayState(node).label});
         if (isOwner() && app.connected && node.owner_kind === 'project' && nodeRuntimeReady(node) && !app.busy.has('probe:' + node.id)) add('computers', 'probe', () => checkNodeAccess(node.id), {id: 'probe:' + node.id, label: t('palette.probe', {name: node.name})});
@@ -370,7 +373,7 @@ const work = (() => {
   }
 
   /* ---------- keys ---------- */
-  const KEYS = [['move', ['j', 'k']], ['open', ['Enter']], ['back', ['Esc']], ['filter', ['/']], ['terminal', ['t']], ['leave', [mac ? '⌃ ⇧ Enter' : 'Ctrl Shift Enter']], ['create', ['n']], ['sandboxes', ['g s']], ['computers', ['g c']], ['activity', ['g a']], ['team', ['g t']], ['undo', ['z']], ['palette', [mac ? '⌘ K' : 'Ctrl K']], ['help', ['?']]];
+  const KEYS = [['move', ['j', 'k']], ['open', ['Enter']], ['back', ['Esc']], ['filter', ['/']], ['terminal', ['t']], ['leave', [mac ? '⌃ ⇧ Enter' : 'Ctrl Shift Enter']], ['create', ['n']], ['sandboxes', ['g s']], ['computers', ['g c']], ['volumes', ['g v']], ['activity', ['g a']], ['team', ['g t']], ['undo', ['z']], ['palette', [mac ? '⌘ K' : 'Ctrl K']], ['help', ['?']]];
   let single = null; // only used when the browser refuses to store the choice
   function keysOn() { if (single !== null) return single; try { return localStorage.getItem('hbx.keys') !== 'off'; } catch { return true; } }
   function setKeys(on) { try { localStorage.setItem('hbx.keys', on ? 'on' : 'off'); single = null; } catch { single = on; } document.documentElement?.setAttribute?.('data-keys', on ? 'on' : 'off'); }
@@ -418,7 +421,7 @@ const work = (() => {
     if (inField(event.target) || !keysOn() || !app.authorized) return;
     const go = Date.now() - chord.at < 1500; chord.at = 0;
     let done = true;
-    if (go && ['s', 'c', 'a', 't'].includes(name)) { const view = {s: 'sandboxes', c: 'nodes', a: 'operations', t: 'members'}[name]; if (view === 'members' && !supportsWorkspaces()) done = false; else { changeView(view); $('main-content').focus({preventScroll: true}); } }
+    if (go && ['s', 'c', 'v', 'a', 't'].includes(name)) { const view = {s: 'sandboxes', c: 'nodes', v: 'volumes', a: 'operations', t: 'members'}[name]; if (view === 'members' && !supportsWorkspaces()) done = false; else { changeView(view); $('main-content').focus({preventScroll: true}); } }
     else if (name === 'g') chord.at = Date.now();
     else if (name === 'j' || event.key === 'ArrowDown' && event.target?.closest?.('[data-open], [data-computer]')) done = move(1);
     else if (name === 'k' || event.key === 'ArrowUp' && event.target?.closest?.('[data-open], [data-computer]')) done = move(-1);

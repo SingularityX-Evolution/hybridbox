@@ -51,9 +51,10 @@ const composed = {
   'work.step.': ['submitted', 'taken', 'started', 'ready', 'stopped', 'resized'], 'work.stepNow.': ['taken', 'started', 'ready', 'stopped', 'resized'],
   'work.stepState.': ['done', 'now', 'failed', 'check'],
   'work.event.': ['create', 'start', 'stop', 'resize'].flatMap(action => outcomes.map(outcome => action + '.' + outcome)),
-  'palette.': ['terminal', 'start', 'stop', 'files', 'ports', 'resize', 'share', 'retry', 'open', 'openNamed', 'create', 'addComputer', 'storage', 'storageNew', 'quotas', 'invite', 'newTeam', 'refresh', 'collapseList', 'expandList', 'collapseSidecar', 'expandSidecar', 'enableScreenReader', 'disableScreenReader', 'logout', 'go.sandboxes', 'go.nodes', 'go.operations', 'go.members', 'keys', 'language', 'theme'],
+  'palette.': ['terminal', 'start', 'stop', 'files', 'ports', 'resize', 'share', 'retry', 'open', 'openNamed', 'create', 'addComputer', 'storage', 'storageNew', 'volumesNew', 'quotas', 'invite', 'newTeam', 'refresh', 'collapseList', 'expandList', 'collapseSidecar', 'expandSidecar', 'enableScreenReader', 'disableScreenReader', 'logout', 'go.sandboxes', 'go.nodes', 'go.volumes', 'go.operations', 'go.members', 'keys', 'language', 'theme'],
   'palette.group.': ['open', 'do', 'go', 'computers', 'workspaces'],
-  'keys.': ['move', 'open', 'back', 'filter', 'terminal', 'leave', 'create', 'sandboxes', 'computers', 'activity', 'team', 'undo', 'palette', 'help'],
+  'keys.': ['move', 'open', 'back', 'filter', 'terminal', 'leave', 'create', 'sandboxes', 'computers', 'volumes', 'activity', 'team', 'undo', 'palette', 'help'],
+  'volumes.state.': ['available', 'hibernated', 'attached'],
 };
 function usedKeys() {
   const used = new Set([...html.matchAll(/data-i18n(?:-label|-title|-placeholder)?="([^"]+)"/g)].map(match => match[1]));

@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
-from console import APIError, Console, sizing_cli_error
+from console import APIError, Console, parse_cli_error, sizing_cli_error
 from dev import Lab, ROOT, load, save
 
 PROJECT = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
@@ -42,10 +42,10 @@ class UserLab(Lab):
                                 capture_output=True, timeout=timeout)
         if result.returncode:
             # Do not echo stderr: external services may include token-bearing details.
-            if args[0] in ('create', 'resize', 'start', 'egress'):
-                rejection = sizing_cli_error(result.stderr)
-                if rejection:
-                    raise rejection
+            if args and args[0] in ('create', 'resize', 'start', 'egress', 'volume'):
+                parsed = parse_cli_error(result.stderr, volume_command=(args[0] == 'volume')) or sizing_cli_error(result.stderr)
+                if parsed:
+                    raise parsed
             if '(401 ' in result.stderr:
                 raise APIError(401, 'session_required', '企业登录已失效，请重新登录')
             if '(403 ' in result.stderr:
@@ -104,6 +104,22 @@ class UserConsole(Console):
     def egress_profile(self, body):
         self.require_write()
         return super().egress_profile(body)
+
+    def create_volume(self, body):
+        self.require_write()
+        return super().create_volume(body)
+
+    def delete_volume(self, volume_id):
+        self.require_write()
+        return super().delete_volume(volume_id)
+
+    def recover_volume_fence(self, volume_id, body):
+        self.require_write()
+        return super().recover_volume_fence(volume_id, body)
+
+    def reconcile_operation(self, body):
+        self.require_write()
+        return super().reconcile_operation(body)
 
     def create(self, body):
         self.require_write()
@@ -207,6 +223,7 @@ class SSOConsole:
                     directory.rmdir()
         self.sessions = {}
         self.closed_ids = {}
+        self.confirmed_rejected_intents = set()
         self.lock = threading.RLock()
         self.resource_lock = threading.RLock()
         self.stopping = threading.Event()
