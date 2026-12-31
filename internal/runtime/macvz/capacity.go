@@ -47,7 +47,7 @@ func (a *Adapter) capacity(ctx context.Context, tenant bool) (protocol.NodeCapac
 // Return disk commitments in workspaces so a retry uses the same inventory
 // as the admission check, even if Lima is still materializing the disk.
 func (a *Adapter) measureCapacity(ctx context.Context, exclude string, tenant bool, workspaces map[string]int64) (protocol.NodeCapacity, error) {
-	c, err := runtimeutil.HostCapacity(a.cfg.StateDir)
+	c, err := a.hostCapacity(a.cfg.StateDir)
 	if err != nil {
 		return c, err
 	}

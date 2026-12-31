@@ -132,10 +132,19 @@ type Sandbox struct {
 
 func VolumeRuntime(name string) bool { return name == "linux-firecracker" || name == "mac-vz" }
 
+// HasLocality also catches incomplete bindings before any warm or clone path.
+func (s Sandbox) HasLocality() bool {
+	return s.Capsule != nil || s.NetworkPolicy != nil && s.NetworkPolicy.Locality != nil
+}
+
 func (s Sandbox) Validate() error {
 	if n := s.NetworkPolicy; n != nil && n.Locality != nil {
-		if s.Runtime != "linux-firecracker" || s.TrustedLab || (s.Project != "" && s.Project != n.Locality.Project) {
-			return fmt.Errorf("locality requires isolated Firecracker in the bound project")
+		if !VolumeRuntime(s.Runtime) || s.TrustedLab || (s.Project != "" && s.Project != n.Locality.Project) {
+			return fmt.Errorf("locality requires isolated Firecracker or Mac VZ in the bound project")
+		}
+		// Create requests have no writer epoch until control binds the volume.
+		if s.VolumeID != "" && s.VolumeWriterEpoch != 0 && s.Capsule == nil {
+			return fmt.Errorf("locality writer requires a capsule binding")
 		}
 	}
 	if c := s.Capsule; c != nil && (c.Validate() != nil || c.VolumeID != s.VolumeID || c.Project != s.Project || s.NetworkPolicy == nil || s.NetworkPolicy.Locality == nil || *s.NetworkPolicy.Locality != c.Profile) {

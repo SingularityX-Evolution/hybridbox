@@ -64,7 +64,7 @@ func (a *Adapter) Close() error {
 	return err
 }
 func (a *Adapter) ClaimWarmVM(ctx context.Context, s protocol.Sandbox) (protocol.RuntimeState, bool, error) {
-	if s.VolumeID != "" {
+	if s.VolumeID != "" || s.HasLocality() {
 		return protocol.RuntimeState{}, false, nil
 	}
 	return a.pool.Claim(ctx, s)

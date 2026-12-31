@@ -26,6 +26,11 @@ func TestLocalityCanonicalZone(t *testing.T) {
 func TestLocalitySandboxIsolation(t *testing.T) {
 	p := validTestLocality()
 	b := Sandbox{ID: "box", Name: "box", NodeID: "compute", WorkDiskID: "work", Runtime: "linux-firecracker", Resources: Resources{VCPU: 1, MemoryMiB: 512, DiskGiB: 1}, NetworkPolicy: &NetworkPolicy{Locality: &p, EgressMode: EgressModeRelay, EgressProfileID: p.EgressProfileID, EgressNodeID: p.EgressNodeID, ProxyPublicWeb: true}}
+	b.Runtime = "mac-vz"
+	if err := b.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	b.Runtime = "linux-firecracker"
 	for _, project := range []string{"", p.Project} {
 		b.Project = project
 		if err := b.Validate(); err != nil {
@@ -35,7 +40,7 @@ func TestLocalitySandboxIsolation(t *testing.T) {
 	for _, test := range []struct {
 		runtime, project string
 		lab              bool
-	}{{"mac-vz", p.Project, false}, {"linux-gpu", p.Project, false}, {b.Runtime, "other", false}, {b.Runtime, p.Project, true}} {
+	}{{"mac-vz", p.Project, true}, {"mac-vz", "other", false}, {"linux-gpu", p.Project, false}, {b.Runtime, "other", false}, {b.Runtime, p.Project, true}} {
 		invalid := b
 		invalid.Runtime = test.runtime
 		invalid.Project = test.project

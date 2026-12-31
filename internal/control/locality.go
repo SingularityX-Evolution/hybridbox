@@ -66,7 +66,7 @@ func verifyLocality(q querier, b protocol.Sandbox) error {
 		return nil
 	}
 	p := *n.Locality
-	if b.TrustedLab || b.Project != p.Project || b.Runtime != "linux-firecracker" || p.Check(n) != nil {
+	if b.TrustedLab || b.Project != p.Project || !protocol.VolumeRuntime(b.Runtime) || p.Check(n) != nil {
 		return egressDenied()
 	}
 	stored, err := get[protocol.LocalityProfile](q, localityKind, localityKey(p))

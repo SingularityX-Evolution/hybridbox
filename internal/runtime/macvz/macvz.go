@@ -40,26 +40,28 @@ type Config struct {
 	Runner         runtimeutil.Runner
 }
 type Adapter struct {
-	drives   sync.Map // sandbox ID to *managedDrive
-	pool     warmpool.Manager
-	cow      atomic.Value
-	goldenMu sync.Mutex
-	cfg      Config
-	run      runtimeutil.Runner
+	drives       sync.Map // sandbox ID to *managedDrive
+	pool         warmpool.Manager
+	cow          atomic.Value
+	goldenMu     sync.Mutex
+	cfg          Config
+	run          runtimeutil.Runner
+	hostCapacity func(string) (protocol.NodeCapacity, error)
 }
 type record struct {
 	Blank, Builder      bool
 	Origin, SourceLabel string
 	// A reattached workspace can outlive the warm machine that named it.
-	DiskOrigin       string `json:",omitempty"`
-	ClonePending     bool
-	VolumePending    bool `json:",omitempty"`
-	Sandbox          protocol.Sandbox
-	Name, Disk, Dir  string
-	Port             int
-	Deleted, Unclean bool
-	HelperSHA256     string
-	HostMounts       []hoststorage.Mount `json:"host_mounts,omitempty"`
+	DiskOrigin          string `json:",omitempty"`
+	ClonePending        bool
+	VolumePending       bool `json:",omitempty"`
+	LocalityInitialized bool `json:",omitempty"`
+	Sandbox             protocol.Sandbox
+	Name, Disk, Dir     string
+	Port                int
+	Deleted, Unclean    bool
+	HelperSHA256        string
+	HostMounts          []hoststorage.Mount `json:"host_mounts,omitempty"`
 	// Allocation survives an interrupted create/start, including a transient
 	// Lima Stopped observation while its host agent is still starting.
 	Allocation *allocationReservation `json:",omitempty"`
@@ -77,7 +79,7 @@ func New(c Config) *Adapter {
 	if r == nil {
 		r = runtimeutil.ExecRunner{}
 	}
-	return &Adapter{cfg: c, run: r}
+	return &Adapter{cfg: c, run: r, hostCapacity: runtimeutil.HostCapacity}
 }
 func (a *Adapter) home() string { return filepath.Join(a.cfg.StateDir, "lima") }
 func (a *Adapter) env() []string {
@@ -167,6 +169,9 @@ func (a *Adapter) read(id string) (record, error) {
 }
 func (a *Adapter) write(r record) error { return runtimeutil.AtomicJSON(a.recPath(r.Sandbox.ID), r) }
 func (a *Adapter) validate(ctx context.Context, s protocol.Sandbox) error {
+	if err := (record{Sandbox: s}).checkLocality(); err != nil {
+		return err
+	}
 	if e := s.Validate(); e != nil {
 		return e
 	}
@@ -204,7 +209,7 @@ func (a *Adapter) validate(ctx context.Context, s protocol.Sandbox) error {
 	return nil
 }
 func (a *Adapter) Create(ctx context.Context, s protocol.Sandbox) (protocol.RuntimeState, error) {
-	if s.VolumeID != "" {
+	if s.VolumeID != "" || s.HasLocality() {
 		return a.create(ctx, s, false, false)
 	}
 	resume, err := a.pool.Yield(ctx, s)
@@ -329,7 +334,7 @@ func (a *Adapter) create(ctx context.Context, s protocol.Sandbox, blank, builder
 			return protocol.RuntimeState{}, err
 		}
 	} else if _, err := os.Lstat(filepath.Join(a.home(), "_disks", r.Disk)); errors.Is(err, os.ErrNotExist) {
-		if !builder && a.cow.Load() == protocol.CoWModeReflink && len(s.Mounts) == 0 && !s.TrustedLab {
+		if !builder && !s.HasLocality() && a.cow.Load() == protocol.CoWModeReflink && len(s.Mounts) == 0 && !s.TrustedLab {
 			g, err := a.golden(a.goldenKey(s, helper.SHA256))
 			if err != nil {
 				return protocol.RuntimeState{}, err
@@ -365,7 +370,7 @@ func (a *Adapter) verifyRetainedDisk(r record) error {
 }
 
 func (a *Adapter) Start(ctx context.Context, s protocol.Sandbox) (protocol.RuntimeState, error) {
-	if s.VolumeID == "" {
+	if s.VolumeID == "" && !s.HasLocality() {
 		resume, err := a.pool.Yield(ctx, s)
 		if err != nil {
 			return protocol.RuntimeState{}, err
@@ -414,11 +419,13 @@ func (a *Adapter) Start(ctx context.Context, s protocol.Sandbox) (protocol.Runti
 func (a *Adapter) ResizeStopped(ctx context.Context, original protocol.Sandbox, target protocol.VMSizing, recoveryOnly bool) (protocol.RuntimeState, error) {
 	request := original
 	request.Resources = target.Apply(request.Resources)
-	resume, err := a.pool.Yield(ctx, request)
-	if err != nil {
-		return protocol.RuntimeState{}, err
+	if !request.HasLocality() {
+		resume, err := a.pool.Yield(ctx, request)
+		if err != nil {
+			return protocol.RuntimeState{}, err
+		}
+		defer resume()
 	}
-	defer resume()
 	unlock, err := a.begin()
 	if err != nil {
 		return protocol.RuntimeState{}, err
@@ -498,7 +505,10 @@ func (a *Adapter) start(ctx context.Context, r record, helper runtimeutil.GuestH
 	if _, err := a.checkHostRecipe(r, r.Sandbox); err != nil {
 		return protocol.RuntimeState{}, err
 	}
-	if r.Sandbox.VolumeID != "" || len(r.HostMounts) > 0 || r.Blank || r.Origin != "" || r.SourceLabel != "" {
+	if err := r.checkLocality(); err != nil {
+		return protocol.RuntimeState{}, err
+	}
+	if r.Sandbox.HasLocality() || r.Sandbox.VolumeID != "" || len(r.HostMounts) > 0 || r.Blank || r.Origin != "" || r.SourceLabel != "" {
 		if err := a.rejectHostOverrides(); err != nil {
 			return protocol.RuntimeState{}, err
 		}
@@ -657,6 +667,12 @@ func (a *Adapter) start(ctx context.Context, r record, helper runtimeutil.GuestH
 	if e != nil {
 		return protocol.RuntimeState{ID: r.Sandbox.ID, State: "unknown", Reason: "start failed; reconcile before retry"}, e
 	}
+	if r.Sandbox.HasLocality() {
+		r.LocalityInitialized = true
+		if e = a.write(r); e != nil {
+			return state, e
+		}
+	}
 	if drive != nil {
 		if e = a.mountDrive(ctx, r, drive); e != nil {
 			return state, fmt.Errorf("mount managed workspace: %w", e)
@@ -727,6 +743,10 @@ func (a *Adapter) ensureKeys(ctx context.Context, r record) error {
 	return nil
 }
 func (a *Adapter) template(r record) ([]byte, error) {
+	locality, err := r.localityCommand(true)
+	if err != nil {
+		return nil, err
+	}
 	host, e := os.ReadFile(filepath.Join(r.Dir, "host_key"))
 	if e != nil && r.Origin == "" {
 		return nil, e
@@ -757,6 +777,7 @@ printf '%%s' '%s' | base64 -d >> /home/sbx/.ssh/authorized_keys
 chown -R sbx /home/sbx/.ssh
 chmod 600 /home/sbx/.ssh/authorized_keys
 mkdir -p /workspace /etc/hybridbox
+%s
 # Plain Lima skips its disk mount scripts. There is exactly one owned
 # additional device in this template; verify size and filesystem before use.
 test -b /dev/vdb
@@ -774,7 +795,7 @@ chown sbx /workspace
 printf '%%s\n' '%s' > /etc/hybridbox/sandbox-id
 printf '%%s\n' '%s' > /etc/hybridbox/environment-id
 systemctl reload ssh.service
-`, base64.StdEncoding.EncodeToString(host), base64.StdEncoding.EncodeToString(pub), int64(r.Sandbox.Resources.DiskGiB)<<30, r.Disk, r.Disk, r.Sandbox.ID, r.Sandbox.Environment.ID)
+`, base64.StdEncoding.EncodeToString(host), base64.StdEncoding.EncodeToString(pub), locality, int64(r.Sandbox.Resources.DiskGiB)<<30, r.Disk, r.Disk, r.Sandbox.ID, r.Sandbox.Environment.ID)
 	if r.Blank {
 		// Lima still needs its bootstrap key to establish ControlMaster.
 		// finishBlank removes it before publishing the one-shot marker.
@@ -838,6 +859,9 @@ func (a *Adapter) Endpoint(ctx context.Context, id string) (protocol.GuestEndpoi
 	}
 	if r.Deleted {
 		return protocol.GuestEndpoint{}, os.ErrNotExist
+	}
+	if err := r.checkLocality(); err != nil {
+		return protocol.GuestEndpoint{}, err
 	}
 	if !a.liveDrive(r) {
 		return protocol.GuestEndpoint{}, errors.New("managed writer unavailable")
@@ -939,6 +963,13 @@ func (a *Adapter) inspect(ctx context.Context, r record) (protocol.RuntimeState,
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	command := "set -e; cat /etc/hybridbox/sandbox-id /proc/sys/kernel/random/boot_id; mountpoint -q /workspace; test -x /usr/local/bin/sbx-guest-helper" + hostMountHealthCommand(r.HostMounts)
+	locality, err := r.localityCommand(false)
+	if err != nil {
+		return state, err
+	}
+	if locality != "" {
+		command += "; " + locality
+	}
 	if r.Sandbox.VolumeID != "" {
 		command += "; " + runtimeutil.WorkspaceMounted
 	}

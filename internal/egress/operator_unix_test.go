@@ -1,7 +1,10 @@
+//go:build linux || darwin
+
 package egress
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"golang.org/x/net/dns/dnsmessage"
@@ -28,11 +31,22 @@ func putOperator(t *testing.T, p string, v any) {
 		t.Fatal(err)
 	}
 }
+
+// Documentation prefixes are deliberately denied. Derive stable synthetic
+// answers for the in-memory transport without pinning real DNS services.
+func operatorTestAddr(name string) netip.Addr {
+	sum := sha256.Sum256([]byte(name + ".example"))
+	return netip.AddrFrom4([4]byte(sum[:4]))
+}
+
 func localFixture(t *testing.T) (*Daemon, observation, string) {
-	dir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	proof, anchor := filepath.Join(dir, "proof"), filepath.Join(dir, "anchor")
 	id := "loc-stage"
-	a := localAnchor{Endpoint: id, Exit: netip.AddrFrom4([4]byte{8, 8, 8, 8}).String(), DNS: netip.AddrFrom4([4]byte{1, 1, 1, 1}).String()}
+	a := localAnchor{Endpoint: id, Exit: operatorTestAddr("exit").String(), DNS: operatorTestAddr("resolver").String()}
 	putOperator(t, anchor, a)
 	d := &Daemon{Managed: true, NodeID: "relay"}
 	if err := d.ConfigureLocality(id+"="+net.JoinHostPort("127.0.0.1", "3128"), proof, anchor); err != nil {
@@ -122,7 +136,7 @@ func TestOperatorFence(t *testing.T) {
 			start := time.Now()
 			switch fault {
 			case "exit-change":
-				o.Exit = netip.AddrFrom4([4]byte{9, 9, 9, 9}).String()
+				o.Exit = operatorTestAddr("public").String()
 			case "wrong-country":
 				o.Country = "SG"
 			case "expired":
@@ -178,7 +192,7 @@ func TestOperatorSSRF(t *testing.T) {
 	rr := func(a [4]byte) dnsmessage.Resource {
 		return dnsmessage.Resource{Header: dnsmessage.ResourceHeader{Name: name, Class: dnsmessage.ClassINET}, Body: &dnsmessage.AResource{A: a}}
 	}
-	a := rr([4]byte{8, 8, 8, 8})
+	a := rr(operatorTestAddr("public").As4())
 	if _, e := checkedAnswers(name, []dnsmessage.Resource{a}); e != nil {
 		t.Fatal(e)
 	}

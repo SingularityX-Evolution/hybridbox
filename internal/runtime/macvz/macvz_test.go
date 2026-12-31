@@ -242,7 +242,12 @@ func fixture(t *testing.T) (*Adapter, *fakeRunner, protocol.Sandbox) {
 	})
 	root = filepath.Join(temp, "state")
 	f := &fakeRunner{}
-	a := New(Config{StateDir: root, Runner: f})
+	// The fake runner never launches Lima or allocates real guest disks.
+	// Keep admission and reservation accounting independent of the test host.
+	a := New(Config{StateDir: root, Runner: f, LimaBinary: "/usr/bin/true"})
+	a.hostCapacity = func(string) (protocol.NodeCapacity, error) {
+		return protocol.NodeCapacity{TotalVCPU: 16, TotalMemoryMiB: 32768, DiskFreeBytes: 128 * gib}, nil
+	}
 	helper := filepath.Join(filepath.Dir(root), "helper")
 	b := make([]byte, 64)
 	copy(b, []byte{0x7f, 'E', 'L', 'F', 2, 1, 1})
@@ -517,7 +522,7 @@ func TestHelperUpgradeRetainsMachineAndJournalsInterruptedIntent(t *testing.T) {
 			}
 			// A new adapter after process restart must see the pending helper,
 			// even though the old executable still exists and VM is running.
-			a = New(Config{StateDir: a.cfg.StateDir, Runner: f})
+			a = New(a.cfg)
 			if state, err := a.Inspect(ctx, s.ID); err != nil || state.Ready {
 				t.Fatalf("old helper incorrectly ready: %+v %v", state, err)
 			}

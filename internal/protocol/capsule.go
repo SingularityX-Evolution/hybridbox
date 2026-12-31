@@ -34,15 +34,22 @@ func (b CapsuleBinding) Files() (map[string]string, error) {
 	if err := b.Validate(); err != nil {
 		return nil, err
 	}
+	files := b.Profile.LocaleFiles()
+	files["/etc/machine-id"] = b.MachineID + "\n"
+	files["/etc/hostname"] = b.Hostname + "\n"
+	files["/etc/hosts"] = "127.0.0.1 localhost\n127.0.1.1 " + b.Hostname + "\n"
+	return files, nil
+}
+
+// LocaleFiles returns the guest configuration for a validated profile.
+func (p LocalityProfile) LocaleFiles() map[string]string {
 	// PAM reads /etc/default/locale separately from the mutable proxy environment.
 	return map[string]string{
-		"/etc/machine-id":     b.MachineID + "\n",
-		"/etc/hostname":       b.Hostname + "\n",
-		"/etc/hosts":          "127.0.0.1 localhost\n127.0.1.1 " + b.Hostname + "\n",
-		"/etc/timezone":       b.Profile.Timezone + "\n",
-		"/etc/default/locale": "TZ=" + b.Profile.Timezone + "\nLANG=" + b.Profile.Locale + "\nLC_ALL=" + b.Profile.Locale + "\n",
-	}, nil
+		"/etc/timezone":       p.Timezone + "\n",
+		"/etc/default/locale": "TZ=" + p.Timezone + "\nLANG=" + p.Locale + "\nLC_ALL=" + p.Locale + "\n",
+	}
 }
 
 // LocaltimeTarget is used only after binding validation.
-func (b CapsuleBinding) LocaltimeTarget() string { return "/usr/share/zoneinfo/" + b.Profile.Timezone }
+func (b CapsuleBinding) LocaltimeTarget() string  { return b.Profile.LocaltimeTarget() }
+func (p LocalityProfile) LocaltimeTarget() string { return "/usr/share/zoneinfo/" + p.Timezone }

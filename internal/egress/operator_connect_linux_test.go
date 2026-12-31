@@ -15,7 +15,6 @@ import (
 	"math/big"
 	"net"
 	"net/http"
-	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -66,7 +65,7 @@ func (p *operatorPipe) DialContext(_ context.Context, network, address string) (
 			return
 		}
 		m.Response = true
-		m.Answers = []dnsmessage.Resource{{Header: dnsmessage.ResourceHeader{Name: m.Questions[0].Name, Class: dnsmessage.ClassINET}, Body: &dnsmessage.AResource{A: [4]byte{9, 9, 9, 9}}}}
+		m.Answers = []dnsmessage.Resource{{Header: dnsmessage.ResourceHeader{Name: m.Questions[0].Name, Class: dnsmessage.ClassINET}, Body: &dnsmessage.AResource{A: operatorTestAddr("public").As4()}}}
 		raw, e = m.Pack()
 		if e != nil {
 			return
@@ -101,7 +100,7 @@ func TestOperatorCONNECT(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("SSL_CERT_FILE", ca)
-	pipe := &operatorPipe{listener: d.local.address, dns: net.JoinHostPort(d.local.anchor.DNS, "443"), target: net.JoinHostPort(netip.AddrFrom4([4]byte{9, 9, 9, 9}).String(), "443"), cert: tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}, observed: make(chan string, 3)}
+	pipe := &operatorPipe{listener: d.local.address, dns: net.JoinHostPort(d.local.anchor.DNS, "443"), target: net.JoinHostPort(operatorTestAddr("public").String(), "443"), cert: tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}, observed: make(chan string, 3)}
 	p := protocol.LocalityProfile{ID: "example", Project: "stage", Version: 1, Country: "MY", EgressProfileID: "egp-approved", EgressNodeID: "relay", Timezone: "Asia/Kuala_Lumpur", Locale: "ms_MY.UTF-8", IPv6Deny: true, DNSMode: "remote-doh"}
 	n := protocol.NetworkPolicy{Locality: &p, EgressMode: protocol.EgressModeRelay, ProxyPublicWeb: true, EgressNodeID: p.EgressNodeID, EgressProfileID: p.EgressProfileID}
 	s := Server{cfg: Config{localityVerified: true, Policy: &n, Upstream: d.local.upstream(), Dialer: pipe, ConnectTimeout: 4 * time.Second, Resolver: noLocalDNS{}}, localAddresses: interfaceAddresses, connections: map[*trackedConn]struct{}{}}

@@ -27,9 +27,10 @@ func TestCapsuleColdBinding(t *testing.T) {
 	if immutable(st.db, localityKind, localityKey(p), change) == nil {
 		t.Fatal("version overwritten")
 	}
+	runtimeName := "linux-firecracker"
 	bind := func(id string) *protocol.CapsuleBinding {
 		v := protocol.Volume{ID: id, Project: p.Project, State: protocol.VolumeAvailable}
-		b := protocol.Sandbox{Project: v.Project, VolumeID: id, Runtime: "linux-firecracker", NetworkPolicy: &protocol.NetworkPolicy{Locality: &p, EgressMode: protocol.EgressModeRelay, ProxyPublicWeb: true, EgressNodeID: p.EgressNodeID, EgressProfileID: p.EgressProfileID}}
+		b := protocol.Sandbox{Project: v.Project, VolumeID: id, Runtime: runtimeName, NetworkPolicy: &protocol.NetworkPolicy{Locality: &p, EgressMode: protocol.EgressModeRelay, ProxyPublicWeb: true, EgressNodeID: p.EgressNodeID, EgressProfileID: p.EgressProfileID}}
 		if err := bindCapsule(st.db, v, &b); err != nil {
 			t.Fatal(err)
 		}
@@ -54,6 +55,10 @@ func TestCapsuleColdBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.close()
+	if *bind(id) != *c {
+		t.Fatal("identity drift after reopening store")
+	}
+	runtimeName = "mac-vz"
 	if *bind(id) != *c {
 		t.Fatal("identity drift")
 	}

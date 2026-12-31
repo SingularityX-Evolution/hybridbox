@@ -56,7 +56,7 @@ hbx daemon --node laptop --name Laptop --derp-map "$DERP_MAP" \
 
 The private file holds one HTTPS subscription link. The fetch allows only port 443, up to three redirects and at most 2 MiB. Both attempts share a total budget of 30 seconds, with a 10-second TLS handshake timeout and a 15-second response header timeout. Placeholder and prohibited nodes are skipped. Only the first validated TCP node is selected (HTTP, SOCKS5, SS, Trojan, VMess or VLESS with basic settings). Providers, plugins, custom transports and rules are never imported. A new authenticated loopback mixed port and an explicit GLOBAL group restrict the generated configuration to the selected pinned IP. A graceful parent shutdown stops the daemon and its managed proxy cleanly. An unexpected `mihomo` exit fails closed. Verify the installed version honors the group and authentication before use.
 
-## Firecracker locality profiles
+## Firecracker and Mac VZ locality profiles
 
 Project owners can register an immutable `LocalityProfile` with
 `POST /v1/locality-profiles`. Supply `id`, `project`, a positive `version`,
@@ -77,6 +77,13 @@ On first use of a new BDS volume, control binds the profile, machine ID and
 hostname to the volume. Omit `capsule` from create requests. Reuse the same
 profile on subsequent starts. The guest checks its boot files before reporting
 ready. See [Ubuntu image preparation](../images/README.md#ubuntu-locale-files-for-firecracker).
+
+Mac VZ requires an Ubuntu guest with Python 3, the selected zoneinfo file
+and IPv6 sysctl support. The isolated Lima template provisions a fresh boot
+disk, disables IPv6 on existing and future interfaces, and keeps the managed
+workspace on the native VZ disk. Cold starts verify the pinned files and
+refuse modified identities. See [managed locality](managed-locality.md) for
+the dedicated relay on Linux or macOS.
 
 ## Dedicated managed relay
 

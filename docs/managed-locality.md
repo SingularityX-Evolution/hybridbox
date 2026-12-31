@@ -1,4 +1,4 @@
-# Managed locality relay for Linux
+# Managed locality relay for Linux and macOS
 
 Use a dedicated project egress-only node with compute quota zero. Enroll it
 over mTLS and add its ID to the control-plane managed relay allowlist. The
@@ -45,7 +45,11 @@ generation per relay process. The fields are
 Both files must be single-link regular files smaller than 4096 bytes, owned
 by root or the service identity, with at most group read permission. Use a
 protected parent directory and a read-only mount in the relay. The proof
-cannot be a symlink or FIFO. Linux openat2 support is required. A missing,
+cannot be a symlink or FIFO. Linux requires openat2. On macOS, use a
+canonical path without symlink components. The relay opens each directory
+without following links and checks the file identity before and after open.
+The parent must be owned by root or the service user and must disallow group
+and other writes. A missing,
 expired or mismatched proof prevents admission and cancels existing streams.
 A supervisor liveness policy is still needed for a frozen relay process.
 
