@@ -456,8 +456,8 @@ func prepareComponents(ctx context.Context, o Options, r Release, dir string, fi
 	slices.SortFunc(artifacts, func(a, b Artifact) int { return strings.Compare(a.Name, b.Name) })
 	var required int64
 	for _, item := range artifacts {
-		if r.OS == "linux" && (item.Name == "image" || item.Name == "kernel") {
-			// The privileged helper accepts only root-owned files under image_dir.
+		if r.OS == "linux" && (item.Name == "image" || item.Name == "kernel" || item.Name == "firecracker-helper") {
+			// The privileged runtime accepts only root-owned host components.
 			// Never write or elevate privileges to replace those files here.
 			if _, err := os.Lstat(linuxHostFile(item.Name)); errors.Is(err, os.ErrNotExist) {
 				if _, err := os.Lstat(linuxHelperPath); errors.Is(err, os.ErrNotExist) {
@@ -485,7 +485,7 @@ func prepareComponents(ctx context.Context, o Options, r Release, dir string, fi
 		return e
 	}
 	for _, item := range artifacts {
-		if r.OS == "linux" && (item.Name == "image" || item.Name == "kernel") {
+		if r.OS == "linux" && (item.Name == "image" || item.Name == "kernel" || item.Name == "firecracker-helper") {
 			continue
 		}
 		progress(o.Progress, "准备组件：%s", item.Name)

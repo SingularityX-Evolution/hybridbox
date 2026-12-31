@@ -136,6 +136,7 @@ class NodeReleaseTests(unittest.TestCase):
                                lima=source('lima', b'tar'), lima_checksums=source('sums', b'pins'))
         for arch in ('amd64', 'arm64'):
             for key, value in {'cli': source('cli-' + arch, elf(arch)), 'helper': source(arch, elf(arch)),
+                               'firecracker_helper': source('driver-' + arch, elf(arch)),
                                'kernel': source('kernel-' + arch, b'kernel'), 'juicefs': None,
                                'rootfs': source('root-' + arch, b'rootfs')}.items():
                 setattr(args, 'linux_' + arch + '_' + key, value)
@@ -159,7 +160,11 @@ class NodeReleaseTests(unittest.TestCase):
                 self.assertEqual(manifest['arch'], manifest['environment']['arch'])
                 runtime = 'kernel' if target.startswith('linux/') else 'lima'
                 self.assertEqual({item['name'] for item in manifest['artifacts']},
-                                 {'hbx', 'image', 'guest-helper', runtime})
+                                 {'hbx', 'image', 'guest-helper', runtime} |
+                                 ({'firecracker-helper'} if target.startswith('linux/') else set()))
+                if target.startswith('linux/'):
+                    driver = next(a for a in manifest['artifacts'] if a['name'] == 'firecracker-helper')
+                    self.assertIn('hbx_driver=' + driver['sha256'], (args.output / 'install.sh').read_text())
                 self.assertFalse(list(args.output.glob('juicefs*')))
                 for artifact in manifest['artifacts']:
                     name = artifact['url'].split('/')[-1]
@@ -217,6 +222,7 @@ class NodeReleaseTests(unittest.TestCase):
         tool('stat', 'echo 700\n')
         tool('df', "printf 'volume\\nfs 0 0 99999999\\n'\n")
         tool('sleep', 'exit 0')
+        tool('sudo', 'touch "$FIXTURES/sudo-called"\nexit 1')
         tool('curl', '''
 resume=no
 while [ "$1" != "-o" ]; do
@@ -226,6 +232,9 @@ while [ "$1" != "-o" ]; do
 done
 src="$FIXTURES/$(basename "$url")"
 case "$(basename "$src")" in
+    sbx-firecracker-helper-*)
+        basename "$src" > "$FIXTURES/driver-request"
+        exit 22 ;;
     hbx-*)
         [ "$resume" = yes ] || exit 1
         if [ -f "$FIXTURES/interrupt" ]; then
@@ -266,11 +275,11 @@ cp "$src" "$2"
                                                     None, None, origin, pins))
         called = self.root / 'called'
 
-        def run(os_name, machine, flag='--token', state=None):
+        def run(os_name, machine, flag='--token', state=None, installer=script):
             called.unlink(missing_ok=True)
             env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'], OS_NAME=os_name,
                        MACHINE=machine, HOME=str(self.root), FIXTURES=str(self.root))
-            args = ['/bin/sh', str(script), '--connect', '--server', origin, flag, 'pair-id']
+            args = ['/bin/sh', str(installer), '--connect', '--server', origin, flag, 'pair-id']
             if state is not None:
                 args.extend(['--state', str(state)])
             return subprocess.run(args, env=env, capture_output=True, text=True)
@@ -311,6 +320,28 @@ cp "$src" "$2"
             self.assertEqual((self.root / '.hbx-node/bin/hbx').stat().st_mode & 0o777, 0o700)
         self.assertNotEqual(run('Darwin', 'x86_64').returncode, 0)
         self.assertFalse(called.exists())
+        target = 'linux/arm64'
+        rendered = package.render_installer(
+            Path(__file__).with_name('install-node.sh'), 'test-v1', None, None, origin,
+            {target: (*pins[target][:2], '')}, drivers={target: 'd' * 64})
+        self.assertIn(b'hbx_driver=' + b'd' * 64, rendered)
+        # Keep both helper probes independent of the host running the test.
+        pinned = self.root / 'pinned.sh'
+        pinned.write_bytes(rendered.replace(b'/usr/local/libexec/', b'"$FIXTURES/tools"/'))
+        request = self.root / 'driver-request'
+        with self.subTest('transport-only node skips the pinned driver'):
+            result = run('Linux', 'arm64', installer=pinned)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(target + ' node connect', called.read_text())
+            self.assertNotIn('--release-sha256', called.read_text())
+            self.assertFalse(request.exists())
+            self.assertFalse((self.root / 'sudo-called').exists())
+        with self.subTest('provisioned node selects the driver without a manifest'):
+            tool('sbx-host-helper', 'exit 1')
+            result = run('Linux', 'arm64', installer=pinned)
+            self.assertEqual(result.returncode, 22, result.stderr)
+            self.assertEqual(request.read_text().strip(), 'sbx-firecracker-helper-linux-arm64')
+            self.assertFalse((self.root / 'sudo-called').exists())
         cli = self.root / 'hbx-linux-arm64'
         cli.write_bytes(b'x' * cli.stat().st_size)
         self.assertIn('CLI SHA256', run('Linux', 'arm64').stderr)

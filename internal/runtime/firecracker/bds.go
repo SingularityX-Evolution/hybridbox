@@ -352,8 +352,8 @@ func (c HostConfig) remoteEnabled() bool {
 	return c.AgentUID >= 100 && c.AgentUID != c.UID && runtimeutil.ValidSHA(c.BDSHelperSHA256) && (bds.KernelConfig{Slots: c.BDSSlots}).Validate() == nil
 }
 
-// Preserve the approved image and the workspace mount. The raw volume must
-// never be mounted as the workspace or passed to automatic filesystem repair.
+// Defer the workspace mount until the control-authorized bootstrap. Never
+// run automatic repair on an unrecognized or first-use remote disk.
 func workspaceFstab(raw []byte) ([]byte, error) {
 	lines := strings.Split(string(raw), "\n")
 	found := false
@@ -372,7 +372,7 @@ func workspaceFstab(raw []byte) ([]byte, error) {
 			return nil, errors.New("unexpected workspace layout")
 		}
 		found = true
-		lines[i] = strings.Replace(line, "/dev/vdb", "/dev/vdc", 1)
+		lines[i] = "/dev/vdb /workspace ext4 noauto,nodev,nosuid 0 0"
 	}
 	if !found {
 		return nil, errors.New("missing workspace mount")
@@ -494,4 +494,38 @@ func (h *Helper) driveReady(ctx context.Context, r fcRecord) error {
 		return err
 	}
 	return h.waitDrive(ctx, r, true)
+}
+
+// Consume the authenticated bridge's layout once. Retry only the pinned
+// identity probe, never a format or a failed mount.
+func (h *Helper) mountWorkspace(ctx context.Context, r fcRecord) error {
+	path := h.dataState(r) + ".layout"
+	var layout workspaceLayout
+	if err := runtimeutil.ReadJSON(path, &layout); err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil {
+		return err
+	}
+	if layout.Size == 0 || layout.Size > protocol.MaxVolumeBytes || layout.Size%bds.PageSize != 0 || layout.Initialize && r.Sandbox.VolumeWriterEpoch != 1 {
+		return bds.ErrRange
+	}
+	for {
+		if err := h.driveReady(ctx, r); err != nil {
+			return err
+		}
+		id, err := h.ssh(ctx, r, "cat /etc/hybridbox/sandbox-id")
+		if err == nil {
+			if strings.TrimSpace(string(id)) != r.Sandbox.ID {
+				return errors.New("guest identity mismatch")
+			}
+			_, err = h.ssh(ctx, r, runtimeutil.WorkspaceCommand(layout.Size, layout.Initialize))
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
 }

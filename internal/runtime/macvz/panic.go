@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/bds"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
 )
@@ -117,7 +118,28 @@ func (a *Adapter) PanicStopLocked(ctx context.Context, id string, destroy bool) 
 	if err := a.write(r); err != nil {
 		return "", err
 	}
+	if r.VolumePending {
+		if _, err := a.waitStopped(ctx, r); err != nil {
+			return "", err
+		}
+		// A separate panic-stop process can prove isolation without owning
+		// the writer. Preserve pending evidence until a clean handoff.
+		if a.liveDrive(r) {
+			if err := a.finishDrive(ctx, &r, false); err != nil && !errors.Is(err, bds.ErrFenced) {
+				return "", err
+			}
+		}
+		if r.VolumePending && !r.Unclean {
+			r.Unclean = true
+			if err := a.write(r); err != nil {
+				return "", err
+			}
+		}
+	}
 	if destroy {
+		if r.Sandbox.VolumeID != "" {
+			return "", errors.New("managed workspaces require volume deletion")
+		}
 		if err := a.destroyWorkspace(ctx, r); err != nil {
 			return "", err
 		}

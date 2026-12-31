@@ -64,8 +64,14 @@ esac
 
 func (f emergencyFixture) add(t *testing.T, id, status string) string {
 	t.Helper()
+	return f.addSandbox(t, protocol.Sandbox{ID: id, Runtime: "mac-vz", WorkDiskID: "disk-" + id}, status)
+}
+
+func (f emergencyFixture) addSandbox(t *testing.T, sandbox protocol.Sandbox, status string) string {
+	t.Helper()
+	id := sandbox.ID
 	name := runtimeutil.ShortID("s", id)
-	disk := runtimeutil.ShortID("w", "disk-"+id)
+	disk := runtimeutil.ShortID("w", sandbox.WorkDiskID)
 	dir := filepath.Join(f.root, "instances", id)
 	l, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -73,7 +79,7 @@ func (f emergencyFixture) add(t *testing.T, id, status string) string {
 	}
 	port := l.Addr().(*net.TCPAddr).Port
 	l.Close()
-	r := map[string]any{"Sandbox": protocol.Sandbox{ID: id, Runtime: "mac-vz", WorkDiskID: "disk-" + id}, "Name": name, "Disk": disk, "Dir": dir, "Port": port}
+	r := map[string]any{"Sandbox": sandbox, "Name": name, "Disk": disk, "Dir": dir, "Port": port, "VolumePending": sandbox.VolumeID != ""}
 	if err := runtimeutil.AtomicJSON(filepath.Join(dir, "record.json"), r); err != nil {
 		t.Fatal(err)
 	}
@@ -81,6 +87,9 @@ func (f emergencyFixture) add(t *testing.T, id, status string) string {
 		t.Fatal(err)
 	}
 	work := filepath.Join(f.home, "_disks", disk, "datadisk")
+	if sandbox.VolumeID != "" {
+		work = filepath.Join(f.state, "bds", sandbox.VolumeID, "1", "pending.wal")
+	}
 	if err := runtimeutil.AtomicWrite(work, []byte("work"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -130,6 +139,52 @@ func TestOfflinePanicStopOnePreservesWorkAndBlocksReissue(t *testing.T) {
 	}
 	if _, err := os.Stat(work); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("work still present")
+	}
+}
+
+func TestOfflinePanicStopManagedWorkspace(t *testing.T) {
+	for _, tc := range []struct {
+		name, status string
+		destroy      bool
+	}{
+		{"isolate", "Running", false},
+		{"already-stopped", "Stopped", false},
+		{"reject-destroy", "Running", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newEmergencyFixture(t)
+			s := protocol.Sandbox{ID: "one", Runtime: "mac-vz", WorkDiskID: "disk-one", VolumeID: "vol-one", VolumeWriterEpoch: 1}
+			wal := f.addSandbox(t, s, tc.status)
+			args := []string{"panic-stop", s.ID}
+			if tc.destroy {
+				args = append(args, "--destroy-workdisk")
+			}
+			got := f.invoke(t, tc.destroy, args...)
+			switch {
+			case tc.destroy:
+				if len(got.Failed) != 1 || got.Failed[0].Error != "managed workspaces require volume deletion" {
+					t.Fatal(got)
+				}
+			case tc.status == "Stopped":
+				if len(got.Skipped) != 1 || got.Skipped[0].State != "stopped" {
+					t.Fatal(got)
+				}
+			default:
+				if len(got.Success) != 1 || got.Success[0].State != "isolated" {
+					t.Fatal(got)
+				}
+			}
+			var record struct{ VolumePending, Unclean bool }
+			if err := runtimeutil.ReadJSON(filepath.Join(f.root, "instances", s.ID, "record.json"), &record); err != nil || !record.VolumePending || !record.Unclean {
+				t.Fatal("missing pending writer evidence", record, err)
+			}
+			if data, err := os.ReadFile(wal); err != nil || string(data) != "work" {
+				t.Fatal("panic-stop changed the WAL", err)
+			}
+			if data, err := os.ReadFile(filepath.Join(f.home, runtimeutil.ShortID("s", s.ID), "status")); err != nil || strings.TrimSpace(string(data)) != "Stopped" {
+				t.Fatal("managed VM not stopped", err)
+			}
+		})
 	}
 }
 

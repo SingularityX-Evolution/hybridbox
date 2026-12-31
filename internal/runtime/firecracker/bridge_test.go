@@ -20,7 +20,8 @@ type bridgeSession struct {
 	fail                       bool
 }
 
-func (*bridgeSession) Size() uint64 { return 4096 }
+func (*bridgeSession) CanInitialize() bool { return true }
+func (*bridgeSession) Size() uint64        { return 4096 }
 func (s *bridgeSession) ServeConn(ctx context.Context, c net.Conn) error {
 	defer c.Close()
 	stop := context.AfterFunc(ctx, func() { c.Close() })
@@ -124,8 +125,8 @@ func TestBDSBridgePairing(t *testing.T) {
 				closed(control)
 			} else {
 				data := dial(14)
-				var size uint64
-				if err := binary.Read(control, binary.BigEndian, &size); err != nil || size != session.Size() {
+				var size workspaceLayout
+				if err := binary.Read(control, binary.BigEndian, &size); err != nil || size.Size != session.Size() || !size.Initialize {
 					t.Fatal(size, err)
 				}
 				data.Close()
@@ -166,8 +167,8 @@ func TestBDSBridgeHandoff(t *testing.T) {
 			peer.SetDeadline(time.Now().Add(3 * time.Second))
 			done := make(chan error, 1)
 			go func() { done <- src.serve(ctrl, data) }()
-			var size uint64
-			if err := binary.Read(peer, binary.BigEndian, &size); err != nil || size != 4096 {
+			var size workspaceLayout
+			if err := binary.Read(peer, binary.BigEndian, &size); err != nil || size.Size != 4096 || !size.Initialize {
 				t.Fatal(size, err)
 			}
 			if mode == "lost" {
@@ -201,7 +202,7 @@ func TestBDSRemoteLaunch(t *testing.T) {
 		t.Fatal(policy, err)
 	}
 	calls := h.bootCalls(r)
-	if calls[2].path != "/drives/rootfs" || calls[3].path != "/drives/bds_data" || calls[3].body["cache_type"] != "Writeback" || calls[4].path != "/drives/workspace" {
+	if calls[2].path != "/drives/rootfs" || calls[3].path != "/drives/bds_data" || calls[3].body["cache_type"] != "Writeback" || len(calls) != 5 || calls[4].path != "/network-interfaces/eth0" {
 		t.Fatal("wrong remote drive order")
 	}
 	r.Blank = true
@@ -209,7 +210,7 @@ func TestBDSRemoteLaunch(t *testing.T) {
 		t.Fatal("accepted warm guest")
 	}
 	table, err := workspaceFstab([]byte("/dev/vda / ext4 defaults 0 1\n/dev/vdb /workspace ext4 defaults 0 2\n"))
-	if err != nil || string(table) != "/dev/vda / ext4 defaults 0 1\n/dev/vdc /workspace ext4 defaults 0 2\n" {
+	if err != nil || string(table) != "/dev/vda / ext4 defaults 0 1\n/dev/vdb /workspace ext4 noauto,nodev,nosuid 0 0\n" {
 		t.Fatal(string(table), err)
 	}
 	for _, invalid := range []string{"", "/dev/vdb /other ext4", "/dev/vdb /workspace ext4\n/dev/vdc /data ext4", "/dev/vdb /workspace ext4\n/dev/vdb /workspace ext4"} {

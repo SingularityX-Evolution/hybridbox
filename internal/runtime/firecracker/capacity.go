@@ -113,7 +113,9 @@ func (h *Helper) measureLocked(exclude string, tenant bool) (protocol.NodeCapaci
 			return c, err
 		}
 		if reserved {
-			pendingWork[r.Sandbox.WorkDiskID+".ext4"] = int64(r.Sandbox.Resources.DiskGiB) * runtimeutil.GiB
+			if r.Sandbox.VolumeID == "" {
+				pendingWork[r.Sandbox.WorkDiskID+".ext4"] = int64(r.Sandbox.Resources.DiskGiB) * runtimeutil.GiB
+			}
 			if missingDelta {
 				c.ReservedDiskBytes += runtimeutil.GiB
 			}
@@ -191,7 +193,9 @@ func (h *Helper) admit(rec fcRecord) error {
 	}
 	var additional int64
 	work := filepath.Join(h.Config.StateDir, "workdisks", r.WorkDiskID+".ext4")
-	if _, err = os.Stat(work); errors.Is(err, os.ErrNotExist) {
+	if r.VolumeID != "" {
+		additional = 320 << 20
+	} else if _, err = os.Stat(work); errors.Is(err, os.ErrNotExist) {
 		additional = int64(r.Resources.DiskGiB) * runtimeutil.GiB
 	} else if err != nil {
 		return err

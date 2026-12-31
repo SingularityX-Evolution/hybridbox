@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/bds"
+	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
 )
 
 // Create a temporary private node in the verified jail. Never change the
@@ -90,6 +91,10 @@ func (h *Helper) serveDrive(ctx context.Context, r fcRecord, in driveInput, proc
 	if r.Sandbox.VolumeID != "" {
 		remote, err := connectDrive(in, r.Sandbox)
 		if err != nil {
+			return err
+		}
+		if err = runtimeutil.AtomicJSON(h.dataState(r)+".layout", remote.layout); err != nil {
+			remote.Close()
 			return err
 		}
 		return runDrive(ctx, remote, policy,

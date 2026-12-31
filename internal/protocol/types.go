@@ -129,9 +129,11 @@ type Sandbox struct {
 	UpdatedAt         time.Time         `json:"updated_at"`
 }
 
+func VolumeRuntime(name string) bool { return name == "linux-firecracker" || name == "mac-vz" }
+
 func (s Sandbox) Validate() error {
-	if s.VolumeID != "" && (!ValidVolumeID(s.VolumeID) || s.Runtime != "linux-firecracker") {
-		return fmt.Errorf("a valid volume ID and linux-firecracker are required")
+	if s.VolumeID != "" && (!ValidVolumeID(s.VolumeID) || !VolumeRuntime(s.Runtime)) {
+		return fmt.Errorf("a valid volume ID and a BDS runtime are required")
 	}
 	if s.FromSnapshotID != "" && !ValidID(s.FromSnapshotID) {
 		return fmt.Errorf("invalid source snapshot ID")

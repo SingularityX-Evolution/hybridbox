@@ -148,11 +148,8 @@ func (a *app) create(ctx context.Context, args []string) error {
 		return e
 	}
 	defer c.Close()
-	if volumeID != "" {
-		if *runtime != "" && *runtime != "linux-firecracker" {
-			return usageError("--volume requires linux-firecracker")
-		}
-		*runtime = "linux-firecracker"
+	if volumeID != "" && *runtime != "" && !protocol.VolumeRuntime(*runtime) {
+		return usageError("--volume requires mac-vz or linux-firecracker")
 	}
 	n, e := placementNode(ctx, c, cfg.Project, *node, *runtime, env.Arch, *trusted, volumeID != "")
 	if e != nil {
@@ -165,7 +162,7 @@ func (a *app) create(ctx context.Context, args []string) error {
 		}
 	}
 	if *runtime == "" {
-		names := runtimes(n, env.Arch, *trusted)
+		names := eligibleRuntimes(n, env.Arch, *trusted, volumeID != "")
 		if len(names) != 1 {
 			return usageError("cannot infer a unique available runtime; check hbx catalog and pass --runtime")
 		}

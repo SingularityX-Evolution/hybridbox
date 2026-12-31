@@ -41,13 +41,12 @@ func (a *Adapter) capacity(ctx context.Context, tenant bool) (protocol.NodeCapac
 		return protocol.NodeCapacity{}, ErrCapacityBusy
 	}
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
-	return a.measureCapacity(ctx, "", tenant)
+	return a.measureCapacity(ctx, "", tenant, make(map[string]int64))
 }
 
-func (a *Adapter) capacityLocked(ctx context.Context, exclude string) (protocol.NodeCapacity, error) {
-	return a.measureCapacity(ctx, exclude, false)
-}
-func (a *Adapter) measureCapacity(ctx context.Context, exclude string, tenant bool) (protocol.NodeCapacity, error) {
+// Return disk commitments in workspaces so a retry uses the same inventory
+// as the admission check, even if Lima is still materializing the disk.
+func (a *Adapter) measureCapacity(ctx context.Context, exclude string, tenant bool, workspaces map[string]int64) (protocol.NodeCapacity, error) {
 	c, err := runtimeutil.HostCapacity(a.cfg.StateDir)
 	if err != nil {
 		return c, err
@@ -85,7 +84,6 @@ func (a *Adapter) measureCapacity(ctx context.Context, exclude string, tenant bo
 		return c, err
 	}
 	known := map[string]bool{}
-	workspaces := map[string]int64{}
 	cloned := map[string]bool{}
 	var shared, rawCommit int64
 	for _, entry := range entries {
@@ -99,7 +97,7 @@ func (a *Adapter) measureCapacity(ctx context.Context, exclude string, tenant bo
 		known[r.Name] = true
 		dir := filepath.Join(a.home(), "_disks", r.Disk)
 		path := filepath.Join(dir, "datadisk")
-		if _, ok := workspaces[path]; !ok {
+		if _, ok := workspaces[path]; !ok && r.Sandbox.VolumeID == "" {
 			if _, diskErr := os.Stat(dir); diskErr == nil {
 				workspaces[path] = int64(r.Sandbox.Resources.DiskGiB) * gib
 			} else if !errors.Is(diskErr, os.ErrNotExist) {
@@ -112,9 +110,20 @@ func (a *Adapter) measureCapacity(ctx context.Context, exclude string, tenant bo
 		if r.Deleted {
 			continue
 		}
+		system := filepath.Join(a.home(), r.Name, "disk")
+		if r.Sandbox.VolumeID != "" {
+			if _, err := os.Stat(system); err == nil {
+				workspaces[system] = 5 * gib
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return c, err
+			}
+			if r.VolumePending && (states[r.Name] == "Running" || r.Allocation == nil) {
+				shared += volumeBudget
+			}
+		}
 		if r.SourceLabel != "" && !r.ClonePending {
 			shared += 5 * gib
-			cloned[filepath.Join(a.home(), r.Name, "disk")] = true
+			cloned[system] = true
 		}
 		if r.Sandbox.ID == exclude || tenant && r.Blank {
 			continue
@@ -135,7 +144,7 @@ func (a *Adapter) measureCapacity(ctx context.Context, exclude string, tenant bo
 			if r.Allocation != nil {
 				reserve = r.Allocation.DiskBytes
 			}
-			c.ReservedDiskBytes += r.uncommittedBytes(reserve)
+			c.ReservedDiskBytes += r.uncommittedBytes(reserve, workspaces[system])
 		}
 	}
 	for name := range states {
@@ -197,7 +206,16 @@ func checkAdmission(limits protocol.NodeLimits, c protocol.NodeCapacity, s proto
 	return checkAdmissionBytes(limits, c, s, allocationDiskBytes(s, newCompute))
 }
 
+// Reserve the default 256 MiB WAL and a 64 MiB cache per live writer.
+const volumeBudget = 320 << 20
+
 func allocationDiskBytes(s protocol.Sandbox, newCompute bool) int64 {
+	if s.VolumeID != "" {
+		if newCompute {
+			return 5*gib + volumeBudget
+		}
+		return volumeBudget
+	}
 	if newCompute {
 		return (int64(s.Resources.DiskGiB) + 5) * gib
 	}
@@ -240,10 +258,19 @@ func (r record) allocationBytes(newCompute bool) int64 {
 	return allocationDiskBytes(r.Sandbox, newCompute)
 }
 
-// After the record is published, the ledger already includes the system
-// commitment for a reattached clone. Keep its durable create marker, but
-// do not reserve those five GiB again on a retry or a passive observation.
-func (r record) uncommittedBytes(reserve int64) int64 {
+// Keep the durable create marker, but reserve only bytes not already
+// committed by the same inventory on a retry or a passive observation.
+func (r record) uncommittedBytes(reserve, systemCommit int64) int64 {
+	if r.Sandbox.VolumeID != "" {
+		if reserve == allocationDiskBytes(r.Sandbox, true) {
+			reserve -= systemCommit
+		}
+		if r.VolumePending && r.Allocation == nil {
+			// A transitional VM without a marker already charges shared.
+			reserve -= volumeBudget
+		}
+		return reserve
+	}
 	if r.DiskOrigin != "" && r.SourceLabel != "" && !r.ClonePending && reserve == r.allocationBytes(true) {
 		return 0
 	}
@@ -251,7 +278,7 @@ func (r record) uncommittedBytes(reserve int64) int64 {
 }
 
 func (a *Adapter) admitLocked(ctx context.Context, s protocol.Sandbox, reserve int64) error {
-	c, err := a.capacityLocked(ctx, s.ID)
+	c, err := a.measureCapacity(ctx, s.ID, false, make(map[string]int64))
 	if err != nil {
 		return err
 	}
@@ -261,7 +288,8 @@ func (a *Adapter) admitLocked(ctx context.Context, s protocol.Sandbox, reserve i
 // Persist admission while holding the same lock as the runtime mutation. A
 // retry keeps its original bounded disk reservation instead of accumulating it.
 func (a *Adapter) reserveAllocationLocked(ctx context.Context, r *record, newCompute bool) error {
-	c, err := a.capacityLocked(ctx, r.Sandbox.ID)
+	workspaces := make(map[string]int64)
+	c, err := a.measureCapacity(ctx, r.Sandbox.ID, false, workspaces)
 	if err != nil {
 		return err
 	}
@@ -269,7 +297,8 @@ func (a *Adapter) reserveAllocationLocked(ctx context.Context, r *record, newCom
 	if r.Allocation != nil && r.Allocation.DiskBytes > reserve {
 		reserve = r.Allocation.DiskBytes
 	}
-	if err := checkAdmissionBytes(a.limits(), c, r.Sandbox, r.uncommittedBytes(reserve)); err != nil {
+	system := filepath.Join(a.home(), r.Name, "disk")
+	if err := checkAdmissionBytes(a.limits(), c, r.Sandbox, r.uncommittedBytes(reserve, workspaces[system])); err != nil {
 		return err
 	}
 	r.Allocation = &allocationReservation{DiskBytes: reserve}

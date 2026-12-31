@@ -40,6 +40,7 @@ type Config struct {
 	Runner         runtimeutil.Runner
 }
 type Adapter struct {
+	drives   sync.Map // sandbox ID to *managedDrive
 	pool     warmpool.Manager
 	cow      atomic.Value
 	goldenMu sync.Mutex
@@ -52,6 +53,7 @@ type record struct {
 	// A reattached workspace can outlive the warm machine that named it.
 	DiskOrigin       string `json:",omitempty"`
 	ClonePending     bool
+	VolumePending    bool `json:",omitempty"`
 	Sandbox          protocol.Sandbox
 	Name, Disk, Dir  string
 	Port             int
@@ -85,6 +87,9 @@ func (a *Adapter) lima(ctx context.Context, args ...string) ([]byte, error) {
 	return a.run.Run(ctx, a.env(), nil, a.cfg.LimaBinary, append([]string{"--tty=false"}, args...)...)
 }
 func (a *Adapter) Probe(ctx context.Context) protocol.Capability {
+	return a.probe(ctx, true)
+}
+func (a *Adapter) probe(ctx context.Context, checkBDS bool) protocol.Capability {
 	c := protocol.Capability{Runtime: "mac-vz", Arch: runtime.GOARCH}
 	if runtime.GOOS != "darwin" {
 		c.Reason = "Apple Virtualization requires macOS"
@@ -102,6 +107,7 @@ func (a *Adapter) Probe(ctx context.Context) protocol.Capability {
 	c.Available = true
 	_, e = a.run.Run(ctx, nil, nil, "/usr/bin/sandbox-exec", "-p", SeatbeltPolicy(60022), "/usr/bin/true")
 	c.NetworkIsolation = e == nil
+	c.BDS = checkBDS && c.NetworkIsolation && a.supportsBDS(ctx)
 	if e != nil {
 		c.Reason = "strict Seatbelt policy unavailable: " + e.Error()
 	} else {
@@ -154,7 +160,7 @@ func (a *Adapter) read(id string) (record, error) {
 	if r.DiskOrigin != "" && (r.Origin != "" || r.Blank || !protocol.ValidID(r.DiskOrigin) || r.Disk != runtimeutil.ShortID("w", r.DiskOrigin)) {
 		return r, errors.New("retained disk ownership mismatch")
 	}
-	if r.Allocation != nil && (r.Allocation.DiskBytes < gib || r.Allocation.DiskBytes > allocationDiskBytes(r.Sandbox, true)) {
+	if r.Allocation != nil && (r.Allocation.DiskBytes < allocationDiskBytes(r.Sandbox, false) || r.Allocation.DiskBytes > allocationDiskBytes(r.Sandbox, true)) {
 		return r, errors.New("invalid persisted allocation reservation")
 	}
 	return r, nil
@@ -185,9 +191,12 @@ func (a *Adapter) validate(ctx context.Context, s protocol.Sandbox) error {
 			return errors.New("image must be a local absolute path or HTTPS URL")
 		}
 	}
-	c := a.Probe(ctx)
+	c := a.probe(ctx, s.VolumeID != "")
 	if !c.Available {
 		return errors.New(c.Reason)
+	}
+	if s.VolumeID != "" && (!c.BDS || s.VolumeWriterEpoch == 0) {
+		return errors.New("managed workspace unavailable")
 	}
 	if !s.TrustedLab && !c.NetworkIsolation {
 		return errors.New(c.Reason)
@@ -195,6 +204,9 @@ func (a *Adapter) validate(ctx context.Context, s protocol.Sandbox) error {
 	return nil
 }
 func (a *Adapter) Create(ctx context.Context, s protocol.Sandbox) (protocol.RuntimeState, error) {
+	if s.VolumeID != "" {
+		return a.create(ctx, s, false, false)
+	}
 	resume, err := a.pool.Yield(ctx, s)
 	if err != nil {
 		return protocol.RuntimeState{}, err
@@ -234,6 +246,10 @@ func (a *Adapter) create(ctx context.Context, s protocol.Sandbox, blank, builder
 		if _, e = a.checkHostRecipe(old, s); e != nil {
 			return protocol.RuntimeState{}, e
 		}
+		if old.VolumePending && old.Sandbox.VolumeWriterEpoch != s.VolumeWriterEpoch {
+			return protocol.RuntimeState{}, errors.New("writer not retired")
+		}
+		old.Sandbox.VolumeWriterEpoch = s.VolumeWriterEpoch
 		old.Sandbox.Environment.HelperPath = s.Environment.HelperPath
 		old.HelperSHA256 = helper.SHA256
 		if e = a.write(old); e != nil {
@@ -267,10 +283,13 @@ func (a *Adapter) create(ctx context.Context, s protocol.Sandbox, blank, builder
 		if old.Disk == runtimeutil.ShortID("w", s.WorkDiskID) && old.Sandbox.WorkDiskID != s.WorkDiskID {
 			return protocol.RuntimeState{}, errors.New("workspace name collision")
 		}
+		if s.VolumeID != "" && old.Sandbox.VolumeID == s.VolumeID && !old.Deleted && old.VolumePending {
+			return protocol.RuntimeState{}, errors.New("writer already active")
+		}
 		if old.Sandbox.WorkDiskID != s.WorkDiskID {
 			continue
 		}
-		if blank || !old.Deleted || old.Sandbox.Owner != s.Owner || old.Sandbox.Project != s.Project {
+		if s.VolumeID != "" || old.Sandbox.VolumeID != "" || blank || !old.Deleted || old.Sandbox.Owner != s.Owner || old.Sandbox.Project != s.Project {
 			return protocol.RuntimeState{}, errors.New("workspace disk already assigned")
 		}
 		if old.Disk != runtimeutil.ShortID("w", old.diskID()) || old.Sandbox.Resources.DiskGiB != s.Resources.DiskGiB ||
@@ -301,7 +320,11 @@ func (a *Adapter) create(ctx context.Context, s protocol.Sandbox, blank, builder
 	if blank && len(hostMounts) > 0 {
 		return protocol.RuntimeState{}, errors.New("blank may not use host storage")
 	}
-	if r.DiskOrigin != "" {
+	if s.VolumeID != "" {
+		if blank || builder {
+			return protocol.RuntimeState{}, errors.New("managed workspaces require cold launch")
+		}
+	} else if r.DiskOrigin != "" {
 		if err := a.verifyRetainedDisk(r); err != nil {
 			return protocol.RuntimeState{}, err
 		}
@@ -342,11 +365,13 @@ func (a *Adapter) verifyRetainedDisk(r record) error {
 }
 
 func (a *Adapter) Start(ctx context.Context, s protocol.Sandbox) (protocol.RuntimeState, error) {
-	resume, err := a.pool.Yield(ctx, s)
-	if err != nil {
-		return protocol.RuntimeState{}, err
+	if s.VolumeID == "" {
+		resume, err := a.pool.Yield(ctx, s)
+		if err != nil {
+			return protocol.RuntimeState{}, err
+		}
+		defer resume()
 	}
-	defer resume()
 	if err := a.checkLocalStop(s.ID, true); err != nil {
 		return protocol.RuntimeState{}, err
 	}
@@ -372,6 +397,10 @@ func (a *Adapter) Start(ctx context.Context, s protocol.Sandbox) (protocol.Runti
 	if e != nil {
 		return protocol.RuntimeState{}, e
 	}
+	if r.VolumePending && r.Sandbox.VolumeWriterEpoch != s.VolumeWriterEpoch {
+		return protocol.RuntimeState{}, errors.New("writer not retired")
+	}
+	r.Sandbox.VolumeWriterEpoch = s.VolumeWriterEpoch
 	r.Sandbox.Environment.HelperPath = s.Environment.HelperPath
 	r.HelperSHA256 = helper.SHA256
 	if e = a.write(r); e != nil {
@@ -433,7 +462,7 @@ func (a *Adapter) ResizeStopped(ctx context.Context, original protocol.Sandbox, 
 		return state, fmt.Errorf("%w: existing system disk is unavailable", protocol.ErrResizeRejected)
 	}
 	work, err := os.Stat(filepath.Join(a.home(), "_disks", r.Disk, "datadisk"))
-	if r.Disk != runtimeutil.ShortID("w", r.diskID()) || err != nil || !work.Mode().IsRegular() {
+	if r.Sandbox.VolumeID == "" && (r.Disk != runtimeutil.ShortID("w", r.diskID()) || err != nil || !work.Mode().IsRegular()) {
 		return state, fmt.Errorf("%w: existing work disk is unavailable", protocol.ErrResizeRejected)
 	}
 	if err = target.Validate(sized.Runtime); err == nil {
@@ -469,13 +498,16 @@ func (a *Adapter) start(ctx context.Context, r record, helper runtimeutil.GuestH
 	if _, err := a.checkHostRecipe(r, r.Sandbox); err != nil {
 		return protocol.RuntimeState{}, err
 	}
-	if len(r.HostMounts) > 0 || r.Blank || r.Origin != "" || r.SourceLabel != "" {
+	if r.Sandbox.VolumeID != "" || len(r.HostMounts) > 0 || r.Blank || r.Origin != "" || r.SourceLabel != "" {
 		if err := a.rejectHostOverrides(); err != nil {
 			return protocol.RuntimeState{}, err
 		}
 	}
 	state, e := a.inspect(ctx, r)
 	if e == nil && state.State == "running" {
+		if !a.liveDrive(r) {
+			return state, errors.New("managed writer unavailable")
+		}
 		if e = a.clearAllocation(&r); e != nil {
 			return state, e
 		}
@@ -501,7 +533,11 @@ func (a *Adapter) start(ctx context.Context, r record, helper runtimeutil.GuestH
 		return protocol.RuntimeState{}, e
 	}
 	diskPath := filepath.Join(a.home(), "_disks", r.Disk)
-	if r.DiskOrigin != "" {
+	if r.Sandbox.VolumeID != "" {
+		if r.VolumePending || r.DiskOrigin != "" || r.SourceLabel != "" || r.ClonePending {
+			return state, errors.New("managed workspace not retired or invalid disk layout")
+		}
+	} else if r.DiskOrigin != "" {
 		if err := a.verifyRetainedDisk(r); err != nil {
 			return protocol.RuntimeState{}, err
 		}
@@ -580,21 +616,51 @@ func (a *Adapter) start(ctx context.Context, r record, helper runtimeutil.GuestH
 	if err := a.checkLocalStop(r.Sandbox.ID, true); err != nil {
 		return protocol.RuntimeState{}, err
 	}
-	if r.Sandbox.TrustedLab {
+	var drive *managedDrive
+	launched := false
+	defer func() {
+		if drive != nil && !launched {
+			// An interrupted start may already own a VMM. Fence and keep
+			// the WAL if containment or publication cannot be proved.
+			cleanup, cancel := context.WithTimeout(context.Background(), 70*time.Second)
+			defer cancel()
+			if _, err := a.stopManaged(cleanup, r, true); err != nil {
+				if a.drives.CompareAndDelete(r.Sandbox.ID, drive) {
+					drive.listener.Close()
+					_ = drive.session.Close()
+				}
+			}
+		}
+	}()
+	if r.Sandbox.TrustedLab && r.Sandbox.VolumeID == "" {
 		_, e = a.lima(ctx, "start", "--timeout=8m", r.Name)
 	} else {
 		policyPath := filepath.Join(r.Dir, "network.sb")
-		if e = runtimeutil.AtomicWrite(policyPath, []byte(SeatbeltPolicy(r.Port)), 0600); e != nil {
+		policy, env := SeatbeltPolicy(r.Port), a.env()
+		if r.Sandbox.VolumeID != "" {
+			drive, e = a.attach(ctx, &r)
+			if e != nil {
+				return state, e
+			}
+			policy = drivePolicy(r.Port, drive.listener.Port())
+			env = append(env, "HBX_VZ_NBD="+drive.listener.URL())
+		}
+		if e = runtimeutil.AtomicWrite(policyPath, []byte(policy), 0600); e != nil {
 			return protocol.RuntimeState{}, e
 		}
 		binary, e2 := exec.LookPath(a.cfg.LimaBinary)
 		if e2 != nil {
 			return protocol.RuntimeState{}, e2
 		}
-		_, e = a.run.Run(ctx, a.env(), nil, "/usr/bin/sandbox-exec", "-f", policyPath, binary, "--tty=false", "start", "--timeout=8m", r.Name)
+		_, e = a.run.Run(ctx, env, nil, "/usr/bin/sandbox-exec", "-f", policyPath, binary, "--tty=false", "start", "--timeout=8m", r.Name)
 	}
 	if e != nil {
 		return protocol.RuntimeState{ID: r.Sandbox.ID, State: "unknown", Reason: "start failed; reconcile before retry"}, e
+	}
+	if drive != nil {
+		if e = a.mountDrive(ctx, r, drive); e != nil {
+			return state, fmt.Errorf("mount managed workspace: %w", e)
+		}
 	}
 	if r.SourceLabel != "" {
 		out, err := a.ssh(ctx, r, nil, runtimeutil.HelperDigestCommand)
@@ -618,6 +684,10 @@ func (a *Adapter) start(ctx context.Context, r record, helper runtimeutil.GuestH
 	state, e = a.inspect(ctx, r)
 	if e == nil && state.State == "running" {
 		e = a.clearAllocation(&r)
+		launched = e == nil && state.Ready
+	}
+	if drive != nil && !launched && e == nil {
+		e = errors.New("managed workspace failed its readiness check")
 	}
 	return state, e
 }
@@ -730,6 +800,14 @@ fi
 `, r.SourceLabel, r.Disk)
 		script = strings.Replace(script, `fs="$(blkid`, relabel+`fs="$(blkid`, 1)
 	}
+	if r.Sandbox.VolumeID != "" {
+		start := strings.Index(script, "# Plain Lima skips")
+		end := strings.Index(script, "chown sbx /workspace")
+		if start < 0 || end < start {
+			return nil, errors.New("unexpected managed workspace layout")
+		}
+		script = script[:start] + script[end+len("chown sbx /workspace"):]
+	}
 	cfg := map[string]any{"vmType": "vz", "plain": true, "arch": arch, "cpus": r.Sandbox.Resources.VCPU, "memory": fmt.Sprintf("%dMiB", r.Sandbox.Resources.MemoryMiB), "disk": "5GiB", "images": []any{map[string]any{"location": r.Sandbox.Environment.Image, "arch": arch, "digest": "sha256:" + r.Sandbox.Environment.ImageSHA256}}, "mounts": []any{}, "networks": []any{}, "containerd": map[string]any{"system": false, "user": false}, "rosetta": map[string]any{"enabled": false, "binfmt": false}, "user": map[string]any{"name": "sbx", "uid": 1000, "home": "/home/sbx", "shell": "/bin/bash"}, "ssh": map[string]any{"localPort": r.Port, "loadDotSSHPubKeys": false, "forwardAgent": false, "forwardX11": false, "overVsock": true}, "additionalDisks": []any{map[string]any{"name": r.Disk, "format": true, "fsType": "ext4"}}, "provision": []any{map[string]any{"mode": "dependency", "skipDefaultDependencyResolution": true, "script": "#!/bin/sh\nexit 0\n"}, map[string]any{"mode": "system", "script": script}}, "hostResolver": map[string]any{"enabled": false}, "dns": []string{"192.0.2.1"}}
 	// JSON is a strict YAML subset and prevents template-value injection.
 	if r.Sandbox.TrustedLab {
@@ -741,6 +819,9 @@ fi
 	}
 	if e := a.hostTemplate(r, cfg, script); e != nil {
 		return nil, e
+	}
+	if r.Sandbox.VolumeID != "" {
+		delete(cfg, "additionalDisks")
 	}
 	return json.MarshalIndent(cfg, "", "  ")
 }
@@ -757,6 +838,9 @@ func (a *Adapter) Endpoint(ctx context.Context, id string) (protocol.GuestEndpoi
 	}
 	if r.Deleted {
 		return protocol.GuestEndpoint{}, os.ErrNotExist
+	}
+	if !a.liveDrive(r) {
+		return protocol.GuestEndpoint{}, errors.New("managed writer unavailable")
 	}
 	return a.endpoint(r), nil
 }
@@ -844,6 +928,10 @@ func (a *Adapter) inspect(ctx context.Context, r record) (protocol.RuntimeState,
 	if e != nil || state.State != "running" {
 		return state, e
 	}
+	if !a.liveDrive(r) {
+		state.Reason = "managed writer unavailable"
+		return state, nil
+	}
 	if _, e := os.Stat(filepath.Join(r.Dir, "known_hosts")); e != nil {
 		state.Reason = "pinned SSH host key not present"
 		return state, nil
@@ -851,6 +939,9 @@ func (a *Adapter) inspect(ctx context.Context, r record) (protocol.RuntimeState,
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	command := "set -e; cat /etc/hybridbox/sandbox-id /proc/sys/kernel/random/boot_id; mountpoint -q /workspace; test -x /usr/local/bin/sbx-guest-helper" + hostMountHealthCommand(r.HostMounts)
+	if r.Sandbox.VolumeID != "" {
+		command += "; " + runtimeutil.WorkspaceMounted
+	}
 	expected := r.Sandbox.ID
 	if r.Blank {
 		command = runtimeutil.BlankProbe
@@ -902,6 +993,9 @@ func (a *Adapter) Stop(ctx context.Context, id string, force bool) (protocol.Run
 	if r.Deleted {
 		return protocol.RuntimeState{ID: id, State: "deleted"}, nil
 	}
+	if r.Sandbox.VolumeID != "" {
+		return a.stopManaged(ctx, r, force)
+	}
 	args := []string{"stop"}
 	if force {
 		args = append(args, "--force")
@@ -942,6 +1036,16 @@ func (a *Adapter) DeleteCompute(ctx context.Context, id string) error {
 	}
 	if state.State != "stopped" && state.State != "absent" {
 		return errors.New("sandbox must be observed stopped before deleting compute")
+	}
+	if r.Sandbox.VolumeID != "" {
+		local, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		if _, e = a.waitStopped(local, r); e != nil {
+			return e
+		}
+		if e = a.finishDrive(ctx, &r, true); e != nil {
+			return e
+		}
 	}
 	if state.State != "absent" {
 		if _, e = a.lima(ctx, "delete", r.Name); e != nil {

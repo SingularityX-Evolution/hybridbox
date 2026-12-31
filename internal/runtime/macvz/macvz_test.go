@@ -155,6 +155,9 @@ func (f *fakeRunner) Run(ctx context.Context, env []string, input []byte, name s
 			f.home = strings.TrimPrefix(e, "LIMA_HOME=")
 		}
 	}
+	if len(args) == 1 && args[0] == "--hbx-vz-nbd" {
+		return nil, errors.New("unpatched Lima")
+	}
 	if name == "ssh-keygen" {
 		p := args[len(args)-1]
 		os.WriteFile(p, []byte("fake private"), 0600)
@@ -223,12 +226,21 @@ func (f *fakeRunner) Run(ctx context.Context, env []string, input []byte, name s
 }
 func fixture(t *testing.T) (*Adapter, *fakeRunner, protocol.Sandbox) {
 	t.Helper()
-	root, e := os.MkdirTemp("/tmp", "sbx-vz-test-")
+	dir := os.Getenv("HBX_VZ_TEST_INPUTS")
+	if dir == "" {
+		dir = "/tmp"
+	}
+	root, e := os.MkdirTemp(dir, "sbx-vz-test-")
 	if e != nil {
 		t.Fatal(e)
 	}
-	t.Cleanup(func() { os.RemoveAll(root) })
-	root = filepath.Join(root, "state")
+	temp := root
+	t.Cleanup(func() {
+		if err := os.RemoveAll(temp); err != nil {
+			t.Error(err)
+		}
+	})
+	root = filepath.Join(temp, "state")
 	f := &fakeRunner{}
 	a := New(Config{StateDir: root, Runner: f})
 	helper := filepath.Join(filepath.Dir(root), "helper")

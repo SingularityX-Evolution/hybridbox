@@ -295,17 +295,15 @@ func buildSnapshotManager(ctx context.Context, s *Server) (snapshotManager, erro
 		}
 		objStore = localStore
 	case cfg.SnapshotStoreURL != "":
-		accessKey := firstNonEmptyEnv("HBX_SNAPSHOT_S3_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID")
-		secretKey := firstNonEmptyEnv("HBX_SNAPSHOT_S3_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY")
-		sessionToken := firstNonEmptyEnv("HBX_SNAPSHOT_S3_SESSION_TOKEN", "AWS_SESSION_TOKEN")
+		credentials := snapshotS3Credentials()
 		s3Store, err := snapshot.NewS3Store(snapshot.S3Config{
 			EndpointURL:     cfg.SnapshotStoreURL,
 			Bucket:          cfg.SnapshotStoreBucket,
 			Prefix:          cfg.SnapshotStorePrefix,
 			Region:          cfg.SnapshotStoreRegion,
-			AccessKeyID:     accessKey,
-			SecretAccessKey: secretKey,
-			SessionToken:    sessionToken,
+			AccessKeyID:     credentials.AccessKey,
+			SecretAccessKey: credentials.SecretKey,
+			SessionToken:    credentials.SessionToken,
 		})
 		if err != nil {
 			return nil, err
@@ -338,15 +336,6 @@ func buildSnapshotManager(ctx context.Context, s *Server) (snapshotManager, erro
 	mgr.gcWG.Add(1)
 	go mgr.gcLoop(gcCtx)
 	return mgr, nil
-}
-
-func firstNonEmptyEnv(names ...string) string {
-	for _, n := range names {
-		if v := strings.TrimSpace(os.Getenv(n)); v != "" {
-			return v
-		}
-	}
-	return ""
 }
 
 func (m *snapshotManagerImpl) Close() error {

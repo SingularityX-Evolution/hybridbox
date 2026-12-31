@@ -2,6 +2,7 @@ package bds
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -78,9 +79,8 @@ func parseInfo(p []byte) (name string, blocks bool, err error) {
 	return name, blocks, nil
 }
 
-// Only the default export and the exact VolumeID select this connection's
-// pre-bound device. The caller must provide an authenticated local transport.
-func (v *Volume) negotiate(c net.Conn) (bool, error) {
+// An empty token is reserved for the pre-authenticated kernel transport.
+func (v *Volume) negotiate(c net.Conn, token string, acquire func() error) (bool, error) {
 	hello := order.AppendUint64(nil, nbdMagic)
 	hello = order.AppendUint64(hello, optionMagic)
 	if _, err := c.Write(order.AppendUint16(hello, fixedNewstyle|noZeroes)); err != nil {
@@ -94,7 +94,12 @@ func (v *Volume) negotiate(c net.Conn) (bool, error) {
 		return false, errProtocol
 	}
 	export := order.AppendUint16(order.AppendUint64(nil, v.opts.Size), exportFlags)
-	validName := func(name string) bool { return name == "" || name == v.opts.VolumeID }
+	validName := func(name string) bool {
+		if token != "" {
+			return subtle.ConstantTimeCompare([]byte(name), []byte(token)) == 1
+		}
+		return name == "" || name == v.opts.VolumeID
+	}
 	for {
 		var opt option
 		if err := binary.Read(c, order, &opt); err != nil {
@@ -118,6 +123,11 @@ func (v *Volume) negotiate(c net.Conn) (bool, error) {
 			if !validName(string(p)) {
 				return false, errProtocol
 			}
+			if acquire != nil {
+				if err := acquire(); err != nil {
+					return false, err
+				}
+			}
 			if flags&noZeroes == 0 {
 				export = append(export, make([]byte, 124)...)
 			}
@@ -130,14 +140,26 @@ func (v *Volume) negotiate(c net.Conn) (bool, error) {
 				break
 			}
 			if !validName(name) {
+				if token != "" {
+					return false, errors.Join(errProtocol, optionReply(c, opt.Code, repUnknown, nil))
+				}
 				reply = repUnknown
 				break
+			}
+			if opt.Code == optGo && acquire != nil {
+				if err = acquire(); err != nil {
+					return false, err
+				}
 			}
 			if err = optionReply(c, opt.Code, repInfo, append([]byte{0, 0}, export...)); err != nil {
 				return false, err
 			}
 			if blocks {
-				sizes := order.AppendUint32([]byte{0, 3}, 1)
+				minimum := uint32(1)
+				if token != "" {
+					minimum = 512
+				}
+				sizes := order.AppendUint32([]byte{0, 3}, minimum)
 				sizes = order.AppendUint32(sizes, PageSize)
 				sizes = order.AppendUint32(sizes, MaxRequest)
 				if err = optionReply(c, opt.Code, repInfo, sizes); err != nil {
@@ -228,9 +250,13 @@ func (v *Volume) ServeConn(ctx context.Context, c net.Conn) error {
 	}
 	stop := context.AfterFunc(ctx, func() { c.Close() })
 	defer stop()
-	if serve, err := v.negotiate(c); err != nil || !serve {
+	if serve, err := v.negotiate(c, "", nil); err != nil || !serve {
 		return err
 	}
+	return v.transmit(ctx, c)
+}
+
+func (v *Volume) transmit(ctx context.Context, c net.Conn) error {
 	for {
 		var r request
 		if err := binary.Read(c, order, &r); err != nil {

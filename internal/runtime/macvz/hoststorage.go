@@ -54,6 +54,9 @@ func (a *Adapter) hostTemplate(r record, cfg map[string]any, systemScript string
 	// This is a new, separate disk layout. Never convert an existing plain/CE VM:
 	// Lima's normal disk script expects lima-<disk> on a partition, whereas the
 	// original plain recipe uses an ext4 filesystem on the whole disk.
+	if r.Sandbox.VolumeID != "" {
+		return applyHostShares(r, cfg)
+	}
 	label := "lima-" + r.Disk
 	boot := fmt.Sprintf(`#!/bin/sh
 set -eu
@@ -76,6 +79,11 @@ test "$(blkid -s LABEL -o value /dev/vdb1)" = '%s'
 	}
 	workspace := fmt.Sprintf("test -b /dev/vdb1\ntest \"$(blkid -s LABEL -o value /dev/vdb1)\" = '%s'\nmountpoint -q /workspace || mount -o nodev,nosuid /dev/vdb1 /workspace\n", label)
 	systemScript = systemScript[:start] + workspace + systemScript[end:]
+	cfg["additionalDisks"] = []any{map[string]any{"name": r.Disk, "format": false, "fsType": "ext4"}}
+	cfg["provision"] = []any{map[string]any{"mode": "dependency", "skipDefaultDependencyResolution": true, "script": "#!/bin/sh\nexit 0\n"}, map[string]any{"mode": "boot", "script": boot}, map[string]any{"mode": "system", "script": systemScript}}
+	return applyHostShares(r, cfg)
+}
+func applyHostShares(r record, cfg map[string]any) error {
 	mounts := make([]any, 0, len(r.HostMounts))
 	for _, m := range r.HostMounts {
 		mounts = append(mounts, map[string]any{"location": m.Source, "mountPoint": m.Target, "writable": false})
@@ -83,8 +91,6 @@ test "$(blkid -s LABEL -o value /dev/vdb1)" = '%s'
 	cfg["plain"] = false
 	cfg["mountType"] = "virtiofs"
 	cfg["mounts"] = mounts
-	cfg["additionalDisks"] = []any{map[string]any{"name": r.Disk, "format": false, "fsType": "ext4"}}
-	cfg["provision"] = []any{map[string]any{"mode": "dependency", "skipDefaultDependencyResolution": true, "script": "#!/bin/sh\nexit 0\n"}, map[string]any{"mode": "boot", "script": boot}, map[string]any{"mode": "system", "script": systemScript}}
 	// Non-plain mode must not introduce Lima's automatic network/proxy/host-home
 	// conveniences. Only the explicit read-only data share crosses the boundary.
 	cfg["portForwards"] = []any{map[string]any{"guestIP": "0.0.0.0", "guestIPMustBeZero": false, "guestPortRange": []int{1, 65535}, "proto": "any", "ignore": true}}

@@ -1,0 +1,39 @@
+diff --git a/cmd/limactl/main.go b/cmd/limactl/main.go
+index ba3761d..ebc50f0 100644
+--- a/cmd/limactl/main.go
++++ b/cmd/limactl/main.go
+@@ -39,0 +40,5 @@ func main() {
++	if len(os.Args) == 2 && os.Args[1] == "--hbx-vz-nbd" {
++		fmt.Println("hbx-vz-nbd-v1")
++		return
++	}
++
+diff --git a/pkg/driver/vz/vm_darwin.go b/pkg/driver/vz/vm_darwin.go
+index 7189ba6..7a4e543 100644
+--- a/pkg/driver/vz/vm_darwin.go
++++ b/pkg/driver/vz/vm_darwin.go
+@@ -15,0 +16 @@ import (
++	"regexp"
+@@ -20,0 +22 @@ import (
++	"time"
+@@ -566,0 +569,20 @@ func attachDisks(ctx context.Context, inst *limatype.Instance, vmConfig *vz.Virt
++	// Keep the managed workspace immediately after the system disk.
++	if endpoint, ok := os.LookupEnv("HBX_VZ_NBD"); ok {
++		os.Unsetenv("HBX_VZ_NBD")
++		match := regexp.MustCompile(`^nbd://127[.]0[.]0[.]1:([1-9][0-9]{0,4})/[0-9a-f]{32}$`).FindStringSubmatch(endpoint)
++		if match == nil || len(configurations) != 1 || len(inst.Config.AdditionalDisks) != 0 {
++			return errors.New("invalid managed workspace configuration")
++		}
++		if _, err := strconv.ParseUint(match[1], 10, 16); err != nil {
++			return errors.New("invalid managed workspace port")
++		}
++		attachment, err := vz.NewNetworkBlockDeviceStorageDeviceAttachment(endpoint, 30*time.Second, false, vz.DiskSynchronizationModeFull)
++		if err != nil {
++			return errors.New("cannot attach managed workspace")
++		}
++		device, err := vz.NewVirtioBlockDeviceConfiguration(attachment)
++		if err != nil {
++			return errors.New("cannot configure managed workspace")
++		}
++		configurations = append(configurations, device)
++	}
