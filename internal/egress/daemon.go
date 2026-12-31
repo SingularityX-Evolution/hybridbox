@@ -93,6 +93,7 @@ const (
 var errUnavailable = errors.New("creator egress authorization unavailable")
 
 type Daemon struct {
+	local         *localRoute
 	LocalityProbe LocalityProbe
 	Name          string
 	Managed       bool
@@ -427,7 +428,7 @@ func (d *Daemon) handle(ctx context.Context, b protocol.Sandbox, g protocol.Gran
 			}
 
 			if p := b.NetworkPolicy.Locality; p != nil {
-				if !strictEndpoint(p, u, d.Endpoints) || guardLocality(ctx, cancel, wire, *p, u.address, g.TargetGeneration, d.LocalityProbe) != nil {
+				if !strictEndpoint(p, u, d.Endpoints) || guardLocality(ctx, cancel, wire, *p, u.proofEndpoint(), g.TargetGeneration, d.LocalityProbe) != nil {
 					u.Clear()
 					return errUnavailable
 				}

@@ -21,6 +21,7 @@ import (
 // Upstream lives only at the proxy executor. There is deliberately no serializable
 // URL or credentials field, and parsing and handshake errors are opaque.
 type Upstream struct {
+	local               *localRoute
 	kind, address, host string
 	mu                  sync.RWMutex
 	user, pass          []byte

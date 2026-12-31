@@ -29,7 +29,8 @@ func (SecretURL) String() string   { return "[redacted]" }
 func (SecretURL) GoString() string { return "[redacted]" }
 
 type ProfileRequest struct {
-	URL SecretURL `json:"url"`
+	LogicalID string    `json:"logical_id,omitempty"`
+	URL       SecretURL `json:"url"`
 }
 type Profile struct {
 	ID              string `json:"id"`
@@ -119,6 +120,15 @@ func (d *Daemon) upstreamForPolicy(ctx context.Context, req CheckRequest, protec
 	var material ProfileRequest
 	defer func() { clear(material.URL) }()
 	if d.Control.Do(ctx, "POST", "/v1/egress/profiles/material"+d.proof, req, &material, "") != nil {
+		return nil, errUnavailable
+	}
+	if d.local != nil {
+		if profile == nil || !d.Managed || d.local.id != material.LogicalID || len(material.URL) != 0 || profile.EgressNodeID != d.NodeID {
+			return nil, errUnavailable
+		}
+		return d.local.upstream(), nil
+	}
+	if material.LogicalID != "" {
 		return nil, errUnavailable
 	}
 	u, err := ManagedUpstream(material.URL, true)

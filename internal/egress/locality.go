@@ -14,10 +14,14 @@ type LocalityProof struct {
 	Country, Endpoint string
 	Generation        int64
 	RemoteDoH         bool
+	ValidUntil        time.Time // optional lease deadline, with monotonic component for local observations
 }
 type LocalityProbe func(context.Context, string, int64) (LocalityProof, error)
 
 func strictEndpoint(p *protocol.LocalityProfile, u *Upstream, allowed []string) bool {
+	if p != nil && u != nil && u.local != nil {
+		return u.kind == "http" && u.address == u.local.address && approvedEndpoint([]string{u.local.id}, allowed) != ""
+	}
 	if p == nil || u == nil || u.kind != "https" || approvedEndpoint([]string{u.address}, allowed) == "" {
 		return false
 	}
@@ -33,18 +37,34 @@ func guardLocality(ctx context.Context, cancelStream context.CancelFunc, wire ne
 		closeStream()
 		return errUnavailable
 	}
+	var until time.Time
 	check := func() bool {
-		c, cancel := context.WithTimeout(ctx, 350*time.Millisecond)
+		budget := 350 * time.Millisecond
+		if !until.IsZero() {
+			budget = min(budget, time.Until(until))
+		}
+		if budget <= 0 {
+			return false
+		}
+		c, cancel := context.WithTimeout(ctx, budget)
 		defer cancel()
 		deadline, _ := c.Deadline()
-		result := make(chan bool, 1)
+		result := make(chan LocalityProof, 1)
 		go func() {
 			r, e := probe(c, endpoint, generation)
-			result <- e == nil && r.Generation == generation && r.Country == p.Country && r.Endpoint == endpoint && r.RemoteDoH
+			if e != nil {
+				r = LocalityProof{}
+			}
+			result <- r
 		}()
 		select {
-		case ok := <-result:
-			return ok && c.Err() == nil && time.Now().Before(deadline)
+		case r := <-result:
+			now := time.Now()
+			if c.Err() != nil || !now.Before(deadline) || (!until.IsZero() && !now.Before(until)) || (!r.ValidUntil.IsZero() && !now.Before(r.ValidUntil)) {
+				return false
+			}
+			until = r.ValidUntil
+			return r.Generation == generation && r.Country == p.Country && r.Endpoint == endpoint && r.RemoteDoH
 		case <-c.Done():
 			return false
 		}
@@ -55,9 +75,14 @@ func guardLocality(ctx context.Context, cancelStream context.CancelFunc, wire ne
 	}
 	go func() {
 		defer closeStream()
-		t := time.NewTicker(150 * time.Millisecond)
+		t := time.NewTimer(150 * time.Millisecond)
 		defer t.Stop()
 		for {
+			wait := 150 * time.Millisecond
+			if !until.IsZero() {
+				wait = min(wait, time.Until(until))
+			}
+			t.Reset(wait)
 			select {
 			case <-ctx.Done():
 				return
