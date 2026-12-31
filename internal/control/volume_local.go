@@ -16,6 +16,26 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
+// Select one credential source before trimming or validating any fields.
+// A partial dedicated configuration must never inherit host credentials.
+func snapshotS3Credentials() bds.S3Credentials {
+	read := func(prefix string) bds.S3Credentials {
+		return bds.S3Credentials{
+			AccessKey:    os.Getenv(prefix + "ACCESS_KEY_ID"),
+			SecretKey:    os.Getenv(prefix + "SECRET_ACCESS_KEY"),
+			SessionToken: os.Getenv(prefix + "SESSION_TOKEN"),
+		}
+	}
+	c := read("HBX_SNAPSHOT_S3_")
+	if c == (bds.S3Credentials{}) {
+		c = read("AWS_")
+	}
+	c.AccessKey = strings.TrimSpace(c.AccessKey)
+	c.SecretKey = strings.TrimSpace(c.SecretKey)
+	c.SessionToken = strings.TrimSpace(c.SessionToken)
+	return c
+}
+
 // DefaultVolumeObjects derives only the storage transport from snapshots.
 // The authenticated volume route owns the entire object key namespace.
 func DefaultVolumeObjects(cfg Config) (VolumeObjectFactory, error) {
@@ -28,11 +48,10 @@ func DefaultVolumeObjects(cfg Config) (VolumeObjectFactory, error) {
 		if endpoint == "" {
 			endpoint = "https://s3." + region + ".amazonaws.com"
 		}
-		base, err := bds.NewS3Backend(bds.S3Config{Endpoint: endpoint, Bucket: cfg.SnapshotStoreBucket, Region: region, PathStyle: true, Credentials: bds.S3Credentials{
-			AccessKey:    firstNonEmptyEnv("HBX_SNAPSHOT_S3_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID"),
-			SecretKey:    firstNonEmptyEnv("HBX_SNAPSHOT_S3_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY"),
-			SessionToken: firstNonEmptyEnv("HBX_SNAPSHOT_S3_SESSION_TOKEN", "AWS_SESSION_TOKEN"),
-		}})
+		base, err := bds.NewS3Backend(bds.S3Config{
+			Endpoint: endpoint, Bucket: cfg.SnapshotStoreBucket, Region: region,
+			PathStyle: true, Credentials: snapshotS3Credentials(),
+		})
 		if err != nil {
 			return nil, errors.New("invalid snapshot S3 configuration for BDS")
 		}

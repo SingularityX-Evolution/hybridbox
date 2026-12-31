@@ -66,7 +66,7 @@ hbx operations OP_ID --wait
 hbx delete dev-box --wait
 ```
 
-- Use `hbx volume ls` and `hbx create --volume VOLUME_ID --node NODE --egress offline --wait` with a compatible BDS-capable macOS VZ or Linux Firecracker node. [BDS](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/bds-architecture.md) mounts the ext4 volume at `/workspace` from `/dev/vdb` automatically. Never reformat an existing volume.
+- 用 `hbx volume ls` 查看卷，选择支持 BDS 且与镜像兼容的 macOS VZ 或 Linux Firecracker 节点，执行 `hbx create --volume VOLUME_ID --node NODE --egress offline --wait` 创建沙箱。[BDS](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/bds-architecture.md) 会将 `/dev/vdb` 上的 ext4 卷自动挂载到 `/workspace`。切勿重新格式化已有卷。
 - `--environment` 接受单个环境 JSON 对象；节点白名单是另一个数组。
 - 显式幂等键让你在丢失响应后找回原操作。保留原键并查询操作，不要重新创建。
 - `--wait` 把 `unknown` 报告为错误。未知结果绝不意味着可以盲目重试。

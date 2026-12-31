@@ -22,6 +22,15 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/storage"
 )
 
+func TestControlRejectsConflictingBDSFlags(t *testing.T) {
+	var out bytes.Buffer
+	args := []string{"control", "serve", "--bds-config", filepath.Join(t.TempDir(), "missing.json"), "--disable-bds"}
+	err := run(t.Context(), args, strings.NewReader(""), &out, &out)
+	if err == nil || !strings.Contains(err.Error(), "choose --bds-config or --disable-bds") {
+		t.Fatalf("expected conflicting options before opening the file, got %v", err)
+	}
+}
+
 func TestLoginEnrollmentAndCatalogWithRealTLS(t *testing.T) {
 	ctx := context.Background()
 	idp := httptest.NewUnstartedServer(nil)

@@ -201,6 +201,65 @@ func assertPending(t *testing.T, a *Adapter, s protocol.Sandbox, wantDisk int64)
 		t.Fatalf("pending allocation not retained: %+v", c)
 	}
 }
+func TestManagedWorkspaceCapacityRecovery(t *testing.T) {
+	const create = 5*gib + volumeBudget
+	for _, tc := range []struct {
+		name, status        string
+		allocation          int64
+		pending             bool
+		committed, reserved int64
+	}{
+		{"failed-restart", "Stopped", volumeBudget, false, 5 * gib, volumeBudget},
+		{"running-before-clear", "Running", create, true, create, 0},
+		{"partial-create", "Stopped", create, true, 5 * gib, volumeBudget},
+		{"transition-without-marker", "Starting", 0, true, create, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, runner, s := managedFixture(t)
+			defer a.Close()
+			unlock, err := a.begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unlock()
+			s.VolumeID, s.VolumeWriterEpoch = "vol-one", 1
+			r := record{Sandbox: s, Name: runtimeutil.ShortID("s", s.ID), Dir: filepath.Dir(a.recPath(s.ID)), VolumePending: tc.pending}
+			if tc.allocation != 0 {
+				r.Allocation = &allocationReservation{DiskBytes: tc.allocation}
+			}
+			if err := a.write(r); err != nil {
+				t.Fatal(err)
+			}
+			runner.base.state = tc.status
+			system := filepath.Join(a.home(), r.Name, "disk")
+			if err := runtimeutil.AtomicWrite(system, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Truncate(system, 5*gib); err != nil {
+				t.Fatal(err)
+			}
+			c, err := a.measureCapacity(t.Context(), "", true, make(map[string]int64))
+			if err != nil {
+				t.Fatal(err)
+			}
+			info, err := os.Stat(system)
+			if err != nil {
+				t.Fatal(err)
+			}
+			base := c.ManagedDiskBytes - info.Sys().(*syscall.Stat_t).Blocks*512
+			if c.CommittedDiskBytes-base != tc.committed || c.ReservedDiskBytes != tc.reserved {
+				t.Fatalf("committed %d, reserved %d", c.CommittedDiskBytes-base, c.ReservedDiskBytes)
+			}
+			if tc.status == "Stopped" {
+				a.cfg.NodeLimits.MaxDiskGiB = 6
+				if err := a.reserveAllocationLocked(t.Context(), &r, false); err != nil {
+					t.Fatal("retry charged the system disk twice", err)
+				}
+			}
+		})
+	}
+}
+
 func TestPendingStartReservationSurvivesTimeoutRestartAndPassiveStopped(t *testing.T) {
 	a, f, s := managedFixture(t)
 	ctx := context.Background()

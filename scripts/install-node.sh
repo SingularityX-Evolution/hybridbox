@@ -45,6 +45,7 @@ case "$(uname -s)/$(uname -m)" in
     Linux/aarch64|Linux/arm64) hbx_target=linux/arm64 ;;
     *) echo 'Unsupported platform. Requires macOS arm64, Linux amd64 or Linux arm64.' >&2; exit 1 ;;
 esac
+hbx_suffix=$(printf '%s' "$hbx_target" | tr / -)
 case "$hbx_target" in
 # __HBX_TARGETS__
     *) echo "No published release for $hbx_target." >&2; exit 1 ;;
@@ -81,7 +82,6 @@ trap 'exit 143' HUP TERM
 # Check the exact signed envelope pinned by this installer. The CLI verifies
 # the signature and host target before it creates or resumes an enrollment.
 if [ -n "$hbx_manifest" ]; then
-    hbx_suffix=$(printf '%s' "$hbx_target" | tr / -)
     curl --fail --silent --show-error --proto '=https' --tlsv1.2 --max-time 30 --retry 3 --retry-delay 2 --max-filesize 1048576 \
         "$hbx_origin/downloads/release-$hbx_suffix.json" -o "$hbx_temporary/release.json"
     [ "$(sha256 "$hbx_temporary/release.json")" = "$hbx_manifest" ] || { echo 'Release SHA256 verification failed.' >&2; exit 1; }

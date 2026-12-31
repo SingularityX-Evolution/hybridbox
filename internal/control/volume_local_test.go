@@ -106,12 +106,45 @@ func TestVolumeDefaultObjects(t *testing.T) {
 }
 
 func TestVolumeSnapshotDefaults(t *testing.T) {
-	cfg := Config{SnapshotStoreURL: "https://objects.example.test", SnapshotStoreBucket: "test", SnapshotStorePrefix: "snapshots"}
-	for _, prefix := range []string{"AWS_", "HBX_SNAPSHOT_S3_"} {
-		t.Run(prefix, func(t *testing.T) {
-			t.Setenv(prefix+"ACCESS_KEY_ID", "test")
-			t.Setenv(prefix+"SECRET_ACCESS_KEY", "test")
+	cfg := Config{SnapshotStoreURL: "https://objects.example.test", SnapshotStoreBucket: "test", SnapshotStorePrefix: "snapshots", SnapshotKEKPath: writeTestKEK(t, t.TempDir(), 0600)}
+	host := bds.S3Credentials{AccessKey: "host", SecretKey: "host-secret", SessionToken: "host-session"}
+	t.Setenv("AWS_ACCESS_KEY_ID", host.AccessKey)
+	t.Setenv("AWS_SECRET_ACCESS_KEY", host.SecretKey)
+	t.Setenv("AWS_SESSION_TOKEN", host.SessionToken)
+	for _, tc := range []struct {
+		name      string
+		dedicated bds.S3Credentials
+		reject    bool
+	}{
+		{"host", bds.S3Credentials{}, false},
+		{"access-only", bds.S3Credentials{AccessKey: "dedicated"}, true},
+		{"secret-only", bds.S3Credentials{SecretKey: "secret"}, true},
+		{"token-only", bds.S3Credentials{SessionToken: "session"}, true},
+		{"static-with-host-session", bds.S3Credentials{AccessKey: "dedicated", SecretKey: "secret"}, false},
+		{"dedicated-session", bds.S3Credentials{AccessKey: "dedicated", SecretKey: "secret", SessionToken: "session"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HBX_SNAPSHOT_S3_ACCESS_KEY_ID", tc.dedicated.AccessKey)
+			t.Setenv("HBX_SNAPSHOT_S3_SECRET_ACCESS_KEY", tc.dedicated.SecretKey)
+			t.Setenv("HBX_SNAPSHOT_S3_SESSION_TOKEN", tc.dedicated.SessionToken)
+			want := tc.dedicated
+			if want == (bds.S3Credentials{}) {
+				want = host
+			}
+			if snapshotS3Credentials() != want {
+				t.Fatal("mixed credential sources")
+			}
 			factory, err := DefaultVolumeObjects(cfg)
+			if tc.reject {
+				if err == nil || factory != nil {
+					t.Fatal("partial dedicated credentials enabled BDS")
+				}
+				if mgr, err := buildSnapshotManager(t.Context(), &Server{cfg: cfg}); err == nil {
+					mgr.Close()
+					t.Fatal("partial dedicated credentials enabled snapshots")
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -3,6 +3,7 @@ package macvz
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -46,10 +47,14 @@ func (r *nativeRunner) Run(ctx context.Context, env []string, input []byte, name
 
 type mockVolume struct {
 	*bds.Volume
-	sealed bool
+	sealed       bool
+	hibernateErr error
 }
 
 func (d *mockVolume) Hibernate(ctx context.Context) error {
+	if d.hibernateErr != nil {
+		return d.hibernateErr
+	}
 	_, err := d.SealAndClose(ctx)
 	d.sealed = err == nil
 	return err
@@ -61,7 +66,7 @@ func TestManagedWorkspace(t *testing.T) {
 	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
 		t.Skip("Apple silicon adapter")
 	}
-	for _, mode := range []string{"seal", "abandon", "mount-failed"} {
+	for _, mode := range []string{"seal", "abandon", "mount-failed", "panic-fenced", "panic-failed"} {
 		t.Run(mode, func(t *testing.T) {
 			a, f, s := fixture(t)
 			defer a.Close()
@@ -112,7 +117,33 @@ func TestManagedWorkspace(t *testing.T) {
 					t.Fatal("unsafe record", name, err)
 				}
 			}
-			if mode == "abandon" {
+			switch mode {
+			case "panic-fenced", "panic-failed":
+				// The VM has exited, but this process still owns a session.
+				f.state = "Stopped"
+				d.hibernateErr = fmt.Errorf("release: %w", bds.ErrFenced)
+				if mode == "panic-failed" {
+					d.hibernateErr = errors.New("publication failed")
+				}
+				unlock, err := a.begin()
+				if err != nil {
+					t.Fatal(err)
+				}
+				result, err := a.PanicStopLocked(ctx, s.ID, false)
+				unlock()
+				if mode == "panic-failed" {
+					if !errors.Is(err, d.hibernateErr) {
+						t.Fatal("lost publication error", err)
+					}
+				} else if result != "stopped" || err != nil {
+					t.Fatal(result, err)
+				}
+				rec, err = a.read(s.ID)
+				_, live := a.drives.Load(s.ID)
+				if err != nil || live || d.sealed || !rec.VolumePending || mode == "panic-fenced" && !rec.Unclean {
+					t.Fatal("lost pending writer evidence or retained session", err)
+				}
+			case "abandon":
 				drive, _ := a.drives.Load(s.ID)
 				fence.Revoke()
 				select {
@@ -130,7 +161,7 @@ func TestManagedWorkspace(t *testing.T) {
 				// asynchronous watcher can remove the entry by identity.
 				retired := *drive.(*managedDrive)
 				a.drives.Store(s.ID, &retired)
-			} else {
+			default:
 				state, err = a.Stop(ctx, s.ID, false)
 				if err != nil || state.State != "stopped" || !d.sealed {
 					t.Fatal("stop", state, err)

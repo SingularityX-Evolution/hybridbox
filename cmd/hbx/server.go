@@ -69,6 +69,9 @@ func (a *app) control(ctx context.Context, args []string) error {
 	if fs.NArg() != 0 {
 		return errors.New("control takes no positional arguments")
 	}
+	if *objects != "" && *disableBDS {
+		return errors.New("choose --bds-config or --disable-bds")
+	}
 	if *remoteProvider != "" && args[0] != "serve" {
 		return errors.New("--remote-provider is only valid for control serve")
 	}
