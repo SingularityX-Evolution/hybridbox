@@ -256,7 +256,11 @@ func OpenVolume(ctx context.Context, c VolumeControl, b VolumeBinding, dir strin
 	lifetime, cancel := context.WithCancel(ctx)
 	s := &VolumeSession{authority: m, cancel: cancel, done: make(chan struct{}), closeIdle: closeIdle}
 	go m.renew(lifetime, deadline, s.done)
-	v, err := bds.Open(ctx, bds.Options{Backend: objects, Directory: dir, VolumeID: b.VolumeID, Size: m.size, WriterEpoch: b.WriterEpoch, Fence: m.fence})
+	v, err := bds.Open(ctx, bds.Options{Backend: objects, Directory: dir, VolumeID: b.VolumeID, Size: m.size, WriterEpoch: b.WriterEpoch, Fence: m.fence,
+		// Bound unsealed memory to 128 MiB. Checkpoint by 96 MiB of dirty
+		// pages or 192 MiB of WAL, leaving headroom for an NBD request.
+		CachePages: (128 << 20) / bds.PageSize, MaxWALBytes: 256 << 20, AutoSeal: true,
+	})
 	if err != nil {
 		cancel()
 		<-s.done

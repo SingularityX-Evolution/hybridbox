@@ -32,6 +32,7 @@ type Options struct {
 	Size, WriterEpoch   uint64
 	Create              bool
 	CachePages          int    // zero selects 16384 pages, shared by dirty and clean data
+	AutoSeal            bool   // publish before crossing the dirty page or WAL high-water mark
 	MaxWALBytes         int64  // zero selects 256 MiB
 	MinFreeBytes        uint64 // optional free-space floor after a WAL append
 }
@@ -40,8 +41,11 @@ type Options struct {
 // publication, dropping mu while the backend processes an immutable snapshot.
 type Volume struct {
 	opts            Options
+	listenerMu      sync.Mutex // leaf lock for listener registration and lock-free interruption
 	listener        *Listener
+	listenerRetired bool
 	owner           *os.File
+	admissionMu     sync.Mutex // auto-seal writers, flush barriers and final admission close
 	sealMu          sync.Mutex
 	mu              sync.RWMutex
 	log             wal
@@ -155,15 +159,25 @@ func (v *Volume) mount(ctx context.Context) error {
 	return v.replay()
 }
 
+func (v *Volume) retireListener(interrupt bool) *Listener {
+	v.listenerMu.Lock()
+	v.listenerRetired = true
+	l := v.listener
+	v.listenerMu.Unlock()
+	if interrupt && l != nil {
+		l.interrupt()
+	}
+	return l
+}
+
 // Close releases local ownership without implicitly flushing or publishing.
 func (v *Volume) Close() error {
-	v.mu.Lock()
-	v.closing = true
-	l := v.listener
-	v.mu.Unlock()
-	if l != nil {
+	if l := v.retireListener(true); l != nil {
 		l.Close()
 	}
+	v.mu.Lock()
+	v.closing = true
+	v.mu.Unlock()
 	v.sealMu.Lock()
 	defer v.sealMu.Unlock()
 	v.mu.Lock()
@@ -273,12 +287,61 @@ func (v *Volume) overlay(first uint64, data []byte, seq uint64) {
 	v.cache.resize(v.opts.CachePages - len(v.dirty))
 }
 
+// An online checkpoint must drop mu before entering Seal (sealMu -> mu).
+// Keep the incoming mutation ahead of later writes, flushes and final close
+// while allowing reads of the previous committed overlay during upload.
+func (v *Volume) checkpointBefore(ctx context.Context, count int, frame int64) error {
+	o := v.opts
+	if !o.AutoSeal || len(v.dirty) == 0 || count > o.CachePages || frame > o.MaxWALBytes {
+		return nil
+	}
+	// Count even overlapping pages conservatively. A single large request
+	// may exceed the soft threshold but must still pass the hard limits.
+	if len(v.dirty)+count <= o.CachePages-o.CachePages/4 &&
+		v.log.end <= o.MaxWALBytes-o.MaxWALBytes/4-frame {
+		return nil
+	}
+	v.mu.Unlock()
+	_, err := v.Seal(ctx)
+	v.mu.Lock()
+	if err != nil {
+		return err
+	}
+	if err = v.healthy(); err != nil {
+		return err
+	}
+	if v.closing {
+		return ErrFenced
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	return o.check(false)
+}
+
+// Formatting a sparse disk can discard its entire address space. Do not
+// allocate WAL frames or index tombstones for an already empty range.
+// Never skip a discard that overlaps data in either layer.
+func (v *Volume) emptyRange(first uint64, count int) bool {
+	for j := range count {
+		p := first + uint64(j)
+		if _, present := v.dirty[p]; present || v.index.Pages[p].Slot != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (v *Volume) mutate(ctx context.Context, off, n uint64, data []byte, fua bool) (err error) {
 	if err = v.opts.check(false); err != nil {
 		return err
 	}
 	if !v.valid(off, n) {
 		return ErrRange
+	}
+	if v.opts.AutoSeal {
+		v.admissionMu.Lock()
+		defer v.admissionMu.Unlock()
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -297,7 +360,19 @@ func (v *Volume) mutate(ctx context.Context, off, n uint64, data []byte, fua boo
 	}()
 	first := off / PageSize
 	count := int((off+n-1)/PageSize-first) + 1
+	if v.opts.AutoSeal && data == nil && v.emptyRange(first, count) {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		if fua {
+			return v.barrier()
+		}
+		return v.opts.check(false)
+	}
 	frameSize := int64(count*PageSize + frameOverhead)
+	if err = v.checkpointBefore(ctx, count, frameSize); err != nil {
+		return err
+	}
 	if !v.fits(first, count) || v.log.end > v.opts.MaxWALBytes-frameSize {
 		return ErrFull
 	}
@@ -380,6 +455,10 @@ func (v *Volume) barrier() error {
 
 // Flush waits for the current WAL high-water mark and durable witness.
 func (v *Volume) Flush() error {
+	if v.opts.AutoSeal {
+		v.admissionMu.Lock()
+		defer v.admissionMu.Unlock()
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if err := v.healthy(); err != nil {
@@ -506,14 +585,12 @@ func (v *Volume) publish(ctx context.Context, compact bool) (result Digest, err 
 // A concurrent write must either be included in this root or fail. The
 // caller may release the distributed lease only after a nil return error.
 func (v *Volume) SealAndClose(ctx context.Context) (root Digest, err error) {
-	v.mu.Lock()
-	if v.closing {
-		v.mu.Unlock()
+	stopCancel := context.AfterFunc(ctx, func() { v.retireListener(true) })
+	l, ok := v.stopAdmissions()
+	stopCancel()
+	if !ok {
 		return Digest{}, ErrFenced
 	}
-	v.closing = true
-	l := v.listener
-	v.mu.Unlock()
 	if l != nil {
 		l.Close()
 	}
@@ -521,5 +598,22 @@ func (v *Volume) SealAndClose(ctx context.Context) (root Digest, err error) {
 	if err = v.Flush(); err != nil {
 		return Digest{}, err
 	}
+	if err = ctx.Err(); err != nil {
+		return Digest{}, err
+	}
 	return v.Seal(ctx)
+}
+
+func (v *Volume) stopAdmissions() (*Listener, bool) {
+	if v.opts.AutoSeal {
+		v.admissionMu.Lock()
+		defer v.admissionMu.Unlock()
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closing {
+		return nil, false
+	}
+	v.closing = true
+	return v.retireListener(false), true
 }
