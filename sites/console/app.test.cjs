@@ -5101,6 +5101,161 @@ test('create sandbox modal defaults to BDS when node supports BDS, falls back to
   assert.equal(submitted.volume_id, undefined);
 });
 
+test('R2 P1-01: polling refresh never silently replaces a selected existing volume with another idle volume', async () => {
+  let seq = 0;
+  const ui = load({crypto: {randomUUID: () => 'req-r2-vol-' + (++seq)}});
+  ui.app.authorized = ui.app.connected = true;
+  ui.app.authMode = 'sso';
+  ui.app.user = {subject: 'alice', role: 'owner', project: 'proj-a'};
+  const node = {
+    id: 'node-bds', name: 'mac-bds', online: true, revoked: false, owner_kind: 'project',
+    bds: true, bds_supported: true, bds_eligible: true,
+    status: {phase: 'ready'}, access_verified_at: new Date().toISOString(), access_lease_epoch: 1,
+    capabilities: [{runtime: 'mac-vz', arch: 'arm64', available: true, network_isolation: true, bds: true}],
+    creation: {runtime: 'mac-vz', arch: 'arm64', environment_id: 'ubuntu-arm64'},
+  };
+  let stateData = {project: 'proj-a', nodes: [node], sandboxes: [], operations: [], storage: []};
+  ui.app.data = stateData;
+  const posts = [];
+  ui.setAPI(async (path, body) => {
+    if (path === '/api/egress/nodes') return [];
+    if (path === '/api/volumes') {
+      return [
+        {id: 'vol-alice1', name: 'first-vol', project: 'proj-a', owner: 'alice', size_bytes: 8 * 1024 ** 3, state: 'available', unsealed: false, attachable: true},
+        {id: 'vol-alice2', name: 'second-vol', project: 'proj-a', owner: 'alice', size_bytes: 16 * 1024 ** 3, state: 'available', unsealed: false, attachable: true},
+      ];
+    }
+    if (path === '/api/state') return stateData;
+    if (path === '/api/sandboxes') { posts.push(body); return {id: 'op-1', sandbox_id: 'sbx-1'}; }
+    return {};
+  });
+
+  ui.openCreate('node-bds');
+  await new Promise(resolve => setImmediate(resolve));
+  ui.node('vm-name').value = 'box-existing';
+  ui.node('exit-offline').checked = true;
+  ui.node('exit-offline').events.get('change')();
+  ui.node('bds-sub-auto').checked = false;
+  ui.node('bds-sub-existing').checked = true;
+  ui.node('bds-sub-existing').events.get('change')();
+  assert.equal(ui.node('create-volume-id').value, 'vol-alice1');
+
+  // Next refresh adds a running sandbox occupying vol-alice1: must pause submit and NEVER switch to vol-alice2!
+  stateData = {
+    project: 'proj-a',
+    nodes: [node],
+    sandboxes: [{id: 'sbx-busy', name: 'busy-box', node_id: 'node-bds', observed: 'running', volume_id: 'vol-alice1'}],
+    operations: [],
+    storage: [],
+  };
+  await ui.refresh();
+  assert.equal(ui.node('create-volume-id').value, '');
+  assert.equal(ui.node('create-volume-note').hidden, false);
+  assert.equal(ui.createDiskChoice(), null);
+  assert.equal(ui.node('create-submit').disabled, true);
+  await ui.node('create-form').events.get('submit')({preventDefault() {}});
+  assert.equal(posts.length, 0);
+
+  // Explicit user re-selection of vol-alice2 resumes submit with vol-alice2.
+  ui.node('create-volume-id').value = 'vol-alice2';
+  ui.node('create-volume-id').events.get('change')();
+  assert.equal(ui.node('create-submit').disabled, false);
+  await ui.node('create-form').events.get('submit')({preventDefault() {}});
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].volume_id, 'vol-alice2');
+});
+
+test('R2 P2-01: latched bdsLost pause ignores sub-option clicks and never switches to local disk', async () => {
+  let seq = 0;
+  const ui = load({crypto: {randomUUID: () => 'req-r2-latch-' + (++seq)}});
+  ui.app.authorized = ui.app.connected = true;
+  ui.app.authMode = 'sso';
+  ui.app.user = {subject: 'alice', role: 'owner', project: 'proj-a'};
+  const makeNode = bds => ({
+    id: 'node-bds', name: 'mac-bds', online: true, revoked: false, owner_kind: 'project',
+    bds, bds_supported: bds, bds_eligible: bds,
+    status: {phase: 'ready'}, access_verified_at: new Date().toISOString(), access_lease_epoch: 1,
+    capabilities: [{runtime: 'mac-vz', arch: 'arm64', available: true, network_isolation: true, bds}],
+    creation: {runtime: 'mac-vz', arch: 'arm64', environment_id: 'ubuntu-arm64'},
+  });
+  let stateData = {project: 'proj-a', nodes: [makeNode(true)], sandboxes: [], operations: [], storage: []};
+  ui.app.data = stateData;
+  const posts = [];
+  ui.setAPI(async (path, body) => {
+    if (path === '/api/egress/nodes') return [];
+    if (path === '/api/volumes') return [];
+    if (path === '/api/state') return stateData;
+    if (path === '/api/sandboxes') { posts.push(body); return {id: 'op-1', sandbox_id: 'sbx-1'}; }
+    return {};
+  });
+
+  ui.openCreate('node-bds');
+  await new Promise(resolve => setImmediate(resolve));
+  ui.node('vm-name').value = 'box-latch';
+  ui.node('exit-offline').checked = true;
+  ui.node('exit-offline').events.get('change')();
+  ui.node('create-disk-16').events.get('click')();
+
+  stateData = {project: 'proj-a', nodes: [makeNode(false)], sandboxes: [], operations: [], storage: []};
+  await ui.refresh();
+  assert.equal(ui.node('bds-sub-auto').disabled, true);
+  assert.equal(ui.node('bds-sub-existing').disabled, true);
+
+  // Clicking/changing existing-volume sub-option while paused MUST NOT clear pause or switch to local disk!
+  ui.node('bds-sub-auto').checked = false;
+  ui.node('bds-sub-existing').checked = true;
+  ui.node('bds-sub-existing').events.get('change')();
+  assert.equal(ui.node('disk-mode-local').checked, false);
+  assert.equal(ui.node('disk-mode-bds').checked, true);
+  assert.equal(ui.node('bds-sub-auto').checked, true);
+  assert.equal(ui.node('bds-sub-existing').checked, false);
+  assert.equal(ui.node('create-disk-gib').value, '16');
+  assert.equal(ui.createDiskChoice(), null);
+  assert.equal(ui.node('create-submit').disabled, true);
+  await ui.node('create-form').events.get('submit')({preventDefault() {}});
+  assert.equal(posts.length, 0);
+});
+
+test('R2 P2-02: invalid lease timestamps fail closed and disappearing target blocks fence recovery POST', async () => {
+  const ui = load();
+  ui.app.authorized = ui.app.connected = true;
+  ui.app.authMode = 'sso';
+  ui.app.user = {subject: 'alice', role: 'owner', project: 'proj-a'};
+  ui.app.view = 'volumes';
+  const serverNow = '2026-06-01T12:00:00Z';
+  for (const badLease of [null, undefined, '', 'bad-date', '0001-01-01T00:00:00Z']) {
+    assert.equal(ui.volumeRecoverEligible({
+      id: 'vol-bad1', state: 'attached', unsealed: true, writer_epoch: 2,
+      lease_expires_at: badLease, server_time: serverNow,
+    }), false);
+  }
+  assert.equal(ui.volumeRecoverEligible({
+    id: 'vol-ep0', state: 'attached', unsealed: true, writer_epoch: 0,
+    lease_expires_at: '2026-06-01T11:00:00Z', server_time: serverNow,
+  }), false);
+
+  const expiredVol = {
+    id: 'vol-exp1', name: 'stuck-vol', project: 'proj-a', size_bytes: 8 * 1024 ** 3,
+    state: 'attached', unsealed: true, writer_epoch: 4,
+    lease_expires_at: '2026-06-01T11:00:00Z', server_time: serverNow, recover_eligible: true,
+  };
+  ui.volumesState.items = [expiredVol];
+  ui.volumesState.loaded = true;
+  const posts = [];
+  ui.setAPI(async (path, body) => { posts.push([path, body]); return {}; });
+
+  ui.openVolumeRecover(expiredVol);
+  assert.equal(ui.node('volume-recover-dialog').open, true);
+  ui.node('vol-recover-confirm').checked = true;
+  ui.node('vol-recover-confirm').events.get('change')();
+
+  // Target disappears from latest volumesState.items before confirm submit -> MUST block with zero POST!
+  ui.volumesState.items = [];
+  await ui.node('volume-recover-form').events.get('submit')({preventDefault() {}});
+  assert.equal(posts.length, 0);
+  assert.equal(ui.node('volume-recover-error').hidden, false);
+});
+
 test('console scripts never assign dynamic data via innerHTML', () => {
   for (const file of ['app.js', 'work.js']) {
     const src = fs.readFileSync(__dirname + '/' + file, 'utf8');

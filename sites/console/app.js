@@ -151,13 +151,14 @@ function nodeBDSEligible(node) {
 }
 const volumeIDPattern = /^vol-[a-z0-9-]{1,59}$/;
 const volumesState = {items: [], loading: false, loaded: false, failed: false, saving: false, loadSeq: 0, mutateSeq: 0, controller: null, signature: null, confirmDelete: null, recoverTarget: null};
-const createVolumeState = {items: [], loading: false, loaded: false, request: 0, controller: null, userPickedLocal: false, bdsLostWarning: false};
+const createVolumeState = {items: [], loading: false, loaded: false, request: 0, controller: null, userPickedLocal: false, bdsLostWarning: false, bdsSubMode: 'auto', selectedVolumeId: '', volumeSelectionInvalid: false};
 function createDiskChoice() {
   const node = nodeFor($('vm-node').value);
   if ($('disk-mode-local').checked) return {mode: 'local'};
   if ($('disk-mode-bds').checked) {
-    if (!nodeBDSEligible(node)) return null;
+    if (!nodeBDSEligible(node) || createVolumeState.bdsLostWarning) return null;
     if ($('bds-sub-existing').checked) {
+      if (createVolumeState.volumeSelectionInvalid) return null;
       const volumeId = $('create-volume-id').value;
       return volumeIDPattern.test(volumeId) ? {mode: 'bds-existing', volume_id: volumeId} : null;
     }
@@ -172,7 +173,8 @@ function syncCreateDiskPresets(size) {
 }
 function renderCreateVolumeSelect() {
   const select = $('create-volume-id'), note = $('create-volume-note');
-  const selected = select.value;
+  const paused = createVolumeState.bdsLostWarning;
+  const trackedId = createVolumeState.selectedVolumeId || (volumeIDPattern.test(select.value) ? select.value : '');
   select.replaceChildren();
   if (createVolumeState.loading) {
     const opt = el('option', '', t('create.disk.loadingVolumes'));
@@ -181,18 +183,50 @@ function renderCreateVolumeSelect() {
     return;
   }
   const attachable = createVolumeState.items.filter(volumeAttachable);
+  if (trackedId && volumeIDPattern.test(trackedId)) {
+    if (attachable.some(v => v.id === trackedId)) {
+      createVolumeState.selectedVolumeId = trackedId;
+      createVolumeState.volumeSelectionInvalid = false;
+      select.disabled = paused;
+      note.hidden = true;
+      for (const vol of attachable) {
+        const opt = el('option', '', `${vol.name || vol.id} (${formatVolumeSize(vol.size_bytes)}) · ${vol.id}`);
+        opt.value = vol.id; select.append(opt);
+      }
+      select.value = trackedId;
+    } else {
+      // Never silently switch a previously selected volume to a different idle volume on refresh.
+      createVolumeState.selectedVolumeId = trackedId;
+      createVolumeState.volumeSelectionInvalid = true;
+      const placeholder = el('option', '', t('create.disk.volumeUnavailableOption', {id: trackedId}));
+      placeholder.value = '';
+      placeholder.disabled = true;
+      select.append(placeholder);
+      for (const vol of attachable) {
+        const opt = el('option', '', `${vol.name || vol.id} (${formatVolumeSize(vol.size_bytes)}) · ${vol.id}`);
+        opt.value = vol.id; select.append(opt);
+      }
+      select.value = '';
+      select.disabled = paused || !attachable.length;
+      text('create-volume-note', t('create.disk.volumeLost', {id: trackedId}));
+      note.hidden = false;
+    }
+    return;
+  }
+  createVolumeState.volumeSelectionInvalid = false;
   if (!attachable.length) {
     const opt = el('option', '', t('create.disk.noIdle'));
     opt.value = ''; select.append(opt); select.disabled = true;
     text('create-volume-note', t('create.disk.noIdle')); note.hidden = false;
   } else {
-    select.disabled = false;
+    select.disabled = paused;
     note.hidden = true;
     for (const vol of attachable) {
       const opt = el('option', '', `${vol.name || vol.id} (${formatVolumeSize(vol.size_bytes)}) · ${vol.id}`);
       opt.value = vol.id; select.append(opt);
     }
-    select.value = attachable.some(v => v.id === selected) ? selected : attachable[0].id;
+    select.value = attachable[0].id;
+    createVolumeState.selectedVolumeId = attachable[0].id;
   }
 }
 async function loadCreateVolumes() {
@@ -232,12 +266,18 @@ function syncCreateDiskMode({reset = false, fromRefresh = false} = {}) {
   if (reset) {
     createVolumeState.userPickedLocal = false;
     createVolumeState.bdsLostWarning = false;
+    createVolumeState.bdsSubMode = 'auto';
+    createVolumeState.selectedVolumeId = '';
+    createVolumeState.volumeSelectionInvalid = false;
   }
   if (!eligible) {
-    if (fromRefresh && $('disk-mode-bds').checked) {
-      // Never silently downgrade an active BDS selection to local disk on polling refresh.
-      // Preserve user input, pause submission, and require explicit re-confirmation.
+    if ((fromRefresh || createVolumeState.bdsLostWarning) && $('disk-mode-bds').checked) {
+      // Latch the pause state until the user explicitly chooses local disk or a BDS-eligible node.
       createVolumeState.bdsLostWarning = true;
+      $('disk-mode-bds').checked = true;
+      $('disk-mode-local').checked = false;
+      $('bds-sub-auto').checked = createVolumeState.bdsSubMode !== 'existing';
+      $('bds-sub-existing').checked = createVolumeState.bdsSubMode === 'existing';
       text('workspace-disk-note', t('create.disk.bdsLost'));
     } else {
       createVolumeState.bdsLostWarning = false;
@@ -259,13 +299,18 @@ function syncCreateDiskMode({reset = false, fromRefresh = false} = {}) {
       $('create-disk-gib').value = '8';
       syncCreateDiskPresets(8);
     }
+    createVolumeState.bdsSubMode = $('bds-sub-existing').checked ? 'existing' : 'auto';
     text('workspace-disk-note', $('disk-mode-bds').checked ? t('create.disk.bdsHelp') : t('create.disk.localNote'));
   }
-  const showBDS = $('disk-mode-bds').checked && (eligible || createVolumeState.bdsLostWarning);
-  const autoActive = eligible && $('disk-mode-bds').checked && $('bds-sub-auto').checked;
+  const paused = createVolumeState.bdsLostWarning;
+  const showBDS = $('disk-mode-bds').checked && (eligible || paused);
+  const autoActive = eligible && !paused && $('disk-mode-bds').checked && $('bds-sub-auto').checked;
   $('disk-bds-options').hidden = !showBDS;
   $('bds-auto-config').hidden = !showBDS || !$('bds-sub-auto').checked;
   $('bds-existing-config').hidden = !showBDS || !$('bds-sub-existing').checked;
+  $('bds-sub-auto').disabled = paused || !eligible;
+  $('bds-sub-existing').disabled = paused || !eligible;
+  for (const preset of [4, 8, 16, 32]) $('create-disk-' + preset).disabled = !autoActive;
   // Disable hidden capacity input so native browser constraint validation never blocks local/existing submit.
   $('create-disk-gib').disabled = !autoActive;
   renderCreateVolumeSelect();
@@ -2563,11 +2608,14 @@ function volumeAttachable(vol) {
 function volumeRecoverEligible(vol) {
   if (!vol) return false;
   if (typeof vol.recover_eligible === 'boolean') return vol.recover_eligible;
-  if (vol.unsealed !== true || vol.state !== 'attached' || !(Number(vol.writer_epoch) > 0)) return false;
-  const exp = Date.parse(vol.lease_expires_at || '');
-  const refNow = Date.parse(vol.server_time || '') || Date.now();
-  if (Number.isFinite(exp) && exp > 0) return refNow >= exp;
-  return true;
+  if (vol.unsealed !== true || vol.state !== 'attached') return false;
+  if (!Number.isSafeInteger(vol.writer_epoch) || vol.writer_epoch < 1) return false;
+  if (typeof vol.lease_expires_at !== 'string' || !vol.lease_expires_at.trim()) return false;
+  const exp = Date.parse(vol.lease_expires_at.trim());
+  if (!Number.isFinite(exp) || exp <= 0) return false;
+  const serverTime = typeof vol.server_time === 'string' && vol.server_time.trim() ? Date.parse(vol.server_time.trim()) : NaN;
+  const refNow = Number.isFinite(serverTime) && serverTime > 0 ? serverTime : Date.now();
+  return refNow >= exp;
 }
 function volumeHealthyWriter(vol) {
   return Boolean(vol && vol.state === 'attached' && vol.unsealed === true && !volumeRecoverEligible(vol));
@@ -2602,7 +2650,7 @@ function resetVolumes() {
   volumesState.mutateSeq++;
   createVolumeState.request++;
   Object.assign(volumesState, {items: [], loading: false, loaded: false, failed: false, saving: false, controller: null, signature: null, confirmDelete: null, recoverTarget: null});
-  Object.assign(createVolumeState, {items: [], loading: false, loaded: false, controller: null, userPickedLocal: false, bdsLostWarning: false});
+  Object.assign(createVolumeState, {items: [], loading: false, loaded: false, controller: null, userPickedLocal: false, bdsLostWarning: false, bdsSubMode: 'auto', selectedVolumeId: '', volumeSelectionInvalid: false});
   if ($('volume-create-dialog').open) $('volume-create-dialog').close();
   if ($('volume-recover-dialog').open) $('volume-recover-dialog').close();
   $('volumes-body').replaceChildren();
@@ -2836,8 +2884,8 @@ async function deleteVolume(id) {
   }
 }
 function openVolumeRecover(vol) {
-  if (!canWrite() || !app.connected || volumesState.saving || !vol || !volumeIDPattern.test(vol.id) || !volumeRecoverEligible(vol)) return;
-  volumesState.recoverTarget = {id: vol.id, name: vol.name || vol.id, writer_epoch: Number(vol.writer_epoch)};
+  if (!canWrite() || !app.connected || volumesState.saving || !vol || !volumeIDPattern.test(vol.id) || !volumeRecoverEligible(vol) || !Number.isSafeInteger(vol.writer_epoch) || vol.writer_epoch < 1) return;
+  volumesState.recoverTarget = {id: vol.id, name: vol.name || vol.id, writer_epoch: vol.writer_epoch};
   text('vol-recover-name', volumesState.recoverTarget.name);
   text('vol-recover-id', volumesState.recoverTarget.id);
   text('vol-recover-epoch', String(volumesState.recoverTarget.writer_epoch));
@@ -2858,8 +2906,8 @@ async function submitVolumeRecover(event) {
   const target = volumesState.recoverTarget;
   if (!canWrite() || !app.connected || volumesState.saving || !target || !$('vol-recover-confirm').checked) return;
   const live = volumesState.items.find(v => v.id === target.id);
-  if (live && (!volumeRecoverEligible(live) || Number(live.writer_epoch) !== target.writer_epoch)) {
-    text('volume-recover-error', t('volumes.recoverLeaseActive')); $('volume-recover-error').hidden = false;
+  if (!live || !volumeRecoverEligible(live) || !Number.isSafeInteger(live.writer_epoch) || live.writer_epoch < 1 || live.writer_epoch !== target.writer_epoch) {
+    text('volume-recover-error', live ? t('volumes.recoverLeaseActive') : t('volumes.recoverTargetMissing')); $('volume-recover-error').hidden = false;
     return;
   }
   abortVolumeRead();
@@ -4224,9 +4272,28 @@ $('vm-node').addEventListener('change', () => {
 });
 $('disk-mode-bds').addEventListener('change', () => { if ($('disk-mode-bds').checked) { createVolumeState.userPickedLocal = false; if (!createVolumeState.loaded && !createVolumeState.loading) void loadCreateVolumes(); } syncCreateDiskMode(); });
 $('disk-mode-local').addEventListener('change', () => { if ($('disk-mode-local').checked) { createVolumeState.userPickedLocal = true; createVolumeState.bdsLostWarning = false; } syncCreateDiskMode(); });
-$('bds-sub-auto').addEventListener('change', () => syncCreateDiskMode());
-$('bds-sub-existing').addEventListener('change', () => { if ($('bds-sub-existing').checked && !createVolumeState.loaded && !createVolumeState.loading) void loadCreateVolumes(); syncCreateDiskMode(); });
-$('create-volume-id').addEventListener('change', () => { $('create-submit').disabled = app.createSubmitting || !canSubmitCreate(); });
+$('bds-sub-auto').addEventListener('change', () => {
+  if (createVolumeState.bdsLostWarning) { syncCreateDiskMode(); return; }
+  if ($('bds-sub-auto').checked) createVolumeState.bdsSubMode = 'auto';
+  syncCreateDiskMode();
+});
+$('bds-sub-existing').addEventListener('change', () => {
+  if (createVolumeState.bdsLostWarning) { syncCreateDiskMode(); return; }
+  if ($('bds-sub-existing').checked) {
+    createVolumeState.bdsSubMode = 'existing';
+    if (!createVolumeState.loaded && !createVolumeState.loading) void loadCreateVolumes();
+  }
+  syncCreateDiskMode();
+});
+$('create-volume-id').addEventListener('change', () => {
+  const val = $('create-volume-id').value;
+  if (volumeIDPattern.test(val)) {
+    createVolumeState.selectedVolumeId = val;
+    createVolumeState.volumeSelectionInvalid = false;
+    renderCreateVolumeSelect();
+  }
+  $('create-submit').disabled = app.createSubmitting || !canSubmitCreate();
+});
 $('create-disk-gib').addEventListener('input', () => { syncCreateDiskPresets($('create-disk-gib').value); $('create-submit').disabled = app.createSubmitting || !canSubmitCreate(); });
 for (const preset of [4, 8, 16, 32]) {
   $('create-disk-' + preset).addEventListener('click', () => { $('create-disk-gib').value = String(preset); syncCreateDiskPresets(preset); $('create-submit').disabled = app.createSubmitting || !canSubmitCreate(); });

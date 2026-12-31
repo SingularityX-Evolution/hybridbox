@@ -913,4 +913,40 @@ func TestVolumesProxyRoutes(t *testing.T) {
 	if w.Code != 200 || gotMethod != "POST" || gotPath != "/api/volumes" || gotUpstreamLen != 64<<10 {
 		t.Fatalf("exact 64 KiB unknown-length body: code=%d got=%s %s len=%d body=%s", w.Code, gotMethod, gotPath, gotUpstreamLen, w.Body.String())
 	}
+
+	// GET /api/volumes with > 64 KiB body (known or unknown length) must return 413 before reaching upstream.
+	gotMethod, gotPath = "", ""
+	r = httptest.NewRequest("GET", f.s.cfg.PublicOrigin+"/api/volumes", strings.NewReader(oversized))
+	r.AddCookie(cookie)
+	w = httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	if w.Code != 413 || gotMethod != "" {
+		t.Fatalf("GET oversized known-length body: code=%d reached=%s", w.Code, gotMethod)
+	}
+	r = httptest.NewRequest("GET", f.s.cfg.PublicOrigin+"/api/volumes", io.NopCloser(strings.NewReader(chunkedOver)))
+	r.ContentLength = -1
+	r.AddCookie(cookie)
+	w = httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	if w.Code != 413 || gotMethod != "" {
+		t.Fatalf("GET oversized unknown-length body: code=%d reached=%s", w.Code, gotMethod)
+	}
+
+	// GET /api/volumes with non-empty small body must be rejected with 400 before reaching upstream.
+	r = httptest.NewRequest("GET", f.s.cfg.PublicOrigin+"/api/volumes", strings.NewReader(`{}`))
+	r.AddCookie(cookie)
+	w = httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	if w.Code != 400 || gotMethod != "" {
+		t.Fatalf("GET non-empty body: code=%d reached=%s", w.Code, gotMethod)
+	}
+
+	// Normal bodyless GET /api/volumes still succeeds.
+	r = httptest.NewRequest("GET", f.s.cfg.PublicOrigin+"/api/volumes", nil)
+	r.AddCookie(cookie)
+	w = httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	if w.Code != 200 || gotMethod != "GET" || gotPath != "/api/volumes" {
+		t.Fatalf("bodyless GET /api/volumes: code=%d got=%s %s", w.Code, gotMethod, gotPath)
+	}
 }

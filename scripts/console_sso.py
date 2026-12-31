@@ -43,7 +43,7 @@ class UserLab(Lab):
         if result.returncode:
             # Do not echo stderr: external services may include token-bearing details.
             if args and args[0] in ('create', 'resize', 'start', 'egress', 'volume'):
-                parsed = sizing_cli_error(result.stderr) or parse_cli_error(result.stderr, volume_command=(args[0] == 'volume'))
+                parsed = parse_cli_error(result.stderr, volume_command=(args[0] == 'volume')) or sizing_cli_error(result.stderr)
                 if parsed:
                     raise parsed
             if '(401 ' in result.stderr:
@@ -219,6 +219,7 @@ class SSOConsole:
                     directory.rmdir()
         self.sessions = {}
         self.closed_ids = {}
+        self.confirmed_rejected_intents = set()
         self.lock = threading.RLock()
         self.resource_lock = threading.RLock()
         self.stopping = threading.Event()

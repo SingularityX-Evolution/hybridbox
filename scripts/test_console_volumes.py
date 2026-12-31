@@ -336,15 +336,83 @@ class VolumesHTTPTest(HTTPFixture):
 
     def test_auto_bds_persist_failure_after_volume_create_still_reports_volume_id(self):
         self.login()
+        # Call #1 is pre-persist BEFORE volume create -> aborts with 503 persistence_failed and ZERO volumes created.
         self.lab.persist_fail_on_call = 1
-        payload = {
-            'name': 'box-persist', 'node_id': 'node-one', 'egress': {'mode': 'offline'},
-            'auto_bds_volume': True, 'disk_gib': 4, 'request_id': 'req-persist-001',
+        payload1 = {
+            'name': 'box-prepersist', 'node_id': 'node-one', 'egress': {'mode': 'offline'},
+            'auto_bds_volume': True, 'disk_gib': 4, 'request_id': 'req-prepersist-001',
         }
-        status, _, resp = self.request('POST', '/api/sandboxes', payload)
-        self.assertEqual(status, 503)
-        self.assertEqual(resp['volume_id'], 'vol-auto001')
-        self.assertIs(resp['uncertain'], True)
+        status1, _, resp1 = self.request('POST', '/api/sandboxes', payload1)
+        self.assertEqual(status1, 503)
+        self.assertEqual(resp1['error']['code'], 'persistence_failed')
+        self.assertIs(resp1['persistence_failed'], True)
+        self.assertNotIn('volume_id', resp1)
+        self.assertEqual(len(self.lab.volumes), 0)
+
+        # Call #2 is post-create persist -> volume exists, response returns 503 with volume_id + uncertain=True.
+        self.lab.persist_count = 0
+        self.lab.persist_fail_on_call = 2
+        payload2 = {
+            'name': 'box-persist', 'node_id': 'node-one', 'egress': {'mode': 'offline'},
+            'auto_bds_volume': True, 'disk_gib': 4, 'request_id': 'req-persist-002',
+        }
+        status2, _, resp2 = self.request('POST', '/api/sandboxes', payload2)
+        self.assertEqual(status2, 503)
+        self.assertEqual(resp2['volume_id'], 'vol-auto001')
+        self.assertIs(resp2['uncertain'], True)
+        self.assertIs(resp2['persistence_failed'], True)
+
+    def test_r2_p2_02_invalid_null_zero_overflow_leases_fail_closed(self):
+        self.login()
+        past = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=10)).isoformat()
+        self.lab.volumes = [
+            {'id': 'vol-null1', 'project': 'poc', 'name': 'null-lease', 'size_bytes': 4 * console.GIB,
+             'state': 'attached', 'writer_epoch': 2, 'unsealed': True, 'lease_expires_at': None},
+            {'id': 'vol-empty1', 'project': 'poc', 'name': 'empty-lease', 'size_bytes': 4 * console.GIB,
+             'state': 'attached', 'writer_epoch': 2, 'unsealed': True, 'lease_expires_at': ''},
+            {'id': 'vol-bad1', 'project': 'poc', 'name': 'bad-lease', 'size_bytes': 4 * console.GIB,
+             'state': 'attached', 'writer_epoch': 2, 'unsealed': True, 'lease_expires_at': 'not-a-timestamp'},
+            {'id': 'vol-zero1', 'project': 'poc', 'name': 'go-zero', 'size_bytes': 4 * console.GIB,
+             'state': 'attached', 'writer_epoch': 2, 'unsealed': True, 'lease_expires_at': '0001-01-01T00:00:00Z'},
+            {'id': 'vol-ovf1', 'project': 'poc', 'name': 'go-zero-tz', 'size_bytes': 4 * console.GIB,
+             'state': 'attached', 'writer_epoch': 2, 'unsealed': True, 'lease_expires_at': '0001-01-01T00:00:00+14:00'},
+            {'id': 'vol-ep0', 'project': 'poc', 'name': 'zero-epoch', 'size_bytes': 4 * console.GIB,
+             'state': 'attached', 'writer_epoch': 0, 'unsealed': True, 'lease_expires_at': past},
+            {'id': 'vol-ok1', 'project': 'poc', 'name': 'real-expired', 'size_bytes': 4 * console.GIB,
+             'state': 'attached', 'writer_epoch': 3, 'unsealed': True, 'lease_expires_at': past},
+        ]
+        status, _, listed = self.request('GET', '/api/volumes')
+        self.assertEqual(status, 200)
+        by_id = {v['id']: v for v in listed}
+        for bad_id in ('vol-null1', 'vol-empty1', 'vol-bad1', 'vol-zero1', 'vol-ovf1'):
+            self.assertIs(by_id[bad_id]['lease_active'], False, bad_id)
+            self.assertIs(by_id[bad_id]['lease_expired'], False, bad_id)
+            self.assertIs(by_id[bad_id]['recover_eligible'], False, bad_id)
+        self.assertIs(by_id['vol-ep0']['recover_eligible'], False)
+        self.assertIs(by_id['vol-ok1']['lease_expired'], True)
+        self.assertIs(by_id['vol-ok1']['recover_eligible'], True)
+
+    def test_r2_p2_03_retry_precheck_failure_preserves_volume_id(self):
+        self.login()
+        self.lab.create_error = RuntimeError('control request failed (409 node_capacity): full')
+        payload = {
+            'name': 'dev-box', 'node_id': 'node-one', 'egress': {'mode': 'offline'},
+            'auto_bds_volume': True, 'disk_gib': 8, 'request_id': 'req-precheck-keep-1',
+        }
+        status1, _, resp1 = self.request('POST', '/api/sandboxes', payload)
+        self.assertEqual(status1, 409)
+        self.assertEqual(resp1['volume_id'], 'vol-auto001')
+
+        # Node goes offline before same-key retry: pre-check fails 409 node_unavailable, still returning volume_id!
+        self.lab.create_error = None
+        stale = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=10)).isoformat()
+        self.lab.nodes[0]['last_seen'] = stale
+        status2, _, resp2 = self.request('POST', '/api/sandboxes', payload)
+        self.assertEqual(status2, 409)
+        self.assertEqual(resp2['error']['code'], 'node_unavailable')
+        self.assertEqual(resp2['volume_id'], 'vol-auto001')
+        self.assertEqual(resp2['error']['volume_id'], 'vol-auto001')
+        self.assertEqual(len(self.lab.volumes), 1)
 
 
 class VolumesServiceTest(ServiceFixture):
@@ -487,6 +555,182 @@ class VolumesServiceTest(ServiceFixture):
         self.assert_api('forbidden', viewer.create_volume, {'name': 'w', 'size_gib': 4})
         self.assert_api('forbidden', viewer.delete_volume, 'vol-read1')
         self.assert_api('forbidden', viewer.recover_volume_fence, 'vol-read1', {'writer_epoch': 1, 'confirm': True})
+
+    def test_r2_p1_02_real_userlab_disk_reload_never_creates_second_volume(self):
+        cfg = self.state / 'client.json'
+        cfg.write_text('{}')
+        # Construct a fresh UserLab from real disk on every request (production SSO behavior).
+        self.app.lab = lambda: console_sso.UserLab(self.state, cfg)
+        nodes_json = json.dumps([project_bds_node('node-one', bds=True, owner_kind='project')])
+        vol_create_calls = 0
+
+        def fake_run(cmd, **kwargs):
+            nonlocal vol_create_calls
+            sub = cmd[4]
+            if sub in ('operations', 'list'):
+                return MagicMock(returncode=0, stdout='[]', stderr='')
+            if sub == 'nodes':
+                return MagicMock(returncode=0, stdout=nodes_json, stderr='')
+            if sub == 'volume' and cmd[5] == 'create':
+                vol_create_calls += 1
+                vol = {'id': f'vol-id{vol_create_calls}', 'project': 'poc', 'name': 'sbox-vol',
+                       'size_bytes': 4 * console.GIB, 'state': 'available'}
+                return MagicMock(returncode=0, stdout=json.dumps(vol), stderr='')
+            if sub == 'create':
+                return MagicMock(returncode=0, stdout=json.dumps({'id': 'op-ok', 'sandbox_id': 'sbx-ok', 'state': 'pending', 'action': 'create'}), stderr='')
+            raise AssertionError('unexpected cmd ' + repr(cmd))
+
+        real_persist = console_sso.UserLab.persist
+        persist_calls = 0
+
+        def fail_second_persist(lab_self):
+            nonlocal persist_calls
+            persist_calls += 1
+            if persist_calls == 2:
+                raise OSError('post-create disk full')
+            return real_persist(lab_self)
+
+        payload = {**self.body(), 'name': 'diskbox', 'auto_bds_volume': True, 'disk_gib': 4, 'request_id': 'req-r2-p102'}
+        with patch('console_sso.subprocess.run', side_effect=fake_run), \
+             patch.object(console_sso.UserLab, 'persist', fail_second_persist):
+            with self.assertRaises(console.APIError) as caught:
+                self.app.create(payload)
+            self.assertEqual((caught.exception.status, caught.exception.volume_id, caught.exception.uncertain),
+                             (503, 'vol-id1', True))
+            self.assertEqual(vol_create_calls, 1)
+
+        # Second same-key request reconstructs a fresh UserLab reading real lab.json from disk.
+        # Must return 409 result_unknown and NEVER invoke volume create a second time!
+        with patch('console_sso.subprocess.run', side_effect=fake_run):
+            with self.assertRaises(console.APIError) as caught2:
+                self.app.create(payload)
+            self.assertEqual((caught2.exception.status, caught2.exception.code), (409, 'result_unknown'))
+            self.assertEqual(vol_create_calls, 1)
+
+            # Unrelated new-key create must NOT be blocked by the creating_volume receipt.
+            op = self.app.create({**self.body(), 'name': 'otherbox', 'request_id': 'req-r2-unrelated'})
+            self.assertEqual(op['id'], 'op-ok')
+            self.assertEqual(vol_create_calls, 1)
+
+    def test_r2_p1_03_cleanup_persist_failure_returns_503_and_self_heals_for_new_keys(self):
+        cfg = self.state / 'client.json'
+        cfg.write_text('{}')
+        self.app.lab = lambda: console_sso.UserLab(self.state, cfg)
+        nodes_json = json.dumps([project_bds_node('node-one', bds=True, owner_kind='project')])
+        stderr_429 = json.dumps({'error': {'code': 'transient', 'http_status': 429, 'exit_code': 75,
+                                           'message': 'control request failed (429 rate_limited): busy'}})
+        create_should_429 = True
+
+        def fake_run(cmd, **kwargs):
+            sub = cmd[4]
+            if sub in ('operations', 'list'):
+                return MagicMock(returncode=0, stdout='[]', stderr='')
+            if sub == 'nodes':
+                return MagicMock(returncode=0, stdout=nodes_json, stderr='')
+            if sub == 'volume' and cmd[5] == 'create':
+                return MagicMock(returncode=0, stdout=json.dumps({'id': 'vol-id1', 'project': 'poc', 'name': 'b-vol', 'size_bytes': 4 * console.GIB, 'state': 'available'}), stderr='')
+            if sub == 'create':
+                if create_should_429:
+                    return MagicMock(returncode=75, stdout='', stderr=stderr_429)
+                return MagicMock(returncode=0, stdout=json.dumps({'id': 'op-healed', 'sandbox_id': 'sbx-healed', 'state': 'pending', 'action': 'create'}), stderr='')
+            raise AssertionError('unexpected cmd ' + repr(cmd))
+
+        real_persist = console_sso.UserLab.persist
+        persist_calls = 0
+
+        def fail_cleanup_persist(lab_self):
+            nonlocal persist_calls
+            persist_calls += 1
+            # Calls 1 (pre-persist) and 2 (post-create persist) succeed; calls 3 & 4 (cleanup retries) fail!
+            if persist_calls >= 3:
+                raise OSError('cleanup persist failed')
+            return real_persist(lab_self)
+
+        with patch('console_sso.subprocess.run', side_effect=fake_run), \
+             patch.object(console_sso.UserLab, 'persist', fail_cleanup_persist):
+            with self.assertRaises(console.APIError) as caught:
+                self.app.create({**self.body(), 'name': 'box-429', 'auto_bds_volume': True, 'disk_gib': 4, 'request_id': 'req-r2-p103'})
+            self.assertEqual(caught.exception.status, 503)
+            self.assertEqual(caught.exception.code, 'persistence_failed')
+            self.assertEqual(caught.exception.volume_id, 'vol-id1')
+            self.assertIs(caught.exception.persistence_failed, True)
+
+        # Disk recovers; fresh UserLab reloads stale intent from disk -> reconcile self-heals it so unrelated new key succeeds!
+        create_should_429 = False
+        with patch('console_sso.subprocess.run', side_effect=fake_run):
+            op = self.app.create({**self.body(), 'name': 'box-after', 'request_id': 'req-r2-p103-new'})
+            self.assertEqual(op['id'], 'op-healed')
+            manifest = json.loads((self.state / 'lab.json').read_text())
+            stale = [i for i in manifest['create_intents'] if i.get('idempotency_key') == 'req-r2-p103']
+            self.assertEqual(stale, [])
+
+    def test_r2_p2_04_concurrent_lock_domains_reconcile_merges_volume_receipts(self):
+        # Write initial manifest with 1 intent and 1 receipt.
+        lab_a = console.Lab(self.state)
+        lab_a.data['create_intents'] = [{'actor': 'alice', 'name': 'box-a', 'node': 'node-one', 'idempotency_key': 'req-a'}]
+        lab_a.data['volume_receipts'] = [{
+            'project': 'poc', 'actor': 'alice', 'idempotency_key': 'req-r1',
+            'fingerprint_hash': 'h1', 'status': 'rejected', 'volume_id': 'vol-r1',
+            'updated_at': '2026-01-01T00:00:00+00:00', 'terminal': False,
+        }]
+        lab_a.persist()
+
+        # Snapshot domain reads stale lab_a BEFORE another process persists a second receipt req-r2.
+        stale_lab = console.Lab(self.state)
+        other_proc_lab = console.Lab(self.state)
+        other_proc_lab.data['volume_receipts'].append({
+            'project': 'poc', 'actor': 'alice', 'idempotency_key': 'req-r2',
+            'fingerprint_hash': 'h2', 'status': 'creating_volume', 'volume_id': None,
+            'updated_at': '2026-01-01T00:01:00+00:00', 'terminal': False,
+        })
+        self.app.persist_manifest(other_proc_lab)
+
+        # Now stale_lab runs reconcile() (triggering a write to lab.json); req-r2 MUST NOT be clobbered!
+        self.app.reconcile(stale_lab, [{'id': 'op-a', 'action': 'create', 'actor': 'alice',
+                                        'idempotency_key': 'req-a', 'sandbox_id': 'sbx-a', 'state': 'running'}])
+        reloaded = json.loads((self.state / 'lab.json').read_text())
+        keys = {r['idempotency_key'] for r in reloaded.get('volume_receipts', [])}
+        self.assertEqual(keys, {'req-r1', 'req-r2'})
+
+    def test_r2_p3_01_volume_receipts_compaction_bounds_terminal_entries(self):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        receipts = [
+            {'project': 'poc', 'actor': 'alice', 'idempotency_key': 'req-active', 'status': 'creating_volume',
+             'volume_id': None, 'updated_at': now.isoformat(), 'terminal': False},
+            {'project': 'poc', 'actor': 'alice', 'idempotency_key': 'req-rejected', 'status': 'rejected',
+             'volume_id': 'vol-rej1', 'updated_at': now.isoformat(), 'terminal': False},
+        ]
+        for i in range(300):
+            ts = (now - datetime.timedelta(minutes=300 - i)).isoformat()
+            receipts.append({
+                'project': 'poc', 'actor': 'alice', 'idempotency_key': f'req-done-{i}',
+                'fingerprint': {'name': f'box-{i}'}, 'status': 'succeeded', 'volume_id': f'vol-done{i}',
+                'updated_at': ts, 'terminal': True,
+            })
+        compacted = console.compact_volume_receipts(receipts, now=now)
+        active = [r for r in compacted if not r.get('terminal')]
+        terminal = [r for r in compacted if r.get('terminal')]
+        self.assertEqual(len(active), 2)
+        self.assertEqual(len(terminal), console.MAX_TERMINAL_RECEIPTS)
+        self.assertTrue(all('fingerprint' not in r and r.get('fingerprint_hash') for r in terminal))
+
+    def test_r2_p3_02_structured_503_with_rate_limited_text_never_becomes_429(self):
+        for msg in (
+            'control request failed (503 rate_limited): overloaded',
+            'control request failed (429 rate_limited): spoofed text',
+        ):
+            stderr = json.dumps({'error': {'code': 'transient', 'http_status': 503, 'exit_code': 75, 'message': msg}})
+            err = console.parse_cli_error(stderr)
+            self.assertIsNotNone(err)
+            self.assertEqual((err.status, err.code), (503, 'backend_unavailable'))
+
+            cfg = self.state / 'client.json'
+            cfg.write_text('{}')
+            ulab = console_sso.UserLab(self.state, cfg)
+            with patch('console_sso.subprocess.run', return_value=MagicMock(returncode=75, stdout='', stderr=stderr)):
+                with self.assertRaises(console.APIError) as caught:
+                    ulab.cli('create', 'dev', '--no-wait')
+                self.assertEqual((caught.exception.status, caught.exception.code), (503, 'backend_unavailable'))
 
 
 if __name__ == '__main__':

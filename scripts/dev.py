@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Private, restartable two-agent local laboratory. No cloud or global services."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import math
@@ -14,6 +15,11 @@ import subprocess
 import sys
 import time
 import urllib.request
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT = Path('/private/tmp' if sys.platform == 'darwin' else '/tmp') / (
@@ -35,6 +41,25 @@ def save(path, value):
 
 def load(path):
     return json.loads(Path(path).read_text())
+
+
+@contextmanager
+def manifest_lock(state_dir):
+    """Cross-process advisory file lock guarding lab.json read-modify-write."""
+    if fcntl is None:
+        yield
+        return
+    directory = Path(state_dir)
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(directory / 'lab.json.lock', os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def stamp(pid):
