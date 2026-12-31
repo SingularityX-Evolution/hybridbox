@@ -6,7 +6,7 @@
 
 The vision is the project's headline: *share one computer, use a whole cluster*. Today that means your own and your team's machines. An open community compute pool (milestone **M3**, limited to `S0` public or sanitized workloads) and GPU passthrough with memory snapshots (milestone **M4**) are on the roadmap and are not available yet. Hybridbox is an independent open-source project, not an internal or proprietary component.
 
-**[v0.3.6 (2026-12-30)](CHANGELOG.md#036---2026-12-30)** adds a FUSE storage plugin marketplace. Configure multiple instances with KEK-managed credentials or node-local references. Choose mounts in the console or list plugins with `hbx storage plugins` and repeat `--mount` in `hbx create`. See the [storage guide](https://hybridbox.singularity-x.ai/en/docs/guides/storage/).
+**[v0.3.8 (2026-12-31)](CHANGELOG.md#038---2026-12-31)** enables Block Device Service (BDS) cloud volumes by default on Linux Firecracker and Apple Silicon Mac VZ with online `AutoSeal`, `hbx create --bds`, and Web console **Volumes (BDS)** management. `v0.3.6` added a FUSE storage plugin marketplace (`hbx storage plugins` and repeated `--mount` in `hbx create`). See the [storage guide](https://hybridbox.singularity-x.ai/en/docs/guides/storage/).
 
 With one eligible node and environment, `hbx create dev --egress offline --wait` works without a local manifest. Use `hbx ssh` for [sandbox access](docs/ssh-access.md) and `hbx mcp init` for [agent setup](skills/hybridbox/SKILL.md) with five clients. Operators can set limits on registration and sandbox creation. See the [2026-12-27 Linux and Apple Silicon startup measurements](docs/benchmarks/v0.2-hardware/README.md) for CoW and warm-pool timings.
 
@@ -67,9 +67,9 @@ irm https://hybridbox.singularity-x.ai/install.ps1 | iex
 
 Both scripts resolve the latest tag from [GitHub Releases](https://github.com/SingularityX-Evolution/hybridbox/releases), check the binary against that tag’s `SHA256SUMS` before installation, then run `hbx version`. Set `HBX_VERSION` to pin a published tag or `HBX_INSTALL_DIR` to choose the installation directory. For the source examples below, replace `bin/hbx` with `hbx` if using the installed CLI.
 
-### Homebrew and Scoop (`v0.3.6`)
+### Homebrew and Scoop (`v0.3.8`)
 
-Pinned `v0.3.6` manifests and SHA-256 digests from the release `SHA256SUMS` are in [`packaging/`](packaging/README.md). The packages install no background services or telemetry. Until Hybridbox is available in `homebrew-core` or Scoop `main`, use a local Homebrew tap or Scoop manifest.
+Pinned `v0.3.8` manifests and SHA-256 digests from the release `SHA256SUMS` are in [`packaging/`](packaging/README.md). The packages install no background services or telemetry. Until Hybridbox is available in `homebrew-core` or Scoop `main`, use a local Homebrew tap or Scoop manifest.
 
 ```sh
 # macOS (Apple Silicon) or Linux (x86-64, arm64) via a local Homebrew tap

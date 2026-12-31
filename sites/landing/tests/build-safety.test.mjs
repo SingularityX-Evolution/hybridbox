@@ -84,7 +84,7 @@ test('buildSite succeeds for new, empty, and marker-managed directories and writ
       const app = JSON.parse(match[1])['@graph'].find((node) => node['@type'] === 'SoftwareApplication');
       assert.equal(app?.softwareVersion, VERSION);
       assert.equal(app?.datePublished, RELEASE_DATE);
-      for (const term of ['FUSE', 'KEK', 'hbx storage plugins', '--mount', 'Unix', 'SSH', 'creator_forward_failed', 'WebSocket', 'mihomo', 'BDS', 'hbx volume', 'hbx create --volume', 'HTTP/2', file.startsWith('zh/') ? '30 秒' : '30-second']) {
+      for (const term of ['AutoSeal', 'hbx create --bds', 'FUSE', 'KEK', 'hbx storage plugins', '--mount', 'Unix', 'SSH', 'creator_forward_failed', 'WebSocket', 'mihomo', 'BDS', 'hbx volume', 'hbx create --volume', 'HTTP/2', file.startsWith('zh/') ? '30 秒' : '30-second']) {
         assert.ok(app?.releaseNotes?.includes(term), `${file} missing ${term}`);
       }
       assert.equal(/\p{Script=Han}/u.test(app.releaseNotes), file.startsWith('zh/'), file);
@@ -101,7 +101,7 @@ test('buildSite succeeds for new, empty, and marker-managed directories and writ
     for (const file of ['llms.txt', 'llms-full.txt', ...docs]) {
       const body = await readFile(join(empty, file), 'utf8');
       if (file.startsWith('llms')) {
-        for (const term of ['FUSE', 'KEK', 'hbx storage plugins', '--mount', 'BDS', 'hbx volume', 'creator_forward_failed', 'WebSocket', 'HTTP/2', 'mihomo', '30-second', '2026-12-27']) assert.ok(body.includes(term), `${file} missing ${term}`);
+        for (const term of ['AutoSeal', 'hbx create --bds', 'FUSE', 'KEK', 'hbx storage plugins', '--mount', 'BDS', 'hbx volume', 'creator_forward_failed', 'WebSocket', 'HTTP/2', 'mihomo', '30-second', '2026-12-27']) assert.ok(body.includes(term), `${file} missing ${term}`);
       }
       for (const fact of [`v${VERSION}`, RELEASE_DATE, 'hbx create --volume', 'hbx ssh', 'hbx mcp init']) {
         assert.ok(body.includes(fact), `${file} missing ${fact}`);

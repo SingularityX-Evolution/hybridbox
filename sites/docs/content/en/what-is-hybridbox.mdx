@@ -61,6 +61,8 @@ See [Core concepts](/en/docs/concepts/) for the objects and their lifecycles, an
 | `v0.3.4` | 2026-12-30 | Healthy creator WebSocket sessions survive the 30-second HTTP deadline. Control drains sessions on writer retirement or shutdown. Managed Clash distinguishes a normal shutdown from an unexpected `mihomo` exit. |
 | `v0.3.5` | 2026-12-30 | The agent validates the creator egress socket before SSH reverse forwarding, tracks each outbound stream during drain and redacts accept errors. |
 | `v0.3.6` | 2026-12-30 | FUSE storage plugin marketplace, KEK-managed credentials and multiple mounts with `hbx create` |
+| `v0.3.7` | 2026-12-31 | Default BDS cloud volumes across Linux Firecracker and Apple Silicon Mac VZ (`/dev/vdb` at `/workspace`), `hbx create --bds`, and Web console **Volumes (BDS)** management |
+| `v0.3.8` | 2026-12-31 | BDS online `AutoSeal` (`128 MiB` `CachePages`, `256 MiB` WAL) to prevent dirty-page and WAL exhaustion during `>= 2–4 GiB` `mkfs.ext4` and normal checkpoints (full index still bounded at `883,009` entries / ~`3.37 GiB`), plus NBD listener interruption outside `mu`/`admissionMu` on `Close()` or `SealAndClose` cancellation |
 
 Release notes are in [CHANGELOG.md](https://github.com/SingularityX-Evolution/hybridbox/blob/main/CHANGELOG.md) and on [GitHub Releases](https://github.com/SingularityX-Evolution/hybridbox/releases).
 

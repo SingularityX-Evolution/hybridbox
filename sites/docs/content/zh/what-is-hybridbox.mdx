@@ -61,6 +61,8 @@ Hybridbox 是 GitHub 上独立的 MIT 开源项目，不是任何内部或私有
 | `v0.3.4` | 2026-12-30 | 创建者 WebSocket 会话不再每 30 秒被中断。控制面在写入端退出或服务关闭时清理会话。托管 Clash 可区分正常停机与 `mihomo` 意外退出。 |
 | `v0.3.5` | 2026-12-30 | 节点代理在建立 SSH 反向转发前校验创建者出网套接字，排空连接时逐条跟踪出站流，并对接入失败日志脱敏。 |
 | `v0.3.6` | 2026-12-30 | FUSE 存储插件市场、KEK 凭据托管与 `hbx create` 多实例挂载 |
+| `v0.3.7` | 2026-12-31 | Linux Firecracker 与 Apple Silicon Mac VZ 默认启用 BDS 云盘（`/dev/vdb` 挂载 `/workspace`）、`hbx create --bds` 与 Web 控制台**云盘 (BDS)** 管理 |
+| `v0.3.8` | 2026-12-31 | BDS 在线 `AutoSeal`（`128 MiB` `CachePages`、`256 MiB` WAL），防止 `>= 2–4 GiB` `mkfs.ext4` 与常规检查点耗尽脏页或 WAL 预算（完整索引仍限 `883,009` 项 / 约 `3.37 GiB`），并在 `Close()` 或 `SealAndClose` 取消时经 `listenerMu` 在 `mu`/`admissionMu` 锁外中断 NBD 监听器 |
 
 发行说明见 [CHANGELOG.md](https://github.com/SingularityX-Evolution/hybridbox/blob/main/CHANGELOG.md) 与 [GitHub Releases](https://github.com/SingularityX-Evolution/hybridbox/releases)。
 

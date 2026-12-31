@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.8] - 2026-12-31
+
+- `hbx agent` now opens BDS volumes with online `AutoSeal` enabled (`CachePages` set to `128 MiB`, `MaxWALBytes` set to `256 MiB`) to prevent dirty-page and WAL exhaustion during `>= 2–4 GiB` `mkfs.ext4` formatting and normal checkpoints. The full index remains bounded at `883,009` entries (~`3.37 GiB` of distinct covered pages including tombstones; see [`docs/bds-architecture.md`](docs/bds-architecture.md)), beyond which writes still return `ErrFull` (`nbdENOSPC`).
+- BDS serializes online checkpointing and `SealAndClose` with `admissionMu`. On `Close()` or `SealAndClose` context cancellation, it reads the listener handle under a dedicated leaf lock (`listenerMu`) and interrupts the NBD listener outside locks without waiting on volume data (`mu`) or admission (`admissionMu`) locks, fixing the known shutdown waits caused by concurrent writes (`SealAndClose` still waits for already-admitted writes while its context remains live).
+
+## [0.3.7] - 2026-12-31
+
+- Enables Block Device Service (BDS) by default across the control plane, Linux Firecracker node packages, and Apple Silicon Mac VZ (`Lima` 2.2.1 NBD), presenting `/dev/vdb` (`ext4`) automatically mounted at `/workspace`. Clean handoff and release removes the current managed epoch so nodes do not need to retain the full working disk after hibernation, while incomplete cleanup (`volume_cleanup_incomplete`) or failed seal/release may retain local recovery state.
+- Adds **Volumes (BDS)** (`?view=volumes`) to the Web console for volume creation, status and epoch/sequence inspection, two-step fence recovery, and deletion, with **BDS Cloud Volume** selected by default when creating sandboxes on BDS-eligible project nodes.
+- Adds `hbx create --bds` to auto-create and attach a BDS volume sized to `--disk` GiB alongside existing `hbx create --volume VOLUME_ID`. Superseded by `v0.3.8` for default `>= 4 GiB` `mkfs.ext4` formatting.
+
 ## [0.3.6] - 2026-12-30
 
 - Open **Storage Plugins** in the console to browse five FUSE plugins, configure multiple instances per driver and select several mounts when creating a sandbox. Four drivers are available. NervaFS is a preview.
