@@ -7,7 +7,7 @@ description: Hybridbox 每项能力的已上线或路线图状态、首次出现
 
 ## 已上线
 
-`v0.3.8`（2026-12-31）在 `hbx agent` 中启用 BDS 在线 `AutoSeal`（`128 MiB` 缓存、`256 MiB` WAL），配合 `admissionMu` 串行化与无锁 NBD 监听器中断，使默认 `>= 4 GiB` BDS 云盘上的 `mkfs.ext4` 与持续写入能够平滑落盘且不触发 `ErrFull`。
+`v0.3.8`（2026-12-31）在 `hbx agent` 中启用 BDS 在线 `AutoSeal`（`128 MiB` `CachePages`、`256 MiB` WAL），防止 `>= 2–4 GiB` `mkfs.ext4` 格式化及常规检查点期间耗尽脏页或 WAL 预算；完整索引仍受 `883,009` 项上限约束（约 `3.37 GiB` 不同已覆盖页，含墓碑，见 `docs/bds-architecture.md:351-354`），超出后写入仍返回 `ErrFull`（`nbdENOSPC`）。同时通过 `admissionMu` 串行化在线检查点与 `SealAndClose`，在 `Close()` 或 `SealAndClose` 上下文取消时经专用叶锁 `listenerMu` 取出句柄并在锁外中断 NBD 监听器，无需等待卷数据锁（`mu`）或准入锁（`admissionMu`），修复并发写入导致的已知关闭等待（上下文未取消时 `SealAndClose` 仍会等待已准入写入完成）。
 
 `v0.3.7`（2026-12-31）在 Linux Firecracker 与 Apple Silicon Mac VZ 上默认启用 BDS 云盘（`/dev/vdb` 挂载 `/workspace`），新增 `hbx create --bds` 与 Web 控制台**云盘 (BDS)** 管理，并在具备 BDS 能力的项目节点上默认选中 BDS 云盘。
 
@@ -51,8 +51,8 @@ description: Hybridbox 每项能力的已上线或路线图状态、首次出现
 | 托管 Clash 停机处理 | `v0.3.4` | `internal/egress/clash/subscription.go` | 对照 `subscription_test.go` 中父进程取消与代理意外退出的测试 |
 | 创建者出网监听器校验与出站连接计数 | `v0.3.5` | `internal/agent/egress.go`、`internal/egress/tunnel.go` | 参见 `TestCreatorListenerReadiness` 和 `TestCreatorStreamAdmission` |
 | FUSE 存储插件市场、KEK 凭据托管与 `hbx create` 多实例挂载 | `v0.3.6` | `internal/protocol/storage_catalog.go`, `cmd/hbx/storage.go` | [存储指南](/zh/docs/guides/storage/) |
-| Linux Firecracker 与 Apple Silicon Mac VZ 默认 BDS 云盘、`hbx create --bds` 与 Web 控制台**云盘 (BDS)** 管理 | `v0.3.7` | `cmd/hbx/create.go`、`sites/console` | [存储指南](/zh/docs/guides/storage/) |
-| BDS 在线 `AutoSeal`（`128 MiB` 缓存、`256 MiB` WAL）与无锁 NBD 停机中断 | `v0.3.8` | `internal/bds/volume.go`、`internal/bds/listener.go`、`internal/agent/volume.go` | `go test -race ./internal/bds ./internal/agent` |
+| Linux Firecracker 与 Apple Silicon Mac VZ 默认 BDS 云盘、`hbx create --bds` 与 Web 控制台**云盘 (BDS)** 管理 | `v0.3.7` | `cmd/hbx/operations.go`、`sites/console` | [存储指南](/zh/docs/guides/storage/) |
+| BDS 在线 `AutoSeal`（`128 MiB` 缓存、`256 MiB` WAL）与取消时无需等待 `mu`/`admissionMu` 的 NBD 监听器中断 | `v0.3.8` | `internal/bds/volume.go`、`internal/bds/listener.go`、`internal/agent/volume.go` | `go test -race ./internal/bds ./internal/agent` |
 
 ## 路线图
 
