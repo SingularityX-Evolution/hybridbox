@@ -5254,6 +5254,20 @@ test('R2 P2-02: invalid lease timestamps fail closed and disappearing target blo
   await ui.node('volume-recover-form').events.get('submit')({preventDefault() {}});
   assert.equal(posts.length, 0);
   assert.equal(ui.node('volume-recover-error').hidden, false);
+
+  // R3 polish: calling openVolumeRecover directly with a stale/missing target must NOT open the dialog!
+  ui.node('volume-recover-dialog').close();
+  ui.node('volumes-error').hidden = true;
+  ui.openVolumeRecover(expiredVol);
+  assert.equal(ui.node('volume-recover-dialog').open, false);
+  assert.equal(ui.node('volumes-error').hidden, false);
+
+  // If live target is present but no longer eligible (healthy active lease), openVolumeRecover also blocks opening.
+  ui.volumesState.items = [{...expiredVol, recover_eligible: false}];
+  ui.node('volumes-error').hidden = true;
+  ui.openVolumeRecover(expiredVol);
+  assert.equal(ui.node('volume-recover-dialog').open, false);
+  assert.equal(ui.node('volumes-error').hidden, false);
 });
 
 test('console scripts never assign dynamic data via innerHTML', () => {

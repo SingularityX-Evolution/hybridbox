@@ -117,6 +117,10 @@ class UserConsole(Console):
         self.require_write()
         return super().recover_volume_fence(volume_id, body)
 
+    def reconcile_operation(self, body):
+        self.require_write()
+        return super().reconcile_operation(body)
+
     def create(self, body):
         self.require_write()
         return super().create(body)

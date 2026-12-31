@@ -949,4 +949,43 @@ func TestVolumesProxyRoutes(t *testing.T) {
 	if w.Code != 200 || gotMethod != "GET" || gotPath != "/api/volumes" {
 		t.Fatalf("bodyless GET /api/volumes: code=%d got=%s %s", w.Code, gotMethod, gotPath)
 	}
+
+	// POST /api/operations/reconcile enforces the same 64 KiB cap (known and unknown length) and forwards valid bodies.
+	gotMethod, gotPath, gotUpstreamLen = "", "", 0
+	r = httptest.NewRequest("POST", f.s.cfg.PublicOrigin+"/api/operations/reconcile", strings.NewReader(`{"request_id":"req-reconcile1"}`))
+	r.Header.Set("Origin", f.s.cfg.PublicOrigin)
+	r.Header.Set("X-CSRF-Token", csrf)
+	r.AddCookie(cookie)
+	w = httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	if w.Code != 200 || gotMethod != "POST" || gotPath != "/api/operations/reconcile" {
+		t.Fatalf("POST /api/operations/reconcile: code=%d got=%s %s body=%s", w.Code, gotMethod, gotPath, w.Body.String())
+	}
+	gotMethod, gotPath = "", ""
+	r = httptest.NewRequest("POST", f.s.cfg.PublicOrigin+"/api/operations/reconcile", strings.NewReader(oversized))
+	r.Header.Set("Origin", f.s.cfg.PublicOrigin)
+	r.Header.Set("X-CSRF-Token", csrf)
+	r.AddCookie(cookie)
+	w = httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	if w.Code != 413 || gotMethod != "" {
+		t.Fatalf("POST /api/operations/reconcile oversized known-length: code=%d reached=%s", w.Code, gotMethod)
+	}
+	r = httptest.NewRequest("POST", f.s.cfg.PublicOrigin+"/api/operations/reconcile", io.NopCloser(strings.NewReader(chunkedOver)))
+	r.ContentLength = -1
+	r.Header.Set("Origin", f.s.cfg.PublicOrigin)
+	r.Header.Set("X-CSRF-Token", csrf)
+	r.AddCookie(cookie)
+	w = httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	if w.Code != 413 || gotMethod != "" {
+		t.Fatalf("POST /api/operations/reconcile oversized unknown-length: code=%d reached=%s", w.Code, gotMethod)
+	}
+	r = httptest.NewRequest("GET", f.s.cfg.PublicOrigin+"/api/operations/reconcile", strings.NewReader(`{}`))
+	r.AddCookie(cookie)
+	w = httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	if w.Code != 400 || gotMethod != "" {
+		t.Fatalf("GET /api/operations/reconcile non-empty body: code=%d reached=%s", w.Code, gotMethod)
+	}
 }

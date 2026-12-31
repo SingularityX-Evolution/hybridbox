@@ -2884,8 +2884,14 @@ async function deleteVolume(id) {
   }
 }
 function openVolumeRecover(vol) {
-  if (!canWrite() || !app.connected || volumesState.saving || !vol || !volumeIDPattern.test(vol.id) || !volumeRecoverEligible(vol) || !Number.isSafeInteger(vol.writer_epoch) || vol.writer_epoch < 1) return;
-  volumesState.recoverTarget = {id: vol.id, name: vol.name || vol.id, writer_epoch: vol.writer_epoch};
+  if (!canWrite() || !app.connected || volumesState.saving || !vol || !volumeIDPattern.test(vol.id)) return;
+  const live = volumesState.items.find(v => v.id === vol.id);
+  if (!live || live.id !== vol.id || !Number.isSafeInteger(live.writer_epoch) || live.writer_epoch < 1 || !volumeRecoverEligible(live)) {
+    text('volumes-error', live ? t('volumes.recoverLeaseActive') : t('volumes.recoverTargetMissing'));
+    $('volumes-error').hidden = false;
+    return;
+  }
+  volumesState.recoverTarget = {id: live.id, name: live.name || live.id, writer_epoch: live.writer_epoch};
   text('vol-recover-name', volumesState.recoverTarget.name);
   text('vol-recover-id', volumesState.recoverTarget.id);
   text('vol-recover-epoch', String(volumesState.recoverTarget.writer_epoch));

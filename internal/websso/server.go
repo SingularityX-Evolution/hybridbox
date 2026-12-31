@@ -734,7 +734,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			s.files(w, r, v, identity, identityTime)
 			return
 		}
-		if r.URL.Path == "/api/volumes" || strings.HasPrefix(r.URL.Path, "/api/volumes/") {
+		if r.URL.Path == "/api/volumes" || strings.HasPrefix(r.URL.Path, "/api/volumes/") || r.URL.Path == "/api/operations/reconcile" {
 			if r.ContentLength > 64<<10 {
 				fail(w, http.StatusRequestEntityTooLarge, "request body too large")
 				return

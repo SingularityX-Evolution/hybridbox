@@ -127,6 +127,10 @@ class Lab:
         self.data = load(self.manifest) if self.manifest.exists() else None
         if self.data and self.data.get('repository') != str(ROOT):
             raise RuntimeError('Laboratory belongs to a different repository')
+        self._loaded_intents = {
+            action: [dict(item) for item in (self.data.get(action + '_intents') or []) if isinstance(item, dict)]
+            for action in ('create', 'start')
+        } if isinstance(self.data, dict) else {'create': [], 'start': []}
 
     def persist(self):
         save(self.manifest, self.data)
