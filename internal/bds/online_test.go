@@ -473,7 +473,7 @@ func TestAutoSealDrainCancellation(t *testing.T) {
 		backend := &contextHookBackend{
 			ObjectBackend: base,
 			onGet: func(reqCtx context.Context, _ Digest, offset, length int64) ([]byte, bool, error) {
-				if offset == 12 && length == PageSize {
+				if offset == segmentHeader && length == 3*PageSize {
 					once.Do(func() { close(entered) })
 					<-reqCtx.Done()
 					return nil, true, reqCtx.Err()

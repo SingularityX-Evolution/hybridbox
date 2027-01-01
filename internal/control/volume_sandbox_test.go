@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -230,15 +231,28 @@ func TestVolumeReservationCleanup(t *testing.T) {
 }
 
 type headFailure struct {
-	bds.ObjectBackend
-	key bds.Digest
+	*countedObjects
+	key   bds.Digest
+	heads *atomic.Int32
 }
 
 func (h headFailure) Head(ctx context.Context, k bds.Digest) (int64, error) {
+	h.heads.Add(1)
 	if k == h.key {
 		return 0, errors.New("storage unavailable")
 	}
-	return h.ObjectBackend.Head(ctx, k)
+	return h.countedObjects.Head(ctx, k)
+}
+
+// Model a store that reports object size in the same 206 response. The
+// controller must not turn that into another explicit storage HEAD.
+func (h headFailure) GetRangeWithSize(ctx context.Context, k bds.Digest, off, n int64) ([]byte, int64, error) {
+	data, err := h.GetRange(ctx, k, off, n)
+	if err != nil {
+		return nil, 0, err
+	}
+	size, err := h.blobs.Head(ctx, k)
+	return data, size, err
 }
 
 func TestVolumeSandboxHandoff(t *testing.T) {
@@ -256,6 +270,7 @@ func TestVolumeSandboxHandoff(t *testing.T) {
 		t.Fatal(err)
 	}
 	objects := &countedObjects{blobs: bds.NewMemoryBackend()}
+	var heads atomic.Int32
 	unavailable := sha256.Sum256([]byte("unavailable"))
 	create := func(box protocol.Sandbox, token string, want int) protocol.Operation {
 		t.Helper()
@@ -273,7 +288,7 @@ func TestVolumeSandboxHandoff(t *testing.T) {
 		if prefix != "bds/"+v.Project+"/"+v.ID {
 			return nil, errors.New("wrong prefix")
 		}
-		return headFailure{objects, unavailable}, nil
+		return headFailure{objects, unavailable, &heads}, nil
 	}
 	create(first, f.bob, 403)
 	invalid := first
@@ -374,6 +389,7 @@ func TestVolumeSandboxHandoff(t *testing.T) {
 	if err := os.RemoveAll(dir); err != nil {
 		t.Fatal(err)
 	}
+	heads.Store(0)
 	objects.gets.Store(0)
 	objects.pages.Store(0)
 	two := launch(&b, second, 2, t.TempDir())
@@ -391,8 +407,8 @@ func TestVolumeSandboxHandoff(t *testing.T) {
 			t.Fatal("remote data mismatch", err)
 		}
 	}
-	if objects.pages.Load() != 1 {
-		t.Fatal("page cache miss")
+	if objects.pages.Load() != 1 || heads.Load() != 1 {
+		t.Fatalf("expected one index HEAD and one data GET, got %d HEADs and %d page GETs", heads.Load(), objects.pages.Load())
 	}
 	// Restore the probe fixture cleared by the lifecycle-only reports.
 	if err := put(f.s.store.db, "node", a.node.ID, a.node); err != nil {

@@ -151,6 +151,18 @@ func (s *Server) volumeObject(w http.ResponseWriter, r *http.Request, a actor, i
 		}
 		err = objects.PutImmutable(ctx, digest, data)
 	case "GET", "HEAD":
+		// S3 returns the exact object length in Content-Range. Forward that
+		// validated total without probing the same object before every GET.
+		if reader, ok := objects.(bds.SizedRangeReader); ok && r.Method == "GET" {
+			data, size, err = reader.GetRangeWithSize(ctx, digest, start, end-start+1)
+			if errors.Is(err, bds.ErrRange) {
+				return fail(416, "invalid_range", "object bounds exceeded")
+			}
+			if err != nil || size <= end || size > bds.MaxObjectBytes || int64(len(data)) != end-start+1 {
+				return serviceError
+			}
+			break
+		}
 		size, err = objects.Head(ctx, digest)
 		if r.Method == "HEAD" && errors.Is(err, os.ErrNotExist) {
 			if err = recheck(); err != nil {

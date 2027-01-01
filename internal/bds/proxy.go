@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 )
 
 const MaxObjectBytes = maxObject
@@ -72,31 +73,44 @@ func (p *ProxyBackend) Head(ctx context.Context, k Digest) (int64, error) {
 	return r.ContentLength, nil
 }
 
+// Parse one canonical, bounded Content-Range. The caller independently
+// validates the total against its object or segment metadata.
+func rangeTotal(h http.Header, interval string, end int64) (int64, error) {
+	raw, ok := strings.CutPrefix(h.Get("Content-Range"), "bytes "+interval+"/")
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if !ok || len(h.Values("Content-Range")) != 1 || err != nil ||
+		n < end || n > maxObject || strconv.FormatInt(n, 10) != raw {
+		return 0, ErrCorrupt
+	}
+	return n, nil
+}
+
 func (p *ProxyBackend) GetRange(ctx context.Context, k Digest, off, n int64) ([]byte, error) {
+	return checkedRange(ctx, p, k, off, n)
+}
+
+func (p *ProxyBackend) GetRangeWithSize(ctx context.Context, k Digest, off, n int64) ([]byte, int64, error) {
 	if off < 0 || n <= 0 || n > maxObject || off > maxObject-n {
-		return nil, ErrRange
-	}
-	size, err := p.Head(ctx, k)
-	if err != nil {
-		return nil, err
-	}
-	if off+n > size {
-		return nil, ErrCorrupt
+		return nil, 0, ErrRange
 	}
 	interval := fmt.Sprintf("%d-%d", off, off+n-1)
 	r, err := p.request(ctx, "GET", k, nil, interval)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer r.Body.Close()
-	if r.StatusCode != 206 || r.ContentLength != n || len(r.Header.Values("Content-Range")) != 1 || r.Header.Get("Content-Range") != "bytes "+interval+"/"+strconv.FormatInt(size, 10) {
-		return nil, fmt.Errorf("%w (GET %d length %d)", errProxy, r.StatusCode, r.ContentLength)
+	if r.StatusCode != 206 || r.ContentLength != n || r.Header.Get("Content-Encoding") != "" {
+		return nil, 0, fmt.Errorf("%w (GET %d length %d)", errProxy, r.StatusCode, r.ContentLength)
+	}
+	total, err := rangeTotal(r.Header, interval, off+n)
+	if err != nil {
+		return nil, 0, err
 	}
 	data, err := io.ReadAll(io.LimitReader(r.Body, n+1))
 	if err != nil || int64(len(data)) != n {
-		return nil, ErrCorrupt
+		return nil, 0, ErrCorrupt
 	}
-	return data, nil
+	return data, total, nil
 }
 
 func (p *ProxyBackend) PutImmutable(ctx context.Context, k Digest, data []byte) error {

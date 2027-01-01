@@ -38,11 +38,11 @@ flowchart TD
     B --> D["macOS 14+ · Virtualization.framework NBD attachment"]
     C --> E["Host NBD server · one bound volume"]
     D --> E
-    E --> F["Ordered WRITE / TRIM → local WAL and dirty pages"]
+    E --> F["Ordered WRITE / TRIM → local WAL and page offsets"]
     F --> G["FUA or FLUSH → sync WAL and witness → local acknowledgement"]
-    G --> H["Explicit Seal → immutable segments and full extent index"]
-    H --> I["Verify objects → epoch and parent CAS → release covered pins"]
-    E --> J["READ → overlay → clean LRU → verified range GET"]
+    G --> H["Seal or AutoSeal → immutable segments and full extent index"]
+    H --> I["Verify objects → epoch and parent CAS → retire published WAL offsets"]
+    E --> J["READ → hot pages or WAL → pinned index → verified range GET"]
     J --> K["S3 or R2 data plane"]
     H --> K
 ```
@@ -81,12 +81,12 @@ It cancels, closes and joins the previous loop before acknowledging the next.
   byte on a private stream and 512 bytes on loopback, preferred alignment is 4 KiB and the maximum request is 32 MiB.
   The export size is a positive multiple of 4 KiB. Check `length <= size -
   offset` after validating the offset to avoid unsigned overflow.
-- Process commands in wire order. One volume mutation lock covers all
-  overlapping ranges, including partial-page read-modify-write. Parallel
-  readers hold a shared lock across every page in a request, including
-  cold misses. This preserves one snapshot but can delay writers and
-  seals. A future multi-queue design must pin the mapping and validate
-  its generation before caching a result. The server echoes the request cookie.
+- Process commands in wire order. Writers and flush barriers share one
+  admission lock, including across a partial-page read-modify-write.
+  Reads release the volume lock during remote I/O. If a mutation overlaps
+  a multi-page read, the reader reapplies the newer WAL pages under the
+  shared lock. If publication also changed the root, the reader retries
+  against the current generation. The server echoes the request cookie.
   Oversized options above 1 MiB and oversized WRITE bodies cause a hard
   disconnect before allocation. Consume bounded invalid WRITE payloads
   before parsing another header. DISC has no reply or implicit seal.
@@ -309,24 +309,53 @@ detect accidental corruption. The design assumes trusted local storage and
 a non-rollbackable head authority. Simultaneous rollback of the WAL and
 witness to an older valid pair requires an external witness to detect.
 
+### Value-Separated WAL Offset Indexing
+
+The [local write-ahead log](../internal/bds/wal.go) stores full page images.
+After the entire frame reaches the file descriptor, the volume records the
+latest position of each dirty page. The 16-byte value holds an 8-byte frame
+offset, a 4-byte CRC32C and two 2-byte fields for the page slot and frame
+page count. A spare count bit marks a zero page, including a full TRIM.
+The logical page number is a separate 8-byte map key. At 4,096 entries,
+`TestWALIndexFootprint` measured approximately 53 bytes per position
+including the key and Go map storage on Go 1.27.2, Darwin arm64. Map
+occupancy and allocator behavior affect this figure.
+
+This index is volatile. Replay verifies the existing SHA-256 chain and
+recreates positions and checksums from the original frames. No sidecar
+or format change is required. A cache miss reads the selected 4 KiB page,
+frame header and commit trailer by offset. The reader checks the logical
+page, count, zero marker and CRC32C over those three pieces. Partial writes
+and partial discards use this same path to recover untouched bytes. Seal
+and Compact check the WAL even for resident pages. A short read or damaged
+page stops I/O and preserves the log for recovery. Eviction never advances
+the durability boundary. FUA and FLUSH still sync the WAL and witness.
+
 ### Pressure and eviction
 
-A sparse dirty map and a clean least-recently-used list share a default
-16,384-page budget (64 MiB of page data). Every dirty page, including a hole,
-consumes a slot until a verified root covers it. Overwriting a pinned page
-replaces its image. A frozen seal may retain the prior image until it
-finishes. Clean misses can be served without caching when all slots are
-pinned. Index metadata, temporary I/O buffers and a frozen snapshot require
-additional memory.
+`Options.CachePages` defaults to 32,768 pages (128 MiB of page data).
+The [cache](../internal/bds/cache.go) keeps recently written pages and
+clean remote pages in separate least-recently-used lists with one shared
+limit. New dirty values and verified read windows evict old clean pages
+first, then the coldest WAL-backed values. The cache reserves space for a
+window as a batch so its pages do not immediately evict each other.
+Only the position remains for an evicted dirty page. Zero pages need no
+resident value. A read can also consume a verified range larger than
+the cache directly from its transfer buffer. Index metadata,
+in-flight requests and temporary packing buffers use additional memory.
 
-Before admitting a mutation, check dirty capacity, index capacity, the
-active WAL limit (default 256 MiB) and the optional `MinFreeBytes` reserve.
-Report `ENOSPC` for capacity rejection. Leave enough disk space for a
-second WAL generation, temporary metadata and filesystem overhead. A
-free-space check is advisory. A subsequent storage failure stops the mount.
-A supervisor must initiate seals before limits are reached, throttle new
-writes as pressure rises and preserve the last recoverable generation if
-the backend stalls.
+`AutoSeal` checks the existing dirty count plus all incoming pages and
+the projected WAL size. If either would exceed its three-quarter threshold
+and there are pending writes, it publishes the prior prefix before appending.
+A single admissible request can span more pages than the hot cache. An
+already empty discard needs no frame on this path. A failed checkpoint
+preserves the WAL and fails the incoming mutation.
+
+With or without automatic publication, the full index capacity, active WAL
+limit (default 256 MiB) and optional `MinFreeBytes` reserve remain hard
+admission limits. Exceeding one returns `ENOSPC`. Leave room for a second
+WAL generation, temporary metadata and filesystem overhead. A free-space
+check is advisory. A subsequent storage failure stops the mount.
 
 ## 3. Immutable segments and persistent extent index
 
@@ -376,7 +405,9 @@ connection reuse. An uncertain DELETE forbids retry.
 Immutable PUT includes the exact content length, `X-Amz-Content-Sha256`
 and `If-None-Match: *`. On conflict, only a byte-identical verified
 readback counts as success. Range GET requires 206 and a single exact
-`Content-Range` matching the interval and HEAD size. Read at most the
+`Content-Range` matching the interval. Whole objects must match the size
+from HEAD. Indexed misses validate the returned total against the pinned
+segment bounds described below. Read at most the
 requested length plus one byte. Reject full-object fallback, wrong totals,
 truncation and extra data. A native claim creates conditionally or advances
 the epoch under `If-Match`. Publication reads the current ETag, validates
@@ -408,26 +439,59 @@ It cannot advance the head. Up to four transfers share the controller
 without holding the routing lock during storage I/O. The controller
 never forwards upstream headers, signed URLs or bucket diagnostics.
 
-### Cold wake
+### Index Pinning
 
-A fresh writer fetches the manifest and verifies the root index. No segment
-is required to start serving requests. Resolve each read against the dirty
-overlay, the immutable mapping and the clean cache. For a mapped cache miss,
-coalesce simultaneous readers of the same page into a single in-flight
-operation. Hold the mapping stable through the fetch and verify the exact
-length and chunk hash before sharing the result.
+The current manifest points to one complete [`BDSIDX01` map](../internal/bds/index.go).
+Opening or recovering a volume checks the root digest, exact length, identity,
+generation, entry order and slot bounds before admitting I/O. A fresh cold
+open needs one length probe and one index GET for a nonempty root. It fetches
+no segments. Seal and Compact parse the verified child index and replace the
+active map only after publication and the local witness switch. Retired
+segments lose their bounds and obsolete cache entries at that switch.
 
-For slot `s`, fetch 4,096 bytes starting at `12 + (s - 1) * 4096`. An HTTP
-adapter must validate the returned interval, response size and status, and
-bound the response body before allocation. See [S3 GetObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
+A live slot gives a minimum segment length. Overwrites can retire the last
+physical slots, so the highest live slot alone cannot give the original
+length. A complete segment readback or the first verified 206 response
+fixes the total for that segment in the active index. The total must cover
+every live slot and fit a 12-byte header plus 1–256 complete pages. Later
+responses must agree. The S3 and scoped proxy transports use the total from
+the same range response, avoiding a separate HEAD on each cold miss. The
+controller can pass that total through after checking the range and lease.
+Generic range calls without an index retain independent size checks.
+
+### Bounded Read-Ahead Coalescing
+
+`Options.ReadAheadBytes` defaults to 256 KiB when nil. A pointer to zero
+disables speculation. Other values must be multiples of 4 KiB from 128 KiB
+through 1 MiB, inclusive. The window includes the requested page. Starting at
+`12 + (slot - 1) * 4096`, scan forward only while both logical pages and
+physical slots are consecutive within the same immutable segment. Stop at a
+hole, TRIM, dirty page, newer mapping, cache hit or in-flight range.
+For example, 64 consecutive 4 KiB cold reads can use a single 256 KiB GET.
+
+Readers reserve all pages in a window before issuing I/O. An overlapping
+reader shares the existing request. The HTTP adapter requires a bounded
+206 response with the exact interval and length. Each page must match its
+own SHA-256 in the pinned index. A failed speculative page stays out of
+the cache. A demand for damaged data fails with `NBD_EIO`. Missing data,
+a short response or a damaged leading page exhausts the three-attempt
+read budget and quarantines the mount. No error can produce a successful
+zero fill. Investigate the failure and verify backend health before
+remounting. See [S3 GetObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
 and the [R2 compatibility matrix](https://developers.cloudflare.com/r2/api/s3/api/).
-An ETag alone is insufficient for chunk verification. Missing data, a short
-response or a bit flip exhausts a budget of three range attempts, returns
-`NBD_EIO` and quarantines the mount. No read error may turn into a
-successful zero fill. A canceled reader leaves the shared fetch running
-until its last waiter cancels. An abandoned fetch cannot populate the
-cache or replace a newer request. Investigate a
-quarantine and verify backend health before remounting.
+
+On return, the reader rechecks every reservation, mapping and WAL override
+under the volume lock. Writes and discards invalidate reservations, so an
+old response cannot overwrite newer data. A canceled waiter detaches and
+the last waiter cancels the request. Closing the volume interrupts all
+shared fetches. During a graceful stop, admitted writes can finish until
+the caller's deadline.
+
+Writers enter `admissionMu` first. A checkpoint drops `mu` before taking
+`sealMu`, which always precedes `mu` during publication. The cache mutex
+comes after `mu`. No remote I/O holds the volume or cache mutex.
+`listenerMu` remains a leaf lock. Interruption releases it before closing
+the listener or waiting for any writer, seal or connection.
 
 ## 4. Single-writer fencing and atomic publication
 
@@ -453,7 +517,7 @@ delete reachable data.
 `bds-volume` in the existing `objects` table. A record starts available,
 at epoch and publication sequence zero with an empty genesis root.
 Capacity must be a positive multiple of 4 KiB up to 1 TiB. The flat index
-and dirty-page limits still bound the populated working set. The server
+still bounds the number of populated pages. The server
 generates a stable `vol-` ID and takes the owner and project from the
 authenticated actor. Owners and operators may mutate volumes. Viewers
 can read within the selected project. The HTTP collection is
@@ -549,21 +613,22 @@ sequenceDiagram
     alt Both predicates still hold
         H-->>W: Published
         W->>L: Persist suffix above S and switch witness
-        W->>L: Retire old generation and release covered pins
+        W->>L: Retire old generation and drop published WAL offsets
     else Stale or unknown outcome
         H-->>W: Conflict or missing acknowledgement
         W->>L: Preserve WAL and reconcile before reuse
     end
 ```
 
-1. Serialize seals. Under the mutation lock, sync the high-water mark, retain
-   immutable page buffers and copy the mapping, sequence, chain and WAL cut.
-   Release the lock for remote I/O.
+1. Serialize seals. Under the mutation lock, sync the high-water mark and
+   copy the page offsets, extent map, sequence, chain and WAL cut. Keep the
+   descriptor open while staging one segment at a time from the frozen
+   prefix. Release the mutation lock for packing and remote I/O.
 2. Pack dirty nonzero pages in logical order and emit tombstones for zero
    pages. Upload missing segments and the new index. Verify the index digest
    and every referenced segment and chunk, including inherited extents.
    This conservative full verification trades seal bandwidth for a simple
-   reachability invariant. Any upload or verification failure keeps the pins.
+   reachability invariant. Failed uploads or checks leave the WAL intact.
 3. Call `CompareAndSwapManifest(VolumeID, WriterEpoch, ExpectedParentRoot,
    NewRoot)`. The authority checks identity, epoch and current root together.
    The new index must match the volume, size, publishing epoch and parent.
@@ -571,9 +636,10 @@ sequenceDiagram
 4. Reacquire the mutation lock. Sync a new WAL generation containing every
    frame after the cut, persist its name, atomically switch the witness and
    sync the directory. Retire the prior generation only after the switch.
-   Release only pages whose latest sequence is at most the frozen sequence.
-   A later overwrite remains pinned. A lost CAS response or failed local
-   switch requires recovery against the authoritative head.
+   Drop positions before the cut and subtract the cut from every surviving
+   frame offset under the same lock. This retains later overwrites and
+   discards. A lost CAS response or failed local switch requires recovery
+   against the authoritative head, including the same offset adjustment.
 
 For example, writer A holds epoch 1 at root R. Writer B claims epoch 2.
 A's CAS now fails even while the head still equals R. After B publishes T,
@@ -651,8 +717,11 @@ repository toolchain. The tests use temporary directories and loopback
 sockets. They require neither a kernel NBD attachment nor cloud credentials.
 
 ```sh
-go test -p 4 -parallel 4 -race ./internal/bds/...
-go test -p 4 -parallel 4 -race -count=50 -timeout=35m \
+go test -p 2 -parallel 2 -race ./internal/bds/...
+go test -p 2 -parallel 2 -race -count=5 -v \
+  -run 'Test(ColdRangeRequests|Pinned|ReadAhead|ReadAcrossWindows|WAL|ConcurrentSeal)' \
+  ./internal/bds/...
+go test -p 2 -parallel 2 -race -count=50 -timeout=35m \
   -run 'Test(LeaseFence|S3|Compact|Kernel|BDS|NBDCommandFlags)' \
   ./internal/bds/... ./internal/runtime/firecracker/...
 ```
