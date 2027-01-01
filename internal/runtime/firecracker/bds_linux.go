@@ -141,7 +141,10 @@ func (h *Helper) serveDrive(ctx context.Context, r fcRecord, in driveInput, proc
 	const ttl = 30 * time.Second
 	f := bds.NewLeaseFence(1, ttl)
 	defer f.Revoke()
-	v, err := bds.Open(ctx, bds.Options{Backend: b, Directory: wal, VolumeID: in.ID, WriterEpoch: 1, Size: policy.Size, Create: create, Fence: f})
+	// The local-only disk and its WAL share a failure domain. Shipping a
+	// second copy here would consume scratch space without surviving host loss.
+	v, err := bds.Open(ctx, bds.Options{Backend: b, Directory: wal, VolumeID: in.ID, WriterEpoch: 1, Size: policy.Size, Create: create, Fence: f,
+		MicroSegmentInterval: new(time.Duration)})
 	if err != nil {
 		return err
 	}

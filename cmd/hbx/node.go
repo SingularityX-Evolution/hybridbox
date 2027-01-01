@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/agent"
+	"github.com/SingularityX-Evolution/hybridbox/internal/bds"
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/component"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
@@ -201,6 +202,11 @@ func (a *app) agentConfig(args []string) (agent.Config, error) {
 }
 func (a *app) parseAgent(args []string, supervised *[]string) (agent.Config, error) {
 	fs := a.flags("agent")
+	volumeCache := volumeCacheFlags(fs)
+	volumeInterval := fs.Duration("bds-wal-upload-interval", 1500*time.Millisecond, "background BDS log upload interval (zero disables)")
+	segmentBytes := fs.Int("bds-wal-segment-bytes", 2<<20, "maximum encoded BDS recovery object size (1 to 4 MiB)")
+	segmentLimit := fs.Int("bds-wal-segment-limit", bds.MaxRecoverySegments, "consolidate after this many recovery objects")
+	classicRoots := fs.Bool("bds-classic-roots", false, "write BDSIDX01 roots for older readers")
 	supervise := fs.Bool("supervise", false, "supervise the enrolled user agent")
 	a.updateGlobals(fs)
 	updateMode := fs.String("update-mode", os.Getenv("HBX_UPDATE_MODE"), "local preference: off, notify, security-only or auto-minor")
@@ -239,6 +245,8 @@ func (a *app) parseAgent(args []string, supervised *[]string) (agent.Config, err
 		return agent.Config{}, errors.New("invalid --cow-mode")
 	}
 	switch {
+	case *volumeInterval < 0 || *segmentBytes < 1<<20 || *segmentBytes > 4<<20 || *segmentLimit < 1 || *segmentLimit > bds.MaxRecoverySegments:
+		return agent.Config{}, usageError("invalid BDS recovery interval, segment size or segment limit")
 	case *maxVMs < 0 || *maxVMs > 1024:
 		return agent.Config{}, usageError("--max-vms must be between 0 and 1024")
 	case *maxDisk < 0 || *maxDisk > 1024*1024:
@@ -279,6 +287,7 @@ func (a *app) parseAgent(args []string, supervised *[]string) (agent.Config, err
 	cfg.LimitsFile = *limitsFile
 	cfg.StorageEndpointsFile = *endpoints
 	cfg.HostStorageFile = *hostStorage
+	cfg.Volumes = agent.VolumeSettings{Cache: *volumeCache, UploadInterval: volumeInterval, SegmentBytes: *segmentBytes, SegmentLimit: *segmentLimit, ClassicRoots: *classicRoots}
 	cfg.EgressPolicyFile = *egressPolicy
 	cfg.VsockEndpointsFile = *vsock
 	cfg.VMLimits = protocol.VMLimits{MaxVCPUPerVM: *vmCPU, MaxMemoryMiBPerVM: *vmMem, MaxDiskGiBPerVM: *vmDisk}

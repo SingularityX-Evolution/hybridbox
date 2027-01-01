@@ -33,6 +33,9 @@ func (p *ProxyBackend) request(ctx context.Context, method string, k Digest, dat
 		return nil, ErrRange
 	}
 	req.Header.Set(LeaseHeader, p.Lease)
+	if originRequired(ctx) {
+		req.Header.Set("Cache-Control", "no-cache")
+	}
 	if interval != "" {
 		req.Header.Set("Range", "bytes="+interval)
 	}

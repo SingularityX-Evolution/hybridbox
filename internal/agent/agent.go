@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/agent/sshconfirm"
+	"github.com/SingularityX-Evolution/hybridbox/internal/bds"
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/component"
 	"github.com/SingularityX-Evolution/hybridbox/internal/diag"
@@ -46,6 +47,7 @@ type observed struct {
 	State                protocol.RuntimeState
 }
 type agent struct {
+	volumeCache        *bds.DiskCache
 	drain              drainState
 	watch              watchState
 	reporter           client.Reporter
@@ -151,7 +153,12 @@ func Run(parent context.Context, c Config) (returnErr error) {
 		return err
 	}
 	defer cc.Close()
-	a := &agent{digest: component.PinExecutable(), cfg: c, control: cc, recipes: recipes, endpoints: endpoints, public: ed25519.PublicKey(pub), journal: j, journalDir: jdir, runtimes: map[string]protocol.Runtime{
+	cache, err := bds.OpenDiskCache(c.Volumes.Cache)
+	if err != nil {
+		return err
+	}
+	defer cache.Close()
+	a := &agent{volumeCache: cache, digest: component.PinExecutable(), cfg: c, control: cc, recipes: recipes, endpoints: endpoints, public: ed25519.PublicKey(pub), journal: j, journalDir: jdir, runtimes: map[string]protocol.Runtime{
 		"mac-vz": macvz.New(c.macVZConfig()),
 		"linux-firecracker": firecracker.New(firecracker.Config{
 			StateDir: filepath.Join(c.RuntimeStateDir, "firecracker"), HelperBinary: c.HostHelperPath,

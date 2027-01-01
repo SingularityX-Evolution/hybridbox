@@ -13,20 +13,21 @@ The engine may import the Go standard library and its own subpackages.
 Control-plane and runtime integrations stay outside that boundary.
 The lightweight CLI talks to the volume API without linking the engine.
 
-The central contract is the difference between **locally stable** and
-**published**. A client can observe three distinct milestones.
+A client can observe four milestones. The last two require a successful
+head transaction at the authoritative store.
 
 | Successful operation | What survives | Recovery source |
 | --- | --- | --- |
 | Ordinary WRITE or TRIM | Visible to subsequent reads. A crash may discard a suffix. | Any intact consecutive WAL prefix |
 | FUA write or FLUSH | All covered mutations on the original intact storage, assuming the filesystem and device honor sync and atomic rename | Published root plus validated local WAL |
+| Background log publication | The consecutive prefix through the confirmed recovery sequence | Published root and the linked recovery objects |
 | Seal | The frozen high-water mark on a different host, subject to backend durability | Authoritative manifest and its immutable objects |
 
 The memory backend loses its objects on process exit. A local directory backend
 shares its filesystem's failure domain. A deployment promising survival of host
 loss must place the object store and head authority in independent failure
-domains. Until a seal succeeds, losing the WAL medium can lose locally
-acknowledged data. An application-consistent snapshot additionally needs a
+domains. Losing the WAL medium can lose locally acknowledged writes after
+the last successful log or root publication. An application-consistent snapshot additionally needs a
 guest quiesce protocol.
 
 ## 1. Protocol and barrier chain
@@ -40,10 +41,13 @@ flowchart TD
     D --> E
     E --> F["Ordered WRITE / TRIM → local WAL and page offsets"]
     F --> G["FUA or FLUSH → sync WAL and witness → local acknowledgement"]
-    G --> H["Seal or AutoSeal → immutable segments and full extent index"]
-    H --> I["Verify objects → epoch and parent CAS → retire published WAL offsets"]
+    G -.-> L["Background worker → verified log objects → advance recovery tip"]
+    G --> H["Seal or AutoSeal → inline root or segments and full extent index"]
+    H --> I["Verify objects → epoch, parent and tip CAS → retire covered data"]
+    L --> K
     E --> J["READ → hot pages or WAL → pinned index → verified range GET"]
-    J --> K["S3 or R2 data plane"]
+    J --> M["Optional local object cache"]
+    M --> K["S3 or R2 data plane"]
     H --> K
 ```
 
@@ -309,6 +313,78 @@ detect accidental corruption. The design assumes trusted local storage and
 a non-rollbackable head authority. Simultaneous rollback of the WAL and
 witness to an older valid pair requires an external witness to detect.
 
+### Hash-Chained WAL Micro-Segments
+
+The [uploader](../internal/bds/shipping.go) runs once per mounted volume
+when its authority supports `RecoveryStore`. It wakes every 1.5 seconds or
+when a local barrier leaves at least 2 MiB of unshipped WAL bytes. Idle
+volumes upload nothing. Only the durable witness advances eligibility.
+An unsynced suffix remains local. A notification is nonblocking, including
+when the worker is already busy. Slow object storage can widen the recovery
+window beyond the normal 1–3 second target. Measure publication lag and
+throughput on the intended storage before promising a recovery objective.
+The local-only Firecracker drive explicitly disables the uploader because
+its directory store and WAL share the same host. Managed volumes use the
+agent settings below.
+
+| Engine option | Managed agent flag | Meaning |
+| --- | --- | --- |
+| `MicroSegmentInterval` | `--bds-wal-upload-interval` | Nil selects 1.5 seconds. Explicit zero disables new background uploads. |
+| `MicroSegmentBytes` | `--bds-wal-segment-bytes` | Encoded object ceiling, 1–4 MiB inclusive. Default 2 MiB. |
+| `MaxMicroSegments` | `--bds-wal-segment-limit` | Consolidate at 1–64 objects. Default 64. |
+
+The [recovery format](../internal/bds/recovery.go) uses big-endian integers.
+The object address is SHA-256 of the entire encoding. The header starts
+with `BDSWSEG1`, a 32-byte volume key, volume size and writer epoch (u64),
+one-based object number (u32), first and last WAL sequences (u64) and a
+32-byte `PrevChainDigest`. The first link must equal the current root
+(including the zero genesis root). Each later link must equal the immediately
+preceding object address. Three u32 fields give the fragmented frame size,
+fragment offset and payload length. A CRC32C over header and payload ends
+each object. The complete envelope adds 124 bytes.
+
+Each encoded frame carries sequence and first page (u64), page count
+(u32), consecutive page images and CRC32C over those fields. Zero images
+retain TRIM semantics. Normal objects hold one or more whole frames and
+set the two fragment fields to zero. A single oversized request occupies
+a consecutive group of objects for that sequence. Byte offsets must start
+at zero and cover the frame exactly once. Only one head transaction can
+expose the entire group. A missing final fragment fails recovery. Frame
+sequences advance by exactly one across complete frames and groups.
+
+The worker takes `sealMu` to pin the WAL file and briefly takes `mu` to
+copy the stable boundary, base, tip and byte offset. It reads and checks
+the original `BDS1` frames, uploads immutable objects and advances the
+head without holding `mu`. A full Seal, AutoSeal or Compact uses the same
+publication lock. The upload loop releases that lock before requesting
+consolidation. New writes and local barriers can proceed during network
+I/O. An epoch conflict fences the old mount. Raw Close cancels the shared
+I/O context and joins the worker before closing the WAL. A timed-out
+SealAndClose cancels the same context before waiting for publication.
+
+A head with a recovery suffix stores its source epoch, last sequence,
+original WAL commit hash, count and ordered object digests. Native reference
+and S3 heads append the two u64 fields, hash, u32 count and 64 digest slots
+(unused slots must be zero) to the original manifest fields under the record
+checksum. S3 keeps the generation and sweep flag after the manifest. A
+head without a suffix retains its original binary layout. The managed
+catalog stores the same information, including only occupied slots, in
+the optional `recovery` JSON property. Old rows need no migration.
+
+On open, pin the base index and verify every linked object against the
+authoritative store, even if new uploads are disabled. Validate identity,
+bounds, ordinal, previous address, sequence continuity, frame CRC32C and
+the reconstructed source-epoch WAL commit hash. Reject any incomplete,
+reordered or damaged chain. A fresh owner stages the verified frames
+under its new epoch, syncs the new file and publishes the witness only
+after the full check. A same-epoch remount checks the corresponding
+durable local frames byte for byte and preserves the later local suffix.
+A new writer consolidates a previous epoch's log before shipping its own
+updates. Reaching the count limit or lacking room for an entire fragment
+group also triggers a full seal. The same CAS that publishes the covering
+root retires the old log. Until then the old root and every linked object
+remain live.
+
 ### Value-Separated WAL Offset Indexing
 
 The [local write-ahead log](../internal/bds/wal.go) stores full page images.
@@ -370,17 +446,81 @@ boundary. The reference stores assume a single trusted namespace.
 | Segment | ASCII `BDSSEG01`, chunk count u32, then 1–256 fixed 4 KiB chunks |
 | Root index header | ASCII `BDSIDX01`, volume key, size u64, publishing epoch u64, high sequence u64, parent root, high chain, entry count u32 |
 | Index entry | Logical page u64, one-based slot u32, segment hash, chunk hash |
-| Reference manifest | Volume key, size u64, current writer epoch u64, root hash, SHA-256 of preceding fields |
+| Inline root | ASCII `BDSIDX02`, same remaining header and entries, followed by the verified inline tail |
+| Recovery log | ASCII `BDSWSEG1`, linked header and frame payload, CRC32C |
+| Reference manifest | Volume key, size u64, current writer epoch u64, root hash, optional recovery head, SHA-256 of preceding fields |
 
 Each index is a complete sparse map with strictly increasing page numbers.
 The parent hash records ancestry. Reads never traverse it. An absent entry
 in a validated full map means an untouched zero page. A slot of zero with
 both digests zero explicitly shadows previous contents. Any other malformed
-entry rejects the mount. The empty root is reserved for a newly created disk.
+entry rejects the mount. An empty base root can still have a recovery suffix.
 The 132-byte header and 76-byte entries allow 883,009 distinct indexed pages
 under the 64 MiB object cap, including tombstones. This limits the reference
 format to about 3.37 GiB of densely touched space. Larger volumes need a
 paged index before production use.
+
+### Inline Tiny-Delta Seal
+
+Seal and AutoSeal first subtract overwritten inline values, then count
+the remaining inline pages and the new nonzero dirty pages. With fewer
+than 16 live values and room under the 64 MiB root limit, one root PUT
+publishes the whole change. TRIMs add only ordinary tombstones. Every
+dirty value, including a tombstone, still passes the WAL readback checks.
+A cold open verifies all inline pages with the root. Accessing them needs
+no additional data GET.
+
+A root carrying values uses `BDSIDX02`. The header and sorted entries
+have the same widths as version 1. Slot `0xffffffff` requires a zero
+segment address and a valid page hash. The tail contains one 4 KiB page
+per such entry, in entry order, with no padding. The decoder checks
+the exact length, each digest and the strict 64 KiB upper bound. A value
+is never inferred from a missing page. At 16 pages, on root space
+pressure or during Compact, pack the retained inline values and changed
+data into ordinary `BDSSEG01` segments. A root without inline values uses
+`BDSIDX01`. Readers accept both versions. `Options.DisableInline` or
+`--bds-classic-roots` on the agent writes classic roots for older readers.
+
+### Verified local object cache
+
+[OpenDiskCache](../internal/bds/disk_cache.go) opens one dedicated private
+directory. Use the same handle in `Options.DiskCache` for trusted volumes
+sharing an immutable namespace, or use `Wrap(backend, scope)` to isolate
+namespaces under a shared byte budget. The agent scopes entries by node
+and volume. The controller scopes them by project and volume. An object
+address alone never grants access to another scope.
+
+Both `hbx agent` and `hbx control serve` accept `--bds-cache-dir`,
+`--bds-cache-bytes` and `--bds-cache-object-bytes`. Omitting the directory
+or setting a nonpositive total budget returns the original backend. The
+per-object limit defaults to 8 MiB and cannot exceed the total budget or
+the engine's object limit. The budget counts encoded file bytes. Reserve
+additional space for filesystem allocation and metadata. Keep this
+directory separate from WAL directories and durable object prefixes.
+
+The cache owner holds an exclusive directory lock. It accepts only private
+directories (0700), regular cache files (0600) and canonical digest names.
+String keys use `sha256:` followed by exactly 64 lowercase hexadecimal
+digits. On startup it removes abandoned staging files and corrupt entries,
+checks each full object digest and rebuilds the least-recently-used order
+from modification times. A local hit moves its entry to the front.
+
+[TieredBackend](../internal/bds/tiered.go) verifies the content hash and
+waits for the upstream immutable PUT before caching a copy. Eviction makes
+room before staging a write. A same-directory temporary file is synced
+and checked before atomic rename. Disk cache failures leave the upstream
+result intact. Whole reads verify SHA-256. Range hits use `ReadAt` for
+only the enclosing 4 KiB blocks, checking hashes derived from the verified
+full object. The returned interval and total length still undergo index
+validation. Any failed local read discards the entry and retries upstream.
+Concurrent cacheable misses share a fill. Over-limit objects use bounded
+upstream ranges. If the authoritative bytes also fail verification, the
+guest receives EIO.
+
+Head checks and publication readback always reach the authoritative store.
+The proxy propagates the verification request with `Cache-Control: no-cache`.
+Both cached and uncached object operations remain inside the controller's
+initial and final lease checks. The local copy is disposable at any time.
 
 ### S3 and R2 storage
 
@@ -389,8 +529,8 @@ paged index before production use.
 addressing. Use path-style addressing for IP literals or dotted bucket
 names. The signed and transmitted host is lowercase and omits port 443.
 Explicit ports must be decimal integers from 1 to 65535 without leading
-zeros. Use one dedicated prefix per native volume. Both segment and
-index blobs use `objects/<sha256>`. Native `head` extends the reference
+zeros. Use one dedicated prefix per native volume. Segments, recovery objects and
+indexes use `objects/<sha256>`. Native `head` extends the reference
 manifest with a generation and a sweep flag under the record checksum.
 Supply static credentials or refresh them per attempt, optionally with a
 session token. The client signs the exact escaped path, query, payload hash,
@@ -441,11 +581,12 @@ never forwards upstream headers, signed URLs or bucket diagnostics.
 
 ### Index Pinning
 
-The current manifest points to one complete [`BDSIDX01` map](../internal/bds/index.go).
+A nonempty root contains one complete [sparse map](../internal/bds/index.go).
 Opening or recovering a volume checks the root digest, exact length, identity,
-generation, entry order and slot bounds before admitting I/O. A fresh cold
-open needs one length probe and one index GET for a nonempty root. It fetches
-no segments. Seal and Compact parse the verified child index and replace the
+generation, entry order and slot bounds before admitting I/O. With the
+disk cache disabled, a cold open needs one length probe and one index GET
+for a nonempty root, plus any active recovery objects. It fetches no
+external page segments. Seal and Compact parse the verified child index and replace the
 active map only after publication and the local witness switch. Retired
 segments lose their bounds and obsolete cache entries at that switch.
 
@@ -498,7 +639,7 @@ the listener or waiting for any writer, seal or connection.
 `VolumeID` is a stable identity independent of node, device name or mount
 point. The authority serializes every claim and manifest change. Create
 requires absence. A cold claim requires the correct size and a strictly
-larger, nonzero `WriterEpoch`. It retains the published root. Reopening an
+larger, nonzero `WriterEpoch`. It retains the root and recovery suffix. Reopening an
 existing WAL requires the exact current epoch. A failed claim or mount
 must be reconciled against the authority before retrying because an epoch
 may already have advanced.
@@ -506,7 +647,7 @@ may already have advanced.
 The reference backend uses a mutex in memory and a directory lock plus
 atomic replacement for cooperating local processes. A cloud implementation
 must provide a linearizable head service or an equivalent conditional update
-of a single record containing **both** epoch and root. A separate lease
+of a single record containing epoch, root and recovery metadata. A separate lease
 check followed by an unconditional object PUT has a race. Credentials for
 uploading immutable blobs must grant no right to replace a manifest or
 delete reachable data.
@@ -538,7 +679,7 @@ unpublished writes is acceptable. Read the current epoch and use
 `hbx volume recover-fence "$volume_id" --writer-epoch "$epoch" --yes`.
 This posts to `/v1/volumes/<id>/recover-fence`. It requires the matching
 expired, unsealed attachment, clears the binding and retains the last
-published root, sequence and epoch. A delayed recovery cannot revoke a
+published root, recovery suffix, sequence and epoch. A delayed recovery cannot revoke a
 successor. Expiry alone never enables takeover.
 
 ### Node sessions and handoff
@@ -547,14 +688,25 @@ The [control handlers](../internal/control/volumes.go) accept POST at
 `/v1/nodes/self/volumes/<id>/<action>`. The client certificate identifies
 the managed node. Each transaction verifies the stored process instance
 and live node lease epoch, then checks the sandbox, owner, project and
-node assignment. A revoked sandbox cannot use the disk.
+node assignment. A revoked sandbox cannot use the disk. The agent declares
+support with `X-HBX-BDS-Recovery: 1` so a legacy server can still parse the
+JSON claim. A server with a managed object backend advertises
+`recovery_version: 1` in its response. Without it the agent disables the
+background worker and writes classic roots. A writer lacking version 1
+support cannot claim a disk with an active recovery suffix.
+
+The controller checks a proposed publication against the scoped origin
+outside the database transaction and dispatcher lock, under the same
+four-transfer limit as the object proxy. It revalidates the complete
+binding and unchanged root and recovery head inside the final transaction.
 
 | Action | Required evidence and effect |
 | --- | --- |
 | claim | Supply the next writer epoch for an available or hibernated disk. Control increments its stored counter by exactly one and marks the attachment unsealed. Only a new grant can initialize an empty WAL. An exact live retry returns the head without extending the deadline or permitting another blank WAL. |
 | renew | Match the entire live binding. The deadline is at most 15 seconds ahead and never exceeds the current node lease. |
-| cas | Match the binding and explicit expected parent root, including the empty string at genesis. Commit a different nonzero lowercase SHA-256 root and increment the publication sequence atomically. This counter counts publications independently of the WAL high-water mark. |
-| release | After quiesce, FLUSH, verified Seal and local close, supply the exact authoritative root. Clear the attachment and transition to hibernated. A new node must claim a higher epoch. |
+| wal | Match the binding, base root and previous tip. Verify and append a contiguous group of recovery objects without changing the root publication counter. |
+| cas | Match the binding, parent root and active recovery tip. Commit a verified child root that covers the recovery suffix, clear the suffix and increment the root publication count atomically. |
+| release | Require an empty recovery suffix. After quiesce, FLUSH, verified Seal and local close, supply the exact authoritative root. Clear the attachment and transition to hibernated. A new node must claim a higher epoch. |
 
 The agent subtracts the entire request round trip from the duration
 between the two server timestamps. It renews on a monotonic clock while
@@ -562,7 +714,7 @@ the session is live, including during publication. A rejection such as
 403 or 409 immediately revokes the fence. Transient retries stop at the
 existing deadline. Closing without hibernating leaves the attachment
 unsealed. A lost CAS response triggers a read through an idempotent claim.
-The same live binding and exact candidate digest must be confirmed before
+The same live binding and exact candidate head must be confirmed before
 checkpointing. An ambiguous result leaves the WAL for reconciliation.
 
 [Cold-wake tests](../internal/control/volumes_test.go) use two enrolled
@@ -609,8 +761,8 @@ sequenceDiagram
     W->>O: Put missing segments and full child index
     Note over W,L: Writes after S continue in the old WAL
     W->>O: Read back index and reachable segments
-    W->>H: CAS VolumeID, WriterEpoch, ExpectedParentRoot, NewRoot
-    alt Both predicates still hold
+    W->>H: Compare volume, epoch, parent and recovery tip, then install child
+    alt All predicates still hold
         H-->>W: Published
         W->>L: Persist suffix above S and switch witness
         W->>L: Retire old generation and drop published WAL offsets
@@ -625,12 +777,14 @@ sequenceDiagram
    descriptor open while staging one segment at a time from the frozen
    prefix. Release the mutation lock for packing and remote I/O.
 2. Pack dirty nonzero pages in logical order and emit tombstones for zero
-   pages. Upload missing segments and the new index. Verify the index digest
+   pages. Inline small changes or upload missing segments and the new index. Verify the index digest
    and every referenced segment and chunk, including inherited extents.
    This conservative full verification trades seal bandwidth for a simple
    reachability invariant. Failed uploads or checks leave the WAL intact.
 3. Call `CompareAndSwapManifest(VolumeID, WriterEpoch, ExpectedParentRoot,
-   NewRoot)`. The authority checks identity, epoch and current root together.
+   NewRoot)` for a root-only publication. With an active recovery log,
+   `CompareAndSwapHead` additionally compares the recovery suffix and
+   requires the new root sequence to cover the last shipped frame.
    The new index must match the volume, size, publishing epoch and parent.
    The successful CAS is the publication point.
 4. Reacquire the mutation lock. Sync a new WAL generation containing every
@@ -666,7 +820,9 @@ when the base chain matches.
 
 1. **Mark.** `PlanGC` is read-only. Validate every active and explicitly
    retained root index, including references from other heads in a shared
-   reference store. Exclude each root and all its segments. Only objects
+   reference store. Exclude each root, its external segments and every
+   verified recovery object, even when the base root is empty. Inline pages
+   have no independent object key. Only objects
    strictly older than the configured positive grace period can appear in
    `Candidates`. Include all ancestor snapshots and reader pins in
    `Retain`. Keep this retention set fixed or discard the plan.
@@ -689,11 +845,17 @@ requires checking the head. No automatic lock expiry is safe.
 Before calling `S3Backend.ReconcileSweep(ctx, retain...)`, stop the old
 collector, confirm that outstanding deletes have settled and supply every
 retained root. Recovery verifies the active and retained indexes and all
-referenced segments, then clears the flag and advances the generation
+referenced segments and the active log, then clears the flag and advances the generation
 under the locked head's ETag. Missing or corrupt data blocks recovery.
 Delegated manifest stores require their own coordination. Provision accurate
 object timestamps and grace exceeding reader, retry and lease windows.
 Exclude out-of-band deletion and lifecycle rules from this namespace.
+
+Managed Type A workspace snapshots and clones copy guest files. They
+hold no independent BDS segment addresses. Their quota and reclamation
+scans use a separate object prefix. The managed BDS proxy offers no DELETE
+operation. A collector for a delegated catalog must mark both the volume
+root and every digest in `recovery.segments` before considering deletion.
 
 ### Delivery slices and acceptance gates
 
@@ -718,6 +880,8 @@ sockets. They require neither a kernel NBD attachment nor cloud credentials.
 
 ```sh
 go test -p 2 -parallel 2 -race ./internal/bds/...
+go test -p 2 -parallel 2 -race -run 'Test(Tiered|Recovery|Inline|Volume)' \
+  ./internal/bds ./internal/control ./internal/agent
 go test -p 2 -parallel 2 -race -count=5 -v \
   -run 'Test(ColdRangeRequests|Pinned|ReadAhead|ReadAcrossWindows|WAL|ConcurrentSeal)' \
   ./internal/bds/...

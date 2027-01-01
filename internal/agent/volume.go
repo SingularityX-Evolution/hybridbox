@@ -3,7 +3,6 @@ package agent
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log"
@@ -16,6 +15,7 @@ import (
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/bds"
+	"github.com/SingularityX-Evolution/hybridbox/internal/bdswire"
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/firecracker"
@@ -48,7 +48,7 @@ var _ bds.ManifestStore = (*remoteManifest)(nil)
 
 func (m *remoteManifest) request() protocol.VolumeLeaseRequest {
 	b := m.binding
-	return protocol.VolumeLeaseRequest{InstanceID: b.InstanceID, NodeLeaseEpoch: b.NodeLeaseEpoch, SandboxID: b.SandboxID, WriterEpoch: b.WriterEpoch}
+	return protocol.VolumeLeaseRequest{RecoveryVersion: bdswire.RecoveryVersion, InstanceID: b.InstanceID, NodeLeaseEpoch: b.NodeLeaseEpoch, SandboxID: b.SandboxID, WriterEpoch: b.WriterEpoch}
 }
 
 func (m *remoteManifest) revoke() error {
@@ -72,12 +72,12 @@ func (m *remoteManifest) call(ctx context.Context, action string, q protocol.Vol
 		}
 		return r, err
 	}
-	if r.ID != b.VolumeID || r.WriterEpoch != b.WriterEpoch || !protocol.ValidVolumeRoot(r.Root) ||
-		(r.Root == "") != (r.Sequence == 0) || r.SizeBytes == 0 || r.SizeBytes%4096 != 0 || r.SizeBytes > protocol.MaxVolumeBytes || (m.size != 0 && r.SizeBytes != m.size) {
+	if _, err := bdswire.Manifest(r.Volume); err != nil || r.ID != b.VolumeID || r.WriterEpoch != b.WriterEpoch ||
+		(r.Recovery != nil && r.RecoveryVersion != bdswire.RecoveryVersion) || (m.size != 0 && r.SizeBytes != m.size) {
 		return r, m.revoke()
 	}
 	if action == "release" {
-		if r.State != protocol.VolumeHibernated || r.Root != *q.ExpectedRoot || r.Unsealed || r.AttachedNodeID != "" {
+		if r.Recovery != nil || r.State != protocol.VolumeHibernated || r.Root != *q.ExpectedRoot || r.Unsealed || r.AttachedNodeID != "" {
 			return r, m.revoke()
 		}
 		return r, nil
@@ -101,11 +101,7 @@ func (m *remoteManifest) Current(ctx context.Context, id string) (bds.Manifest, 
 	if err != nil {
 		return bds.Manifest{}, err
 	}
-	result := bds.Manifest{ID: sha256.Sum256([]byte(id)), WriterEpoch: r.WriterEpoch, Size: r.SizeBytes}
-	if r.Root != "" {
-		_, err = hex.Decode(result.Root[:], []byte(r.Root))
-	}
-	return result, err
+	return bdswire.Manifest(r.Volume)
 }
 
 func (m *remoteManifest) Claim(ctx context.Context, id string, size, epoch uint64, create bool) (bds.Manifest, error) {
@@ -115,34 +111,50 @@ func (m *remoteManifest) Claim(ctx context.Context, id string, size, epoch uint6
 	return m.Current(ctx, id)
 }
 
-func encodedRoot(d bds.Digest) string {
-	if d == (bds.Digest{}) {
-		return ""
-	}
-	return hex.EncodeToString(d[:])
+func (m *remoteManifest) CompareAndSwapManifest(ctx context.Context, id string, epoch uint64, parent, root bds.Digest) error {
+	return m.CompareAndSwapHead(ctx, id, bds.Manifest{ID: sha256.Sum256([]byte(id)), Size: m.size, WriterEpoch: epoch, Root: parent}, root, bds.RecoveryHead{})
 }
 
-func (m *remoteManifest) CompareAndSwapManifest(ctx context.Context, id string, epoch uint64, parent, root bds.Digest) error {
-	if id != m.binding.VolumeID || epoch != m.binding.WriterEpoch || parent == root || root == (bds.Digest{}) {
+func (m *remoteManifest) CompareAndSwapHead(ctx context.Context, id string, before bds.Manifest, root bds.Digest, next bds.RecoveryHead) error {
+	if id != m.binding.VolumeID || before.ID != sha256.Sum256([]byte(id)) || before.Size != m.size || before.WriterEpoch != m.binding.WriterEpoch ||
+		!next.Valid(before.WriterEpoch) || !before.Recovery.Valid(before.WriterEpoch) {
 		return bds.ErrConflict
 	}
 	q := m.request()
-	p := encodedRoot(parent)
-	q.ExpectedParentRoot, q.NewRoot = &p, encodedRoot(root)
-	r, err := m.call(ctx, "cas", q)
+	parent, tip := bdswire.Encode(before.Root), bdswire.Encode(before.Recovery.Tip())
+	q.ExpectedParentRoot = &parent
+	if before.Recovery.Count != 0 || next.Count != 0 {
+		q.ExpectedLogTip = &tip
+	}
+	action := "cas"
+	if next.Count != 0 {
+		if root != before.Root || next.Epoch != before.WriterEpoch {
+			return bds.ErrConflict
+		}
+		action, q.NewLog = "wal", bdswire.Log(next)
+	} else {
+		if before.Root == root || root == (bds.Digest{}) {
+			return bds.ErrConflict
+		}
+		q.NewRoot = bdswire.Encode(root)
+	}
+	expected := before
+	expected.Root, expected.Recovery = root, next
+	r, err := m.call(ctx, action, q)
 	if err == nil {
-		if r.Root != q.NewRoot {
+		got, e := bdswire.Manifest(r.Volume)
+		if e != nil || got != expected {
 			return m.revoke()
 		}
 		return nil
 	}
-	// A dropped response is ambiguous. Never replay the CAS or count a
-	// newer writer's identical bytes as confirmation of this publication.
+	// Never replay an ambiguous mutation. A fresh read under the same
+	// live binding must report exactly the intended root and log suffix.
 	if errors.Is(err, bds.ErrFenced) || ctx.Err() != nil {
 		return err
 	}
 	current, probeErr := m.Current(ctx, id)
-	if probeErr == nil && current.Root == root {
+	if probeErr == nil && current == expected {
 		return nil
 	}
 	return errors.Join(err, probeErr)
@@ -207,22 +219,31 @@ type VolumeSession struct {
 // OpenRemoteVolume binds both metadata and immutable I/O to the same
 // device certificate and writer lease. The node has no bucket credentials.
 func OpenRemoteVolume(ctx context.Context, c *client.Client, b VolumeBinding, dir string) (*VolumeSession, error) {
+	return VolumeSettings{}.openRemoteVolume(ctx, c, b, dir, nil)
+}
+
+func (settings VolumeSettings) openRemoteVolume(ctx context.Context, c *client.Client, b VolumeBinding, dir string, cache *bds.DiskCache) (*VolumeSession, error) {
 	if c == nil {
 		return nil, bds.ErrRange
 	}
-	return OpenVolume(ctx, c, b, dir, func(store bds.ManifestStore) (bds.ObjectBackend, error) {
+	return settings.openVolume(ctx, c, b, dir, func(store bds.ManifestStore) (bds.ObjectBackend, error) {
 		m := store.(*remoteManifest)
 		lease, err := json.Marshal(m.request())
 		if err != nil {
 			return nil, err
 		}
-		return &bds.ProxyBackend{ManifestStore: store, Path: "/v1/nodes/self/volumes/" + url.PathEscape(b.VolumeID) + "/objects", Lease: string(lease), Do: c.DoVolumeObject, Revoke: func() { m.revoke() }}, nil
+		proxy := &bds.ProxyBackend{ManifestStore: store, Path: "/v1/nodes/self/volumes/" + url.PathEscape(b.VolumeID) + "/objects", Lease: string(lease), Do: c.DoVolumeObject, Revoke: func() { m.revoke() }}
+		return cache.Wrap(proxy, b.NodeID+"/"+b.VolumeID), nil
 	})
 }
 
 // OpenVolume takes the lifetime context of the session. The factory must
 // delegate all head operations to the supplied store.
-func OpenVolume(ctx context.Context, c VolumeControl, b VolumeBinding, dir string, backend func(bds.ManifestStore) (bds.ObjectBackend, error)) (session *VolumeSession, err error) {
+func OpenVolume(ctx context.Context, c VolumeControl, b VolumeBinding, dir string, backend func(bds.ManifestStore) (bds.ObjectBackend, error)) (*VolumeSession, error) {
+	return VolumeSettings{}.openVolume(ctx, c, b, dir, backend)
+}
+
+func (settings VolumeSettings) openVolume(ctx context.Context, c VolumeControl, b VolumeBinding, dir string, backend func(bds.ManifestStore) (bds.ObjectBackend, error)) (session *VolumeSession, err error) {
 	if !protocol.ValidVolumeID(b.VolumeID) || !protocol.ValidID(b.NodeID) || !protocol.ValidID(b.SandboxID) || !protocol.ValidID(b.InstanceID) || b.NodeLeaseEpoch < 1 || b.WriterEpoch == 0 || dir == "" || backend == nil || c == nil {
 		return nil, bds.ErrRange
 	}
@@ -256,7 +277,15 @@ func OpenVolume(ctx context.Context, c VolumeControl, b VolumeBinding, dir strin
 	lifetime, cancel := context.WithCancel(ctx)
 	s := &VolumeSession{authority: m, cancel: cancel, done: make(chan struct{}), closeIdle: closeIdle}
 	go m.renew(lifetime, deadline, s.done)
-	v, err := bds.Open(ctx, bds.Options{Backend: objects, Directory: dir, VolumeID: b.VolumeID, Size: m.size, WriterEpoch: b.WriterEpoch, Fence: m.fence,
+	interval := settings.UploadInterval
+	legacy := r.RecoveryVersion != bdswire.RecoveryVersion
+	if legacy {
+		interval = new(time.Duration)
+	}
+	v, err := bds.Open(ctx, bds.Options{
+		Backend: objects, Directory: dir, VolumeID: b.VolumeID, Size: m.size, WriterEpoch: b.WriterEpoch, Fence: m.fence,
+		MicroSegmentInterval: interval, MicroSegmentBytes: settings.SegmentBytes, MaxMicroSegments: settings.SegmentLimit,
+		DisableInline: legacy || settings.ClassicRoots,
 		// Bound unsealed memory to 128 MiB. Checkpoint by 96 MiB of dirty
 		// pages or 192 MiB of WAL, leaving headroom for an NBD request.
 		CachePages: (128 << 20) / bds.PageSize, MaxWALBytes: 256 << 20, AutoSeal: true,
@@ -267,7 +296,7 @@ func OpenVolume(ctx context.Context, c VolumeControl, b VolumeBinding, dir strin
 		return nil, err
 	}
 	s.Volume = v
-	s.initialize = r.NewWriter && r.WriterEpoch == 1 && r.Root == "" && r.Sequence == 0
+	s.initialize = r.NewWriter && r.Recovery == nil && r.WriterEpoch == 1 && r.Root == "" && r.Sequence == 0
 	return s, nil
 }
 
@@ -298,7 +327,7 @@ func (s *VolumeSession) Hibernate(ctx context.Context) error {
 		return err
 	}
 	q := s.authority.request()
-	expected := encodedRoot(root)
+	expected := bdswire.Encode(root)
 	q.ExpectedRoot = &expected
 	if _, err = s.authority.call(ctx, "release", q); err != nil {
 		return err
@@ -323,7 +352,9 @@ func (a *agent) withVolume(ctx context.Context, c protocol.Command) context.Cont
 		if b.NodeID != a.cfg.Client.NodeID || !protocol.ValidVolumeID(b.VolumeID) || !protocol.VolumeRuntime(b.Runtime) || lease.InstanceID != a.instanceID || b.VolumeWriterEpoch == 0 || !a.current(c) {
 			return nil, bds.ErrFenced
 		}
-		return OpenManagedRemoteVolume(lifetime, a.control, binding, a.cfg.StateDir)
+		return openManagedVolume(a.cfg.StateDir, binding, func(dir string) (*VolumeSession, error) {
+			return a.cfg.Volumes.openRemoteVolume(lifetime, a.control, binding, dir, a.volumeCache)
+		})
 	}
 	if b.Runtime == "mac-vz" {
 		return macvz.WithVolume(ctx, lifetime, b, func() (macvz.RemoteSession, error) { return open() })

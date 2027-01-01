@@ -229,6 +229,9 @@ func (c *Client) Do(ctx context.Context, method, path string, body, out any, ide
 	if e != nil {
 		return e
 	}
+	if q, ok := body.(protocol.VolumeLeaseRequest); ok && q.RecoveryVersion == 1 {
+		r.Header.Set(protocol.VolumeRecoveryHeader, "1")
+	}
 	if c.cliVersion != "" {
 		r.Header.Set("X-HBX-Client-Role", "cli")
 		r.Header.Set("X-HBX-Client-Version", c.cliVersion)

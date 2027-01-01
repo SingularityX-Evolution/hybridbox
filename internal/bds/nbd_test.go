@@ -24,6 +24,15 @@ func options(t *testing.T, b ObjectBackend, epoch uint64) Options {
 	return Options{Backend: b, Directory: t.TempDir(), VolumeID: "disk", WriterEpoch: epoch, Size: 16 * PageSize, Create: epoch == 1}
 }
 
+// Fixtures that exercise segment range failures must retain an external
+// segment even when the mutation fits in the inline tail.
+func segmentOptions(t *testing.T, b ObjectBackend, epoch uint64) Options {
+	t.Helper()
+	o := options(t, b, epoch)
+	o.DisableInline = true
+	return o
+}
+
 func mount(t *testing.T, o Options) *Volume {
 	t.Helper()
 	v, err := Open(t.Context(), o)
@@ -269,7 +278,7 @@ func TestColdReadFaults(t *testing.T) {
 	for _, fault := range []string{"404", "short", "bit"} {
 		t.Run(fault, func(t *testing.T) {
 			b := NewMemoryBackend()
-			v := mount(t, options(t, b, 1))
+			v := mount(t, segmentOptions(t, b, 1))
 			must(t, v.Write(t.Context(), 0, []byte("nonzero"), true))
 			seal(t, v)
 			key := v.index.Pages[0].Segment

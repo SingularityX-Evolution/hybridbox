@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/bds"
 	"github.com/SingularityX-Evolution/hybridbox/internal/control"
 	"github.com/SingularityX-Evolution/hybridbox/internal/devidp"
 )
@@ -23,9 +24,11 @@ func (a *app) control(ctx context.Context, args []string) error {
 	}
 	fs := a.flags("control " + args[0])
 	m1 := applyM1ControlFlags(fs)
+	var volumeCache *bds.DiskCacheOptions
 	var m2 func(*control.Config) error
 	if args[0] == "serve" {
 		m2 = applyM2ControlFlags(fs)
+		volumeCache = volumeCacheFlags(fs)
 	}
 	disableBDS := fs.Bool("disable-bds", false, "disable automatic BDS object storage")
 	objects := fs.String("bds-config", "", "private BDS object service JSON file")
@@ -180,6 +183,13 @@ func (a *app) control(ctx context.Context, args []string) error {
 		if e != nil {
 			return e
 		}
+	}
+	if cfg.VolumeObjects != nil {
+		cfg.VolumeCache, e = bds.OpenDiskCache(*volumeCache)
+		if e != nil {
+			return e
+		}
+		defer cfg.VolumeCache.Close()
 	}
 	if e = configureRemoteProvider(&cfg, *remoteProvider); e != nil {
 		return e

@@ -273,7 +273,7 @@ func TestS3RedactionAndCancellation(t *testing.T) {
 func TestS3CASQuarantine(t *testing.T) {
 	ctx := t.Context()
 	b, svc := emulate(t)
-	o := options(t, b, 1)
+	o := segmentOptions(t, b, 1)
 	v := mount(t, o)
 	if _, err := b.Claim(ctx, o.VolumeID, o.Size, 1, true); !errors.Is(err, ErrConflict) {
 		t.Fatal(err)
@@ -579,7 +579,7 @@ func TestS3SweepCancellation(t *testing.T) {
 func TestS3ReconcileSweep(t *testing.T) {
 	ctx := t.Context()
 	b, svc := emulate(t)
-	v := mount(t, options(t, b, 1))
+	v := mount(t, segmentOptions(t, b, 1))
 	must(t, v.Write(ctx, 0, []byte("old"), false))
 	retained := seal(t, v)
 	oldSeg := v.index.Pages[0].Segment

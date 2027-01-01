@@ -65,7 +65,7 @@ func TestCompactConcurrentRecovery(t *testing.T) {
 func TestCompactGCTwoPhase(t *testing.T) {
 	ctx := t.Context()
 	b := NewMemoryBackend()
-	v := mount(t, options(t, b, 1))
+	v := mount(t, segmentOptions(t, b, 1))
 	must(t, v.Write(ctx, 0, []byte("retained"), false))
 	retained := seal(t, v)
 	keep := v.index.Pages[0].Segment
@@ -91,7 +91,7 @@ func TestCompactGCTwoPhase(t *testing.T) {
 		t.Fatal("swept at grace boundary", n, e)
 	}
 	// A different active head in the same namespace can adopt an old segment.
-	other := options(t, b, 1)
+	other := segmentOptions(t, b, 1)
 	other.VolumeID = "other"
 	w := mount(t, other)
 	must(t, w.Write(ctx, 0, reused, true))
