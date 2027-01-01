@@ -128,8 +128,16 @@ func (v *Volume) lookup(ctx context.Context, p uint64) ([]byte, *flight, error) 
 		return data, nil, nil
 	}
 	e := v.index.Pages[p]
-	if e.Slot == 0 {
+	switch e.Slot {
+	case 0:
 		return nil, nil, nil
+	case inlineSlot:
+		data := v.index.inline[p]
+		if len(data) != PageSize {
+			v.quarantined.Store(true)
+			return nil, nil, ErrCorrupt
+		}
+		return data, nil, nil
 	}
 
 	c.mu.Lock()

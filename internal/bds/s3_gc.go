@@ -27,11 +27,16 @@ func (b *S3Backend) ReconcileSweep(ctx context.Context, retain ...Digest) error 
 		return ErrConflict
 	}
 	m := h.Manifest
-	for _, root := range append([]Digest{h.Root}, retain...) {
+	for j, root := range append([]Digest{h.Root}, retain...) {
 		m.Root = root
 		idx, err := loadIndex(ctx, b, m)
 		if err != nil {
 			return errors.Join(ErrSweepPending, err)
+		}
+		if j == 0 && m.Recovery.Count != 0 {
+			if err := verifyRecovery(ctx, originReader(ctx, b), m, RecoveryHead{}, idx.Header, nil); err != nil {
+				return errors.Join(ErrSweepPending, err)
+			}
 		}
 		if err := verifySegments(ctx, b, idx); err != nil {
 			return errors.Join(ErrSweepPending, err)
@@ -101,7 +106,7 @@ func (b *S3Backend) withInventory(ctx context.Context, sweep bool, fn func(inven
 	}
 	locked, uncertain := false, false
 	i := inventory{heads: map[Digest]Manifest{h.ID: h.Manifest}, objects: objects}
-	i.read = func(key Digest) ([]byte, error) { return loadObject(ctx, b, key, maxObject) }
+	i.read = originReader(ctx, b)
 	i.remove = func(key Digest) error {
 		if !sweep {
 			return ErrConflict

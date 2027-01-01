@@ -25,6 +25,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/bds"
 	"github.com/SingularityX-Evolution/hybridbox/internal/component"
 	"github.com/SingularityX-Evolution/hybridbox/internal/diag"
 	"github.com/SingularityX-Evolution/hybridbox/internal/oidcnet"
@@ -33,6 +34,7 @@ import (
 )
 
 type Config struct {
+	VolumeCache                                                                       *bds.DiskCache      `json:"-"` // caller-owned across server restarts
 	VolumeObjects                                                                     VolumeObjectFactory `json:"-"`
 	UpdatePolicyFile                                                                  string              `json:"-"`
 	EgressChoice                                                                      string              `json:"egress_choice"`

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/bds"
+	"github.com/SingularityX-Evolution/hybridbox/internal/bdswire"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
@@ -28,6 +30,9 @@ func projectVolume(q querier, id, project string) (protocol.Volume, error) {
 		return protocol.Volume{}, volumeNotFound()
 	}
 	if err != nil {
+		return protocol.Volume{}, databaseUnavailable()
+	}
+	if _, err := bdswire.Manifest(v); err != nil {
 		return protocol.Volume{}, databaseUnavailable()
 	}
 	return v, nil
@@ -160,15 +165,26 @@ func (s *Server) nodeVolume(w http.ResponseWriter, r *http.Request, a actor) err
 	if r.Method != "POST" {
 		return fail(405, "method", "POST required")
 	}
-	if action != "claim" && action != "renew" && action != "cas" && action != "release" {
+	if action != "claim" && action != "renew" && action != "cas" && action != "wal" && action != "release" {
 		return volumeNotFound()
 	}
 	var req protocol.VolumeLeaseRequest
 	if err := read(r, &req); err != nil {
 		return err
 	}
+	if versions := r.Header.Values(protocol.VolumeRecoveryHeader); len(versions) == 1 && versions[0] == "1" {
+		req.RecoveryVersion = bdswire.RecoveryVersion
+	}
 	if !protocol.ValidID(req.InstanceID) || !protocol.ValidID(req.SandboxID) || req.NodeLeaseEpoch < 1 {
 		return volumeConflict()
+	}
+	var verified *bds.Manifest
+	if action == "cas" || action == "wal" {
+		var err error
+		verified, err = s.verifyVolumePublication(r.Context(), a, id, action, req)
+		if err != nil {
+			return err
+		}
 	}
 	var reply protocol.VolumeLeaseResponse
 	// The control writer lock serializes the full transaction on both stores.
@@ -177,6 +193,15 @@ func (s *Server) nodeVolume(w http.ResponseWriter, r *http.Request, a actor) err
 		v, lease, box, err := s.writerBinding(tx, a, id, req)
 		if err != nil {
 			return err
+		}
+		if v.Recovery != nil && req.RecoveryVersion != bdswire.RecoveryVersion {
+			return volumeConflict()
+		}
+		if verified != nil {
+			current, err := bdswire.Manifest(v)
+			if err != nil || current != *verified {
+				return volumeConflict()
+			}
 		}
 		nodeID := a.node.ID
 		now := s.now()
@@ -198,14 +223,22 @@ func (s *Server) nodeVolume(w http.ResponseWriter, r *http.Request, a actor) err
 				return nil
 			case "renew":
 				v.LeaseExpiresAt = volumeDeadline(now, lease)
+			case "wal":
+				if verified == nil || req.NewLog == nil {
+					return volumeConflict()
+				}
+				v.Recovery = req.NewLog
 			case "cas":
+				if v.Recovery != nil && verified == nil {
+					return volumeConflict()
+				}
 				if req.ExpectedParentRoot == nil || *req.ExpectedParentRoot != v.Root || req.NewRoot == "" || !protocol.ValidVolumeRoot(req.NewRoot) || req.NewRoot == v.Root || v.Sequence == math.MaxUint64 {
 					return volumeConflict()
 				}
-				v.Root = req.NewRoot
+				v.Root, v.Recovery = req.NewRoot, nil
 				v.Sequence++
 			case "release":
-				if req.ExpectedRoot == nil || *req.ExpectedRoot != v.Root {
+				if v.Recovery != nil || req.ExpectedRoot == nil || *req.ExpectedRoot != v.Root {
 					return volumeConflict()
 				}
 				detachVolume(&v)
@@ -224,6 +257,9 @@ func (s *Server) nodeVolume(w http.ResponseWriter, r *http.Request, a actor) err
 	})
 	if err != nil {
 		return err
+	}
+	if s.cfg.VolumeObjects != nil && req.RecoveryVersion == bdswire.RecoveryVersion {
+		reply.RecoveryVersion = bdswire.RecoveryVersion
 	}
 	write(w, 200, reply)
 	return nil

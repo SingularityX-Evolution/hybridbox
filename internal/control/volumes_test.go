@@ -302,7 +302,8 @@ func TestVolumeColdWake(t *testing.T) {
 	one, _ := open(a, a.control(t, f), dir)
 	data := bytes.Repeat([]byte{0x5a}, bds.PageSize)
 	off := v.SizeBytes - bds.PageSize
-	check(one.Volume.Write(ctx, 0, []byte("first"), false))
+	// Keep the last page in a segment to exercise range coalescing on wake.
+	check(one.Volume.Write(ctx, 0, bytes.Repeat([]byte{1}, 15*bds.PageSize), false))
 	check(one.Volume.Write(ctx, off, data, false))
 	check(one.Volume.Flush())
 	root, err := one.Volume.Seal(ctx)
@@ -323,7 +324,7 @@ func TestVolumeColdWake(t *testing.T) {
 	}
 	t.Logf("cold open: %d index GET, %d page GETs", o.gets.Load(), o.pages.Load())
 	hole := make([]byte, bds.PageSize)
-	check(two.Volume.Read(ctx, bds.PageSize, hole))
+	check(two.Volume.Read(ctx, 15*bds.PageSize, hole))
 	if !bytes.Equal(hole, make([]byte, bds.PageSize)) || o.gets.Load() != 1 {
 		t.Fatal("hole fetched")
 	}

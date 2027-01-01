@@ -127,21 +127,7 @@ func (w *wal) rotate(root Digest, h indexHeader, cut int64) error {
 			return err
 		}
 	}
-	if err = f.Sync(); err != nil {
-		return err
-	}
-	if w.check != nil {
-		if err = w.check(); err != nil {
-			return err
-		}
-	}
-	if err = os.Rename(f.Name(), filepath.Join(w.dir, next.name())); err != nil {
-		return err
-	}
-	if err = syncDir(w.dir); err != nil {
-		return err
-	}
-	if err = replace(w.dir, stateFile, checkedRecord(next), w.check); err != nil {
+	if err = w.install(f, next); err != nil {
 		return err
 	}
 	old := w.file
@@ -151,6 +137,26 @@ func (w *wal) rotate(root Digest, h indexHeader, cut int64) error {
 		return old.Close()
 	}
 	return nil
+}
+
+// Publish a fully written generation only after it is durable. This also
+// installs a freshly reconstructed recovery log without a second WAL copy.
+func (w *wal) install(f *os.File, next witness) error {
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if w.check != nil {
+		if err := w.check(); err != nil {
+			return err
+		}
+	}
+	if err := os.Rename(f.Name(), filepath.Join(w.dir, next.name())); err != nil {
+		return err
+	}
+	if err := syncDir(w.dir); err != nil {
+		return err
+	}
+	return replace(w.dir, stateFile, checkedRecord(next), w.check)
 }
 
 func (w *wal) sync() error {
@@ -255,17 +261,7 @@ func (w *wal) append(first uint64, payload []byte) (walFrame, error) {
 	if w.seq == ^uint64(0) {
 		return walFrame{}, ErrFull
 	}
-	header := make([]byte, 0, frameHeader)
-	header = append(header, frameMagic...)
-	header = order.AppendUint64(header, w.seq+1)
-	header = order.AppendUint64(header, first)
-	header = order.AppendUint32(header, uint32(len(payload)/PageSize))
-	sum := w.headerHash(header)
-	header = append(header, sum[:]...)
-	h := sha256.New()
-	h.Write(header)
-	h.Write(payload)
-	digest := Digest(h.Sum(nil))
+	header, digest := w.frameBytes(first, payload)
 	if w.check != nil {
 		if err := w.check(); err != nil {
 			return walFrame{}, err
@@ -281,6 +277,20 @@ func (w *wal) append(first uint64, payload []byte) (walFrame, error) {
 	w.seq++
 	w.chain = digest
 	return frame, nil
+}
+
+func (w *wal) frameBytes(first uint64, payload []byte) ([]byte, Digest) {
+	header := make([]byte, 0, frameHeader)
+	header = append(header, frameMagic...)
+	header = order.AppendUint64(header, w.seq+1)
+	header = order.AppendUint64(header, first)
+	header = order.AppendUint32(header, uint32(len(payload)/PageSize))
+	sum := w.headerHash(header)
+	header = append(header, sum[:]...)
+	h := sha256.New()
+	h.Write(header)
+	h.Write(payload)
+	return header, Digest(h.Sum(nil))
 }
 
 func (w *wal) next(remaining int64) (walFrame, error) {

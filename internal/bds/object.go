@@ -22,6 +22,43 @@ type Manifest struct {
 	ID                Digest
 	Size, WriterEpoch uint64
 	Root              Digest
+	Recovery          RecoveryHead
+}
+
+// Keep the original checksum and layout when no recovery log is active.
+// An old reader rejects a longer active head instead of losing its suffix.
+type manifestV1 struct {
+	ID                Digest
+	Size, WriterEpoch uint64
+	Root              Digest
+}
+
+const maxHeadBytes = 4 << 10
+
+func (m Manifest) base() manifestV1 { return manifestV1{m.ID, m.Size, m.WriterEpoch, m.Root} }
+
+func (m manifestV1) current() Manifest {
+	return Manifest{ID: m.ID, Size: m.Size, WriterEpoch: m.WriterEpoch, Root: m.Root}
+}
+
+func (m Manifest) record() []byte {
+	if m.Recovery.Count == 0 {
+		return checkedRecord(m.base())
+	}
+	return checkedRecord(m)
+}
+
+func decodeManifest(raw []byte, m *Manifest) error {
+	var legacy manifestV1
+	if len(raw) == binary.Size(legacy)+sha256.Size {
+		if err := decodeRecord(raw, &legacy); err != nil {
+			return err
+		}
+		*m = legacy.current()
+	} else if decodeRecord(raw, m) != nil || m.Recovery.Count == 0 || !m.Recovery.Valid(m.WriterEpoch) {
+		return ErrCorrupt
+	}
+	return nil
 }
 
 // ObjectBackend separates immutable blobs from a fenced control plane.
@@ -308,11 +345,11 @@ func (b *ReferenceBackend) GetRange(ctx context.Context, key Digest, off, n int6
 
 func (b *ReferenceBackend) current(id string) (Manifest, error) {
 	var m Manifest
-	raw, err := b.read(headName(id), 256)
+	raw, err := b.read(headName(id), maxHeadBytes)
 	if err != nil {
 		return m, err
 	}
-	if err = decodeRecord(raw, &m); err != nil || m.ID != volumeKey(id) || m.WriterEpoch == 0 {
+	if err = decodeManifest(raw, &m); err != nil || m.ID != volumeKey(id) || m.WriterEpoch == 0 {
 		return m, ErrCorrupt
 	}
 	return m, nil
@@ -348,16 +385,20 @@ func (b *ReferenceBackend) Claim(ctx context.Context, id string, size, epoch uin
 				return ErrConflict
 			}
 		}
-		m = Manifest{volumeKey(id), size, epoch, prev.Root}
+		m = Manifest{ID: volumeKey(id), Size: size, WriterEpoch: epoch, Root: prev.Root, Recovery: prev.Recovery}
 		if err := checkGuard(ctx); err != nil {
 			return err
 		}
-		return b.write(ctx, headName(id), checkedRecord(m))
+		return b.write(ctx, headName(id), m.record())
 	})
 	return
 }
 
 func (b *ReferenceBackend) CompareAndSwapManifest(ctx context.Context, id string, epoch uint64, parent, root Digest) error {
+	return b.CompareAndSwapHead(ctx, id, Manifest{ID: volumeKey(id), WriterEpoch: epoch, Root: parent}, root, RecoveryHead{})
+}
+
+func (b *ReferenceBackend) CompareAndSwapHead(ctx context.Context, id string, before Manifest, root Digest, next RecoveryHead) error {
 	b.mu.Lock()
 	hook := b.faults.BeforeCAS
 	b.mu.Unlock()
@@ -371,22 +412,36 @@ func (b *ReferenceBackend) CompareAndSwapManifest(ctx context.Context, id string
 		if err != nil {
 			return err
 		}
-		if m.WriterEpoch != epoch || m.Root != parent {
+		if !matchesHead(m, before) {
 			return ErrConflict
+		}
+		if next != (RecoveryHead{}) {
+			if root != m.Root {
+				return ErrConflict
+			}
+			read := func(k Digest, n int64) ([]byte, error) { return b.read(objectName(k), n) }
+			if err := verifyAppend(ctx, read, m, next); err != nil {
+				return err
+			}
+			if err := checkGuard(ctx); err != nil {
+				return err
+			}
+			m.Recovery = next
+			return b.write(ctx, headName(id), m.record())
 		}
 		raw, err := b.read(objectName(root), maxObject)
 		if err != nil {
 			return err
 		}
-		m.Root = root
+		m.Root, m.Recovery = root, RecoveryHead{}
 		idx, err := decodeIndex(m, raw)
-		if err != nil || idx.Header.Parent != parent || idx.Header.Epoch != epoch {
+		if err != nil || checkChild(before, idx.Header) != nil {
 			return fmt.Errorf("%w: invalid child root", ErrCorrupt)
 		}
 		// Sweep may have run between verification and this transaction.
 		seen := make(map[Digest]bool)
 		for _, e := range idx.Pages {
-			if e.Slot == 0 || seen[e.Segment] {
+			if e.Segment == (Digest{}) || seen[e.Segment] {
 				continue
 			}
 			seen[e.Segment] = true
@@ -401,6 +456,6 @@ func (b *ReferenceBackend) CompareAndSwapManifest(ctx context.Context, id string
 		if err := checkGuard(ctx); err != nil {
 			return err
 		}
-		return b.write(ctx, headName(id), checkedRecord(m))
+		return b.write(ctx, headName(id), m.record())
 	})
 }

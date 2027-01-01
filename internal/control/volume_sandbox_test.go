@@ -364,7 +364,8 @@ func TestVolumeSandboxHandoff(t *testing.T) {
 	deleteDenied()
 	data := bytes.Repeat([]byte{73}, bds.PageSize)
 	const offset = 16 * bds.PageSize
-	if err := one.Write(t.Context(), offset, data, false); err != nil {
+	// Keep the requested page at the end of a standard segment.
+	if err := one.Write(t.Context(), bds.PageSize, bytes.Repeat(data, 16), false); err != nil {
 		t.Fatal(err)
 	}
 	if err := one.Flush(); err != nil {
@@ -456,5 +457,61 @@ func TestVolumePrivateConfiguration(t *testing.T) {
 	}
 	if _, err = LoadVolumeObjects(path); err == nil || strings.Contains(err.Error(), marker) {
 		t.Fatal("unsafe object configuration handling")
+	}
+}
+
+func TestVolumeCacheLeaseChecks(t *testing.T) {
+	f := newFixture(t, "operator")
+	v := createTestVolume(t, f)
+	n := addVolumeWriter(t, f, v.ID)
+	cache, err := bds.OpenDiskCache(bds.DiskCacheOptions{Directory: filepath.Join(t.TempDir(), "cache"), MaxBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Close()
+	f.s.cfg.VolumeCache = cache
+	store := &countedObjects{blobs: bds.NewMemoryBackend()}
+	entered, resume := make(chan struct{}), make(chan struct{})
+	var pause atomic.Bool
+	f.s.cfg.VolumeObjects = func(prefix string) (bds.ObjectBackend, error) {
+		if pause.CompareAndSwap(true, false) {
+			close(entered)
+			<-resume
+		}
+		return store, nil
+	}
+	n.post(t, f, v.ID, "claim", 200)
+	body := []byte("verified")
+	k := sha256.Sum256(body)
+	key := hex.EncodeToString(k[:])
+	n.object(t, f, v.ID, key, "PUT", body, 204)
+	n.object(t, f, v.ID, key, "GET", nil, 206)
+	if store.gets.Load() != 0 {
+		t.Fatal("missed cached body")
+	}
+	stale := n
+	stale.WriterEpoch++
+	stale.object(t, f, v.ID, key, "GET", nil, 409)
+	// Drop the lease after authorization but before the cached result.
+	pause.Store(true)
+	done := make(chan struct{})
+	go func() { defer close(done); n.object(t, f, v.ID, key, "GET", nil, 409) }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		close(resume)
+		t.Fatal("object factory did not run")
+	}
+	empty := ""
+	release := n
+	release.ExpectedRoot = &empty
+	func() {
+		defer close(resume)
+		release.post(t, f, v.ID, "release", 200)
+	}()
+	<-done
+	n.object(t, f, v.ID, key, "GET", nil, 409)
+	if store.gets.Load() != 0 {
+		t.Fatal("unexpected upstream GET")
 	}
 }

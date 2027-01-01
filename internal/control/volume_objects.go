@@ -2,6 +2,7 @@ package control
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/bds"
+	"github.com/SingularityX-Evolution/hybridbox/internal/bdswire"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
@@ -59,6 +61,108 @@ func LoadVolumeObjects(path string) (VolumeObjectFactory, error) {
 		return nil, invalid
 	}
 	return func(prefix string) (bds.ObjectBackend, error) { return base.Scoped(prefix) }, nil
+}
+
+// Start with the dispatcher lock held. Successful admission returns with
+// it released. The caller must defer finish before doing any object I/O.
+func (s *Server) volumeIOSlot(ctx context.Context, authorize func() error) (finish func(), err error) {
+	if s.objectSlots == nil {
+		s.objectSlots = make(chan struct{}, 4)
+	}
+	slots := s.objectSlots
+	s.mu.Unlock()
+	select {
+	case slots <- struct{}{}:
+	default:
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			s.mu.Lock()
+			return nil, ctx.Err()
+		}
+		s.mu.Lock()
+		if err := authorize(); err != nil {
+			<-slots
+			return nil, err
+		}
+		s.mu.Unlock()
+	}
+	return func() { <-slots; s.mu.Lock() }, nil
+}
+
+// Check the proposed immutable objects outside SQL and the dispatcher lock.
+// The committing transaction repeats the full binding and head comparison.
+func (s *Server) verifyVolumePublication(ctx context.Context, a actor, id, action string, q protocol.VolumeLeaseRequest) (*bds.Manifest, error) {
+	if s.cfg.VolumeObjects == nil {
+		// Keep the legacy externally verified root CAS for metadata-only
+		// deployments. It may never append or discard a recovery suffix.
+		if action == "wal" || q.NewLog != nil {
+			return nil, volumeConflict()
+		}
+		return nil, nil
+	}
+	var before bds.Manifest
+	authorize := func() error {
+		return s.tx(func(tx *storeTx) error {
+			v, lease, _, err := s.writerBinding(tx, a, id, q)
+			if err != nil {
+				return err
+			}
+			if !activeVolume(v, a.node.ID, lease, q, s.now()) || q.ExpectedParentRoot == nil || *q.ExpectedParentRoot != v.Root {
+				return volumeConflict()
+			}
+			before, err = bdswire.Manifest(v)
+			if err != nil {
+				return volumeConflict()
+			}
+			if (q.ExpectedLogTip == nil && before.Recovery.Count != 0) ||
+				(q.ExpectedLogTip != nil && *q.ExpectedLogTip != bdswire.Encode(before.Recovery.Tip())) {
+				return volumeConflict()
+			}
+			return nil
+		})
+	}
+	if err := authorize(); err != nil {
+		return nil, err
+	}
+	var next bds.RecoveryHead
+	var root bds.Digest
+	var err error
+	if action == "wal" {
+		if q.RecoveryVersion != bdswire.RecoveryVersion || q.ExpectedLogTip == nil || q.NewRoot != "" || q.NewLog == nil {
+			return nil, volumeConflict()
+		}
+		next, err = bdswire.ParseLog(q.NewLog, q.WriterEpoch)
+	} else {
+		if q.NewLog != nil || q.NewRoot == *q.ExpectedParentRoot {
+			return nil, volumeConflict()
+		}
+		root, err = bdswire.Decode(q.NewRoot)
+	}
+	if err != nil {
+		return nil, volumeConflict()
+	}
+	finish, err := s.volumeIOSlot(ctx, authorize)
+	if err != nil {
+		return nil, err
+	}
+	defer finish()
+	objects, err := s.cfg.VolumeObjects(strings.Join([]string{"bds", a.project, id}, "/"))
+	if err != nil || objects == nil {
+		return nil, fail(502, "object_error", "object service unavailable")
+	}
+	if action == "wal" {
+		err = bds.VerifyRecoveryAppend(ctx, objects, before, next)
+	} else {
+		err = bds.VerifyChild(ctx, objects, before, root)
+	}
+	if errors.Is(err, bds.ErrCorrupt) || errors.Is(err, bds.ErrConflict) || errors.Is(err, os.ErrNotExist) {
+		return nil, volumeConflict()
+	}
+	if err != nil {
+		return nil, fail(502, "object_error", "object service unavailable")
+	}
+	return &before, nil
 }
 
 func (s *Server) volumeObject(w http.ResponseWriter, r *http.Request, a actor, id, key string) error {
@@ -111,33 +215,25 @@ func (s *Server) volumeObject(w http.ResponseWriter, r *http.Request, a actor, i
 	}
 	// Bound the aggregate buffer footprint. Never hold the dispatcher lock
 	// across a request body, object service I/O or a slow response writer.
-	if s.objectSlots == nil {
-		s.objectSlots = make(chan struct{}, 4)
+	finish, err := s.volumeIOSlot(r.Context(), authorize)
+	if err != nil {
+		return err
 	}
-	slots := s.objectSlots
-	s.mu.Unlock()
-	defer s.mu.Lock()
+	defer finish()
 	recheck := func() error { s.mu.Lock(); defer s.mu.Unlock(); return authorize() }
-	select {
-	case slots <- struct{}{}:
-	default:
-		select {
-		case slots <- struct{}{}:
-		case <-r.Context().Done():
-			return r.Context().Err()
-		}
-		if err := recheck(); err != nil {
-			<-slots
-			return err
-		}
-	}
-	defer func() { <-slots }()
 	serviceError := fail(502, "object_error", "object service unavailable")
-	objects, err := s.cfg.VolumeObjects(strings.Join([]string{"bds", a.project, id}, "/"))
+	prefix := strings.Join([]string{"bds", a.project, id}, "/")
+	objects, err := s.cfg.VolumeObjects(prefix)
 	if err != nil || objects == nil {
 		return serviceError
 	}
+	// The scoped wrapper sits inside both lease checks. Publication
+	// readback must reach the authoritative store even on a cache hit.
+	objects = s.cfg.VolumeCache.Wrap(objects, prefix)
 	ctx := r.Context()
+	if r.Header.Get("Cache-Control") == "no-cache" {
+		ctx = bds.RequireOrigin(ctx)
+	}
 	var data []byte
 	var size int64
 	switch r.Method {

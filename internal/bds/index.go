@@ -19,10 +19,14 @@ const (
 	segmentHeader   = 12
 	maxObject       = 64 << 20
 	indexMagic      = "BDSIDX01"
+	inlineMagic     = "BDSIDX02"
+	inlineSlot      = ^uint32(0)
+	inlineLimit     = 64 << 10
 )
 
 // The root object is a complete sparse index. Slot zero is a tombstone.
-// Nonzero slots are one-based so an absent segment cannot look like data.
+// Only BDSIDX02 can reference the inline tail via inlineSlot. All external
+// slots are one-based so an absent segment cannot look like data.
 type extent struct {
 	Slot          uint32
 	Segment, Hash Digest
@@ -42,6 +46,7 @@ type index struct {
 	Header   indexHeader
 	Pages    map[uint64]extent
 	segments map[Digest]*segmentBounds
+	inline   map[uint64][]byte // immutable, SHA-256 checked at decode
 }
 
 // A partially overwritten segment may have dead slots past its last live
@@ -73,11 +78,19 @@ func sortedPages[T any](pages map[uint64]T) []uint64 {
 	return keys
 }
 
+func fitsInline(entries, count int) bool {
+	return count < inlineLimit/PageSize && entries <= (maxObject-binary.Size(indexHeader{})-count*PageSize)/binary.Size(entry{})
+}
+
 func (i index) encode() ([]byte, error) {
-	if len(i.Pages) > maxEntries {
+	if !fitsInline(len(i.Pages), len(i.inline)) {
 		return nil, ErrFull
 	}
 	var buf bytes.Buffer
+	i.Header.Magic = [8]byte([]byte(indexMagic))
+	if len(i.inline) != 0 {
+		i.Header.Magic = [8]byte([]byte(inlineMagic))
+	}
 	i.Header.Count = uint32(len(i.Pages))
 	if err := binary.Write(&buf, order, i.Header); err != nil {
 		return nil, err
@@ -86,6 +99,13 @@ func (i index) encode() ([]byte, error) {
 		if err := binary.Write(&buf, order, entry{p, i.Pages[p]}); err != nil {
 			return nil, err
 		}
+	}
+	for _, p := range sortedPages(i.inline) {
+		data := i.inline[p]
+		if i.Pages[p].Slot != inlineSlot || len(data) != PageSize || !equalHash(data, i.Pages[p].Hash) {
+			return nil, ErrCorrupt
+		}
+		buf.Write(data)
 	}
 	return buf.Bytes(), nil
 }
@@ -97,11 +117,26 @@ func decodeIndex(m Manifest, data []byte) (index, error) {
 	}
 	r := bytes.NewReader(data)
 	h := &idx.Header
-	if binary.Read(r, order, h) != nil || string(h.Magic[:]) != indexMagic || h.ID != m.ID || h.Size != m.Size ||
+	if binary.Read(r, order, h) != nil || h.ID != m.ID || h.Size != m.Size ||
 		h.Epoch == 0 || h.Epoch > m.WriterEpoch || h.Seq == 0 || h.Chain == (Digest{}) || h.Count == 0 ||
-		uint64(h.Count)*uint64(binary.Size(entry{})) != uint64(r.Len()) {
+		h.Count > uint32(maxEntries) {
 		return idx, ErrCorrupt
 	}
+	tail := r.Len() - int(h.Count)*binary.Size(entry{})
+	switch string(h.Magic[:]) {
+	case indexMagic:
+		if tail != 0 {
+			return idx, ErrCorrupt
+		}
+	case inlineMagic:
+		if tail <= 0 || tail >= inlineLimit || tail%PageSize != 0 {
+			return idx, ErrCorrupt
+		}
+		idx.inline = make(map[uint64][]byte, tail/PageSize)
+	default:
+		return idx, ErrCorrupt
+	}
+	payload := data[len(data)-tail:]
 	idx.Pages = make(map[uint64]extent, h.Count)
 	idx.segments = make(map[Digest]*segmentBounds)
 	var last uint64
@@ -111,11 +146,22 @@ func decodeIndex(m Manifest, data []byte) (index, error) {
 			return index{}, ErrCorrupt
 		}
 		e := rec.Extent
-		if e.Slot > pagesPerSegment || (e.Slot == 0 && e != (extent{})) ||
-			(e.Slot != 0 && (e.Segment == (Digest{}) || e.Hash == (Digest{}))) {
-			return index{}, ErrCorrupt
-		}
-		if e.Slot != 0 {
+		switch e.Slot {
+		case 0:
+			if e != (extent{}) {
+				return index{}, ErrCorrupt
+			}
+		case inlineSlot:
+			if len(payload) < PageSize || e.Segment != (Digest{}) || !equalHash(payload[:PageSize], e.Hash) {
+				return index{}, ErrCorrupt
+			}
+			// Never pin the whole encoded root behind a single page.
+			idx.inline[rec.Page] = bytes.Clone(payload[:PageSize])
+			payload = payload[PageSize:]
+		default:
+			if e.Slot > pagesPerSegment || e.Segment == (Digest{}) || e.Hash == (Digest{}) {
+				return index{}, ErrCorrupt
+			}
 			s := idx.segments[e.Segment]
 			if s == nil {
 				s = &segmentBounds{}
@@ -126,11 +172,14 @@ func decodeIndex(m Manifest, data []byte) (index, error) {
 		idx.Pages[rec.Page] = e
 		last = rec.Page
 	}
+	if len(payload) != 0 {
+		return index{}, ErrCorrupt
+	}
 	return idx, nil
 }
 
-// Return ctx.Err() directly on interruption. A wrapped error records three
-// completed failures, even if the last waiter leaves before publication.
+// Return cancellations and lease loss directly. A wrapped error records
+// three completed failures, even if the last waiter leaves before publication.
 func getVerified(ctx context.Context, b ObjectBackend, key Digest, off, n int64, want Digest, segment *segmentBounds) ([]byte, error) {
 	// Full objects have an independently known length and digest. For a
 	// segment range, verify the requested page here, then check each neighbor
@@ -155,6 +204,9 @@ func getVerified(ctx context.Context, b ObjectBackend, key Digest, off, n int64,
 		if canceled := ctx.Err(); canceled != nil {
 			return nil, canceled
 		}
+		if errors.Is(err, ErrFenced) {
+			return nil, err
+		}
 		if err == nil {
 			if int64(len(data)) == n && equalHash(data[:verify], want) &&
 				(!sized || (segment == nil && total == n) || (segment != nil && segment.accepts(total))) {
@@ -167,6 +219,9 @@ func getVerified(ctx context.Context, b ObjectBackend, key Digest, off, n int64,
 }
 
 func loadObject(ctx context.Context, b ObjectBackend, key Digest, max int64) ([]byte, error) {
+	if tier, ok := b.(*TieredBackend); ok {
+		return tier.whole(ctx, key, max)
+	}
 	n, err := b.Head(ctx, key)
 	if err != nil {
 		return nil, err
@@ -202,17 +257,51 @@ func putMissing(ctx context.Context, b ObjectBackend, data []byte) (Digest, erro
 // Seal and Compact stage one bounded segment at a time. Only the frozen
 // offsets are pinned. New appends cannot change the prefix or rotate the fd
 // while publish holds sealMu.
-func (v *Volume) pack(ctx context.Context, s snapshot, compact bool) error {
+func (v *Volume) pack(ctx context.Context, s *snapshot, compact bool) error {
 	b := v.opts.Backend
 	pages := s.index.Pages
+	// Only count live nonzero values, once, after overwrites and TRIMs.
+	// The frozen inline map is private. Its immutable values can be shared.
+	dataPages := 0
+	for p, d := range s.dirty {
+		delete(s.index.inline, p)
+		pages[p] = extent{}
+		if !d.hole() {
+			dataPages++
+		}
+	}
+	if !compact && !v.opts.DisableInline && fitsInline(len(pages), len(s.index.inline)+dataPages) {
+		if s.index.inline == nil {
+			s.index.inline = make(map[uint64][]byte)
+		}
+		var scratch [PageSize]byte
+		for p, d := range s.dirty {
+			if err := checkGuard(ctx); err != nil {
+				return err
+			}
+			if err := d.read(s.file, p, scratch[:]); err != nil {
+				v.quarantined.Store(true)
+				return err
+			}
+			if !d.hole() {
+				pages[p] = extent{Slot: inlineSlot, Hash: sha256.Sum256(scratch[:])}
+				s.index.inline[p] = bytes.Clone(scratch[:])
+			}
+		}
+		return nil
+	}
+	// Compaction and overflow always produce a classic BDSIDX01 root.
+	inline := s.index.inline
+	s.index.inline = nil
 	var keys []uint64
 	if compact {
-		for p := range s.dirty {
-			pages[p] = extent{}
-		}
 		keys = sortedPages(pages)
 	} else {
 		keys = sortedPages(s.dirty)
+		if len(inline) != 0 {
+			keys = append(keys, sortedPages(inline)...)
+			slices.Sort(keys)
+		}
 	}
 	var batch []uint64
 	seg := make([]byte, segmentHeader, segmentHeader+min(len(keys), pagesPerSegment)*PageSize)
@@ -249,6 +338,8 @@ func (v *Volume) pack(ctx context.Context, s snapshot, compact bool) error {
 				continue
 			}
 			seg = seg[:len(seg)+PageSize]
+		} else if data, ok := inline[p]; ok {
+			seg = append(seg, data...)
 		} else {
 			e := pages[p]
 			if e.Slot == 0 {
@@ -277,7 +368,7 @@ func (e extent) offset() int64 { return segmentHeader + int64(e.Slot-1)*PageSize
 func verifySegments(ctx context.Context, b ObjectBackend, idx index) error {
 	refs := make(map[Digest][]extent)
 	for _, e := range idx.Pages {
-		if e.Slot != 0 {
+		if e.Segment != (Digest{}) {
 			refs[e.Segment] = append(refs[e.Segment], e)
 		}
 	}

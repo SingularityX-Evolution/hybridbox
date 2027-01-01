@@ -28,7 +28,7 @@ type GCPolicy struct {
 type inventory struct {
 	heads   map[Digest]Manifest
 	objects map[Digest]time.Time
-	read    func(Digest) ([]byte, error)
+	read    objectRead
 	remove  func(Digest) error
 }
 
@@ -55,6 +55,18 @@ func (p *GCPlan) unreachable(ctx context.Context, i inventory, now time.Time) (m
 	live := make(map[Digest]bool)
 	owners := make(map[Digest]Digest)
 	roots := slices.Clone(p.policy.Retain)
+	markLog := func(m Manifest, base indexHeader) error {
+		if m.Recovery == (RecoveryHead{}) {
+			return nil
+		}
+		if err := verifyRecovery(ctx, i.read, m, RecoveryHead{}, base, nil); err != nil {
+			return err
+		}
+		for _, key := range m.Recovery.Segments[:m.Recovery.Count] {
+			live[key] = true
+		}
+		return nil
+	}
 	for _, m := range i.heads {
 		if m.Root != (Digest{}) {
 			if _, dup := owners[m.Root]; dup {
@@ -62,13 +74,15 @@ func (p *GCPlan) unreachable(ctx context.Context, i inventory, now time.Time) (m
 			}
 			owners[m.Root] = m.ID
 			roots = append(roots, m.Root)
+		} else if err := markLog(m, indexHeader{}); err != nil {
+			return nil, err
 		}
 	}
 	for _, root := range roots {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		raw, err := i.read(root)
+		raw, err := i.read(root, maxObject)
 		if err != nil {
 			return nil, err
 		}
@@ -83,14 +97,20 @@ func (p *GCPlan) unreachable(ctx context.Context, i inventory, now time.Time) (m
 		if !ok {
 			return nil, ErrCorrupt
 		}
+		active := m.Root == root
 		m.Root = root
 		idx, err := decodeIndex(m, raw)
 		if err != nil {
 			return nil, err
 		}
+		if active {
+			if err := markLog(m, idx.Header); err != nil {
+				return nil, err
+			}
+		}
 		live[root] = true
 		for _, e := range idx.Pages {
-			if e.Slot != 0 {
+			if e.Segment != (Digest{}) {
 				live[e.Segment] = true
 			}
 		}
@@ -203,11 +223,11 @@ func (b *ReferenceBackend) withInventory(ctx context.Context, sweep bool, fn fun
 		for name, t := range names {
 			if id, ok := strings.CutPrefix(name, "head-"); ok {
 				var m Manifest
-				raw, err := b.read(name, 256)
+				raw, err := b.read(name, maxHeadBytes)
 				if err != nil {
 					return err
 				}
-				if decodeRecord(raw, &m) != nil || objectName(m.ID) != id || m.WriterEpoch == 0 {
+				if decodeManifest(raw, &m) != nil || objectName(m.ID) != id || m.WriterEpoch == 0 {
 					return ErrCorrupt
 				}
 				inv.heads[m.ID] = m
@@ -215,7 +235,7 @@ func (b *ReferenceBackend) withInventory(ctx context.Context, sweep bool, fn fun
 				inv.objects[k] = t
 			}
 		}
-		inv.read = func(k Digest) ([]byte, error) { return b.read(objectName(k), maxObject) }
+		inv.read = func(k Digest, limit int64) ([]byte, error) { return b.read(objectName(k), limit) }
 		inv.remove = func(k Digest) error {
 			name := objectName(k)
 			if b.dir != "" {

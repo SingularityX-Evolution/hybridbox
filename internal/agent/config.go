@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/bds"
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/component"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
@@ -18,7 +19,16 @@ import (
 	"tailscale.com/tailcfg"
 )
 
+// VolumeSettings applies to managed workspaces on this agent.
+type VolumeSettings struct {
+	Cache                      bds.DiskCacheOptions
+	UploadInterval             *time.Duration
+	SegmentBytes, SegmentLimit int
+	ClassicRoots               bool
+}
+
 type Config struct {
+	Volumes                                                              VolumeSettings
 	Supervisor                                                           *Supervisor
 	Build                                                                component.Build
 	DelegateUpdates                                                      bool

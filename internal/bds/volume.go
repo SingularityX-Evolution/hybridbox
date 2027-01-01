@@ -11,6 +11,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 const MaxRequest = 32 << 20
@@ -25,17 +26,22 @@ var (
 // Create is only for first provisioning. A new directory on an existing
 // volume requires a strictly newer epoch. Reopen a WAL with its original epoch.
 type Options struct {
-	Backend             ObjectBackend
-	Fence               *LeaseFence // required for kernel attachment
-	AllowStaleReads     bool        // bypass the lease only for reads
-	Directory, VolumeID string
-	Size, WriterEpoch   uint64
-	Create              bool
-	CachePages          int    // zero selects 32768 hot pages (128 MiB), dirty and clean combined
-	ReadAheadBytes      *int   // nil selects 256 KiB, zero disables, otherwise page-aligned 128 KiB to 1 MiB
-	AutoSeal            bool   // publish before crossing the dirty page or WAL high-water mark
-	MaxWALBytes         int64  // zero selects 256 MiB
-	MinFreeBytes        uint64 // optional free-space floor after a WAL append
+	Backend              ObjectBackend
+	DiskCache            *DiskCache  // optional shared, caller-owned immutable object cache
+	Fence                *LeaseFence // required for kernel attachment
+	AllowStaleReads      bool        // bypass the lease only for reads
+	Directory, VolumeID  string
+	Size, WriterEpoch    uint64
+	Create               bool
+	CachePages           int            // zero selects 32768 hot pages (128 MiB), dirty and clean combined
+	ReadAheadBytes       *int           // nil selects 256 KiB, zero disables, otherwise page-aligned 128 KiB to 1 MiB
+	DisableInline        bool           // write classic BDSIDX01 roots for older readers
+	MicroSegmentInterval *time.Duration // nil selects 1.5 s for recovery-capable stores, zero disables
+	MicroSegmentBytes    int            // encoded object limit, 1–4 MiB (default 2 MiB)
+	MaxMicroSegments     int            // automatically consolidate at this count (default 64)
+	AutoSeal             bool           // publish before crossing the dirty page or WAL high-water mark
+	MaxWALBytes          int64          // zero selects 256 MiB
+	MinFreeBytes         uint64         // optional free-space floor after a WAL append
 }
 
 // Volume serializes mutations and permits concurrent reads. Seal serializes
@@ -53,6 +59,7 @@ type Volume struct {
 	sealMu          sync.Mutex
 	mu              sync.RWMutex
 	log             wal
+	shipping        recoveryLog
 	root            Digest
 	index           index
 	coverage        int // distinct pages in the union of the index and overlay
@@ -81,6 +88,10 @@ func Open(ctx context.Context, o Options) (*Volume, error) {
 		o.Size == 0 || o.Size%PageSize != 0 || o.WriterEpoch == 0 || o.CachePages < 1 || o.MaxWALBytes < frameOverhead+PageSize {
 		return nil, ErrRange
 	}
+	shipping, err := newRecoveryLog(o)
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel, err := o.guarded(ctx)
 	if err != nil {
 		return nil, err
@@ -90,7 +101,8 @@ func Open(ctx context.Context, o Options) (*Volume, error) {
 	if err != nil {
 		return nil, err
 	}
-	v := &Volume{opts: o, owner: owner, cache: newCache(o.CachePages), dirty: make(map[uint64]walPage),
+	o.Backend = o.DiskCache.Wrap(o.Backend, "")
+	v := &Volume{opts: o, shipping: shipping, owner: owner, cache: newCache(o.CachePages), dirty: make(map[uint64]walPage),
 		readAheadPages: max(1, ahead/PageSize)}
 	v.log.dir = o.Directory
 	if o.Fence != nil {
@@ -109,12 +121,24 @@ func Open(ctx context.Context, o Options) (*Volume, error) {
 	}
 	v.ioCtx, v.stopIO = context.WithCancel(context.Background())
 	v.log.reclaim()
+	if v.shipping.wake != nil {
+		v.notifyUpload()
+		go v.uploadLoop()
+	}
 	return v, nil
 }
 
 func (v *Volume) mount(ctx context.Context) error {
 	o := v.opts
-	if b, ok := o.Backend.(*ReferenceBackend); ok && b.dir != "" {
+	base := o.Backend
+	for {
+		tier, ok := base.(*TieredBackend)
+		if !ok {
+			break
+		}
+		base = tier.ObjectBackend
+	}
+	if b, ok := base.(*ReferenceBackend); ok && b.dir != "" {
 		local, err := v.owner.Stat()
 		if err != nil {
 			return err
@@ -125,6 +149,15 @@ func (v *Volume) mount(ctx context.Context) error {
 		}
 		if os.SameFile(local, store) {
 			return ErrRange
+		}
+		// The directory store takes a blocking advisory lock per transaction.
+		// A cache already owning that inode would deadlock the first claim.
+		for layer := o.Backend; layer != base; {
+			tier := layer.(*TieredBackend)
+			if os.SameFile(tier.cache.identity, store) {
+				return ErrRange
+			}
+			layer = tier.ObjectBackend
 		}
 	}
 	s, err := readWitness(o.Directory)
@@ -152,6 +185,10 @@ func (v *Volume) mount(ctx context.Context) error {
 	if m.ID != volumeKey(o.VolumeID) || m.Size != o.Size || m.WriterEpoch != o.WriterEpoch {
 		return ErrConflict
 	}
+	if !m.Recovery.Valid(m.WriterEpoch) || (m.Recovery.Count != 0 && v.shipping.store == nil) {
+		return ErrCorrupt
+	}
+	v.shipping.head = m.Recovery
 	v.root = m.Root
 	v.index, err = loadIndex(ctx, o.Backend, m)
 	if err != nil {
@@ -163,13 +200,19 @@ func (v *Volume) mount(ctx context.Context) error {
 		h := v.index.Header
 		w.state = witness{Magic: [8]byte([]byte(stateMagic)), ID: m.ID, Size: o.Size, Epoch: o.WriterEpoch, Stable: h.Seq, StableChain: h.Chain}
 		w.seq, w.chain = h.Seq, h.Chain
+		if m.Recovery.Count != 0 {
+			return v.restoreRecovery(ctx, m, true)
+		}
 		return w.rotate(m.Root, h, 0)
 	}
 	w.state = s
 	if err = w.open(); err != nil {
 		return err
 	}
-	return v.replay()
+	if err = v.replay(); err != nil || m.Recovery.Count == 0 {
+		return err
+	}
+	return v.restoreRecovery(ctx, m, false)
 }
 
 func (v *Volume) retireListener(interrupt bool) *Listener {
@@ -192,6 +235,9 @@ func (v *Volume) Close() error {
 	v.mu.Lock()
 	v.closing = true
 	v.mu.Unlock()
+	if v.shipping.done != nil {
+		<-v.shipping.done
+	}
 	v.sealMu.Lock()
 	defer v.sealMu.Unlock()
 	v.mu.Lock()
@@ -543,6 +589,7 @@ func (v *Volume) barrier() error {
 		}
 		return err
 	}
+	v.notifyUpload()
 	return v.opts.check(false)
 }
 
@@ -584,7 +631,7 @@ func (v *Volume) freeze() (snapshot, error) {
 	}
 	h := indexHeader{Magic: [8]byte([]byte(indexMagic)), ID: volumeKey(v.opts.VolumeID), Size: v.opts.Size, Epoch: v.opts.WriterEpoch,
 		Seq: v.log.seq, Chain: v.log.chain, Parent: v.root}
-	return snapshot{index: index{Header: h, Pages: maps.Clone(v.index.Pages), segments: v.index.segments}, dirty: maps.Clone(v.dirty), file: v.log.file, cut: v.log.end}, nil
+	return snapshot{index: index{Header: h, Pages: maps.Clone(v.index.Pages), segments: v.index.segments, inline: maps.Clone(v.index.inline)}, dirty: maps.Clone(v.dirty), file: v.log.file, cut: v.log.end}, nil
 }
 
 // Seal publishes a locally stable snapshot. A failed upload leaves all pins
@@ -609,23 +656,27 @@ func (v *Volume) publish(ctx context.Context, compact bool) (result Digest, err 
 			result, err = Digest{}, e
 		}
 	}()
+	if err := checkGuard(ctx); err != nil {
+		return Digest{}, err
+	}
 	s, err := v.freeze()
 	if err != nil {
 		return Digest{}, err
 	}
 	o := v.opts
 	parent := s.index.Header.Parent
+	prior := v.shipping.head // sealMu serializes all changes of the authoritative head
 	if len(s.dirty) == 0 && (!compact || parent == (Digest{})) {
 		m, err := o.Backend.Current(ctx, o.VolumeID)
 		if err != nil {
 			return Digest{}, err
 		}
-		if m.WriterEpoch != o.WriterEpoch || m.Root != parent {
+		if m.WriterEpoch != o.WriterEpoch || m.Root != parent || m.Recovery != prior {
 			return Digest{}, ErrConflict
 		}
 		return parent, nil
 	}
-	if err = v.pack(ctx, s, compact); err != nil {
+	if err = v.pack(ctx, &s, compact); err != nil {
 		return Digest{}, err
 	}
 	data, err := s.index.encode()
@@ -636,7 +687,8 @@ func (v *Volume) publish(ctx context.Context, compact bool) (result Digest, err 
 	if err != nil {
 		return Digest{}, err
 	}
-	// Pin exactly the verified BDSIDX01 readback, including its entry count.
+	// Pin exactly the verified root readback, including its entry count.
+	ctx = RequireOrigin(ctx)
 	s.index, err = loadIndex(ctx, o.Backend, Manifest{ID: s.index.Header.ID, Size: o.Size, WriterEpoch: o.WriterEpoch, Root: root})
 	if err != nil {
 		return Digest{}, err
@@ -650,7 +702,12 @@ func (v *Volume) publish(ctx context.Context, compact bool) (result Digest, err 
 	if v.Quarantined() {
 		return Digest{}, ErrQuarantined
 	}
-	err = o.Backend.CompareAndSwapManifest(ctx, o.VolumeID, o.WriterEpoch, parent, root)
+	if prior.Count == 0 {
+		err = o.Backend.CompareAndSwapManifest(ctx, o.VolumeID, o.WriterEpoch, parent, root)
+	} else {
+		before := Manifest{ID: s.index.Header.ID, Size: o.Size, WriterEpoch: o.WriterEpoch, Root: parent, Recovery: prior}
+		err = v.shipping.store.CompareAndSwapHead(ctx, o.VolumeID, before, root, RecoveryHead{})
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if err != nil {
@@ -670,6 +727,8 @@ func (v *Volume) publish(ctx context.Context, compact bool) (result Digest, err 
 	v.rebase(s.cut)
 	v.cache.retire(v.index, s.index)
 	v.root, v.index = root, s.index
+	v.shipping.head, v.shipping.offset = RecoveryHead{}, 0
+	v.notifyUpload()
 	return root, nil
 }
 

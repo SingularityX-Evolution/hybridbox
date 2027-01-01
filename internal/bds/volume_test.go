@@ -162,7 +162,7 @@ func TestConcurrentSealRecovery(t *testing.T) {
 func TestConcurrentPagingAndEviction(t *testing.T) {
 	b := NewMemoryBackend()
 	ctx := t.Context()
-	v := mount(t, options(t, b, 1))
+	v := mount(t, segmentOptions(t, b, 1))
 	data := make([]byte, v.opts.Size)
 	for j := range 4 {
 		data[j*PageSize] = byte(j + 1)

@@ -74,7 +74,7 @@ func pagePattern(n int) []byte {
 func sealedPages(t *testing.T, pages int) (*ReferenceBackend, Options, []byte) {
 	t.Helper()
 	b := NewMemoryBackend()
-	o := options(t, b, 1)
+	o := segmentOptions(t, b, 1)
 	o.Size = uint64(pages * PageSize)
 	v := mount(t, o)
 	data := pagePattern(pages)

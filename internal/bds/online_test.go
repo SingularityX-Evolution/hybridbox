@@ -481,7 +481,7 @@ func TestAutoSealDrainCancellation(t *testing.T) {
 				return nil, false, nil
 			},
 		}
-		o := options(t, backend, 1)
+		o := segmentOptions(t, backend, 1)
 		o.AutoSeal = true
 		o.CachePages = 4
 		o.Fence = NewLeaseFence(1, time.Hour)

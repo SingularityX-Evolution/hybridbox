@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -326,6 +327,32 @@ type s3Head struct {
 	Sweeping uint8
 }
 
+type s3HeadV1 struct {
+	Manifest manifestV1
+	Serial   uint64
+	Sweeping uint8
+}
+
+func (h s3Head) record() []byte {
+	if h.Recovery.Count == 0 {
+		return checkedRecord(s3HeadV1{h.Manifest.base(), h.Serial, h.Sweeping})
+	}
+	return checkedRecord(h)
+}
+
+func decodeS3Head(data []byte, h *s3Head) error {
+	var legacy s3HeadV1
+	if len(data) == binary.Size(legacy)+sha256.Size {
+		if err := decodeRecord(data, &legacy); err != nil {
+			return err
+		}
+		*h = s3Head{legacy.Manifest.current(), legacy.Serial, legacy.Sweeping}
+	} else if decodeRecord(data, h) != nil || h.Recovery.Count == 0 || !h.Recovery.Valid(h.WriterEpoch) {
+		return ErrCorrupt
+	}
+	return nil
+}
+
 func validETag(etag string) bool {
 	return !(len(etag) < 3 || etag[0] != '"' || etag[len(etag)-1] != '"' || strings.ContainsAny(etag[1:len(etag)-1], "\",\r\n"))
 }
@@ -341,13 +368,13 @@ func (b *S3Backend) head(ctx context.Context) (s3Head, string, error) {
 // Only reconciliation may act on a locked head.
 func (b *S3Backend) readHead(ctx context.Context) (s3Head, string, error) {
 	var h s3Head
-	r, err := b.request(ctx, "GET", "head", nil, nil, nil, 256)
+	r, err := b.request(ctx, "GET", "head", nil, nil, nil, maxHeadBytes)
 	if err != nil {
 		return h, "", err
 	}
 	etag := r.header.Get("ETag")
 	if !validETag(etag) ||
-		decodeRecord(r.body, &h) != nil || h.WriterEpoch == 0 || h.Size == 0 || h.Size%PageSize != 0 || h.Serial == 0 {
+		decodeS3Head(r.body, &h) != nil || h.WriterEpoch == 0 || h.Size == 0 || h.Size%PageSize != 0 || h.Serial == 0 {
 		return h, "", ErrCorrupt
 	}
 	if h.Sweeping > 1 {
@@ -365,7 +392,7 @@ func (b *S3Backend) setHead(ctx context.Context, h s3Head, etag string) (string,
 		return "", ErrFull
 	}
 	h.Serial++
-	r, err := b.request(ctx, "PUT", "head", nil, headers, checkedRecord(h), 0)
+	r, err := b.request(ctx, "PUT", "head", nil, headers, h.record(), 0)
 	return r.header.Get("ETag"), err
 }
 
@@ -418,7 +445,7 @@ func (b *S3Backend) Claim(ctx context.Context, id string, size, epoch uint64, cr
 		if old.ID != h.ID || old.Size != size || epoch <= old.WriterEpoch {
 			return Manifest{}, ErrConflict
 		}
-		h.Root, h.Serial, etag = old.Root, old.Serial, tag
+		h.Root, h.Recovery, h.Serial, etag = old.Root, old.Recovery, old.Serial, tag
 	}
 	if _, err := b.setHead(ctx, h, etag); err != nil {
 		return Manifest{}, err
@@ -427,6 +454,10 @@ func (b *S3Backend) Claim(ctx context.Context, id string, size, epoch uint64, cr
 }
 
 func (b *S3Backend) CompareAndSwapManifest(ctx context.Context, id string, epoch uint64, parent, root Digest) error {
+	return b.CompareAndSwapHead(ctx, id, Manifest{ID: volumeKey(id), WriterEpoch: epoch, Root: parent}, root, RecoveryHead{})
+}
+
+func (b *S3Backend) CompareAndSwapHead(ctx context.Context, id string, before Manifest, root Digest, next RecoveryHead) error {
 	var h s3Head
 	var tag string
 	var err error
@@ -439,27 +470,34 @@ func (b *S3Backend) CompareAndSwapManifest(ctx context.Context, id string, epoch
 	if err != nil {
 		return err
 	}
-	if h.ID != volumeKey(id) || h.WriterEpoch != epoch || h.Root != parent {
+	if h.ID != volumeKey(id) || !matchesHead(h.Manifest, before) {
 		return ErrConflict
 	}
-	h.Root = root
-	idx, err := loadIndex(ctx, b, h.Manifest)
-	if err != nil {
-		return err
-	}
-	if idx.Header.Epoch != epoch || idx.Header.Parent != parent {
-		return ErrCorrupt
-	}
 	// Recheck reachability after reading the generation used for If-Match.
-	if err = verifySegments(ctx, b, idx); err != nil {
+	if next != (RecoveryHead{}) {
+		if root != h.Root {
+			return ErrConflict
+		}
+		err = VerifyRecoveryAppend(ctx, b, h.Manifest, next)
+	} else {
+		err = VerifyChild(ctx, b, h.Manifest, root)
+	}
+	if err != nil {
 		return err
 	}
 	if err = checkGuard(ctx); err != nil {
 		return err
 	}
 	if store != nil {
-		return manifestError(store.CompareAndSwapManifest(ctx, id, epoch, parent, root))
+		if next.Count == 0 && h.Recovery.Count == 0 {
+			return manifestError(store.CompareAndSwapManifest(ctx, id, h.WriterEpoch, h.Root, root))
+		}
+		if authority := recoveryStore(store); authority != nil {
+			return manifestError(authority.CompareAndSwapHead(ctx, id, h.Manifest, root, next))
+		}
+		return ErrConflict
 	}
+	h.Root, h.Recovery = root, next
 	_, err = b.setHead(ctx, h, tag)
 	return err
 }

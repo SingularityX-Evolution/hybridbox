@@ -26,7 +26,7 @@ func (s pageSource) GetRange(ctx context.Context, key Digest, off, n int64) ([]b
 func coldPage(t *testing.T, fetch func(context.Context) ([]byte, error)) *Volume {
 	t.Helper()
 	b := NewMemoryBackend()
-	parent := mount(t, options(t, b, 1))
+	parent := mount(t, segmentOptions(t, b, 1))
 	must(t, parent.Write(t.Context(), 0, []byte{42}, false))
 	seal(t, parent)
 	return mount(t, options(t, pageSource{b, parent.index.Pages[0].Segment, fetch}, 2))

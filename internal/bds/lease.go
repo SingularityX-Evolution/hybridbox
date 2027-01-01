@@ -61,6 +61,15 @@ func (f *LeaseFence) Revoke() {
 	f.cancel()
 }
 
+// A response from an old upload must never revoke a successor session.
+func (f *LeaseFence) revokeEpoch(epoch uint64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.epoch == epoch {
+		f.cancel()
+	}
+}
+
 func (f *LeaseFence) binding(epoch uint64) (context.Context, time.Duration, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
