@@ -17,7 +17,7 @@ sudo scripts/images/build-debian-slim-macvz.sh arm64 vz-arm64
 
 Insert `--dry-run` immediately after the script name for an offline plan. No disk is created in that mode. The scripts export a container, normalize timestamps, populate a sparse ext4 with `mkfs.ext4 -d`, run `e2fsck -fn`, compress with `zstd -19 -T0`, and test the stream. The output includes `packages.lock`, `SHA256SUMS` and `SHA256SUMS.raw`. The Linux base targets 50–75 MiB and VZ targets 75–95 MiB. Both fail at 100 MiB compressed. Measure the actual outputs before publishing.
 
-The default package snapshot is 20260101T000000Z. The Dockerfile pins the multi-architecture Debian Bookworm 20251229 and Node 22.22.0 image indexes by digest. Update it and the matching base together for security maintenance. For repeatable release builds, pass approved digest references for `BASE` (Debian Bookworm Slim), `NODE` (Node 22 Bookworm Slim) and `UV` (Astral uv) with `sudo env BASE=... NODE=... UV=... SNAPSHOT=... SOURCE_DATE_EPOCH=... scripts/images/...`. Keep these inputs, builder tool versions and the helper digest with the release. Default container tags can move. Package locks and filesystem parameters alone do not guarantee byte-identical images.
+The default package snapshot is 20260101T000000Z. The Dockerfile pins the multi-architecture Debian Bookworm 20251229, Node 22.22.0 and Astral uv 0.9.21 image indexes by digest. Refresh the indexes and package snapshot together during security maintenance, checking both Linux architectures. For repeatable release builds, pass approved digest references for `BASE` (Debian Bookworm Slim), `NODE` (Node 22 Bookworm Slim) and `UV` (Astral uv) with `sudo env BASE=... NODE=... UV=... SNAPSHOT=... SOURCE_DATE_EPOCH=... scripts/images/...`. Keep these inputs, builder tool versions and the helper digest with the release. Use digests for overrides too, as tags can move. Package locks and filesystem parameters alone do not guarantee byte-identical images.
 
 * Firecracker uses the external Firecracker kernel and a 4 GiB root disk. Copy mode accepts the existing debugfs key injection. Overlay mode uses the existing hash-checked raw seed and PID 1 overlay setup. The network matches the kernel's static eth0 /30. The seed service accepts an optional administrator-provided proxy environment file at `/etc/hybridbox/proxy.env`.
 * VZ uses a sparse 5 GiB raw GPT disk with a FAT ESP, systemd-boot, Debian cloud kernel, compact initramfs and ext4 root. The POSIX seed service understands Lima 2.2.1 cidata, initializes SSH, and mounts declared VirtioFS shares read-only. Networkd configures DHCP. Locality provisioning and inspection use the base shell and tzdata without the optional toolchains. The profile sets PAM locale variables and the timezone. The slim image does not ship a full archive of generated glibc locales. Lima's trusted boot script runs after SSH and handles provisioning and the guest agent in non-plain mode. Do not attach an untrusted cidata disk. This seed adapter supports the Hybridbox template, not arbitrary NoCloud YAML.
@@ -67,7 +67,24 @@ Use the existing `scripts/package-node-release.py` signing, relay and bootstrap 
   --toolchains tools-arm64/toolchains-linux-arm64.ext4.zst
 ```
 
-The signed artifact size and SHA-256 cover the wire bytes. The environment digest covers the installed bytes. Node connect skips toolchains entirely. Linux still requires administrator-owned rootfs, kernel and helper. Install the new Debian files at `/var/lib/hybridbox/images/debian-slim/rootfs.ext4` and `/var/lib/hybridbox/images/debian-slim/vmlinux`. Keep the existing Ubuntu files and prior VZ release directories. The managed catalog retains the locally approved Ubuntu recipe during a Debian upgrade. Use the normal explicit release upgrade procedure with a new version and preserve the enrollment trust pins. When a compressed host image is missing, connect can stage verified sparse files privately under the versioned release directory. Check the raw digests against an independently trusted release before installing them under the existing host image policy. Never point the privileged helper at user-owned directories.
+The signed artifact size and SHA-256 cover the wire bytes. The environment digest covers the installed bytes. Node connect skips toolchains entirely. Linux still requires administrator-owned rootfs, kernel and helper. Install the new Debian files at `/var/lib/hybridbox/images/debian-slim/rootfs.ext4` and `/var/lib/hybridbox/images/debian-slim/vmlinux`. Keep the existing Ubuntu files and prior VZ release directories.
+
+### Upgrade an enrolled node
+
+Publish a **new version** signed with the enrolled Ed25519 key. Keep the console origin, control URL, CA and grant key unchanged. Run the full host CLI containing `--upgrade` as the original service owner. Use the existing state directory (including `~/.sbx-node` for legacy installs). Stop any foreground Agent first. The installer and ordinary `node connect` resume the pinned enrollment. They cannot switch releases.
+
+```sh
+state="$HOME/.hbx-node"
+# Example for a Mac. Use release-linux-amd64.json or release-linux-arm64.json on Linux.
+# Hash the trusted per-target envelope emitted by the packager, without a trailing newline.
+pin=$(shasum -a 256 release-darwin-arm64.json | awk '{print $1}')
+test "${#pin}" -eq 64 && hbx node connect --upgrade --state "$state" --release-sha256 "$pin"
+hbx node doctor --state "$state"
+```
+
+The envelope hash is optional. Signature, enrollment pins and the device's authenticated NodeID are always checked. Omit pairing, server and capacity flags. The upgrade keeps the current limits and VM state. After verifying the new binaries and base, it restarts the managed user service and switches the signed toolchain authorization and both catalogs together. Debian Slim becomes the default while existing Ubuntu instances keep their approved paths. Custom service files are preserved and block automatic replacement. If activation succeeds but service startup fails, run `hbx node service install --state "$state"` and check `node doctor`.
+
+On Linux, missing or mismatched root-owned components stop activation. The command stages verified files under `$state/releases/VERSION/` (`image.img`, `vmlinux`, `sbx-firecracker-helper`). Have the administrator independently verify the installed-byte digests and provision the Debian paths above and `/usr/local/libexec/sbx-firecracker-helper` under the existing host policy. Rerun the same upgrade command. Never point the privileged helper at user-owned directories.
 
 For Linux opt-in, an administrator must authorize the matching signed release envelope for the root helper. Verify the envelope against the approved release pin before installing it. The helper accepts only this fixed local file under its configured image directory. With the default policy, use the following command on the intended Linux node.
 

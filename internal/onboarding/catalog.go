@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
@@ -53,8 +54,10 @@ func installCatalog(state string, local, source protocol.Environment) error {
 		}
 		if len(locals) == 2 {
 			l, p := locals[1], sources[1]
-			p.Image = l.Image
-			if l != p || l.Arch != local.Arch || l.Image == local.Image || l.HelperPath != "" || !validArtifactURL(sources[1].Image) {
+			if l.ID != p.ID || l.Arch != p.Arch || l.Arch != local.Arch ||
+				l.ImageSHA256 != p.ImageSHA256 || l.KernelSHA256 != p.KernelSHA256 ||
+				l.HelperPath != "" || p.HelperPath != "" || l.Image == local.Image ||
+				!validArtifactURL(p.Image) || !legacyKernelMatches(l, p) {
 				return errors.New("inconsistent legacy environment")
 			}
 		}
@@ -63,4 +66,19 @@ func installCatalog(state string, local, source protocol.Environment) error {
 		return err
 	}
 	return savePrivate(sourcePath, sources)
+}
+
+func legacyKernelMatches(local, public protocol.Environment) bool {
+	if local.Kernel == "" {
+		return public.Kernel == "" && local.KernelSHA256 == "" && local.Image != linuxHostFile("image")
+	}
+	if local.KernelSHA256 == "" {
+		return false
+	}
+	if local.Kernel == public.Kernel {
+		return local.Kernel == LinuxKernelPath || validArtifactURL(public.Kernel)
+	}
+	kernel := LinuxKernelURL(public.Image, public.Arch)
+	return local.Kernel == LinuxKernelPath && kernel != "" && validArtifactURL(public.Kernel) &&
+		strings.HasSuffix(public.Kernel, ".zst") && public.Kernel == kernel+".zst"
 }

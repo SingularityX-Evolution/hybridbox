@@ -3,6 +3,8 @@ name: Native node images
 on:
   pull_request:
     paths:
+      - 'cmd/sbx-guest-helper/**'
+      - 'internal/guest/**'
       - 'scripts/images/**'
       - 'scripts/package-node-release.py'
       - 'scripts/test_image_builders.py'

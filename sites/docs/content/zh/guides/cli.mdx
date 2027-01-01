@@ -178,9 +178,13 @@ hbx metering summary --scope project
 hbx metering ledger --metric vcpu_seconds --limit 50
 ```
 
+## 升级已注册的计算节点
+
+用原服务账号运行完整版主机 CLI，执行 `hbx node connect --upgrade --state DIR`。指定原状态目录，无需配对码。可加 `--release-sha256 HASH` 核对当前平台的签名文件摘要。节点会沿用原有信任配置，核验设备身份和新版本签名，安装后重启托管的 Agent。执行 `hbx node doctor --state DIR` 检查结果。请保留旧实例所需的 Ubuntu 磁盘和发布目录。Linux 如提示缺少宿主文件，请管理员校验并安装后再重试。
+
 ## 创建者侧出网与撤权
 
-`hbx node connect` 只注册计算节点。要让沙箱从你的设备访问外网，请在出口设备上登录并保持 `hbx daemon` 运行。用 `hbx egress nodes` 核对沙箱绑定的设备是否在线。
+`hbx node connect` 用于注册计算节点。要让沙箱从你的设备访问外网，请在出口设备上登录并保持 `hbx daemon` 运行。用 `hbx egress nodes` 核对沙箱绑定的设备是否在线。
 
 如需无人值守运行，且登录服务支持自动续期，可用 `hbx login --offline-access` 把刷新令牌保存到私有登录配置。遇到 401 时，daemon 会暂停转发并退避重试。没有刷新令牌或续期失败时，请在同一项目下用原账号重新运行 `hbx login`。
 

@@ -26,6 +26,7 @@ import (
 type Options struct {
 	Server, PairID, Name, StateDir string
 	ReleaseSHA256                  string
+	Upgrade                        bool
 	LocalLimits                    protocol.NodeLimits
 	Foreground                     bool
 	ApprovalTimeout                time.Duration
@@ -118,7 +119,20 @@ func NodeName(h string) string {
 	}
 	return name
 }
+
+type nodeHost struct {
+	platform, arch string
+	verify         func(context.Context, string) error
+	start, stop    func(context.Context, Installation) error
+}
+
 func Connect(ctx context.Context, o Options) (Result, error) {
+	host := nodeHost{platform: runtime.GOOS, arch: runtime.GOARCH, verify: VerifyRuntime, start: InstallService, stop: stopService}
+	return host.connect(ctx, o)
+}
+
+func (host nodeHost) connect(ctx context.Context, o Options) (Result, error) {
+	platform, arch := host.platform, host.arch
 	var result Result
 	o, e := normalizeOptions(o)
 	if e != nil {
@@ -129,6 +143,9 @@ func Connect(ctx context.Context, o Options) (Result, error) {
 		return result, e
 	}
 	defer unlock()
+	if o.Upgrade {
+		return host.upgrade(ctx, o)
+	}
 	var attempt Attempt
 	var bootstrap Bootstrap
 	attemptPath := filepath.Join(o.StateDir, "enrollment-attempt.json")
@@ -152,35 +169,11 @@ func Connect(ctx context.Context, o Options) (Result, error) {
 			return result, errors.New("invalid node name")
 		}
 		progress(o.Progress, "正在检查发布包与服务器身份…")
-		requestCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		// Old Mac-only gateways reject every query. Their primary release
-		// remains the default for Darwin. Linux always selects an explicit target.
-		endpoint := server + BootstrapPath
-		if runtime.GOOS == "linux" || o.ReleaseSHA256 != "" {
-			endpoint += "?os=" + runtime.GOOS + "&arch=" + runtime.GOARCH
-		}
-		_, err = FetchJSON(requestCtx, o.HTTPClient, "GET", endpoint, nil, &bootstrap)
-		cancel()
+		bootstrap, err = fetchBootstrap(ctx, o, server, platform, arch)
 		if err != nil {
 			return result, err
 		}
-		if bootstrap.Version != "v1" {
-			return result, errors.New("unsupported bootstrap version")
-		}
-		if _, err = HTTPSOrigin(bootstrap.ControlURL); err != nil {
-			return result, errors.New("invalid device control endpoint")
-		}
-		if selected, ok := bootstrap.Releases[runtime.GOOS+"/"+runtime.GOARCH]; ok {
-			bootstrap.Release = selected
-		}
-		bootstrap.Releases, bootstrap.SupportedTargets = nil, nil
-		if o.ReleaseSHA256 != "" {
-			envelope, err := bootstrap.Release.CanonicalJSON()
-			if err != nil || fmt.Sprintf("%x", sha256.Sum256(envelope)) != o.ReleaseSHA256 {
-				return result, errors.New("bootstrap does not match the installer release SHA256; fetch the current installer")
-			}
-		}
-		release, err := hostRelease(bootstrap.Release, runtime.GOOS, runtime.GOARCH)
+		release, err := hostRelease(bootstrap.Release, platform, arch)
 		if err != nil {
 			return result, err
 		}
@@ -208,6 +201,12 @@ func Connect(ctx context.Context, o Options) (Result, error) {
 				return result, errors.New("this state belongs to a different server; use a different --state")
 			}
 		}
+		if e = readPrivate(filepath.Join(o.StateDir, "bootstrap.json"), &bootstrap); e != nil {
+			return result, e
+		}
+		if e = verifyReleaseHash(bootstrap.Release, o.ReleaseSHA256); e != nil {
+			return result, e
+		}
 		if o.PairID != "" && o.PairID != attempt.SessionID {
 			if !protocol.ValidID(o.PairID) {
 				return result, errors.New("invalid pairing ID")
@@ -222,12 +221,9 @@ func Connect(ctx context.Context, o Options) (Result, error) {
 			}
 			progress(o.Progress, "使用原设备密钥申请重新确认；保留既有节点和 VM 关联。")
 		}
-		if e = readPrivate(filepath.Join(o.StateDir, "bootstrap.json"), &bootstrap); e != nil {
-			return result, e
-		}
 		progress(o.Progress, "恢复已有节点接入记录，不覆盖设备身份。")
 	}
-	release, e := hostRelease(bootstrap.Release, runtime.GOOS, runtime.GOARCH)
+	release, e := hostRelease(bootstrap.Release, platform, arch)
 	if e != nil {
 		return result, e
 	}
@@ -306,22 +302,14 @@ func Connect(ctx context.Context, o Options) (Result, error) {
 		return result, errors.New("existing device configuration does not match pinned enrollment")
 	}
 	effective := lowerLimits(approved, o.LocalLimits)
-	cc, e := client.New(cfg)
+	cc, e := authorizedNode(ctx, cfg)
 	if e != nil {
 		return result, e
 	}
 	defer cc.Close()
-	// Verify this exact identity is still authorized before altering any service.
-	var node protocol.Node
-	if e = cc.Do(ctx, "GET", "/v1/nodes/self", nil, &node, ""); e != nil {
-		return result, errors.New("device authorization could not be verified; existing VM and service state preserved")
-	}
-	if node.ID != cfg.NodeID || node.Revoked {
-		return result, errors.New("node identity is unavailable or revoked")
-	}
 	report := setupReporter(ctx, cc)
 	report("download", "running", "正在下载并校验固定版本组件")
-	inst, e := install(ctx, o, attempt, release, cfg.NodeID, effective, report)
+	inst, e := host.install(ctx, o, attempt, release, cfg.NodeID, effective, report, o.StateDir)
 	if e != nil {
 		report("verify", "failed", safeInstallError(e))
 		return result, e
@@ -333,7 +321,7 @@ func Connect(ctx context.Context, o Options) (Result, error) {
 		return result, RunForeground(ctx, inst, o.Progress)
 	}
 	report("install_service", "running", "正在安装当前登录用户的后台服务")
-	if e = InstallService(ctx, inst); e != nil {
+	if e = host.start(ctx, inst); e != nil {
 		report("install_service", "failed", safeInstallError(e))
 		return result, e
 	}
@@ -391,7 +379,7 @@ func safeInstallError(e error) string {
 	}
 	return "安装未完成；请在目标机器运行 node doctor 查看脱敏检查结果"
 }
-func install(ctx context.Context, o Options, a Attempt, r Release, nodeID string, limits protocol.NodeLimits, report func(string, string, string)) (Installation, error) {
+func (host nodeHost) install(ctx context.Context, o Options, a Attempt, r Release, nodeID string, limits protocol.NodeLimits, report func(string, string, string), metadata string) (Installation, error) {
 	var inst Installation
 	root := filepath.Join(o.StateDir, "releases")
 	if e := privateDir(root); e != nil {
@@ -410,7 +398,7 @@ func install(ctx context.Context, o Options, a Attempt, r Release, nodeID string
 	}
 	if r.OS == "darwin" {
 		report("verify", "running", "正在验证 Lima、宿主隔离和本地配置")
-		if e := VerifyRuntime(ctx, filepath.Join(dir, "lima", "bin", "limactl")); e != nil {
+		if e := host.verify(ctx, filepath.Join(dir, "lima", "bin", "limactl")); e != nil {
 			return inst, e
 		}
 	} else {
@@ -435,13 +423,16 @@ func install(ctx context.Context, o Options, a Attempt, r Release, nodeID string
 			source.Kernel = environment.Kernel
 		}
 	}
-	if err := installCatalog(o.StateDir, environment, source); err != nil {
+	if err := installCatalog(metadata, environment, source); err != nil {
 		return inst, err
 	}
-	for name, v := range map[string]any{"limits.json": limits, "relay.json": json.RawMessage(r.RelayRegion)} {
-		if e := savePrivate(filepath.Join(o.StateDir, name), v); e != nil {
+	if !o.Upgrade {
+		if e := savePrivate(filepath.Join(o.StateDir, "limits.json"), limits); e != nil {
 			return inst, e
 		}
+	}
+	if e := savePrivate(filepath.Join(metadata, "relay.json"), json.RawMessage(r.RelayRegion)); e != nil {
+		return inst, e
 	}
 	if e := privateDir(filepath.Join(o.StateDir, "logs")); e != nil {
 		return inst, e
@@ -460,7 +451,7 @@ func install(ctx context.Context, o Options, a Attempt, r Release, nodeID string
 	if r.OS == "linux" {
 		inst.ServicePath = linuxUnitPath(h, label)
 	}
-	if e = savePrivate(filepath.Join(o.StateDir, "installation.json"), inst); e != nil {
+	if e = savePrivate(filepath.Join(metadata, "installation.json"), inst); e != nil {
 		return inst, e
 	}
 	report("verify", "complete", "组件与本地配置校验完成")
@@ -486,21 +477,25 @@ func prepareComponents(ctx context.Context, o Options, r Release, dir string, fi
 			}
 			_, hostErr := os.Lstat(host)
 			_, helperErr := os.Lstat(linuxHelperPath)
-			if errors.Is(hostErr, os.ErrNotExist) && errors.Is(helperErr, os.ErrNotExist) {
+			if !o.Upgrade && errors.Is(hostErr, os.ErrNotExist) && errors.Is(helperErr, os.ErrNotExist) {
 				// Transport-only enrollment remains available without a host helper.
 				progress(o.Progress, "缺少 Linux 宿主工具和 %s，节点仅可接入和探测。请管理员按签名清单预置文件后重新检查。", host)
 				if item.Format != "zst" {
 					continue
 				}
 			} else {
-				hostStageErr = fmt.Errorf("ask the host administrator to stage the signed %s at %s with its matching SHA256, then resume node connect", item.Name, host)
-				if item.Format != "zst" {
+				resume := "node connect"
+				if o.Upgrade {
+					resume += " --upgrade"
+				}
+				hostStageErr = errors.Join(hostStageErr, fmt.Errorf("ask the host administrator to stage the signed %s at %s with its matching SHA256, then resume %s", item.Name, host, resume))
+				if item.Format != "zst" && !o.Upgrade {
 					return hostStageErr
 				}
 			}
-			// Stage compressed images privately. Never configure the privileged
+			// Stage components privately. Never configure the privileged
 			// helper to boot from this user-writable directory.
-			progress(o.Progress, "将解压到 %s，宿主机文件 %s 仍需管理员安装。", filepath.Join(dir, files[item.Name]), host)
+			progress(o.Progress, "将暂存到 %s，宿主机文件 %s 仍需管理员安装。", filepath.Join(dir, files[item.Name]), host)
 		}
 		pending = append(pending, item)
 		if !matchesFile(filepath.Join(dir, files[item.Name]), item.installed()) {
@@ -594,4 +589,60 @@ func targetArguments(state, dir string, r Release) []string {
 		args = append(args, "--host-helper", linuxHelperPath)
 	}
 	return append(args, "--relay-json", filepath.Join(state, "relay.json"), "--limits-file", filepath.Join(state, "limits.json"), "--egress-policy", filepath.Join(state, "egress-policy.json"), "--poll", "5s")
+}
+
+func authorizedNode(ctx context.Context, cfg client.Config) (*client.Client, error) {
+	cc, e := client.New(cfg)
+	if e != nil {
+		return nil, e
+	}
+
+	// Verify this exact identity is still authorized before altering any service.
+	var node protocol.Node
+	if e = cc.Do(ctx, "GET", "/v1/nodes/self", nil, &node, ""); e != nil {
+		cc.Close()
+		return nil, errors.New("device authorization could not be verified; existing VM and service state preserved")
+	}
+	if node.ID != cfg.NodeID || node.Revoked {
+		cc.Close()
+		return nil, errors.New("node identity is unavailable or revoked")
+	}
+	return cc, nil
+}
+
+func verifyReleaseHash(release SignedRelease, expected string) error {
+	if expected != "" {
+		envelope, err := release.CanonicalJSON()
+		if err != nil || fmt.Sprintf("%x", sha256.Sum256(envelope)) != expected {
+			return errors.New("bootstrap does not match the installer release SHA256")
+		}
+	}
+	return nil
+}
+
+func fetchBootstrap(ctx context.Context, o Options, server, platform, arch string) (Bootstrap, error) {
+	var bootstrap Bootstrap
+	requestCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	// Old Mac-only gateways reject every query. Their primary release
+	// remains the default for Darwin. Linux always selects an explicit target.
+	endpoint := server + BootstrapPath
+	if o.Upgrade || platform == "linux" || o.ReleaseSHA256 != "" {
+		endpoint += "?os=" + platform + "&arch=" + arch
+	}
+	_, err := FetchJSON(requestCtx, o.HTTPClient, "GET", endpoint, nil, &bootstrap)
+	cancel()
+	if err != nil {
+		return bootstrap, err
+	}
+	if bootstrap.Version != "v1" {
+		return bootstrap, errors.New("unsupported bootstrap version")
+	}
+	if _, err = HTTPSOrigin(bootstrap.ControlURL); err != nil {
+		return bootstrap, errors.New("invalid device control endpoint")
+	}
+	if selected, ok := bootstrap.Releases[platform+"/"+arch]; ok {
+		bootstrap.Release = selected
+	}
+	bootstrap.Releases, bootstrap.SupportedTargets = nil, nil
+	return bootstrap, verifyReleaseHash(bootstrap.Release, o.ReleaseSHA256)
 }

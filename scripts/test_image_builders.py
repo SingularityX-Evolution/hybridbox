@@ -97,7 +97,10 @@ echo compressed > "$5" """,
             plan = yaml.safe_load(workflow.read_text())
         triggers = plan.get('on') or plan.get(True) or plan.get('true')
         self.assertEqual(triggers['workflow_dispatch']['inputs']['publish_tag']['type'], 'string')
-        self.assertTrue({'scripts/images/**', 'scripts/package-node-release.py', 'scripts/test_image_builders.py',
+        self.assertRegex((IMAGES / 'Dockerfile').read_text(),
+                         r'(?m)^ARG UV=ghcr\.io/astral-sh/uv:[0-9.]+@sha256:[a-f0-9]{64}$')
+        self.assertTrue({'cmd/sbx-guest-helper/**', 'internal/guest/**',
+                         'scripts/images/**', 'scripts/package-node-release.py', 'scripts/test_image_builders.py',
                          'scripts/test_package_node_release.py', '.github/workflows/node-images.yml'}
                         <= set(triggers['pull_request']['paths']))
         jobs = plan['jobs']

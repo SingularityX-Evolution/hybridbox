@@ -178,6 +178,10 @@ hbx metering summary --scope project
 hbx metering ledger --metric vcpu_seconds --limit 50
 ```
 
+## Upgrade an enrolled compute node
+
+Run `hbx node connect --upgrade --state DIR` with the full host CLI as the service owner. Use the original state directory and omit pairing flags. Add `--release-sha256 HASH` to pin the per-platform signed envelope. The node verifies its existing trust pins and identity, installs a distinct signed version and restarts the managed Agent. Check `hbx node doctor --state DIR` afterwards. Keep the Ubuntu disks and prior release directories for existing instances. On Linux, ask the host administrator to provision the verified host files before retrying if prompted.
+
 ## Creator-side egress and revocation
 
 `hbx node connect` enrolls a compute node. For creator egress, sign in on the exit device and keep `hbx daemon` running. Check the specific device bound to the sandbox with `hbx egress nodes`.

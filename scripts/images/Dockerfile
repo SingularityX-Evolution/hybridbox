@@ -1,6 +1,6 @@
 ARG BASE=debian:bookworm-slim@sha256:d5d3f9c23164ea16f31852f95bd5959aad1c5e854332fe00f7b3a20fcc9f635c
 ARG NODE=node:22.22.0-bookworm-slim@sha256:dd9d21971ec4395903fa6143c2b9267d048ae01ca6d3ea96f16cb30df6187d94
-ARG UV=ghcr.io/astral-sh/uv:0.9.21
+ARG UV=ghcr.io/astral-sh/uv:0.9.21@sha256:15f68a476b768083505fe1dbfcc998344d0135f0ca1b8465c4760b323904f05a
 FROM ${NODE} AS node
 FROM ${UV} AS uv
 FROM ${BASE} AS debian
