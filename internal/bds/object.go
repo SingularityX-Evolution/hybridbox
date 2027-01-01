@@ -17,12 +17,29 @@ import (
 
 type Digest = [sha256.Size]byte
 
+// DurabilityMode selects the acknowledgements required at a guest barrier.
+// The zero value preserves local WAL behavior for existing callers.
+type DurabilityMode string
+
+const (
+	LocalWAL      DurabilityMode = "local_wal"
+	ReplicatedWAL DurabilityMode = "replicated_wal"
+)
+
 // Manifest is the authoritative, linearizable head for one volume.
 type Manifest struct {
 	ID                Digest
 	Size, WriterEpoch uint64
 	Root              Digest
 	Recovery          RecoveryHead
+	ReplicaID         Digest // nonzero pins a replicated volume to one durable receiver
+}
+
+func (m Manifest) Durability() DurabilityMode {
+	if m.ReplicaID != (Digest{}) {
+		return ReplicatedWAL
+	}
+	return LocalWAL
 }
 
 // Keep the original checksum and layout when no recovery log is active.
@@ -31,6 +48,19 @@ type manifestV1 struct {
 	ID                Digest
 	Size, WriterEpoch uint64
 	Root              Digest
+}
+
+// Preserve the P1 layout too. A replicated head always uses the longer
+// record, even with an empty recovery log, so older engines reject it.
+type manifestV2 struct {
+	Base     manifestV1
+	Recovery RecoveryHead
+}
+
+func (m manifestV2) current() Manifest {
+	h := m.Base.current()
+	h.Recovery = m.Recovery
+	return h
 }
 
 const maxHeadBytes = 4 << 10
@@ -42,20 +72,32 @@ func (m manifestV1) current() Manifest {
 }
 
 func (m Manifest) record() []byte {
+	if m.ReplicaID != (Digest{}) {
+		return checkedRecord(m)
+	}
 	if m.Recovery.Count == 0 {
 		return checkedRecord(m.base())
 	}
-	return checkedRecord(m)
+	return checkedRecord(manifestV2{m.base(), m.Recovery})
 }
 
 func decodeManifest(raw []byte, m *Manifest) error {
 	var legacy manifestV1
+	var log manifestV2
 	if len(raw) == binary.Size(legacy)+sha256.Size {
 		if err := decodeRecord(raw, &legacy); err != nil {
 			return err
 		}
 		*m = legacy.current()
-	} else if decodeRecord(raw, m) != nil || m.Recovery.Count == 0 || !m.Recovery.Valid(m.WriterEpoch) {
+	} else if len(raw) == binary.Size(log)+sha256.Size {
+		if decodeRecord(raw, &log) != nil || log.Recovery.Count == 0 {
+			return ErrCorrupt
+		}
+		*m = log.current()
+	} else if decodeRecord(raw, m) != nil || m.ReplicaID == (Digest{}) {
+		return ErrCorrupt
+	}
+	if !m.Recovery.Valid(m.WriterEpoch) {
 		return ErrCorrupt
 	}
 	return nil
@@ -111,6 +153,27 @@ type ManifestStore interface {
 	Current(ctx context.Context, volumeID string) (Manifest, error)
 	Claim(ctx context.Context, volumeID string, size, writerEpoch uint64, create bool) (Manifest, error)
 	CompareAndSwapManifest(ctx context.Context, volumeID string, writerEpoch uint64, expectedParentRoot, newRoot Digest) error
+}
+
+// ReplicaManifestStore checks the pinned receiver in the same transaction
+// as writer admission. A legacy Claim cannot take over a replicated volume.
+type ReplicaManifestStore interface {
+	ClaimReplica(ctx context.Context, id string, size, epoch uint64, create bool, replicaID Digest) (Manifest, error)
+}
+
+func claimVolume(ctx context.Context, b ManifestStore, id string, size, epoch uint64, create bool, peer Digest) (Manifest, error) {
+	if peer == (Digest{}) {
+		return b.Claim(ctx, id, size, epoch, create)
+	}
+	switch t := b.(type) {
+	case *TieredBackend:
+		return claimVolume(ctx, t.ObjectBackend, id, size, epoch, create, peer)
+	case *ProxyBackend:
+		return claimVolume(ctx, t.ManifestStore, id, size, epoch, create, peer)
+	case ReplicaManifestStore:
+		return t.ClaimReplica(ctx, id, size, epoch, create, peer)
+	}
+	return Manifest{}, ErrConflict
 }
 
 var (
@@ -364,7 +427,18 @@ func (b *ReferenceBackend) Current(ctx context.Context, id string) (m Manifest, 
 	return
 }
 
-func (b *ReferenceBackend) Claim(ctx context.Context, id string, size, epoch uint64, create bool) (m Manifest, err error) {
+func (b *ReferenceBackend) Claim(ctx context.Context, id string, size, epoch uint64, create bool) (Manifest, error) {
+	return b.claim(ctx, id, size, epoch, create, Digest{})
+}
+
+func (b *ReferenceBackend) ClaimReplica(ctx context.Context, id string, size, epoch uint64, create bool, peer Digest) (Manifest, error) {
+	if peer == (Digest{}) {
+		return Manifest{}, ErrRange
+	}
+	return b.claim(ctx, id, size, epoch, create, peer)
+}
+
+func (b *ReferenceBackend) claim(ctx context.Context, id string, size, epoch uint64, create bool, peer Digest) (m Manifest, err error) {
 	err = b.transaction(ctx, func() error {
 		if id == "" || epoch == 0 || size == 0 || size%PageSize != 0 {
 			return ErrRange
@@ -381,11 +455,11 @@ func (b *ReferenceBackend) Claim(ctx context.Context, id string, size, epoch uin
 			if e != nil {
 				return e
 			}
-			if prev.Size != size || epoch <= prev.WriterEpoch {
+			if prev.Size != size || epoch <= prev.WriterEpoch || prev.ReplicaID != peer {
 				return ErrConflict
 			}
 		}
-		m = Manifest{ID: volumeKey(id), Size: size, WriterEpoch: epoch, Root: prev.Root, Recovery: prev.Recovery}
+		m = Manifest{ID: volumeKey(id), Size: size, WriterEpoch: epoch, Root: prev.Root, Recovery: prev.Recovery, ReplicaID: peer}
 		if err := checkGuard(ctx); err != nil {
 			return err
 		}

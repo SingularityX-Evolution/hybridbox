@@ -15,7 +15,7 @@ const globalOptions = "--help --config --json --output -o --quiet -q"
 var subcommands = map[string]string{
 	"completion": "bash zsh fish powershell", "update": "--version --check --force",
 	"login": "--url --issuer --ca --client-id --no-browser --offline-access", "logout": "--all",
-	"volume":  "create list ls get delete rm recover-fence --name --size-bytes --writer-epoch --yes -y",
+	"volume":  "create list ls get delete rm recover-fence --name --size-bytes --durability --writer-epoch --yes -y",
 	"project": "list ls use", "snapshot": "create list get delete rm --parent --name --sandbox --wait --yes -y",
 	"share": "list set revoke --member --permission", "remote": "templates list get create start stop suspend resume delete operations exec --template --confirm-delete --wait",
 	"mcp": "init --url --project --ca", "init": "claude cursor codex opencode antigravity --dry-run --path --hbx-bin --project",
@@ -23,7 +23,7 @@ var subcommands = map[string]string{
 	"metering": "summary ledger --scope --metric", "usage": "--scope --from --to",
 	"egress": "nodes profile set --stdin --creator",
 	"daemon": "--node --name --derp-map --upstream-file --managed --relay-endpoints --deny-hosts --clash-subscription-file --mihomo --mihomo-sha256", "operations": "--wait",
-	"create": "--egress --egress-node --egress-profile --clash-file --node --env-id --runtime --environment --from-snapshot --bds --volume --mount --security-tier --storage --writable --cpu --memory --disk --idempotency-key --wait --no-wait --ready-timeout",
+	"create": "--egress --egress-node --egress-profile --clash-file --node --env-id --runtime --environment --from-snapshot --bds --durability --volume --mount --security-tier --storage --writable --cpu --memory --disk --idempotency-key --wait --no-wait --ready-timeout",
 	"exec":   "--env-file --env -e --timeout --stdin --cwd --pty", "terminal": "--cols --rows",
 	"connect": "--listen", "port-forward": "--bind --derp-map", "revoke": "--id --kind",
 	"node":    "enrollment join connect status list doctor service warm-pool drain panic-stop",
@@ -53,7 +53,7 @@ func (a *app) complete(ctx context.Context, args []string) error {
 		case "":
 			words += " " + topCommands
 			if hostHelp != "" {
-				words += " control dev-idp node agent doctor tenant"
+				words += " control dev-idp node agent doctor tenant bds"
 			}
 		case "start", "stop", "delete", "resize", "force-stop":
 			words += " --wait --no-wait --ready-timeout --revision --idempotency-key"
@@ -66,6 +66,10 @@ func (a *app) complete(ctx context.Context, args []string) error {
 		case "mcp":
 			if last == "init" {
 				words = subcommands["init"]
+			}
+		case "bds":
+			if hostHelp != "" {
+				words += " replica --listen --dir --token-file --tls-cert --tls-key --max-bytes"
 			}
 		case "metering":
 			if hostHelp != "" {
@@ -85,6 +89,8 @@ func (a *app) complete(ctx context.Context, args []string) error {
 		case "--node":
 			kind = "nodes"
 			words = ""
+		case "--durability":
+			words = "local_wal replicated_wal"
 		case "--runtime":
 			words = "mac-vz linux-firecracker linux-gpu"
 		case "--sandbox":

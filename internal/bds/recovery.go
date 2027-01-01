@@ -58,7 +58,7 @@ type RecoveryStore interface {
 func matchesHead(current, before Manifest) bool {
 	// Legacy root-only CAS does not supply a size and cannot clear a log.
 	return current.ID == before.ID && (current.Size == before.Size || before.Size == 0 && before.Recovery == (RecoveryHead{})) &&
-		current.WriterEpoch == before.WriterEpoch && current.Root == before.Root && current.Recovery == before.Recovery
+		current.WriterEpoch == before.WriterEpoch && current.Root == before.Root && current.Recovery == before.Recovery && current.ReplicaID == before.ReplicaID
 }
 
 func recoveryStore(b ManifestStore) RecoveryStore {

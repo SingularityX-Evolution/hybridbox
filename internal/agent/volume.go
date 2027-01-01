@@ -27,6 +27,7 @@ import (
 // WriterEpoch is the catalog's last epoch plus one, or the exact epoch of
 // the same live session when reopening its WAL.
 type VolumeBinding struct {
+	Durability                              protocol.DurabilityMode
 	VolumeID, NodeID, SandboxID, InstanceID string
 	NodeLeaseEpoch                          int64
 	WriterEpoch                             uint64
@@ -37,18 +38,23 @@ type VolumeControl interface {
 }
 
 type remoteManifest struct {
-	binding VolumeBinding
-	control VolumeControl
-	size    uint64
-	fresh   bool
-	fence   *bds.LeaseFence
+	replicaID bds.Digest
+	binding   VolumeBinding
+	control   VolumeControl
+	size      uint64
+	fresh     bool
+	fence     *bds.LeaseFence
 }
 
 var _ bds.ManifestStore = (*remoteManifest)(nil)
 
 func (m *remoteManifest) request() protocol.VolumeLeaseRequest {
 	b := m.binding
-	return protocol.VolumeLeaseRequest{RecoveryVersion: bdswire.RecoveryVersion, InstanceID: b.InstanceID, NodeLeaseEpoch: b.NodeLeaseEpoch, SandboxID: b.SandboxID, WriterEpoch: b.WriterEpoch}
+	q := protocol.VolumeLeaseRequest{RecoveryVersion: bdswire.RecoveryVersion, InstanceID: b.InstanceID, NodeLeaseEpoch: b.NodeLeaseEpoch, SandboxID: b.SandboxID, WriterEpoch: b.WriterEpoch}
+	if b.Durability == protocol.ReplicatedWAL {
+		q.ReplicaID, q.ReplicaVersion = bdswire.Encode(m.replicaID), bdswire.ReplicaVersion
+	}
+	return q
 }
 
 func (m *remoteManifest) revoke() error {
@@ -73,7 +79,9 @@ func (m *remoteManifest) call(ctx context.Context, action string, q protocol.Vol
 		return r, err
 	}
 	if _, err := bdswire.Manifest(r.Volume); err != nil || r.ID != b.VolumeID || r.WriterEpoch != b.WriterEpoch ||
-		(r.Recovery != nil && r.RecoveryVersion != bdswire.RecoveryVersion) || (m.size != 0 && r.SizeBytes != m.size) {
+		r.Durability.Normalized() != b.Durability.Normalized() ||
+		(b.Durability == protocol.ReplicatedWAL && (r.ReplicaVersion != bdswire.ReplicaVersion || r.ReplicaID != bdswire.Encode(m.replicaID))) ||
+		((r.Recovery != nil || b.Durability == protocol.ReplicatedWAL) && r.RecoveryVersion != bdswire.RecoveryVersion) || (m.size != 0 && r.SizeBytes != m.size) {
 		return r, m.revoke()
 	}
 	if action == "release" {
@@ -105,6 +113,20 @@ func (m *remoteManifest) Current(ctx context.Context, id string) (bds.Manifest, 
 }
 
 func (m *remoteManifest) Claim(ctx context.Context, id string, size, epoch uint64, create bool) (bds.Manifest, error) {
+	if m.binding.Durability == protocol.ReplicatedWAL {
+		return bds.Manifest{}, bds.ErrConflict
+	}
+	return m.claim(ctx, id, size, epoch, create)
+}
+
+func (m *remoteManifest) ClaimReplica(ctx context.Context, id string, size, epoch uint64, create bool, peer bds.Digest) (bds.Manifest, error) {
+	if m.binding.Durability != protocol.ReplicatedWAL || peer == (bds.Digest{}) || peer != m.replicaID {
+		return bds.Manifest{}, bds.ErrConflict
+	}
+	return m.claim(ctx, id, size, epoch, create)
+}
+
+func (m *remoteManifest) claim(ctx context.Context, id string, size, epoch uint64, create bool) (bds.Manifest, error) {
 	if !m.fresh || create || size != m.size || epoch != m.binding.WriterEpoch {
 		return bds.Manifest{}, bds.ErrConflict
 	}
@@ -117,7 +139,7 @@ func (m *remoteManifest) CompareAndSwapManifest(ctx context.Context, id string, 
 
 func (m *remoteManifest) CompareAndSwapHead(ctx context.Context, id string, before bds.Manifest, root bds.Digest, next bds.RecoveryHead) error {
 	if id != m.binding.VolumeID || before.ID != sha256.Sum256([]byte(id)) || before.Size != m.size || before.WriterEpoch != m.binding.WriterEpoch ||
-		!next.Valid(before.WriterEpoch) || !before.Recovery.Valid(before.WriterEpoch) {
+		before.ReplicaID != m.replicaID || !next.Valid(before.WriterEpoch) || !before.Recovery.Valid(before.WriterEpoch) {
 		return bds.ErrConflict
 	}
 	q := m.request()
@@ -222,6 +244,12 @@ func OpenRemoteVolume(ctx context.Context, c *client.Client, b VolumeBinding, di
 	return VolumeSettings{}.openRemoteVolume(ctx, c, b, dir, nil)
 }
 
+// OpenRemoteVolume uses the configured replica only for an explicitly
+// replicated binding reserved by the controller.
+func (settings VolumeSettings) OpenRemoteVolume(ctx context.Context, c *client.Client, b VolumeBinding, dir string) (*VolumeSession, error) {
+	return settings.openRemoteVolume(ctx, c, b, dir, nil)
+}
+
 func (settings VolumeSettings) openRemoteVolume(ctx context.Context, c *client.Client, b VolumeBinding, dir string, cache *bds.DiskCache) (*VolumeSession, error) {
 	if c == nil {
 		return nil, bds.ErrRange
@@ -232,7 +260,15 @@ func (settings VolumeSettings) openRemoteVolume(ctx context.Context, c *client.C
 		if err != nil {
 			return nil, err
 		}
-		proxy := &bds.ProxyBackend{ManifestStore: store, Path: "/v1/nodes/self/volumes/" + url.PathEscape(b.VolumeID) + "/objects", Lease: string(lease), Do: c.DoVolumeObject, Revoke: func() { m.revoke() }}
+		do := c.DoVolumeObject
+		if b.Durability == protocol.ReplicatedWAL {
+			do = func(req *http.Request) (*http.Response, error) {
+				req.Header.Set(protocol.VolumeReplicaHeader, "1")
+				req.Header.Set(protocol.VolumeRecoveryHeader, "1")
+				return c.DoVolumeObject(req)
+			}
+		}
+		proxy := &bds.ProxyBackend{ManifestStore: store, Path: "/v1/nodes/self/volumes/" + url.PathEscape(b.VolumeID) + "/objects", Lease: string(lease), Do: do, Revoke: func() { m.revoke() }}
 		return cache.Wrap(proxy, b.NodeID+"/"+b.VolumeID), nil
 	})
 }
@@ -244,10 +280,18 @@ func OpenVolume(ctx context.Context, c VolumeControl, b VolumeBinding, dir strin
 }
 
 func (settings VolumeSettings) openVolume(ctx context.Context, c VolumeControl, b VolumeBinding, dir string, backend func(bds.ManifestStore) (bds.ObjectBackend, error)) (session *VolumeSession, err error) {
-	if !protocol.ValidVolumeID(b.VolumeID) || !protocol.ValidID(b.NodeID) || !protocol.ValidID(b.SandboxID) || !protocol.ValidID(b.InstanceID) || b.NodeLeaseEpoch < 1 || b.WriterEpoch == 0 || dir == "" || backend == nil || c == nil {
+	if !b.Durability.Valid() || !protocol.ValidVolumeID(b.VolumeID) || !protocol.ValidID(b.NodeID) || !protocol.ValidID(b.SandboxID) || !protocol.ValidID(b.InstanceID) || b.NodeLeaseEpoch < 1 || b.WriterEpoch == 0 || dir == "" || backend == nil || c == nil {
 		return nil, bds.ErrRange
 	}
 	m := &remoteManifest{binding: b, control: c}
+	if b.Durability == protocol.ReplicatedWAL {
+		// Refuse a missing, unauthorized or slow receiver before consuming
+		// the writer grant. Open independently checks it at the engine edge.
+		m.replicaID, err = settings.Replica.Probe(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
 	objects, err := backend(m)
 	if err != nil {
 		return nil, err
@@ -283,6 +327,7 @@ func (settings VolumeSettings) openVolume(ctx context.Context, c VolumeControl, 
 		interval = new(time.Duration)
 	}
 	v, err := bds.Open(ctx, bds.Options{
+		Durability: bds.DurabilityMode(b.Durability), Replica: settings.Replica,
 		Backend: objects, Directory: dir, VolumeID: b.VolumeID, Size: m.size, WriterEpoch: b.WriterEpoch, Fence: m.fence,
 		MicroSegmentInterval: interval, MicroSegmentBytes: settings.SegmentBytes, MaxMicroSegments: settings.SegmentLimit,
 		DisableInline: legacy || settings.ClassicRoots,
@@ -347,7 +392,7 @@ func (a *agent) withVolume(ctx context.Context, c protocol.Command) context.Cont
 	lifetime, lease := a.runContext, a.lease
 	a.mu.RUnlock()
 	b := c.Sandbox
-	binding := VolumeBinding{VolumeID: b.VolumeID, NodeID: b.NodeID, SandboxID: b.ID, InstanceID: a.instanceID, NodeLeaseEpoch: lease.Epoch, WriterEpoch: b.VolumeWriterEpoch}
+	binding := VolumeBinding{Durability: b.VolumeDurability, VolumeID: b.VolumeID, NodeID: b.NodeID, SandboxID: b.ID, InstanceID: a.instanceID, NodeLeaseEpoch: lease.Epoch, WriterEpoch: b.VolumeWriterEpoch}
 	open := func() (*VolumeSession, error) {
 		if b.NodeID != a.cfg.Client.NodeID || !protocol.ValidVolumeID(b.VolumeID) || !protocol.VolumeRuntime(b.Runtime) || lease.InstanceID != a.instanceID || b.VolumeWriterEpoch == 0 || !a.current(c) {
 			return nil, bds.ErrFenced

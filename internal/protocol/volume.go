@@ -8,37 +8,60 @@ import (
 
 const (
 	VolumeRecoveryHeader = "X-HBX-BDS-Recovery"
+	VolumeReplicaHeader  = "X-HBX-BDS-Replica"
 	MaxVolumeBytes       = 1 << 40
 	VolumeAvailable      = "available"
 	VolumeAttached       = "attached"
 	VolumeHibernated     = "hibernated"
 )
 
+type DurabilityMode string
+
+const (
+	LocalWAL      DurabilityMode = "local_wal"
+	ReplicatedWAL DurabilityMode = "replicated_wal"
+)
+
+// Normalized also handles catalog rows created before durability selection.
+func (d DurabilityMode) Normalized() DurabilityMode {
+	if d == "" {
+		return LocalWAL
+	}
+	return d
+}
+
+func (d DurabilityMode) Valid() bool {
+	return d.Normalized() == LocalWAL || d == ReplicatedWAL
+}
+
 type Volume struct {
-	ID                string     `json:"id"`
-	Project           string     `json:"project"`
-	Name              string     `json:"name"`
-	Owner             string     `json:"owner"`
-	SizeBytes         uint64     `json:"size_bytes"`
-	State             string     `json:"state"`
-	AttachedSandboxID string     `json:"attached_sandbox_id,omitempty"`
-	AttachedNodeID    string     `json:"attached_node_id,omitempty"`
-	NodeLeaseEpoch    int64      `json:"node_lease_epoch,omitempty"`
-	WriterEpoch       uint64     `json:"writer_epoch"`
-	Root              string     `json:"root"`
-	Sequence          uint64     `json:"sequence"`
-	Recovery          *VolumeLog `json:"recovery,omitempty"`
-	LeaseExpiresAt    time.Time  `json:"lease_expires_at"`
-	Unsealed          bool       `json:"unsealed"`
+	Durability        DurabilityMode `json:"durability,omitempty"`
+	ReplicaID         string         `json:"replica_id,omitempty"`
+	ID                string         `json:"id"`
+	Project           string         `json:"project"`
+	Name              string         `json:"name"`
+	Owner             string         `json:"owner"`
+	SizeBytes         uint64         `json:"size_bytes"`
+	State             string         `json:"state"`
+	AttachedSandboxID string         `json:"attached_sandbox_id,omitempty"`
+	AttachedNodeID    string         `json:"attached_node_id,omitempty"`
+	NodeLeaseEpoch    int64          `json:"node_lease_epoch,omitempty"`
+	WriterEpoch       uint64         `json:"writer_epoch"`
+	Root              string         `json:"root"`
+	Sequence          uint64         `json:"sequence"`
+	Recovery          *VolumeLog     `json:"recovery,omitempty"`
+	LeaseExpiresAt    time.Time      `json:"lease_expires_at"`
+	Unsealed          bool           `json:"unsealed"`
 }
 
 type VolumeCreateRequest struct {
-	Name      string `json:"name"`
-	SizeBytes uint64 `json:"size_bytes"`
+	Durability DurabilityMode `json:"durability,omitempty"`
+	Name       string         `json:"name"`
+	SizeBytes  uint64         `json:"size_bytes"`
 }
 
 func (r VolumeCreateRequest) Valid() bool {
-	return ValidID(r.Name) && r.SizeBytes > 0 && r.SizeBytes <= MaxVolumeBytes && r.SizeBytes%4096 == 0
+	return r.Durability.Valid() && ValidID(r.Name) && r.SizeBytes > 0 && r.SizeBytes <= MaxVolumeBytes && r.SizeBytes%4096 == 0
 }
 
 func ValidVolumeID(id string) bool {
@@ -72,6 +95,8 @@ type VolumeLog struct {
 
 // The authenticated node ID comes exclusively from the device certificate.
 type VolumeLeaseRequest struct {
+	ReplicaVersion     uint8      `json:"-"`
+	ReplicaID          string     `json:"replica_id,omitempty"`
 	InstanceID         string     `json:"instance_id"`
 	NodeLeaseEpoch     int64      `json:"node_lease_epoch"`
 	SandboxID          string     `json:"sandbox_id"`
@@ -88,6 +113,7 @@ type VolumeLeaseResponse struct {
 	Volume
 	// Only a new grant may initialize an empty WAL. An idempotent reply
 	// permits recovery using an existing witness for this exact epoch.
+	ReplicaVersion  uint8     `json:"replica_version,omitempty"`
 	NewWriter       bool      `json:"new_writer,omitempty"`
 	ServerTime      time.Time `json:"server_time"`
 	RecoveryVersion uint8     `json:"recovery_version,omitempty"`

@@ -203,6 +203,7 @@ func (a *app) agentConfig(args []string) (agent.Config, error) {
 func (a *app) parseAgent(args []string, supervised *[]string) (agent.Config, error) {
 	fs := a.flags("agent")
 	volumeCache := volumeCacheFlags(fs)
+	replicaFlags := bindReplicaFlags(fs)
 	volumeInterval := fs.Duration("bds-wal-upload-interval", 1500*time.Millisecond, "background BDS log upload interval (zero disables)")
 	segmentBytes := fs.Int("bds-wal-segment-bytes", 2<<20, "maximum encoded BDS recovery object size (1 to 4 MiB)")
 	segmentLimit := fs.Int("bds-wal-segment-limit", bds.MaxRecoverySegments, "consolidate after this many recovery objects")
@@ -261,6 +262,10 @@ func (a *app) parseAgent(args []string, supervised *[]string) (agent.Config, err
 	if fs.NArg() != 0 {
 		return agent.Config{}, usageError("unexpected agent arguments")
 	}
+	replica, err := replicaFlags.client()
+	if err != nil {
+		return agent.Config{}, err
+	}
 	if *supervise {
 		if supervised == nil || os.Getenv(childNonce) != "" {
 			return agent.Config{}, usageError("nested supervision denied")
@@ -287,7 +292,7 @@ func (a *app) parseAgent(args []string, supervised *[]string) (agent.Config, err
 	cfg.LimitsFile = *limitsFile
 	cfg.StorageEndpointsFile = *endpoints
 	cfg.HostStorageFile = *hostStorage
-	cfg.Volumes = agent.VolumeSettings{Cache: *volumeCache, UploadInterval: volumeInterval, SegmentBytes: *segmentBytes, SegmentLimit: *segmentLimit, ClassicRoots: *classicRoots}
+	cfg.Volumes = agent.VolumeSettings{Replica: replica, Cache: *volumeCache, UploadInterval: volumeInterval, SegmentBytes: *segmentBytes, SegmentLimit: *segmentLimit, ClassicRoots: *classicRoots}
 	cfg.EgressPolicyFile = *egressPolicy
 	cfg.VsockEndpointsFile = *vsock
 	cfg.VMLimits = protocol.VMLimits{MaxVCPUPerVM: *vmCPU, MaxMemoryMiBPerVM: *vmMem, MaxDiskGiBPerVM: *vmDisk}

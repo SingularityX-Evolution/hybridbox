@@ -11,6 +11,7 @@ import (
 )
 
 const RecoveryVersion = 1
+const ReplicaVersion = 1
 
 func Encode(d bds.Digest) string {
 	if d == (bds.Digest{}) {
@@ -34,7 +35,15 @@ func Manifest(v protocol.Volume) (bds.Manifest, error) {
 		(v.Root == "") != (v.Sequence == 0) || (v.Root != "" && v.WriterEpoch == 0) {
 		return m, bds.ErrCorrupt
 	}
+	if !v.Durability.Valid() || (v.Durability == protocol.ReplicatedWAL && v.WriterEpoch != 0) != (v.ReplicaID != "") {
+		return m, bds.ErrCorrupt
+	}
 	var err error
+	if v.ReplicaID != "" {
+		if m.ReplicaID, err = Decode(v.ReplicaID); err != nil {
+			return m, err
+		}
+	}
 	if v.Root != "" {
 		if m.Root, err = Decode(v.Root); err != nil {
 			return m, err

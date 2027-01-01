@@ -333,21 +333,39 @@ type s3HeadV1 struct {
 	Sweeping uint8
 }
 
+type s3HeadV2 struct {
+	Manifest manifestV2
+	Serial   uint64
+	Sweeping uint8
+}
+
 func (h s3Head) record() []byte {
+	if h.ReplicaID != (Digest{}) {
+		return checkedRecord(h)
+	}
 	if h.Recovery.Count == 0 {
 		return checkedRecord(s3HeadV1{h.Manifest.base(), h.Serial, h.Sweeping})
 	}
-	return checkedRecord(h)
+	return checkedRecord(s3HeadV2{manifestV2{h.Manifest.base(), h.Recovery}, h.Serial, h.Sweeping})
 }
 
 func decodeS3Head(data []byte, h *s3Head) error {
 	var legacy s3HeadV1
+	var log s3HeadV2
 	if len(data) == binary.Size(legacy)+sha256.Size {
 		if err := decodeRecord(data, &legacy); err != nil {
 			return err
 		}
 		*h = s3Head{legacy.Manifest.current(), legacy.Serial, legacy.Sweeping}
-	} else if decodeRecord(data, h) != nil || h.Recovery.Count == 0 || !h.Recovery.Valid(h.WriterEpoch) {
+	} else if len(data) == binary.Size(log)+sha256.Size {
+		if decodeRecord(data, &log) != nil || log.Manifest.Recovery.Count == 0 {
+			return ErrCorrupt
+		}
+		*h = s3Head{log.Manifest.current(), log.Serial, log.Sweeping}
+	} else if decodeRecord(data, h) != nil || h.ReplicaID == (Digest{}) {
+		return ErrCorrupt
+	}
+	if !h.Recovery.Valid(h.WriterEpoch) {
 		return ErrCorrupt
 	}
 	return nil
@@ -425,6 +443,17 @@ func (b *S3Backend) Current(ctx context.Context, id string) (Manifest, error) {
 }
 
 func (b *S3Backend) Claim(ctx context.Context, id string, size, epoch uint64, create bool) (Manifest, error) {
+	return b.claim(ctx, id, size, epoch, create, Digest{})
+}
+
+func (b *S3Backend) ClaimReplica(ctx context.Context, id string, size, epoch uint64, create bool, peer Digest) (Manifest, error) {
+	if peer == (Digest{}) {
+		return Manifest{}, ErrRange
+	}
+	return b.claim(ctx, id, size, epoch, create, peer)
+}
+
+func (b *S3Backend) claim(ctx context.Context, id string, size, epoch uint64, create bool, peer Digest) (Manifest, error) {
 	if id == "" || size == 0 || size%PageSize != 0 || epoch == 0 {
 		return Manifest{}, ErrRange
 	}
@@ -432,17 +461,17 @@ func (b *S3Backend) Claim(ctx context.Context, id string, size, epoch uint64, cr
 		if err := checkGuard(ctx); err != nil {
 			return Manifest{}, err
 		}
-		head, err := m.Claim(ctx, id, size, epoch, create)
+		head, err := claimVolume(ctx, m, id, size, epoch, create, peer)
 		return head, manifestError(err)
 	}
-	h := s3Head{Manifest: Manifest{ID: volumeKey(id), Size: size, WriterEpoch: epoch}}
+	h := s3Head{Manifest: Manifest{ID: volumeKey(id), Size: size, WriterEpoch: epoch, ReplicaID: peer}}
 	var etag string
 	if !create {
 		old, tag, err := b.head(ctx)
 		if err != nil {
 			return Manifest{}, err
 		}
-		if old.ID != h.ID || old.Size != size || epoch <= old.WriterEpoch {
+		if old.ID != h.ID || old.Size != size || epoch <= old.WriterEpoch || old.ReplicaID != peer {
 			return Manifest{}, ErrConflict
 		}
 		h.Root, h.Recovery, h.Serial, etag = old.Root, old.Recovery, old.Serial, tag
@@ -489,7 +518,7 @@ func (b *S3Backend) CompareAndSwapHead(ctx context.Context, id string, before Ma
 		return err
 	}
 	if store != nil {
-		if next.Count == 0 && h.Recovery.Count == 0 {
+		if next.Count == 0 && h.Recovery.Count == 0 && h.ReplicaID == (Digest{}) {
 			return manifestError(store.CompareAndSwapManifest(ctx, id, h.WriterEpoch, h.Root, root))
 		}
 		if authority := recoveryStore(store); authority != nil {

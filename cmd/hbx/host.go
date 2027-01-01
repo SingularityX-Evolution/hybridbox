@@ -31,6 +31,7 @@ const hostHelp = `
 Contributor Node / Host
 ` + nodeHelp + `
   agent                     Run an enrolled node agent
+  bds replica               Run an authenticated WAL receiver
   doctor                    Check local dependencies and configuration
 
 Control Plane
@@ -65,6 +66,8 @@ func (a *app) hostCommand(ctx context.Context, command string, args []string) er
 		return a.node(ctx, args)
 	case "agent":
 		return a.agent(ctx, args)
+	case "bds":
+		return a.bds(ctx, args)
 	case "doctor":
 		return a.doctor(ctx, args)
 	case "tenant":

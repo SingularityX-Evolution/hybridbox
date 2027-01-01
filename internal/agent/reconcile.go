@@ -145,7 +145,7 @@ func (a *agent) command(parent context.Context, c protocol.Command) error {
 	}
 	if old, ok := a.journal.Operations[op.ID]; ok {
 		if old.Command.Operation.ExpectedRevision != op.ExpectedRevision || old.Command.Operation.Action != op.Action ||
-			old.Command.Sandbox.ID != b.ID || old.Command.Sandbox.VolumeID != b.VolumeID ||
+			old.Command.Sandbox.ID != b.ID || old.Command.Sandbox.VolumeID != b.VolumeID || old.Command.Sandbox.VolumeDurability.Normalized() != b.VolumeDurability.Normalized() ||
 			old.Command.Sandbox.Generation != b.Generation || old.Command.Sandbox.FromSnapshotID != b.FromSnapshotID || snapshotID(old.Command) != snapshotID(c) {
 			return errors.New("operation ID changed immutable command")
 		}

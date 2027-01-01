@@ -296,7 +296,7 @@ func (s *Server) createSandbox(w http.ResponseWriter, r *http.Request, a actor) 
 	if b.Project != "" && b.Project != a.project {
 		return fail(403, "forbidden", "wrong project")
 	}
-	if b.VolumeWriterEpoch != 0 || b.OrgID != "" || b.ID != "" || b.WorkDiskID != "" || b.Owner != "" || b.Revision != 0 || b.Generation != 0 || b.BootID != "" || b.Desired != "" || b.Observed != "" || b.Readiness != "" || b.AccessRevoked || b.Access != nil {
+	if b.VolumeWriterEpoch != 0 || b.VolumeDurability != "" || b.OrgID != "" || b.ID != "" || b.WorkDiskID != "" || b.Owner != "" || b.Revision != 0 || b.Generation != 0 || b.BootID != "" || b.Desired != "" || b.Observed != "" || b.Readiness != "" || b.AccessRevoked || b.Access != nil {
 		return fail(400, "invalid_request", "server-managed sandbox fields must be omitted")
 	}
 	n, e := get[protocol.Node](s.store.db, "node", b.NodeID)

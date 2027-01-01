@@ -25,7 +25,7 @@ func (a *app) allowVersionNotice(command string) bool {
 	}
 	switch command {
 	case "self-test", "update", "completion", "__complete", "mcp", "terminal", "port-forward", "ssh", "ssh-config", "ssh-proxy", "exec", "connect",
-		"daemon", "version", "help", "control", "node", "agent", "dev-idp":
+		"daemon", "version", "help", "control", "node", "agent", "dev-idp", "bds":
 		return false
 	}
 	return true

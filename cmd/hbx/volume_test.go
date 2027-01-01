@@ -68,7 +68,7 @@ func TestCreateBDSFlag(t *testing.T) {
 			_ = json.NewEncoder(w).Encode([]protocol.Node{
 				{
 					ID: "node-bds", Name: "bds-host", OwnerKind: "project",
-					Capabilities: []protocol.Capability{{Runtime: "mac-vz", Arch: "arm64", Available: true, NetworkIsolation: true, BDS: true}},
+					Capabilities: []protocol.Capability{{Runtime: "mac-vz", Arch: "arm64", Available: true, NetworkIsolation: true, BDS: true, BDSReplica: true}},
 					Status:       &protocol.NodeStatus{Phase: "ready", Environments: []protocol.Environment{{ID: "ubuntu-arm64", Arch: "arm64", Image: "https://example.test/img", ImageSHA256: strings.Repeat("a", 64)}}},
 				},
 				{
@@ -82,7 +82,7 @@ func TestCreateBDSFlag(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&createdVol); err != nil {
 				t.Fatal(err)
 			}
-			_ = json.NewEncoder(w).Encode(protocol.Volume{ID: "vol-auto01", Name: createdVol.Name, SizeBytes: createdVol.SizeBytes, State: protocol.VolumeAvailable})
+			_ = json.NewEncoder(w).Encode(protocol.Volume{ID: "vol-auto01", Durability: createdVol.Durability, Name: createdVol.Name, SizeBytes: createdVol.SizeBytes, State: protocol.VolumeAvailable})
 		case r.Method == "DELETE" && strings.HasPrefix(r.URL.Path, "/v1/volumes/"):
 			volumeDeletes++
 			w.WriteHeader(200)
@@ -170,7 +170,39 @@ func TestCreateBDSFlag(t *testing.T) {
 	if err == nil || !strings.Contains(waitStderr, "vol-auto01") || !strings.Contains(waitStderr, "hbx operations op-bds --wait") || strings.Contains(waitStderr, "hbx volume delete") {
 		t.Fatalf("expected operation inspection guidance on wait failure, got %q err=%v", waitStderr, err)
 	}
+	_, _, err = callRemoteCLI(cfg, strings.Fields("create dev-replica --egress offline --node node-bds --no-wait --bds --durability replicated_wal"), "")
+	if err != nil || createdVol.Durability != protocol.ReplicatedWAL || createdBox.VolumeDurability != "" {
+		t.Fatal("wrong durability on create", createdVol, createdBox.VolumeDurability, err)
+	}
 	if volumeDeletes != 0 {
 		t.Fatalf("expected zero automatic volume deletions, got %d", volumeDeletes)
+	}
+}
+
+func TestVolumeDurabilityCLI(t *testing.T) {
+	for _, mode := range []protocol.DurabilityMode{protocol.LocalWAL, protocol.ReplicatedWAL} {
+		config := remoteCLIConfig(t, func(w http.ResponseWriter, r *http.Request) {
+			var req protocol.VolumeCreateRequest
+			if json.NewDecoder(r.Body).Decode(&req) != nil || req.Durability != mode {
+				t.Error("mode", req.Durability)
+			}
+			_ = json.NewEncoder(w).Encode(protocol.Volume{ID: "vol-mode", Durability: mode})
+		})
+		out, _, err := callRemoteCLI(config, []string{"volume", "create", "data", "--size-bytes", "4096", "--durability", string(mode), "--json"}, "")
+		if err != nil || !strings.Contains(out, string(mode)) {
+			t.Fatal(out, err)
+		}
+	}
+	invalid := remoteCLIConfig(t, func(w http.ResponseWriter, r *http.Request) { t.Error("invalid command reached server") })
+	for _, s := range []string{"volume create data --size-bytes 4096 --durability unknown", "volume create data --size-bytes 4096 --durability replicated_wal --durability local_wal", "create dev --volume vol-existing --durability replicated_wal --egress offline"} {
+		if _, _, err := callRemoteCLI(invalid, strings.Fields(s), ""); err == nil {
+			t.Fatal("invalid durability accepted", s)
+		}
+	}
+	legacy := remoteCLIConfig(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(protocol.Volume{ID: "vol-local"})
+	})
+	if _, _, err := callRemoteCLI(legacy, strings.Fields("volume create data --size-bytes 4096 --durability replicated_wal"), ""); err == nil {
+		t.Fatal("server downgrade accepted")
 	}
 }

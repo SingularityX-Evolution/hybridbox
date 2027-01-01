@@ -192,7 +192,7 @@ func (a *app) dispatch(ctx context.Context, args []string) error {
 		return a.terminal(ctx, args[1:])
 	case "revoke":
 		return a.revoke(ctx, args[1:])
-	case "control", "dev-idp", "node", "agent", "doctor", "tenant":
+	case "control", "dev-idp", "node", "agent", "doctor", "tenant", "bds":
 		return a.hostCommand(ctx, args[0], args[1:])
 	default:
 		return usageError("unknown command; run hbx help")
@@ -220,7 +220,7 @@ Developer / Sandbox
   snapshot create|list|get|delete              Manage workspace snapshots
   create [NAME] --egress creator|clash|relay|offline|host [--egress-node ID|auto] [--clash-file PATH] [--egress-profile ID]
                             [--node ID] [--runtime TYPE] [--env-id ID | --environment FILE] [--from-snapshot ID]
-                            [--bds | --volume ID] [--mount ID[:/data/name][:ro|:rw][:optional]] [--security-tier TIER]
+                            [--bds [--durability MODE] | --volume ID] [--mount ID[:/data/name][:ro|:rw][:optional]] [--security-tier TIER]
                             [--storage PROFILE[=MOUNT_NAME|/data/MOUNT_NAME]] [--cpu N] [--memory MIB] [--disk GIB] [--wait]
   start|stop|force-stop|delete NAME [--no-wait] [--ready-timeout 5m]
   create, start, stop and delete wait by default. Use --yes (-y) for scripted deletes.

@@ -11,9 +11,12 @@ import (
 
 func (c *Client) CreateVolume(ctx context.Context, req protocol.VolumeCreateRequest) (v protocol.Volume, err error) {
 	if !req.Valid() {
-		return v, errors.New("invalid volume name or size")
+		return v, errors.New("invalid volume name, size or durability")
 	}
 	err = c.Do(ctx, http.MethodPost, "/v1/volumes", req, &v, "")
+	if err == nil && v.Durability.Normalized() != req.Durability.Normalized() {
+		err = errors.New("volume durability differs from the requested mode")
+	}
 	return
 }
 
