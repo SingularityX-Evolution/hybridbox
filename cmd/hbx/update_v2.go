@@ -227,11 +227,8 @@ func (a *app) updateV2(ctx context.Context, o updateOptions, args []string) erro
 	if st.Journal.Phase == upgrader.Draining && o.daemon && o.force {
 		e = s.ForcePending(&st)
 	} else {
-		// Bound one staging attempt, including throttling and mirror backoff.
-		// The independent supervisor and its health window keep their own clocks.
-		stage, cancel := context.WithTimeout(ctx, 10*time.Minute)
-		e = s.Prepare(stage, &st, o.rate, o.force, preflight(t.Role))
-		cancel()
+		opts := upgrader.DownloadOptions{Rate: o.rate, Progress: a.updateProgress(o.daemon), ProgressLabel: "Downloading hbx " + t.Role}
+		e = s.Prepare(ctx, &st, opts, o.force, preflight(t.Role))
 	}
 	if e != nil {
 		return e

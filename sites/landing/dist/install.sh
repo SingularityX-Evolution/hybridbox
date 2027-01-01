@@ -13,7 +13,18 @@ cleanup() {
 
 fetch() {
     curl -q -g --tlsv1.2 --proto "$protocols" --proto-redir '=https' \
-        --connect-timeout 15 --max-time 300 "$@"
+        --connect-timeout 15 --max-time 60 "$@"
+}
+
+download_binary() {
+    printf 'Downloading %s...\n' "$3" >&2
+    flags=-fsSL
+    if [ "${HBX_PROGRESS:-}" = 1 ] || { [ "${HBX_PROGRESS:-}" != 0 ] && [ -t 2 ]; }; then
+        flags=-fL
+    fi
+    curl -q -g --tlsv1.2 --proto "$protocols" --proto-redir '=https' \
+        --connect-timeout 15 --speed-limit 1024 --speed-time 60 --retry 3 --retry-delay 2 \
+        "$flags" -o "$2" "$1"
 }
 
 main() {
@@ -112,7 +123,8 @@ main() {
         }
         END { if (count != 1) exit 1 }
     ' "$work/SHA256SUMS") || fail "Expected one SHA256SUMS entry for $asset"
-    fetch -fsSL -o "$work/hbx" "$url/$asset" || fail "Missing $asset or download failed for $tag."
+    download_binary "$url/$asset" "$work/hbx" "$asset" || fail "Missing $asset or download failed for $tag."
+    echo 'Verifying SHA-256 checksum...' >&2
     actual=$(digest "$work/hbx")
     [ "${actual%% *}" = "$expected" ] || fail "SHA-256 mismatch for $asset"
     chmod 0755 "$work/hbx"

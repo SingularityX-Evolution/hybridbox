@@ -276,6 +276,28 @@ func TestMCPInitMergeAndRefusals(t *testing.T) {
 	}
 }
 
+func TestUpdateProgressSelection(t *testing.T) {
+	var out, stderr bytes.Buffer
+	a := app{out: &out, errout: &stderr}
+	t.Setenv("HBX_PROGRESS", "line")
+	if a.updateProgress(false) != &stderr || a.updateProgress(true) != nil {
+		t.Fatal("unexpected progress writer")
+	}
+	t.Setenv("HBX_PROGRESS", "1")
+	if a.updateProgress(true) != &stderr {
+		t.Fatal("explicit daemon progress ignored")
+	}
+	a.json = true
+	if a.updateProgress(true) != nil || a.updateProgress(false) != nil {
+		t.Fatal("JSON enabled progress")
+	}
+	a.json = false
+	a.quiet = true
+	if a.updateProgress(false) != nil {
+		t.Fatal("quiet enabled progress")
+	}
+}
+
 func TestVerifiedUpdateOffline(t *testing.T) {
 	name := releaseAsset("darwin", "arm64")
 	if name != "hbx-darwin-arm64" || releaseAsset("windows", "amd64") != "hbx-windows-amd64.exe" {
@@ -303,6 +325,16 @@ func TestVerifiedUpdateOffline(t *testing.T) {
 	defer srv.Close()
 	base = srv.URL
 	t.Setenv("HBX_UPDATE_API_URL", base+"/latest")
+	t.Setenv("HBX_PROGRESS", "line")
+	for _, flag := range []string{"--quiet", "--json"} {
+		out, log, err := callRemoteCLI("unused", []string{"update", "--check", flag}, "")
+		if err != nil || log != "" || flag == "--json" && !json.Valid([]byte(out)) {
+			t.Fatalf("%s: %q %q %v", flag, out, log, err)
+		}
+	}
+	if out, log, err := callRemoteCLI("unused", []string{"update", "--check"}, ""); err != nil || !strings.Contains(log, "Checking latest hbx release...") || strings.Contains(out, "Checking") {
+		t.Fatalf("%q %q %v", out, log, err)
+	}
 	if out, _, err := callRemoteCLI("unused", []string{"update", "--check", "--json"}, ""); err != nil || !strings.Contains(out, "v1.2.3") {
 		t.Fatal(err)
 	}
@@ -315,15 +347,19 @@ func TestVerifiedUpdateOffline(t *testing.T) {
 		t.Fatal(err)
 	}
 	tamper.Store(true)
-	if err = installRelease(t.Context(), rel, dest); err == nil {
+	if err = installRelease(t.Context(), rel, dest, nil); err == nil {
 		t.Fatal("accepted mismatched binary")
 	}
 	if b, _ := os.ReadFile(dest); string(b) != "original" {
 		t.Fatal("overwrote binary")
 	}
 	tamper.Store(false)
-	if err = installRelease(t.Context(), rel, dest); err != nil {
+	var progress bytes.Buffer
+	if err = installRelease(t.Context(), rel, dest, &progress); err != nil {
 		t.Fatal(err)
+	}
+	if log := progress.String(); !strings.Contains(log, "100.0%") || !strings.Contains(log, "ETA 00:00\nVerifying SHA-256 checksum...\n") {
+		t.Fatal(log)
 	}
 	if b, _ := os.ReadFile(dest); string(b) != "binary" {
 		t.Fatal("missing binary")

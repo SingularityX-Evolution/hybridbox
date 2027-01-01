@@ -91,7 +91,10 @@ class NodeReleaseTests(unittest.TestCase):
         self.assertNotIn(b'__SBX_', script)
         self.assertIn(b'/.hbx-node', script)
         self.assertIn(b'-C -', script)
-        self.assertIn(b'--retry', script)
+        self.assertIn(b'--retry 3 --retry-delay 2', script)
+        self.assertIn(b'--speed-limit 1024 --speed-time 60', script)
+        self.assertNotIn(b'--max-time 180', script)
+        self.assertIn(b'curl_download "$hbx_origin/downloads/sbx-firecracker-helper-', script)
         self.assertIn(b'hbx_clean_retry', script)
         path = self.root / 'install.sh'
         path.write_bytes(script)
@@ -224,6 +227,7 @@ class NodeReleaseTests(unittest.TestCase):
         tool('sleep', 'exit 0')
         tool('sudo', 'touch "$FIXTURES/sudo-called"\nexit 1')
         tool('curl', '''
+echo "$*" > "$FIXTURES/curl-flags"
 resume=no
 while [ "$1" != "-o" ]; do
     if [ "$1" = "-C" ] && [ "$2" = "-" ]; then resume=yes; fi
@@ -275,10 +279,10 @@ cp "$src" "$2"
                                                     None, None, origin, pins))
         called = self.root / 'called'
 
-        def run(os_name, machine, flag='--token', state=None, installer=script):
+        def run(os_name, machine, flag='--token', state=None, installer=script, progress=''):
             called.unlink(missing_ok=True)
             env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'], OS_NAME=os_name,
-                       MACHINE=machine, HOME=str(self.root), FIXTURES=str(self.root))
+                       MACHINE=machine, HOME=str(self.root), FIXTURES=str(self.root), HBX_PROGRESS=progress)
             args = ['/bin/sh', str(installer), '--connect', '--server', origin, flag, 'pair-id']
             if state is not None:
                 args.extend(['--state', str(state)])
@@ -297,6 +301,14 @@ cp "$src" "$2"
             self.assertEqual(run('Darwin', 'arm64', state=custom).returncode, 0)
             self.assertIn('--state ' + str(custom), called.read_text())
             (legacy / marker).unlink()
+        for mode in ('', '0', '1'):
+            result = run('Linux', 'arm64', progress=mode)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('Downloading hybridbox CLI (linux/arm64, 0.0 MiB)', result.stderr)
+            flags = (self.root / 'curl-flags').read_text()
+            self.assertIn('--location', flags)
+            self.assertEqual('--silent' in flags, mode != '1')
+            self.assertIn('--connect-timeout 15 --speed-limit 1024 --speed-time 60', flags)
         (self.root / 'interrupt').touch()
         self.assertEqual(run('Linux', 'arm64').returncode, 0)
         self.assertTrue((self.root / 'resumed').exists())

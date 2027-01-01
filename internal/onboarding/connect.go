@@ -16,8 +16,10 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
+	"github.com/SingularityX-Evolution/hybridbox/internal/dlprogress"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
@@ -28,6 +30,7 @@ type Options struct {
 	Foreground                     bool
 	ApprovalTimeout                time.Duration
 	Progress                       io.Writer
+	DisableDownloadProgress        bool
 	HTTPClient                     *http.Client
 }
 type Result struct {
@@ -316,11 +319,7 @@ func Connect(ctx context.Context, o Options) (Result, error) {
 	if node.ID != cfg.NodeID || node.Revoked {
 		return result, errors.New("node identity is unavailable or revoked")
 	}
-	report := func(stage, state, message string) {
-		c, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		_ = cc.Do(c, "POST", "/v1/nodes/self/setup", protocol.NodeSetupStatus{Stage: stage, State: state, Message: message}, nil, "")
-	}
+	report := setupReporter(ctx, cc)
 	report("download", "running", "正在下载并校验固定版本组件")
 	inst, e := install(ctx, o, attempt, release, cfg.NodeID, effective, report)
 	if e != nil {
@@ -373,6 +372,15 @@ func Connect(ctx context.Context, o Options) (Result, error) {
 func lowerLimits(a, b protocol.NodeLimits) protocol.NodeLimits {
 	return protocol.NodeLimits{VMLimits: a.VMLimits.Intersect(b.VMLimits), MaxVCPU: min(a.MaxVCPU, b.MaxVCPU), MaxMemoryMiB: min(a.MaxMemoryMiB, b.MaxMemoryMiB), MaxDiskGiB: min(a.MaxDiskGiB, b.MaxDiskGiB), MinFreeDiskGiB: max(a.MinFreeDiskGiB, b.MinFreeDiskGiB), MaxVMs: min(a.MaxVMs, b.MaxVMs)}
 }
+
+func setupReporter(ctx context.Context, cc *client.Client) func(string, string, string) {
+	return func(stage, state, message string) {
+		c, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		_ = cc.Do(c, "POST", "/v1/nodes/self/setup", protocol.NodeSetupStatus{Stage: stage, State: state, Message: message}, nil, "")
+	}
+}
+
 func safeInstallError(e error) string {
 	// Server-side progress intentionally excludes local paths and HTTP bodies.
 	if strings.Contains(e.Error(), "SHA256") || strings.Contains(e.Error(), "signature") {
@@ -394,7 +402,7 @@ func install(ctx context.Context, o Options, a Attempt, r Release, nodeID string
 		return inst, e
 	}
 	files := knownArtifactFiles(r.OS, r.Arch)
-	if err := prepareComponents(ctx, o, r, dir, files, limits); err != nil {
+	if err := prepareComponents(ctx, o, r, dir, files, limits, report); err != nil {
 		return inst, err
 	}
 	if r.OS == "darwin" {
@@ -451,10 +459,11 @@ func install(ctx context.Context, o Options, a Attempt, r Release, nodeID string
 	return inst, nil
 }
 
-func prepareComponents(ctx context.Context, o Options, r Release, dir string, files map[string]string, limits protocol.NodeLimits) error {
+func prepareComponents(ctx context.Context, o Options, r Release, dir string, files map[string]string, limits protocol.NodeLimits, report func(string, string, string)) error {
 	artifacts := slices.Clone(r.Artifacts)
 	slices.SortFunc(artifacts, func(a, b Artifact) int { return strings.Compare(a.Name, b.Name) })
 	var required int64
+	pending := artifacts[:0]
 	for _, item := range artifacts {
 		if r.OS == "linux" && (item.Name == "image" || item.Name == "kernel" || item.Name == "firecracker-helper") {
 			// The privileged runtime accepts only root-owned host components.
@@ -472,6 +481,7 @@ func prepareComponents(ctx context.Context, o Options, r Release, dir string, fi
 			}
 			continue
 		}
+		pending = append(pending, item)
 		if !matchesFile(filepath.Join(dir, files[item.Name]), item) {
 			required += item.Size
 		}
@@ -484,12 +494,43 @@ func prepareComponents(ctx context.Context, o Options, r Release, dir string, fi
 	if e := checkSpace(o.StateDir, required, limits.MinFreeDiskGiB); e != nil {
 		return e
 	}
-	for _, item := range artifacts {
-		if r.OS == "linux" && (item.Name == "image" || item.Name == "kernel" || item.Name == "firecracker-helper") {
-			continue
+	// Keep slow setup requests off the download path. Drain the worker before
+	// changing stages so old progress cannot overwrite a verification result.
+	updates := make(chan string, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var last time.Time
+		for message := range updates {
+			if time.Since(last) >= 3*time.Second {
+				last = time.Now()
+				report("download", "running", message)
+			}
 		}
-		progress(o.Progress, "准备组件：%s", item.Name)
-		if e := download(ctx, o.HTTPClient, item, filepath.Join(dir, files[item.Name]), limits.MinFreeDiskGiB, o.Progress); e != nil {
+	}()
+	defer func() { close(updates); <-done }()
+	// Keep pairing codes and foreground service output on their original writer.
+	out := o.Progress
+	if o.DisableDownloadProgress {
+		out = nil
+	}
+	for i, item := range pending {
+		progress(out, "准备组件：%s", item.Name)
+		label := fmt.Sprintf("%s (%d/%d)", item.Name, i+1, len(pending))
+		opts := downloadOptions{backoff: time.Second, out: out, label: label}
+		if report != nil {
+			opts.onStatus = func(s dlprogress.Snapshot) {
+				message := "正在下载 " + label + "：" + s.StringFor(dlprogress.LocaleZH)
+				if len(message) > 200 || strings.IndexFunc(message, unicode.IsControl) >= 0 {
+					return
+				}
+				select {
+				case updates <- message:
+				default:
+				}
+			}
+		}
+		if e := opts.download(ctx, o.HTTPClient, item, filepath.Join(dir, files[item.Name]), limits.MinFreeDiskGiB); e != nil {
 			return e
 		}
 		if item.Name == "lima" {

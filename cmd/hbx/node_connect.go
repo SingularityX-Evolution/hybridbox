@@ -43,7 +43,11 @@ func (a *app) nodeConnect(ctx context.Context, args []string) error {
 	if *timeout < time.Second || *timeout > time.Hour {
 		return errors.New("approval timeout must be between one second and one hour")
 	}
-	result, e := onboarding.Connect(ctx, onboarding.Options{Server: *server, PairID: *pair, ReleaseSHA256: *releaseSHA, Name: *name, StateDir: *state, Foreground: *foreground, ApprovalTimeout: *timeout, Progress: a.errout, LocalLimits: protocol.NodeLimits{MaxVCPU: *cpu, MaxMemoryMiB: *mem, MaxDiskGiB: *disk, MinFreeDiskGiB: *reserve, MaxVMs: *count}})
+	result, e := onboarding.Connect(ctx, onboarding.Options{
+		Server: *server, PairID: *pair, ReleaseSHA256: *releaseSHA, Name: *name, StateDir: *state,
+		Foreground: *foreground, ApprovalTimeout: *timeout, Progress: a.errout, DisableDownloadProgress: a.quiet || a.json,
+		LocalLimits: protocol.NodeLimits{MaxVCPU: *cpu, MaxMemoryMiB: *mem, MaxDiskGiB: *disk, MinFreeDiskGiB: *reserve, MaxVMs: *count},
+	})
 	if e != nil {
 		return e
 	}
