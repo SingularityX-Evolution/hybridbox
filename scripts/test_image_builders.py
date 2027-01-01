@@ -144,6 +144,7 @@ echo compressed > "$5" """,
         self.assertIn('$fc.zst', verify)
         self.assertIn('$kernel.zst', verify)
         fc = (IMAGES / 'build-firecracker-kernel.sh').read_text()
+        self.assertIn('unset ARCH', fc.split('make olddefconfig')[0])
         for option in ('EXT4_FS', 'BLK_DEV_LOOP', 'VIRTIO_MMIO', 'VIRTIO_NET', 'VIRTIO_BLK'):
             self.assertIn(option, fc)
             self.assertIn(option, verify)

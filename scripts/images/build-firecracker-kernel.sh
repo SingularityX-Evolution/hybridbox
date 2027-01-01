@@ -31,6 +31,9 @@ export KBUILD_BUILD_USER=hbx KBUILD_BUILD_HOST=builder KBUILD_BUILD_VERSION=1
 export KBUILD_BUILD_TIMESTAMP="Thu Jan 1 00:00:00 UTC 2026"
 (
     cd "$tmp/src"
+    # The runner uses Go names (amd64). Let Kbuild detect the native
+    # architecture instead of looking for a nonexistent arch/amd64.
+    unset ARCH
     cp ../config .config
     scripts/config --disable MODULES --disable DEBUG_INFO --enable DEBUG_INFO_NONE \
         --enable OVERLAY_FS --enable VIRTIO_MMIO_CMDLINE_DEVICES --enable BLK_DEV_LOOP
