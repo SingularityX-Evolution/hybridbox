@@ -82,6 +82,9 @@ func (v *Volume) restoreRecovery(ctx context.Context, m Manifest, fresh bool) er
 				return ErrCorrupt
 			}
 			v.shipping.offset = reader.end
+			if v.replica != nil {
+				v.replica.through = reader.point()
+			}
 			return nil
 		}
 	}
@@ -91,6 +94,9 @@ func (v *Volume) restoreRecovery(ctx context.Context, m Manifest, fresh bool) er
 	if fresh {
 		w.state.Stable, w.state.StableChain = w.seq, w.chain
 		v.shipping.offset = w.end
+		if v.replica != nil {
+			v.replica.through = w.point()
+		}
 		return w.install(w.file, w.state)
 	}
 	return nil
@@ -173,12 +179,24 @@ func (v *Volume) uploadNext() (more, merge bool, err error) {
 	v.sealMu.Lock()
 	defer v.sealMu.Unlock()
 	r := &v.shipping
+	// Do not let a local fsync race ahead of the replica on the
+	// publication path. Snapshot its high-water mark, then release it
+	// before any object I/O. sealMu keeps its generation alive.
+	var acknowledged replicaPoint
+	if v.replica != nil {
+		v.replica.mu.Lock()
+		acknowledged = v.replica.through
+		v.replica.mu.Unlock()
+	}
 	v.mu.RLock()
 	if err = v.healthy(); err != nil || v.closing {
 		v.mu.RUnlock()
 		return false, false, err
 	}
 	reader, prior, root := v.log, r.head, v.root
+	if v.replica != nil {
+		reader.state.Stable, reader.state.StableChain = acknowledged.Seq, acknowledged.Chain
+	}
 	reader.end, reader.seq, reader.chain = r.offset, reader.state.Base, reader.state.BaseChain
 	end := v.log.end
 	v.mu.RUnlock()
@@ -256,7 +274,7 @@ func (v *Volume) uploadNext() (more, merge bool, err error) {
 	if err = checkGuard(ctx); err != nil {
 		return false, false, err
 	}
-	before := Manifest{ID: h.ID, Size: o.Size, WriterEpoch: o.WriterEpoch, Root: root, Recovery: prior}
+	before := Manifest{ID: h.ID, Size: o.Size, WriterEpoch: o.WriterEpoch, Root: root, Recovery: prior, ReplicaID: v.replicaID()}
 	if err = r.store.CompareAndSwapHead(ctx, o.VolumeID, before, root, next); err != nil {
 		if ctx.Err() != nil || errors.Is(err, ErrFenced) || errors.Is(err, ErrSweepPending) {
 			return false, false, err
@@ -282,5 +300,12 @@ func (v *Volume) uploadNext() (more, merge bool, err error) {
 	r.head, r.offset = next, reader.end
 	more = reader.seq < v.log.state.Stable
 	v.mu.Unlock()
+	if v.replica != nil {
+		v.replica.mu.Lock()
+		defer v.replica.mu.Unlock()
+		if err = v.trimReplica(ctx, reader.point()); err != nil {
+			return false, false, err
+		}
+	}
 	return more, next.Count >= r.limit, nil
 }

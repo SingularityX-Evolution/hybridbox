@@ -59,3 +59,28 @@ func TestManifestCompatibility(t *testing.T) {
 		}
 	}
 }
+
+func TestReplicaManifestBinding(t *testing.T) {
+	v := protocol.Volume{ID: "vol-test", SizeBytes: 4096, Durability: protocol.ReplicatedWAL}
+	if _, err := Manifest(v); err != nil {
+		t.Fatal("unclaimed volume", err)
+	}
+	v.WriterEpoch = 7
+	for _, bad := range []string{"", strings.Repeat("a", 63), strings.Repeat("0", 64), strings.Repeat("A", 64)} {
+		v.ReplicaID = bad
+		if _, err := Manifest(v); err == nil {
+			t.Fatal("invalid replica identity", bad)
+		}
+	}
+	v.ReplicaID = strings.Repeat("a", 64)
+	m, err := Manifest(v)
+	if err != nil || m.Durability() != bds.ReplicatedWAL || Encode(m.ReplicaID) != v.ReplicaID {
+		t.Fatal(m.ReplicaID, err)
+	}
+	for _, mode := range []protocol.DurabilityMode{"", protocol.LocalWAL, "invalid"} {
+		v.Durability = mode
+		if _, err := Manifest(v); err == nil {
+			t.Fatal("accepted incompatible mode", mode)
+		}
+	}
+}

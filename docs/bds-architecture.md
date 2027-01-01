@@ -13,21 +13,22 @@ The engine may import the Go standard library and its own subpackages.
 Control-plane and runtime integrations stay outside that boundary.
 The lightweight CLI talks to the volume API without linking the engine.
 
-A client can observe four milestones. The last two require a successful
-head transaction at the authoritative store.
+The volume selects one of two barrier contracts. Publication additionally
+requires a successful head transaction at the authoritative store.
 
 | Successful operation | What survives | Recovery source |
 | --- | --- | --- |
 | Ordinary WRITE or TRIM | Visible to subsequent reads. A crash may discard a suffix. | Any intact consecutive WAL prefix |
-| FUA write or FLUSH | All covered mutations on the original intact storage, assuming the filesystem and device honor sync and atomic rename | Published root plus validated local WAL |
+| FUA or FLUSH, `local_wal` (default) | All covered mutations on the original intact storage | Published root plus validated local WAL |
+| FUA or FLUSH, `replicated_wal` | All covered mutations after loss of the writer host | Root, linked recovery objects and the same-site replica tail |
 | Background log publication | The consecutive prefix through the confirmed recovery sequence | Published root and the linked recovery objects |
 | Seal | The frozen high-water mark on a different host, subject to backend durability | Authoritative manifest and its immutable objects |
 
 The memory backend loses its objects on process exit. A local directory backend
 shares its filesystem's failure domain. A deployment promising survival of host
 loss must place the object store and head authority in independent failure
-domains. Losing the WAL medium can lose locally acknowledged writes after
-the last successful log or root publication. An application-consistent snapshot additionally needs a
+domains. Both modes assume filesystems and devices honor sync and atomic
+rename. An application-consistent snapshot additionally needs a
 guest quiesce protocol.
 
 ## 1. Protocol and barrier chain
@@ -40,8 +41,11 @@ flowchart TD
     C --> E["Host NBD server · one bound volume"]
     D --> E
     E --> F["Ordered WRITE / TRIM → local WAL and page offsets"]
-    F --> G["FUA or FLUSH → sync WAL and witness → local acknowledgement"]
-    G -.-> L["Background worker → verified log objects → advance recovery tip"]
+    F --> G["FUA or FLUSH → sync WAL and witness"]
+    G -->|local_wal| A1["Guest acknowledgement"]
+    G -->|replicated_wal| P["Append and sync on same-site receiver"]
+    P --> A1
+    A1 -.-> L["Background worker → verified log objects → advance recovery tip"]
     G --> H["Seal or AutoSeal → inline root or segments and full extent index"]
     H --> I["Verify objects → epoch, parent and tip CAS → retire covered data"]
     L --> K
@@ -97,7 +101,7 @@ It cancels, closes and joins the previous loop before acknowledging the next.
 - `NBD_CMD_READ` returns a complete payload or an error. `NBD_CMD_WRITE`
   and `NBD_CMD_TRIM` each form one WAL frame. A full-page discard reads
   back as zero. Partial discards preserve both edges. With
-  `NBD_CMD_FLAG_FUA`, wait for local durability before replying.
+  `NBD_CMD_FLAG_FUA`, wait for the configured durability barrier before replying.
   This export uses a stricter profile than the [NBD command flags
   specification](https://github.com/NetworkBlockDevice/nbd/blob/master/doc/proto.md#command-flags).
   READ with FUA returns EINVAL, DISC requires zero flags, and FLUSH
@@ -180,7 +184,8 @@ rootfs, workspace and overlay drive order.
 
 The target barrier chain is **guest ext4 fsync → virtio-blk FLUSH →
 Firecracker Writeback host fsync → kernel NBD FLUSH → WAL sync →
-200-byte witness sync and directory sync → ACK**. A plain WRITE may still
+200-byte witness sync and directory sync → replica sync when configured
+→ ACK**. A plain WRITE may still
 be buffered. Trace this chain before claiming guest durability. VMM exit
 also covers launch rollback and forced stops. Disconnect the NBD device,
 optionally seal after successful teardown and always close the volume.
@@ -318,7 +323,8 @@ witness to an older valid pair requires an external witness to detect.
 The [uploader](../internal/bds/shipping.go) runs once per mounted volume
 when its authority supports `RecoveryStore`. It wakes every 1.5 seconds or
 when a local barrier leaves at least 2 MiB of unshipped WAL bytes. Idle
-volumes upload nothing. Only the durable witness advances eligibility.
+volumes upload nothing. Eligibility requires a durable witness and, in replicated mode, a
+matching replica acknowledgement.
 An unsynced suffix remains local. A notification is nonblocking, including
 when the worker is already busy. Slow object storage can widen the recovery
 window beyond the normal 1–3 second target. Measure publication lag and
@@ -367,7 +373,7 @@ original WAL commit hash, count and ordered object digests. Native reference
 and S3 heads append the two u64 fields, hash, u32 count and 64 digest slots
 (unused slots must be zero) to the original manifest fields under the record
 checksum. S3 keeps the generation and sweep flag after the manifest. A
-head without a suffix retains its original binary layout. The managed
+local head without a suffix retains its original binary layout. The managed
 catalog stores the same information, including only occupied slots, in
 the optional `recovery` JSON property. Old rows need no migration.
 
@@ -384,6 +390,153 @@ updates. Reaching the count limit or lacking room for an entire fragment
 group also triggers a full seal. The same CAS that publishes the covering
 root retires the old log. Until then the old root and every linked object
 remain live.
+
+### Optional same-site WAL replication
+
+A volume's `durability` is fixed at creation. Old records and omitted
+values select `local_wal`. Local barriers use the existing WAL and witness.
+They never contact a receiver, even on a configured node. Pending data can
+outlive a network outage on this host, subject to local space, lease and
+checkpoint limits. Host loss can still lose the interval after the last
+successful remote publication.
+
+Select `replicated_wal` for zero loss of **acknowledged barriers** after
+loss of the entire writer host, including its NVMe disk. The node needs a
+separate durable receiver in the same facility. The receiver, object store
+and head authority must survive the writer's failure. This is a two-copy
+barrier with a single writer. It provides neither quorum election nor
+availability during a partition. An unsynced suffix can disappear. A
+committed request whose reply was lost can reappear after recovery.
+
+#### Deployment and admission
+
+Use one trusted administrative domain per receiver. The bearer token
+authorizes all volumes in that directory. Provision a randomly generated
+token of at least 32 bytes in a private file on the receiver and each
+authorized agent. Restrict network access to those agents. A private
+directory belongs exclusively to one receiver process. Keep it separate
+from the disposable cache and from the writer's WAL. Use a certificate
+covering the receiver's DNS name and a separate private key file.
+
+```sh
+hbx bds replica --dir "$REPLICA_DIR" --listen 0.0.0.0:8741 \
+  --token-file "$TOKEN_FILE" --tls-cert "$CERT_FILE" --tls-key "$KEY_FILE"
+
+hbx --config "$NODE_CONFIG" agent --bds-replica-url https://wal.internal:8741 \
+  --bds-replica-token-file "$TOKEN_FILE" --bds-replica-ca "$CA_FILE" \
+  --bds-replica-max-rtt 2ms
+
+hbx volume create data --size-bytes 1073741824 --durability replicated_wal
+```
+
+The agent flags supplement its usual node configuration. Omitting the CA
+file uses system trust roots. The full host build also permits plain HTTP
+on literal loopback addresses for local tests. A loopback service on the
+writer host shares its failure domain. The client-only build can create
+volumes, including `hbx create --bds --durability replicated_wal`, without
+linking the receiver or engine.
+
+[Admission](../internal/bds/replica_rpc.go) warms the authenticated
+connection and measures three consecutive round trips. All four replies
+must identify the same persistent store. The median must be **strictly
+below 2 ms** by default. Only the node operator can change the ceiling
+with `--bds-replica-max-rtt`. RTT measures network admission, excluding
+the initial handshake, and gives no upper bound on disk sync latency.
+The managed agent checks before claiming, and the block engine checks at
+open. An absent, slow, unauthorized or different store prevents the mount.
+A fresh receiver cannot substitute for a missing log.
+
+The catalog persists `durability` and, on the first grant, the verified
+`replica_id` in the existing JSON document. Placement requires the
+runtime's `bds_replica` capability. Control pins the requested mode on
+the sandbox command. The agent sends `X-HBX-BDS-Replica: 1` alongside
+`X-HBX-BDS-Recovery: 1` and the store ID. Control requires the node
+capability and both versions on the lease and object paths, including
+the post-I/O checks. The agent checks the returned mode, store ID and
+both versions throughout renewal and handoff. A legacy node or authority
+cannot negotiate a weaker mode. Local records retain their existing
+wire layouts. Native replicated manifests include the complete recovery
+directory (possibly empty) and the 32-byte receiver ID under the record
+checksum, so a legacy reader rejects them even before the first append.
+
+#### Group commit and durable fencing
+
+1. An ordinary WRITE or TRIM appends its existing `BDS1` frame locally.
+   No replication round trip is required on this path. At FLUSH or FUA
+   the writer syncs the local file and atomically replaces the witness.
+   It captures the target sequence before releasing both `mu` and
+   `admissionMu`.
+2. One [group leader](../internal/bds/replication.go) reads the consecutive
+   suffix from the last acknowledged position to the latest stable cut.
+   It validates local frames before sending a batch. Overlapping callers
+   covered by the same round share its acknowledgement. An independent
+   idle barrier still checks the live receiver. Batches are bounded to
+   4 MiB, except that one larger legal mutation travels alone. A later
+   write can proceed while an earlier barrier awaits the network.
+3. The [receiver](../internal/bds/replica_log.go) serializes each volume.
+   It checks the receiver ID, volume key, size, exact writer epoch, previous
+   sequence and hash, every BDS1 header, page range, commit chain, CRC32C
+   and final sequence and hash. A retry must match every stored byte.
+   A gap, divergent retry or partially overlapping extension fails.
+4. The receiver appends sequentially, syncs each affected data file and
+   directory, then syncs a replacement `BDSREP01` head, renames it and
+   syncs the directory before replying. The reply binds the request nonce,
+   store and exact committed tip. The writer rechecks its lease before
+   acknowledging the guest. A lost or invalid acknowledgement, receiver
+   outage or timeout fails the barrier and isolates the mount. An older
+   epoch gets HTTP 409 and irrevocably loses its writer session. NBD
+   reports EIO on a usable connection.
+
+The binary `BDSRPC01` protocol uses authenticated POST requests to
+`/v1/bds/replica/{probe,fence,append,read,trim}`. Messages have fixed,
+SHA-256-checked headers, a payload hash and bounded lengths. Each stored
+frame is a verbatim `BDS1` record plus a big-endian CRC32C over its
+header, commit trailer and page images, in that order. Zero page images
+preserve TRIM. The [private store](../internal/bds/replica_storage.go)
+uses `os.Root`, 0700 directories and 0600 files. The checked head selects
+the fenced epoch, volume and receiver identities, size, covered and
+durable sequence/hash pairs, original remote hash and byte interval.
+Bytes beyond the committed end are never replayed.
+
+#### Three-layer recovery and prefix retirement
+
+1. Claim a strictly newer writer epoch on a new host. Verify the published
+   `BDSIDX01` or `BDSIDX02` root and replay the complete `BDSWSEG1` chain
+   from the origin, bypassing the local object cache. Retain the original
+   commit hash and the hash reconstructed under the new epoch.
+2. Fence the receiver before reading its tail. Check the remote sequence
+   against the retained range and verify any covered prefix left by a lost
+   trim notification. A BDS1 hash binds its epoch, so the receiver verifies
+   the old stream and re-encodes only the remaining frames into disjoint
+   files for the successor, starting at the reconstructed hash. It switches
+   the durable head atomically before replying or reclaiming old files.
+   Before that switch E1's log remains selected. After it E2 already owns
+   a durable copy of every acknowledged E1 frame. E3 can therefore repeat
+   recovery even if E2 dies before reading a single byte or publishing
+   anything to object storage.
+3. Read bounded windows through the exact fenced tip. Check each sequence,
+   CRC and hash, append to the local WAL, rebuild dirty-page offsets and
+   sync the witness. A same-epoch restart compares the overlap byte for
+   byte before retaining a newer local suffix. A missing receiver, witness,
+   chunk or frame, an incorrect anchor or a mismatched final hash stops
+   the mount. Never substitute zeroes for a missing suffix.
+4. The uploader can publish only through the acknowledged replica tip.
+   A full Seal, AutoSeal or Compact also replicates its cut before
+   publication. Only a successful head transaction permits trimming.
+   The receiver advances its covered sequence and hash durably before
+   removing whole 4 MiB files. A shared boundary file remains until the
+   remaining frames are covered. No live suffix is copied during normal
+   trimming. A lost reply is reconciled from the verified origin on the
+   next open. The per-volume limit defaults to 512 MiB of outstanding
+   data (`--max-bytes`). Allow one boundary file, metadata and space for
+   a staged successor during takeover. Exhaustion fails the barrier.
+
+The nested lock order is `sealMu`, then `replication.mu`, then `mu`.
+The replica lock pins local file offsets across an append and the local
+generation switch. Neither object uploads nor manifest transactions hold
+it. A barrier never takes `sealMu`. No replica network call holds `mu`.
+Raw Close and a timed-out SealAndClose cancel the shared I/O context
+before joining in-flight work. `listenerMu` remains a leaf lock.
 
 ### Value-Separated WAL Offset Indexing
 
@@ -448,7 +601,7 @@ boundary. The reference stores assume a single trusted namespace.
 | Index entry | Logical page u64, one-based slot u32, segment hash, chunk hash |
 | Inline root | ASCII `BDSIDX02`, same remaining header and entries, followed by the verified inline tail |
 | Recovery log | ASCII `BDSWSEG1`, linked header and frame payload, CRC32C |
-| Reference manifest | Volume key, size u64, current writer epoch u64, root hash, optional recovery head, SHA-256 of preceding fields |
+| Reference manifest | Volume key, size u64, current writer epoch u64, root hash, optional recovery head and receiver ID, SHA-256 of preceding fields |
 
 Each index is a complete sparse map with strictly increasing page numbers.
 The parent hash records ancestry. Reads never traverse it. An absent entry
@@ -674,12 +827,13 @@ hbx volume delete "$volume_id" --yes
 Delete requires a detached, sealed volume and no remaining non-deleted
 sandbox reference. A stopped sandbox retains its reference. Immutable objects
 remain subject to retention policy. Recovery is a separate, destructive
-decision. First isolate the failed writer and confirm the loss of any
-unpublished writes is acceptable. Read the current epoch and use
+decision. First isolate the failed writer and confirm that the loss of
+any writes beyond the selected durability boundary is acceptable. Read the current epoch and use
 `hbx volume recover-fence "$volume_id" --writer-epoch "$epoch" --yes`.
 This posts to `/v1/volumes/<id>/recover-fence`. It requires the matching
 expired, unsealed attachment, clears the binding and retains the last
-published root, recovery suffix, sequence and epoch. A delayed recovery cannot revoke a
+published root, recovery suffix, sequence, epoch, mode and receiver ID.
+A delayed recovery cannot revoke a
 successor. Expiry alone never enables takeover.
 
 ### Node sessions and handoff
@@ -691,8 +845,9 @@ and live node lease epoch, then checks the sandbox, owner, project and
 node assignment. A revoked sandbox cannot use the disk. The agent declares
 support with `X-HBX-BDS-Recovery: 1` so a legacy server can still parse the
 JSON claim. A server with a managed object backend advertises
-`recovery_version: 1` in its response. Without it the agent disables the
-background worker and writes classic roots. A writer lacking version 1
+`recovery_version: 1` in its response. Without it a local writer disables the
+background worker and writes classic roots. Replicated writers require
+both protocol capabilities. A writer lacking version 1
 support cannot claim a disk with an active recovery suffix.
 
 The controller checks a proposed publication against the scoped origin
@@ -880,7 +1035,7 @@ sockets. They require neither a kernel NBD attachment nor cloud credentials.
 
 ```sh
 go test -p 2 -parallel 2 -race ./internal/bds/...
-go test -p 2 -parallel 2 -race -run 'Test(Tiered|Recovery|Inline|Volume)' \
+go test -p 2 -parallel 2 -race -run 'Test(Tiered|Recovery|Inline|Replica|Volume)' \
   ./internal/bds ./internal/control ./internal/agent
 go test -p 2 -parallel 2 -race -count=5 -v \
   -run 'Test(ColdRangeRequests|Pinned|ReadAhead|ReadAcrossWindows|WAL|ConcurrentSeal)' \

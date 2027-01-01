@@ -96,6 +96,8 @@ func (a *app) create(ctx context.Context, args []string) error {
 	file := fs.String("clash-file", "", "private 0600 file with one proxy URL")
 	profile := fs.String("egress-profile", "", "sealed relay profile ID")
 	bds := fs.Bool("bds", false, "create and attach a Block Device Service volume sized to --disk GiB")
+	var durability protocol.DurabilityMode
+	bindDurability(fs, &durability)
 	var volumeID string
 	fs.Func("volume", "attach a Block Device Service volume ID", func(id string) error {
 		if volumeID != "" || !protocol.ValidVolumeID(id) {
@@ -133,6 +135,9 @@ func (a *app) create(ctx context.Context, args []string) error {
 	}
 	if fs.NArg() > 1 || fs.NArg() == 1 && !protocol.ValidID(fs.Arg(0)) || *environment != "" && *envID != "" || wait.timeout <= 0 || *cpu < 1 || *memory < 256 || *disk < 1 {
 		return usageError("create [NAME] [--env-id ID | --environment FILE] requires a valid name, resources and positive timeout")
+	}
+	if !*bds && durability != "" {
+		return usageError("--durability requires --bds when creating a sandbox")
 	}
 	if *bds && volumeID != "" {
 		return usageError("choose --bds or --volume")
@@ -187,6 +192,11 @@ func (a *app) create(ctx context.Context, args []string) error {
 	} else if *bds && !slices.Contains(eligibleRuntimes(n, env.Arch, *trusted, true), *runtime) {
 		return usageError("selected node and runtime do not report BDS volume support")
 	}
+	if durability == protocol.ReplicatedWAL && !slices.ContainsFunc(n.Capabilities, func(c protocol.Capability) bool {
+		return c.BDS && c.BDSReplica && c.Runtime == *runtime && c.Arch == env.Arch && c.Available && (c.NetworkIsolation || *trusted)
+	}) {
+		return usageError("selected node and runtime do not report replicated_wal support")
+	}
 	b := protocol.CreateSandboxRequest{Toolchains: *tools, SecurityTier: *tier, VolumeID: volumeID, Name: name, FromSnapshotID: fromSnapshot, NodeID: n.ID, Runtime: *runtime, Environment: env, Resources: protocol.Resources{VCPU: *cpu, MemoryMiB: *memory, DiskGiB: *disk}, TrustedLab: *trusted}
 	mountTargets := map[string]bool{}
 	addMount := func(m protocol.Mount) error {
@@ -240,7 +250,7 @@ func (a *app) create(ctx context.Context, args []string) error {
 			prefix = "vol"
 		}
 		vol, err := c.CreateVolume(ctx, protocol.VolumeCreateRequest{
-			Name:      prefix + "-vol",
+			Name: prefix + "-vol", Durability: durability,
 			SizeBytes: uint64(*disk) << 30,
 		})
 		if err != nil {

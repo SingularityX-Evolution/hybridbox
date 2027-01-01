@@ -26,6 +26,7 @@ func NewID(prefix string) string {
 }
 
 type Capability struct {
+	BDSReplica       bool              `json:"bds_replica,omitempty"`
 	BDS              bool              `json:"bds,omitempty"`
 	Runtime          string            `json:"runtime"`
 	Arch             string            `json:"arch"`
@@ -101,6 +102,7 @@ type CreateSandboxRequest = Sandbox
 
 type Sandbox struct {
 	Toolchains        bool              `json:"toolchains,omitempty"`
+	VolumeDurability  DurabilityMode    `json:"volume_durability,omitempty"`
 	SecurityTier      string            `json:"security_tier,omitempty"`
 	Capsule           *CapsuleBinding   `json:"capsule,omitempty"`
 	VolumeWriterEpoch uint64            `json:"volume_writer_epoch,omitempty"`
@@ -153,7 +155,7 @@ func (s Sandbox) Validate() error {
 	if c := s.Capsule; c != nil && (c.Validate() != nil || c.VolumeID != s.VolumeID || c.Project != s.Project || s.NetworkPolicy == nil || s.NetworkPolicy.Locality == nil || *s.NetworkPolicy.Locality != c.Profile) {
 		return fmt.Errorf("invalid capsule binding")
 	}
-	if s.VolumeID != "" && (!ValidVolumeID(s.VolumeID) || !VolumeRuntime(s.Runtime)) {
+	if !s.VolumeDurability.Valid() || s.VolumeDurability != "" && s.VolumeID == "" || s.VolumeID != "" && (!ValidVolumeID(s.VolumeID) || !VolumeRuntime(s.Runtime)) {
 		return fmt.Errorf("a valid volume ID and a BDS runtime are required")
 	}
 	if s.FromSnapshotID != "" && !ValidID(s.FromSnapshotID) {

@@ -27,9 +27,11 @@ var (
 // volume requires a strictly newer epoch. Reopen a WAL with its original epoch.
 type Options struct {
 	Backend              ObjectBackend
-	DiskCache            *DiskCache  // optional shared, caller-owned immutable object cache
-	Fence                *LeaseFence // required for kernel attachment
-	AllowStaleReads      bool        // bypass the lease only for reads
+	Durability           DurabilityMode // empty selects local_wal
+	Replica              *ReplicaClient // required only for replicated_wal, shared and caller-owned
+	DiskCache            *DiskCache     // optional shared, caller-owned immutable object cache
+	Fence                *LeaseFence    // required for kernel attachment
+	AllowStaleReads      bool           // bypass the lease only for reads
 	Directory, VolumeID  string
 	Size, WriterEpoch    uint64
 	Create               bool
@@ -60,6 +62,7 @@ type Volume struct {
 	mu              sync.RWMutex
 	log             wal
 	shipping        recoveryLog
+	replica         *replication
 	root            Digest
 	index           index
 	coverage        int // distinct pages in the union of the index and overlay
@@ -71,6 +74,12 @@ type Volume struct {
 }
 
 func Open(ctx context.Context, o Options) (*Volume, error) {
+	if o.Durability == "" {
+		o.Durability = LocalWAL
+	}
+	if o.Durability != LocalWAL && o.Durability != ReplicatedWAL {
+		return nil, ErrRange
+	}
 	if o.CachePages == 0 {
 		o.CachePages = (128 << 20) / PageSize
 	}
@@ -97,12 +106,23 @@ func Open(ctx context.Context, o Options) (*Volume, error) {
 		return nil, err
 	}
 	defer cancel()
+	var replica *replication
+	if o.Durability == ReplicatedWAL {
+		if shipping.store == nil {
+			return nil, ErrConflict
+		}
+		id, err := o.Replica.Probe(ctx)
+		if err != nil {
+			return nil, err
+		}
+		replica = &replication{request: replicaRequest{Store: id, ID: volumeKey(o.VolumeID), Size: o.Size, Epoch: o.WriterEpoch}}
+	}
 	owner, err := lockDirectory(o.Directory, true)
 	if err != nil {
 		return nil, err
 	}
 	o.Backend = o.DiskCache.Wrap(o.Backend, "")
-	v := &Volume{opts: o, shipping: shipping, owner: owner, cache: newCache(o.CachePages), dirty: make(map[uint64]walPage),
+	v := &Volume{opts: o, shipping: shipping, replica: replica, owner: owner, cache: newCache(o.CachePages), dirty: make(map[uint64]walPage),
 		readAheadPages: max(1, ahead/PageSize)}
 	v.log.dir = o.Directory
 	if o.Fence != nil {
@@ -169,7 +189,7 @@ func (v *Volume) mount(ctx context.Context) error {
 		if len(names) != 0 || e != io.EOF {
 			return ErrCorrupt
 		}
-		m, err = o.Backend.Claim(ctx, o.VolumeID, o.Size, o.WriterEpoch, o.Create)
+		m, err = claimVolume(ctx, o.Backend, o.VolumeID, o.Size, o.WriterEpoch, o.Create, v.replicaID())
 	} else {
 		if err != nil {
 			return err
@@ -182,11 +202,14 @@ func (v *Volume) mount(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if m.ID != volumeKey(o.VolumeID) || m.Size != o.Size || m.WriterEpoch != o.WriterEpoch {
+	if m.ID != volumeKey(o.VolumeID) || m.Size != o.Size || m.WriterEpoch != o.WriterEpoch || m.ReplicaID != v.replicaID() || m.Durability() != o.Durability {
 		return ErrConflict
 	}
 	if !m.Recovery.Valid(m.WriterEpoch) || (m.Recovery.Count != 0 && v.shipping.store == nil) {
 		return ErrCorrupt
+	}
+	if v.replica != nil {
+		ctx = RequireOrigin(ctx)
 	}
 	v.shipping.head = m.Recovery
 	v.root = m.Root
@@ -195,6 +218,18 @@ func (v *Volume) mount(ctx context.Context) error {
 		return err
 	}
 	v.coverage = len(v.index.Pages)
+	if err = v.mountLocal(ctx, m, s, fresh); err != nil {
+		return err
+	}
+	if v.replica != nil {
+		return v.restoreReplica(ctx, fresh)
+	}
+	return nil
+}
+
+func (v *Volume) mountLocal(ctx context.Context, m Manifest, s witness, fresh bool) error {
+	o := v.opts
+	var err error
 	w := &v.log
 	if fresh {
 		h := v.index.Header
@@ -240,6 +275,10 @@ func (v *Volume) Close() error {
 	}
 	v.sealMu.Lock()
 	defer v.sealMu.Unlock()
+	if v.replica != nil {
+		v.replica.mu.Lock()
+		defer v.replica.mu.Unlock()
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.owner == nil {
@@ -479,10 +518,10 @@ func (v *Volume) mutate(ctx context.Context, off, n uint64, data []byte, fua boo
 	if !v.valid(off, n) {
 		return ErrRange
 	}
+	round := v.replica.ticket()
 	v.admissionMu.Lock()
-	defer v.admissionMu.Unlock()
 	v.mu.Lock()
-	defer v.mu.Unlock()
+	defer v.finishAdmission(ctx, fua, round, &err)
 	if err = v.healthy(); err != nil {
 		return err
 	}
@@ -593,19 +632,19 @@ func (v *Volume) barrier() error {
 	return v.opts.check(false)
 }
 
-// Flush waits for the current WAL high-water mark and durable witness.
-func (v *Volume) Flush() error {
+// Flush waits for the local witness and, when required, the replica.
+func (v *Volume) Flush() (err error) {
+	round := v.replica.ticket()
 	v.admissionMu.Lock()
-	defer v.admissionMu.Unlock()
 	v.mu.Lock()
-	defer v.mu.Unlock()
+	defer v.finishAdmission(v.ioCtx, true, round, &err)
 	if err := v.healthy(); err != nil {
 		return err
 	}
 	if err := v.barrier(); err != nil {
 		return err
 	}
-	err := v.rejected
+	err = v.rejected
 	v.rejected = nil
 	if e := v.opts.check(false); e != nil {
 		return e
@@ -663,6 +702,11 @@ func (v *Volume) publish(ctx context.Context, compact bool) (result Digest, err 
 	if err != nil {
 		return Digest{}, err
 	}
+	if r := v.replica; r != nil {
+		if err = v.replicate(ctx, s.index.Header.Seq, r.round.Load()); err != nil {
+			return Digest{}, err
+		}
+	}
 	o := v.opts
 	parent := s.index.Header.Parent
 	prior := v.shipping.head // sealMu serializes all changes of the authoritative head
@@ -671,7 +715,7 @@ func (v *Volume) publish(ctx context.Context, compact bool) (result Digest, err 
 		if err != nil {
 			return Digest{}, err
 		}
-		if m.WriterEpoch != o.WriterEpoch || m.Root != parent || m.Recovery != prior {
+		if m.WriterEpoch != o.WriterEpoch || m.Root != parent || m.Recovery != prior || m.ReplicaID != v.replicaID() {
 			return Digest{}, ErrConflict
 		}
 		return parent, nil
@@ -702,18 +746,41 @@ func (v *Volume) publish(ctx context.Context, compact bool) (result Digest, err 
 	if v.Quarantined() {
 		return Digest{}, ErrQuarantined
 	}
-	if prior.Count == 0 {
+	if prior.Count == 0 && v.replica == nil {
 		err = o.Backend.CompareAndSwapManifest(ctx, o.VolumeID, o.WriterEpoch, parent, root)
 	} else {
-		before := Manifest{ID: s.index.Header.ID, Size: o.Size, WriterEpoch: o.WriterEpoch, Root: parent, Recovery: prior}
+		before := Manifest{ID: s.index.Header.ID, Size: o.Size, WriterEpoch: o.WriterEpoch, Root: parent, Recovery: prior, ReplicaID: v.replicaID()}
 		err = v.shipping.store.CompareAndSwapHead(ctx, o.VolumeID, before, root, RecoveryHead{})
 	}
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	if v.replica != nil {
+		v.replica.mu.Lock()
+		defer v.replica.mu.Unlock()
+	}
 	if err != nil {
+		v.mu.Lock()
 		v.fatal = err
+		v.mu.Unlock()
 		return Digest{}, err
 	}
+	root, err = v.installPublished(root, s)
+	if err == nil && v.replica != nil {
+		h := s.index.Header
+		err = v.trimReplica(ctx, replicaPoint{h.Seq, h.Chain})
+	}
+	return root, err
+}
+
+// sealMu and, for replicated volumes, replication.mu pin the WAL until
+// the local witness, offset cursors and overlay have switched together.
+func (v *Volume) installPublished(root Digest, s snapshot) (Digest, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if r := v.replica; r != nil && (r.offset < s.cut || r.through.Seq < s.index.Header.Seq) {
+		v.fatal = ErrCorrupt
+		return root, ErrCorrupt
+	}
+	var err error
+	o := v.opts
 	if err = v.healthy(); err != nil {
 		return root, err
 	}
@@ -723,6 +790,9 @@ func (v *Volume) publish(ctx context.Context, compact bool) (result Digest, err 
 	if err = v.log.checkpoint(root, s.index.Header, s.cut); err != nil {
 		v.fatal = err
 		return root, err
+	}
+	if r := v.replica; r != nil {
+		r.offset -= s.cut
 	}
 	v.rebase(s.cut)
 	v.cache.retire(v.index, s.index)

@@ -83,7 +83,7 @@ func (a *Adapter) attach(ctx context.Context, r *record) (*managedDrive, error) 
 	source, ok := ctx.Value(volumeKey{}).(volumeSource)
 	b := r.Sandbox
 	if !ok || source.open == nil || source.lifetime == nil || source.lifetime.Err() != nil || source.sandbox.ID != b.ID ||
-		source.sandbox.NodeID != b.NodeID || source.sandbox.Project != b.Project || source.sandbox.VolumeID != b.VolumeID ||
+		source.sandbox.NodeID != b.NodeID || source.sandbox.Project != b.Project || source.sandbox.VolumeID != b.VolumeID || source.sandbox.VolumeDurability.Normalized() != b.VolumeDurability.Normalized() ||
 		(source.sandbox.HasLocality() || b.HasLocality()) &&
 			(!reflect.DeepEqual(source.sandbox.Capsule, b.Capsule) || !reflect.DeepEqual(source.sandbox.NetworkPolicy, b.NetworkPolicy)) ||
 		source.sandbox.VolumeWriterEpoch != b.VolumeWriterEpoch || b.VolumeWriterEpoch == 0 || r.VolumePending {

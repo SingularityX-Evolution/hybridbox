@@ -162,6 +162,7 @@ func Run(parent context.Context, c Config) (returnErr error) {
 		return err
 	}
 	defer cache.Close()
+	defer c.Volumes.Replica.CloseIdleConnections()
 	a := &agent{volumeCache: cache, digest: component.PinExecutable(), cfg: c, control: cc, recipes: recipes, endpoints: endpoints, public: ed25519.PublicKey(pub), journal: j, journalDir: jdir, runtimes: map[string]protocol.Runtime{
 		"mac-vz": macvz.New(c.macVZConfig()),
 		"linux-firecracker": firecracker.New(firecracker.Config{
@@ -197,6 +198,7 @@ func Run(parent context.Context, c Config) (returnErr error) {
 	for _, r := range a.runtimes {
 		ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 		capability := r.Probe(ctx)
+		capability.BDSReplica = capability.BDS && c.Volumes.Replica != nil
 		if t := capability.Topology; t != nil && capability.NetworkIsolation && (capability.Runtime == "linux-firecracker" || capability.Runtime == "mac-vz") {
 			t.EgressModes = []protocol.EgressMode{protocol.EgressModeCreator, protocol.EgressModeRelay, protocol.EgressModeDisabled}
 			if a.cfg.EgressPolicy != nil {
@@ -864,7 +866,7 @@ func (a *agent) current(c protocol.Command) bool {
 	}
 	for _, v := range d.Commands {
 		if v.Operation.ID == c.Operation.ID && v.Sandbox.Revision == c.Sandbox.Revision && v.Sandbox.Generation == c.Sandbox.Generation &&
-			v.Operation.Action == c.Operation.Action && v.Sandbox.ID == c.Sandbox.ID && v.Sandbox.VolumeID == c.Sandbox.VolumeID &&
+			v.Operation.Action == c.Operation.Action && v.Sandbox.ID == c.Sandbox.ID && v.Sandbox.VolumeID == c.Sandbox.VolumeID && v.Sandbox.VolumeDurability.Normalized() == c.Sandbox.VolumeDurability.Normalized() &&
 			writerCompatible(c.Operation.Action, c.Sandbox.VolumeWriterEpoch, v.Sandbox.VolumeWriterEpoch) && v.ResizeRecoveryOnly == c.ResizeRecoveryOnly {
 			return true
 		}

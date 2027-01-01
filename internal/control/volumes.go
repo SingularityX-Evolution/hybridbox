@@ -32,6 +32,7 @@ func projectVolume(q querier, id, project string) (protocol.Volume, error) {
 	if err != nil {
 		return protocol.Volume{}, databaseUnavailable()
 	}
+	v.Durability = v.Durability.Normalized()
 	if _, err := bdswire.Manifest(v); err != nil {
 		return protocol.Volume{}, databaseUnavailable()
 	}
@@ -55,6 +56,10 @@ func (s *Server) volumes(w http.ResponseWriter, r *http.Request, a actor) error 
 			out := []protocol.Volume{}
 			for _, v := range all {
 				if v.Project == a.project {
+					v.Durability = v.Durability.Normalized()
+					if _, err := bdswire.Manifest(v); err != nil {
+						return databaseUnavailable()
+					}
 					out = append(out, v)
 				}
 			}
@@ -66,9 +71,9 @@ func (s *Server) volumes(w http.ResponseWriter, r *http.Request, a actor) error 
 				return err
 			}
 			if !req.Valid() {
-				return fail(400, "invalid_volume", "valid name and 4 KiB aligned size up to 1 TiB required")
+				return fail(400, "invalid_volume", "valid name, durability and 4 KiB aligned size up to 1 TiB required")
 			}
-			v := protocol.Volume{ID: protocol.NewID("vol"), Name: req.Name, SizeBytes: req.SizeBytes, Owner: a.subject, Project: a.project, State: protocol.VolumeAvailable}
+			v := protocol.Volume{Durability: req.Durability.Normalized(), ID: protocol.NewID("vol"), Name: req.Name, SizeBytes: req.SizeBytes, Owner: a.subject, Project: a.project, State: protocol.VolumeAvailable}
 			if err := s.tx(func(tx *storeTx) error {
 				if err := put(tx, volumeKind, v.ID, v); err != nil {
 					return err
@@ -148,6 +153,15 @@ func detachVolume(v *protocol.Volume) {
 	v.State = protocol.VolumeHibernated
 }
 
+func volumeCapabilities(r *http.Request, req *protocol.VolumeLeaseRequest) {
+	if versions := r.Header.Values(protocol.VolumeRecoveryHeader); len(versions) == 1 && versions[0] == "1" {
+		req.RecoveryVersion = bdswire.RecoveryVersion
+	}
+	if versions := r.Header.Values(protocol.VolumeReplicaHeader); len(versions) == 1 && versions[0] == "1" {
+		req.ReplicaVersion = bdswire.ReplicaVersion
+	}
+}
+
 func (s *Server) nodeVolume(w http.ResponseWriter, r *http.Request, a actor) error {
 	if projects := r.Header.Values("X-HBX-Project"); len(projects) > 1 || len(projects) == 1 && strings.TrimSpace(projects[0]) != a.project {
 		return fail(403, "forbidden", "project mismatch")
@@ -172,9 +186,7 @@ func (s *Server) nodeVolume(w http.ResponseWriter, r *http.Request, a actor) err
 	if err := read(r, &req); err != nil {
 		return err
 	}
-	if versions := r.Header.Values(protocol.VolumeRecoveryHeader); len(versions) == 1 && versions[0] == "1" {
-		req.RecoveryVersion = bdswire.RecoveryVersion
-	}
+	volumeCapabilities(r, &req)
 	if !protocol.ValidID(req.InstanceID) || !protocol.ValidID(req.SandboxID) || req.NodeLeaseEpoch < 1 {
 		return volumeConflict()
 	}
@@ -208,6 +220,10 @@ func (s *Server) nodeVolume(w http.ResponseWriter, r *http.Request, a actor) err
 		if action == "claim" && (v.State == protocol.VolumeAvailable || v.State == protocol.VolumeHibernated) {
 			if box.Desired != "running" || v.Unsealed || v.WriterEpoch == math.MaxUint64 || req.WriterEpoch != v.WriterEpoch+1 {
 				return volumeConflict()
+			}
+			if v.Durability == protocol.ReplicatedWAL && v.WriterEpoch == 0 {
+				// The receiver identity is immutable across every later lease.
+				v.ReplicaID = req.ReplicaID
 			}
 			v.WriterEpoch++
 			v.AttachedNodeID, v.AttachedSandboxID, v.NodeLeaseEpoch = nodeID, req.SandboxID, lease.Epoch
@@ -261,6 +277,9 @@ func (s *Server) nodeVolume(w http.ResponseWriter, r *http.Request, a actor) err
 	if s.cfg.VolumeObjects != nil && req.RecoveryVersion == bdswire.RecoveryVersion {
 		reply.RecoveryVersion = bdswire.RecoveryVersion
 	}
+	if reply.Durability == protocol.ReplicatedWAL {
+		reply.ReplicaVersion = bdswire.ReplicaVersion
+	}
 	write(w, 200, reply)
 	return nil
 }
@@ -304,6 +323,27 @@ func (s *Server) writerBinding(tx *storeTx, a actor, id string, req protocol.Vol
 
 	node, err := get[protocol.Node](tx, "node", nodeID)
 	if err != nil || node.Revoked || node.OwnerKind != "project" || s.projectOf(node.Project) != v.Project {
+		return v, lease, box, volumeConflict()
+	}
+	if box.VolumeDurability.Normalized() != v.Durability {
+		return v, lease, box, volumeConflict()
+	}
+	if v.Durability == protocol.ReplicatedWAL {
+		// Check both the scheduled runtime and this exact request, including
+		// each object proxy recheck. An old agent cannot claim via a stale
+		// capability advertisement from an earlier binary on this node.
+		if s.cfg.VolumeObjects == nil || req.RecoveryVersion != bdswire.RecoveryVersion || req.ReplicaVersion != bdswire.ReplicaVersion ||
+			req.ReplicaID == "" || !protocol.ValidVolumeRoot(req.ReplicaID) || v.ReplicaID != "" && v.ReplicaID != req.ReplicaID {
+			return v, lease, box, volumeConflict()
+		}
+		for _, cap := range node.Capabilities {
+			if cap.BDS && cap.BDSReplica && cap.Available && cap.Runtime == box.Runtime && cap.Arch == box.Environment.Arch {
+				return v, lease, box, nil
+			}
+		}
+		return v, lease, box, volumeConflict()
+	}
+	if req.ReplicaID != "" {
 		return v, lease, box, volumeConflict()
 	}
 	return v, lease, box, nil
@@ -405,9 +445,12 @@ func (s *Server) admitVolume(tx *storeTx, b *protocol.Sandbox) error {
 		return volumeConflict()
 	}
 	for _, c := range node.Capabilities {
-		if c.BDS && c.Runtime == b.Runtime && c.Arch == b.Environment.Arch && c.Available && (c.NetworkIsolation || b.TrustedLab && s.cfg.TrustedLab) {
+		if c.BDS && (v.Durability != protocol.ReplicatedWAL || c.BDSReplica) && c.Runtime == b.Runtime && c.Arch == b.Environment.Arch && c.Available && (c.NetworkIsolation || b.TrustedLab && s.cfg.TrustedLab) {
 			// Pin the authorized grant to this run. Replaying a command after
 			// recover-fence cannot acquire a successor epoch.
+			if v.Durability == protocol.ReplicatedWAL {
+				b.VolumeDurability = v.Durability
+			}
 			b.VolumeWriterEpoch = v.WriterEpoch + 1
 			if err := volumeReferences(tx, b.VolumeID, b.ID, b.VolumeWriterEpoch); err != nil {
 				return err

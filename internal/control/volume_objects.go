@@ -179,6 +179,7 @@ func (s *Server) volumeObject(w http.ResponseWriter, r *http.Request, a actor, i
 		!protocol.ValidID(q.InstanceID) || !protocol.ValidID(q.SandboxID) || q.NodeLeaseEpoch < 1 {
 		return volumeConflict()
 	}
+	volumeCapabilities(r, &q)
 	authorize := func() error {
 		return s.tx(func(tx *storeTx) error {
 			v, l, _, err := s.writerBinding(tx, a, id, q)

@@ -22,6 +22,7 @@ import (
 
 // VolumeSettings applies to managed workspaces on this agent.
 type VolumeSettings struct {
+	Replica                    *bds.ReplicaClient `json:"-"`
 	Cache                      bds.DiskCacheOptions
 	UploadInterval             *time.Duration
 	SegmentBytes, SegmentLimit int

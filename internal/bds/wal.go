@@ -294,9 +294,15 @@ func (w *wal) frameBytes(first uint64, payload []byte) ([]byte, Digest) {
 }
 
 func (w *wal) next(remaining int64) (walFrame, error) {
+	return w.readFrame(w.file, remaining)
+}
+
+// Local and replica replay validate the same sequence, bounds, header and
+// commit hash. A replica additionally checks the CRC32C after each frame.
+func (w *wal) readFrame(r io.ReaderAt, remaining int64) (walFrame, error) {
 	var header [frameHeader]byte
 	size := min(int64(frameHeader), remaining)
-	if _, err := w.file.ReadAt(header[:size], w.end); err != nil {
+	if _, err := r.ReadAt(header[:size], w.end); err != nil {
 		return walFrame{}, err
 	}
 	expected := order.AppendUint64([]byte(frameMagic), w.seq+1)
@@ -320,7 +326,7 @@ func (w *wal) next(remaining int64) (walFrame, error) {
 		return walFrame{}, io.ErrUnexpectedEOF
 	}
 	body := make([]byte, n+sha256.Size)
-	if _, err := w.file.ReadAt(body, w.end+frameHeader); err != nil {
+	if _, err := r.ReadAt(body, w.end+frameHeader); err != nil {
 		return walFrame{}, err
 	}
 	hash := sha256.New()

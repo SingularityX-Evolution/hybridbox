@@ -58,7 +58,7 @@ func SameMachine(a, b protocol.Sandbox) bool {
 	return a.Toolchains == b.Toolchains && a.ID == b.ID && a.Name == b.Name && a.NodeID == b.NodeID &&
 		a.Owner == b.Owner && a.Project == b.Project && a.Runtime == b.Runtime &&
 		a.Environment == b.Environment && reflect.DeepEqual(a.Resources, b.Resources) &&
-		reflect.DeepEqual(a.Capsule, b.Capsule) && a.VolumeID == b.VolumeID && a.WorkDiskID == b.WorkDiskID && a.FromSnapshotID == b.FromSnapshotID && a.TrustedLab == b.TrustedLab &&
+		reflect.DeepEqual(a.Capsule, b.Capsule) && a.VolumeID == b.VolumeID && a.VolumeDurability.Normalized() == b.VolumeDurability.Normalized() && a.WorkDiskID == b.WorkDiskID && a.FromSnapshotID == b.FromSnapshotID && a.TrustedLab == b.TrustedLab &&
 		reflect.DeepEqual(a.NetworkPolicy, b.NetworkPolicy) && reflect.DeepEqual(a.WorkloadIdentity, b.WorkloadIdentity)
 }
 
