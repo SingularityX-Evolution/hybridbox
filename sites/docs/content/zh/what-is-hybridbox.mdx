@@ -64,6 +64,7 @@ Hybridbox 是 GitHub 上独立的 MIT 开源项目，不是任何内部或私有
 | `v0.3.7` | 2026-12-31 | Linux Firecracker 与 Apple Silicon Mac VZ 默认启用 BDS 云盘（`/dev/vdb` 挂载 `/workspace`）、`hbx create --bds` 与 Web 控制台**云盘 (BDS)** 管理 |
 | `v0.3.8` | 2026-12-31 | BDS 在线 `AutoSeal`（`128 MiB` `CachePages`、`256 MiB` WAL），防止 `>= 2–4 GiB` `mkfs.ext4` 与常规检查点耗尽脏页或 WAL 预算（完整索引仍限 `883,009` 项 / 约 `3.37 GiB`），并在 `Close()` 或 `SealAndClose` 取消时经 `listenerMu` 在 `mu`/`admissionMu` 锁外中断 NBD 监听器 |
 | `v0.3.9` | 2027-01-01 | 安装、更新和接入节点时显示下载进度、速度和预计剩余时间 |
+| `v0.3.10` | 2027-01-01 | 控制台会提示创建者的 hbx daemon 已离线，代理请求失败时会返回明确的错误。节点安装包支持 zstd 压缩镜像和可选的只读工具链。 |
 
 发行说明见 [CHANGELOG.md](https://github.com/SingularityX-Evolution/hybridbox/blob/main/CHANGELOG.md) 与 [GitHub Releases](https://github.com/SingularityX-Evolution/hybridbox/releases)。
 

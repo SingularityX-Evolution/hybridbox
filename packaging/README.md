@@ -1,6 +1,6 @@
 # Hybridbox Package Manifests
 
-Pinned package manager manifests for the `hbx` CLI (`v0.3.9`), anchored to the official [GitHub Releases](https://github.com/SingularityX-Evolution/hybridbox/releases/tag/v0.3.9) binaries and `SHA256SUMS`.
+Pinned package manager manifests for the `hbx` CLI (`v0.3.10`), anchored to the official [GitHub Releases](https://github.com/SingularityX-Evolution/hybridbox/releases/tag/v0.3.10) binaries and `SHA256SUMS`.
 
 - [`homebrew/hbx.rb`](homebrew/hbx.rb): macOS Apple Silicon (`darwin/arm64`) and Linux (`amd64`, `arm64`) full `hbx` binary.
 - [`scoop/hbx.json`](scoop/hbx.json): Windows `amd64` pure-Go `hbx.exe` client (includes `hbx port-forward`, `hbx mcp`, and creator egress `hbx daemon`).
@@ -34,7 +34,7 @@ To host in your own Scoop bucket repository, copy `packaging/scoop/hbx.json` to 
 
 ## Security guarantees
 
-- Every binary URL is pinned to `https://github.com/SingularityX-Evolution/hybridbox/releases/download/v0.3.9/...` with its SHA-256 digest from `SHA256SUMS`.
+- Every binary URL is pinned to `https://github.com/SingularityX-Evolution/hybridbox/releases/download/v0.3.10/...` with its SHA-256 digest from `SHA256SUMS`.
 - No background auto-start services (`service` blocks, launchd/systemd units, or scheduled tasks), no post-install hooks, and no telemetry.
 
 ## Validation
