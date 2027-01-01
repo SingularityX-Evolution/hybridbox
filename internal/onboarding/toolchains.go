@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"syscall"
 	"time"
 
@@ -86,15 +87,7 @@ func cacheToolchains(ctx context.Context, client *http.Client, state string, r R
 		if err != nil {
 			return "", err
 		}
-		path := filepath.Join(dir, "layer.ext4")
-		if info, e := os.Lstat(path); e == nil {
-			if !info.Mode().IsRegular() || info.Mode().Perm() != 0444 {
-				return "", errors.New("unsafe toolchain cache file")
-			}
-		} else if !errors.Is(e, os.ErrNotExist) {
-			return "", e
-		}
-		if err = (downloadOptions{backoff: time.Second}).download(ctx, client, item, path, minFree); err != nil {
+		if err = ensureToolchainLayer(ctx, client, dir, item, minFree); err != nil {
 			return "", err
 		}
 		if _, err = ToolchainFile(state, raw.SHA256); err != nil {
@@ -103,6 +96,76 @@ func cacheToolchains(ctx context.Context, client *http.Client, state string, r R
 		return raw.SHA256, nil
 	}
 	return "", errors.New("this release does not include toolchains")
+}
+
+// The digest directory is exported wholesale over VirtioFS. Hold its flock
+// across recovery and publication, keeping all new scratch files outside it.
+func ensureToolchainLayer(ctx context.Context, client *http.Client, dir string, item Artifact, minFree int) error {
+	info, err := cleanToolchainTemps(dir)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(dir, "layer.ext4")
+	if info != nil && matchesFile(path, item.installed()) {
+		if info.Mode() != 0444 {
+			return os.Chmod(path, 0444)
+		}
+		return nil
+	}
+
+	// Reuse the same private sibling after a killed transfer so its partial
+	// files are reclaimed before checking the free-space budget.
+	stage := filepath.Join(filepath.Dir(dir), ".staging-"+filepath.Base(dir))
+	if err := privateDir(stage); err != nil {
+		return err
+	}
+	stale, err := cleanToolchainTemps(stage)
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stage)
+	staged := filepath.Join(stage, "layer.ext4")
+	if stale != nil {
+		if err := os.Remove(staged); err != nil {
+			return err
+		}
+	}
+	// Both the plain and zstd paths verify, chmod 0444 and sync before returning.
+	if err := (downloadOptions{backoff: time.Second}).download(ctx, client, item, staged, minFree); err != nil {
+		return err
+	}
+	return os.Rename(staged, path)
+}
+
+// Older installers created temporary files inside the share itself.
+func cleanToolchainTemps(dir string) (os.FileInfo, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var layer os.FileInfo
+	for _, entry := range entries {
+		name := entry.Name()
+		path := filepath.Join(dir, name)
+		info, err := os.Lstat(path)
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink != 1 {
+			return nil, errors.New("unsafe toolchain cache file")
+		}
+		switch {
+		case name == "layer.ext4":
+			layer = info
+		case strings.HasPrefix(name, ".download-"), strings.HasPrefix(name, ".unpack-"):
+			if err := os.Remove(path); err != nil {
+				return nil, err
+			}
+		default:
+			return nil, errors.New("unexpected toolchain cache contents")
+		}
+	}
+	return layer, nil
 }
 
 func layerDir(state, sha string) (string, error) {
@@ -133,7 +196,7 @@ func ToolchainFile(state, sha string) (string, error) {
 		return "", errors.New("unexpected toolchain cache contents")
 	}
 	info, err := items[0].Info()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0444 || info.Size() == 0 {
+	if err != nil || !info.Mode().IsRegular() || info.Mode() != 0444 || info.Size() == 0 {
 		return "", errors.New("invalid read-only toolchain file")
 	}
 	return filepath.Join(dir, "layer.ext4"), nil

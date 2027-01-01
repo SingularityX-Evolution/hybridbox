@@ -6,13 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
+	"strings"
 
-	"github.com/SingularityX-Evolution/hybridbox/images"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
 )
 
-//go:embed locality.py
+//go:embed locality.sh
 var guestLocality string
 
 // CheckLocality also covers an already running instance, where reconciliation
@@ -71,17 +73,21 @@ func (r record) localityCommand(boot bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	files["/etc/hybridbox/locality.json"] = string(binding) + "\n"
-	plan, err := json.Marshal(map[string]any{
-		"files": files, "zone": p.LocaltimeTarget(), "boot": boot,
-		"initialize": boot && !r.LocalityInitialized,
-	})
-	if err != nil {
-		return "", err
+	mode := "inspect"
+	if boot {
+		mode = "boot"
+		if !r.LocalityInitialized {
+			mode = "initialize"
+		}
 	}
-	// Only base64 crosses the shell boundary. Suppress the image builder's
-	// standalone entry point so the inspection path stays read-only.
-	code := "__name__ = 'guest'\n" + images.PrepareLocale + "\n" + guestLocality +
-		"\nlocality(Path('/'), json.loads(base64.b64decode('" + base64.StdEncoding.EncodeToString(plan) + "')))\n"
-	return fmt.Sprintf(`/usr/bin/python3 -I -c 'import base64,sys; exec(base64.b64decode(sys.argv[1], validate=True))' '%s'`, base64.StdEncoding.EncodeToString([]byte(code))), nil
+	// Only fixed paths and base64 data cross the shell boundary. The marker
+	// comes last so interrupted initialization cannot certify a partial set.
+	encode := func(data string) string { return base64.StdEncoding.EncodeToString([]byte(data)) }
+	var command strings.Builder
+	fmt.Fprintf(&command, "/bin/sh -eu -c '%s' hbx-locality %s %s", strings.ReplaceAll(guestLocality, "'", "'\\''"), mode, encode(p.LocaltimeTarget()))
+	for _, path := range slices.Sorted(maps.Keys(files)) {
+		fmt.Fprintf(&command, " .%s %s", path, encode(files[path]))
+	}
+	fmt.Fprintf(&command, " ./etc/hybridbox/locality.json %s", encode(string(binding)+"\n"))
+	return command.String(), nil
 }

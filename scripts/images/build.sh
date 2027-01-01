@@ -15,15 +15,16 @@ case "$kind/$arch" in
     *) echo 'Expected [--dry-run] ARCH NEW_OUTPUT_DIR [FIRECRACKER_HELPER]' >&2; exit 2 ;;
 esac
 test -n "$out"
+[ ! -e "$out" ] && [ ! -L "$out" ] || { echo "Output already exists: $out" >&2; exit 1; }
 echo "$kind linux/$arch -> $out/$name.zst"
 [ "$dry" = no ] || exit 0
 test "$(uname -s)" = Linux && test "$(id -u)" = 0 || exit 1
 case "$(hostname -s)" in vm11|vm21|vm22|vm24|mac-studio) exit 1 ;; esac
 case "$(uname -m)/$arch" in x86_64/amd64|aarch64/arm64) ;; *) exit 1 ;; esac
 here=$(cd "$(dirname "$0")" && pwd)
-mkdir -m 700 -- "$out"
-out=$(realpath "$out")
-stage=$(mktemp -d "$out/.stage.XXXXXX")
+parent=$(cd -- "$(dirname -- "$out")" && pwd -P)
+out=$parent/$(basename -- "$out")
+stage=$(mktemp -d "$parent/.stage.XXXXXX")
 container=
 cleanup() {
     if [ -n "$container" ]; then docker rm "$container" >/dev/null; fi
@@ -34,6 +35,7 @@ trap 'exit 1' INT TERM HUP
 export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-1767225600}
 export E2FSPROGS_FAKE_TIME=$SOURCE_DATE_EPOCH
 export TZ=UTC LC_ALL=C
+mkdir -m 700 -- "$stage/out"
 mkdir "$stage/context"
 cp "$here"/Dockerfile "$here"/*.sh "$here"/*.service "$here"/hbx-seed-init "$stage/context/"
 if [ "$kind" = firecracker ]; then
@@ -49,11 +51,13 @@ docker build --platform "linux/$arch" --target "$kind" --iidfile "$stage/id" \
     --build-arg UV="${UV:-ghcr.io/astral-sh/uv:0.9.21}" "$stage/context"
 container=$(docker create "$(cat "$stage/id")" /bin/true)
 docker export -o "$stage/export.tar" "$container"
+docker rm "$container" >/dev/null
+container=
 root=$stage/root
 mkdir "$root"
 tar --numeric-owner -xf "$stage/export.tar" -C "$root"
 rm "$stage/export.tar"
-mv "$root/packages.lock" "$out/"
+mv "$root/packages.lock" "$stage/out/"
 rm -f "$root/.dockerenv"
 raw=$stage/$name
 size=4G
@@ -99,12 +103,16 @@ if [ "$kind" = macvz ]; then
 else
     mv "$stage/fs" "$raw"
 fi
-(cd "$stage" && sha256sum "$name") > "$out/SHA256SUMS.raw"
-zstd -19 -T0 "$raw" -o "$raw.zst"
-zstd -t "$raw.zst"
-if [ "$kind" != toolchains ] && [ "$(stat -c %s "$raw.zst")" -ge 104857600 ]; then
+(cd "$stage" && sha256sum "$name") > "$stage/out/SHA256SUMS.raw"
+compressed=$stage/out/$name.zst
+zstd -19 -T0 "$raw" -o "$compressed"
+zstd -t "$compressed"
+bytes=$(wc -c < "$compressed")
+if [ "$kind" != toolchains ] && [ "$bytes" -ge 104857600 ]; then
     echo 'Compressed base must be smaller than 100 MiB' >&2
     exit 1
 fi
-mv "$raw.zst" "$out/"
-(cd "$out" && sha256sum "$name.zst" > SHA256SUMS)
+(cd "$stage/out" && sha256sum "$name.zst" > SHA256SUMS)
+# Publish in one rename. Never nest or replace a concurrent builder's output.
+mv -nT -- "$stage/out" "$out"
+test ! -d "$stage/out"

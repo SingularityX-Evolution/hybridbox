@@ -166,6 +166,77 @@ func TestZstdManifest(t *testing.T) {
 	}
 }
 
+func TestStaleTempAndModeSelfHealToolchainCache(t *testing.T) {
+	raw := []byte("verified ext4")
+	a, data := compressedFixture(t, raw)
+	state := t.TempDir()
+	root := filepath.Join(state, "toolchains")
+	dir := filepath.Join(root, a.UnpackedSHA256)
+	path := filepath.Join(dir, "layer.ext4")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name string, b []byte) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), b, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(".download-old.zst", data[:1])
+	write(".unpack-old", raw[:1])
+	write("layer.ext4", raw)
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+			t.Errorf("download visible in share: %v %v", entries, err)
+		}
+		w.Write(data)
+	}))
+	defer srv.Close()
+	a.Name, a.URL = "toolchains", srv.URL
+	r := Release{Arch: "arm64", Artifacts: []Artifact{a}, Environment: protocol.Environment{Arch: "arm64"}}
+	cache := func() error {
+		_, err := cacheToolchains(t.Context(), srv.Client(), state, r, r.Environment, 0)
+		return err
+	}
+	for want := range 2 {
+		if want == 1 {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for range 2 {
+			if err := cache(); err != nil {
+				t.Fatal(err)
+			}
+			if file, err := ToolchainFile(state, a.UnpackedSHA256); err != nil || file != path || !matchesFile(file, a.installed()) || int(calls.Load()) != want {
+				t.Fatalf("cache recovery: %v, requests=%d want=%d", err, calls.Load(), want)
+			}
+			if entries, err := os.ReadDir(root); err != nil || len(entries) != 1 {
+				t.Fatal("staging directory left behind", entries, err)
+			}
+		}
+	}
+	link := filepath.Join(dir, ".unpack-link")
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+	if cache() == nil {
+		t.Fatal("accepted stale symlink")
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	write("unexpected", raw)
+	if cache() == nil || calls.Load() != 1 {
+		t.Fatal("accepted unexpected share contents or retried download")
+	}
+}
+
 func TestToolchainsLazyPrivateCache(t *testing.T) {
 	var calls atomic.Int32
 	a, data := compressedFixture(t, []byte("ext4 fixture"))

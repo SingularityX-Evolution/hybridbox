@@ -1,6 +1,8 @@
 """Exercise image contracts without Docker, root, mounts or large files."""
+import os
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 
 
@@ -25,13 +27,71 @@ class ImageBuilders(unittest.TestCase):
                     self.assertEqual(result.returncode, 0)
                     self.assertIn(output + '.zst', result.stdout)
 
+    def test_failed_stream_check_leaves_no_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / 'new output'
+            tools = root / 'bin'
+            tools.mkdir()
+            # Reach the final validation without Docker, root or disk images.
+            stubs = {
+                'uname': 'if [ "$1" = -s ]; then echo Linux; else echo x86_64; fi',
+                'id': 'echo 0',
+                'hostname': 'echo builder',
+                'docker': """
+case "$1" in
+    build)
+        while [ "$1" != --iidfile ]; do shift; done
+        echo image > "$2" ;;
+    create) echo container ;;
+    export) : > "$3" ;;
+    rm) exit 0 ;;
+    *) exit 1 ;;
+esac""",
+                'tar': 'mkdir -p "$5/opt/toolchains"; : > "$5/packages.lock"',
+                'find': 'exit 0',
+                'truncate': ': > "$3"',
+                'mkfs.ext4': 'exit 0',
+                'e2fsck': 'exit 0',
+                'sha256sum': 'echo checksum',
+                'zstd': """
+if [ "$1" = -t ]; then
+    test -f "$2"
+    echo "invalid stream" >&2
+    exit 23
+fi
+echo compressed > "$5" """,
+            }
+            for name, script in stubs.items():
+                path = tools / name
+                path.write_text('#!/bin/sh\nset -eu\n' + script + '\n')
+                path.chmod(0o755)
+            env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'])
+
+            def build():
+                return subprocess.run([IMAGES / 'build-toolchains-layer.sh', 'amd64', out],
+                                      env=env, capture_output=True, text=True)
+
+            for _ in range(2):
+                result = build()
+                self.assertEqual(result.returncode, 23, result.stderr)
+                self.assertIn('invalid stream', result.stderr)
+                self.assertFalse(out.exists())
+                self.assertEqual(list(root.glob('.stage.*')), [])
+            out.mkdir()
+            result = build()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('Output already exists', result.stderr)
+            self.assertEqual(list(out.iterdir()), [])
+
     def test_base_and_cleanup(self):
         base = (IMAGES / 'Dockerfile').read_text().split('FROM debian AS toolchain-pack')[0]
         kernel = (IMAGES / 'kernel.sh').read_text()
         self.assertNotIn('cloud-init', base + kernel)
+        self.assertNotIn('python3', base + kernel)
         for package in ('debian:bookworm-slim', 'systemd-sysv', 'openssh-server', 'curl', 'git',
                         'ca-certificates', 'ripgrep', 'jq', 'iproute2', 'iputils-ping', 'procps',
-                        'linux-image-cloud-arm64', 'systemd-boot-efi'):
+                        'linux-image-cloud-arm64', 'systemd-boot-efi', 'tzdata', 'libc-bin', 'diffutils'):
             self.assertIn(package, base + kernel)
         cleanup = (IMAGES / 'cleanup.sh').read_text()
         for path in ('/var/lib/apt/lists', '/var/cache', '/usr/share/doc', '/usr/share/man',

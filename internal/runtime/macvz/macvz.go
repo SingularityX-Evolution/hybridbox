@@ -978,7 +978,8 @@ func (a *Adapter) inspect(ctx context.Context, r record) (protocol.RuntimeState,
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	command := "set -e; cat /etc/hybridbox/sandbox-id /proc/sys/kernel/random/boot_id; mountpoint -q /workspace; test -x /usr/local/bin/sbx-guest-helper" + hostMountHealthCommand(r.HostMounts)
-	if r.Sandbox.Toolchains {
+	hasToolchainProbe := r.Sandbox.Toolchains && !r.Blank
+	if hasToolchainProbe {
 		share, err := a.toolchainShare(r)
 		if err != nil {
 			return state, err
@@ -1006,7 +1007,7 @@ func (a *Adapter) inspect(ctx context.Context, r record) (protocol.RuntimeState,
 	b, e := a.ssh(cctx, r, nil, command)
 	if e != nil {
 		state.Reason = "guest identity, workspace or helper not ready"
-		if len(r.HostMounts) > 0 {
+		if len(r.HostMounts) > 0 || hasToolchainProbe {
 			state.Reason = hostProbeFailure(cctx, e)
 		}
 		return state, nil

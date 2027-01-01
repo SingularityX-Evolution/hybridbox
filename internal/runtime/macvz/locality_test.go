@@ -2,7 +2,6 @@ package macvz
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"os"
 	"os/exec"
@@ -32,7 +31,7 @@ func localitySandbox(t *testing.T, s protocol.Sandbox, volume bool) protocol.San
 	return s
 }
 
-// Execute only the generated Python payload against a disposable filesystem.
+// Execute both generated shell commands against a disposable filesystem.
 // Synthetic kernel files stand in for procfs; no host sysctl is touched.
 func guestScript(t *testing.T, r record, boot bool, root string) error {
 	t.Helper()
@@ -40,22 +39,19 @@ func guestScript(t *testing.T, r record, boot bool, root string) error {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fields := strings.Split(command, "'")
-	if len(fields) != 5 {
-		t.Fatal("unexpected command")
+	if !strings.HasPrefix(command, "/bin/sh -eu -c ") || strings.Contains(command, "python3") ||
+		strings.Contains(command, r.Sandbox.NetworkPolicy.Locality.Timezone) || strings.Count(command, "\ncd /\n") != 1 {
+		t.Fatal("unexpected guest command or unencoded profile")
 	}
-	raw, err := base64.StdEncoding.DecodeString(fields[3])
-	if err != nil {
-		t.Fatal(err)
-	}
-	const call = "locality(Path('/'),"
-	if strings.Count(string(raw), call) != 1 {
-		t.Fatal("guest root not isolated")
-	}
-	code := strings.Replace(string(raw), call, "locality(Path.cwd(),", 1)
-	cmd := exec.CommandContext(t.Context(), "python3", "-I", "-c", fields[1], base64.StdEncoding.EncodeToString([]byte(code)))
+	command = strings.Replace(command, "\ncd /\n", "\ncd .\n", 1)
+	command = strings.Replace(command, "\nowner=0\n", "\nowner=$(id -u)\n", 1)
+	cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", command)
 	cmd.Dir = root
-	return cmd.Run()
+	output, err := cmd.CombinedOutput()
+	if len(output) != 0 {
+		t.Errorf("unexpected probe output: %s", output)
+	}
+	return err
 }
 
 func TestLocalityGuestColdBoot(t *testing.T) {
@@ -126,11 +122,81 @@ func TestLocalityGuestColdBoot(t *testing.T) {
 			}
 			put(file, orig)
 		}
+		put(conf+"all/disable_ipv6", "0\n")
+		if guestScript(t, r, false, root) == nil || read(conf+"all/disable_ipv6") != "0\n" {
+			t.Fatal("inspection accepted or repaired IPv6 drift")
+		}
+		put(conf+"all/disable_ipv6", "1\n")
+		locale := filepath.Join(root, "etc/default/locale")
+		if err := os.Chmod(locale, 0664); err != nil {
+			t.Fatal(err)
+		}
+		if guestScript(t, r, false, root) == nil {
+			t.Fatal("accepted group-writable locale")
+		}
+		if err := os.Chmod(locale, 0644); err != nil {
+			t.Fatal(err)
+		}
 		if volume {
 			put("etc/hosts", "changed")
 			if guestScript(t, r, true, root) == nil || read("etc/hosts") != "changed" {
 				t.Fatal("cold boot repaired a modified identity")
 			}
+		}
+	}
+}
+
+func TestLocalityGuestDebianSlim(t *testing.T) {
+	a, _, s := fixture(t)
+	defer a.Close()
+	r := record{Sandbox: localitySandbox(t, s, false)}
+	root := t.TempDir()
+	for _, path := range []string{"usr/share/zoneinfo/Europe/London", "etc/environment", "proc/sys/net/ipv6/conf/default/disable_ipv6", "proc/sys/net/ipv6/conf/all/disable_ipv6"} {
+		name := filepath.Join(root, path)
+		if err := os.MkdirAll(filepath.Dir(name), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(name, []byte("fixture"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, boot := range []bool{true, false} {
+		if err := guestScript(t, r, boot, root); err != nil {
+			t.Fatal(err)
+		}
+		r.LocalityInitialized = true
+	}
+	for name, want := range r.Sandbox.NetworkPolicy.Locality.LocaleFiles() {
+		if got, err := os.ReadFile(filepath.Join(root, name)); err != nil || string(got) != want {
+			t.Fatal(name, err)
+		}
+	}
+	for _, name := range []string{"etc/localtime", "etc/locale.conf"} {
+		path := filepath.Join(root, name)
+		target, err := os.Readlink(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("wrong", path); err != nil {
+			t.Fatal(err)
+		}
+		if guestScript(t, r, false, root) == nil {
+			t.Fatal("accepted incorrect symlink", name)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.Sandbox.NetworkPolicy.Locality.Timezone = "Europe/London'; exit 0; #"
+	for _, boot := range []bool{true, false} {
+		if command, err := r.localityCommand(boot); err == nil || command != "" {
+			t.Fatal("accepted invalid timezone")
 		}
 	}
 }
@@ -175,7 +241,7 @@ type localityRunner struct {
 }
 
 func (r *localityRunner) Run(ctx context.Context, env []string, input []byte, name string, args ...string) ([]byte, error) {
-	if r.reject && name == "ssh" && strings.Contains(args[len(args)-1], "python3 -I") {
+	if r.reject && name == "ssh" && strings.Contains(args[len(args)-1], "hbx-locality") {
 		return nil, errors.New("probe rejected")
 	}
 	return r.nativeRunner.Run(ctx, env, input, name, args...)
@@ -229,7 +295,7 @@ func TestLocalityVZLifecycle(t *testing.T) {
 				t.Fatal("no host restriction")
 			}
 			template, err := os.ReadFile(filepath.Join(r.Dir, "lima.yaml"))
-			if err != nil || !strings.Contains(string(template), "python3 -I") {
+			if err != nil || !strings.Contains(string(template), "hbx-locality") {
 				t.Fatal("missing guest provisioning")
 			}
 			if volume && (!strings.Contains(runner.mount, "/dev/vdb") || strings.Contains(string(template), "additionalDisks") || *r.Sandbox.Capsule != *s.Capsule) {

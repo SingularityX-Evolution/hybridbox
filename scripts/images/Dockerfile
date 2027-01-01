@@ -37,7 +37,8 @@ RUN echo firecracker > /etc/hybridbox/platform && \
 FROM base AS macvz
 COPY kernel.sh /usr/local/sbin/
 COPY hbx-lima.service /etc/systemd/system/
-RUN echo macvz > /etc/hybridbox/platform && \
+RUN apt-get install -y --no-install-recommends tzdata libc-bin coreutils findutils diffutils mawk && \
+    echo macvz > /etc/hybridbox/platform && \
     printf '[Match]\nName=eth0\n[Network]\nDHCP=ipv4\n' > /etc/systemd/network/10-hbx.network && \
     systemctl enable hbx-lima.service && /usr/local/sbin/kernel.sh && /usr/local/sbin/cleanup.sh
 

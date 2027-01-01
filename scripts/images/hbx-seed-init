@@ -33,9 +33,12 @@ macvz)
     mount -o "ro,nodev,nosuid,exec,$opts" "$dev" "$seed"
     host=$(awk '$1=="local-hostname:" {print $2}' "$seed/meta-data")
     case "$host" in ''|-*|*[!a-zA-Z0-9.-]*) exit 1 ;; esac
-    hostname "$host"
-    printf '127.0.0.1 localhost\n127.0.1.1 %s\n' "$host" > /etc/hosts
-    printf '%s\n' "$host" > /etc/hostname
+    # A provisioned capsule owns its hostname and hosts file on later boots.
+    if [ ! -e /etc/cloud/cloud.cfg.d/99-hybridbox-identity.cfg ]; then
+        hostname "$host"
+        printf '127.0.0.1 localhost\n127.0.1.1 %s\n' "$host" > /etc/hosts
+        printf '%s\n' "$host" > /etc/hostname
+    fi
     ssh-keygen -A
     # Preserve the pinned sandbox key across normal boots.
     keys=/home/sbx/.ssh/authorized_keys
