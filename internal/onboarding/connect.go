@@ -426,9 +426,11 @@ func install(ctx context.Context, o Options, a Attempt, r Release, nodeID string
 	if r.OS == "linux" {
 		environment.Image = linuxHostFile("image")
 		environment.Kernel = linuxHostFile("kernel")
-		// The Agent currently substitutes the image URL only. Pin both
-		// catalogs to the same administrator-owned kernel.
-		source.Kernel = environment.Kernel
+		// Legacy control reconstructs the plain kernel URL from the image.
+		// Keep the actual public URL when the kernel itself is compressed.
+		if !strings.HasSuffix(source.Kernel, ".zst") {
+			source.Kernel = environment.Kernel
+		}
 	}
 	for name, v := range map[string]any{"environments.json": []protocol.Environment{environment}, "source-environments.json": []protocol.Environment{source}, "limits.json": limits, "relay.json": json.RawMessage(r.RelayRegion)} {
 		if e := savePrivate(filepath.Join(o.StateDir, name), v); e != nil {
@@ -463,27 +465,40 @@ func prepareComponents(ctx context.Context, o Options, r Release, dir string, fi
 	artifacts := slices.Clone(r.Artifacts)
 	slices.SortFunc(artifacts, func(a, b Artifact) int { return strings.Compare(a.Name, b.Name) })
 	var required int64
+	var hostStageErr error
 	pending := artifacts[:0]
 	for _, item := range artifacts {
+		if item.Name == "toolchains" {
+			continue
+		}
 		if r.OS == "linux" && (item.Name == "image" || item.Name == "kernel" || item.Name == "firecracker-helper") {
 			// The privileged runtime accepts only root-owned host components.
 			// Never write or elevate privileges to replace those files here.
-			if _, err := os.Lstat(linuxHostFile(item.Name)); errors.Is(err, os.ErrNotExist) {
-				if _, err := os.Lstat(linuxHelperPath); errors.Is(err, os.ErrNotExist) {
-					// Transport and device approval work without a privileged runtime.
-					// The Agent reports the unavailable helper as blocked, never ready.
-					progress(o.Progress, "缺少 Linux 宿主工具和 %s，节点仅可接入和探测。请管理员按签名清单预置文件后重新检查。", linuxHostFile(item.Name))
+			host := linuxHostFile(item.Name)
+			if matchesFile(host, item.installed()) {
+				continue
+			}
+			_, hostErr := os.Lstat(host)
+			_, helperErr := os.Lstat(linuxHelperPath)
+			if errors.Is(hostErr, os.ErrNotExist) && errors.Is(helperErr, os.ErrNotExist) {
+				// Transport-only enrollment remains available without a host helper.
+				progress(o.Progress, "缺少 Linux 宿主工具和 %s，节点仅可接入和探测。请管理员按签名清单预置文件后重新检查。", host)
+				if item.Format != "zst" {
 					continue
 				}
+			} else {
+				hostStageErr = fmt.Errorf("ask the host administrator to stage the signed %s at %s with its matching SHA256, then resume node connect", item.Name, host)
+				if item.Format != "zst" {
+					return hostStageErr
+				}
 			}
-			if !matchesFile(linuxHostFile(item.Name), item) {
-				return fmt.Errorf("ask the host administrator to stage the signed %s at %s with its matching SHA256, then resume node connect", item.Name, linuxHostFile(item.Name))
-			}
-			continue
+			// Stage compressed images privately. Never configure the privileged
+			// helper to boot from this user-writable directory.
+			progress(o.Progress, "将解压到 %s，宿主机文件 %s 仍需管理员安装。", filepath.Join(dir, files[item.Name]), host)
 		}
 		pending = append(pending, item)
-		if !matchesFile(filepath.Join(dir, files[item.Name]), item) {
-			required += item.Size
+		if !matchesFile(filepath.Join(dir, files[item.Name]), item.installed()) {
+			required += item.reservation()
 		}
 		if item.Name == "lima" {
 			if _, e := os.Lstat(filepath.Join(dir, "lima")); errors.Is(e, os.ErrNotExist) {
@@ -552,7 +567,7 @@ func prepareComponents(ctx context.Context, o Options, r Release, dir string, fi
 			}
 		}
 	}
-	return nil
+	return hostStageErr
 }
 
 func targetArguments(state, dir string, r Release) []string {

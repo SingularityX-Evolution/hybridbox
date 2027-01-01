@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/SingularityX-Evolution/hybridbox/internal/component"
+	"github.com/SingularityX-Evolution/hybridbox/internal/onboarding"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
 	"io"
@@ -768,6 +769,19 @@ func (h *Helper) prepareDisks(ctx context.Context, r fcRecord) error {
 	if e := os.Chown(root, h.Config.UID, h.Config.GID); e != nil {
 		return e
 	}
+	if r.Sandbox.Toolchains {
+		manifest := filepath.Join(h.Config.ImageDir, "toolchains.json")
+		if err := SecurePath(manifest); err != nil {
+			return err
+		}
+		sha, err := onboarding.HostToolchains(ctx, h.Config.StateDir, manifest, r.Sandbox.Environment, h.limits().MinFreeDiskGiB)
+		if err != nil {
+			return err
+		}
+		if err = linkToolchains(h.Config.StateDir, root, sha); err != nil {
+			return err
+		}
+	}
 	rootfs := filepath.Join(root, "rootfs.ext4")
 	if r.overlay() {
 		if err := h.prepareOverlay(ctx, r); err != nil {
@@ -1171,6 +1185,9 @@ func (h *Helper) inspect(ctx context.Context, r fcRecord) (protocol.RuntimeState
 		return s, nil
 	}
 	command := "set -e; cat /etc/hybridbox/sandbox-id /proc/sys/kernel/random/boot_id; mountpoint -q /workspace; test -x /usr/local/bin/sbx-guest-helper"
+	if r.Sandbox.Toolchains {
+		command += runtimeutil.ToolchainHealth
+	}
 	if r.Sandbox.VolumeID != "" {
 		command += "; " + runtimeutil.WorkspaceMounted
 	}

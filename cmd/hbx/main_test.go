@@ -142,11 +142,11 @@ func TestCreateSendsRequestedResources(t *testing.T) {
 	if err := os.WriteFile(env, []byte(`{"id":"ubuntu","arch":"arm64","image":"img","image_sha256":"abc"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	out, _, err := callRemoteCLI(config, []string{"--json", "create", "--egress", "offline", "--no-wait", "research", "--node", "studio", "--runtime", "mac-vz", "--environment", env, "--cpu", "4", "--memory", "8192", "--disk", "64", "--idempotency-key", "stable-create-key"}, "")
+	out, _, err := callRemoteCLI(config, []string{"--json", "create", "--egress", "offline", "--no-wait", "research", "--node", "studio", "--runtime", "mac-vz", "--environment", env, "--cpu", "4", "--memory", "8192", "--disk", "64", "--toolchains", "--idempotency-key", "stable-create-key"}, "")
 	if err != nil || !strings.Contains(out, `"id":"op-create"`) {
 		t.Fatalf("out=%s err=%v", out, err)
 	}
-	if created.Name != "research" || created.NodeID != "node-one" || created.Runtime != "mac-vz" || created.Environment.ID != "ubuntu" || created.Resources.VCPU != 4 || created.Resources.MemoryMiB != 8192 || created.Resources.DiskGiB != 64 || idem != "stable-create-key" {
+	if created.Name != "research" || created.NodeID != "node-one" || created.Runtime != "mac-vz" || created.Environment.ID != "ubuntu" || created.Resources.VCPU != 4 || created.Resources.MemoryMiB != 8192 || created.Resources.DiskGiB != 64 || !created.Toolchains || idem != "stable-create-key" {
 		t.Fatalf("create request mismatch: %+v key=%q", created, idem)
 	}
 	args := []string{"create", "research", "--egress", "offline", "--no-wait", "--node", "node-one", "--environment", env, "--volume", "vol-data"}

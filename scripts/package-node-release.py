@@ -189,6 +189,28 @@ def check_binary(source, system, arch):
         raise ValueError(f'{source.name} must be a Linux {arch} ELF executable')
 
 
+BUDGET = 8 * 2**30
+
+
+def zstd_metadata(source):
+    """Hash the exact decoded stream without materializing a second disk image."""
+    raw = hashlib.sha256()
+    size = 0
+    with subprocess.Popen(['zstd', '-qdc', '--memory=64MB', '--', str(source)],
+                          stdout=subprocess.PIPE) as decoder:
+        try:
+            while chunk := decoder.stdout.read(1024 * 1024):
+                size += len(chunk)
+                if size > BUDGET:
+                    raise ValueError('Unpacked component exceeds the installer budget')
+                raw.update(chunk)
+        finally:
+            decoder.stdout.close()
+        if decoder.wait() or not size:
+            raise ValueError('Invalid or empty zstd component')
+    return dict(format='zst', unpacked_size=size, unpacked_sha256=raw.hexdigest())
+
+
 def components(args, target, relay, public_origin):
     system, arch = target.split('/')
     suffix = target.replace('/', '-')
@@ -213,6 +235,10 @@ def components(args, target, relay, public_origin):
                  'juicefs': f'juicefs-{suffix}.tar.gz', 'image': f'rootfs-{suffix}.ext4',
                  'kernel': f'vmlinux-{suffix}', 'firecracker-helper': f'sbx-firecracker-helper-{suffix}'}
         environment_id = f'ubuntu-2404-{arch}'
+    layer = getattr(args, 'toolchains' if system == 'darwin' else f'linux_{arch}_toolchains', None)
+    if layer is not None:
+        sources['toolchains'] = layer
+        names['toolchains'] = f'toolchains-{suffix}.ext4'
     if plugin is not None:
         sources['juicefs'] = plugin
     sources = {k: regular(v) for k, v in sources.items()}
@@ -228,12 +254,27 @@ def components(args, target, relay, public_origin):
     if system == 'darwin':
         unpacked = lima_size(sources['lima'], regular(args.lima_checksums))
     sizes = {name: source.stat().st_size for name, source in sources.items()}
-    if min(sizes.values()) <= 0 or sum(sizes.values()) + unpacked > 8 * 2**30:
+    compressed = {}
+    for name in ('image', 'kernel', 'toolchains'):
+        if name in sources and sources[name].suffix == '.zst':
+            if name == 'image':
+                if sizes[name] >= 100 * 2**20:
+                    raise ValueError('Compressed node base must be smaller than 100 MiB')
+                environment_id = f'debian-slim-{arch}'
+                if system == 'darwin':
+                    names[name] = 'debian-slim-arm64.img'
+            compressed[name] = zstd_metadata(sources[name])
+            names[name] += '.zst'
+    cost = {key: size + compressed.get(key, {}).get('unpacked_size', 0) for key, size in sizes.items()}
+    if min(sizes.values()) <= 0 or cost.pop('toolchains', 0) > BUDGET or sum(cost.values()) + unpacked > BUDGET:
         raise ValueError('Empty component or release exceeds the installer component budget')
     checksums = {name: digest(source) for name, source in sources.items()}
     pinned = json.loads((ROOT / 'images/manifest.json').read_text())
+    installed = {name: compressed.get(name, {}).get('unpacked_sha256', sha) for name, sha in checksums.items()}
+    image_pin = (getattr(args, 'image_sha256', None) if 'image' in compressed
+                 else pinned['images'][arch]['sha256']) if system == 'darwin' else None
     if ('juicefs' in checksums and checksums['juicefs'] != pinned['juicefs'][arch]['sha256'] or
-            system == 'darwin' and checksums['image'] != pinned['images'][arch]['sha256']):
+            system == 'darwin' and installed['image'] != image_pin):
         raise ValueError('Guest image or JuiceFS archive does not match the project-pinned source')
     urls = {key: public_origin + '/downloads/' + name for key, name in names.items()}
     artifacts = []
@@ -242,10 +283,11 @@ def components(args, target, relay, public_origin):
                     'format': 'tar.gz' if name == 'lima' else 'file'}
         if name == 'lima':
             artifact['unpacked_size'] = unpacked
+        artifact.update(compressed.get(name, {}))
         artifacts.append(artifact)
-    env = {'id': environment_id, 'arch': arch, 'image': urls['image'], 'image_sha256': checksums['image']}
+    env = {'id': environment_id, 'arch': arch, 'image': urls['image'], 'image_sha256': installed['image']}
     if system == 'linux':
-        env.update(kernel=urls['kernel'], kernel_sha256=checksums['kernel'])
+        env.update(kernel=urls['kernel'], kernel_sha256=installed['kernel'])
     manifest = {'version': args.version, 'os': system, 'arch': arch, 'artifacts': artifacts,
                 'environment': env, 'relay_region': relay}
     files = {names[k]: (source, checksums[k]) for k, source in sources.items()}
@@ -370,6 +412,7 @@ def main():
         parser.add_argument(prefix + 'helper', type=Path, default=bindir / 'sbx-guest-helper')
         parser.add_argument(prefix + 'firecracker-helper', type=Path, default=bindir / 'sbx-firecracker-helper')
         parser.add_argument(prefix + 'juicefs', type=Path, help='optional pinned JuiceFS archive for this target')
+        parser.add_argument(prefix + 'toolchains', type=Path, help='optional ext4 or ext4.zst')
         parser.add_argument(prefix + 'rootfs', type=Path, default=cache / f'rootfs-linux-{arch}.ext4',
                             help='administrator-approved Firecracker rootfs, not a cloud disk image')
         parser.add_argument(prefix + 'kernel', type=Path, default=cache / f'vmlinux-linux-{arch}',
@@ -379,6 +422,8 @@ def main():
     parser.add_argument('--lima', type=Path, default=ROOT / '.cache/node-downloads' / LIMA_NAME)
     parser.add_argument('--lima-checksums', type=Path, default=ROOT / '.cache/node-downloads' / (LIMA_NAME + '.sha256'))
     parser.add_argument('--juicefs', type=Path, help='optional pinned JuiceFS archive for macOS nodes')
+    parser.add_argument('--image-sha256', help='required approved raw disk SHA-256 for a compressed Mac image')
+    parser.add_argument('--toolchains', type=Path, help='optional Mac guest ext4 or ext4.zst')
     parser.add_argument('--image', type=Path, default=ROOT / '.cache/images/ubuntu-24.04-arm64.img')
     parser.add_argument('--environment-id', default='ubuntu-2404-arm64')
     parser.add_argument('--output', type=Path, default=ROOT / '.hbx/node-release/current')

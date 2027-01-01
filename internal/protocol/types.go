@@ -98,6 +98,7 @@ type Mount struct {
 type CreateSandboxRequest = Sandbox
 
 type Sandbox struct {
+	Toolchains        bool              `json:"toolchains,omitempty"`
 	SecurityTier      string            `json:"security_tier,omitempty"`
 	Capsule           *CapsuleBinding   `json:"capsule,omitempty"`
 	VolumeWriterEpoch uint64            `json:"volume_writer_epoch,omitempty"`

@@ -1,0 +1,13 @@
+[Unit]
+Description=Run Lima guest agent and provisioning hooks from cidata
+Requires=hbx-seed-init.service ssh.service
+After=hbx-seed-init.service ssh.service network.target
+
+[Service]
+Type=oneshot
+Environment=LIMA_CIDATA_MNT=/mnt/lima-cidata
+ExecStart=/bin/sh /mnt/lima-cidata/boot.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

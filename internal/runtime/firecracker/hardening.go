@@ -147,6 +147,16 @@ func (h *Helper) bootCalls(r fcRecord) []bootCall {
 			args += " hybridbox.seed=" + r.SeedSHA
 		}
 	}
+	if r.Sandbox.Toolchains {
+		device := "vdc"
+		if r.overlay() {
+			device = "vdd"
+			if r.Origin == "" {
+				device = "vde"
+			}
+		}
+		args += " hbx.toolchains=" + device
+	}
 	disk, network := h.Config.rates()
 	drive := func(name string) bootCall {
 		return bootCall{"/drives/" + name, map[string]any{
@@ -176,6 +186,11 @@ func (h *Helper) bootCalls(r fcRecord) []bootCall {
 		overlay := drive("overlay")
 		overlay.body["path_on_host"] = "/rootfs-delta.ext4"
 		calls = append(calls, overlay)
+	}
+	if r.Sandbox.Toolchains {
+		layer := drive("toolchains")
+		layer.body["is_read_only"] = true
+		calls = append(calls, layer)
 	}
 	return calls
 }

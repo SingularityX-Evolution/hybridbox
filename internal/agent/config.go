@@ -14,6 +14,7 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/bds"
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/component"
+	"github.com/SingularityX-Evolution/hybridbox/internal/onboarding"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
 	"tailscale.com/tailcfg"
@@ -207,7 +208,7 @@ func normalize(c Config) (Config, map[string]protocol.Environment, map[string][]
 		seen := map[string]bool{}
 		for _, source := range c.PublishedEnvironments {
 			local, ok := recipes[source.ID]
-			if !ok || seen[source.ID] || source.Arch != local.Arch || source.ImageSHA256 != local.ImageSHA256 || source.Kernel != local.Kernel || source.KernelSHA256 != local.KernelSHA256 || source.HelperPath != "" {
+			if !ok || seen[source.ID] || source.Arch != local.Arch || source.ImageSHA256 != local.ImageSHA256 || !sameKernel(source, local) || source.KernelSHA256 != local.KernelSHA256 || source.HelperPath != "" {
 				return fail(errors.New("source environment recipe does not match installed recipe"))
 			}
 			if !strings.HasPrefix(source.Image, "https://") {
@@ -265,6 +266,14 @@ func normalize(c Config) (Config, map[string]protocol.Environment, map[string][]
 	}
 	return c, recipes, endpoints, nil
 }
+func sameKernel(source, local protocol.Environment) bool {
+	if source.Kernel == local.Kernel {
+		return true
+	}
+	kernel := onboarding.LinuxKernelURL(source.Image, source.Arch)
+	return local.Kernel == onboarding.LinuxKernelPath && kernel != "" && source.Kernel == kernel+".zst"
+}
+
 func approvedSandbox(c Config, recipes map[string]protocol.Environment, s protocol.Sandbox) (protocol.Sandbox, error) {
 	if s.NodeID != c.Client.NodeID || s.Project != c.Client.Project {
 		return s, errors.New("sandbox belongs to another node or project")
@@ -281,6 +290,9 @@ func approvedSandbox(c Config, recipes map[string]protocol.Environment, s protoc
 	for _, source := range c.PublishedEnvironments {
 		if source.ID == incoming.ID && incoming.Image == source.Image && incoming.ImageSHA256 == source.ImageSHA256 {
 			incoming.Image = local.Image
+			if incoming.Kernel == source.Kernel && sameKernel(source, local) {
+				incoming.Kernel = local.Kernel
+			}
 		}
 	}
 	if incoming != local {

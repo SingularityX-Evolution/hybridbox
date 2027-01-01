@@ -23,6 +23,7 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/component"
 	"github.com/SingularityX-Evolution/hybridbox/internal/diag"
 	"github.com/SingularityX-Evolution/hybridbox/internal/guest"
+	"github.com/SingularityX-Evolution/hybridbox/internal/onboarding"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/firecracker"
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/macvz"
@@ -109,6 +110,9 @@ func (c Config) macVZConfig() macvz.Config {
 		MaxVMs: c.MaxVMs, MaxDiskGiB: c.MaxDiskGiB, UnlimitedVMs: c.UnlimitedVMs,
 		NodeLimits: c.Limits, VMLimits: c.VMLimits, VsockEndpointKeys: keys,
 		AccountingRoot: c.StateDir, HostStorageFile: c.HostStorageFile,
+		ToolchainCache: func(ctx context.Context, env protocol.Environment, minFree int) (string, error) {
+			return onboarding.EnrolledToolchains(ctx, c.StateDir, env, minFree)
+		},
 	}
 }
 

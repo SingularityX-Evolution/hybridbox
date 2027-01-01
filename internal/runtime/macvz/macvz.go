@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +28,7 @@ import (
 )
 
 type Config struct {
+	ToolchainCache                        func(context.Context, protocol.Environment, int) (string, error)
 	StateDir, LimaBinary, HostStorageFile string
 	MaxVMs, MaxDiskGiB                    int
 	MaxVCPU, MaxMemoryMiB                 int
@@ -49,6 +51,7 @@ type Adapter struct {
 	hostCapacity func(string) (protocol.NodeCapacity, error)
 }
 type record struct {
+	ToolchainSHA256     string `json:"toolchain_sha256,omitempty"`
 	Blank, Builder      bool
 	Origin, SourceLabel string
 	// A reattached workspace can outlive the warm machine that named it.
@@ -209,7 +212,7 @@ func (a *Adapter) validate(ctx context.Context, s protocol.Sandbox) error {
 	return nil
 }
 func (a *Adapter) Create(ctx context.Context, s protocol.Sandbox) (protocol.RuntimeState, error) {
-	if s.VolumeID != "" || s.HasLocality() {
+	if s.Toolchains || s.VolumeID != "" || s.HasLocality() {
 		return a.create(ctx, s, false, false)
 	}
 	resume, err := a.pool.Yield(ctx, s)
@@ -334,7 +337,7 @@ func (a *Adapter) create(ctx context.Context, s protocol.Sandbox, blank, builder
 			return protocol.RuntimeState{}, err
 		}
 	} else if _, err := os.Lstat(filepath.Join(a.home(), "_disks", r.Disk)); errors.Is(err, os.ErrNotExist) {
-		if !builder && !s.HasLocality() && a.cow.Load() == protocol.CoWModeReflink && len(s.Mounts) == 0 && !s.TrustedLab {
+		if !builder && !s.Toolchains && !s.HasLocality() && a.cow.Load() == protocol.CoWModeReflink && len(s.Mounts) == 0 && !s.TrustedLab {
 			g, err := a.golden(a.goldenKey(s, helper.SHA256))
 			if err != nil {
 				return protocol.RuntimeState{}, err
@@ -508,7 +511,7 @@ func (a *Adapter) start(ctx context.Context, r record, helper runtimeutil.GuestH
 	if err := r.checkLocality(); err != nil {
 		return protocol.RuntimeState{}, err
 	}
-	if r.Sandbox.HasLocality() || r.Sandbox.VolumeID != "" || len(r.HostMounts) > 0 || r.Blank || r.Origin != "" || r.SourceLabel != "" {
+	if r.Sandbox.Toolchains || r.Sandbox.HasLocality() || r.Sandbox.VolumeID != "" || len(r.HostMounts) > 0 || r.Blank || r.Origin != "" || r.SourceLabel != "" {
 		if err := a.rejectHostOverrides(); err != nil {
 			return protocol.RuntimeState{}, err
 		}
@@ -531,6 +534,9 @@ func (a *Adapter) start(ctx context.Context, r record, helper runtimeutil.GuestH
 			return a.inspect(ctx, r)
 		}
 		return state, nil
+	}
+	if err := a.prepareToolchains(ctx, &r); err != nil {
+		return state, err
 	}
 	_, statErr := os.Stat(filepath.Join(a.home(), r.Name, "lima.yaml"))
 	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
@@ -838,6 +844,15 @@ fi
 	if r.SourceLabel != "" || r.DiskOrigin != "" {
 		cfg["additionalDisks"] = []any{map[string]any{"name": r.Disk, "format": false, "fsType": "ext4"}}
 	}
+	if r.Sandbox.Toolchains {
+		share, err := a.toolchainShare(r)
+		if err != nil {
+			return nil, err
+		}
+		r.HostMounts = append(slices.Clone(r.HostMounts), share)
+		script += toolchainMountScript
+		cfg["provision"].([]any)[1].(map[string]any)["script"] = script
+	}
 	if e := a.hostTemplate(r, cfg, script); e != nil {
 		return nil, e
 	}
@@ -963,6 +978,13 @@ func (a *Adapter) inspect(ctx context.Context, r record) (protocol.RuntimeState,
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	command := "set -e; cat /etc/hybridbox/sandbox-id /proc/sys/kernel/random/boot_id; mountpoint -q /workspace; test -x /usr/local/bin/sbx-guest-helper" + hostMountHealthCommand(r.HostMounts)
+	if r.Sandbox.Toolchains {
+		share, err := a.toolchainShare(r)
+		if err != nil {
+			return state, err
+		}
+		command += hostMountHealthCommand([]hoststorage.Mount{share}) + runtimeutil.ToolchainHealth
+	}
 	locality, err := r.localityCommand(false)
 	if err != nil {
 		return state, err

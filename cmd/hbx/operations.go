@@ -118,6 +118,7 @@ func (a *app) create(ctx context.Context, args []string) error {
 	cpu := fs.Int("cpu", 2, "vCPU count")
 	memory := fs.Int("memory", 2048, "memory MiB")
 	disk := fs.Int("disk", 4, "work disk GiB")
+	tools := fs.Bool("toolchains", false, "attach the node-approved read-only language toolchains")
 	trusted := fs.Bool("trusted-lab", false, "explicit trusted experiment without verified isolation")
 	wait := bindWait(fs, true)
 	envID := fs.String("env-id", "", "advertised environment ID or image digest")
@@ -186,7 +187,7 @@ func (a *app) create(ctx context.Context, args []string) error {
 	} else if *bds && !slices.Contains(eligibleRuntimes(n, env.Arch, *trusted, true), *runtime) {
 		return usageError("selected node and runtime do not report BDS volume support")
 	}
-	b := protocol.CreateSandboxRequest{SecurityTier: *tier, VolumeID: volumeID, Name: name, FromSnapshotID: fromSnapshot, NodeID: n.ID, Runtime: *runtime, Environment: env, Resources: protocol.Resources{VCPU: *cpu, MemoryMiB: *memory, DiskGiB: *disk}, TrustedLab: *trusted}
+	b := protocol.CreateSandboxRequest{Toolchains: *tools, SecurityTier: *tier, VolumeID: volumeID, Name: name, FromSnapshotID: fromSnapshot, NodeID: n.ID, Runtime: *runtime, Environment: env, Resources: protocol.Resources{VCPU: *cpu, MemoryMiB: *memory, DiskGiB: *disk}, TrustedLab: *trusted}
 	mountTargets := map[string]bool{}
 	addMount := func(m protocol.Mount) error {
 		if !protocol.ValidID(m.Dataset) || protocol.ValidateStorageMountTarget(m.Target) != nil || mountTargets[m.Target] {
