@@ -103,6 +103,9 @@ func (c *recoveryControl) Do(ctx context.Context, method, path string, in, out a
 	}
 	if method == "GET" {
 		c.gets++
+		if c.mode == "reauth" && c.gets == 2 {
+			return &client.Error{Status: 401, Code: "unauthorized"}
+		}
 		if c.d.IdleFor(0) || c.d.DrainStats().PendingHandshakes != 0 || c.d.DrainStats().ActiveStreams != 0 {
 			c.t.Error("unsafe idle recovery")
 		}
@@ -158,6 +161,8 @@ func (c *recoveryControl) Do(ctx context.Context, method, path string, in, out a
 			}
 			time.Sleep(15 * time.Millisecond)
 			return nil
+		case "reauth":
+			return &client.Error{Status: 401, Code: "unauthorized"}
 		case "parent":
 			c.cancel()
 			return ctx.Err()
@@ -255,7 +260,7 @@ func TestRecoveryBoundaries(t *testing.T) {
 	}{
 		{"boot", 1, 1, 0, false}, {"deny", 2, 1, 1, false}, {"cert", 2, 1, 1, false}, {"bad", 2, 1, 1, false},
 		{"cancel", 2, 2, 1, true}, {"role", 2, 2, 1, false}, {"revoked", 2, 2, 1, false}, {"key", 2, 2, 1, false}, {"missing", 2, 2, 1, false},
-		{"uncertain", 3, 3, 1, false}, {"epoch", 3, 3, 1, false}, {"late", 3, 3, 2, true}, {"reset", 3, 3, 2, true},
+		{"uncertain", 3, 3, 1, false}, {"epoch", 3, 3, 1, false}, {"late", 3, 3, 2, true}, {"reset", 3, 3, 2, true}, {"reauth", 3, 3, 2, true},
 		{"slow_loss", 3, 3, 2, true}, {"slow_late", 3, 3, 2, true},
 		{"expired_deny", 2, 1, 1, false}, {"expired_cert", 2, 1, 1, false},
 		{"parent", 2, 1, 1, true}, {"canceled", 2, 1, 1, false}, {"managed", 2, 1, 1, false}, {"draining", 2, 1, 1, false},
@@ -270,6 +275,18 @@ func TestRecoveryBoundaries(t *testing.T) {
 			}
 			c := &recoveryControl{d: &d, mode: tc.mode, cancel: cancel, t: t}
 			d.Control = c
+			refreshed := false
+			d.RefreshLogin = func(context.Context) {
+				if tc.mode != "reauth" || d.IdleFor(0) || d.DrainStats().ActiveStreams != 0 {
+					t.Error("unexpected live refresh")
+				}
+				refreshed = true
+			}
+			t.Cleanup(func() {
+				if refreshed != (tc.mode == "reauth") {
+					t.Error("wrong authentication recovery")
+				}
+			})
 			d.Accepted = func(string) { accepted++ }
 			d.Ready = func(NodeStatus) {
 				ready++
@@ -323,6 +340,32 @@ func TestCreatorHandoffDeadline(t *testing.T) {
 			} else if c.reads != 1 || time.Since(start) != 0 {
 				t.Fatal("unmanaged daemon competed with another instance")
 			}
+		}
+	})
+}
+
+type loginDirectory struct{ calls int }
+
+func (c *loginDirectory) Do(_ context.Context, method, path string, _, _ any, _ string) error {
+	if method != "GET" || path != "/v1/egress/nodes" {
+		return errors.New("unexpected registration")
+	}
+	c.calls++
+	if c.calls <= 3 {
+		return &client.Error{Status: 401}
+	}
+	return &client.Error{Status: 403}
+}
+
+func TestCreatorColdLoginBackoffAndDenial(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		control := new(loginDirectory)
+		refreshes := 0
+		d := Daemon{Control: control, NodeID: "creator", Region: &tailcfg.DERPRegion{}, KeyPath: "unused", RefreshLogin: func(context.Context) { refreshes++ }}
+		start := time.Now()
+		err := d.Run(t.Context())
+		if err != errUnavailable || control.calls != 4 || refreshes != 3 || time.Since(start) < 1400*time.Millisecond || d.IdleFor(0) {
+			t.Fatal("login retries bypassed backoff or continued after denial")
 		}
 	})
 }

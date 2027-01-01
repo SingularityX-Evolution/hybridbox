@@ -1566,7 +1566,17 @@ class Console:
             catalog = lab.cli('catalog')
             operations = catalog['operations']
             self.reconcile(lab, operations)
-            nodes = catalog['nodes']
+            actor = self.request_actor()
+            nodes = [node for node in catalog['nodes'] if node.get('role') != 'egress-only'
+                     or node.get('owner_kind') == 'project' or node.get('owner') == actor]
+            online_ids = catalog.get('online_creator_ids')
+            creator = None
+            if isinstance(online_ids, list):
+                registered = {node['id'] for node in nodes if node.get('role') == 'egress-only'
+                              and node.get('owner') == actor and node.get('owner_kind') != 'project'
+                              and node.get('project') == self.active_project() and not node.get('revoked')}
+                active = sorted(registered.intersection(online_ids))
+                creator = {'online_count': len(active), 'online_ids': active}
             sandboxes = self.project_catalog(lab, catalog['sandboxes'])
             owned = {s['id'] for s in sandboxes}
             # Host filesystem recipes, credentials, peer addresses stay server-side.
@@ -1585,7 +1595,7 @@ class Console:
                 env = load(lab.path / 'environment.json')
             except FileNotFoundError:
                 env = {'id': 'ubuntu-24.04-default', 'arch': 'amd64'}
-            result = {'nodes': safe_nodes, 'sandboxes': sandboxes,
+            result = {'nodes': safe_nodes, 'sandboxes': sandboxes, 'creator_egress': creator,
                     'operations': sorted([o for o in operations if o['sandbox_id'] in owned],
                                          key=lambda o: o['created_at'], reverse=True),
                     'storage': profiles, 'environment': {'id': env['id'], 'arch': env['arch']},

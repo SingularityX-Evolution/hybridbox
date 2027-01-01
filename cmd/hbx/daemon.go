@@ -76,6 +76,7 @@ func runDaemon(a *app, ctx context.Context, args []string) error {
 	fs.Usage = func() {
 		fmt.Fprintln(a.out, "hbx daemon --node ID --derp-map URL [--upstream-file PATH]")
 		fmt.Fprintln(a.out, "Creator egress only (compute_quota=0). Omit the file for direct access.")
+		fmt.Fprintln(a.out, "For unattended use, sign in with hbx login --offline-access if your provider supports it.")
 		fmt.Fprintln(a.out, "The upstream must enforce public-only destination ACLs after DNS resolution.")
 		fmt.Fprintln(a.out, daemonPrivateHint)
 		fs.SetOutput(a.out)
@@ -124,7 +125,7 @@ func runDaemon(a *app, ctx context.Context, args []string) error {
 	if err != nil {
 		return &cliError{3, errors.New("cannot open private client configuration")}
 	}
-	defer c.Close()
+	defer func() { c.Close() }()
 	if *managed {
 		if cfg.NodeID != *node || cfg.Token != "" || cfg.KeyFile == "" || explicitProxy || len(commaList(*endpoints)) == 0 || len(commaList(*protected)) == 0 {
 			return errors.New("managed relay requires dedicated node config, --deny-hosts and --relay-endpoints")
@@ -146,6 +147,29 @@ func runDaemon(a *app, ctx context.Context, args []string) error {
 		KeyPath: keyPath,
 		Ready:   func(status egress.NodeStatus) { _ = a.print(status) },
 	}
+	if !*managed {
+		warned := false
+		d.RefreshLogin = func(ctx context.Context) {
+			next, ok := creatorLogin(ctx, a.loadedPath, cfg)
+			if !ok {
+				if !warned {
+					fmt.Fprintln(a.errout, "Creator daemon offline. Retrying authentication. Run hbx login with the same account to renew access.")
+					warned = true
+				}
+				return
+			}
+			fresh, err := client.NewCLI(next, version)
+			if err != nil {
+				return
+			}
+			if a.observeRegistration != nil {
+				a.observeRegistration(fresh, next)
+			}
+			c.Close()
+			c, cfg, d.Control = fresh, next, fresh
+			warned = false
+		}
+	}
 	if nonce := os.Getenv(childNonce); nonce != "" {
 		if *managed {
 			return errors.New("supervision is limited to creator egress")
@@ -165,8 +189,7 @@ func runDaemon(a *app, ctx context.Context, args []string) error {
 		defer clear(raw)
 		return clash.Run(ctx, &d, string(raw), *binary, *digest)
 	}
-	// Keep the original authenticated client, observer and drain gate across
-	// offline recovery. Never restart the command or replay registration here.
+	// Keep the drain gate and supervisor across offline recovery.
 	return d.Run(ctx)
 }
 

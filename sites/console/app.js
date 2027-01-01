@@ -323,30 +323,41 @@ function exitChoice() {
   if ($('exit-relay').checked && relayID && (sealedExit || $('exit-url').value.trim())) return {mode: 'relay', node_id: relayID};
   return null;
 }
+function showCreatorWarning(summary = app.data?.creator_egress) {
+  const selected = $('exit-node').value;
+  const none = summary?.online_count === 0;
+  const offline = selected && summary?.online_ids && !summary.online_ids.includes(selected);
+  $('exit-creator-warning').hidden = !$('exit-creator').checked || !(none || offline);
+  text('exit-creator-warning', t(none ? 'create.egress.noDaemon' : 'create.egress.selectedOffline'));
+}
 function showExit() {
+  showCreatorWarning();
   $('exit-devices').hidden = !$('exit-creator').checked;
   $('exit-proxy').hidden = !$('exit-relay').checked;
   $('exit-unavailable').hidden = !!relayID;
   $('create-submit').disabled = app.createSubmitting || !canSubmitCreate();
 }
 async function loadExits() {
-  const epoch = ++exitLoad;
+  const epoch = ++exitLoad, authEpoch = app.authEpoch;
   relayID = sealedExit = $('exit-url').value = '';
   for (const id of ['exit-creator', 'exit-relay', 'exit-offline']) $(id).checked = false;
   $('exit-node').replaceChildren();
   showExit();
   let nodes;
-  try { nodes = await api('/api/egress/nodes'); } catch { nodes = []; }
-  if (epoch !== exitLoad) return;
-  const choices = [];
+  try { nodes = await api('/api/egress/nodes'); } catch { nodes = null; }
+  if (epoch !== exitLoad || authEpoch !== app.authEpoch) return;
+  const choices = [], online = [];
   for (const n of Array.isArray(nodes) ? nodes : []) {
     if (!n.status || n.status.state === 'revoked' || !n.features?.includes('proxy_public_web')) continue;
     if (n.status.mode === 'relay') { if (n.status.state === 'connected' && !relayID) relayID = n.node_id; continue; }
+    if (n.status.mode !== 'creator') continue;
+    if (n.status.state === 'connected') online.push(n.node_id);
     const option = el('option', '', [n.name || n.node_id, n.os, n.arch, n.status.proxy_kind, t(n.status.state === 'connected' ? 'node.state.online' : 'node.state.offline')].filter(Boolean).join(' · '));
     option.value = n.node_id; choices.push(option);
   }
   if (!choices.length) { const empty = el('option', '', t('create.egress.none')); empty.value = ''; choices.push(empty); }
   $('exit-node').replaceChildren(...choices);
+  if (Array.isArray(nodes) && app.data) app.data.creator_egress = {online_count: online.length, online_ids: online};
   showExit();
 }
 function canSubmitCreate() { return !invalidMountTier() && !!exitChoice() && !!createDiskChoice() && canWrite() && app.connected && usableNode(nodeFor($('vm-node').value)); }
@@ -3365,9 +3376,18 @@ function renderDetail() {
     }
     if (focused && !controls.contains(document.activeElement)) (controls.querySelector('button:not(:disabled)') || $('detail-close')).focus();
   }
-  const info = $('detail-info'); const node = nodeFor(sandbox.node_id); const detailSignature = JSON.stringify([sandbox, node?.name, node?.online, sandbox.owner ? personName(sandbox.owner) : '']);
+  const online = app.data?.creator_egress?.online_ids;
+  const creatorOffline = sandbox.network_policy?.egress_mode === 'creator' && sandbox.owner === (app.authMode === 'sso' ? app.user?.subject : 'alice') &&
+    !!sandbox.network_policy.egress_node_id && Array.isArray(online) && !online.includes(sandbox.network_policy.egress_node_id);
+  const info = $('detail-info'); const node = nodeFor(sandbox.node_id); const detailSignature = JSON.stringify([sandbox, creatorOffline, node?.name, node?.online, sandbox.owner ? personName(sandbox.owner) : '']);
   if (app.detailSignature !== detailSignature) { app.detailSignature = detailSignature; info.replaceChildren();
-  for (const [key, value] of [[t('create.egress.title'), ({creator: t('create.egress.creator'), relay: t('create.egress.relay'), disabled: t('create.egress.offline'), host: t('create.egress.host')})[sandbox.network_policy?.egress_mode] || t('create.egress.legacy')], ['vCPU', sandbox.resources?.vcpu || 0], [t('detail.memory'), (sandbox.resources?.memory_mib || 0) / 1024 + ' GiB'], [t('detail.disk'), (sandbox.resources?.disk_gib ?? '—') + ' GiB'], [t('detail.environment'), sandbox.environment?.id || t('detail.environment.default')], [t('detail.node'), node?.name || short(sandbox.node_id)], [t('detail.connection'), node?.revoked ? t('node.state.revoked') : node?.online ? t('node.state.online') : t('node.state.offline')], [t('detail.runtime'), live`${runtimeLabel(sandbox.runtime)} · ${sandbox.environment?.arch || '—'}`], [t('detail.readiness'), labels[lower(sandbox.readiness)] || sandbox.readiness || t('state.unchecked')], [t('detail.owner'), sandbox.owner ? personName(sandbox.owner) : t('detail.owner.none')], [t('detail.access'), accessLabel(sandbox)]]) info.append(el('dt', '', key), el('dd', '', value));
+  const exit = ({creator: t('create.egress.creator'), relay: t('create.egress.relay'), disabled: t('create.egress.offline'), host: t('create.egress.host')})[sandbox.network_policy?.egress_mode] || t('create.egress.legacy');
+  const exitValue = el('dd', creatorOffline ? 'field-error' : '', creatorOffline ? undefined : exit);
+  if (creatorOffline) {
+    exitValue.replaceChildren(el('span', '', t('detail.egress.offline')), el('p', 'help', t('detail.egress.recover')));
+  }
+  info.append(el('dt', '', t('create.egress.title')), exitValue);
+  for (const [key, value] of [['vCPU', sandbox.resources?.vcpu || 0], [t('detail.memory'), (sandbox.resources?.memory_mib || 0) / 1024 + ' GiB'], [t('detail.disk'), (sandbox.resources?.disk_gib ?? '—') + ' GiB'], [t('detail.environment'), sandbox.environment?.id || t('detail.environment.default')], [t('detail.node'), node?.name || short(sandbox.node_id)], [t('detail.connection'), node?.revoked ? t('node.state.revoked') : node?.online ? t('node.state.online') : t('node.state.offline')], [t('detail.runtime'), live`${runtimeLabel(sandbox.runtime)} · ${sandbox.environment?.arch || '—'}`], [t('detail.readiness'), labels[lower(sandbox.readiness)] || sandbox.readiness || t('state.unchecked')], [t('detail.owner'), sandbox.owner ? personName(sandbox.owner) : t('detail.owner.none')], [t('detail.access'), accessLabel(sandbox)]]) info.append(el('dt', '', key), el('dd', '', value));
   text('detail-node-label', live`${node?.name || short(sandbox.node_id)} · ${runtimeLabel(sandbox.runtime)}`);
   const technical = $('detail-technical'); technical.replaceChildren(); for (const [key, value] of [[t('detail.id'), sandbox.id], [t('node.id'), sandbox.node_id], [t('detail.ownerId'), sandbox.owner || '—'], [t('detail.desired'), labels[lower(sandbox.desired)] || sandbox.desired], [t('detail.generation'), sandbox.generation], [t('detail.bootId'), sandbox.boot_id || '—']]) technical.append(el('dt', '', key), el('dd', 'mono', value));
   }
@@ -3545,7 +3565,7 @@ async function refresh({allowReconcile = true, allowMembersLoad = true, reconcil
       $('file-list').replaceChildren(); $('file-breadcrumbs').replaceChildren(); closeFilePreview(); app.selected = null; $('detail-dialog').close();
     }
     renderDetail(); if ($('share-dialog').open) renderShareControls();
-    if ($('create-dialog').open) syncCreateDiskMode({fromRefresh: true});
+    if ($('create-dialog').open) { syncCreateDiskMode({fromRefresh: true}); showCreatorWarning(); }
     syncConnectionControls({skipAdmin: true});
     $('connection').replaceChildren(icon('s-running'), el('span', '', t('connection.ok', {time: clock(new Date())})));
     $('connection').classList.remove('stale');

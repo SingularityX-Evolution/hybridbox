@@ -69,6 +69,16 @@ description: Hybridbox 每项能力的已上线或路线图状态、首次出现
 
 2026-12-27 的[硬件实测与原始样本](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/benchmarks/v0.2-hardware/README.md)覆盖两台主机，每条路径各三次。Linux 基础镜像已校验，Mac 模板已制备，领取耗时不含预热填充。Linux KVM 和 Apple Silicon 的 CoW 冷启动中位耗时分别比完整复制降低 51.85% 和 57.11%，预热领取 p95 分别为 1234.41 ms 和 582.84 ms。两端均通过硬件基准校验，Linux 未达到 500 ms 的进阶目标。 `m2_benchmark.py --mode hardware` 的目标为 CoW 冷启动中位耗时比完整复制降低至少 50%，预热领取 p95 低于 1.5 秒，改动 5% 后新增上传字节低于工作区逻辑大小的 15%。
 
+## 排查创建者出口
+
+HTTP 请求或 HTTPS CONNECT 在建立连接前失败时，查看响应头 `X-HBX-Egress-Error`。
+
+| 状态码 | 错误 | 处理方法 |
+| --- | --- | --- |
+| 503 | `creator_daemon_offline` 或 `creator_daemon_unreachable` | 用 `hbx egress nodes` 检查绑定的设备。在该设备上确认登录有效并启动 `hbx daemon`。 |
+| 403 | `egress_denied` | 检查出口权限和目标地址是否符合网络策略。 |
+| 502 | `upstream_dial_failed` | 在出口设备上检查目标连接及上游代理。 |
+
 ## 选择验证范围
 
 | 场景 | 核对内容 |

@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -161,7 +162,17 @@ func TestEgressCreatorGuestWithoutComputeDNS(t *testing.T) {
 			}
 		}
 		remote.Close()
-		if _, err = guest.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		reader := bufio.NewReader(guest)
+		resp, err := http.ReadResponse(reader, nil)
+		if err != nil || resp.StatusCode != 503 || resp.Header.Get("X-HBX-Egress-Error") != "creator_daemon_unreachable" {
+			t.Fatalf("missing offline response: %v", err)
+		}
+		n, err := io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if err != nil || n == 0 || n != resp.ContentLength {
+			t.Fatalf("incomplete offline response: %v", err)
+		}
+		if _, err = reader.ReadByte(); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
 			t.Fatal("failure path did not close guest")
 		}
 		guest.Close()

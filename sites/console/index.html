@@ -295,6 +295,7 @@
       <legend data-i18n="create.egress.title">网络出口</legend>
       <label><input type="radio" id="exit-creator" name="exit" required><span data-i18n="create.egress.creator">我的 hbx daemon</span></label>
       <div id="exit-devices" hidden><select id="exit-node" data-i18n-label="create.egress.creator" aria-label="我的 hbx daemon"></select>
+        <p id="exit-creator-warning" class="field-error" role="status" hidden></p>
         <p class="help" data-i18n="create.egress.setup">在本机登录并保持 daemon 运行。使用本机代理可加 --upstream-file PATH，订阅可加 --clash-subscription-file PATH。</p>
         <code>hbx daemon --node my-laptop --name Laptop --derp-map URL</code></div>
       <label><input type="radio" id="exit-relay" name="exit"><span data-i18n="create.egress.clash">Clash 代理地址</span></label>

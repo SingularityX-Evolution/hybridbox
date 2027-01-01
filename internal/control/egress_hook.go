@@ -193,6 +193,39 @@ func (h creatorPolicy) status(n protocol.Node, l daemonLease) egress.NodeStatus 
 		Status: protocol.EgressTunnelStatus{Mode: mode, State: state, UpdatedAt: n.LastSeen, ProxyKind: l.ProxyKind},
 	}
 }
+
+// Use the catalog snapshot under the server lock. A persisted streaming
+// lease alone never proves that its WebSocket is still connected.
+func (h creatorPolicy) onlineCreators(a actor, objects []storedObject) ([]string, error) {
+	ids := []string{}
+	if a.node != nil || a.subject == "" {
+		return ids, nil
+	}
+	leases := make(map[string]daemonLease)
+	for _, o := range objects {
+		if o.kind == "egress-session" {
+			var l daemonLease
+			if err := json.Unmarshal(o.data, &l); err != nil {
+				return nil, err
+			}
+			leases[o.id] = l
+		}
+	}
+	nodes, err := decodeKind[protocol.Node](objects, "node")
+	if err != nil {
+		return nil, err
+	}
+	for _, n := range nodes {
+		if n.Role != protocol.NodeRoleEgressOnly || n.Owner != a.subject || n.OwnerKind == "project" || !h.s.inProject(a, n.Project) {
+			continue
+		}
+		if l, ok := leases[n.ID]; ok && h.live(n, l) && slices.Contains(l.Features, "proxy_public_web") {
+			ids = append(ids, n.ID)
+		}
+	}
+	return ids, nil
+}
+
 func (h creatorPolicy) nodes(w http.ResponseWriter, a actor) error {
 	if a.node != nil {
 		if !h.managed(*a.node) {
@@ -394,11 +427,24 @@ func (h creatorPolicy) issue(w http.ResponseWriter, r *http.Request, a actor) er
 			return egressDenied()
 		}
 		n, err := get[protocol.Node](tx, "node", req.NodeID)
-		if err != nil || transport.ValidateAddress(n.Address, n.PeerKey) != nil {
+		if err != nil {
 			return egressDenied()
 		}
 		target, err := get[daemonLease](tx, "egress-session", n.ID)
-		if err != nil || !h.live(n, target) {
+		if err != nil {
+			return egressDenied()
+		}
+		if !h.live(n, target) {
+			// Only the bound compute node may distinguish an offline creator
+			// from a revoked or otherwise disallowed route.
+			if b.NetworkPolicy.EgressMode == protocol.EgressModeCreator && !b.AccessRevoked && b.Desired == "running" &&
+				h.ValidateEgressPolicy(tx, a, b) == nil {
+				return fail(503, "creator_daemon_offline", "creator daemon is offline")
+			}
+			return egressDenied()
+		}
+		// Disconnect clears the address even when the registration is valid.
+		if transport.ValidateAddress(n.Address, n.PeerKey) != nil {
 			return egressDenied()
 		}
 		rev, err := policyRevision(tx)

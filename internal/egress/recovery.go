@@ -156,7 +156,8 @@ func failureClass(err error) (string, bool) {
 // Retry GET only. Connected may mean a committed heartbeat whose reply
 // was lost. The server must observe disconnection; local time is no proof.
 func (d *Daemon) waitDisconnected(ctx context.Context, key string) bool {
-	for i := range 6 {
+	authAttempts := 0
+	for i := 0; i < 6; i++ {
 		delay := min(50*time.Millisecond<<i, 800*time.Millisecond)
 		timer := time.NewTimer(delay + rand.N(delay/4))
 		select {
@@ -182,6 +183,15 @@ func (d *Daemon) waitDisconnected(ctx context.Context, key string) bool {
 			return false
 		}
 		if err != nil {
+			if loginRequired(err) && !d.Managed {
+				if !retrySession(ctx, authAttempts) {
+					return false
+				}
+				d.refreshLogin(ctx)
+				authAttempts++
+				i--
+				continue
+			}
 			if _, retry := failureClass(err); !retry {
 				return false
 			}

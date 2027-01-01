@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -297,13 +298,22 @@ func reasonFor(e error) string {
 func (s *Server) reject(w http.ResponseWriter, start time.Time, method, host, port string, e error) {
 	reason := reasonFor(e)
 	s.audit(start, method, host, port, "denied", reason)
-	status := http.StatusBadGateway
+	status, code := http.StatusBadGateway, "upstream_dial_failed"
 	var p *policyError
 	if errors.As(e, &p) {
-		status = http.StatusForbidden
+		status, code = http.StatusForbidden, "egress_denied"
 	}
+	proxyError(w, status, code, "Outbound request refused: "+reason+"\n")
+}
+
+func proxyError(w http.ResponseWriter, status int, code, body string) {
 	w.Header().Set("Cache-Control", "no-store")
-	http.Error(w, "Outbound request refused: "+reason, status)
+	w.Header().Set("Connection", "close")
+	w.Header().Set("X-HBX-Egress-Error", code)
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(status)
+	_, _ = io.WriteString(w, body)
 }
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()

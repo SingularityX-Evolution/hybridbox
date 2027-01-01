@@ -2,16 +2,24 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
+	"github.com/go-jose/go-jose/v4"
 )
 
 func TestDaemonHelpAndRedaction(t *testing.T) {
@@ -162,5 +170,83 @@ func TestDaemonKeyPathIgnoresLegacySymlink(t *testing.T) {
 	path, err := a.daemonKeyPath("creator")
 	if err != nil || filepath.Base(filepath.Dir(path)) != ".hbx" {
 		t.Fatalf("legacy symlink selected: %q, %v", path, err)
+	}
+}
+
+func TestCreatorLoginReloadKeepsAccountAndControl(t *testing.T) {
+	token := func(sub, suffix string) string {
+		return "fixture." + base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"`+sub+`"}`)) + "." + suffix
+	}
+	path := filepath.Join(t.TempDir(), "login.json")
+	current := client.Config{URL: "https://control.example", Token: token("alice", "first"), Project: "poc"}
+	for _, mode := range []string{"expired", "renewed", "other", "project", "origin"} {
+		next := current
+		next.Token = token("alice", "second")
+		switch mode {
+		case "expired":
+			next = current
+		case "other":
+			next.Token = token("bob", "second")
+		case "project":
+			next.Project = "elsewhere"
+		case "origin":
+			next.URL = "https://other.example"
+		}
+		if err := client.Save(path, next); err != nil {
+			t.Fatal(err)
+		}
+		got, ok := creatorLogin(t.Context(), path, current)
+		if ok != (mode == "renewed") || ok && got != next || !ok && got != current {
+			t.Fatal(mode)
+		}
+	}
+}
+
+func TestCreatorLoginRotatesVerifiedRefresh(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: key}, (&jose.SignerOptions{}).WithHeader("kid", "fixture"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]string{"issuer": server.URL, "token_endpoint": server.URL + "/token", "jwks_uri": server.URL + "/keys"})
+	})
+	mux.HandleFunc("/keys", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &key.PublicKey, KeyID: "fixture", Algorithm: "RS256", Use: "sig"}}})
+	})
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		if r.PostFormValue("grant_type") != "refresh_token" || r.PostFormValue("refresh_token") != "fixture-one" || r.PostFormValue("client_id") != "cli" {
+			w.WriteHeader(400)
+			return
+		}
+		raw, _ := json.Marshal(map[string]any{"iss": server.URL, "aud": "cli", "sub": "alice", "exp": time.Now().Add(time.Hour).Unix()})
+		signed, err := signer.Sign(raw)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		id, err := signed.CompactSerialize()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"access_token": "fixture", "id_token": id, "refresh_token": "fixture-two"})
+	})
+	path := filepath.Join(t.TempDir(), "login.json")
+	cfg := client.Config{URL: "https://control.example", Issuer: server.URL, ClientID: "cli", Token: "fixture." + base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"alice"}`)) + ".old", RefreshToken: "fixture-one"}
+	if err := client.Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	next, ok := creatorLogin(t.Context(), path, cfg)
+	saved, err := client.Load(path)
+	if !ok || err != nil || saved != next || next.Token == cfg.Token || next.RefreshToken != "fixture-two" {
+		t.Fatal("verified login did not rotate")
 	}
 }

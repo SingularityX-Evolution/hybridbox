@@ -101,7 +101,7 @@ func visibleStorage(a actor, profiles []protocol.StorageProfile) []protocol.Stor
 // catalog preserves the four individual directory endpoints' visibility while
 // authenticating once and reading one snapshot under the existing server lock.
 func (s *Server) catalog(w http.ResponseWriter, r *http.Request, a actor) error {
-	objects, err := listKinds(s.store.db, s.inventoryKinds("node", "sandbox", "operation", "storage", "managed-process", "sandbox-shares", "revoked-member")...)
+	objects, err := listKinds(s.store.db, s.inventoryKinds("node", "sandbox", "operation", "storage", "managed-process", "sandbox-shares", "revoked-member", "egress-session")...)
 	if err != nil {
 		return err
 	}
@@ -122,7 +122,11 @@ func (s *Server) catalog(w http.ResponseWriter, r *http.Request, a actor) error 
 	if err != nil {
 		return err
 	}
-	out := protocol.Catalog{Nodes: nodes, Sandboxes: sandboxes, Operations: []protocol.Operation{}, Storage: visibleStorage(a, storage)}
+	online, err := (creatorPolicy{s}).onlineCreators(a, objects)
+	if err != nil {
+		return err
+	}
+	out := protocol.Catalog{OnlineCreatorIDs: online, Nodes: nodes, Sandboxes: sandboxes, Operations: []protocol.Operation{}, Storage: visibleStorage(a, storage)}
 	for _, op := range operations {
 		if a.projects[op.Project] && operationInInventory(a, op, visible) {
 			out.Operations = append(out.Operations, op)

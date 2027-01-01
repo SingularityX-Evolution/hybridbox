@@ -14,7 +14,7 @@ const globalOptions = "--help --config --json --output -o --quiet -q"
 
 var subcommands = map[string]string{
 	"completion": "bash zsh fish powershell", "update": "--version --check --force",
-	"login": "--url --issuer --ca --client-id --no-browser", "logout": "--all",
+	"login": "--url --issuer --ca --client-id --no-browser --offline-access", "logout": "--all",
 	"volume":  "create list ls get delete rm recover-fence --name --size-bytes --writer-epoch --yes -y",
 	"project": "list ls use", "snapshot": "create list get delete rm --parent --name --sandbox --wait --yes -y",
 	"share": "list set revoke --member --permission", "remote": "templates list get create start stop suspend resume delete operations exec --template --confirm-delete --wait",

@@ -508,6 +508,28 @@ class SSOTests(unittest.TestCase):
         self.assertEqual(c.terminal('sbx-bob', {'cols': 80, 'rows': 24})['session_id'], 'term-verified')
         self.assertEqual(c.terminals.create.call_args.args[0]['id'], 'sbx-bob')
 
+    def test_creator_status_is_scoped_even_for_a_project_owner(self):
+        from test_console import FakeLab
+        self.users['alice']['role'] = 'owner'
+        self.request()
+        c = self.app.sessions['alice' * 8]
+        lab = FakeLab(self.path, {'sandboxes': [], 'create_intents': []})
+        c.lab = lambda: lab
+        c.inventory = Mock(return_value={})
+        base = dict(role='egress-only', owner='alice', project='enterprise', capabilities=[])
+        lab.nodes = [dict(base, id='mine'), dict(base, id='other', owner='bob'),
+                     dict(base, id='revoked', revoked=True), dict(base, id='relay', owner_kind='project'),
+                     dict(base, id='compute', role='compute'), dict(base, id='foreign', project='other')]
+        catalog = lab.cli('catalog')
+        lab.cli = Mock(return_value=catalog)
+        self.assertIsNone(c.snapshot()['creator_egress'])
+        catalog['online_creator_ids'] = [n['id'] for n in lab.nodes] + ['mine']
+        snapshot = c.snapshot()
+        self.assertEqual(snapshot['creator_egress'], {'online_count': 1, 'online_ids': ['mine']})
+        self.assertNotIn('other', [n['id'] for n in snapshot['nodes']])
+        catalog['online_creator_ids'] = []
+        self.assertEqual(c.snapshot()['creator_egress'], {'online_count': 0, 'online_ids': []})
+
     def test_operator_catalog_and_operations_do_not_leak_other_user_resources(self):
         from test_console import FakeLab
         self.request()

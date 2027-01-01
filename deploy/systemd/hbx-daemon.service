@@ -1,0 +1,15 @@
+[Unit]
+Description=Hybridbox personal creator egress
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+UMask=0077
+ExecStart=%h/.local/bin/hbx --config %h/.hbx/client.json daemon --node creator-laptop --derp-map https://console.example.invalid/api/node-onboarding/derpmap.json --upstream-file %h/.hbx/upstream.txt
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=30s
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

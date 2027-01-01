@@ -178,6 +178,10 @@ hbx metering ledger --metric vcpu_seconds --limit 50
 
 ## 创建者侧出网与撤权
 
+`hbx node connect` 只注册计算节点。要让沙箱从你的设备访问外网，请在出口设备上登录并保持 `hbx daemon` 运行。用 `hbx egress nodes` 核对沙箱绑定的设备是否在线。
+
+如需无人值守运行，且登录服务支持自动续期，可用 `hbx login --offline-access` 把刷新令牌保存到私有登录配置。遇到 401 时，daemon 会暂停转发并退避重试。没有刷新令牌或续期失败时，请在同一项目下用原账号重新运行 `hbx login`。
+
 ```sh
 hbx daemon --node creator-laptop --derp-map https://relay.your-domain.internal/derpmap.json \
   --upstream-file ~/.hybridbox/upstream.txt

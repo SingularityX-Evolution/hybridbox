@@ -109,7 +109,7 @@ func (a *app) node(ctx context.Context, args []string) error {
 	if *ca != "" {
 		cfg.CAFile = *ca
 	}
-	cfg.Token = ""
+	cfg.Token, cfg.RefreshToken = "", ""
 	cfg.NodeID = ""
 	cfg.CertFile = ""
 	cfg.KeyFile = ""

@@ -5276,3 +5276,27 @@ test('console scripts never assign dynamic data via innerHTML', () => {
     assert.doesNotMatch(src, /\.innerHTML\b/, file + ' must not use innerHTML');
   }
 });
+
+test('creator egress warns on create and follows the bound daemon in overview', () => {
+  for (const lang of ['zh', 'en']) {
+    const ui = sharedUI('owner', {window: {hbxPrefs: {lang}, addEventListener() {}, matchMedia: () => ({matches: false})}});
+    ui.app.data.creator_egress = {online_count: 0, online_ids: []};
+    ui.box.network_policy = {egress_mode: 'creator', egress_node_id: 'mine'};
+    const choice = ui.node('exit-creator'), warning = ui.node('exit-creator-warning');
+    choice.checked = true;
+    choice.events.get('change')();
+    assert.equal(warning.hidden, false);
+    assert.match(String(warning.textContent), lang === 'zh' ? /hbx node connect 只注册计算节点/ : /hbx node connect only registers a compute node/);
+    choice.checked = false;
+    choice.events.get('change')();
+    assert.equal(warning.hidden, true);
+    const detail = () => { ui.renderDetail(); return treeText(ui.node('detail-info')); };
+    ui.app.data.creator_egress = {online_count: 1, online_ids: ['other']};
+    assert.match(detail(), lang === 'zh' ? /我的 hbx daemon · 离线.*请在本机启动/ : /My hbx daemon · Offline.*Start hbx daemon/);
+    ui.app.data.creator_egress.online_ids = ['mine'];
+    assert.doesNotMatch(detail(), /daemon · (Offline|离线)/);
+    ui.box.owner = 'bob';
+    ui.app.data.creator_egress.online_ids = [];
+    assert.doesNotMatch(detail(), /daemon · (Offline|离线)/);
+  }
+});

@@ -69,6 +69,16 @@ This page is the authoritative list of what Hybridbox does today and what is pla
 
 The 2026-12-27 [hardware results and raw samples](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/benchmarks/v0.2-hardware/README.md) cover three runs per path with preverified Linux images and a prepared Mac template. Claim times exclude prefill. On Linux KVM and Apple Silicon respectively, CoW cut median startup by 51.85% and 57.11%. Ready-pool claim p95 was 1234.41 ms and 582.84 ms. Both hosts passed the hardware gates. Linux missed the 500 ms stretch target. The targets in `m2_benchmark.py --mode hardware` are at least 50% lower median CoW startup time versus full copy, warm claim p95 below 1.5 s and new uploads under 15% of logical workspace bytes after a 5% change.
 
+## Troubleshoot creator egress
+
+If HTTP or HTTPS CONNECT fails before a connection is established, inspect the `X-HBX-Egress-Error` response header.
+
+| Status | Error | What to check |
+| --- | --- | --- |
+| 503 | `creator_daemon_offline` or `creator_daemon_unreachable` | Check the bound device with `hbx egress nodes`. Confirm the login and start `hbx daemon` on that device. |
+| 403 | `egress_denied` | Check exit permissions and the destination against network policy. |
+| 502 | `upstream_dial_failed` | Check the destination and any upstream proxy from the exit device. |
+
 ## Choose what to verify
 
 | Scenario | What to check |

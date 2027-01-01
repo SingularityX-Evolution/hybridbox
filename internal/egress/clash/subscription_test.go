@@ -6,7 +6,12 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -145,5 +150,120 @@ func TestManagedProxyShutdown(t *testing.T) {
 	stop(signal)
 	if daemonResult(ctx, nil) != unavailable {
 		t.Fatal("parent cancellation hid proxy exit")
+	}
+}
+
+func TestProxyLifetime(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("Unix launcher")
+	}
+	for _, mode := range []string{"cancel", "return", "exit"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			file := filepath.Join(t.TempDir(), "pid")
+			cmd := supervisedProxy("", "/bin/sh", "-c", `echo $$ > "$1"; exec /bin/sleep 30`, "proxy", file)
+			if mode == "exit" {
+				cmd = supervisedProxy("", "/bin/sh", "-c", "exit 1")
+			}
+			stop, err := startProxy(ctx, cmd, cancel)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stop()
+			if mode == "exit" {
+				select {
+				case <-ctx.Done():
+					if context.Cause(ctx) != unavailable {
+						t.Fatal("lost child exit")
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("child exit not observed")
+				}
+				return
+			}
+			var pid int
+			for start := time.Now(); time.Since(start) < 2*time.Second; time.Sleep(10 * time.Millisecond) {
+				raw, _ := os.ReadFile(file)
+				pid, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
+				if pid > 0 {
+					break
+				}
+			}
+			if pid <= 0 {
+				t.Fatal("proxy did not start")
+			}
+			if mode == "cancel" {
+				cancel(nil)
+			}
+			stop()
+			p, err := os.FindProcess(pid)
+			if err == nil {
+				defer p.Release()
+				if err := p.Signal(syscall.Signal(0)); err == nil {
+					t.Fatal("proxy survived daemon shutdown")
+				}
+			}
+		})
+	}
+}
+
+func TestProxyScopePipeEOF(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("Unix launcher")
+	}
+	// Keep the outer process alive while it waits for the scope command.
+	// Preserve stdin explicitly for the asynchronous child in a noninteractive shell.
+	const stub = `#!/bin/sh
+test "$1" = --user && test "$2" = --scope || exit 2
+shift 7
+exec 4<&0
+"$@" <&4 4<&- &
+wait "$!"
+`
+	const payload = `
+test /dev/fd/0 -ef /dev/null || exit 3
+test ! -e /dev/fd/3 || exit 4
+if test "$2" = stubborn; then trap '' TERM; fi
+echo $$ > "$1"
+exec /bin/sleep 10
+`
+	for _, mode := range []string{"normal", "stubborn"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			scope, file := filepath.Join(dir, "scope"), filepath.Join(dir, "payload.pid")
+			if err := os.WriteFile(scope, []byte(stub), 0700); err != nil {
+				t.Fatal(err)
+			}
+			cmd := supervisedProxy(scope, "/bin/sh", "-c", payload, "proxy", file, mode)
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			stop, err := startProxy(ctx, cmd, cancel)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stop()
+			var pid int
+			for start := time.Now(); time.Since(start) < 2*time.Second; time.Sleep(10 * time.Millisecond) {
+				raw, _ := os.ReadFile(file)
+				pid, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
+				if pid > 0 {
+					break
+				}
+			}
+			if pid <= 0 || pid == cmd.Process.Pid {
+				t.Fatal("missing distinct payload or leaked pipe descriptor")
+			}
+			child, err := os.FindProcess(pid)
+			if err != nil || child.Signal(syscall.Signal(0)) != nil || cmd.Process.Signal(syscall.Signal(0)) != nil {
+				t.Fatal("scope and payload must both be alive before EOF")
+			}
+			defer child.Release()
+			start := time.Now()
+			stop()
+			if time.Since(start) >= 2*time.Second || cmd.ProcessState == nil || child.Signal(syscall.Signal(0)) == nil {
+				t.Fatal("scope or payload survived pipe EOF")
+			}
+		})
 	}
 }
