@@ -222,23 +222,42 @@ var (
 	ErrCreatorOffline = errors.New("creator daemon offline")
 )
 
-// Read only the proxy greeting. Closing with unread request data can discard
-// the reply. Never resolve the destination or forward bytes on this path.
+// Closing with unread data can reset the socket and discard the reply.
+// Bound both bytes and time without resolving or forwarding the request.
 func rejectCreator(guest net.Conn, cause error) {
-	if guest.SetDeadline(time.Now().Add(pulseTimeout)) != nil {
+	if guest.SetReadDeadline(time.Now().Add(pulseTimeout)) != nil {
 		return
 	}
-	reader := bufio.NewReader(io.LimitReader(guest, 32<<10))
+	input := &io.LimitedReader{R: guest, N: 32 * 1024}
+	reader := bufio.NewReader(input)
 	first, err := reader.Peek(1)
 	if err != nil {
 		return
 	}
 	if first[0] == 5 {
+		greeting, err := reader.Peek(2)
+		if err != nil {
+			return
+		}
+		if _, err := reader.Discard(2 + int(greeting[1])); err != nil {
+			return
+		}
+		if guest.SetWriteDeadline(time.Now().Add(pulseTimeout)) != nil {
+			return
+		}
 		_, _ = guest.Write([]byte{5, 0xff})
 		return
 	}
 	req, err := http.ReadRequest(reader)
 	if err != nil {
+		return
+	}
+	// Preserve buffered body bytes and the header limit. Body.Close could
+	// drain an arbitrarily large remainder, so let the caller close the socket.
+	const maxDrain = 256 * 1024
+	input.N = maxDrain
+	_, _ = io.CopyN(io.Discard, req.Body, maxDrain)
+	if guest.SetWriteDeadline(time.Now().Add(pulseTimeout)) != nil {
 		return
 	}
 	writeCreatorError(guest, req, cause)

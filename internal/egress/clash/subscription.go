@@ -257,9 +257,9 @@ func Run(ctx context.Context, d *egress.Daemon, link, path, digest string) error
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "linux":
-		cmd = exec.Command("/usr/bin/systemd-run", "--user", "--scope", "--quiet", "-p", "MemoryMax=256M", "-p", "TasksMax=64", binary, "-d", dir, "-f", file)
+		cmd = supervisedProxy("/usr/bin/systemd-run", binary, "-d", dir, "-f", file)
 	case "darwin":
-		cmd = exec.Command("/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network-bind)(allow network-bind (local ip \"localhost:*\"))", binary, "-d", dir, "-f", file)
+		cmd = supervisedProxy("", "/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network-bind)(allow network-bind (local ip \"localhost:*\"))", binary, "-d", dir, "-f", file)
 	default:
 		return unavailable
 	}
@@ -305,31 +305,47 @@ func daemonResult(ctx context.Context, err error) error {
 	return err
 }
 
-// Both launchers exec the pinned binary. Keep a separate reader on a pipe
-// owned by hbx so that even a killed parent (no Go defers) stops its proxy.
-// Only the direct child is signalled. An external --upstream-file service
-// is never owned by this process.
-func startProxy(ctx context.Context, proxy *exec.Cmd, cancel context.CancelCauseFunc) (func(), error) {
+// systemd-run can fork and wait. Put the watcher inside its scope so the
+// shell owns mihomo directly. On macOS sandbox-exec replaces itself.
+func supervisedProxy(scope string, command ...string) *exec.Cmd {
 	const supervise = `
 exec 3<&0
+parent=$$
 "$@" </dev/null 3<&- &
 child=$!
-trap 'kill -KILL "$child" 2>/dev/null' HUP INT TERM
-( read -r line <&3 || kill -KILL "$child" 2>/dev/null ) &
+stop_child() {
+    trap '' HUP INT TERM
+    if kill -TERM "$child" 2>/dev/null; then
+        sleep 0.25
+        kill -KILL "$child" 2>/dev/null
+    fi
+    wait "$child" 2>/dev/null
+}
+trap stop_child HUP INT TERM
+( read -r line <&3 || kill -TERM "$parent" 2>/dev/null ) &
 watcher=$!
 wait "$child"
 result=$?
+trap '' HUP INT TERM
 kill "$watcher" 2>/dev/null
 wait "$watcher" 2>/dev/null
 exit "$result"
 `
+	args := append([]string{"/bin/sh", "-c", supervise, "hbx-proxy"}, command...)
+	if scope != "" {
+		args = append([]string{scope, "--user", "--scope", "--quiet", "-p", "MemoryMax=256M", "-p", "TasksMax=64"}, args...)
+	}
+	return exec.Command(args[0], args[1:]...)
+}
+
+// Only hbx holds the write end. Even a killed parent triggers EOF.
+func startProxy(ctx context.Context, cmd *exec.Cmd, cancel context.CancelCauseFunc) (func(), error) {
 	reader, writer, err := os.Pipe()
 	if err != nil {
 		return nil, err
 	}
 	defer reader.Close()
-	cmd := exec.Command("/bin/sh", append([]string{"-c", supervise, "hbx-proxy"}, proxy.Args...)...)
-	cmd.Dir, cmd.Env, cmd.Stdin = proxy.Dir, proxy.Env, reader
+	cmd.Stdin = reader
 	if err := cmd.Start(); err != nil {
 		writer.Close()
 		return nil, err

@@ -390,6 +390,9 @@ func TestMCPNewSettingsAndSymlink(t *testing.T) {
 }
 
 func TestCompletionAndReleaseInputs(t *testing.T) {
+	if out, _, err := callRemoteCLI("missing", []string{"__complete", "words", "login"}, ""); err != nil || !strings.Contains(out, "\n--offline-access\n") {
+		t.Fatalf("login completion missing --offline-access: %v", err)
+	}
 	for _, shell := range []string{"bash", "zsh", "fish", "powershell"} {
 		out, _, err := callRemoteCLI("missing", []string{"completion", shell}, "")
 		if err != nil || !strings.Contains(out, "__complete") {
