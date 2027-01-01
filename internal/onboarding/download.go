@@ -13,6 +13,8 @@ import (
 	"regexp"
 	"strconv"
 	"time"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/dlprogress"
 )
 
 const maxDownloadRetries = 6
@@ -20,20 +22,15 @@ const maxDownloadRetries = 6
 type downloadOptions struct {
 	idle, backoff time.Duration
 	out           io.Writer
+	label         string
+	onStatus      func(dlprogress.Snapshot)
 }
 
 type transfer struct {
 	downloadOptions
-	artifact      Artifact
-	file          *os.File
-	offset        int64
-	started, last time.Time
-	lastPercent   int64
-}
-
-func download(ctx context.Context, c *http.Client, a Artifact, dest string, minFree int, out io.Writer) error {
-	opts := downloadOptions{idle: 60 * time.Second, backoff: time.Second, out: out}
-	return opts.download(ctx, c, a, dest, minFree)
+	artifact Artifact
+	file     *os.File
+	offset   int64
 }
 
 func (o downloadOptions) download(ctx context.Context, c *http.Client, a Artifact, dest string, minFree int) error {
@@ -54,7 +51,13 @@ func (o downloadOptions) download(ctx context.Context, c *http.Client, a Artifac
 	}
 	defer os.Remove(f.Name())
 	defer f.Close()
-	d := transfer{downloadOptions: o, artifact: a, file: f, started: time.Now()}
+	if o.label == "" {
+		o.label = a.Name
+	}
+	if dlprogress.DetectMode(o.out) == dlprogress.ModeOff {
+		o.out = nil
+	}
+	d := transfer{downloadOptions: o, artifact: a, file: f}
 	cleanRetry := false
 	for retries := 0; ; {
 		if err := ctx.Err(); err != nil {
@@ -70,7 +73,7 @@ func (o downloadOptions) download(ctx context.Context, c *http.Client, a Artifac
 			}
 			delay := min(o.backoff<<retries, 15*time.Second)
 			retries++
-			progress(o.out, "  %s 下载中断（%v），%v 后从 %d 字节处续传（%d/%d）", a.Name, err, delay, d.offset, retries, maxDownloadRetries)
+			progress(o.out, "  %s 下载中断（%v），%v 后从 %d 字节处重试（%d/%d）", a.Name, err, delay, d.offset, retries, maxDownloadRetries)
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -81,6 +84,9 @@ func (o downloadOptions) download(ctx context.Context, c *http.Client, a Artifac
 
 		// Always hash the entire staged file, including bytes from earlier
 		// connections. Never publish a partial file or trust a server digest.
+		if a.Size >= 64*1024*1024 {
+			progress(o.out, "正在校验 %s SHA-256...", a.Name)
+		}
 		if _, err = f.Seek(0, io.SeekStart); err != nil {
 			return err
 		}
@@ -118,7 +124,6 @@ func (o downloadOptions) download(ctx context.Context, c *http.Client, a Artifac
 	if err = os.Rename(f.Name(), dest); err != nil {
 		return err
 	}
-	d.progress(true)
 	return nil
 }
 
@@ -129,8 +134,7 @@ func (d *transfer) reset() error {
 	if _, err := d.file.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	d.offset, d.lastPercent = 0, 0
-	d.started, d.last = time.Now(), time.Time{}
+	d.offset = 0
 	return nil
 }
 
@@ -187,6 +191,7 @@ func (d *transfer) attempt(parent context.Context, c *http.Client) (bool, error)
 		}
 	case http.StatusRequestedRangeNotSatisfiable:
 		if d.offset == a.Size {
+			d.meter().Finish()
 			return false, nil
 		}
 		if err := d.reset(); err != nil {
@@ -200,16 +205,16 @@ func (d *transfer) attempt(parent context.Context, c *http.Client) (bool, error)
 		return false, errors.New("unexpected content length")
 	}
 
-	// Cancel just this request if a body read stalls. A fresh request can
-	// resume at the last successful disk write, even over HTTP/2.
-	timer := time.AfterFunc(d.idle, cancel)
-	defer timer.Stop()
-	reader := io.LimitReader(resp.Body, remaining+1)
+	if d.offset > 0 {
+		progress(d.out, "从 %.1f MiB 断点续传 %s...", float64(d.offset)/(1024*1024), a.Name)
+	}
+	meter := d.meter()
+	defer meter.Abort()
+	reader := io.LimitReader(dlprogress.NewIdleTimeoutReader(resp.Body, cancel, d.idle), remaining+1)
 	buf := make([]byte, 32<<10)
 	for {
 		n, readErr := reader.Read(buf)
 		if n > 0 {
-			timer.Reset(d.idle)
 			if int64(n) > remaining {
 				return false, errors.New("component exceeded expected size")
 			}
@@ -218,13 +223,14 @@ func (d *transfer) attempt(parent context.Context, c *http.Client) (bool, error)
 			}
 			d.offset += int64(n)
 			remaining -= int64(n)
-			d.progress(false)
+			meter.Add(n)
 		}
 		if readErr != nil {
-			if ctx.Err() != nil {
-				return true, errors.New("download read idle timeout")
+			if ctx.Err() != nil && parent.Err() == nil {
+				return true, readErr
 			}
 			if readErr == io.EOF && remaining == 0 && d.offset == a.Size {
+				meter.Finish()
 				return false, nil
 			}
 			return true, errors.New("incomplete response")
@@ -232,24 +238,7 @@ func (d *transfer) attempt(parent context.Context, c *http.Client) (bool, error)
 	}
 }
 
-func (d *transfer) progress(complete bool) {
-	const mib = 1 << 20
-	if d.out == nil || d.artifact.Size < 4*mib {
-		return
-	}
-	now := time.Now()
-	percent := 100 * d.offset / d.artifact.Size
-	// Reserve 100% for the verified atomic rename. While a transfer is
-	// advancing slowly, avoid printing repeated lines for the same percent.
-	if !complete {
-		if percent == 100 || percent == d.lastPercent && now.Sub(d.last) < 15*time.Second {
-			return
-		}
-		if now.Sub(d.last) < 2*time.Second && percent/10 == d.lastPercent/10 {
-			return
-		}
-	}
-	d.last, d.lastPercent = now, percent
-	received := float64(d.offset) / mib
-	progress(d.out, "  下载 %s：%.1f / %.1f MiB (%d%%, %.1f MiB/s)", d.artifact.Name, received, float64(d.artifact.Size)/mib, percent, received/max(now.Sub(d.started).Seconds(), 0.001))
+func (d *transfer) meter() *dlprogress.Progress {
+	return dlprogress.New(d.out, dlprogress.Options{Label: "下载 " + d.label, Locale: dlprogress.LocaleZH,
+		InitialOffset: d.offset, TotalBytes: d.artifact.Size, OnStatus: d.onStatus})
 }

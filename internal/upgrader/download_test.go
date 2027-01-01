@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,13 +13,15 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/testutil"
 )
 
 var sample = Asset{"daemon-darwin-arm64", "raw", 6, sum([]byte("abcdef"))}
 
 func TestProxyResumeAndBackoff(t *testing.T) {
 	s := privateStore(t)
-	var attempts, connects atomic.Int32
+	var attempts atomic.Int32
 	dst := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "" || r.Header.Get("Proxy-Authorization") != "" || r.Header.Get("Cookie") != "" || r.Header.Get("Accept-Encoding") != "identity" || len(r.TLS.PeerCertificates) != 0 {
 			t.Error("unexpected credentials/encoding")
@@ -48,32 +49,7 @@ func TestProxyResumeAndBackoff(t *testing.T) {
 		}
 	}))
 	defer dst.Close()
-	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "CONNECT" || r.Host != "example.com:443" || r.Header.Get("Proxy-Authorization") == "" {
-			t.Error("missing CONNECT credentials")
-			w.WriteHeader(407)
-			return
-		}
-		connects.Add(1)
-		origin, e := net.Dial("tcp", dst.Listener.Addr().String())
-		if e != nil {
-			t.Error(e)
-			return
-		}
-		defer origin.Close()
-		c, rw, e := w.(http.Hijacker).Hijack()
-		if e != nil {
-			t.Error(e)
-			return
-		}
-		defer c.Close()
-		io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
-		go func() { io.Copy(origin, rw); origin.Close() }()
-		io.Copy(c, origin)
-	}))
-	defer proxy.Close()
-	t.Setenv("HTTPS_PROXY", strings.Replace(proxy.URL, "://", "://fixture:private-test-value@", 1))
-	t.Setenv("NO_PROXY", "localhost")
+	connects := testutil.ConnectProxy(t, "example.com:443", dst.Listener.Addr().String())
 	newTransfer := func() *transfer {
 		c := publicClient()
 		tr := c.Transport.(*http.Transport)
@@ -89,11 +65,18 @@ func TestProxyResumeAndBackoff(t *testing.T) {
 		t.Fatal(e)
 	}
 	first.client.CloseIdleConnections()
+	t.Setenv("HBX_PROGRESS", "tty")
 	second := newTransfer()
+	var log strings.Builder
+	second.out = &log
+	second.label = "Downloading daemon"
 	defer second.client.CloseIdleConnections()
 	var backoff time.Duration
 	second.sleep = func(_ context.Context, d time.Duration) error { backoff = d; return nil }
 	must(t, second.run(t.Context(), "https://example.com", sample))
+	if got := log.String(); !strings.Contains(got, "\rDownloading daemon [##########----------] 50.0%") || !strings.Contains(got, "100.0%") || !strings.HasSuffix(got, "ETA 00:00\n") {
+		t.Fatalf("%q", got)
+	}
 	if connects.Load() < 2 || backoff != 17*time.Second || attempts.Load() != 3 {
 		t.Fatalf("CONNECT count %d, retry %v", connects.Load(), backoff)
 	}
@@ -207,7 +190,7 @@ func TestRateLimitAndRedaction(t *testing.T) {
 		t.Fatal("incorrect rate")
 	}
 	x.store = privateStore(t)
-	t.Setenv("HTTPS_PROXY", "https://fixture:private-test-value@invalid:0")
+	testutil.ProxyEnv(t, "https://fixture:private-test-value@invalid:0")
 	t.Setenv("NO_PROXY", "localhost")
 	x.client = publicClient()
 	e := x.run(t.Context(), "https://example.com", sample)
@@ -257,5 +240,20 @@ func TestRetryAfterBoundsAndLockRelease(t *testing.T) {
 			must(t, e)
 			must(t, lock.Close())
 		})
+	}
+}
+
+func TestProgressIncludesRateLimit(t *testing.T) {
+	t.Setenv("HBX_PROGRESS", "tty")
+	data := strings.Repeat("x", 128*1024)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, data) }))
+	defer srv.Close()
+	var out strings.Builder
+	x := transfer{store: privateStore(t), client: srv.Client(), now: time.Now, sleep: wait, rate: 64 * 1024, out: &out, label: "Downloading hbx"}
+	asset := Asset{sample.Name, "raw", int64(len(data)), sum([]byte(data))}
+	must(t, x.run(t.Context(), srv.URL, asset))
+	log := out.String()
+	if !strings.Contains(log, "KiB/s") || !strings.Contains(log, "ETA 00:01") || !strings.Contains(log, "100.0%") {
+		t.Fatal(log)
 	}
 }

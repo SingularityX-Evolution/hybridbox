@@ -86,7 +86,18 @@ if [ -n "$hbx_manifest" ]; then
         "$hbx_origin/downloads/release-$hbx_suffix.json" -o "$hbx_temporary/release.json"
     [ "$(sha256 "$hbx_temporary/release.json")" = "$hbx_manifest" ] || { echo 'Release SHA256 verification failed.' >&2; exit 1; }
 fi
-printf 'Downloading hybridbox CLI %s…\n' "$hbx_version"
+curl_download() {
+    hbx_url=$1
+    hbx_dest=$2
+    shift 2
+    if [ "${HBX_PROGRESS:-}" != 1 ] && { [ "${HBX_PROGRESS:-}" = 0 ] || ! [ -t 2 ]; }; then
+        set -- --silent "$@"
+    fi
+    curl --fail --show-error --location --proto '=https' --tlsv1.2 --connect-timeout 15 \
+        --speed-limit 1024 --speed-time 60 --retry 3 --retry-delay 2 "$@" "$hbx_url" -o "$hbx_dest"
+}
+hbx_mib=$(LC_ALL=C awk -v size="$hbx_size" 'BEGIN { printf "%.1f", size / 1048576 }')
+printf 'Downloading hybridbox CLI (%s, %s MiB) %s…\n' "$hbx_target" "$hbx_mib" "$hbx_version" >&2
 # Resume only within this private bootstrap directory. A server may not
 # support ranges, so retry from zero after a rejected resume or bad digest.
 hbx_attempt=0
@@ -94,9 +105,7 @@ hbx_clean_retry=0
 while :; do
     hbx_attempt=$((hbx_attempt + 1))
     hbx_error=0
-    curl --fail --silent --show-error --proto '=https' --tlsv1.2 --connect-timeout 15 \
-        --speed-limit 1 --speed-time 60 --max-filesize "$hbx_size" -C - \
-        "$hbx_origin$hbx_cli" -o "$hbx_temporary/hbx" || hbx_error=$?
+    curl_download "$hbx_origin$hbx_cli" "$hbx_temporary/hbx" --max-filesize "$hbx_size" -C - || hbx_error=$?
     hbx_actual_size=0
     if [ -f "$hbx_temporary/hbx" ]; then
         hbx_actual_size=$(wc -c < "$hbx_temporary/hbx" | tr -d ' ')
@@ -137,8 +146,7 @@ if [ -n "$hbx_driver" ] && [ -x /usr/local/libexec/sbx-host-helper ]; then
        ! python3 -I -c 'import json, sys
 p = json.load(open("/etc/hybridbox/host-helper.json"))
 sys.exit(not (p.get("bds_helper_sha256") == sys.argv[1] and p.get("bds_slots")))' "$hbx_driver" 2>/dev/null; then
-        curl --fail --silent --show-error --proto '=https' --tlsv1.2 --max-time 180 --retry 3 --max-filesize 134217728 \
-            "$hbx_origin/downloads/sbx-firecracker-helper-$hbx_suffix" -o "$hbx_temporary/worker"
+        curl_download "$hbx_origin/downloads/sbx-firecracker-helper-$hbx_suffix" "$hbx_temporary/worker" --max-filesize 134217728
         [ "$(sha256 "$hbx_temporary/worker")" = "$hbx_driver" ] || { echo 'BDS worker checksum mismatch.' >&2; exit 1; }
         echo 'Administrator access required to install the pinned Firecracker block worker.' >&2
         hbx_setup=$(cat <<'PY'

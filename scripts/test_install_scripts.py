@@ -90,6 +90,24 @@ class Installer(unittest.TestCase):
         self.assertIn("--version", self.shell("--help"))
         self.assertFalse(self.server.calls)
 
+    def test_binary_progress_on_stderr(self):
+        source = SH.read_text()
+        self.assertIn("--connect-timeout 15 --speed-limit 1024 --speed-time 60", source)
+        self.assertIn("--retry 3 --retry-delay 2", source)
+        self.assertNotIn("--max-time 300", source)
+        outputs = []
+        for mode in ("", "0", "1"):
+            result = subprocess.run(["/bin/sh"], input=source, text=True, capture_output=True,
+                                    env=dict(self.env, HBX_PROGRESS=mode), timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Downloading hbx-", result.stderr)
+            self.assertIn("Verifying SHA-256 checksum...", result.stderr)
+            self.assertEqual("Dload" in result.stderr, mode == "1", result.stderr)
+            self.assertNotIn("Downloading", result.stdout)
+            self.assertNotIn("Verifying", result.stdout)
+            outputs.append(result.stdout)
+        self.assertEqual(len(set(outputs)), 1)
+
     def test_pipe_latest_and_default_dir(self):
         del self.env["HBX_INSTALL_DIR"]
         output = self.invoke("/bin/sh", stdin=SH.read_text())
@@ -187,6 +205,9 @@ class Installer(unittest.TestCase):
                       '"$base/latest"', '"$base/download/$tag"', WINDOWS, "SHA256SUMS",
                       r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$",
                       r"^[0-9a-fA-F]{64}  hbx-windows-amd64\.exe$", "$entries.Count -ne 1",
+                      "$stream.ReadTimeout = 60000", "[byte[]]::new(65536)", "[Diagnostics.Stopwatch]::StartNew()",
+                      "$env:HBX_PROGRESS -ne '0'", "ETA $etaStr", "elapsed $(Format-Duration",
+                      '-Activity "Downloading $leaf" -Completed', '"$url/$asset" $binary -ShowProgress',
                       "Get-FileHash -Algorithm SHA256", "$hash -ine", "[IO.File]::Replace",
                       "$env:LOCALAPPDATA", "$NoModifyPath", "-ieq $Directory", "& $targetExe version",
                       "GetEnvironmentVariable('Path', 'User')", "finally", "Remove-Item -LiteralPath"):

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,6 +16,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/client"
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
 func testArtifact(url string, data []byte) Artifact {
@@ -21,6 +27,7 @@ func testArtifact(url string, data []byte) Artifact {
 }
 
 func TestDownloadResumesAfterTwoDisconnects(t *testing.T) {
+	t.Setenv("HBX_PROGRESS", "line")
 	data := bytes.Repeat([]byte("abcdefgh"), 1<<19)
 	var calls, sent atomic.Int64
 	offsets := []int{0, len(data) / 2, 3 * len(data) / 4, len(data)}
@@ -80,7 +87,7 @@ func TestDownloadResumesAfterTwoDisconnects(t *testing.T) {
 		t.Fatalf("got %d bytes, %d sent in %d attempts: %v", len(got), sent.Load(), calls.Load(), err)
 	}
 	log := out.String()
-	if strings.Count(log, "续传") != 2 || strings.Count(log, "100%") != 1 || !strings.Contains(log, "MiB/s") || strings.Contains(log, "\r") || strings.Count(log, "\n") > 15 {
+	if strings.Count(log, "断点续传 image...") != 2 || !strings.Contains(log, "从 2.0 MiB") || !strings.Contains(log, "从 3.0 MiB") || !strings.Contains(log, "预计剩余 00:00") || strings.Count(log, "100.0%") != 1 || !strings.Contains(log, "MiB/s") || strings.Contains(log, "\r") || strings.Count(log, "\n") > 15 {
 		t.Fatalf("progress: %q", log)
 	}
 }
@@ -259,5 +266,46 @@ func TestDownloadHTTP2ResetAndCompletedRange(t *testing.T) {
 				t.Fatalf("reset after %d: %v, %d requests", offset, err, calls.Load())
 			}
 		})
+	}
+}
+
+func TestDownloadSetupProgressIsBestEffort(t *testing.T) {
+	t.Setenv("HBX_PROGRESS", "tty")
+	dir := privateTempDir(t)
+	data := []byte("fixture")
+	var posts atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/artifact" {
+			w.Write(data)
+			return
+		}
+		var status protocol.NodeSetupStatus
+		if r.URL.Path != "/v1/nodes/self/setup" || r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&status) != nil {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		if status.Stage != "download" || status.State != "running" || !strings.HasPrefix(status.Message, "正在下载 image (1/1)：") || strings.IndexFunc(status.Message, unicode.IsControl) >= 0 || len(status.Message) > 200 || !strings.Contains(status.Message, "预计剩余") {
+			t.Errorf("unsafe progress: %+v", status)
+		}
+		posts.Add(1)
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	ca := filepath.Join(dir, "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cc, err := client.New(client.Config{URL: srv.URL, CAFile: ca})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cc.Close()
+	a := testArtifact(srv.URL+"/artifact", data)
+	var out bytes.Buffer
+	opts := Options{StateDir: dir, Progress: &out, HTTPClient: srv.Client()}
+	if err := prepareComponents(t.Context(), opts, Release{Artifacts: []Artifact{a}}, dir, map[string]string{"image": "image"}, protocol.NodeLimits{}, setupReporter(t.Context(), cc)); err != nil {
+		t.Fatal(err)
+	}
+	if posts.Load() != 1 || !matchesFile(filepath.Join(dir, "image"), a) || !strings.Contains(out.String(), "\r下载 image (1/1) [") || !strings.Contains(out.String(), "100.0%") {
+		t.Fatalf("posts=%d, output=%q", posts.Load(), out.String())
 	}
 }

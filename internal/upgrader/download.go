@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/SingularityX-Evolution/hybridbox/internal/dlprogress"
 	"github.com/SingularityX-Evolution/hybridbox/internal/hosthttp"
 )
 
@@ -55,7 +56,16 @@ type progress struct {
 	Offset int64  `json:"offset"`
 	ETag   string `json:"etag"`
 }
+
+type DownloadOptions struct {
+	Rate          int64
+	Progress      io.Writer
+	ProgressLabel string
+}
+
 type transfer struct {
+	out    io.Writer
+	label  string
 	store  *StateStore
 	f      *os.File
 	client *http.Client
@@ -262,13 +272,19 @@ func (t *transfer) attempt(parent context.Context, raw string) (bool, time.Durat
 		return false, 0, errTransfer
 	}
 	last := t.Offset
-	buf := make([]byte, 32<<10)
-	timer := time.AfterFunc(time.Minute, cancel)
-	defer timer.Stop()
+	// At low configured rates a full 32 KiB chunk could spend minutes
+	// waiting for tokens before the next progress update.
+	chunk := int64(32 * 1024)
+	if t.rate > 0 {
+		chunk = min(chunk, max(1, t.rate/5))
+	}
+	buf := make([]byte, chunk)
+	meter := dlprogress.New(t.out, dlprogress.Options{Label: t.label, InitialOffset: t.Offset, TotalBytes: t.Size})
+	defer meter.Abort()
+	body := dlprogress.NewIdleTimeoutReader(resp.Body, cancel, 0)
 	for {
-		n, readErr := resp.Body.Read(buf)
+		n, readErr := body.Read(buf)
 		if n > 0 {
-			timer.Stop()
 			if int64(n) > t.Size-t.Offset {
 				return false, 0, errIntegrity
 			}
@@ -285,23 +301,27 @@ func (t *transfer) attempt(parent context.Context, raw string) (bool, time.Durat
 				}
 				last = t.Offset
 			}
-			timer.Reset(time.Minute)
+			meter.Add(n)
 		}
 		if readErr != nil {
 			if e = t.checkpoint(); e != nil {
 				return false, 0, e
 			}
 			if readErr == io.EOF && t.Offset == t.Size {
+				meter.Finish()
 				return false, 0, nil
+			}
+			if ctx.Err() != nil && parent.Err() == nil {
+				return true, 0, readErr
 			}
 			return true, 0, errTransfer
 		}
 	}
 }
 
-func (s *StateStore) download(ctx context.Context, origin string, a Asset, rate int64) error {
+func (s *StateStore) download(ctx context.Context, origin string, a Asset, opts DownloadOptions) error {
 	c := publicClient()
 	defer c.CloseIdleConnections()
-	t := transfer{store: s, client: c, rate: rate, now: time.Now, sleep: wait}
+	t := transfer{store: s, client: c, rate: opts.Rate, out: opts.Progress, label: opts.ProgressLabel, now: time.Now, sleep: wait}
 	return t.run(ctx, origin, a)
 }

@@ -252,7 +252,7 @@ func TestDownloadDigestFailureNeverReplacesExistingFile(t *testing.T) {
 	}
 	hash := sha256.Sum256([]byte("good"))
 	a := Artifact{Name: "hbx", URL: srv.URL, SHA256: hex.EncodeToString(hash[:]), Size: 4, Format: "file"}
-	if e := download(context.Background(), srv.Client(), a, dest, 0, nil); e == nil {
+	if e := (downloadOptions{backoff: time.Second}).download(context.Background(), srv.Client(), a, dest, 0); e == nil {
 		t.Fatal("accepted bad digest")
 	}
 	b, _ := os.ReadFile(dest)
@@ -600,8 +600,9 @@ func TestSignedReleasePreparesOnlyListedStoragePlugins(t *testing.T) {
 				t.Fatal("plugin enabled without manifest and file")
 			}
 			var out bytes.Buffer
+			t.Setenv("HBX_PROGRESS", "0")
 			opts := Options{StateDir: state, Progress: &out, HTTPClient: srv.Client()}
-			if err := prepareComponents(t.Context(), opts, release, dir, files, protocol.NodeLimits{}); err != nil {
+			if err := prepareComponents(t.Context(), opts, release, dir, files, protocol.NodeLimits{}, nil); err != nil {
 				t.Fatal(err)
 			}
 			want := "准备组件：guest-helper\n准备组件：hbx\n准备组件：image\n"

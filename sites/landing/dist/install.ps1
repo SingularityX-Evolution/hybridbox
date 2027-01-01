@@ -15,8 +15,63 @@ param(
     }
     $origin = [uri]$base
 
+    function Format-Duration([double]$Seconds) {
+        if ($Seconds -gt 99 * 3600) { return '>99h' }
+        $span = [TimeSpan]::FromSeconds([Math]::Ceiling($Seconds))
+        if ($span.TotalHours -ge 1) {
+            return '{0}h{1:00}m{2:00}s' -f [Math]::Floor($span.TotalHours), $span.Minutes, $span.Seconds
+        }
+        return '{0:00}:{1:00}' -f $span.Minutes, $span.Seconds
+    }
+
+    function Save-HttpsFile($Response, [string]$Destination, [switch]$ShowProgress) {
+        $leaf = [IO.Path]::GetFileName($Destination)
+        $visible = $ShowProgress -and $env:HBX_PROGRESS -ne '0'
+        $file = [IO.File]::Open($Destination, 'CreateNew', 'Write')
+        try {
+            $stream = $Response.GetResponseStream()
+            if ($stream.CanTimeout) { $stream.ReadTimeout = 60000 }
+            $buffer = [byte[]]::new(65536)
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            $total = $Response.ContentLength
+            $last = $done = $lastDone = $rate = 0.0
+            while (($n = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                $file.Write($buffer, 0, $n)
+                $done += $n
+                $now = $watch.Elapsed.TotalSeconds
+                if (!$visible -or ($now - $last -lt 0.25 -and $done -ne $total)) { continue }
+                $delta = $now - $last
+                if ($delta -gt 0) {
+                    $weight = if ($last -eq 0) { 1.0 } else { 1 - [Math]::Exp(-$delta / 4) }
+                    $rate += $weight * (($done - $lastDone) / $delta - $rate)
+                }
+                $last = $now
+                $lastDone = $done
+                $rateStr = if ($now -lt 0.3) { '-- MiB/s' }
+                           elseif ($rate -ge 1MB) { '{0:F1} MiB/s' -f ($rate / 1MB) }
+                           else { '{0:F1} KiB/s' -f ($rate / 1KB) }
+                $doneMiB = '{0:F1}' -f ($done / 1MB)
+                if ($total -gt 0) {
+                    $totalMiB = '{0:F1}' -f ($total / 1MB)
+                    $pct = [Math]::Floor(100 * $done / $total)
+                    $etaStr = if ($done -eq $total) { '00:00' }
+                              elseif ($now -ge 0.4 -and $rate -gt 0) { Format-Duration (($total - $done) / $rate) }
+                              else { '--:--' }
+                    $status = "$doneMiB / $totalMiB MiB ($pct% | $rateStr | ETA $etaStr)"
+                } else {
+                    $pct = -1
+                    $status = "$doneMiB MiB ($rateStr | elapsed $(Format-Duration ([Math]::Floor($now))))"
+                }
+                Write-Progress -Activity "Downloading $leaf" -Status $status -PercentComplete $pct
+            }
+        } finally {
+            $file.Dispose()
+            if ($visible) { Write-Progress -Activity "Downloading $leaf" -Completed }
+        }
+    }
+
     # Follow redirects explicitly so the release CDN cannot downgrade HTTPS.
-    function Get-ReleaseFile([uri]$Url, [string]$Destination) {
+    function Get-ReleaseFile([uri]$Url, [string]$Destination, [switch]$ShowProgress) {
         for ($hop = 0; $hop -lt 10; $hop++) {
             if ($Url.Scheme -ne 'https' -and $Url.GetLeftPart('Authority') -ne $origin.GetLeftPart('Authority')) {
                 throw 'Refusing insecure release redirect.'
@@ -33,8 +88,7 @@ param(
                 }
                 if ([int]$response.StatusCode -ne 200) { throw "Unexpected HTTP status for $Url" }
                 if (!$Destination) { return $Url.AbsoluteUri }
-                $file = [IO.File]::Open($Destination, 'CreateNew', 'Write')
-                try { $response.GetResponseStream().CopyTo($file) } finally { $file.Dispose() }
+                Save-HttpsFile $response $Destination -ShowProgress:$ShowProgress
                 return
             } finally { $response.Dispose() }
         }
@@ -111,7 +165,7 @@ param(
         Get-ReleaseFile "$url/SHA256SUMS" $sums
         $entries = @([IO.File]::ReadAllLines($sums) -cmatch '^[0-9a-fA-F]{64}  hbx-windows-amd64\.exe$')
         if ($entries.Count -ne 1) { throw "Expected one SHA256SUMS entry for $asset" }
-        Get-ReleaseFile "$url/$asset" $binary
+        Get-ReleaseFile "$url/$asset" $binary -ShowProgress
         $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $binary).Hash
         if ($hash -ine $entries[0].Substring(0, 64)) { throw "SHA-256 mismatch for $asset" }
 

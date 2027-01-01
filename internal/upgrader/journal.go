@@ -337,7 +337,7 @@ type SelfTest func(context.Context, string, Release) error
 
 // Prepare never replaces the active path. The stable supervisor consumes
 // Draining only after it owns both the lifetime and transaction locks.
-func (s *StateStore) Prepare(ctx context.Context, st *State, rate int64, force bool, test SelfTest) error {
+func (s *StateStore) Prepare(ctx context.Context, st *State, opts DownloadOptions, force bool, test SelfTest) error {
 	raw, e := s.read("release.json")
 	if e != nil {
 		return e
@@ -346,7 +346,7 @@ func (s *StateStore) Prepare(ctx context.Context, st *State, rate int64, force b
 	if e != nil || m.Seq == 0 {
 		return e
 	}
-	if e = s.download(ctx, st.Origin, m.Assets[0], rate); e != nil {
+	if e = s.download(ctx, st.Origin, m.Assets[0], opts); e != nil {
 		return e
 	}
 	if e = s.phase(st, Verifying); e != nil {

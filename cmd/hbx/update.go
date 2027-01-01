@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
+	"github.com/SingularityX-Evolution/hybridbox/internal/dlprogress"
 	"golang.org/x/mod/semver"
 )
 
@@ -50,13 +51,24 @@ func safeDownload(u *url.URL) bool {
 	seam, err := url.Parse(os.Getenv("HBX_UPDATE_API_URL"))
 	return err == nil && u.Scheme == "http" && seam.Scheme == "http" && seam.Host == u.Host && isLoopbackOrigin(u.String())
 }
-func download(ctx context.Context, raw string, maxBytes int64, dst io.Writer) error {
+func downloadMetadata(ctx context.Context, raw string, maxBytes int64, dst io.Writer) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	return download(ctx, raw, maxBytes, dst, nil)
+}
+
+func download(ctx context.Context, raw string, maxBytes int64, dst, progress io.Writer) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "GET", raw, nil)
 	if err != nil || !safeDownload(req.URL) {
 		return errors.New("update requires HTTPS")
 	}
 	req.Header.Set("User-Agent", "hbx")
-	hc := http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.ResponseHeaderTimeout = 30 * time.Second
+	defer tr.CloseIdleConnections()
+	hc := http.Client{Transport: tr, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if !safeDownload(req.URL) || len(via) > 5 || via[0].URL.String() == releasesURL {
 			return http.ErrUseLastResponse
 		}
@@ -76,13 +88,17 @@ func download(ctx context.Context, raw string, maxBytes int64, dst io.Writer) er
 	if resp.StatusCode != 200 {
 		return &client.Error{Status: resp.StatusCode, Code: "release_download", Message: "release download failed"}
 	}
-	n, err := io.Copy(dst, io.LimitReader(resp.Body, maxBytes+1))
+	meter := dlprogress.New(progress, dlprogress.Options{Label: "Downloading hbx", TotalBytes: resp.ContentLength})
+	defer meter.Abort()
+	body := dlprogress.NewIdleTimeoutReader(resp.Body, cancel, 0)
+	n, err := io.Copy(io.MultiWriter(dst, meter), io.LimitReader(body, maxBytes+1))
 	if err != nil {
 		return err
 	}
 	if n == 0 || n > maxBytes {
 		return errors.New("invalid release asset size")
 	}
+	meter.Finish()
 	return nil
 }
 func fetchRelease(ctx context.Context, tag string) (release, error) {
@@ -97,7 +113,7 @@ func fetchRelease(ctx context.Context, tag string) (release, error) {
 		endpoint = strings.TrimSuffix(endpoint, "/latest") + "/tags/" + tag
 	}
 	var body strings.Builder
-	if err := download(ctx, endpoint, 2<<20, &body); err != nil {
+	if err := downloadMetadata(ctx, endpoint, 2<<20, &body); err != nil {
 		return release{}, err
 	}
 	var rel release
@@ -138,7 +154,7 @@ func checksum(sums, name string) (string, error) {
 }
 
 // Releases contain raw executables. Never use a remote filename as a path.
-func installRelease(ctx context.Context, r release, dest string) error {
+func installRelease(ctx context.Context, r release, dest string, progress io.Writer) error {
 	name := releaseAsset(runtime.GOOS, runtime.GOARCH)
 	if name == "" {
 		return errors.New("no binary for this platform")
@@ -152,7 +168,7 @@ func installRelease(ctx context.Context, r release, dest string) error {
 		return err
 	}
 	var sums strings.Builder
-	if err = download(ctx, manifest, 1<<20, &sums); err != nil {
+	if err = downloadMetadata(ctx, manifest, 1<<20, &sums); err != nil {
 		return err
 	}
 	want, err := checksum(sums.String(), name)
@@ -168,7 +184,10 @@ func installRelease(ctx context.Context, r release, dest string) error {
 	}
 	defer os.Remove(f.Name())
 	hash := sha256.New()
-	err = download(ctx, asset, 256<<20, io.MultiWriter(f, hash))
+	err = download(ctx, asset, 256<<20, io.MultiWriter(f, hash), progress)
+	if err == nil && progress != nil {
+		fmt.Fprintln(progress, "Verifying SHA-256 checksum...")
+	}
 	if err == nil && hex.EncodeToString(hash.Sum(nil)) != want {
 		err = errors.New("SHA-256 mismatch; executable unchanged")
 	}
@@ -213,6 +232,13 @@ func replaceWindowsExecutable(dest, staged string, remove func(string) error) er
 	return nil
 }
 
+func (a *app) updateProgress(daemon bool) io.Writer {
+	if a.quiet || a.json || daemon && os.Getenv("HBX_PROGRESS") != "1" || dlprogress.DetectMode(a.errout) == dlprogress.ModeOff {
+		return nil
+	}
+	return a.errout
+}
+
 func (a *app) update(ctx context.Context, args []string) error {
 	fs := a.flags("update")
 	opts := a.v2Flags(fs)
@@ -231,8 +257,14 @@ func (a *app) update(ctx context.Context, args []string) error {
 	if fs.NArg() != 0 {
 		return usageError("update takes no positional arguments")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-	defer cancel()
+	progress := a.updateProgress(false)
+	if progress != nil {
+		if *tag == "" {
+			fmt.Fprintln(progress, "Checking latest hbx release...")
+		} else {
+			fmt.Fprintln(progress, "Checking hbx release...")
+		}
+	}
 	r, err := fetchRelease(ctx, *tag)
 	if err != nil {
 		return err
@@ -252,7 +284,7 @@ func (a *app) update(ctx context.Context, args []string) error {
 		if managedExecutable(dest) {
 			return errors.New("this installation requires an offline-signed v2 update")
 		}
-		if err = installRelease(ctx, r, dest); err != nil {
+		if err = installRelease(ctx, r, dest, progress); err != nil {
 			return err
 		}
 		status = "installed"

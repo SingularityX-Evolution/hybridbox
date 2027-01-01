@@ -127,7 +127,7 @@ func pendingRoleUpdate(t *testing.T, target upgrader.Target, old, candidate []by
 	st := f.load()
 	f.write("release.json", updateJSON(t, f.bundle(2, candidate)))
 	f.cache(candidate)
-	checkUpdate(t, s.Prepare(t.Context(), &st, 0, false, func(context.Context, string, upgrader.Release) error { return nil }))
+	checkUpdate(t, s.Prepare(t.Context(), &st, upgrader.DownloadOptions{}, false, func(context.Context, string, upgrader.Release) error { return nil }))
 	if st.Journal.Phase != upgrader.Draining {
 		t.Fatal("missing pending transaction")
 	}

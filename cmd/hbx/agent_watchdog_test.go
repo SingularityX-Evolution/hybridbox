@@ -199,7 +199,7 @@ func TestAgentSecurityRequiresPositiveAdvisory(t *testing.T) {
 	b.Security = f.sign(advisory, f.security)
 	f.write("release.json", updateJSON(t, b))
 	f.cache(image)
-	checkUpdate(t, f.store.Prepare(t.Context(), &st, 0, false, func(context.Context, string, upgrader.Release) error { return nil }))
+	checkUpdate(t, f.store.Prepare(t.Context(), &st, upgrader.DownloadOptions{}, false, func(context.Context, string, upgrader.Release) error { return nil }))
 	if f.store.AgentAllowed(&st, component.Security, time.Now()) || !f.store.AgentAllowed(&st, component.AutoMinor, time.Now()) {
 		t.Fatal("ordinary and security releases confused")
 	}
