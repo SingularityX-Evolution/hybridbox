@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"text/tabwriter"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
@@ -167,10 +166,10 @@ func validCLIMetric(m string) bool {
 }
 
 func (a *app) printMeteringSummary(s protocol.MeteringSummary) error {
-	w := tabwriter.NewWriter(a.out, 0, 0, 2, ' ', 0)
+	w := newTabWriter(a.out)
 	fmt.Fprintln(w, "FIELD\tVALUE")
-	fmt.Fprintf(w, "SCOPE\t%s\n", s.Scope)
-	fmt.Fprintf(w, "SCOPE ID\t%s\n", s.ScopeID)
+	fmt.Fprintf(w, "SCOPE\t%s\n", cellOrDash(s.Scope))
+	fmt.Fprintf(w, "SCOPE ID\t%s\n", cellOrDash(s.ScopeID))
 	if !s.From.IsZero() {
 		fmt.Fprintf(w, "FROM\t%s\n", s.From.UTC().Format(time.RFC3339))
 	}
@@ -178,25 +177,33 @@ func (a *app) printMeteringSummary(s protocol.MeteringSummary) error {
 		fmt.Fprintf(w, "TO\t%s\n", s.To.UTC().Format(time.RFC3339))
 	}
 	fmt.Fprintf(w, "VCPU SECONDS\t%d\n", s.CPUSeconds)
-	fmt.Fprintf(w, "CPU HOURS\t%s\n", s.CPUHoursDisplay)
+	fmt.Fprintf(w, "CPU HOURS\t%s\n", cellOrDash(s.CPUHoursDisplay))
 	fmt.Fprintf(w, "MEMORY MIB SECONDS\t%d\n", s.MemoryMiBSeconds)
-	fmt.Fprintf(w, "MEMORY GB HOURS\t%s\n", s.MemoryGBHoursDisplay)
+	fmt.Fprintf(w, "MEMORY GB HOURS\t%s\n", cellOrDash(s.MemoryGBHoursDisplay))
 	if s.StorageMiBSeconds != 0 {
 		fmt.Fprintf(w, "STORAGE MIB SECONDS\t%d\n", s.StorageMiBSeconds)
 	}
 	fmt.Fprintf(w, "GPU SECONDS\t%d\n", s.GPUSeconds)
-	fmt.Fprintf(w, "GPU HOURS\t%s\n", s.GPUHoursDisplay)
+	fmt.Fprintf(w, "GPU HOURS\t%s\n", cellOrDash(s.GPUHoursDisplay))
 	fmt.Fprintf(w, "RELAY BYTES\t%d\n", s.RelayBytes)
 	fmt.Fprintf(w, "NEGATIVE BALANCE\t%t\n", s.NegativeBalance)
 	return w.Flush()
 }
 
 func (a *app) printMeteringLedger(entries []protocol.MeteringLedgerEntry) error {
-	w := tabwriter.NewWriter(a.out, 0, 0, 2, ' ', 0)
+	if len(entries) == 0 {
+		_, err := fmt.Fprintln(a.out, "No metering ledger entries found for the selected filters. Run `hbx usage` for summary totals.")
+		return err
+	}
+	w := newTabWriter(a.out)
 	fmt.Fprintln(w, "ENTRY ID\tMETRIC\tDELTA\tSANDBOX\tSUBJECT\tSOURCE\tRECORDED AT")
 	for _, e := range entries {
+		recorded := "-"
+		if !e.RecordedAt.IsZero() {
+			recorded = e.RecordedAt.UTC().Format(time.RFC3339)
+		}
 		fmt.Fprintf(w, "%s\t%s\t%d\t%s\t%s\t%s\t%s\n",
-			e.EntryID, e.MetricKind, e.Delta, e.SandboxID, e.Subject, e.Source, e.RecordedAt.UTC().Format(time.RFC3339))
+			cellOrDash(e.EntryID), cellOrDash(string(e.MetricKind)), e.Delta, cellOrDash(e.SandboxID), cellOrDash(e.Subject), cellOrDash(e.Source), recorded)
 	}
 	return w.Flush()
 }

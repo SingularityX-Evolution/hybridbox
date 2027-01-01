@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
@@ -370,4 +371,175 @@ func TestImplicitConfigReadsLegacyOnlyWhenCurrentIsAbsent(t *testing.T) {
 	if err := nodes(); err == nil {
 		t.Fatal("invalid new configuration was bypassed")
 	}
+}
+
+func TestNodesSandboxesAndMeteringRendering(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	t.Run("nodes_empty_single_multi_and_json", func(t *testing.T) {
+		var out, errout bytes.Buffer
+		a := app{out: &out, errout: &errout}
+		if err := a.print([]protocol.Node(nil)); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), "No nodes registered") || strings.Contains(out.String(), "ID") {
+			t.Fatalf("unexpected empty nodes text: %q", out.String())
+		}
+
+		out.Reset()
+		a.json = true
+		if err := a.print([]protocol.Node(nil)); err != nil {
+			t.Fatal(err)
+		}
+		if strings.TrimSpace(out.String()) != "[]" || errout.Len() != 0 {
+			t.Fatalf("expected [] for nil nodes JSON, got %q stderr=%q", out.String(), errout.String())
+		}
+
+		nodes := []protocol.Node{
+			{ID: "n1", Name: "short", LastSeen: now},
+			{ID: "node-much-longer-id", Name: "primary-studio-host", Revoked: true, LastSeen: now},
+		}
+		out.Reset()
+		a.json = false
+		if err := a.print(nodes[:1]); err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
+		if len(lines) != 2 || !strings.Contains(lines[1], "online") {
+			t.Fatalf("unexpected single node table: %q", out.String())
+		}
+
+		out.Reset()
+		if err := a.print(nodes); err != nil {
+			t.Fatal(err)
+		}
+		lines = strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
+		if len(lines) != 3 {
+			t.Fatalf("expected header + 2 rows, got %d: %q", len(lines), out.String())
+		}
+		if strings.Index(lines[0], "NAME") != strings.Index(lines[1], "short") ||
+			strings.Index(lines[0], "NAME") != strings.Index(lines[2], "primary-studio-host") {
+			t.Fatalf("misaligned NAME column in nodes table:\n%s", out.String())
+		}
+
+		out.Reset()
+		a.json = true
+		if err := a.print(nodes); err != nil {
+			t.Fatal(err)
+		}
+		var decoded []protocol.Node
+		if err := json.Unmarshal(out.Bytes(), &decoded); err != nil || len(decoded) != 2 {
+			t.Fatalf("invalid nodes JSON: err=%v out=%q", err, out.String())
+		}
+	})
+
+	t.Run("sandboxes_empty_single_multi_and_json", func(t *testing.T) {
+		var out bytes.Buffer
+		a := app{out: &out, errout: &bytes.Buffer{}}
+		if err := a.print([]protocol.Sandbox(nil)); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), "No sandboxes found") {
+			t.Fatalf("unexpected empty sandboxes text: %q", out.String())
+		}
+
+		out.Reset()
+		a.json = true
+		if err := a.print([]protocol.Sandbox(nil)); err != nil {
+			t.Fatal(err)
+		}
+		if strings.TrimSpace(out.String()) != "[]" {
+			t.Fatalf("expected [] for nil sandboxes JSON, got %q", out.String())
+		}
+
+		sandboxes := []protocol.Sandbox{
+			{ID: "sbx-1", Name: "dev", NodeID: "n1", Runtime: "mac-vz", Observed: "running", Readiness: "ready"},
+			{ID: "sbx-longer-id", Name: "prod-worker", NodeID: "node-2", Runtime: "linux-firecracker", Observed: "stopped", Readiness: ""},
+		}
+		out.Reset()
+		a.json = false
+		if err := a.print(sandboxes[:1]); err != nil {
+			t.Fatal(err)
+		}
+		if lines := strings.Split(strings.TrimRight(out.String(), "\n"), "\n"); len(lines) != 2 {
+			t.Fatalf("unexpected single sandbox table: %q", out.String())
+		}
+
+		out.Reset()
+		if err := a.print(sandboxes); err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
+		if len(lines) != 3 {
+			t.Fatalf("expected header + 2 rows, got %d", len(lines))
+		}
+		if strings.Index(lines[0], "NODE") != strings.Index(lines[1], "n1") ||
+			strings.Index(lines[0], "NODE") != strings.Index(lines[2], "node-2") {
+			t.Fatalf("misaligned NODE column in sandboxes table:\n%s", out.String())
+		}
+
+		out.Reset()
+		a.json = true
+		if err := a.print(sandboxes); err != nil {
+			t.Fatal(err)
+		}
+		var decoded []protocol.Sandbox
+		if err := json.Unmarshal(out.Bytes(), &decoded); err != nil || len(decoded) != 2 {
+			t.Fatalf("invalid sandboxes JSON: err=%v out=%q", err, out.String())
+		}
+	})
+
+	t.Run("metering_ledger_and_summary_empty_single_multi_and_json", func(t *testing.T) {
+		var out bytes.Buffer
+		a := app{out: &out, errout: &bytes.Buffer{}}
+		if err := a.printMeteringLedger(nil); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), "No metering ledger entries") {
+			t.Fatalf("unexpected empty ledger text: %q", out.String())
+		}
+
+		out.Reset()
+		a.json = true
+		if err := a.print([]protocol.MeteringLedgerEntry(nil)); err != nil {
+			t.Fatal(err)
+		}
+		if strings.TrimSpace(out.String()) != "[]" {
+			t.Fatalf("expected [] for nil ledger JSON, got %q", out.String())
+		}
+
+		entries := []protocol.MeteringLedgerEntry{
+			{EntryID: "e1", MetricKind: protocol.MetricVCPUSeconds, Delta: 60, SandboxID: "", Subject: "alice", Source: "tick", RecordedAt: now},
+			{EntryID: "entry-long-2", MetricKind: protocol.MetricMemoryMiBSeconds, Delta: 2048, SandboxID: "sbx-alpha", Subject: "bob", Source: "window_tick", RecordedAt: now},
+		}
+		out.Reset()
+		a.json = false
+		if err := a.printMeteringLedger(entries[:1]); err != nil {
+			t.Fatal(err)
+		}
+		if lines := strings.Split(strings.TrimRight(out.String(), "\n"), "\n"); len(lines) != 2 {
+			t.Fatalf("unexpected single ledger table: %q", out.String())
+		}
+
+		out.Reset()
+		if err := a.printMeteringLedger(entries); err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
+		if len(lines) != 3 {
+			t.Fatalf("expected header + 2 rows, got %d", len(lines))
+		}
+		if strings.Index(lines[0], "SUBJECT") != strings.Index(lines[1], "alice") ||
+			strings.Index(lines[0], "SUBJECT") != strings.Index(lines[2], "bob") {
+			t.Fatalf("misaligned SUBJECT column in ledger table:\n%s", out.String())
+		}
+
+		out.Reset()
+		if err := a.printMeteringSummary(protocol.MeteringSummary{}); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), "FIELD") || !strings.Contains(out.String(), "VCPU SECONDS") {
+			t.Fatalf("unexpected empty metering summary: %q", out.String())
+		}
+	})
 }

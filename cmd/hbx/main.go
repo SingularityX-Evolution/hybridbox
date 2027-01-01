@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"reflect"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -378,31 +379,64 @@ func (a *app) open() (*client.Client, client.Config, error) {
 	return c, cfg, e
 }
 
+func newTabWriter(out io.Writer) *tabwriter.Writer {
+	return tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+}
+
+func cellOrDash(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "-"
+	}
+	return s
+}
+
+func nonNilSlice(v any) any {
+	rv := reflect.ValueOf(v)
+	if rv.IsValid() && rv.Kind() == reflect.Slice && rv.IsNil() {
+		return reflect.MakeSlice(rv.Type(), 0, 0).Interface()
+	}
+	return v
+}
+
 func (a *app) print(v any) error {
 	if !a.json {
 		switch x := v.(type) {
 		case []protocol.Node:
-			w := tabwriter.NewWriter(a.out, 0, 0, 2, ' ', 0)
+			if len(x) == 0 {
+				_, err := fmt.Fprintln(a.out, "No nodes registered in this project. Enroll a node on the host or run `hbx catalog` to check project access.")
+				return err
+			}
+			w := newTabWriter(a.out)
 			fmt.Fprintln(w, "ID\tNAME\tSTATUS\tLAST SEEN")
 			for _, n := range x {
 				state := "online"
 				if n.Revoked {
 					state = "revoked"
-				} else if time.Since(n.LastSeen) > 30*time.Second {
+				} else if n.LastSeen.IsZero() || time.Since(n.LastSeen) > 30*time.Second {
 					state = "offline"
 				}
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", n.ID, n.Name, state, n.LastSeen.Format(time.RFC3339))
+				lastSeen := "-"
+				if !n.LastSeen.IsZero() {
+					lastSeen = n.LastSeen.UTC().Format(time.RFC3339)
+				}
+				fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", cellOrDash(n.ID), cellOrDash(n.Name), state, lastSeen)
 			}
 			return w.Flush()
 		case []protocol.Sandbox:
-			w := tabwriter.NewWriter(a.out, 0, 0, 2, ' ', 0)
+			if len(x) == 0 {
+				_, err := fmt.Fprintln(a.out, "No sandboxes found. Create one with `hbx create NAME --node NODE --runtime RUNTIME --environment FILE.json`.")
+				return err
+			}
+			w := newTabWriter(a.out)
 			fmt.Fprintln(w, "ID\tNAME\tNODE\tRUNTIME\tOBSERVED\tREADY")
 			for _, s := range x {
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", s.ID, s.Name, s.NodeID, s.Runtime, s.Observed, s.Readiness)
+				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
+					cellOrDash(s.ID), cellOrDash(s.Name), cellOrDash(s.NodeID), cellOrDash(s.Runtime), cellOrDash(s.Observed), cellOrDash(s.Readiness))
 			}
 			return w.Flush()
 		}
 	}
+	v = nonNilSlice(v)
 	enc := json.NewEncoder(a.out)
 	if !a.json {
 		enc.SetIndent("", "  ")
