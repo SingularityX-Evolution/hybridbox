@@ -74,6 +74,7 @@ func TestConcurrentSealRecovery(t *testing.T) {
 			ctx := t.Context()
 			b := NewMemoryBackend()
 			o := options(t, b, 1)
+			o.CachePages = 1 // force suffix lookups through rebased WAL offsets
 			if tc.lost {
 				o.Backend = lostReply{b}
 			}
@@ -113,6 +114,10 @@ func TestConcurrentSealRecovery(t *testing.T) {
 				}
 			} else {
 				must(t, err)
+				if v.dirty[0].frame != 0 || v.dirty[1].frame != frameOverhead+PageSize {
+					t.Fatal("live suffix offsets did not follow rotation")
+				}
+				checkData(t, v, []byte("two"))
 			}
 			must(t, v.Close())
 			if tc.torn {
@@ -166,6 +171,7 @@ func TestConcurrentPagingAndEviction(t *testing.T) {
 	seal(t, v)
 	o := options(t, b, 2)
 	o.CachePages = 2
+	o.ReadAheadBytes = new(int) // exercise single-page LRU ordering
 	cold := mount(t, o)
 	var calls atomic.Int32
 	started := make(chan struct{})
@@ -212,22 +218,21 @@ func TestConcurrentPagingAndEviction(t *testing.T) {
 	read(1)
 	read(0)
 	read(2)
-	if cold.cache.clean[1] != nil || cold.cache.lru.Len() != 2 || calls.Load() != 3 {
+	if cold.cache.clean.byPage[1] != nil || cold.cache.clean.Len() != 2 || calls.Load() != 3 {
 		t.Fatal("incorrect LRU")
 	}
 	must(t, cold.Trim(ctx, 0, PageSize, false))
 	read(3)
 	must(t, cold.Write(ctx, PageSize, bytes.Repeat([]byte{9}, PageSize), false))
-	if cold.cache.lru.Len() != 0 || len(cold.dirty) != 2 {
+	if cold.cache.clean.Len()+cold.cache.hot.Len() > 2 || len(cold.dirty) != 2 {
 		t.Fatal("cache exceeded capacity")
 	}
-	if !errors.Is(cold.Trim(ctx, 2*PageSize, PageSize, false), ErrFull) || !errors.Is(cold.Flush(), ErrFull) {
-		t.Fatal("dirty eviction")
-	}
+	must(t, cold.Trim(ctx, 2*PageSize, PageSize, false))
+	must(t, cold.Flush())
 	read(3)
 	checkData(t, cold, make([]byte, PageSize))
-	if len(cold.dirty) != 2 || cold.cache.lru.Len() != 0 {
-		t.Fatal("pinned data evicted")
+	if len(cold.dirty) != 3 || cold.cache.clean.Len()+cold.cache.hot.Len() > 2 {
+		t.Fatal("WAL positions or cache budget lost")
 	}
 	b.SetFaults(Faults{})
 	seal(t, cold)
@@ -245,14 +250,17 @@ func TestVerifyBeforeCAS(t *testing.T) {
 	data := bytes.Repeat([]byte{17}, int(o.Size))
 	must(t, v.Write(ctx, 0, data, false))
 	var attempts atomic.Int32
-	b.SetFaults(Faults{Range: func(k Digest, off int64, p []byte) ([]byte, error) {
-		if bytes.HasPrefix(p, []byte(segmentMagic)) {
-			p[12] ^= 1
+	for _, magic := range []string{segmentMagic, indexMagic} {
+		b.SetFaults(Faults{Range: func(k Digest, off int64, p []byte) ([]byte, error) {
+			if bytes.HasPrefix(p, []byte(magic)) {
+				p[12] ^= 1
+			}
+			return p, nil
+		}, BeforeCAS: func() error { attempts.Add(1); return nil }})
+		if _, err := v.Seal(ctx); !errors.Is(err, ErrCorrupt) || attempts.Load() != 0 ||
+			len(v.dirty) != pagesPerSegment+1 || v.root != (Digest{}) || len(v.index.Pages) != 0 {
+			t.Fatalf("%s verification failed open: %v", magic, err)
 		}
-		return p, nil
-	}, BeforeCAS: func() error { attempts.Add(1); return nil }})
-	if _, err := v.Seal(ctx); !errors.Is(err, ErrCorrupt) || attempts.Load() != 0 || len(v.dirty) != pagesPerSegment+1 {
-		t.Fatalf("verification failed open: %v", err)
 	}
 	b.SetFaults(Faults{})
 	root := seal(t, v)

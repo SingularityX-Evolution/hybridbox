@@ -35,6 +35,39 @@ type ObjectBackend interface {
 	Head(context.Context, Digest) (int64, error)
 }
 
+// SizedRangeReader is an optional fast path for transports that return the
+// object length in the same response as the requested bytes. Callers must
+// check that length against the whole object or the pinned segment bounds.
+type SizedRangeReader interface {
+	GetRangeWithSize(ctx context.Context, key Digest, offset, length int64) ([]byte, int64, error)
+}
+
+// Generic ranges have no index or trusted total. Preserve the independent
+// size check for callers that cannot validate a segment or whole object.
+func checkedRange(ctx context.Context, b interface {
+	SizedRangeReader
+	Head(context.Context, Digest) (int64, error)
+}, key Digest, off, n int64) ([]byte, error) {
+	if off < 0 || n <= 0 || n > maxObject || off > maxObject-n {
+		return nil, ErrRange
+	}
+	size, err := b.Head(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	if off+n > size {
+		return nil, ErrCorrupt
+	}
+	data, total, err := b.GetRangeWithSize(ctx, key, off, n)
+	if err != nil {
+		return nil, err
+	}
+	if total != size {
+		return nil, ErrCorrupt
+	}
+	return data, nil
+}
+
 // ManifestStore can move head transactions to an external authority while
 // immutable blobs remain in object storage.
 type ManifestStore interface {

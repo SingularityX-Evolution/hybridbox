@@ -248,6 +248,8 @@ func (b *S3Backend) request(ctx context.Context, method, key string, query url.V
 			return result, os.ErrNotExist
 		case 409, 412:
 			return result, ErrConflict
+		case http.StatusRequestedRangeNotSatisfiable:
+			return result, ErrRange
 		case 200, 204, 206:
 		default:
 			return result, errS3
@@ -282,25 +284,23 @@ func (b *S3Backend) Head(ctx context.Context, k Digest) (int64, error) {
 }
 
 func (b *S3Backend) GetRange(ctx context.Context, k Digest, off, n int64) ([]byte, error) {
+	return checkedRange(ctx, b, k, off, n)
+}
+
+func (b *S3Backend) GetRangeWithSize(ctx context.Context, k Digest, off, n int64) ([]byte, int64, error) {
 	if off < 0 || n <= 0 || n > maxObject || off > maxObject-n {
-		return nil, ErrRange
-	}
-	total, err := b.Head(ctx, k)
-	if err != nil {
-		return nil, err
-	}
-	if off+n > total {
-		return nil, ErrCorrupt
+		return nil, 0, ErrRange
 	}
 	interval := fmt.Sprintf("%d-%d", off, off+n-1)
 	r, err := b.request(ctx, "GET", blobKey(k), nil, http.Header{"Range": {"bytes=" + interval}}, nil, n)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	if len(r.header.Values("Content-Range")) != 1 || r.header.Get("Content-Range") != fmt.Sprintf("bytes %s/%d", interval, total) || int64(len(r.body)) != n {
-		return nil, ErrCorrupt
+	total, err := rangeTotal(r.header, interval, off+n)
+	if err != nil || int64(len(r.body)) != n {
+		return nil, 0, ErrCorrupt
 	}
-	return r.body, nil
+	return r.body, total, nil
 }
 
 func (b *S3Backend) PutImmutable(ctx context.Context, k Digest, data []byte) error {

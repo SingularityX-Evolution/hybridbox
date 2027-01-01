@@ -76,7 +76,7 @@ func TestFlightLeaderCanceled(t *testing.T) {
 		close(release)
 		must(t, <-follower)
 		must(t, <-readPage(v, t.Context()))
-		if calls != 1 || v.Quarantined() || v.cache.clean[0] == nil {
+		if calls != 1 || v.Quarantined() || v.cache.clean.byPage[0] == nil {
 			t.Fatalf("calls=%d, quarantined=%v", calls, v.Quarantined())
 		}
 	})
@@ -186,14 +186,14 @@ func TestFlightCanceledAfterVerification(t *testing.T) {
 		calls++
 		return nil, os.ErrNotExist
 	}}
-	f := &flight{done: make(chan struct{})}
-	f.data, f.err = getVerified(ctx, source, Digest{}, 0, PageSize, Digest{})
+	f := &flight{ctx: ctx, done: make(chan struct{})}
+	f.data, f.err = getVerified(ctx, source, Digest{}, 0, PageSize, Digest{}, nil)
 	if calls != 3 || !errors.Is(f.err, os.ErrNotExist) {
 		t.Fatalf("calls=%d err=%v", calls, f.err)
 	}
 	cancel()
 	v := &Volume{cache: newCache(1)}
-	v.finishPage(ctx, 0, f)
+	v.finishFlight(f)
 	if !v.Quarantined() {
 		t.Fatal("lost a confirmed failure on the last cancellation")
 	}

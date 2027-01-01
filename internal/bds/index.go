@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"sync/atomic"
 )
 
 const (
@@ -35,9 +36,25 @@ type indexHeader struct {
 	Count            uint32
 }
 
+// One root pins the complete sparse mapping. Do not retain parent indexes
+// or a process-wide size cache. Replacing this index retires old segments.
 type index struct {
-	Header indexHeader
-	Pages  map[uint64]extent
+	Header   indexHeader
+	Pages    map[uint64]extent
+	segments map[Digest]*segmentBounds
+}
+
+// A partially overwritten segment may have dead slots past its last live
+// slot. BDSIDX01 gives a lower bound, not its original physical length.
+// Pin the first valid 206 total or the verified full readback at publication.
+type segmentBounds struct {
+	minimum int64
+	total   atomic.Int64
+}
+
+func (s *segmentBounds) accepts(total int64) bool {
+	return total >= s.minimum && total <= segmentHeader+pagesPerSegment*PageSize &&
+		(total-segmentHeader)%PageSize == 0 && (s.total.CompareAndSwap(0, total) || s.total.Load() == total)
 }
 
 type entry struct {
@@ -86,6 +103,7 @@ func decodeIndex(m Manifest, data []byte) (index, error) {
 		return idx, ErrCorrupt
 	}
 	idx.Pages = make(map[uint64]extent, h.Count)
+	idx.segments = make(map[Digest]*segmentBounds)
 	var last uint64
 	for j := uint32(0); j < h.Count; j++ {
 		var rec entry
@@ -97,6 +115,14 @@ func decodeIndex(m Manifest, data []byte) (index, error) {
 			(e.Slot != 0 && (e.Segment == (Digest{}) || e.Hash == (Digest{}))) {
 			return index{}, ErrCorrupt
 		}
+		if e.Slot != 0 {
+			s := idx.segments[e.Segment]
+			if s == nil {
+				s = &segmentBounds{}
+				idx.segments[e.Segment] = s
+			}
+			s.minimum = max(s.minimum, e.offset()+PageSize)
+		}
 		idx.Pages[rec.Page] = e
 		last = rec.Page
 	}
@@ -105,19 +131,33 @@ func decodeIndex(m Manifest, data []byte) (index, error) {
 
 // Return ctx.Err() directly on interruption. A wrapped error records three
 // completed failures, even if the last waiter leaves before publication.
-func getVerified(ctx context.Context, b ObjectBackend, key Digest, off, n int64, want Digest) ([]byte, error) {
+func getVerified(ctx context.Context, b ObjectBackend, key Digest, off, n int64, want Digest, segment *segmentBounds) ([]byte, error) {
+	// Full objects have an independently known length and digest. For a
+	// segment range, verify the requested page here, then check each neighbor
+	// separately so one bad speculative page cannot poison a healthy read.
+	verify := n
+	if segment != nil {
+		verify = PageSize
+	}
 	var err error
 	for range 3 {
 		if err = ctx.Err(); err != nil {
 			return nil, err
 		}
 		var data []byte
-		data, err = b.GetRange(ctx, key, off, n)
+		reader, sized := b.(SizedRangeReader)
+		var total int64
+		if sized {
+			data, total, err = reader.GetRangeWithSize(ctx, key, off, n)
+		} else {
+			data, err = b.GetRange(ctx, key, off, n)
+		}
 		if canceled := ctx.Err(); canceled != nil {
 			return nil, canceled
 		}
 		if err == nil {
-			if int64(len(data)) == n && equalHash(data, want) {
+			if int64(len(data)) == n && equalHash(data[:verify], want) &&
+				(!sized || (segment == nil && total == n) || (segment != nil && segment.accepts(total))) {
 				return data, nil
 			}
 			err = ErrCorrupt
@@ -134,7 +174,7 @@ func loadObject(ctx context.Context, b ObjectBackend, key Digest, max int64) ([]
 	if n <= 0 || n > max {
 		return nil, ErrCorrupt
 	}
-	return getVerified(ctx, b, key, 0, n, key)
+	return getVerified(ctx, b, key, 0, n, key, nil)
 }
 
 func loadIndex(ctx context.Context, b ObjectBackend, m Manifest) (index, error) {
@@ -159,32 +199,66 @@ func putMissing(ctx context.Context, b ObjectBackend, data []byte) (Digest, erro
 	return key, err
 }
 
-func pack(ctx context.Context, b ObjectBackend, idx index, dirty map[uint64]page) error {
+// Seal and Compact stage one bounded segment at a time. Only the frozen
+// offsets are pinned. New appends cannot change the prefix or rotate the fd
+// while publish holds sealMu.
+func (v *Volume) pack(ctx context.Context, s snapshot, compact bool) error {
+	b := v.opts.Backend
+	pages := s.index.Pages
+	var keys []uint64
+	if compact {
+		for p := range s.dirty {
+			pages[p] = extent{}
+		}
+		keys = sortedPages(pages)
+	} else {
+		keys = sortedPages(s.dirty)
+	}
 	var batch []uint64
+	seg := make([]byte, segmentHeader, segmentHeader+min(len(keys), pagesPerSegment)*PageSize)
+	copy(seg, segmentMagic)
 	flush := func() error {
 		if len(batch) == 0 {
 			return nil
 		}
-		seg := make([]byte, segmentHeader, segmentHeader+PageSize*len(batch))
-		copy(seg, segmentMagic)
 		order.PutUint32(seg[len(segmentMagic):], uint32(len(batch)))
-		for _, p := range batch {
-			seg = append(seg, dirty[p].data...)
-		}
 		key, err := putMissing(ctx, b, seg)
 		if err != nil {
 			return err
 		}
 		for j, p := range batch {
-			idx.Pages[p] = extent{uint32(j + 1), key, sha256.Sum256(dirty[p].data)}
+			start := segmentHeader + j*PageSize
+			pages[p] = extent{uint32(j + 1), key, sha256.Sum256(seg[start : start+PageSize])}
 		}
 		batch = batch[:0]
+		seg = seg[:segmentHeader]
 		return nil
 	}
-	for _, p := range sortedPages(dirty) {
-		if dirty[p].data == nil {
-			idx.Pages[p] = extent{}
-			continue
+	for _, p := range keys {
+		if err := checkGuard(ctx); err != nil {
+			return err
+		}
+		if d, changed := s.dirty[p]; changed {
+			dst := seg[len(seg) : len(seg)+PageSize]
+			if err := d.read(s.file, p, dst); err != nil {
+				v.quarantined.Store(true)
+				return err
+			}
+			if d.hole() {
+				pages[p] = extent{}
+				continue
+			}
+			seg = seg[:len(seg)+PageSize]
+		} else {
+			e := pages[p]
+			if e.Slot == 0 {
+				continue
+			}
+			data, err := getVerified(ctx, b, e.Segment, e.offset(), PageSize, e.Hash, s.index.segments[e.Segment])
+			if err != nil {
+				return err
+			}
+			seg = append(seg, data...)
 		}
 		batch = append(batch, p)
 		if len(batch) == pagesPerSegment {
@@ -212,7 +286,7 @@ func verifySegments(ctx context.Context, b ObjectBackend, idx index) error {
 		if err != nil {
 			return err
 		}
-		if len(data) < segmentHeader || string(data[:len(segmentMagic)]) != segmentMagic ||
+		if !idx.segments[key].accepts(int64(len(data))) || string(data[:len(segmentMagic)]) != segmentMagic ||
 			uint64(order.Uint32(data[len(segmentMagic):]))*PageSize+segmentHeader != uint64(len(data)) {
 			return ErrCorrupt
 		}

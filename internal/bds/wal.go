@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"os"
 	"path/filepath"
@@ -180,11 +181,79 @@ func (w *wal) headerHash(prefix []byte) Digest {
 	return Digest(h.Sum(nil))
 }
 
+// A walFrame only lives through admission or replay. Its checksum covers the
+// exact header and SHA-256 commit trailer, including the original hash chain.
+type walFrame struct {
+	offset int64
+	first  uint64
+	data   []byte
+	crc    uint32
+}
+
+// walPage is a 16-byte value, with a separate uint64 map key and Go map
+// overhead. TestWALIndexFootprint measured about 53 B per live entry at
+// 4,096 pages on Go 1.27.2 darwin/arm64, including key and map storage.
+// A frame covers at most 8,193 pages, leaving a bit for a hole.
+// Store frame-relative slots so rotation only has to subtract the WAL cut.
+type walPage struct {
+	frame int64
+	crc   uint32
+	slot  uint16
+	count uint16
+}
+
+const holeBit = 1 << 15
+
+var pageCRC = crc32.MakeTable(crc32.Castagnoli)
+
+func frameCRC(header, trailer []byte) uint32 {
+	return crc32.Update(crc32.Checksum(header, pageCRC), pageCRC, trailer)
+}
+
+func (f walFrame) location(j int, data []byte) walPage {
+	count := uint16(len(f.data) / PageSize)
+	if bytes.Equal(data, zeroPage[:]) {
+		count |= holeBit
+	}
+	return walPage{f.offset, crc32.Update(f.crc, pageCRC, data), uint16(j), count}
+}
+
+func (d walPage) hole() bool { return d.count&holeBit != 0 }
+
+// read checks the page and both frame boundaries without rereading a whole
+// multi-page request for each random lookup. Even tombstones must validate.
+// The caller pins the fd with Volume.mu (lookup) or sealMu (publication).
+func (d walPage) read(file *os.File, p uint64, dst []byte) error {
+	count := d.count &^ holeBit
+	if len(dst) != PageSize || d.frame < 0 || d.slot >= count || count > MaxRequest/PageSize+1 || p < uint64(d.slot) {
+		return ErrCorrupt
+	}
+	var header [frameHeader]byte
+	var trailer Digest
+	if _, err := file.ReadAt(header[:], d.frame); err != nil {
+		return err
+	}
+	if string(header[:4]) != frameMagic || order.Uint64(header[12:]) != p-uint64(d.slot) || order.Uint32(header[20:]) != uint32(count) {
+		return ErrCorrupt
+	}
+	start := d.frame + frameHeader
+	if _, err := file.ReadAt(dst, start+int64(d.slot)*PageSize); err != nil {
+		return err
+	}
+	if _, err := file.ReadAt(trailer[:], start+int64(count)*PageSize); err != nil {
+		return err
+	}
+	if crc32.Update(frameCRC(header[:], trailer[:]), pageCRC, dst) != d.crc || d.hole() != bytes.Equal(dst, zeroPage[:]) {
+		return ErrCorrupt
+	}
+	return nil
+}
+
 // ErrFenced is returned only before the first WriteAt. A write failure
 // may leave a partial frame and must poison the mount.
-func (w *wal) append(first uint64, payload []byte) error {
+func (w *wal) append(first uint64, payload []byte) (walFrame, error) {
 	if w.seq == ^uint64(0) {
-		return ErrFull
+		return walFrame{}, ErrFull
 	}
 	header := make([]byte, 0, frameHeader)
 	header = append(header, frameMagic...)
@@ -199,33 +268,34 @@ func (w *wal) append(first uint64, payload []byte) error {
 	digest := Digest(h.Sum(nil))
 	if w.check != nil {
 		if err := w.check(); err != nil {
-			return err
+			return walFrame{}, err
 		}
 	}
+	frame := walFrame{w.end, first, payload, frameCRC(header, digest[:])}
 	for _, part := range [][]byte{header, payload, digest[:]} {
 		if _, err := w.file.WriteAt(part, w.end); err != nil {
-			return err
+			return walFrame{}, err
 		}
 		w.end += int64(len(part))
 	}
 	w.seq++
 	w.chain = digest
-	return nil
+	return frame, nil
 }
 
-func (w *wal) next(remaining int64) (uint64, []byte, error) {
+func (w *wal) next(remaining int64) (walFrame, error) {
 	var header [frameHeader]byte
 	size := min(int64(frameHeader), remaining)
 	if _, err := w.file.ReadAt(header[:size], w.end); err != nil {
-		return 0, nil, err
+		return walFrame{}, err
 	}
 	expected := order.AppendUint64([]byte(frameMagic), w.seq+1)
 	prefix := min(size, int64(len(expected)))
 	if w.seq == ^uint64(0) || !bytes.Equal(header[:prefix], expected[:prefix]) {
-		return 0, nil, ErrCorrupt
+		return walFrame{}, ErrCorrupt
 	}
 	if size < 24 {
-		return 0, nil, io.ErrUnexpectedEOF
+		return walFrame{}, io.ErrUnexpectedEOF
 	}
 	first := order.Uint64(header[12:])
 	count := uint64(order.Uint32(header[20:]))
@@ -233,26 +303,27 @@ func (w *wal) next(remaining int64) (uint64, []byte, error) {
 	sum := w.headerHash(header[:24])
 	if count == 0 || count > MaxRequest/PageSize+1 || first >= pages || count > pages-first ||
 		!bytes.Equal(sum[:size-24], header[24:size]) {
-		return 0, nil, ErrCorrupt
+		return walFrame{}, ErrCorrupt
 	}
 	n := int64(count) * PageSize
 	if remaining < n+frameOverhead {
-		return 0, nil, io.ErrUnexpectedEOF
+		return walFrame{}, io.ErrUnexpectedEOF
 	}
 	body := make([]byte, n+sha256.Size)
 	if _, err := w.file.ReadAt(body, w.end+frameHeader); err != nil {
-		return 0, nil, err
+		return walFrame{}, err
 	}
 	hash := sha256.New()
 	hash.Write(header[:])
 	hash.Write(body[:n])
 	if !bytes.Equal(hash.Sum(nil), body[n:]) {
-		return 0, nil, ErrCorrupt
+		return walFrame{}, ErrCorrupt
 	}
+	frame := walFrame{w.end, first, body[:n], frameCRC(header[:], body[n:])}
 	w.end += n + frameOverhead
 	w.seq++
 	w.chain = Digest(body[n:])
-	return first, body[:n], nil
+	return frame, nil
 }
 
 func readWitness(dir string) (witness, error) {
@@ -294,7 +365,7 @@ func (v *Volume) replay() error {
 	w.seq, w.chain = s.Base, s.BaseChain
 	var cut int64
 	for w.end < info.Size() {
-		first, data, err := w.next(info.Size() - w.end)
+		frame, err := w.next(info.Size() - w.end)
 		if err == io.ErrUnexpectedEOF && w.seq >= s.Stable {
 			if err = w.file.Truncate(w.end); err != nil {
 				return err
@@ -317,10 +388,10 @@ func (v *Volume) replay() error {
 			cut = w.end
 		}
 		if w.seq > h.Seq {
-			if !v.fits(first, len(data)/PageSize) {
+			if !v.fits(frame.first, len(frame.data)/PageSize) {
 				return ErrFull
 			}
-			v.overlay(first, data, w.seq)
+			v.overlay(frame)
 		}
 	}
 	if w.seq < s.Stable {
@@ -330,7 +401,10 @@ func (v *Volume) replay() error {
 		if h.Seq == s.Base {
 			return w.checkpoint(v.root, h, 0)
 		}
-		return w.rotate(v.root, h, cut)
+		if err := w.rotate(v.root, h, cut); err != nil {
+			return err
+		}
+		v.rebase(cut)
 	}
 	return nil
 }

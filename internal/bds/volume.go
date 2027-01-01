@@ -31,7 +31,8 @@ type Options struct {
 	Directory, VolumeID string
 	Size, WriterEpoch   uint64
 	Create              bool
-	CachePages          int    // zero selects 16384 pages, shared by dirty and clean data
+	CachePages          int    // zero selects 32768 hot pages (128 MiB), dirty and clean combined
+	ReadAheadBytes      *int   // nil selects 256 KiB, zero disables, otherwise page-aligned 128 KiB to 1 MiB
 	AutoSeal            bool   // publish before crossing the dirty page or WAL high-water mark
 	MaxWALBytes         int64  // zero selects 256 MiB
 	MinFreeBytes        uint64 // optional free-space floor after a WAL append
@@ -41,18 +42,21 @@ type Options struct {
 // publication, dropping mu while the backend processes an immutable snapshot.
 type Volume struct {
 	opts            Options
+	readAheadPages  int
+	ioCtx           context.Context // shared fetch lifetime, independent of any one waiter
+	stopIO          context.CancelFunc
 	listenerMu      sync.Mutex // leaf lock for listener registration and lock-free interruption
 	listener        *Listener
 	listenerRetired bool
 	owner           *os.File
-	admissionMu     sync.Mutex // auto-seal writers, flush barriers and final admission close
+	admissionMu     sync.Mutex // serialize writes (including unlocked readback), flushes and final admission close
 	sealMu          sync.Mutex
 	mu              sync.RWMutex
 	log             wal
 	root            Digest
 	index           index
 	coverage        int // distinct pages in the union of the index and overlay
-	dirty           map[uint64]page
+	dirty           map[uint64]walPage
 	cache           *cache
 	quarantined     atomic.Bool
 	closing         bool
@@ -61,7 +65,14 @@ type Volume struct {
 
 func Open(ctx context.Context, o Options) (*Volume, error) {
 	if o.CachePages == 0 {
-		o.CachePages = 16384
+		o.CachePages = (128 << 20) / PageSize
+	}
+	ahead := 256 << 10
+	if o.ReadAheadBytes != nil {
+		ahead = *o.ReadAheadBytes
+		if ahead != 0 && (ahead < 128<<10 || ahead > 1<<20 || ahead%PageSize != 0) {
+			return nil, ErrRange
+		}
 	}
 	if o.MaxWALBytes == 0 {
 		o.MaxWALBytes = 256 << 20
@@ -79,7 +90,8 @@ func Open(ctx context.Context, o Options) (*Volume, error) {
 	if err != nil {
 		return nil, err
 	}
-	v := &Volume{opts: o, owner: owner, cache: newCache(o.CachePages), dirty: make(map[uint64]page)}
+	v := &Volume{opts: o, owner: owner, cache: newCache(o.CachePages), dirty: make(map[uint64]walPage),
+		readAheadPages: max(1, ahead/PageSize)}
 	v.log.dir = o.Directory
 	if o.Fence != nil {
 		v.log.check = func() error { return o.check(false) }
@@ -95,6 +107,7 @@ func Open(ctx context.Context, o Options) (*Volume, error) {
 		owner.Close()
 		return nil, err
 	}
+	v.ioCtx, v.stopIO = context.WithCancel(context.Background())
 	v.log.reclaim()
 	return v, nil
 }
@@ -172,6 +185,7 @@ func (v *Volume) retireListener(interrupt bool) *Listener {
 
 // Close releases local ownership without implicitly flushing or publishing.
 func (v *Volume) Close() error {
+	v.stopIO()
 	if l := v.retireListener(true); l != nil {
 		l.Close()
 	}
@@ -222,25 +236,77 @@ func (v *Volume) Read(ctx context.Context, off uint64, dst []byte) error {
 	if err := v.healthy(); err != nil {
 		return err
 	}
+	for {
+		root, seq, cut := v.root, v.log.seq, v.log.end
+		if err := v.readPages(ctx, off, dst, -1); err != nil {
+			return err
+		}
+		if seq == v.log.seq {
+			break
+		}
+		// A write raced a remote miss. While the same generation is
+		// installed, patch only the affected pages from its latest WAL
+		// positions under the shared lock. Retry across a generation switch.
+		if root == v.root {
+			if err := v.readPages(ctx, off, dst, cut); err != nil {
+				return err
+			}
+			break
+		}
+	}
+	return v.opts.check(true)
+}
+
+// A nonnegative cut selects only new WAL frames and never drops mu.
+func (v *Volume) readPages(ctx context.Context, off uint64, dst []byte, cut int64) error {
+	var window *flight
 	for len(dst) > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		data, err := v.lookup(ctx, off/PageSize)
+		p := off / PageSize
+		within := int(off % PageSize)
+		n := min(len(dst), PageSize-within)
+		out := dst[:n]
+		dst = dst[n:]
+		off += uint64(n)
+		d, dirty := v.dirty[p]
+		if cut >= 0 && (!dirty || d.frame < cut) {
+			continue
+		}
+		var data []byte
+		var err error
+		// Consume a verified range directly even when the entire cache
+		// is dirty or the read-ahead window exceeds its capacity.
+		if !dirty && window != nil && p-window.first < uint64(len(window.pages)) && v.index.Pages[p] == window.pages[p-window.first] {
+			data, err = v.flightPage(window, p)
+		} else {
+			var f *flight
+			data, f, err = v.lookup(ctx, p)
+			if f != nil {
+				v.mu.RUnlock()
+				err = v.wait(ctx, f)
+				v.mu.RLock()
+				if err != nil {
+					return err
+				}
+				if err = v.healthy(); err != nil {
+					return err
+				}
+				window = f
+				data, err = v.flightPage(f, p)
+			}
+		}
 		if err != nil {
 			return err
 		}
-		within := int(off % PageSize)
-		n := min(len(dst), PageSize-within)
 		if data == nil {
-			clear(dst[:n])
+			clear(out)
 		} else {
-			copy(dst[:n], data[within:within+n])
+			copy(out, data[within:within+n])
 		}
-		dst = dst[n:]
-		off += uint64(n)
 	}
-	return v.opts.check(true)
+	return ctx.Err()
 }
 
 func (v *Volume) Write(ctx context.Context, off uint64, data []byte, fua bool) error {
@@ -252,39 +318,67 @@ func (v *Volume) Trim(ctx context.Context, off, n uint64, fua bool) error {
 }
 
 func (v *Volume) fits(first uint64, count int) bool {
-	total := len(v.dirty)
 	coverage := v.coverage
 	for j := range count {
 		p := first + uint64(j)
 		if _, ok := v.dirty[p]; !ok {
-			total++
 			if _, indexed := v.index.Pages[p]; !indexed {
 				coverage++
 			}
 		}
 	}
-	return total <= v.opts.CachePages && coverage <= maxEntries
+	return coverage <= maxEntries
 }
 
 var zeroPage [PageSize]byte
 
-func (v *Volume) overlay(first uint64, data []byte, seq uint64) {
-	for len(data) > 0 {
-		v.cache.remove(first)
-		_, pinned := v.dirty[first]
-		_, indexed := v.index.Pages[first]
-		if !pinned && !indexed {
+// Install only after the entire frame reached the WAL fd and any fence
+// rollback is resolved. No page value needs to stay in memory for durability.
+func (v *Volume) overlay(f walFrame) {
+	c := v.cache
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	count := len(f.data) / PageSize
+	for j := range count {
+		p := f.first + uint64(j)
+		_, dirty := v.dirty[p]
+		_, indexed := v.index.Pages[p]
+		if !dirty && !indexed {
 			v.coverage++
 		}
-		d := page{seq: seq}
-		if !bytes.Equal(data[:PageSize], zeroPage[:]) {
-			d.data = bytes.Clone(data[:PageSize])
+		data := f.data[j*PageSize : (j+1)*PageSize]
+		d := f.location(j, data)
+		v.dirty[p] = d
+		// A late fetch must not refill even if a later seal reuses the
+		// exact same content-addressed segment and slot.
+		delete(c.loading, p)
+		c.clean.remove(p)
+		// Avoid retaining a whole request behind one cached subslice.
+		if !d.hole() && j >= count-v.opts.CachePages {
+			c.putDirty(p, bytes.Clone(data))
+		} else {
+			c.hot.remove(p)
 		}
-		v.dirty[first] = d
-		first++
-		data = data[PageSize:]
 	}
-	v.cache.resize(v.opts.CachePages - len(v.dirty))
+}
+
+// After the witness switch, keep only the latest positions in the copied
+// suffix. An overwrite or TRIM after the cut always wins, including replay
+// after a successful remote CAS with a lost local acknowledgement.
+func (v *Volume) rebase(cut int64) {
+	if cut == 0 {
+		return
+	}
+	suffix := make(map[uint64]walPage)
+	for p, d := range v.dirty {
+		if d.frame < cut {
+			v.cache.hot.remove(p)
+			continue
+		}
+		d.frame -= cut
+		suffix[p] = d
+	}
+	v.dirty = suffix
 }
 
 // An online checkpoint must drop mu before entering Seal (sealMu -> mu).
@@ -292,7 +386,7 @@ func (v *Volume) overlay(first uint64, data []byte, seq uint64) {
 // while allowing reads of the previous committed overlay during upload.
 func (v *Volume) checkpointBefore(ctx context.Context, count int, frame int64) error {
 	o := v.opts
-	if !o.AutoSeal || len(v.dirty) == 0 || count > o.CachePages || frame > o.MaxWALBytes {
+	if !o.AutoSeal || len(v.dirty) == 0 || frame > o.MaxWALBytes {
 		return nil
 	}
 	// Count even overlapping pages conservatively. A single large request
@@ -339,10 +433,8 @@ func (v *Volume) mutate(ctx context.Context, off, n uint64, data []byte, fua boo
 	if !v.valid(off, n) {
 		return ErrRange
 	}
-	if v.opts.AutoSeal {
-		v.admissionMu.Lock()
-		defer v.admissionMu.Unlock()
-	}
+	v.admissionMu.Lock()
+	defer v.admissionMu.Unlock()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if err = v.healthy(); err != nil {
@@ -396,7 +488,7 @@ func (v *Volume) mutate(ctx context.Context, off, n uint64, data []byte, fua boo
 			continue
 		}
 		var old []byte
-		old, err = v.lookup(ctx, first+uint64(j))
+		old, err = v.readForWrite(ctx, first+uint64(j))
 		if err != nil {
 			return err
 		}
@@ -411,7 +503,8 @@ func (v *Volume) mutate(ctx context.Context, off, n uint64, data []byte, fua boo
 		return err
 	}
 	before := v.log
-	if err = v.log.append(first, payload); err != nil {
+	frame, err := v.log.append(first, payload)
+	if err != nil {
 		if !errors.Is(err, ErrFenced) {
 			v.fatal = err
 		}
@@ -433,7 +526,7 @@ func (v *Volume) mutate(ctx context.Context, off, n uint64, data []byte, fua boo
 		v.log = before
 		return err
 	}
-	v.overlay(first, payload, v.log.seq)
+	v.overlay(frame)
 	if err != nil {
 		return err
 	}
@@ -455,10 +548,8 @@ func (v *Volume) barrier() error {
 
 // Flush waits for the current WAL high-water mark and durable witness.
 func (v *Volume) Flush() error {
-	if v.opts.AutoSeal {
-		v.admissionMu.Lock()
-		defer v.admissionMu.Unlock()
-	}
+	v.admissionMu.Lock()
+	defer v.admissionMu.Unlock()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if err := v.healthy(); err != nil {
@@ -477,7 +568,8 @@ func (v *Volume) Flush() error {
 
 type snapshot struct {
 	index index
-	dirty map[uint64]page
+	dirty map[uint64]walPage
+	file  *os.File
 	cut   int64
 }
 
@@ -492,7 +584,7 @@ func (v *Volume) freeze() (snapshot, error) {
 	}
 	h := indexHeader{Magic: [8]byte([]byte(indexMagic)), ID: volumeKey(v.opts.VolumeID), Size: v.opts.Size, Epoch: v.opts.WriterEpoch,
 		Seq: v.log.seq, Chain: v.log.chain, Parent: v.root}
-	return snapshot{index{h, maps.Clone(v.index.Pages)}, maps.Clone(v.dirty), v.log.end}, nil
+	return snapshot{index: index{Header: h, Pages: maps.Clone(v.index.Pages), segments: v.index.segments}, dirty: maps.Clone(v.dirty), file: v.log.file, cut: v.log.end}, nil
 }
 
 // Seal publishes a locally stable snapshot. A failed upload leaves all pins
@@ -503,6 +595,10 @@ func (v *Volume) Seal(ctx context.Context) (Digest, error) { return v.publish(ct
 func (v *Volume) publish(ctx context.Context, compact bool) (result Digest, err error) {
 	v.sealMu.Lock()
 	defer v.sealMu.Unlock()
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	unbind := context.AfterFunc(v.ioCtx, stop)
+	defer unbind()
 	ctx, cancel, err := v.opts.guarded(ctx)
 	if err != nil {
 		return Digest{}, err
@@ -529,12 +625,7 @@ func (v *Volume) publish(ctx context.Context, compact bool) (result Digest, err 
 		}
 		return parent, nil
 	}
-	if compact {
-		err = repack(ctx, o.Backend, s)
-	} else {
-		err = pack(ctx, o.Backend, s.index, s.dirty)
-	}
-	if err != nil {
+	if err = v.pack(ctx, s, compact); err != nil {
 		return Digest{}, err
 	}
 	data, err := s.index.encode()
@@ -545,7 +636,9 @@ func (v *Volume) publish(ctx context.Context, compact bool) (result Digest, err 
 	if err != nil {
 		return Digest{}, err
 	}
-	if _, err = loadObject(ctx, o.Backend, root, maxObject); err != nil {
+	// Pin exactly the verified BDSIDX01 readback, including its entry count.
+	s.index, err = loadIndex(ctx, o.Backend, Manifest{ID: s.index.Header.ID, Size: o.Size, WriterEpoch: o.WriterEpoch, Root: root})
+	if err != nil {
 		return Digest{}, err
 	}
 	if err = verifySegments(ctx, o.Backend, s.index); err != nil {
@@ -554,6 +647,9 @@ func (v *Volume) publish(ctx context.Context, compact bool) (result Digest, err 
 	if err = checkGuard(ctx); err != nil {
 		return Digest{}, err
 	}
+	if v.Quarantined() {
+		return Digest{}, ErrQuarantined
+	}
 	err = o.Backend.CompareAndSwapManifest(ctx, o.VolumeID, o.WriterEpoch, parent, root)
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -561,8 +657,8 @@ func (v *Volume) publish(ctx context.Context, compact bool) (result Digest, err 
 		v.fatal = err
 		return Digest{}, err
 	}
-	if v.fatal != nil {
-		return root, v.fatal
+	if err = v.healthy(); err != nil {
+		return root, err
 	}
 	if err = o.check(false); err != nil {
 		return Digest{}, err
@@ -571,13 +667,9 @@ func (v *Volume) publish(ctx context.Context, compact bool) (result Digest, err 
 		v.fatal = err
 		return root, err
 	}
+	v.rebase(s.cut)
+	v.cache.retire(v.index, s.index)
 	v.root, v.index = root, s.index
-	for p, d := range v.dirty {
-		if d.seq <= s.index.Header.Seq {
-			delete(v.dirty, p)
-		}
-	}
-	v.cache.resize(o.CachePages - len(v.dirty))
 	return root, nil
 }
 
@@ -585,9 +677,12 @@ func (v *Volume) publish(ctx context.Context, compact bool) (result Digest, err 
 // A concurrent write must either be included in this root or fail. The
 // caller may release the distributed lease only after a nil return error.
 func (v *Volume) SealAndClose(ctx context.Context) (root Digest, err error) {
-	stopCancel := context.AfterFunc(ctx, func() { v.retireListener(true) })
+	stopCancel := context.AfterFunc(ctx, func() {
+		v.stopIO()
+		v.retireListener(true)
+	})
+	defer stopCancel()
 	l, ok := v.stopAdmissions()
-	stopCancel()
 	if !ok {
 		return Digest{}, ErrFenced
 	}
@@ -605,10 +700,8 @@ func (v *Volume) SealAndClose(ctx context.Context) (root Digest, err error) {
 }
 
 func (v *Volume) stopAdmissions() (*Listener, bool) {
-	if v.opts.AutoSeal {
-		v.admissionMu.Lock()
-		defer v.admissionMu.Unlock()
-	}
+	v.admissionMu.Lock()
+	defer v.admissionMu.Unlock()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.closing {

@@ -18,40 +18,6 @@ import (
 // stay in the overlay and WAL, including newer tombstones.
 func (v *Volume) Compact(ctx context.Context) (Digest, error) { return v.publish(ctx, true) }
 
-func repack(ctx context.Context, b ObjectBackend, s snapshot) error {
-	// Keep only one segment of page data in staging. A dirty entry shadows
-	// the old extent even when its new value is a hole.
-	for p := range s.dirty {
-		s.index.Pages[p] = extent{}
-	}
-	batch := make(map[uint64]page, pagesPerSegment)
-	for _, p := range sortedPages(s.index.Pages) {
-		if err := checkGuard(ctx); err != nil {
-			return err
-		}
-		e := s.index.Pages[p]
-		d, changed := s.dirty[p]
-		if !changed && e.Slot != 0 {
-			data, err := getVerified(ctx, b, e.Segment, e.offset(), PageSize, e.Hash)
-			if err != nil {
-				return err
-			}
-			d.data = data
-		}
-		if d.data == nil {
-			continue
-		}
-		batch[p] = d
-		if len(batch) == pagesPerSegment {
-			if err := pack(ctx, b, s.index, batch); err != nil {
-				return err
-			}
-			clear(batch)
-		}
-	}
-	return pack(ctx, b, s.index, batch)
-}
-
 // GCPolicy names all pinned snapshots and readers in this namespace.
 // Keep the pins fixed until Sweep completes, or discard the plan and replan.
 type GCPolicy struct {
