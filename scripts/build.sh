@@ -20,7 +20,7 @@ scripts/go mod verify
 python3 scripts/check_bds_deps.py scripts/go
 mkdir -p bin
 # Stamp all version-reporting components together. This falls back to "dev" outside a git checkout.
-hbx_version=$(git describe --tags --always --dirty 2>/dev/null || echo dev)
+hbx_version=$(git describe --tags --match "v[0-9]*" --always --dirty 2>/dev/null || echo dev)
 if [ -n "${HBX_RELEASE_TAG:-}" ]; then
   test "$hbx_version" = "$HBX_RELEASE_TAG" || { echo "release tag mismatch" >&2; exit 1; }
 fi

@@ -24,6 +24,38 @@ DIGEST = hashlib.sha256(CLIENT).hexdigest()
 SUMS = "".join(f"{DIGEST}  {name}\n" for name in ASSETS)
 
 
+class ReleaseVersion(unittest.TestCase):
+    def test_cli_version_ignores_image_tag_on_same_commit(self):
+        # A checkout by commit can leave both refs as lightweight tags.
+        with tempfile.TemporaryDirectory() as directory:
+            def git(*args):
+                subprocess.run(["git", *args], cwd=directory, check=True, capture_output=True)
+
+            git("init", "-q")
+            tracked = Path(directory) / "tracked"
+            tracked.touch()
+            git("add", "tracked")
+            git(
+                "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                "-c", "commit.gpgsign=false", "commit", "-qm", "Release",
+            )
+            for tag in ("node-images-debian-slim-20270102", "v0.3.11"):
+                git("-c", "tag.gpgsign=false", "tag", tag)
+
+            for dirty in (False, True):
+                if dirty:
+                    tracked.write_text("changed\n")
+                for script in ("build.sh", "verify.sh"):
+                    with self.subTest(script=script, dirty=dirty):
+                        lines = Path(__file__).with_name(script).read_text().splitlines()
+                        (assignment,) = [line for line in lines if line.strip().startswith("hbx_version=")]
+                        version = subprocess.check_output(
+                            ["sh", "-ec", assignment + '\necho "$hbx_version"'],
+                            cwd=directory, text=True,
+                        ).strip()
+                        self.assertEqual(version, "v0.3.11-dirty" if dirty else "v0.3.11")
+
+
 class Release(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.server.calls.append(self.path)

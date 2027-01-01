@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.11] - 2027-01-01
+
+- The new node packages default to Debian Slim. Native amd64 and arm64 CI checks boot files and toolchains and rejects compressed base downloads of 100 MiB or more, including the kernel on Linux. The console can request a separate read-only toolchain layer. (#95)
+- Use `hbx node connect --upgrade` to verify a signed release against the enrolled node's trust root, keep its identity and retain approved Ubuntu environments for existing sandboxes. (#95)
+- BDS coalesces verified reads, indexes dirty WAL pages, caches verified objects, transfers durable WAL segments and stores small seals inline. (#87, #88)
+- BDS supports opt-in WAL barrier replication and fences the previous writer during same-site takeover. (#93)
+
 ## [0.3.10] - 2027-01-01
 
 - Node packages support zstd-compressed images and kernels. Debian Slim image builders are available, and `hbx create --toolchains` attaches a read-only toolchain layer on configured nodes. Existing Ubuntu images remain supported. (#91)

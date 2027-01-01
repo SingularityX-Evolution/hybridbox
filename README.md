@@ -6,7 +6,7 @@
 
 The vision is the project's headline: *share one computer, use a whole cluster*. Today that means your own and your team's machines. An open community compute pool (milestone **M3**, limited to `S0` public or sanitized workloads) and GPU passthrough with memory snapshots (milestone **M4**) are on the roadmap and are not available yet. Hybridbox is an independent open-source project, not an internal or proprietary component.
 
-**[v0.3.10 (2027-01-01)](CHANGELOG.md#0310---2027-01-01)** Creator egress now reports offline daemons in the console and returns explicit proxy errors. Node packages support zstd images and optional read-only toolchains.
+**[v0.3.11 (2027-01-01)](CHANGELOG.md#0311---2027-01-01)** The new node packages default to Debian Slim. Native CI keeps each compressed base under 100 MiB, including the Linux kernel. Use hbx node connect --upgrade for signed upgrades and hbx create --toolchains for read-only development tools.
 
 **[v0.3.9 (2027-01-01)](CHANGELOG.md#039---2027-01-01)** shows download progress, speed and estimated time remaining during installation, updates and node setup. Set `HBX_PROGRESS=0` to hide the meter.
 
@@ -71,9 +71,9 @@ irm https://hybridbox.singularity-x.ai/install.ps1 | iex
 
 Both scripts resolve the latest tag from [GitHub Releases](https://github.com/SingularityX-Evolution/hybridbox/releases), check the binary against that tag’s `SHA256SUMS` before installation, then run `hbx version`. Set `HBX_VERSION` to pin a published tag or `HBX_INSTALL_DIR` to choose the installation directory. For the source examples below, replace `bin/hbx` with `hbx` if using the installed CLI.
 
-### Homebrew and Scoop (`v0.3.10`)
+### Homebrew and Scoop (`v0.3.11`)
 
-Pinned `v0.3.10` manifests and SHA-256 digests from the release `SHA256SUMS` are in [`packaging/`](packaging/README.md). The packages install no background services or telemetry. Until Hybridbox is available in `homebrew-core` or Scoop `main`, use a local Homebrew tap or Scoop manifest.
+Pinned `v0.3.11` manifests and SHA-256 digests from the release `SHA256SUMS` are in [`packaging/`](packaging/README.md). The packages install no background services or telemetry. Until Hybridbox is available in `homebrew-core` or Scoop `main`, use a local Homebrew tap or Scoop manifest.
 
 ```sh
 # macOS (Apple Silicon) or Linux (x86-64, arm64) via a local Homebrew tap

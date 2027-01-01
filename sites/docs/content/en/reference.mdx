@@ -7,7 +7,7 @@ This page is the authoritative list of what Hybridbox does today and what is pla
 
 ## Shipped
 
-`v0.3.10` (2027-01-01) Creator egress now reports offline daemons in the console and returns explicit proxy errors. Node packages support zstd images and optional read-only toolchains.
+`v0.3.11` (2027-01-01) The new node packages default to Debian Slim. Native CI keeps each compressed base under 100 MiB, including the Linux kernel. Use hbx node connect --upgrade for signed upgrades and hbx create --toolchains for read-only development tools.
 
 `v0.3.9` (2027-01-01) adds download progress, speed and estimated time remaining during installation, updates and node setup. When a download resumes, `hbx` measures speed using only newly received bytes. If the total size is unknown, the meter shows elapsed time. Set `HBX_PROGRESS=0` to hide the meter.
 
@@ -58,7 +58,7 @@ This page is the authoritative list of what Hybridbox does today and what is pla
 | Default BDS cloud volumes on Linux Firecracker and Apple Silicon Mac VZ, `hbx create --bds`, and Web console **Volumes (BDS)** management | `v0.3.7` | `cmd/hbx/operations.go`, `sites/console` | [Storage guide](/en/docs/guides/storage/) |
 | BDS online `AutoSeal` (`128 MiB` cache, `256 MiB` WAL) and cancellation-safe NBD listener interruption (outside `mu`/`admissionMu`) | `v0.3.8` | `internal/bds/volume.go`, `internal/bds/listener.go`, `internal/agent/volume.go` | `go test -race ./internal/bds ./internal/agent` |
 | Download progress, speed and estimated time remaining during installation, updates and node setup | `v0.3.9` | `internal/dlprogress`, `scripts/install-node.sh`, `sites/landing/dist` | [CLI](/en/docs/guides/cli/) |
-| Creator egress now reports offline daemons in the console and returns explicit proxy errors. Node packages support zstd images and optional read-only toolchains. | `v0.3.10` | `internal/egress`, `internal/onboarding`, `scripts/package-node-release.py` | [CLI](/en/docs/guides/cli/) |
+| The new node packages default to Debian Slim. Native CI keeps each compressed base under 100 MiB, including the Linux kernel. Use hbx node connect --upgrade for signed upgrades and hbx create --toolchains for read-only development tools. | `v0.3.11` | `internal/onboarding`, `scripts/images`, `.github/workflows/node-images.yml` | [CLI](/en/docs/guides/cli/) |
 
 ## Roadmap
 

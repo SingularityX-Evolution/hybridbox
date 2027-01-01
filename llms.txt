@@ -10,7 +10,7 @@
 - [Creator-side egress](https://hybridbox.singularity-x.ai/en/docs/security/creator-egress/)
 - [Threat model](https://hybridbox.singularity-x.ai/en/docs/security/threat-model/)
 
-[v0.3.10 (2027-01-01)](https://github.com/SingularityX-Evolution/hybridbox/releases/tag/v0.3.10) Creator egress now reports offline daemons in the console and returns explicit proxy errors. Node packages support zstd images and optional read-only toolchains.
+[v0.3.11 (2027-01-01)](https://github.com/SingularityX-Evolution/hybridbox/releases/tag/v0.3.11) The new node packages default to Debian Slim. Native CI keeps each compressed base under 100 MiB, including the Linux kernel. Use hbx node connect --upgrade for signed upgrades and hbx create --toolchains for read-only development tools.
 
 [v0.3.9 (2027-01-01)](https://github.com/SingularityX-Evolution/hybridbox/releases/tag/v0.3.9) shows download progress, speed and estimated time remaining during installation, updates and node setup. Set HBX_PROGRESS=0 to hide the meter.
 
