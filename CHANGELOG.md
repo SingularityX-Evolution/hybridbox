@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.10] - 2027-01-01
+
+- Node packages support zstd-compressed images and kernels. Debian Slim image builders are available, and `hbx create --toolchains` attaches a read-only toolchain layer on configured nodes. Existing Ubuntu images remain supported. (#91)
+- The creator daemon retries after authentication or network failures and cleans up its managed mihomo process on exit. Use `hbx login --offline-access` to request a refresh token from a provider that supports it. (#92)
+- The console shows when your creator daemon is offline. Before a tunnel opens, the proxy reports HTTP 503 for an unavailable daemon, 403 for a policy denial or 502 for a failed upstream connection, with an `X-HBX-Egress-Error` header. (#92)
+
 ## [0.3.9] - 2027-01-01
 
 - The CLI and node installers, `hbx update` (including `--v2`) and node setup show download progress, speed and estimated time remaining. Set `HBX_PROGRESS=0` to hide the meter. The CLI measures speed from newly transferred bytes after a resume and shows elapsed time when the total is unknown.

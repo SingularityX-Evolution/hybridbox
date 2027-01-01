@@ -1,31 +1,31 @@
-# Homebrew formula for Hybridbox (hbx) v0.3.9.
-# Anchored strictly to GitHub Release v0.3.9 binaries and SHA256SUMS.
+# Homebrew formula for Hybridbox (hbx) v0.3.10.
+# Anchored strictly to GitHub Release v0.3.10 binaries and SHA256SUMS.
 # No background services, no post-install hooks, and no telemetry.
 class Hbx < Formula
   desc "Self-hosted microVM sandbox CLI for AI coding agents and developers"
   homepage "https://hybridbox.singularity-x.ai/"
-  version "0.3.9"
+  version "0.3.10"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/SingularityX-Evolution/hybridbox/releases/download/v0.3.9/hbx-darwin-arm64",
+      url "https://github.com/SingularityX-Evolution/hybridbox/releases/download/v0.3.10/hbx-darwin-arm64",
           using: :nounzip
-      sha256 "98c402beb846471e815dd1f4dcdbc6586cc041d3ef8169c069ed7366801e1e5d"
+      sha256 "f9c5de5907250ded61b4dbe5db79cf4dde41bb027ee3563752dc4c8ec5b4b18b"
     end
   end
 
   on_linux do
     on_intel do
-      url "https://github.com/SingularityX-Evolution/hybridbox/releases/download/v0.3.9/hbx-linux-amd64",
+      url "https://github.com/SingularityX-Evolution/hybridbox/releases/download/v0.3.10/hbx-linux-amd64",
           using: :nounzip
-      sha256 "e105a1f31e2b60741423da942d691b0154067d9f694fb8417703325397ededc1"
+      sha256 "cd7fff700a8b8d56350831a08d2d72e629890a45d94233fbf7f2faf441307ea5"
     end
 
     on_arm do
-      url "https://github.com/SingularityX-Evolution/hybridbox/releases/download/v0.3.9/hbx-linux-arm64",
+      url "https://github.com/SingularityX-Evolution/hybridbox/releases/download/v0.3.10/hbx-linux-arm64",
           using: :nounzip
-      sha256 "939fa2b6fe50a430e4a66c123ffb368a18d6eba6153020c430c08328bda6006e"
+      sha256 "8a980a1ab580d16d4ab83fde5e14647675cd486ca25647b1dd3a49d8ad10ba21"
     end
   end
 

@@ -7,6 +7,8 @@ description: Hybridbox 每项能力的已上线或路线图状态、首次出现
 
 ## 已上线
 
+`v0.3.10`（2027-01-01）控制台会提示创建者的 hbx daemon 已离线，代理请求失败时会返回明确的错误。节点安装包支持 zstd 压缩镜像和可选的只读工具链。
+
 `v0.3.9`（2027-01-01）在安装、更新和接入节点时显示下载进度、速度和预计剩余时间。断点续传时，`hbx` 只按本次下载的数据量计算速度。如果服务器没有提供文件大小，进度栏会显示已用时间。设置 `HBX_PROGRESS=0` 可隐藏进度。
 
 `v0.3.8`（2026-12-31）在 `hbx agent` 中启用 BDS 在线 `AutoSeal`（`128 MiB` `CachePages`、`256 MiB` WAL），防止 `>= 2–4 GiB` `mkfs.ext4` 格式化及常规检查点期间耗尽脏页或 WAL 预算；完整索引仍受 `883,009` 项上限约束（约 `3.37 GiB` 不同已覆盖页，含墓碑，见 `docs/bds-architecture.md:351-354`），超出后写入仍返回 `ErrFull`（`nbdENOSPC`）。同时通过 `admissionMu` 串行化在线检查点与 `SealAndClose`，在 `Close()` 或 `SealAndClose` 上下文取消时经专用叶锁 `listenerMu` 取出句柄并在锁外中断 NBD 监听器，无需等待卷数据锁（`mu`）或准入锁（`admissionMu`），修复并发写入导致的已知关闭等待（上下文未取消时 `SealAndClose` 仍会等待已准入写入完成）。
@@ -56,6 +58,7 @@ description: Hybridbox 每项能力的已上线或路线图状态、首次出现
 | Linux Firecracker 与 Apple Silicon Mac VZ 默认 BDS 云盘、`hbx create --bds` 与 Web 控制台**云盘 (BDS)** 管理 | `v0.3.7` | `cmd/hbx/operations.go`、`sites/console` | [存储指南](/zh/docs/guides/storage/) |
 | BDS 在线 `AutoSeal`（`128 MiB` 缓存、`256 MiB` WAL）与取消时无需等待 `mu`/`admissionMu` 的 NBD 监听器中断 | `v0.3.8` | `internal/bds/volume.go`、`internal/bds/listener.go`、`internal/agent/volume.go` | `go test -race ./internal/bds ./internal/agent` |
 | 安装、更新和接入节点时显示下载进度、速度和预计剩余时间 | `v0.3.9` | `internal/dlprogress`, `scripts/install-node.sh`, `sites/landing/dist` | [CLI](/zh/docs/guides/cli/) |
+| 控制台会提示创建者的 hbx daemon 已离线，代理请求失败时会返回明确的错误。节点安装包支持 zstd 压缩镜像和可选的只读工具链。 | `v0.3.10` | `internal/egress`, `internal/onboarding`, `scripts/package-node-release.py` | [CLI](/zh/docs/guides/cli/) |
 
 ## 路线图
 
