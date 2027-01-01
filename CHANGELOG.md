@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.9] - 2027-01-01
+
+- The CLI and node installers, `hbx update` (including `--v2`) and node setup show download progress, speed and estimated time remaining. Set `HBX_PROGRESS=0` to hide the meter. The CLI measures speed from newly transferred bytes after a resume and shows elapsed time when the total is unknown.
+- Slow binary downloads can continue while data arrives. The CLI detects 60 seconds without data. The shell installers ask curl to retry if throughput stays below 1 KiB/s for 60 seconds.
+- BDS shares verified reads, indexes dirty pages in the write-ahead log (WAL), caches verified objects, publishes durable WAL segments and stores small changes directly in the sparse index.
+- Firecracker now binds locality profiles and guest identity to BDS volumes.
+
 ## [0.3.8] - 2026-12-31
 
 - `hbx agent` now opens BDS volumes with online `AutoSeal` enabled (`CachePages` set to `128 MiB`, `MaxWALBytes` set to `256 MiB`) to prevent dirty-page and WAL exhaustion during `>= 2–4 GiB` `mkfs.ext4` formatting and normal checkpoints. The full index remains bounded at `883,009` entries (~`3.37 GiB` of distinct covered pages including tombstones; see [`docs/bds-architecture.md`](docs/bds-architecture.md)), beyond which writes still return `ErrFull` (`nbdENOSPC`).
