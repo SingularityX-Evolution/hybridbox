@@ -20,6 +20,9 @@ import (
 func TestNodeConnectRejectsUnknownAndInvalidLocalLimits(t *testing.T) {
 	for _, args := range [][]string{
 		{"node", "connect", "--unknown"},
+		{"node", "connect", "--upgrade", "--pair", "new-pair"},
+		{"node", "connect", "--upgrade", "--server", "https://other.test"},
+		{"node", "connect", "--upgrade", "--max-vms", "4"},
 		{"node", "connect", "--max-vcpu", "0"},
 		{"node", "connect", "--approval-timeout", "0s"},
 		{"node", "connect", "unexpected-positional"},

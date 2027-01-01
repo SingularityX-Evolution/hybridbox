@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"time"
 
@@ -18,7 +19,8 @@ func (a *app) nodeConnect(ctx context.Context, args []string) error {
 	server := fs.String("server", "", "public HTTPS console origin")
 	pair := fs.String("pair", "", "non-secret pairing ID from Add Node")
 	token := fs.String("token", "", "pairing ID from Add Node (alias for --pair)")
-	releaseSHA := fs.String("release-sha256", "", "expected SHA256 of the installer release envelope on first enrollment")
+	upgrade := fs.Bool("upgrade", false, "install a new signed release and restart the enrolled node service without pairing")
+	releaseSHA := fs.String("release-sha256", "", "expected SHA256 of the signed release envelope")
 	state := fs.String("state", "", "dedicated node state directory (default ~/.hbx-node)")
 	name := fs.String("name", "", "node name, defaults to normalized hostname")
 	foreground := fs.Bool("foreground", false, "run Agent in foreground instead of the user service")
@@ -40,11 +42,24 @@ func (a *app) nodeConnect(ctx context.Context, args []string) error {
 		}
 		*pair = *token
 	}
+	if *upgrade {
+		var invalid string
+		fs.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "upgrade", "state", "release-sha256":
+			default:
+				invalid = f.Name
+			}
+		})
+		if invalid != "" {
+			return fmt.Errorf("--upgrade cannot be combined with --%s", invalid)
+		}
+	}
 	if *timeout < time.Second || *timeout > time.Hour {
 		return errors.New("approval timeout must be between one second and one hour")
 	}
 	result, e := onboarding.Connect(ctx, onboarding.Options{
-		Server: *server, PairID: *pair, ReleaseSHA256: *releaseSHA, Name: *name, StateDir: *state,
+		Upgrade: *upgrade, Server: *server, PairID: *pair, ReleaseSHA256: *releaseSHA, Name: *name, StateDir: *state,
 		Foreground: *foreground, ApprovalTimeout: *timeout, Progress: a.errout, DisableDownloadProgress: a.quiet || a.json,
 		LocalLimits: protocol.NodeLimits{MaxVCPU: *cpu, MaxMemoryMiB: *mem, MaxDiskGiB: *disk, MinFreeDiskGiB: *reserve, MaxVMs: *count},
 	})

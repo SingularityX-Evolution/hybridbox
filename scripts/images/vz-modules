@@ -1,0 +1,15 @@
+VIRTIO_PCI virtio_pci
+VIRTIO_MMIO virtio_mmio
+VIRTIO_BLK virtio_blk
+VIRTIO_NET virtio_net
+VIRTIO_CONSOLE virtio_console
+HW_RANDOM_VIRTIO virtio_rng
+VIRTIO_VSOCKETS vmw_vsock_virtio_transport
+VIRTIO_FS virtiofs
+FUSE_FS fuse
+BLK_DEV_LOOP loop
+EXT4_FS ext4
+ISO9660_FS isofs
+VFAT_FS vfat
+NLS_CODEPAGE_437 nls_cp437
+NLS_ISO8859_1 nls_iso8859_1

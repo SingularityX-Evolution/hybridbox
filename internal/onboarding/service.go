@@ -235,19 +235,7 @@ func ServiceAction(ctx context.Context, state, action string) error {
 	case "install", "start":
 		return InstallService(ctx, inst)
 	case "stop":
-		if runtime.GOOS == "linux" {
-			if !systemctl(ctx, "stop", filepath.Base(inst.ServicePath)) {
-				return errors.New("could not stop the systemd user service")
-			}
-			return nil
-		}
-		if exec.CommandContext(ctx, "/bin/launchctl", "print", launchTarget(inst)).Run() != nil {
-			return nil
-		}
-		if e = exec.CommandContext(ctx, "/bin/launchctl", "bootout", launchTarget(inst)).Run(); e != nil {
-			return errors.New("could not stop the owned node Agent service")
-		}
-		return nil
+		return stopService(ctx, inst)
 	default:
 		return errors.New("node service requires install, start or stop")
 	}
@@ -385,4 +373,58 @@ func checkLinuxPrerequisites() error {
 		return errors.New("administrator-installed Firecracker host helper required")
 	}
 	return nil
+}
+
+func stopService(ctx context.Context, inst Installation) error {
+	if runtime.GOOS == "linux" {
+		if !systemctl(ctx, "stop", filepath.Base(inst.ServicePath)) {
+			return errors.New("could not stop the systemd user service")
+		}
+		return nil
+	}
+	if exec.CommandContext(ctx, "/bin/launchctl", "print", launchTarget(inst)).Run() != nil {
+		return nil
+	}
+	if e := exec.CommandContext(ctx, "/bin/launchctl", "bootout", launchTarget(inst)).Run(); e != nil {
+		return errors.New("could not stop the owned node Agent service")
+	}
+	return nil
+}
+
+// Retire only a service generated from this same installation. If the
+// manager fails after the switch, node service install can recreate the unit
+// from whichever generation is active, without re-enrolling the node.
+func (host nodeHost) retireService(ctx context.Context, state string, old, next Installation) error {
+	render := ServicePlist
+	if host.platform == "linux" {
+		render = serviceUnit
+	}
+	if _, err := render(next, state); err != nil {
+		return err
+	}
+	st, err := os.Lstat(next.ServicePath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 || old.ServicePath != next.ServicePath || old.NodeID != next.NodeID {
+		return errors.New("refusing to replace an unmanaged node service")
+	}
+	expected, err := render(old, state)
+	if err != nil {
+		return err
+	}
+	if st.Size() != int64(len(expected)) {
+		return errors.New("existing node service was customized; preserve it and review before upgrading")
+	}
+	actual, err := os.ReadFile(old.ServicePath)
+	if err != nil || !bytes.Equal(actual, expected) {
+		return errors.New("existing node service was customized; preserve it and review before upgrading")
+	}
+	if err = host.stop(ctx, old); err != nil {
+		return err
+	}
+	if current, err := os.Lstat(old.ServicePath); err != nil || !os.SameFile(st, current) {
+		return errors.New("node service changed during upgrade")
+	}
+	return os.Remove(old.ServicePath)
 }

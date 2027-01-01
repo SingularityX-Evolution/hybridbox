@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -33,9 +34,15 @@ func compressedFixture(t *testing.T, raw []byte) (Artifact, []byte) {
 }
 
 func TestZstdRangeSparseAndCache(t *testing.T) {
-	raw := make([]byte, 4<<20)
+	// APFS may eagerly allocate small gaps even after a successful seek.
+	// Exercise two 32 MiB gaps there, keeping the same allocation assertion.
+	size := 4 << 20
+	if runtime.GOOS == "darwin" {
+		size = 64 << 20
+	}
+	raw := make([]byte, size)
 	copy(raw, "start")
-	copy(raw[2<<20:], "middle")
+	copy(raw[size/2:], "middle")
 	a, data := compressedFixture(t, raw)
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

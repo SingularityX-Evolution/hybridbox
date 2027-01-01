@@ -4122,6 +4122,36 @@ test('Clash creates with an opaque profile and keeps credentials out of browser 
   assert.doesNotMatch(JSON.stringify([submitted, ui.app.createFingerprint, [...ui.stored]]), /synthetic/);
 });
 
+test('Debian Slim creation shows the node default and requests tools only on opt-in', async () => {
+  const ui = load({crypto: {randomUUID: () => 'request-tools'}});
+  onboardingOwner(ui);
+  const node = linuxNode('amd64');
+  node.creation.environment_id = 'debian-slim-amd64';
+  ui.app.data = {nodes: [node], sandboxes: [], storage: [], operations: []};
+  let submitted;
+  ui.setAPI(async (path, body) => {
+    if (path === '/api/sandboxes') { submitted = body; throw Error('rejected'); }
+    return [];
+  });
+  ui.openCreate(node.id);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(treeText(ui.node('vm-node')), /debian-slim-amd64/);
+  assert.equal(ui.node('create-toolchains').checked, false);
+  ui.node('vm-name').value = 'dev';
+  ui.node('exit-offline').checked = true;
+  ui.node('exit-offline').events.get('change')();
+  ui.node('create-toolchains').checked = true;
+  await ui.node('create-form').events.get('submit')({preventDefault() {}});
+  assert.equal(submitted.toolchains, true);
+  const detail = sharedUI();
+  detail.box.toolchains = true;
+  detail.renderDetail();
+  assert.match(treeText(detail.node('detail-info')), /\/opt\/toolchains/);
+  detail.box.toolchains = false;
+  detail.renderDetail();
+  assert.doesNotMatch(treeText(detail.node('detail-info')), /\/opt\/toolchains/);
+});
+
 function storageUI(overrides = {}) {
   const ui = load({crypto: {randomUUID: () => 'storage-request'}, ...overrides});
   onboardingOwner(ui);

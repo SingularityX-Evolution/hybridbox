@@ -83,7 +83,10 @@ func Lock(state string) (func(), error) {
 	if e := privateDir(state); e != nil {
 		return nil, e
 	}
-	path := filepath.Join(state, "connect.lock")
+	return lockStateFile(filepath.Join(state, "connect.lock"), "another node connect or service operation is active")
+}
+
+func lockStateFile(path, busy string) (func(), error) {
 	if st, e := os.Lstat(path); e == nil && (!st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0) {
 		return nil, errors.New("invalid node installation lock")
 	}
@@ -93,11 +96,15 @@ func Lock(state string) (func(), error) {
 	}
 	if e = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
 		f.Close()
-		return nil, errors.New("another node connect or service operation is active")
+		return nil, errors.New(busy)
 	}
 	return func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN); _ = f.Close() }, nil
 }
 func readPrivate(path string, out any) error {
+	path, e := metadataPath(path)
+	if e != nil {
+		return e
+	}
 	st, e := os.Lstat(path)
 	if e != nil {
 		return e
@@ -151,6 +158,10 @@ func atomicFile(path string, data []byte, mode os.FileMode) error {
 	return os.Rename(f.Name(), path)
 }
 func savePrivate(path string, v any) error {
+	path, e := metadataPath(path)
+	if e != nil {
+		return e
+	}
 	b, e := json.MarshalIndent(v, "", "  ")
 	if e != nil {
 		return e

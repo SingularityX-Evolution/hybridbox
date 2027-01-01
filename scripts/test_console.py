@@ -448,7 +448,7 @@ class ServiceTest(ServiceFixture):
         path = self.state / 'environment.json'
         self.assertEqual(self.app.snapshot()['environment'], {'id': 'env-demo', 'arch': 'arm64'})
         path.unlink()
-        self.assertEqual(self.app.snapshot()['environment'], {'id': 'ubuntu-24.04-default', 'arch': 'amd64'})
+        self.assertEqual(self.app.snapshot()['environment'], {'id': '', 'arch': ''})
         path.write_text('invalid')
         with self.assertRaises(ValueError):
             self.app.snapshot()

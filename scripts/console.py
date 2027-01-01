@@ -1594,7 +1594,9 @@ class Console:
             try:
                 env = load(lab.path / 'environment.json')
             except FileNotFoundError:
-                env = {'id': 'ubuntu-24.04-default', 'arch': 'amd64'}
+                choices = [n['creation'] for n in safe_nodes if n.get('creation')]
+                env = ({'id': choices[0]['environment_id'], 'arch': choices[0]['arch']}
+                       if len(choices) == 1 else {'id': '', 'arch': ''})
             result = {'nodes': safe_nodes, 'sandboxes': sandboxes, 'creator_egress': creator,
                     'operations': sorted([o for o in operations if o['sandbox_id'] in owned],
                                          key=lambda o: o['created_at'], reverse=True),
@@ -1841,6 +1843,9 @@ class Console:
             else:
                 return self.legacy_linux_recipe(lab, node, capability)
         compatible = [v for v in recipes if v.get('arch') == capability['arch']]
+        slim = [v for v in compatible if v.get('id') == 'debian-slim-' + capability['arch']]
+        if len(slim) == 1:
+            compatible = slim
         if len(compatible) != 1:
             raise APIError(409, 'environment_unavailable', '目标节点需要一个与运行架构匹配的已批准镜像')
         recipe = compatible[0]
@@ -2107,7 +2112,10 @@ class Console:
 
     def create(self, body):
         object_body(body, ('name', 'node_id', 'request_id', 'vcpu', 'memory_mib', 'disk_gib', 'disk',
-                           'volume_id', 'auto_bds_volume', 'egress', 'mounts', 'security_tier'))
+                           'volume_id', 'auto_bds_volume', 'egress', 'mounts', 'security_tier', 'toolchains'))
+        toolchains = body.get('toolchains', False)
+        if type(toolchains) is not bool:
+            raise APIError(400, 'invalid_request', 'toolchains must be a boolean.')
         mounts = storage_mounts(body.get('mounts', []))
         # Keep legacy profile_id requests unchanged. Control also defaults any
         # managed mount without an explicit tier to S1 at assignment time.
@@ -2168,6 +2176,8 @@ class Console:
             'auto_bds_volume': auto_bds,
             'volume_id': None if auto_bds else volume_id,
         }
+        if toolchains:
+            fingerprint['toolchains'] = True
         fp_hash = receipt_fingerprint_hash(fingerprint)
         with self.lock, self.allocation_lock():
             lab = self.lab()
@@ -2209,7 +2219,7 @@ class Console:
                         if (not intent or intent.get('name') != name or intent.get('node') != node or
                                 intent.get('security_tier', 's1') != tier or intent.get('egress', choice) != choice or
                                 intent.get('mounts', []) != mounts or
-                                intent.get('auto_bds_volume', False) != auto_bds or
+                                intent.get('toolchains', False) != toolchains or intent.get('auto_bds_volume', False) != auto_bds or
                                 (not auto_bds and intent.get('volume_id') != volume_id) or
                                 intent.get('disk_gib', 1) != disk_gib or
                                 (intent.get('vcpu', 2), intent.get('memory_mib', 2048)) != (cpu, memory)):
@@ -2246,7 +2256,7 @@ class Console:
                 if (intent.get('name') != name or intent.get('node') != node or
                         intent.get('security_tier', 's1') != tier or intent.get('egress', choice) != choice or
                         intent.get('mounts', []) != mounts or
-                        intent.get('auto_bds_volume', False) != auto_bds or
+                        intent.get('toolchains', False) != toolchains or intent.get('auto_bds_volume', False) != auto_bds or
                         (not auto_bds and intent.get('volume_id') != volume_id) or
                         intent.get('disk_gib', 1) != disk_gib or
                         (intent.get('vcpu', 2), intent.get('memory_mib', 2048)) != (cpu, memory)):
@@ -2385,6 +2395,8 @@ class Console:
                       'vcpu': cpu, 'memory_mib': memory, 'attempt_id': intent_attempt_id,
                       'pre_operation': True, 'dispatch_state': 'dispatched'}
             intent_uid_val = self.intent_uid(intent, 'create')
+            if toolchains:
+                intent['toolchains'] = True
             if disk_gib != 1:
                 intent['disk_gib'] = disk_gib
             if auto_bds:
@@ -2433,6 +2445,8 @@ class Console:
                     payload = {'name': name, 'node_id': node, 'runtime': capability['runtime'],
                                'environment': load(environment), 'network_policy': policy, 'mounts': mounts,
                                'resources': {'vcpu': cpu, 'memory_mib': memory, 'disk_gib': disk_gib}}
+                    if toolchains:
+                        payload['toolchains'] = True
                     if volume_id:
                         payload['volume_id'] = volume_id
                     if send_tier:
@@ -2442,6 +2456,8 @@ class Console:
                     cli_args = ['create', name, *flags, '--no-wait', '--node', node, '--runtime', capability['runtime'],
                                 '--environment', str(environment), '--cpu', str(cpu),
                                 '--memory', str(memory), '--disk', str(disk_gib), '--idempotency-key', key]
+                    if toolchains:
+                        cli_args.append('--toolchains')
                     if volume_id:
                         cli_args.extend(['--volume', volume_id])
                     op = lab.cli(*cli_args)

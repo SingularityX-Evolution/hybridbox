@@ -165,6 +165,38 @@ class LinuxConsoleTest(ServiceFixture):
                 self.node['access_verified_at'] = '0001-01-01T00:00:00Z'
                 self.assertIsNone(self.app.snapshot()['nodes'][0]['creation'])
 
+    def test_slim_default_and_optional_tools(self):
+        old = {**self.recipe, 'id': 'ubuntu-2404-amd64', 'image': 'https://images.example/rootfs.ext4',
+               'kernel': 'https://images.example/vmlinux'}
+        old.pop('helper_path')
+        slim = {**old, 'id': 'debian-slim-amd64', 'image': old['image'] + '.zst', 'kernel': old['kernel'] + '.zst'}
+        self.node.update(owner_kind='project', owner='enterprise', access_lease_epoch=2,
+                         access_verified_at=self.node['last_seen'], lease={'epoch': 2},
+                         status={'phase': 'ready', 'environments': [old, slim]})
+        (self.state / 'environment.json').unlink()
+        view = self.app.snapshot()
+        self.assertEqual(view['nodes'][0]['creation']['environment_id'], slim['id'])
+        self.assertEqual(view['environment'], {'id': slim['id'], 'arch': 'amd64'})
+        self.assert_api('invalid_request', self.app.create, {**self.body(), 'toolchains': 1})
+        self.app.create({**self.body(), 'toolchains': True})
+        command = next(c for c in self.lab.calls if c[0] == 'create')
+        self.assertIn('--toolchains', command)
+        self.assertEqual(json.loads(Path(command[command.index('--environment') + 1]).read_text()), slim)
+        self.assertTrue(self.lab.saved[-1]['create_intents'][0]['toolchains'])
+
+    def test_toolchains_direct_control_payload(self):
+        calls = []
+
+        def request(method, path, payload, key):
+            calls.append((method, path, payload, key))
+            return 202, {'id': 'op-create', 'sandbox_id': 'box-test', 'state': 'pending'}
+
+        self.app.control_request = request
+        self.app.create({**self.body(), 'toolchains': True, 'security_tier': 's1'})
+        self.assertEqual(calls[0][1], '/v1/sandboxes')
+        self.assertIs(calls[0][2]['toolchains'], True)
+        self.assert_api('idempotency_conflict', self.app.create, {**self.body(), 'security_tier': 's1'})
+
     def test_shared_linux_node_uses_advertised_https_kernel_and_image(self):
         recipe = {**self.recipe, 'image': 'https://images.example/rootfs.ext4',
                   'kernel': 'https://images.example/vmlinux'}

@@ -37,7 +37,7 @@ export E2FSPROGS_FAKE_TIME=$SOURCE_DATE_EPOCH
 export TZ=UTC LC_ALL=C
 mkdir -m 700 -- "$stage/out"
 mkdir "$stage/context"
-cp "$here"/Dockerfile "$here"/*.sh "$here"/*.service "$here"/hbx-seed-init "$stage/context/"
+cp "$here"/Dockerfile "$here"/*.sh "$here"/*.service "$here"/hbx-seed-init "$here"/vz-modules "$stage/context/"
 if [ "$kind" = firecracker ]; then
     test -f "$3"
     case "$arch" in amd64) machine=62 ;; arm64) machine=183 ;; esac
@@ -45,10 +45,14 @@ if [ "$kind" = firecracker ]; then
     install -m755 "$3" "$stage/context/sbx-guest-helper"
     cp "$here"/../../images/cow/hybridbox-init "$here"/../../images/cow/hybridbox-seed "$stage/context/"
 fi
+# Leave unset image arguments at their digest-pinned Dockerfile defaults.
+set --
+if [ -n "${BASE:-}" ]; then set -- "$@" --build-arg BASE; fi
+if [ -n "${NODE:-}" ]; then set -- "$@" --build-arg NODE; fi
+if [ -n "${UV:-}" ]; then set -- "$@" --build-arg UV; fi
 docker build --platform "linux/$arch" --target "$kind" --iidfile "$stage/id" \
     --build-arg SOURCE_DATE_EPOCH --build-arg SNAPSHOT="${SNAPSHOT:-20260101T000000Z}" \
-    --build-arg BASE="${BASE:-debian:bookworm-slim}" --build-arg NODE="${NODE:-node:22.22.0-bookworm-slim}" \
-    --build-arg UV="${UV:-ghcr.io/astral-sh/uv:0.9.21}" "$stage/context"
+    "$@" "$stage/context"
 container=$(docker create "$(cat "$stage/id")" /bin/true)
 docker export -o "$stage/export.tar" "$container"
 docker rm "$container" >/dev/null
