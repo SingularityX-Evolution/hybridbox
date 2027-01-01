@@ -1,15 +1,21 @@
 #!/bin/sh
 set -eu
-# In the build container the layer is still a directory. Exercise the exact
-# activation body without requiring privileged mounts or downloading packages.
-sed '1,/^if findmnt /d; $d' /etc/profile.d/hbx-toolchains.sh > /tmp/activate
-. /tmp/activate
+if [ "${HBX_CHECK_MOUNT:-}" = 1 ]; then
+    findmnt -rn -M /opt/toolchains -t ext4 -O ro,nodev,nosuid
+    . /etc/profile.d/hbx-toolchains.sh
+else
+    # Docker build has a directory instead of a mounted guest disk.
+    sed '1,/^if findmnt /d; $d' /etc/profile.d/hbx-toolchains.sh > /tmp/activate
+    . /tmp/activate
+fi
 cd /tmp
 python3 -c 'import ssl, sys; assert sys.executable.startswith("/opt/toolchains/")'
 uv --version
 node -e 'if (process.versions.node.split(".")[0] !== "22") process.exit(1)'
 npm --version
 go version
+gcc --version
+rustc --version
 cargo --version
 printf 'fn main() {}\n' > main.rs
 rustc main.rs

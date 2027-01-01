@@ -1,0 +1,66 @@
+package onboarding
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+)
+
+// Never replace the files referenced by existing Firecracker overlay records.
+const LinuxSlimKernelPath = "/var/lib/hybridbox/images/debian-slim/vmlinux"
+
+func (r Release) hostFile(name string) string {
+	if r.Environment.ID == "debian-slim-"+r.Arch {
+		switch name {
+		case "kernel":
+			return LinuxSlimKernelPath
+		case "image":
+			return "/var/lib/hybridbox/images/debian-slim/rootfs.ext4"
+		}
+	}
+	return linuxHostFile(name)
+}
+
+// Retain the exact node-approved Ubuntu pair, including its original local
+// paths. A stopped VZ instance can still boot from its private disk even when
+// the original download is gone. Never synthesize approval from a VM request.
+func installCatalog(state string, local, source protocol.Environment) error {
+	localPath := filepath.Join(state, "environments.json")
+	sourcePath := filepath.Join(state, "source-environments.json")
+	locals, sources := []protocol.Environment{local}, []protocol.Environment{source}
+	if local.ID == "debian-slim-"+local.Arch {
+		var old, published []protocol.Environment
+		for file, dst := range map[string]*[]protocol.Environment{localPath: &old, sourcePath: &published} {
+			if err := readPrivate(file, dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+		legacy := "ubuntu-2404-" + local.Arch
+		for _, e := range old {
+			if e.ID == legacy {
+				locals = append(locals, e)
+			}
+		}
+		for _, e := range published {
+			if e.ID == legacy {
+				sources = append(sources, e)
+			}
+		}
+		if len(locals) != len(sources) || len(locals) > 2 {
+			return errors.New("incomplete or duplicate legacy environment")
+		}
+		if len(locals) == 2 {
+			l, p := locals[1], sources[1]
+			p.Image = l.Image
+			if l != p || l.Arch != local.Arch || l.Image == local.Image || l.HelperPath != "" || !validArtifactURL(sources[1].Image) {
+				return errors.New("inconsistent legacy environment")
+			}
+		}
+	}
+	if err := savePrivate(localPath, locals); err != nil {
+		return err
+	}
+	return savePrivate(sourcePath, sources)
+}

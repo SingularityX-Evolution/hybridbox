@@ -33,6 +33,39 @@ class NodeReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Invalid'):
             package.zstd_metadata(path)
 
+    def test_base_budget_includes_kernel_and_rejects_exact_limit(self):
+        package.check_base_size(104857598, 1)
+        with self.assertRaisesRegex(ValueError, '100 MiB'):
+            package.check_base_size(104857599, 1)
+        with self.assertRaisesRegex(ValueError, '100 MiB'):
+            package.check_base_size(104857600)
+
+    @unittest.skipUnless(shutil.which('zstd'), 'zstd CLI unavailable')
+    def test_native_image_manifest_round_trip(self):
+        incoming = self.root / 'incoming'
+        incoming.mkdir()
+        output = self.root / 'images-out'
+        for arch in ('amd64', 'arm64'):
+            names = [f'rootfs-linux-{arch}.ext4', f'vmlinux-linux-{arch}', f'toolchains-linux-{arch}.ext4']
+            if arch == 'arm64':
+                names.append('debian-slim-arm64.img')
+            rows = []
+            for name in names:
+                raw = name.encode()
+                path = incoming / (name + '.zst')
+                path.write_bytes(subprocess.check_output(['zstd', '-qc'], input=raw))
+                rows.append(f'{path.name}\t{package.digest(path)}\t{len(raw)}\t{hashlib.sha256(raw).hexdigest()}\n')
+            (incoming / f'verified-{arch}.tsv').write_text(''.join(rows))
+        subprocess.run(['python3', Path(__file__).with_name('images') / 'manifest.py', incoming, output], check=True)
+        subprocess.run(['python3', SPEC.origin, '--verify-node-images', output], check=True, capture_output=True)
+        self.assertEqual(len((output / 'SHA256SUMS').read_text().splitlines()), 8)
+        path = output / 'node-images-manifest.json'
+        data = json.loads(path.read_text())
+        data['artifacts']['debian-slim-arm64.img.zst']['unpacked_sha256'] = 'a' * 64
+        path.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, 'mismatch'):
+            package.verify_node_images(output)
+
     def test_origin_rejects_script_injection_and_insecure_transport(self):
         for origin in ['http://example.test', 'https://example.test/path', "https://example.test/'", 'https://user:secret@example.test', 'https://example.test/?token=secret']:
             with self.subTest(origin=origin), self.assertRaises(ValueError):
@@ -171,6 +204,8 @@ class NodeReleaseTests(unittest.TestCase):
                 manifest = json.loads(payload)
                 self.assertEqual(target, manifest['os'] + '/' + manifest['arch'])
                 self.assertEqual(manifest['arch'], manifest['environment']['arch'])
+                expected_id = 'ubuntu-2404-' + manifest['arch'] if target.startswith('linux/') else args.environment_id
+                self.assertEqual(manifest['environment']['id'], expected_id)
                 runtime = 'kernel' if target.startswith('linux/') else 'lima'
                 self.assertEqual({item['name'] for item in manifest['artifacts']},
                                  {'hbx', 'image', 'guest-helper', runtime} |
@@ -227,6 +262,8 @@ class NodeReleaseTests(unittest.TestCase):
                 for target, release in packed['releases'].items():
                     m = json.loads(base64.b64decode(release['payload']))
                     by_name = {a['name']: a for a in m['artifacts']}
+                    expected_id = ('ubuntu-2404-arm64' if target == 'linux/arm64' else 'debian-slim-' + m['arch'])
+                    self.assertEqual(m['environment']['id'], expected_id)
                     self.assertEqual(by_name['hbx']['format'], 'file')
                     self.assertEqual('toolchains' in by_name, target != 'linux/amd64')
                     for name, item in by_name.items():

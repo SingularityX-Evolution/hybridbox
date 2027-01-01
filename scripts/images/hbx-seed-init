@@ -23,14 +23,22 @@ firecracker)
 macvz)
     seed=/mnt/lima-cidata
     mkdir -p "$seed"
-    udevadm settle --timeout=15
-    dev=$(blkid -L cidata || blkid -L CIDATA)
+    # The ISO may appear after the initial udev queue has drained.
+    attempts=0
+    until dev=$(blkid -L cidata || blkid -L CIDATA); do
+        attempts=$((attempts + 1))
+        test "$attempts" -lt 15
+        sleep 1
+    done
     case "$(blkid -s TYPE -o value "$dev")" in
         iso9660) opts=mode=0700,dmode=0700,overriderockperm ;;
         vfat) opts=umask=0077 ;;
         *) exit 1 ;;
     esac
     mount -o "ro,nodev,nosuid,exec,$opts" "$dev" "$seed"
+    for file in meta-data user-data boot.sh lima.env param.env etc_environment; do
+        test -f "$seed/$file"
+    done
     host=$(awk '$1=="local-hostname:" {print $2}' "$seed/meta-data")
     case "$host" in ''|-*|*[!a-zA-Z0-9.-]*) exit 1 ;; esac
     # A provisioned capsule owns its hostname and hosts file on later boots.

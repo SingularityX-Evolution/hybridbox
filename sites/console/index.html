@@ -306,6 +306,8 @@
     </fieldset>
     <div class="pair"><div><label for="create-cpu">vCPU</label><input id="create-cpu" type="number" min="1" step="1" value="2" aria-describedby="create-sizing-help" required></div><div><label for="create-ram" data-i18n="create.memory">内存（MiB）</label><input id="create-ram" type="number" min="512" step="256" value="2048" aria-describedby="create-sizing-help" required></div></div>
     <p id="create-sizing-help" class="help"></p>
+    <label><input type="checkbox" id="create-toolchains" aria-describedby="toolchains-help"> <span data-i18n="create.toolchains">挂载开发工具链</span></label>
+    <p id="toolchains-help" class="help" data-i18n="create.toolchainsHelp">节点首次使用时下载 Python、uv、Node.js 22、Go、Rust 和 C/C++ 工具，挂载到只读的 /opt/toolchains。</p>
     <fieldset class="egress-choice workspace-disk-choice" id="workspace-disk-fieldset">
       <legend data-i18n="create.disk.title">/workspace 磁盘模式</legend>
       <label><input type="radio" id="disk-mode-bds" name="workspace_disk" value="bds"><span data-i18n="create.disk.bds">BDS 云盘（推荐 · 休眠零占盘）</span><span id="disk-bds-unavailable" class="quiet" data-i18n="create.disk.bdsUnavailable" hidden>（当前节点不支持）</span></label>

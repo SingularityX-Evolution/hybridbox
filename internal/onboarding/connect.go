@@ -402,6 +402,9 @@ func install(ctx context.Context, o Options, a Attempt, r Release, nodeID string
 		return inst, e
 	}
 	files := knownArtifactFiles(r.OS, r.Arch)
+	if r.OS == "darwin" && r.Environment.ID == "debian-slim-"+r.Arch {
+		files["image"] = "debian-slim.img"
+	}
 	if err := prepareComponents(ctx, o, r, dir, files, limits, report); err != nil {
 		return inst, err
 	}
@@ -424,15 +427,18 @@ func install(ctx context.Context, o Options, a Attempt, r Release, nodeID string
 	source := r.Environment
 	environment.Image = filepath.Join(dir, files["image"])
 	if r.OS == "linux" {
-		environment.Image = linuxHostFile("image")
-		environment.Kernel = linuxHostFile("kernel")
+		environment.Image = r.hostFile("image")
+		environment.Kernel = r.hostFile("kernel")
 		// Legacy control reconstructs the plain kernel URL from the image.
 		// Keep the actual public URL when the kernel itself is compressed.
-		if !strings.HasSuffix(source.Kernel, ".zst") {
+		if environment.Kernel == LinuxKernelPath && !strings.HasSuffix(source.Kernel, ".zst") {
 			source.Kernel = environment.Kernel
 		}
 	}
-	for name, v := range map[string]any{"environments.json": []protocol.Environment{environment}, "source-environments.json": []protocol.Environment{source}, "limits.json": limits, "relay.json": json.RawMessage(r.RelayRegion)} {
+	if err := installCatalog(o.StateDir, environment, source); err != nil {
+		return inst, err
+	}
+	for name, v := range map[string]any{"limits.json": limits, "relay.json": json.RawMessage(r.RelayRegion)} {
 		if e := savePrivate(filepath.Join(o.StateDir, name), v); e != nil {
 			return inst, e
 		}
@@ -474,7 +480,7 @@ func prepareComponents(ctx context.Context, o Options, r Release, dir string, fi
 		if r.OS == "linux" && (item.Name == "image" || item.Name == "kernel" || item.Name == "firecracker-helper") {
 			// The privileged runtime accepts only root-owned host components.
 			// Never write or elevate privileges to replace those files here.
-			host := linuxHostFile(item.Name)
+			host := r.hostFile(item.Name)
 			if matchesFile(host, item.installed()) {
 				continue
 			}

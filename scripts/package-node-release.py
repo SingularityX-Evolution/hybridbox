@@ -18,6 +18,7 @@ import shutil
 import ssl
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -211,6 +212,35 @@ def zstd_metadata(source):
     return dict(format='zst', unpacked_size=size, unpacked_sha256=raw.hexdigest())
 
 
+BASE_LIMIT = 104857600
+
+
+def check_base_size(image, kernel=0):
+    if image + kernel >= BASE_LIMIT:
+        raise ValueError('Compressed node base and kernel must be smaller than 100 MiB')
+
+
+def verify_node_images(directory):
+    """Recheck the native jobs' compressed and raw digests with the release decoder."""
+    expected = {'debian-slim-arm64.img.zst'}
+    for arch in ('amd64', 'arm64'):
+        expected.update({f'rootfs-linux-{arch}.ext4.zst', f'vmlinux-linux-{arch}.zst',
+                         f'toolchains-linux-{arch}.ext4.zst'})
+    manifest = json.loads(regular(directory / 'node-images-manifest.json').read_text())
+    artifacts = manifest['artifacts']
+    if set(artifacts) != expected or {p.name for p in directory.glob('*.zst')} != expected:
+        raise ValueError('Incomplete or unexpected image set')
+    for name in sorted(expected):
+        path = regular(directory / name)
+        metadata = dict(size=path.stat().st_size, sha256=digest(path), **zstd_metadata(path))
+        if metadata != artifacts[name] or metadata['size'] + metadata['unpacked_size'] > BUDGET:
+            raise ValueError('Image metadata or installer budget mismatch: ' + name)
+    check_base_size(artifacts['debian-slim-arm64.img.zst']['size'])
+    for arch in ('amd64', 'arm64'):
+        check_base_size(artifacts[f'rootfs-linux-{arch}.ext4.zst']['size'],
+                        artifacts[f'vmlinux-linux-{arch}.zst']['size'])
+
+
 def components(args, target, relay, public_origin):
     system, arch = target.split('/')
     suffix = target.replace('/', '-')
@@ -258,8 +288,7 @@ def components(args, target, relay, public_origin):
     for name in ('image', 'kernel', 'toolchains'):
         if name in sources and sources[name].suffix == '.zst':
             if name == 'image':
-                if sizes[name] >= 100 * 2**20:
-                    raise ValueError('Compressed node base must be smaller than 100 MiB')
+                check_base_size(sizes[name], sizes.get('kernel', 0))
                 environment_id = f'debian-slim-{arch}'
                 if system == 'darwin':
                     names[name] = 'debian-slim-arm64.img'
@@ -396,6 +425,12 @@ def package(args):
 
 
 def main():
+    if sys.argv[1:2] == ['--verify-node-images']:
+        verify = argparse.ArgumentParser(description=verify_node_images.__doc__)
+        verify.add_argument('--verify-node-images', type=Path, required=True)
+        verify_node_images(verify.parse_args().verify_node_images)
+        print('Verified all seven compressed node images and raw digests')
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--version', required=True)
     parser.add_argument('--origin', required=True)

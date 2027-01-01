@@ -1,0 +1,128 @@
+name: Native node images
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/images/**'
+      - 'scripts/package-node-release.py'
+      - 'scripts/test_image_builders.py'
+      - 'scripts/test_package_node_release.py'
+      - '.github/workflows/node-images.yml'
+      - 'images/manifest.json'
+      - 'images/cow/hybridbox-*'
+  workflow_dispatch:
+    inputs:
+      publish_tag:
+        description: 'Optional image release tag, for example node-images-debian-slim-v1'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libelf-dev libssl-dev libncurses-dev build-essential \
+            e2fsprogs fdisk dosfstools mtools zstd initramfs-tools-core kmod jq xz-utils
+          echo "WORK=$RUNNER_TEMP/images" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/images" artifacts
+          test "$(dpkg --print-architecture)" = "$ARCH"
+      - name: Build native Firecracker kernel and guest helper
+        run: |
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$WORK/sbx-guest-helper" ./cmd/sbx-guest-helper
+          scripts/images/build-firecracker-kernel.sh "$ARCH" "$WORK/kernel"
+      - name: Build Debian Slim and read-only tools
+        run: |
+          sudo scripts/images/build-debian-slim-firecracker.sh "$ARCH" "$WORK/firecracker" "$WORK/sbx-guest-helper"
+          if [ "$ARCH" = arm64 ]; then
+            sudo scripts/images/build-debian-slim-macvz.sh "$ARCH" "$WORK/macvz"
+          fi
+          sudo scripts/images/build-toolchains-layer.sh "$ARCH" "$WORK/toolchains"
+      - name: Verify disks, size limits and native toolchain smoke tests
+        run: |
+          sudo unshare --mount --propagation private scripts/images/verify-native.sh "$ARCH" "$WORK"
+          sudo chown -R "$(id -u):$(id -g)" "$WORK"
+          mv "$WORK"/*/*.zst "$WORK"/verified-*.tsv artifacts/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.arch }}
+          path: artifacts/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  finalize:
+    needs: native
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          merge-multiple: true
+          path: incoming
+      - name: Check native digests with the release packager
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zstd
+          python3 scripts/images/manifest.py incoming images-out
+          (cd images-out && sha256sum -c SHA256SUMS)
+          python3 scripts/package-node-release.py --verify-node-images images-out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: node-images
+          path: images-out/
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: finalize
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_tag != '' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: node-images
+          path: images-out
+      - name: Publish without changing the latest CLI release
+        env:
+          TAG: ${{ inputs.publish_tag }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          case "$TAG" in v*|V*|-*|*[!a-zA-Z0-9._-]*) echo 'Invalid or reserved CLI release tag' >&2; exit 1 ;; esac
+          git check-ref-format "refs/tags/$TAG"
+          (cd images-out && sha256sum -c SHA256SUMS)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --latest=false
+            gh release upload "$TAG" images-out/* --clobber
+          else
+            gh release create "$TAG" images-out/* --target "$GITHUB_SHA" --latest=false --title "$TAG" --notes "Debian Slim node images for $GITHUB_SHA"
+          fi

@@ -271,6 +271,9 @@ func sameKernel(source, local protocol.Environment) bool {
 		return true
 	}
 	kernel := onboarding.LinuxKernelURL(source.Image, source.Arch)
+	if local.Kernel == onboarding.LinuxSlimKernelPath && local.ID == "debian-slim-"+local.Arch {
+		return kernel != "" && (source.Kernel == kernel || source.Kernel == kernel+".zst")
+	}
 	return local.Kernel == onboarding.LinuxKernelPath && kernel != "" && source.Kernel == kernel+".zst"
 }
 

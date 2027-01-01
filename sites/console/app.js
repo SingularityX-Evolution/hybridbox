@@ -3326,8 +3326,9 @@ function openCreate(nodeID) {
   clearMountRows();
   syncMountOptions();
   loadExits();
-  $('vm-node').replaceChildren(); for (const node of app.data.nodes.filter(usableNode)) { const choice = nodeCreation(node); const option = el('option', '', `${node.name} · ${choice.runtime} / ${choice.arch}`); option.value = node.id; $('vm-node').append(option); }
+  $('vm-node').replaceChildren(); for (const node of app.data.nodes.filter(usableNode)) { const choice = nodeCreation(node); const option = el('option', '', `${node.name} · ${choice.runtime} / ${choice.arch}${choice.environment_id ? ' · ' + choice.environment_id : ''}`); option.value = node.id; $('vm-node').append(option); }
   if (nodeID && app.data.nodes.some(node => node.id === nodeID && usableNode(node))) $('vm-node').value = nodeID;
+  $('create-toolchains').checked = false;
   $('create-cpu').value = '2'; $('create-ram').value = '2048'; showSizing('create', creationSizing());
   syncCreateDiskMode({reset: true});
   if (nodeBDSEligible(nodeFor($('vm-node').value))) void loadCreateVolumes();
@@ -3387,7 +3388,7 @@ function renderDetail() {
     exitValue.replaceChildren(el('span', '', t('detail.egress.offline')), el('p', 'help', t('detail.egress.recover')));
   }
   info.append(el('dt', '', t('create.egress.title')), exitValue);
-  for (const [key, value] of [['vCPU', sandbox.resources?.vcpu || 0], [t('detail.memory'), (sandbox.resources?.memory_mib || 0) / 1024 + ' GiB'], [t('detail.disk'), (sandbox.resources?.disk_gib ?? '—') + ' GiB'], [t('detail.environment'), sandbox.environment?.id || t('detail.environment.default')], [t('detail.node'), node?.name || short(sandbox.node_id)], [t('detail.connection'), node?.revoked ? t('node.state.revoked') : node?.online ? t('node.state.online') : t('node.state.offline')], [t('detail.runtime'), live`${runtimeLabel(sandbox.runtime)} · ${sandbox.environment?.arch || '—'}`], [t('detail.readiness'), labels[lower(sandbox.readiness)] || sandbox.readiness || t('state.unchecked')], [t('detail.owner'), sandbox.owner ? personName(sandbox.owner) : t('detail.owner.none')], [t('detail.access'), accessLabel(sandbox)]]) info.append(el('dt', '', key), el('dd', '', value));
+  for (const [key, value] of [['vCPU', sandbox.resources?.vcpu || 0], [t('detail.memory'), (sandbox.resources?.memory_mib || 0) / 1024 + ' GiB'], [t('detail.disk'), (sandbox.resources?.disk_gib ?? '—') + ' GiB'], [t('detail.environment'), sandbox.environment?.id || t('detail.environment.default')], [t('detail.toolchains'), t(sandbox.toolchains ? 'detail.toolchainsOn' : 'detail.toolchainsOff')], [t('detail.node'), node?.name || short(sandbox.node_id)], [t('detail.connection'), node?.revoked ? t('node.state.revoked') : node?.online ? t('node.state.online') : t('node.state.offline')], [t('detail.runtime'), live`${runtimeLabel(sandbox.runtime)} · ${sandbox.environment?.arch || '—'}`], [t('detail.readiness'), labels[lower(sandbox.readiness)] || sandbox.readiness || t('state.unchecked')], [t('detail.owner'), sandbox.owner ? personName(sandbox.owner) : t('detail.owner.none')], [t('detail.access'), accessLabel(sandbox)]]) info.append(el('dt', '', key), el('dd', '', value));
   text('detail-node-label', live`${node?.name || short(sandbox.node_id)} · ${runtimeLabel(sandbox.runtime)}`);
   const technical = $('detail-technical'); technical.replaceChildren(); for (const [key, value] of [[t('detail.id'), sandbox.id], [t('node.id'), sandbox.node_id], [t('detail.ownerId'), sandbox.owner || '—'], [t('detail.desired'), labels[lower(sandbox.desired)] || sandbox.desired], [t('detail.generation'), sandbox.generation], [t('detail.bootId'), sandbox.boot_id || '—']]) technical.append(el('dt', '', key), el('dd', 'mono', value));
   }
@@ -4345,7 +4346,8 @@ $('create-form').addEventListener('submit', async event => {
       $('exit-url').value = '';
       egress.profile_id = sealedExit;
     }
-    const fingerprint = JSON.stringify([name, nodeID, sizing, egress, mounts, tier, diskPayload]); if (app.createFingerprint && app.createFingerprint !== fingerprint) app.createRequest = crypto.randomUUID(); app.createFingerprint = fingerprint; const operation = await api('/api/sandboxes', {name, node_id: nodeID, egress, ...sizing, ...diskPayload, ...(mounts.length ? {mounts, security_tier: tier} : {}), request_id: app.createRequest}); $('create-dialog').close(); $('vm-name').value = ''; changeView('sandboxes'); toast(t('toast.creating', {name})); await refresh(); if (operation.sandbox_id && app.data.sandboxes.some(s => s.id === operation.sandbox_id)) select(operation.sandbox_id); }
+    const toolchains = $('create-toolchains').checked;
+    const fingerprint = JSON.stringify([name, nodeID, sizing, egress, mounts, tier, diskPayload, toolchains]); if (app.createFingerprint && app.createFingerprint !== fingerprint) app.createRequest = crypto.randomUUID(); app.createFingerprint = fingerprint; const operation = await api('/api/sandboxes', {name, node_id: nodeID, egress, ...sizing, ...diskPayload, ...(toolchains ? {toolchains: true} : {}), ...(mounts.length ? {mounts, security_tier: tier} : {}), request_id: app.createRequest}); $('create-dialog').close(); $('vm-name').value = ''; changeView('sandboxes'); toast(t('toast.creating', {name})); await refresh(); if (operation.sandbox_id && app.data.sandboxes.some(s => s.id === operation.sandbox_id)) select(operation.sandbox_id); }
   catch (error) {
     if (error?.volumeId) {
       const uncertain = Boolean(error.uncertain || error.code === 'result_unknown' || !error.status || error.status >= 500);

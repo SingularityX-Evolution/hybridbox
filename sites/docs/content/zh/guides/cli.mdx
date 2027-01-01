@@ -70,6 +70,8 @@ hbx delete dev-box --wait
 
 - BDS 已在控制面、Linux Firecracker 节点包及 macOS 14+ Lima（`mac-vz` 原生 VZ NBD）中默认启用，要求目标节点为上报支持 BDS 的项目托管节点（`owner_kind=project`）。使用 `hbx create dev-box --egress offline --bds --disk 16 --wait` 可自动新建与 `--disk` 等大的 BDS 卷并挂载，或用 `hbx volume ls` 查看已有卷后执行 `hbx create --volume VOLUME_ID --node NODE --egress offline --wait`（`--bds` 与 `--volume` 互斥，且不可与显式 `--idempotency-key` 组合；如需稳定幂等重试，请先 `hbx volume create` 建卷再用 `--volume` 与 `--idempotency-key` 重试）。[BDS](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/bds-architecture.md) 会将 `/dev/vdb`（`ext4`）自动挂载到 `/workspace`，仅对未初始化空卷首次格式化，绝不重格式化已有卷。若建卷成功但创建沙箱失败，错误信息会报告 `volume_id`：确定 4xx 拒绝时可用 `--volume` 重试或用 `hbx volume delete VOLUME_ID --yes` 清理；若为超时、5xx 或结果未知的异步操作，请先执行 `hbx operations OP_ID --wait` 和 `hbx volume get VOLUME_ID` 核对，切勿立即复用或删除。执行 `hbx volume recover-fence` 前须先确认旧写者已彻底停止，恢复会丢弃未发布数据。
 - 也可在 Web 控制台 `?view=volumes` 页面管理 BDS 云盘、在项目托管 BDS 节点上默认使用 BDS 云盘，并对租约已过期的未封存卷执行显式二次确认的栅栏恢复。
+- 节点公布了唯一匹配架构的 `debian-slim-amd64` 或 `debian-slim-arm64` 时，命令行和控制台默认使用它。只提供 Ubuntu 的旧节点保持原有默认环境。需要使用节点仍在提供的旧环境时，可指定 `--env-id`。
+- 在提供工具链的节点上运行 `hbx create dev-tools --egress offline --toolchains`，或在控制台勾选**挂载开发工具链**。节点首次使用时下载 Python、uv、Node.js 22、Go、Rust 和 C/C++ 工具，只读挂载到 `/opt/toolchains`，不计入 `/workspace` 快照。
 - `--environment` 接受单个环境 JSON 对象；节点白名单是另一个数组。
 - 显式幂等键让你在丢失响应后找回原操作。保留原键并查询操作，不要重新创建。
 - `--wait` 把 `unknown` 报告为错误。未知结果绝不意味着可以盲目重试。
