@@ -277,7 +277,7 @@ func (a *agent) command(parent context.Context, c protocol.Command) error {
 				err = errors.New("restored workspace is missing")
 			} else if op.Action == "create" {
 				var claimed bool
-				if local.VolumeID == "" && !local.HasLocality() {
+				if !local.Toolchains && local.VolumeID == "" && !local.HasLocality() {
 					state, claimed, err = warmPoolClaim(ctx, rt, local)
 				}
 				if err == nil && !claimed {

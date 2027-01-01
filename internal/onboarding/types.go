@@ -30,12 +30,13 @@ type SignedRelease struct {
 // Artifact names are a closed set, not arbitrary installation paths. Only lima
 // may be tar.gz; its contents are confined to the release's lima directory.
 type Artifact struct {
-	Name         string `json:"name"`
-	URL          string `json:"url"`
-	SHA256       string `json:"sha256"`
-	Size         int64  `json:"size"`
-	Format       string `json:"format"`
-	UnpackedSize int64  `json:"unpacked_size,omitempty"`
+	Name           string `json:"name"`
+	URL            string `json:"url"`
+	SHA256         string `json:"sha256"`
+	Size           int64  `json:"size"`
+	Format         string `json:"format"`
+	UnpackedSHA256 string `json:"unpacked_sha256,omitempty"`
+	UnpackedSize   int64  `json:"unpacked_size,omitempty"`
 }
 type Release struct {
 	Version     string               `json:"version"`

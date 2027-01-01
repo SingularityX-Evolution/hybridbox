@@ -21,6 +21,9 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
+// ToolchainHealth never prints extra fields in the pinned SSH identity probe.
+const ToolchainHealth = "; findmnt -rn -M /opt/toolchains -t ext4 -O ro,nodev,nosuid >/dev/null; test -x /opt/toolchains/bin/node"
+
 type Runner interface {
 	Run(context.Context, []string, []byte, string, ...string) ([]byte, error)
 }
@@ -52,7 +55,7 @@ func ShortID(prefix, id string) string {
 func SameMachine(a, b protocol.Sandbox) bool {
 	a.Environment.HelperPath = ""
 	b.Environment.HelperPath = ""
-	return a.ID == b.ID && a.Name == b.Name && a.NodeID == b.NodeID &&
+	return a.Toolchains == b.Toolchains && a.ID == b.ID && a.Name == b.Name && a.NodeID == b.NodeID &&
 		a.Owner == b.Owner && a.Project == b.Project && a.Runtime == b.Runtime &&
 		a.Environment == b.Environment && reflect.DeepEqual(a.Resources, b.Resources) &&
 		reflect.DeepEqual(a.Capsule, b.Capsule) && a.VolumeID == b.VolumeID && a.WorkDiskID == b.WorkDiskID && a.FromSnapshotID == b.FromSnapshotID && a.TrustedLab == b.TrustedLab &&

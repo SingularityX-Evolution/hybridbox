@@ -1,0 +1,12 @@
+[Unit]
+Description=Initialize Hybridbox guest identity and mounts
+After=local-fs.target systemd-udev-trigger.service
+Before=ssh.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hbx-seed-init
+RemainAfterExit=yes
+
+[Install]
+RequiredBy=ssh.service

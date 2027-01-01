@@ -34,7 +34,12 @@ type transfer struct {
 }
 
 func (o downloadOptions) download(ctx context.Context, c *http.Client, a Artifact, dest string, minFree int) error {
-	if matchesFile(dest, a) {
+	if a.Format == "zst" {
+		if err := a.validateZstd(); err != nil {
+			return err
+		}
+	}
+	if matchesFile(dest, a.installed()) {
 		return nil
 	}
 	if st, err := os.Lstat(dest); err == nil && !st.Mode().IsRegular() {
@@ -42,10 +47,14 @@ func (o downloadOptions) download(ctx context.Context, c *http.Client, a Artifac
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := checkSpace(filepath.Dir(dest), a.Size, minFree); err != nil {
+	if err := checkSpace(filepath.Dir(dest), a.reservation(), minFree); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(dest), ".download-*.part")
+	pattern := ".download-*.part"
+	if a.Format == "zst" {
+		pattern = ".download-*.zst"
+	}
+	f, err := os.CreateTemp(filepath.Dir(dest), pattern)
 	if err != nil {
 		return err
 	}
@@ -109,6 +118,14 @@ func (o downloadOptions) download(ctx context.Context, c *http.Client, a Artifac
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if a.Format == "zst" {
+		return unpackZstd(ctx, f, a, dest)
+	}
+	if a.Name == "toolchains" {
+		if err = f.Chmod(0444); err != nil {
+			return err
+		}
 	}
 	if a.Name == "hbx" || a.Name == "guest-helper" {
 		if err = f.Chmod(0700); err != nil {

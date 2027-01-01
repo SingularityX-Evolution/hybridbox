@@ -44,7 +44,7 @@ func requiredArtifactFiles(platform, arch string) map[string]string {
 }
 
 func optionalArtifactFiles(platform, arch string) map[string]string {
-	return map[string]string{"juicefs": "juicefs-1.3.1-linux-" + arch + ".tar.gz"}
+	return map[string]string{"toolchains": "toolchains.ext4", "juicefs": "juicefs-1.3.1-linux-" + arch + ".tar.gz"}
 }
 
 func knownArtifactFiles(platform, arch string) map[string]string {
@@ -132,12 +132,25 @@ func VerifyManifest(en SignedRelease) (Release, error) {
 		if e != nil || len(digest) != sha256.Size || a.SHA256 != strings.ToLower(a.SHA256) || !validArtifactURL(a.URL) || a.Size <= 0 || a.Size > maxReleaseBytes {
 			return r, errors.New("invalid component URL, digest or size")
 		}
-		if a.Name == "lima" {
+		if a.Format == "zst" {
+			if err := a.validateZstd(); err != nil {
+				return r, err
+			}
+		} else if a.UnpackedSHA256 != "" {
+			return r, errors.New("unexpected unpacked digest")
+		} else if a.Name == "lima" {
 			if a.Format != "tar.gz" || a.UnpackedSize <= 0 || a.UnpackedSize > maxReleaseBytes {
 				return r, errors.New("Lima must be a bounded tar.gz package")
 			}
 		} else if a.Format != "file" || a.UnpackedSize != 0 {
 			return r, errors.New("invalid component format")
+		}
+		// A lazy layer has an independent budget and is never staged at connect.
+		if a.Name == "toolchains" {
+			if a.Size+a.UnpackedSize > maxReleaseBytes {
+				return r, errors.New("toolchains exceed the component budget")
+			}
+			continue
 		}
 		total += a.Size + a.UnpackedSize
 		if total > maxReleaseBytes {
@@ -155,10 +168,10 @@ func DecodeRelease(en SignedRelease) (Release, error) {
 	required := requiredArtifactFiles(r.OS, r.Arch)
 	for _, a := range r.Artifacts {
 		delete(required, a.Name)
-		if a.Name == "kernel" && (r.Environment.Kernel != a.URL || r.Environment.KernelSHA256 != a.SHA256) {
+		if a.Name == "kernel" && (r.Environment.Kernel != a.URL || r.Environment.KernelSHA256 != a.installed().SHA256) {
 			return r, errors.New("environment kernel must match the signed kernel component")
 		}
-		if a.Name == "image" && (r.Environment.Image != a.URL || r.Environment.ImageSHA256 != a.SHA256) {
+		if a.Name == "image" && (r.Environment.Image != a.URL || r.Environment.ImageSHA256 != a.installed().SHA256) {
 			return r, errors.New("environment image must match the signed image component")
 		}
 	}
@@ -408,7 +421,7 @@ func hostRelease(en SignedRelease, platform, arch string) (Release, error) {
 	if r.OS != platform || r.Arch != arch {
 		return r, errors.New("signed release does not match this host")
 	}
-	if platform == "linux" && (LinuxKernelURL(r.Environment.Image, arch) == "" || LinuxKernelURL(r.Environment.Image, arch) != r.Environment.Kernel) {
+	if platform == "linux" && (LinuxKernelURL(r.Environment.Image, arch) == "" || LinuxKernelURL(r.Environment.Image, arch) != strings.TrimSuffix(r.Environment.Kernel, ".zst")) {
 		return r, errors.New("invalid Linux rootfs and kernel release URLs")
 	}
 	return r, nil
@@ -430,7 +443,7 @@ func linuxHostFile(name string) string {
 // a private filename from an arbitrary node report.
 func LinuxKernelURL(image, arch string) string {
 	u, err := url.Parse(image)
-	if err != nil || !SupportedTarget("linux", arch) || !validDownloadURL(image) || u.RawQuery != "" || u.ForceQuery || u.EscapedPath() != "/downloads/rootfs-linux-"+arch+".ext4" {
+	if err != nil || !SupportedTarget("linux", arch) || !validDownloadURL(image) || u.RawQuery != "" || u.ForceQuery || strings.TrimSuffix(u.EscapedPath(), ".zst") != "/downloads/rootfs-linux-"+arch+".ext4" {
 		return ""
 	}
 	u.Path = "/downloads/vmlinux-linux-" + arch

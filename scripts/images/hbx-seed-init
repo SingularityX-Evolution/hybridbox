@@ -1,0 +1,78 @@
+#!/bin/sh
+# Consume only the fields emitted by Hybridbox and Lima 2.2.1.
+set -eu
+umask 077
+proxy=/etc/hybridbox/proxy.env
+case "$(cat /etc/hybridbox/platform)" in
+firecracker)
+    # Overlay mode has a SHA-pinned raw seed. Copy mode injects the same
+    # files via debugfs. The kernel ip= and networkd agree on the /30.
+    /usr/local/sbin/hybridbox-seed
+    if mountpoint -q /workspace; then chown sbx:sbx /workspace; fi
+    case " $(cat /proc/cmdline) " in
+        *" hbx.toolchains="*)
+            disk=$(printf '%s ' "$(cat /proc/cmdline)" | sed -n 's/.* hbx.toolchains=\(vd[c-e]\) .*/\1/p')
+            test -n "$disk"
+            test "$(blockdev --getro "/dev/$disk")" = 1
+            test "$(blkid -s LABEL -o value "/dev/$disk")" = hbx-tools
+            test "$(readlink -f /opt/toolchains)" = /opt/toolchains
+            mount -t ext4 -o ro,noload,nodev,nosuid "/dev/$disk" /opt/toolchains
+            ;;
+    esac
+    ;;
+macvz)
+    seed=/mnt/lima-cidata
+    mkdir -p "$seed"
+    udevadm settle --timeout=15
+    dev=$(blkid -L cidata || blkid -L CIDATA)
+    case "$(blkid -s TYPE -o value "$dev")" in
+        iso9660) opts=mode=0700,dmode=0700,overriderockperm ;;
+        vfat) opts=umask=0077 ;;
+        *) exit 1 ;;
+    esac
+    mount -o "ro,nodev,nosuid,exec,$opts" "$dev" "$seed"
+    host=$(awk '$1=="local-hostname:" {print $2}' "$seed/meta-data")
+    case "$host" in ''|-*|*[!a-zA-Z0-9.-]*) exit 1 ;; esac
+    # A provisioned capsule owns its hostname and hosts file on later boots.
+    if [ ! -e /etc/cloud/cloud.cfg.d/99-hybridbox-identity.cfg ]; then
+        hostname "$host"
+        printf '127.0.0.1 localhost\n127.0.1.1 %s\n' "$host" > /etc/hosts
+        printf '%s\n' "$host" > /etc/hostname
+    fi
+    ssh-keygen -A
+    # Preserve the pinned sandbox key across normal boots.
+    keys=/home/sbx/.ssh/authorized_keys
+    if [ ! -s "$keys" ]; then
+        awk '$1=="-" && $2 ~ /^"(ssh-|ecdsa-)/ {gsub(/"/,""); print $2, $3}' "$seed/user-data" > /run/hbx-keys
+        test -s /run/hbx-keys
+        install -m600 -o sbx -g sbx /run/hbx-keys "$keys"
+    fi
+    # Lima embeds the mode=boot disk initializer in user-data, before
+    # boot.sh mounts additional disks. Run only the generated shell block.
+    awk '
+        /^bootcmd:/ {boot=1; next}
+        /^[^ -]/ {boot=0}
+        /^- / {script=0}
+        boot && /^  #!\/bin\/sh$/ {script=1}
+        script && /^  / {print substr($0,3)}
+    ' "$seed/user-data" > /run/hbx-boot
+    if [ -s /run/hbx-boot ]; then /bin/sh /run/hbx-boot; fi
+    # Only accept Lima mount tags and absolute, unquoted mount paths.
+    sed -n 's/^- \[\(lima-[0-9a-f]*\), \(\/[^,]*\), virtiofs,.*/\1 \2/p' "$seed/user-data" |
+    while read -r tag target; do
+        case "$target/" in *'/../'*|*'/./'*|*'//'*) exit 1 ;; esac
+        case "$target" in /data/*|/mnt/hbx-tools) ;; *) exit 1 ;; esac
+        install -d -m755 "$target"
+        test "$(readlink -f "$target")" = "$target"
+        mount -t virtiofs -o ro,nodev,nosuid "$tag" "$target"
+    done
+    awk '$1=="nameservers:" {dns=1; next} dns && $1=="-" && $2 ~ /^[0-9.:]+$/ {print "nameserver", $2}' "$seed/user-data" > /run/hbx-dns
+    if [ -s /run/hbx-dns ]; then install -m644 /run/hbx-dns /etc/resolv.conf; fi
+    proxy=$seed/etc_environment
+    ;;
+*) exit 1 ;;
+esac
+if [ -f "$proxy" ]; then
+    awk '/^(http_proxy|https_proxy|no_proxy|HTTP_PROXY|HTTPS_PROXY|NO_PROXY)=[^[:cntrl:]]+$/' "$proxy" > /run/hbx-env
+    install -m644 /run/hbx-env /etc/environment
+fi

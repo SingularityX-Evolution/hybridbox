@@ -23,6 +23,16 @@ class NodeReleaseTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.addCleanup(self.temp.cleanup)
 
+    @unittest.skipUnless(shutil.which('zstd'), 'zstd CLI unavailable')
+    def test_zstd_rejects_truncated_or_oversize_components(self):
+        path = self.root / 'raw.zst'
+        path.write_bytes(subprocess.check_output(['zstd', '-qc'], input=b'toolchains'))
+        with patch.object(package, 'BUDGET', 5), self.assertRaisesRegex(ValueError, 'budget'):
+            package.zstd_metadata(path)
+        path.write_bytes(path.read_bytes()[:-1])
+        with self.assertRaisesRegex(ValueError, 'Invalid'):
+            package.zstd_metadata(path)
+
     def test_origin_rejects_script_injection_and_insecure_transport(self):
         for origin in ['http://example.test', 'https://example.test/path', "https://example.test/'", 'https://user:secret@example.test', 'https://example.test/?token=secret']:
             with self.subTest(origin=origin), self.assertRaises(ValueError):
@@ -200,6 +210,42 @@ class NodeReleaseTests(unittest.TestCase):
                 self.assertEqual(len(plugins), 1)
                 self.assertEqual(plugins[0]['sha256'], package.digest(juice))
                 self.assertTrue((args.output / plugins[0]['url'].split('/')[-1]).samefile(juice))
+            if shutil.which('zstd'):
+                def compressed(path):
+                    dest = path.with_suffix('.zst')
+                    subprocess.run(['zstd', '-q', str(path), '-o', str(dest)], check=True)
+                    return dest
+
+                args.image = compressed(image)
+                args.image_sha256 = package.digest(image)
+                args.linux_amd64_rootfs = compressed(args.linux_amd64_rootfs)
+                args.linux_amd64_kernel = compressed(args.linux_amd64_kernel)
+                args.toolchains = args.linux_arm64_toolchains = compressed(source('tools', b'tools'))
+                args.output = self.root / 'compressed'
+                package.package(args)
+                packed = json.loads(args.bootstrap_output.read_bytes())
+                for target, release in packed['releases'].items():
+                    m = json.loads(base64.b64decode(release['payload']))
+                    by_name = {a['name']: a for a in m['artifacts']}
+                    self.assertEqual(by_name['hbx']['format'], 'file')
+                    self.assertEqual('toolchains' in by_name, target != 'linux/amd64')
+                    for name, item in by_name.items():
+                        if item['format'] != 'zst':
+                            self.assertNotIn('unpacked_sha256', item)
+                            continue
+                        file = args.output / item['url'].split('/')[-1]
+                        raw = subprocess.check_output(['zstd', '-qdc', str(file)])
+                        self.assertEqual(item['size'], file.stat().st_size)
+                        self.assertEqual(item['sha256'], package.digest(file))
+                        self.assertEqual(item['unpacked_size'], len(raw))
+                        self.assertEqual(item['unpacked_sha256'], hashlib.sha256(raw).hexdigest())
+                        if name != 'toolchains':
+                            self.assertEqual(item['unpacked_sha256'], m['environment'][name + '_sha256'])
+                args.image_sha256 = '0' * 64
+                args.output = self.root / 'bad-image-pin'
+                with self.assertRaisesRegex(ValueError, 'pinned'):
+                    package.package(args)
+                args.image = image
             args.output = self.root / 'bad-plugin'
             args.juicefs = source('wrong-archive', b'wrong')
             with self.assertRaisesRegex(ValueError, 'pinned'):
