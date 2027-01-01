@@ -486,6 +486,15 @@ func (d *creatorDialer) open(parent context.Context) (net.Conn, error) {
 	diag.Record(request, "grant_3s", start, requestErr, 0)
 	stop()
 	if requestErr != nil {
+		var api *client.Error
+		if errors.As(requestErr, &api) {
+			if api.Status == 403 {
+				return nil, egress.ErrDenied
+			}
+			if api.Status == 503 && api.Code == "creator_daemon_offline" {
+				return nil, egress.ErrCreatorOffline
+			}
+		}
 		return nil, errCreatorUnavailable
 	}
 	g, err := authz.Verify(a.public, out.Grant, time.Now())

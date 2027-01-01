@@ -44,6 +44,7 @@ func (a *app) login(ctx context.Context, args []string) error {
 	server := fs.String("url", "", "control HTTPS origin (HBX_URL, saved control or "+hostedControl+")")
 	ca := fs.String("ca", "", "pinned control CA PEM")
 	issuer := fs.String("issuer", "", "OIDC issuer")
+	offline := fs.Bool("offline-access", false, "request a refresh token for unattended creator daemon use")
 	noBrowser := fs.Bool("no-browser", false, "print the authorization link without launching a browser")
 	clientID := fs.String("client-id", "", "OIDC public client ID")
 	dev := fs.Bool("dev", false, "automate explicit loopback fixture identity selection")
@@ -141,6 +142,9 @@ func (a *app) login(ctx context.Context, args []string) error {
 	sum := sha256.Sum256([]byte(verifier))
 	callback := "http://" + ln.Addr().String() + "/callback"
 	cfg := oauth2.Config{ClientID: *clientID, Endpoint: provider.Endpoint(), RedirectURL: callback, Scopes: []string{oidc.ScopeOpenID, "profile"}}
+	if *offline {
+		cfg.Scopes = append(cfg.Scopes, "offline_access")
+	}
 	cfg.Endpoint.AuthStyle = oauth2.AuthStyleInParams
 	if !safeLoginURL(cfg.Endpoint.AuthURL) || !safeLoginURL(cfg.Endpoint.TokenURL) {
 		return errors.New("unsafe OIDC endpoint")
@@ -224,6 +228,12 @@ func (a *app) login(ctx context.Context, args []string) error {
 		return &cliError{3, errors.New("OIDC identity or nonce verification failed")}
 	}
 	saved := client.Config{URL: *server, CAFile: *ca, SystemRoots: *ca == "", Issuer: *issuer, ClientID: *clientID, Token: raw}
+	if *offline {
+		if tok.RefreshToken == "" {
+			return &cliError{3, errors.New("identity provider did not grant offline access")}
+		}
+		saved.RefreshToken = tok.RefreshToken
+	}
 	c, e := client.NewCLI(saved, version)
 	if e != nil {
 		return e

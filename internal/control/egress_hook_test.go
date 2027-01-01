@@ -84,6 +84,32 @@ func TestEgressCreatorPolicyScope(t *testing.T) {
 	}
 }
 
+func TestCatalogCreatorSessionsArePersonal(t *testing.T) {
+	f := newFixture(t, "operator")
+	now := time.Now().UTC()
+	f.s.now = func() time.Time { return now }
+	for _, id := range []string{"mine", "other", "stale", "revoked", "relay"} {
+		n := protocol.Node{ID: id, Project: "poc", Owner: "alice", Role: protocol.NodeRoleEgressOnly, ComputeQuota: new(int), LastSeen: now, Address: "private", PeerKey: "private", Revoked: id == "revoked"}
+		if id == "other" {
+			n.Owner = "bob"
+		}
+		if id == "relay" {
+			n.OwnerKind = "project"
+		}
+		if err := put(f.s.store.db, "node", id, n); err != nil {
+			t.Fatal(err)
+		}
+		if err := put(f.s.store.db, "egress-session", id, daemonLease{Streaming: id == "stale", Features: []string{"proxy_public_web"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	status, raw := f.request(f.client, f.alice, "GET", "/v1/catalog", "", nil)
+	ids := decode[protocol.Catalog](t, status, raw, 200).OnlineCreatorIDs
+	if len(ids) != 1 || ids[0] != "mine" {
+		t.Fatalf("unexpected live creators: %v", ids)
+	}
+}
+
 func isolateEgressRelay() {
 	envknob.Setenv("IN_TS_TEST", "true")
 	netcheck.HookStartCaptivePortalDetection.SetForTest(func(context.Context, *netcheck.Client, *tailcfg.DERPMap, tailcfg.DERPRegionID, func(bool)) (<-chan struct{}, func()) {
@@ -495,7 +521,7 @@ func testEncryptedCutoff(t *testing.T, jitter time.Duration, actions []string) {
 			// The old grant was revoked, but even a new grant with a valid
 			// compute lease must be denied while the creator is offline.
 			status, raw := f.request(device, "", "POST", pathGrant, "", req)
-			if decode[protocol.APIError](t, status, raw, 403).Code != "egress_denied" {
+			if decode[protocol.APIError](t, status, raw, 503).Code != "creator_daemon_offline" {
 				t.Fatal("unexpected offline grant decision")
 			}
 			pauseHeartbeat.Store(false)
@@ -744,7 +770,7 @@ func testEncryptedCutoff(t *testing.T, jitter time.Duration, actions []string) {
 		if !legacy && (action == "kill" || action == "term") {
 			for {
 				status, raw = f.request(device, "", "POST", pathGrant, "", req)
-				if status == 403 && decode[protocol.APIError](t, status, raw, 403).Code == "egress_denied" {
+				if status == 503 && decode[protocol.APIError](t, status, raw, 503).Code == "creator_daemon_offline" {
 					break
 				}
 				if status != 201 || time.Since(start) >= 900*time.Millisecond {

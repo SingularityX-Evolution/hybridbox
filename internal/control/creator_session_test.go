@@ -73,9 +73,15 @@ func TestCreatorWANSession(t *testing.T) {
 		if r.URL.Path == "/v1/egress/nodes" && r.Method == "POST" {
 			posts.Add(1)
 		}
-		if r.URL.Path == protocol.CreatorSessionPath && restarts.Add(1) == 2 {
-			w.WriteHeader(503)
-			return
+		if r.URL.Path == protocol.CreatorSessionPath {
+			switch restarts.Add(1) {
+			case 2:
+				w.WriteHeader(503)
+				return
+			case 3:
+				w.WriteHeader(401)
+				return
+			}
 		}
 		f.s.Handler().ServeHTTP(w, r)
 	}))
@@ -166,7 +172,7 @@ func TestCreatorWANSession(t *testing.T) {
 	for next().id == first {
 	}
 	fresh := current()
-	if restarts.Load() != 3 || fresh == nil || fresh.epoch <= old.epoch || fresh.instance == old.instance {
+	if restarts.Load() != 4 || fresh == nil || fresh.epoch <= old.epoch || fresh.instance == old.instance {
 		t.Fatal("missing recovery after control restart")
 	}
 	// A delayed teardown must not publish revocations for the replacement.

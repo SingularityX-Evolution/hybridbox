@@ -6,7 +6,13 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -145,5 +151,60 @@ func TestManagedProxyShutdown(t *testing.T) {
 	stop(signal)
 	if daemonResult(ctx, nil) != unavailable {
 		t.Fatal("parent cancellation hid proxy exit")
+	}
+}
+
+func TestProxyLifetime(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("Unix launcher")
+	}
+	for _, mode := range []string{"cancel", "return", "exit"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			file := filepath.Join(t.TempDir(), "pid")
+			cmd := exec.Command("/bin/sh", "-c", `echo $$ > "$1"; exec /bin/sleep 30`, "proxy", file)
+			if mode == "exit" {
+				cmd = exec.Command("/bin/sh", "-c", "exit 1")
+			}
+			stop, err := startProxy(ctx, cmd, cancel)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stop()
+			if mode == "exit" {
+				select {
+				case <-ctx.Done():
+					if context.Cause(ctx) != unavailable {
+						t.Fatal("lost child exit")
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("child exit not observed")
+				}
+				return
+			}
+			var pid int
+			for start := time.Now(); time.Since(start) < 2*time.Second; time.Sleep(10 * time.Millisecond) {
+				raw, _ := os.ReadFile(file)
+				pid, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
+				if pid > 0 {
+					break
+				}
+			}
+			if pid <= 0 {
+				t.Fatal("proxy did not start")
+			}
+			if mode == "cancel" {
+				cancel(nil)
+			}
+			stop()
+			p, err := os.FindProcess(pid)
+			if err == nil {
+				defer p.Release()
+				if err := p.Signal(syscall.Signal(0)); err == nil {
+					t.Fatal("proxy survived daemon shutdown")
+				}
+			}
+		})
 	}
 }

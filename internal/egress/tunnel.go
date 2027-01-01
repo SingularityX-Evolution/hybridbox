@@ -1,11 +1,16 @@
 package egress
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
+	"net/http"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/diag"
@@ -212,6 +217,81 @@ func bridgeWithFirstHeader(parent context.Context, wire, local net.Conn, initial
 	}
 }
 
+var (
+	ErrDenied         = errors.New("egress denied")
+	ErrCreatorOffline = errors.New("creator daemon offline")
+)
+
+// Read only the proxy greeting. Closing with unread request data can discard
+// the reply. Never resolve the destination or forward bytes on this path.
+func rejectCreator(guest net.Conn, cause error) {
+	if guest.SetDeadline(time.Now().Add(pulseTimeout)) != nil {
+		return
+	}
+	reader := bufio.NewReader(io.LimitReader(guest, 32<<10))
+	first, err := reader.Peek(1)
+	if err != nil {
+		return
+	}
+	if first[0] == 5 {
+		_, _ = guest.Write([]byte{5, 0xff})
+		return
+	}
+	req, err := http.ReadRequest(reader)
+	if err != nil {
+		return
+	}
+	writeCreatorError(guest, req, cause)
+}
+
+func writeCreatorError(guest net.Conn, req *http.Request, cause error) {
+	status, code := http.StatusServiceUnavailable, "creator_daemon_unreachable"
+	body := "Creator hbx daemon is unreachable. Start hbx daemon on your machine or choose another egress mode.\n"
+	if errors.Is(cause, ErrCreatorOffline) {
+		code = "creator_daemon_offline"
+		body = "Creator hbx daemon is offline. Start hbx daemon on your machine or choose another egress mode.\n"
+	} else if errors.Is(cause, ErrDenied) {
+		status, code, body = http.StatusForbidden, "egress_denied", "Outbound request denied by policy.\n"
+	}
+	resp := http.Response{ProtoMajor: 1, ProtoMinor: 1, StatusCode: status, Close: true, Request: req,
+		Header:        http.Header{"Content-Type": {"text/plain; charset=utf-8"}, "X-Hbx-Egress-Error": {code}, "Cache-Control": {"no-store"}},
+		ContentLength: int64(len(body)), Body: io.NopCloser(strings.NewReader(body))}
+	_ = resp.Write(guest)
+}
+
+// A wire can die after admission but before the first HTTP response. The
+// bridge has one reader and one writer. Close races both, so claim the first
+// write exactly once and never inject diagnostics into an established tunnel.
+type creatorGuest struct {
+	net.Conn
+	readFirst, wroteFirst bool
+	httpSeen, claimed     atomic.Bool
+}
+
+func (g *creatorGuest) Read(p []byte) (int, error) {
+	n, err := g.Conn.Read(p)
+	if !g.readFirst && n > 0 {
+		g.readFirst = true
+		g.httpSeen.Store(p[0] >= 'A' && p[0] <= 'Z')
+	}
+	return n, err
+}
+func (g *creatorGuest) Write(p []byte) (int, error) {
+	if !g.wroteFirst {
+		if !g.claimed.CompareAndSwap(false, true) {
+			return 0, net.ErrClosed
+		}
+		g.wroteFirst = true
+	}
+	return g.Conn.Write(p)
+}
+func (g *creatorGuest) Close() error {
+	if g.httpSeen.Load() && g.claimed.CompareAndSwap(false, true) && g.Conn.SetWriteDeadline(time.Now().Add(100*time.Millisecond)) == nil {
+		writeCreatorError(g.Conn, nil, net.ErrClosed)
+	}
+	return g.Conn.Close()
+}
+
 // ForwardCreator accepts already isolated guest streams. It has no host
 // proxy, resolver or target dialer. Failure of admission closes that stream.
 func ForwardCreator(ctx context.Context, l net.Listener, open func(context.Context) (net.Conn, error)) error {
@@ -246,29 +326,31 @@ func PrepareCreator(l net.Listener, open func(context.Context) (net.Conn, error)
 				continue
 			}
 			var release func()
+			var denied bool
 			if admit != nil {
 				release, err = admit()
-				if err != nil {
-					guest.Close()
-					<-slots
-					continue
-				}
+				denied = err != nil
 			}
 			go func() {
 				defer func() { <-slots }()
-				if release != nil {
+				if release != nil && !denied {
 					defer release()
 				}
 				defer guest.Close()
+				if denied {
+					rejectCreator(guest, ErrDenied)
+					return
+				}
 				stream, cancel := context.WithCancel(diag.Flow(ctx))
 				defer cancel()
 				start := time.Now()
 				wire, err := open(stream)
 				diag.Record(stream, "dial", start, err, 0)
 				if err != nil {
+					rejectCreator(guest, err)
 					return
 				}
-				bridgeStream(stream, wire, guest)
+				bridgeStream(stream, wire, &creatorGuest{Conn: guest})
 			}()
 		}
 	}, nil

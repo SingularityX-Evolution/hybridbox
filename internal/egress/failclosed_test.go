@@ -403,3 +403,51 @@ func TestPayloadReadCancellation(t *testing.T) {
 		}
 	})
 }
+
+func TestCreatorProxyDiagnostics(t *testing.T) {
+	for _, request := range []string{"GET http://origin.example/ HTTP/1.1\r\nHost: origin.example\r\n\r\n", "CONNECT origin.example:443 HTTP/1.1\r\nHost: origin.example:443\r\n\r\n"} {
+		for _, tc := range []struct {
+			status int
+			code   string
+			cause  error
+		}{
+			{503, "creator_daemon_offline", ErrCreatorOffline}, {503, "creator_daemon_unreachable", net.ErrClosed},
+			{403, "egress_denied", ErrDenied}, {403, "egress_denied", nil}, {502, "upstream_dial_failed", nil},
+		} {
+			t.Run(request[:3]+"/"+tc.code, func(t *testing.T) {
+				guest, compute := net.Pipe()
+				defer guest.Close()
+				_ = guest.SetDeadline(time.Now().Add(time.Second))
+				dialer := new(localTestDialer)
+				if tc.cause != nil {
+					go func() { defer compute.Close(); rejectCreator(compute, tc.cause) }()
+				} else {
+					resolver := new(testResolver)
+					resolver.set("origin.example", "8.8.8.8")
+					cfg := Config{Policy: &protocol.NetworkPolicy{EgressMode: protocol.EgressModeCreator, EgressNodeID: "creator", ProxyPublicWeb: true}, Resolver: resolver, Dialer: dialer}
+					if tc.status == 403 {
+						cfg.DenyHosts = []string{"origin.example"}
+					}
+					wire, remote := net.Pipe()
+					go bridgeStream(t.Context(), wire, compute)
+					go serveStream(t.Context(), cfg, remote)
+				}
+				if _, err := io.WriteString(guest, request); err != nil {
+					t.Fatal(err)
+				}
+				res, err := http.ReadResponse(bufio.NewReader(guest), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer res.Body.Close()
+				body, err := io.ReadAll(res.Body)
+				if err != nil || res.Proto != "HTTP/1.1" || res.StatusCode != tc.status || !res.Close || res.Header.Get("Content-Type") != "text/plain; charset=utf-8" || res.Header.Get("X-HBX-Egress-Error") != tc.code || len(body) == 0 || res.ContentLength != int64(len(body)) {
+					t.Fatalf("bad response: %v %v %v", res.Status, res.Header, err)
+				}
+				if (tc.status == 502) != (dialer.count() > 0) {
+					t.Fatal("unexpected upstream dial")
+				}
+			})
+		}
+	}
+}

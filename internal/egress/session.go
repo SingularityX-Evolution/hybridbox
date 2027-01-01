@@ -20,6 +20,11 @@ type creatorControl interface {
 	CreatorAccepted(any, int64)
 }
 
+func loginRequired(err error) bool {
+	var api *client.Error
+	return errors.As(err, &api) && api.Status == 401
+}
+
 func transientSession(err error) bool {
 	var api *client.Error
 	if errors.As(err, &api) {
@@ -41,7 +46,7 @@ func transientSession(err error) bool {
 }
 
 func retrySession(ctx context.Context, attempt int) bool {
-	delay := min(200*time.Millisecond<<min(attempt, 3), 1600*time.Millisecond)
+	delay := 200 * time.Millisecond << min(attempt, 7)
 	timer := time.NewTimer(delay + rand.N(delay/4))
 	defer timer.Stop()
 	select {

@@ -26,17 +26,18 @@ import (
 )
 
 type Config struct {
-	OrgID       string `json:"org_id,omitempty"`
-	SystemRoots bool   `json:"system_roots,omitempty"`
-	URL         string `json:"url"`
-	CAFile      string `json:"ca_file"`
-	Token       string `json:"token,omitempty"`
-	Issuer      string `json:"issuer,omitempty"`
-	ClientID    string `json:"client_id,omitempty"`
-	Project     string `json:"project,omitempty"`
-	NodeID      string `json:"node_id,omitempty"`
-	CertFile    string `json:"cert_file,omitempty"`
-	KeyFile     string `json:"key_file,omitempty"`
+	OrgID        string `json:"org_id,omitempty"`
+	SystemRoots  bool   `json:"system_roots,omitempty"`
+	URL          string `json:"url"`
+	CAFile       string `json:"ca_file"`
+	Token        string `json:"token,omitempty"`
+	RefreshToken string `json:"refresh_token,omitempty"`
+	Issuer       string `json:"issuer,omitempty"`
+	ClientID     string `json:"client_id,omitempty"`
+	Project      string `json:"project,omitempty"`
+	NodeID       string `json:"node_id,omitempty"`
+	CertFile     string `json:"cert_file,omitempty"`
+	KeyFile      string `json:"key_file,omitempty"`
 }
 type Client struct {
 	cliVersion string

@@ -43,6 +43,16 @@ The API takes `network_policy.egress_mode` of creator, relay, disabled or host. 
 
 Only a project owner in `--allow-node-public-egress-projects` can select `--egress host`, and only on agents advertising the configured host proxy. This exception grants no new host route. Leave the whitelist empty by default. Legacy instances keep their policy indefinitely. For a separately approved migration, after both desired and observed state are stopped, run `hbx egress set NAME --creator laptop`. This advances generation and revision. Never migrate a running VM.
 
+## Keep a creator online
+
+`hbx node connect` enrolls compute capacity. Run `hbx daemon` on the machine that owns the exit, with the same node ID and project that the sandbox uses. Check `hbx egress nodes` for that specific device.
+
+For unattended operation, use `hbx login --offline-access` if the provider supports refresh tokens. This opts into storing a refresh token in the private login configuration. After a 401 the daemon stops serving, backs off and checks for a replacement login or a verified refresh. Without offline access, renew the login with `hbx login` under the same account and project. Revoked access still blocks traffic.
+
+The [macOS LaunchAgent](../deploy/launchd/sh.hybridbox.daemon.plist) and [systemd user unit](../deploy/systemd/hbx-daemon.service) are examples. Replace the binary and private file paths, example origin and node ID before use. Both restart after failure with a ten-second delay. A proxy referenced by `--upstream-file` has its own lifecycle. The subscription mode below supervises its own child.
+
+For a failed HTTP request or CONNECT, inspect `X-HBX-Egress-Error`. A 503 indicates an offline or unreachable daemon, a 403 indicates a policy denial and a 502 indicates an upstream failure. Check the configured upstream on the creator for a 502. The compute node never takes over an unavailable creator route.
+
 ## Subscription on the creator
 
 Install mihomo independently. Obtain its SHA256 from a trusted release channel. Root (EUID 0) is refused. Run as an unprivileged user with a dedicated account and restricted resources. Linux requires a user systemd manager with memory and task controllers. macOS requires sandbox-exec and uses a Go memory target. Windows supports direct proxy files only.

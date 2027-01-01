@@ -110,6 +110,9 @@ type Daemon struct {
 	Region     *tailcfg.DERPRegion
 	Upstream   *Upstream
 	Ready      func(NodeStatus)
+	// RefreshLogin runs only while offline, after the previous generation
+	// and all handlers have stopped. It must never replay a registration.
+	RefreshLogin func(context.Context)
 	// Accepted runs only after the authenticated heartbeat response passed
 	// all existing validation. The observer must not block heartbeats.
 	Accepted func(instance string)
@@ -461,7 +464,15 @@ func (d *Daemon) readDirectory(ctx context.Context, attempts int, handoff time.T
 	return directory, err
 }
 
-// Run owns a single client and identity across non-overlapping generations.
+func (d *Daemon) refreshLogin(ctx context.Context) {
+	if d.RefreshLogin != nil {
+		refresh, cancel := context.WithTimeout(ctx, protocol.CreatorRegisterTimeout)
+		defer cancel()
+		d.RefreshLogin(refresh)
+	}
+}
+
+// Run owns a single identity across non-overlapping generations.
 // No engine, handler or listener survives into the read-only recovery phase.
 func (d *Daemon) Run(parent context.Context) error {
 	if d.Control == nil || !protocol.ValidID(d.NodeID) || (d.DERPMapURL == "" && d.Region == nil) || d.KeyPath == "" {
@@ -483,6 +494,11 @@ func (d *Daemon) Run(parent context.Context) error {
 			return nil
 		}
 		if err != nil {
+			if !d.Managed && loginRequired(err) && handoff.IsZero() {
+				d.refreshLogin(ctx)
+				attempts++
+				continue
+			}
 			if d.Managed || !transientSession(err) || !handoff.IsZero() && !time.Now().Before(handoff) {
 				return errUnavailable
 			}
@@ -620,7 +636,7 @@ func (d *Daemon) runOnce(parent context.Context, pub ed25519.PublicKey, previous
 	go func() { defer close(failed); _ = srv.Run(ctx) }()
 	if stream != nil {
 		err := d.serveSession(gen, stream, req, previous, failed)
-		if err == errRecover || transientSession(err) || errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
+		if err == errRecover || loginRequired(err) || transientSession(err) || errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
 			return errRecover
 		}
 		return errUnavailable
@@ -701,6 +717,9 @@ func (d *Daemon) runOnce(parent context.Context, pub ed25519.PublicKey, previous
 			gen.stop()
 			reason, transient := failureClass(err)
 			diag.Mark(ctx, reason)
+			if !d.Managed && loginRequired(err) && !d.DrainStats().Draining {
+				return errRecover
+			}
 			return failureResult(transient)
 		}
 		if !gen.accept(start, out.epoch, first) {

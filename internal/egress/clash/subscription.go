@@ -257,9 +257,9 @@ func Run(ctx context.Context, d *egress.Daemon, link, path, digest string) error
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "linux":
-		cmd = exec.CommandContext(ctx, "/usr/bin/systemd-run", "--user", "--scope", "--quiet", "-p", "MemoryMax=256M", "-p", "TasksMax=64", binary, "-d", dir, "-f", file)
+		cmd = exec.Command("/usr/bin/systemd-run", "--user", "--scope", "--quiet", "-p", "MemoryMax=256M", "-p", "TasksMax=64", binary, "-d", dir, "-f", file)
 	case "darwin":
-		cmd = exec.CommandContext(ctx, "/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network-bind)(allow network-bind (local ip \"localhost:*\"))", binary, "-d", dir, "-f", file)
+		cmd = exec.Command("/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network-bind)(allow network-bind (local ip \"localhost:*\"))", binary, "-d", dir, "-f", file)
 	default:
 		return unavailable
 	}
@@ -269,12 +269,11 @@ func Run(ctx context.Context, d *egress.Daemon, link, path, digest string) error
 		cmd.Env = append(cmd.Env, "XDG_RUNTIME_DIR=/run/user/"+strconv.Itoa(os.Geteuid()))
 	}
 	ln.Close()
-	if cmd.Start() != nil {
+	stopProxy, err := startProxy(ctx, cmd, cancel)
+	if err != nil {
 		return unavailable
 	}
-	done := make(chan struct{})
-	go func() { cmd.Wait(); cancel(unavailable); close(done) }()
-	defer func() { cancel(nil); <-done }()
+	defer stopProxy()
 	d.Upstream, err = egress.ParseUpstream("socks5h://hbx:" + secret + "@" + addr)
 	if err != nil {
 		return unavailable
@@ -304,4 +303,47 @@ func daemonResult(ctx context.Context, err error) error {
 		return unavailable
 	}
 	return err
+}
+
+// Both launchers exec the pinned binary. Keep a separate reader on a pipe
+// owned by hbx so that even a killed parent (no Go defers) stops its proxy.
+// Only the direct child is signalled. An external --upstream-file service
+// is never owned by this process.
+func startProxy(ctx context.Context, proxy *exec.Cmd, cancel context.CancelCauseFunc) (func(), error) {
+	const supervise = `
+exec 3<&0
+"$@" </dev/null 3<&- &
+child=$!
+trap 'kill -KILL "$child" 2>/dev/null' HUP INT TERM
+( read -r line <&3 || kill -KILL "$child" 2>/dev/null ) &
+watcher=$!
+wait "$child"
+result=$?
+kill "$watcher" 2>/dev/null
+wait "$watcher" 2>/dev/null
+exit "$result"
+`
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
+	cmd := exec.Command("/bin/sh", append([]string{"-c", supervise, "hbx-proxy"}, proxy.Args...)...)
+	cmd.Dir, cmd.Env, cmd.Stdin = proxy.Dir, proxy.Env, reader
+	if err := cmd.Start(); err != nil {
+		writer.Close()
+		return nil, err
+	}
+	stop := context.AfterFunc(ctx, func() { writer.Close() })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = cmd.Wait()
+		cancel(unavailable)
+	}()
+	return func() {
+		stop()
+		writer.Close()
+		<-done
+	}, nil
 }

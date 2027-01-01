@@ -178,6 +178,10 @@ hbx metering ledger --metric vcpu_seconds --limit 50
 
 ## Creator-side egress and revocation
 
+`hbx node connect` enrolls a compute node. For creator egress, sign in on the exit device and keep `hbx daemon` running. Check the specific device bound to the sandbox with `hbx egress nodes`.
+
+For unattended use, `hbx login --offline-access` saves a refresh token in the private login configuration if your identity provider supports it. On a 401 the daemon stops forwarding and retries with backoff. If a refresh token is missing or renewal fails, run `hbx login` again with the same account and project.
+
 ```sh
 hbx daemon --node creator-laptop --derp-map https://relay.your-domain.internal/derpmap.json \
   --upstream-file ~/.hybridbox/upstream.txt

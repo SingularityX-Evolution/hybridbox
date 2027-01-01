@@ -64,11 +64,13 @@ type Node struct {
 // Catalog is the user-scoped directory snapshot. Transport identities remain
 // available only through authorized connection grants, never this inventory.
 type Catalog struct {
-	Nodes      []Node           `json:"nodes"`
-	Sandboxes  []Sandbox        `json:"sandboxes"`
-	Operations []Operation      `json:"operations"`
-	Storage    []StorageProfile `json:"storage"`
-	Processes  []ProcessStatus  `json:"processes,omitempty"`
+	// A nil slice means the control plane did not report creator liveness.
+	OnlineCreatorIDs []string         `json:"online_creator_ids"`
+	Nodes            []Node           `json:"nodes"`
+	Sandboxes        []Sandbox        `json:"sandboxes"`
+	Operations       []Operation      `json:"operations"`
+	Storage          []StorageProfile `json:"storage"`
+	Processes        []ProcessStatus  `json:"processes,omitempty"`
 }
 
 type Resources struct {
