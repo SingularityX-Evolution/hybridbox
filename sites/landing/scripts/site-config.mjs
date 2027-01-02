@@ -27,4 +27,4 @@ if (typeof DOCS_PKG.version !== 'string' || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?
   throw new Error(`invalid version in sites/docs/package.json: ${DOCS_PKG.version}`);
 }
 export const VERSION = DOCS_PKG.version;
-export const RELEASE_DATE = '2027-01-01';
+export const RELEASE_DATE = '2027-01-02';

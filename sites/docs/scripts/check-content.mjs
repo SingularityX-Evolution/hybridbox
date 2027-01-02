@@ -85,7 +85,7 @@ for (const lang of LANGS) {
   assert.ok(problems(storage, 'README.md').length, 'Driver exception must exclude other pages');
   const what = get('what-is-hybridbox'), e2b = get('compare/e2b'), egress = get('security/creator-egress'), threat = get('security/threat-model');
   if (lang === 'en') assert.ok(what.includes('Hybridbox is an independent MIT-licensed open-source project on GitHub, not an internal or proprietary component.'), 'identity statement');
-  for (const text of ['v0.1.0', 'v0.2.0', 'v0.3.0', 'v0.3.1', 'v0.3.2', 'v0.3.3', 'v0.3.4', 'v0.3.5', 'v0.3.6', 'v0.3.7', 'v0.3.8', 'v0.3.9', 'v0.3.10', `v${VERSION}`, 'M3', 'M4']) if (!what.includes(text)) failures.push(`${lang}/what-is-hybridbox: missing ${text}`);
+  for (const text of ['v0.1.0', 'v0.2.0', 'v0.3.0', 'v0.3.1', 'v0.3.2', 'v0.3.3', 'v0.3.4', 'v0.3.5', 'v0.3.6', 'v0.3.7', 'v0.3.8', 'v0.3.9', 'v0.3.10', 'v0.3.11', `v${VERSION}`, 'M3', 'M4']) if (!what.includes(text)) failures.push(`${lang}/what-is-hybridbox: missing ${text}`);
   for (const rel of ['compare/e2b', 'guides/mac-linux-sandbox-pool']) {
     const body = get(rel);
     for (const text of ['2026-12-27', 'docs/benchmarks/v0.2-hardware/README.md', 'p50', 'p95', ...timingRows]) {

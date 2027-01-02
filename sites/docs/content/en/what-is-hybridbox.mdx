@@ -66,6 +66,7 @@ See [Core concepts](/en/docs/concepts/) for the objects and their lifecycles, an
 | `v0.3.9` | 2027-01-01 | Download progress, speed and estimated time remaining during installation, updates and node setup |
 | `v0.3.10` | 2027-01-01 | Creator egress now reports offline daemons in the console and returns explicit proxy errors. Node packages support zstd images and optional read-only toolchains. |
 | `v0.3.11` | 2027-01-01 | Debian Slim became the default for new nodes. CI requires the compressed base OS to be under 100 MiB (rootfs and kernel combined on Linux, disk image on Mac). Node setup downloads `hbx`, `sbx-guest-helper` and any required host helper separately, plus Lima on Mac. `hbx node connect --upgrade` verifies the release signature. In the current source, setup and upgrades publish only `debian-slim-{arch}`. Upgrades remove old releases after the Agent starts. Use `hbx create --toolchains` for read-only development tools. |
+| `v0.3.12` | 2027-01-02 | New and upgraded nodes advertise only `debian-slim-{arch}`. `hbx node connect --upgrade` keeps the node ID and removes old releases and inactive metadata after the new agent starts. |
 
 Release notes are in [CHANGELOG.md](https://github.com/SingularityX-Evolution/hybridbox/blob/main/CHANGELOG.md) and on [GitHub Releases](https://github.com/SingularityX-Evolution/hybridbox/releases).
 
