@@ -207,11 +207,15 @@ func decodeRecord(data []byte, to any) error {
 // uncertain outcome, so a caller must never undo it by deleting the new file.
 // A fence rejection from check always leaves the previous name intact.
 func replace(dir, name string, data []byte, check func() error) error {
-	f, err := os.CreateTemp(dir, ".pending-")
+	return (fileDir{path: dir}).replace(name, data, check)
+}
+
+func (d fileDir) replace(name string, data []byte, check func() error) error {
+	f, err := d.temp(".pending-")
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
+	defer d.remove(filepath.Base(f.Name()))
 	_, err = f.Write(data)
 	if err == nil {
 		err = f.Sync()
@@ -227,19 +231,14 @@ func replace(dir, name string, data []byte, check func() error) error {
 			return err
 		}
 	}
-	if err = os.Rename(f.Name(), filepath.Join(dir, name)); err != nil {
+	if err = d.rename(f, name); err != nil {
 		return err
 	}
-	return syncDir(dir)
+	return d.sync()
 }
 
 func syncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
+	return (fileDir{path: dir}).sync()
 }
 
 // Faults are optional test hooks. Hooks run outside backend locks.
@@ -254,10 +253,13 @@ type Faults struct {
 type ReferenceBackend struct {
 	mu      sync.Mutex
 	dir     string
+	root    *os.Root
 	files   map[string][]byte
 	updated map[string]time.Time
 	faults  Faults
 }
+
+func (b *ReferenceBackend) directory() fileDir { return fileDir{b.dir, b.root} }
 
 func NewMemoryBackend() *ReferenceBackend {
 	return &ReferenceBackend{files: make(map[string][]byte), updated: make(map[string]time.Time)}
@@ -279,7 +281,7 @@ func (b *ReferenceBackend) SetFaults(f Faults) {
 func (b *ReferenceBackend) transaction(ctx context.Context, fn func() error) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.dir != "" {
+	if b.dir != "" && b.root == nil {
 		lock, err := lockDirectory(b.dir, false)
 		if err != nil {
 			return err
@@ -303,7 +305,7 @@ func (b *ReferenceBackend) read(name string, limit int64) ([]byte, error) {
 		}
 		return p, nil
 	}
-	f, err := os.Open(filepath.Join(b.dir, name))
+	f, err := b.directory().open(name, os.O_RDONLY)
 	if err != nil {
 		return nil, err
 	}
@@ -317,7 +319,7 @@ func (b *ReferenceBackend) read(name string, limit int64) ([]byte, error) {
 
 func (b *ReferenceBackend) write(ctx context.Context, name string, data []byte) error {
 	if b.dir != "" {
-		return replace(b.dir, name, data, func() error { return checkGuard(ctx) })
+		return b.directory().replace(name, data, func() error { return checkGuard(ctx) })
 	}
 	b.files[name] = bytes.Clone(data)
 	b.updated[name] = time.Now()
@@ -357,7 +359,7 @@ func (b *ReferenceBackend) Head(ctx context.Context, key Digest) (n int64, err e
 			}
 			n = int64(len(p))
 		} else {
-			info, e := os.Stat(filepath.Join(b.dir, name))
+			info, e := b.directory().stat(name)
 			if e != nil {
 				return e
 			}
@@ -388,7 +390,7 @@ func (b *ReferenceBackend) GetRange(ctx context.Context, key Digest, off, n int6
 			data = bytes.Clone(p[off : off+n])
 			return nil
 		}
-		f, e := os.Open(filepath.Join(b.dir, name))
+		f, e := b.directory().open(name, os.O_RDONLY)
 		if e != nil {
 			return e
 		}
@@ -406,9 +408,18 @@ func (b *ReferenceBackend) GetRange(ctx context.Context, key Digest, off, n int6
 	return data, nil
 }
 
+// Ephemeral heads name deltas, not standalone remote roots. A regular
+// directory backend must never mistake a private checkpoint for a full index.
+func (b *ReferenceBackend) manifestName(id string) string {
+	if b.root != nil {
+		return "local-" + headName(id)
+	}
+	return headName(id)
+}
+
 func (b *ReferenceBackend) current(id string) (Manifest, error) {
 	var m Manifest
-	raw, err := b.read(headName(id), maxHeadBytes)
+	raw, err := b.read(b.manifestName(id), maxHeadBytes)
 	if err != nil {
 		return m, err
 	}
@@ -463,7 +474,7 @@ func (b *ReferenceBackend) claim(ctx context.Context, id string, size, epoch uin
 		if err := checkGuard(ctx); err != nil {
 			return err
 		}
-		return b.write(ctx, headName(id), m.record())
+		return b.write(ctx, b.manifestName(id), m.record())
 	})
 	return
 }
@@ -501,7 +512,7 @@ func (b *ReferenceBackend) CompareAndSwapHead(ctx context.Context, id string, be
 				return err
 			}
 			m.Recovery = next
-			return b.write(ctx, headName(id), m.record())
+			return b.write(ctx, b.manifestName(id), m.record())
 		}
 		raw, err := b.read(objectName(root), maxObject)
 		if err != nil {
@@ -530,6 +541,6 @@ func (b *ReferenceBackend) CompareAndSwapHead(ctx context.Context, id string, be
 		if err := checkGuard(ctx); err != nil {
 			return err
 		}
-		return b.write(ctx, headName(id), m.record())
+		return b.write(ctx, b.manifestName(id), m.record())
 	})
 }

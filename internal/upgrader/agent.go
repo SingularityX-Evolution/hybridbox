@@ -67,8 +67,10 @@ func (s *StateStore) FenceAgent(st *State, c AgentCycle, now time.Time) error {
 	if !c.Valid() || c.Binding.AttemptID != st.Journal.Attempt || !s.AgentAllowed(st, c.Mode, now) || s.CanSwitch(st, now) != nil {
 		return ErrRecovery
 	}
-	st.Journal.Agent = &AgentTransition{Old: c.Binding, Transport: c.Transport, LastInstance: c.Binding.InstanceID, LastEpoch: c.Binding.LeaseEpoch}
-	return s.save(st)
+	return s.guarded(st, func() error {
+		st.Journal.Agent = &AgentTransition{Old: c.Binding, Transport: c.Transport, LastInstance: c.Binding.InstanceID, LastEpoch: c.Binding.LeaseEpoch}
+		return s.save(st)
+	})
 }
 
 func (s *StateStore) BindAgent(st *State, id Identity, c AgentCycle) (*Trial, error) {

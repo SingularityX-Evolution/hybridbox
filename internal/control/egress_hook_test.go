@@ -469,7 +469,11 @@ func testEncryptedCutoff(t *testing.T, jitter time.Duration, actions []string) {
 	}
 	var peer *transport.Client
 	// Exercise the managed compute lease in addition to a legacy device.
+	// The daemon can start a heartbeat transaction on the same pinned
+	// PostgreSQL connection before this query has consumed its row.
+	f.s.mu.Lock()
 	compute, err := get[protocol.Node](f.s.store.db, "node", n.ID)
+	f.s.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
 	}

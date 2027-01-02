@@ -76,6 +76,8 @@ type Server struct {
 	updates            *component.Policy
 	admission          admissionState
 	cancelM2           context.CancelFunc
+	leaseWake          chan struct{}
+	leaseDone          chan struct{}
 	closeOnce          sync.Once
 	closeErr           error
 	snapshots          snapshotManager
@@ -362,6 +364,9 @@ func (s *Server) Close() error {
 		s.identityPolicy.invalidate()
 		if s.cancelM2 != nil {
 			s.cancelM2()
+			if s.leaseDone != nil {
+				<-s.leaseDone
+			}
 		}
 		s.stopIdentityPolicyRefresh()
 		if s.snapshots != nil {
@@ -714,6 +719,14 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, a actor) error {
 	if a.relayReporter {
 		return fail(404, "not_found", "endpoint not found")
 	}
+	if r.Method == "POST" {
+		if action, ok := strings.CutPrefix(path, "/v1/admin/ephemeral-rollback/"); ok {
+			return s.rollbackHTTP(w, r, a, action, false)
+		}
+		if action, ok := strings.CutPrefix(path, "/v1/nodes/self/ephemeral-rollback/"); ok {
+			return s.rollbackHTTP(w, r, a, action, true)
+		}
+	}
 	if path == "/v1/nodes/self/storage-credentials" {
 		if a.node == nil || r.Method != http.MethodPost {
 			return storageDenied()
@@ -772,6 +785,9 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, a actor) error {
 	}
 	if relative, ok := strings.CutPrefix(path, "/v1/sandboxes/"); ok {
 		parts := strings.Split(relative, "/")
+		if len(parts) >= 2 && parts[1] == "lease" {
+			return s.workDiskLease(w, r, a, parts)
+		}
 		if len(parts) >= 3 && parts[1] == "ssh" {
 			return s.sshRoute(w, r, a, parts[0], strings.Join(parts[2:], "/"))
 		}
@@ -969,6 +985,11 @@ func write(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 func writeError(w http.ResponseWriter, e error) {
+	var report *protocol.RollbackReport
+	if errors.As(e, &report) {
+		write(w, 409, report)
+		return
+	}
 	var a *apiError
 	if errors.As(e, &a) {
 		if a.retryAfter > 0 {

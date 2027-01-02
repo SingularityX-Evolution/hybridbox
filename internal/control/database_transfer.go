@@ -79,6 +79,9 @@ func readDump(q querier) (databaseDump, error) {
 			if err := r.Scan(&v.Kind, &v.ID, &v.Data); err != nil {
 				return err
 			}
+			if !json.Valid(v.Data) {
+				return rollbackFailure("objects", "state_unreadable")
+			}
 			d.Objects = append(d.Objects, v)
 			return nil
 		}},
@@ -266,6 +269,9 @@ func exportStore(st *store, state, destination string) (DatabaseManifest, error)
 	defer tx.Rollback()
 	dump, err := readDump(tx)
 	if err != nil {
+		return m, rollbackFailure("control", "state_unreadable")
+	}
+	if err = checkPortable(dump); err != nil {
 		return m, err
 	}
 	m, err = makeManifest(dump, state, st.db.driverName())
@@ -330,7 +336,7 @@ func ExportDatabase(stateDir, configFile, destination string) (DatabaseManifest,
 			return DatabaseManifest{}, err
 		}
 	}
-	st, err := openConfiguredStore(stateDir, configFile)
+	st, err := openRollbackStore(stateDir, configFile)
 	if err != nil {
 		return DatabaseManifest{}, err
 	}
@@ -447,7 +453,7 @@ func MigrateConfiguredDatabase(stateDir, sourceConfigFile, targetConfigFile, des
 	if err := validateTransferSource(stateDir, sourceConfigFile, targetConfigFile); err != nil {
 		return m, err
 	}
-	source, err := openConfiguredStore(stateDir, sourceConfigFile)
+	source, err := openRollbackStore(stateDir, sourceConfigFile)
 	if err != nil {
 		return m, err
 	}
@@ -716,6 +722,14 @@ func RestoreDatabaseToSQLite(bundle, stateDir string) (DatabaseManifest, error) 
 	if err != nil {
 		return m, err
 	}
+	raw, err := os.ReadFile(filepath.Join(bundle, "database.json"))
+	var d databaseDump
+	if err != nil || digestBytes(raw) != m.SHA256 || json.Unmarshal(raw, &d) != nil || d.Version != m.SchemaVersion {
+		return m, rollbackFailure("control", "snapshot_changed")
+	}
+	if err = checkPortable(d); err != nil {
+		return m, err
+	}
 	if err = os.Mkdir(stateDir, 0700); err != nil {
 		return m, fmt.Errorf("restore state directory must be new: %w", err)
 	}
@@ -726,14 +740,6 @@ func RestoreDatabaseToSQLite(bundle, stateDir string) (DatabaseManifest, error) 
 	// directory. A crash must never expose old keys with an empty inventory.
 	if err = syncDirectory(stateDir); err != nil {
 		return m, err
-	}
-	raw, err := os.ReadFile(filepath.Join(bundle, "database.json"))
-	if err != nil {
-		return m, err
-	}
-	var d databaseDump
-	if digestBytes(raw) != m.SHA256 || json.Unmarshal(raw, &d) != nil || d.Version != m.SchemaVersion {
-		return m, errors.New("database changed during restore")
 	}
 	st, err := openSQLiteStore(stateDir, true)
 	if err != nil {

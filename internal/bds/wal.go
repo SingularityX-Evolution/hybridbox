@@ -36,7 +36,7 @@ type witness struct {
 
 type wal struct {
 	check func() error
-	dir   string
+	dir   fileDir
 	file  *os.File
 	state witness
 	seq   uint64
@@ -48,14 +48,18 @@ func (w witness) name() string { return fmt.Sprintf("%016x.wal", w.Base) }
 
 func (w *wal) open() error {
 	var err error
-	w.file, err = os.OpenFile(filepath.Join(w.dir, w.state.name()), os.O_RDWR, 0)
+	w.file, err = w.dir.open(w.state.name(), os.O_RDWR)
 	return err
 }
 
 // reclaim runs only after a successful mount, under the directory lock.
 // An interrupted cleanup is safe to retry on the next successful mount.
 func (w *wal) reclaim() {
-	entries, err := os.ReadDir(w.dir)
+	// Fresh local disks never recover an older generation.
+	if w.dir.root != nil {
+		return
+	}
+	entries, err := os.ReadDir(w.dir.path)
 	if err != nil {
 		return
 	}
@@ -75,7 +79,7 @@ func (w *wal) reclaim() {
 				continue
 			}
 		}
-		_ = os.Remove(filepath.Join(w.dir, name))
+		_ = w.dir.remove(name)
 	}
 }
 
@@ -89,7 +93,7 @@ func (w *wal) checkpoint(root Digest, h indexHeader, cut int64) error {
 		}
 		next := w.state
 		next.Root = root
-		if err := replace(w.dir, stateFile, checkedRecord(next), w.check); err != nil {
+		if err := w.dir.replace(stateFile, checkedRecord(next), w.check); err != nil {
 			return err
 		}
 		w.state = next
@@ -99,10 +103,10 @@ func (w *wal) checkpoint(root Digest, h indexHeader, cut int64) error {
 	if err := w.rotate(root, h, cut); err != nil {
 		return err
 	}
-	if err := os.Remove(filepath.Join(w.dir, old)); err != nil {
+	if err := w.dir.remove(old); err != nil {
 		return err
 	}
-	return syncDir(w.dir)
+	return w.dir.sync()
 }
 
 // Switch generations only after remote CAS. The data file must be durable
@@ -111,7 +115,7 @@ func (w *wal) checkpoint(root Digest, h indexHeader, cut int64) error {
 func (w *wal) rotate(root Digest, h indexHeader, cut int64) error {
 	next := w.state
 	next.Root, next.Base, next.BaseChain = root, h.Seq, h.Chain
-	f, err := os.CreateTemp(w.dir, ".rotate-")
+	f, err := w.dir.temp(".rotate-")
 	if err != nil {
 		return err
 	}
@@ -119,7 +123,7 @@ func (w *wal) rotate(root Digest, h indexHeader, cut int64) error {
 	defer func() {
 		if !adopted {
 			f.Close()
-			os.Remove(f.Name())
+			w.dir.remove(filepath.Base(f.Name()))
 		}
 	}()
 	if cut < w.end {
@@ -150,13 +154,13 @@ func (w *wal) install(f *os.File, next witness) error {
 			return err
 		}
 	}
-	if err := os.Rename(f.Name(), filepath.Join(w.dir, next.name())); err != nil {
+	if err := w.dir.rename(f, next.name()); err != nil {
 		return err
 	}
-	if err := syncDir(w.dir); err != nil {
+	if err := w.dir.sync(); err != nil {
 		return err
 	}
-	return replace(w.dir, stateFile, checkedRecord(next), w.check)
+	return w.dir.replace(stateFile, checkedRecord(next), w.check)
 }
 
 func (w *wal) sync() error {
@@ -168,7 +172,7 @@ func (w *wal) sync() error {
 	}
 	next := w.state
 	next.Stable, next.StableChain = w.seq, w.chain
-	if err := replace(w.dir, stateFile, checkedRecord(next), w.check); err != nil {
+	if err := w.dir.replace(stateFile, checkedRecord(next), w.check); err != nil {
 		return err
 	}
 	w.state = next
@@ -342,9 +346,9 @@ func (w *wal) readFrame(r io.ReaderAt, remaining int64) (walFrame, error) {
 	return frame, nil
 }
 
-func readWitness(dir string) (witness, error) {
+func readWitness(dir fileDir) (witness, error) {
 	var s witness
-	f, err := os.Open(filepath.Join(dir, stateFile))
+	f, err := dir.open(stateFile, os.O_RDONLY)
 	if err != nil {
 		return s, err
 	}

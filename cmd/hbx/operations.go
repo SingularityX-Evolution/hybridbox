@@ -95,6 +95,8 @@ func (a *app) create(ctx context.Context, args []string) error {
 	exitNode := fs.String("egress-node", "", "daemon ID or auto")
 	file := fs.String("clash-file", "", "private 0600 file with one proxy URL")
 	profile := fs.String("egress-profile", "", "sealed relay profile ID")
+	policyName := fs.String("work-disk-policy", "", "ephemeral for a leased local workspace")
+	ttl := fs.Int64("lease-ttl-seconds", 0, "initial lifetime of an ephemeral workspace")
 	bds := fs.Bool("bds", false, "create and attach a Block Device Service volume sized to --disk GiB")
 	var durability protocol.DurabilityMode
 	bindDurability(fs, &durability)
@@ -135,6 +137,12 @@ func (a *app) create(ctx context.Context, args []string) error {
 	}
 	if fs.NArg() > 1 || fs.NArg() == 1 && !protocol.ValidID(fs.Arg(0)) || *environment != "" && *envID != "" || wait.timeout <= 0 || *cpu < 1 || *memory < 256 || *disk < 1 {
 		return usageError("create [NAME] [--env-id ID | --environment FILE] requires a valid name, resources and positive timeout")
+	}
+	if *policyName != "" || *ttl != 0 {
+		if *policyName != protocol.Ephemeral || *ttl <= 0 || *bds || volumeID != "" || durability != "" || fromSnapshot != "" || len(mounts)+len(storageMounts) != 0 || *runtime != "" && *runtime != "mac-vz" {
+			return &client.Error{Status: 400, Code: "invalid_work_disk_policy", Message: "ephemeral requires mac-vz, a positive lease TTL and no persistent volume, snapshot or mount"}
+		}
+		*runtime = "mac-vz"
 	}
 	if !*bds && durability != "" {
 		return usageError("--durability requires --bds when creating a sandbox")
@@ -197,7 +205,7 @@ func (a *app) create(ctx context.Context, args []string) error {
 	}) {
 		return usageError("selected node and runtime do not report replicated_wal support")
 	}
-	b := protocol.CreateSandboxRequest{Toolchains: *tools, SecurityTier: *tier, VolumeID: volumeID, Name: name, FromSnapshotID: fromSnapshot, NodeID: n.ID, Runtime: *runtime, Environment: env, Resources: protocol.Resources{VCPU: *cpu, MemoryMiB: *memory, DiskGiB: *disk}, TrustedLab: *trusted}
+	b := protocol.CreateSandboxRequest{WorkDiskPolicy: *policyName, LeaseTTLSeconds: *ttl, Toolchains: *tools, SecurityTier: *tier, VolumeID: volumeID, Name: name, FromSnapshotID: fromSnapshot, NodeID: n.ID, Runtime: *runtime, Environment: env, Resources: protocol.Resources{VCPU: *cpu, MemoryMiB: *memory, DiskGiB: *disk}, TrustedLab: *trusted}
 	mountTargets := map[string]bool{}
 	addMount := func(m protocol.Mount) error {
 		if !protocol.ValidID(m.Dataset) || protocol.ValidateStorageMountTarget(m.Target) != nil || mountTargets[m.Target] {
@@ -265,8 +273,8 @@ func (a *app) create(ctx context.Context, args []string) error {
 	if wait.wait && !wait.skip {
 		a.waitProgress("allocating sandbox %s", name)
 	}
-	var op protocol.Operation
-	if e = c.Do(ctx, "POST", "/v1/sandboxes", b, &op, *idem); e != nil {
+	created, e := c.CreateSandbox(ctx, b, *idem)
+	if e != nil {
 		err := fmt.Errorf("create request %s: %w", *idem, e)
 		if createdVolumeID != "" {
 			var apiErr *client.Error
@@ -276,15 +284,18 @@ func (a *app) create(ctx context.Context, args []string) error {
 		return err
 	}
 	if wait.wait && !wait.skip {
-		if err := a.waitCreate(ctx, c, op, name, wait.timeout); err != nil {
+		if err := a.waitCreate(ctx, c, created, name, wait.timeout); err != nil {
 			if createdVolumeID != "" {
-				return &volumeAttachedError{volumeID: createdVolumeID, operationID: op.ID, definiteReject: false, err: err}
+				return &volumeAttachedError{volumeID: createdVolumeID, operationID: created.ID, definiteReject: false, err: err}
 			}
 			return err
 		}
 		return nil
 	}
-	return a.print(op)
+	if *policyName == protocol.Ephemeral {
+		return a.print(created)
+	}
+	return a.print(created.Operation)
 }
 func (a *app) action(ctx context.Context, action string, args []string) error {
 	fs := a.flags(action)

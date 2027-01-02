@@ -5,10 +5,15 @@ package main
 import (
 	"context"
 	"fmt"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/upgrader"
 )
 
 const hostHelp = ""
 const supportsAgent = false
+
+func (a *app) bindAgentGuard(context.Context, *upgrader.StateStore, []string) {}
+
 const adjustHelp = ""
 
 func (a *app) hostCommand(_ context.Context, command string, _ []string) error {

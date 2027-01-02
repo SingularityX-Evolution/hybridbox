@@ -149,7 +149,7 @@ func (a *app) warnDisconnect() {
 func (a *app) updateV2(ctx context.Context, o updateOptions, args []string) error {
 	service := o.agent || o.daemon
 	if o.agent && (!supportsAgent || o.daemon || o.force) || o.rate < 0 || o.force && (!o.daemon || o.rollback || o.watchdog || o.pin != "") || o.pin != "" && (o.rollback || o.watchdog) ||
-		o.rollback && o.watchdog || len(args) > 0 && !(o.watchdog && service) || o.watchdog && o.daemon && len(args) == 0 {
+		o.rollback && o.watchdog || len(args) > 0 && !(o.watchdog && service || o.agent && o.rollback) || o.watchdog && o.daemon && len(args) == 0 {
 		return usageError("invalid v2 options; see hbx update --help")
 	}
 	home, e := os.UserHomeDir()
@@ -170,6 +170,9 @@ func (a *app) updateV2(ctx context.Context, o updateOptions, args []string) erro
 	target, other := os.Stat(filepath.Dir(s.Path()))
 	if err != nil || other != nil || os.SameFile(own, target) {
 		return errors.New("run the stable updater outside the managed installation")
+	}
+	if o.agent && t.OS == "darwin" && (o.watchdog || o.rollback) {
+		a.bindAgentGuard(ctx, s, args)
 	}
 	if o.watchdog && service {
 		if os.Getenv(childNonce) != "" {

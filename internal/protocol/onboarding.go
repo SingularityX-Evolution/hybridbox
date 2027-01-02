@@ -131,9 +131,11 @@ type NodeCapacity struct {
 }
 
 type NodeStatus struct {
-	WarmPool      *WarmPoolStatus      `json:"warm_pool,omitempty"`
-	CoWMode       string               `json:"cow_mode,omitempty"`
-	TransportPath *TransportPathStatus `json:"transport_path,omitempty"`
+	EphemeralUsage             *EphemeralUsage      `json:"ephemeral_usage,omitempty"`
+	EphemeralWorkDiskSupported bool                 `json:"ephemeral_work_disk_supported,omitempty"`
+	WarmPool                   *WarmPoolStatus      `json:"warm_pool,omitempty"`
+	CoWMode                    string               `json:"cow_mode,omitempty"`
+	TransportPath              *TransportPathStatus `json:"transport_path,omitempty"`
 	*NodeCapabilities
 	Platform     string        `json:"platform"`
 	Arch         string        `json:"arch"`

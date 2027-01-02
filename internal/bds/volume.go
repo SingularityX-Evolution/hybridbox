@@ -50,6 +50,7 @@ type Options struct {
 // publication, dropping mu while the backend processes an immutable snapshot.
 type Volume struct {
 	opts            Options
+	ephemeral       *localCheckpoints
 	readAheadPages  int
 	ioCtx           context.Context // shared fetch lifetime, independent of any one waiter
 	stopIO          context.CancelFunc
@@ -74,6 +75,10 @@ type Volume struct {
 }
 
 func Open(ctx context.Context, o Options) (*Volume, error) {
+	return openVolume(ctx, o, nil)
+}
+
+func openVolume(ctx context.Context, o Options, root *os.Root) (*Volume, error) {
 	if o.Durability == "" {
 		o.Durability = LocalWAL
 	}
@@ -117,14 +122,15 @@ func Open(ctx context.Context, o Options) (*Volume, error) {
 		}
 		replica = &replication{request: replicaRequest{Store: id, ID: volumeKey(o.VolumeID), Size: o.Size, Epoch: o.WriterEpoch}}
 	}
-	owner, err := lockDirectory(o.Directory, true)
+	dir := fileDir{o.Directory, root}
+	owner, err := dir.lock(true)
 	if err != nil {
 		return nil, err
 	}
 	o.Backend = o.DiskCache.Wrap(o.Backend, "")
 	v := &Volume{opts: o, shipping: shipping, replica: replica, owner: owner, cache: newCache(o.CachePages), dirty: make(map[uint64]walPage),
 		readAheadPages: max(1, ahead/PageSize)}
-	v.log.dir = o.Directory
+	v.log.dir = dir
 	if o.Fence != nil {
 		v.log.check = func() error { return o.check(false) }
 	}
@@ -163,7 +169,7 @@ func (v *Volume) mount(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		store, err := os.Stat(b.dir)
+		store, err := b.directory().stat(".")
 		if err != nil {
 			return err
 		}
@@ -180,7 +186,7 @@ func (v *Volume) mount(ctx context.Context) error {
 			layer = tier.ObjectBackend
 		}
 	}
-	s, err := readWitness(o.Directory)
+	s, err := readWitness(v.log.dir)
 	fresh := errors.Is(err, os.ErrNotExist)
 	var m Manifest
 	if fresh {
@@ -270,6 +276,11 @@ func (v *Volume) Close() error {
 	v.mu.Lock()
 	v.closing = true
 	v.mu.Unlock()
+	if v.ephemeral != nil {
+		// Listener closure has stopped all admissions. Retain the WAL
+		// lock until even cancelled, shared read-ahead has finished.
+		v.ephemeral.fetches.Wait()
+	}
 	if v.shipping.done != nil {
 		<-v.shipping.done
 	}
@@ -403,6 +414,11 @@ func (v *Volume) Trim(ctx context.Context, off, n uint64, fua bool) error {
 }
 
 func (v *Volume) fits(first uint64, count int) bool {
+	// A local checkpoint encodes just the changed pages, bounded by its WAL.
+	// The whole-disk remote index limit does not apply to the live overlay.
+	if v.ephemeral != nil {
+		return true
+	}
 	coverage := v.coverage
 	for j := range count {
 		p := first + uint64(j)
@@ -670,7 +686,13 @@ func (v *Volume) freeze() (snapshot, error) {
 	}
 	h := indexHeader{Magic: [8]byte([]byte(indexMagic)), ID: volumeKey(v.opts.VolumeID), Size: v.opts.Size, Epoch: v.opts.WriterEpoch,
 		Seq: v.log.seq, Chain: v.log.chain, Parent: v.root}
-	return snapshot{index: index{Header: h, Pages: maps.Clone(v.index.Pages), segments: v.index.segments, inline: maps.Clone(v.index.inline)}, dirty: maps.Clone(v.dirty), file: v.log.file, cut: v.log.end}, nil
+	idx := index{Header: h}
+	if v.ephemeral != nil {
+		idx.Pages = make(map[uint64]extent, len(v.dirty))
+	} else {
+		idx.Pages, idx.segments, idx.inline = maps.Clone(v.index.Pages), v.index.segments, maps.Clone(v.index.inline)
+	}
+	return snapshot{index: idx, dirty: maps.Clone(v.dirty), file: v.log.file, cut: v.log.end}, nil
 }
 
 // Seal publishes a locally stable snapshot. A failed upload leaves all pins
@@ -795,7 +817,11 @@ func (v *Volume) installPublished(root Digest, s snapshot) (Digest, error) {
 		r.offset -= s.cut
 	}
 	v.rebase(s.cut)
-	v.cache.retire(v.index, s.index)
+	if v.ephemeral != nil {
+		v.installDelta(&s.index)
+	} else {
+		v.cache.retire(v.index, s.index)
+	}
 	v.root, v.index = root, s.index
 	v.shipping.head, v.shipping.offset = RecoveryHead{}, 0
 	v.notifyUpload()

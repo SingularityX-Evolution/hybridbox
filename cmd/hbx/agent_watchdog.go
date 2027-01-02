@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/component"
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"github.com/SingularityX-Evolution/hybridbox/internal/upgrader"
 )
 
@@ -81,7 +83,16 @@ func (w *supervisor) replaceAgent(ctx context.Context, c upgrader.AgentCycle) er
 	}
 	defer lock.Close()
 	st, err := w.s.Load()
-	if err != nil || w.s.FenceAgent(&st, c, time.Now()) != nil {
+	if err != nil {
+		return cancel()
+	}
+	if err = w.s.FenceAgent(&st, c, time.Now()); err != nil {
+		// Preserve the serving child on a denied background drain, but expose
+		// the same structured blockers as the foreground command.
+		var blocked *protocol.RollbackReport
+		if w.stderr != nil && errors.As(err, &blocked) {
+			_ = json.NewEncoder(w.stderr).Encode(blocked)
+		}
 		return cancel()
 	}
 	old := w.child

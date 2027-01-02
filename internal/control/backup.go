@@ -21,6 +21,13 @@ func (s *Server) Backup(destination string) error {
 		_, err := exportStore(s.store, s.cfg.StateDir, destination)
 		return err
 	}
+	d, err := readDump(s.store.db)
+	if err != nil {
+		return rollbackFailure("control", "state_unreadable")
+	}
+	if err = checkPortable(d); err != nil {
+		return err
+	}
 	abs, err := filepath.Abs(destination)
 	if err != nil {
 		return err
@@ -54,7 +61,7 @@ func BackupState(state, destination string) error {
 	if err := requireSQLiteState(state); err != nil {
 		return err
 	}
-	st, err := openStore(state)
+	st, err := openRollbackStore(state, "")
 	if err != nil {
 		return err
 	}

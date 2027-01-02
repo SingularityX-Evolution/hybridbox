@@ -3,6 +3,8 @@ package upgrader
 import (
 	"errors"
 	"time"
+
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
 // Both steps are same-volume, no-replace renames. In particular, never
@@ -45,6 +47,22 @@ func (s *StateStore) CanSwitch(st *State, now time.Time) error {
 // Caller has acquired the drain barrier, stopped the previous child, and
 // holds the installation lock. Persist the budget before the first rename.
 func (s *StateStore) Switch(st *State, clock func() (Stamp, error), now time.Time) error {
+	return s.guarded(st, func() error { return s.switchImage(st, clock, now) })
+}
+
+func (s *StateStore) guarded(st *State, run func() error) error {
+	if st.Target.Role != "agent" || st.Target.OS != "darwin" {
+		return run()
+	}
+	if s.AgentGuard == nil {
+		var report protocol.RollbackReport
+		report.Block("agent", "control_unverified")
+		return report.Err()
+	}
+	return s.AgentGuard(run)
+}
+
+func (s *StateStore) switchImage(st *State, clock func() (Stamp, error), now time.Time) error {
 	if st.Target.Role == "agent" && (st.Journal.Agent == nil || st.Journal.Agent.Old.AttemptID != st.Journal.Attempt) {
 		return ErrRecovery
 	}
@@ -100,6 +118,10 @@ func reconcile(j Journal, want string, current, old, staged image, oldOK bool) r
 // Called only after stopping the candidate. A supervisor crash invalidates
 // its private health channel. Never grant a second 60-second candidate run.
 func (s *StateStore) Rollback(st *State, now Stamp) error {
+	return s.guarded(st, func() error { return s.rollback(st, now) })
+}
+
+func (s *StateStore) rollback(st *State, now Stamp) error {
 	j := &st.Journal
 	if !s.current(st) {
 		return ErrRecovery

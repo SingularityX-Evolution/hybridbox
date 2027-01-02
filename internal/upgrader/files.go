@@ -18,7 +18,9 @@ var errUnsafe = errors.New("unsafe upgrade directory or file")
 // StateStore pins one private, locally provisioned installation. All names
 // within it are fixed by this package. Never use a release asset as a path.
 type StateStore struct {
-	dir string
+	// AgentGuard owns the runtime lock for the full Darwin agent move.
+	AgentGuard func(func() error) error
+	dir        string
 	platformDir
 }
 
@@ -30,7 +32,7 @@ func Open(dir string) (*StateStore, error) {
 	if e != nil {
 		return nil, e
 	}
-	return &StateStore{dir, p}, nil
+	return &StateStore{dir: dir, platformDir: p}, nil
 }
 func (s *StateStore) Path() string       { return filepath.Join(s.dir, live) }
 func (s *StateStore) StagedPath() string { return s.Path() + ".new" }

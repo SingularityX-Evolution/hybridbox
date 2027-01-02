@@ -54,8 +54,10 @@ func (a *Adapter) WarmPoolStatus(context.Context) protocol.WarmPoolStatus { retu
 func (a *Adapter) Close() error {
 	err := a.pool.Close()
 	a.drives.Range(func(key, value any) bool {
-		if a.drives.CompareAndDelete(key, value) {
-			d := value.(*managedDrive)
+		d := value.(*managedDrive)
+		if d.local != nil {
+			err = errors.Join(err, a.closeLocalDrive(key, d))
+		} else if a.drives.CompareAndDelete(key, value) {
 			d.listener.Close()
 			err = errors.Join(err, d.session.Close())
 		}
@@ -64,7 +66,7 @@ func (a *Adapter) Close() error {
 	return err
 }
 func (a *Adapter) ClaimWarmVM(ctx context.Context, s protocol.Sandbox) (protocol.RuntimeState, bool, error) {
-	if s.VolumeID != "" || s.HasLocality() {
+	if s.WorkDiskPolicy != "" || s.VolumeID != "" || s.HasLocality() {
 		return protocol.RuntimeState{}, false, nil
 	}
 	return a.pool.Claim(ctx, s)

@@ -131,6 +131,9 @@ func (a *agent) nodeStatus(ctx context.Context) *protocol.NodeStatus {
 	s := &protocol.NodeStatus{Platform: runtime.GOOS, Arch: runtime.GOARCH, AgentVersion: a.cfg.Build.Version, Phase: "ready",
 		Limits: limits, Environments: a.cfg.PublishedEnvironments, CheckedAt: time.Now()}
 	for _, c := range a.capabilities {
+		if c.Runtime == "mac-vz" && c.Available && c.EphemeralWorkDiskSupported {
+			s.EphemeralWorkDiskSupported = true
+		}
 		if c.Runtime != native || !c.Available || !c.NetworkIsolation || c.Topology == nil {
 			continue
 		}
@@ -172,6 +175,14 @@ func (a *agent) nodeStatus(ctx context.Context) *protocol.NodeStatus {
 		capacity, err := rt.Capacity(probe)
 		cancel()
 		s.Capacity = capacity
+		if mac, ok := rt.(*macvz.Adapter); ok && err == nil && s.EphemeralWorkDiskSupported {
+			inspect, done := context.WithTimeout(ctx, 2*time.Second)
+			report, e := mac.Rollback(inspect, "", nil, nil)
+			done()
+			if e == nil {
+				s.EphemeralUsage = &protocol.EphemeralUsage{Snapshot: report.Snapshot, Slots: new(int), DiskBytes: new(int64)}
+			}
+		}
 		if errors.Is(err, macvz.ErrCapacityBusy) || errors.Is(err, context.DeadlineExceeded) {
 			s.Phase, s.Reason = "busy", "runtime operation in progress"
 		} else if err != nil {

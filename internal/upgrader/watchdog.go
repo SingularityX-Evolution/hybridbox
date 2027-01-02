@@ -180,7 +180,7 @@ func (s *StateStore) RequestRollback() error {
 	}
 	switch st.Journal.Phase {
 	case Swapping, Restarting, HealthCommit:
-		return s.atomic("rollback.request", []byte(st.Journal.Attempt))
+		return s.guarded(&st, func() error { return s.atomic("rollback.request", []byte(st.Journal.Attempt)) })
 	default:
 		return errReplay
 	}

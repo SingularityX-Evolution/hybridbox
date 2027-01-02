@@ -115,6 +115,10 @@ func pendingRoleUpdate(t *testing.T, target upgrader.Target, old, candidate []by
 	s, e := upgrader.Open(dir)
 	checkUpdate(t, e)
 	t.Cleanup(func() { s.Close() })
+	// This fixture has two signed test images and no actual runtime inventory.
+	if target.Role == "agent" {
+		s.AgentGuard = func(move func() error) error { return move() }
+	}
 	f := &updateFixture{t: t, dir: dir, store: s, target: target, issued: time.Now().UTC().Add(-time.Minute)}
 	f.rotate()
 	checkUpdate(t, os.WriteFile(s.Path(), old, 0700))

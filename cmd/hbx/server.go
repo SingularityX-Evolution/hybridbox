@@ -19,6 +19,9 @@ import (
 )
 
 func (a *app) control(ctx context.Context, args []string) error {
+	if len(args) > 0 && args[0] == "rollback" {
+		return a.rollback(ctx, false, args)
+	}
 	if len(args) == 0 {
 		return errors.New("control requires serve, backup, db-check, db-export, db-migrate, db-verify, db-backup-verify or db-restore-sqlite")
 	}

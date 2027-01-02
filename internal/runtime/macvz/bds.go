@@ -17,12 +17,16 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
 )
 
-type RemoteSession interface {
+type driveSession interface {
 	ListenNBD(context.Context) (*bds.Listener, error)
 	Size() uint64
 	CanInitialize() bool
-	Hibernate(context.Context) error
 	Close() error
+}
+
+type RemoteSession interface {
+	driveSession
+	Hibernate(context.Context) error
 }
 type volumeKey struct{}
 type volumeSource struct {
@@ -37,7 +41,8 @@ func WithVolume(ctx, lifetime context.Context, s protocol.Sandbox, open func() (
 }
 
 type managedDrive struct {
-	session  RemoteSession
+	session  driveSession
+	local    *diskOwner
 	listener *bds.Listener
 	epoch    uint64
 }
@@ -46,7 +51,13 @@ func (a *Adapter) supportsBDS(ctx context.Context) bool {
 	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
 		return false
 	}
-	raw, err := a.run.Run(ctx, a.env(), nil, a.cfg.LimaBinary, "--hbx-vz-nbd")
+	if a.cfg.LimaVZNBD != a.cfg.LimaBinary {
+		raw, err := a.run.Run(ctx, a.env(), nil, a.cfg.LimaVZNBD, "--tty=false", "--version")
+		if err != nil || strings.TrimSpace(string(raw)) != "limactl version 2.2.1" {
+			return false
+		}
+	}
+	raw, err := a.run.Run(ctx, a.env(), nil, a.cfg.LimaVZNBD, "--hbx-vz-nbd")
 	if err != nil || strings.TrimSpace(string(raw)) != "hbx-vz-nbd-v1" {
 		return false
 	}
@@ -62,8 +73,10 @@ func drivePolicy(ssh, nbd int) string {
 	return SeatbeltPolicy(ssh) + fmt.Sprintf("(allow network-outbound (remote tcp4 \"localhost:%d\"))\n", nbd)
 }
 
+func (r record) usesBDS() bool { return r.EphemeralWorkDisk || r.Sandbox.VolumeID != "" }
+
 func (a *Adapter) liveDrive(r record) bool {
-	if r.Sandbox.VolumeID == "" {
+	if !r.usesBDS() {
 		return true
 	}
 	v, ok := a.drives.Load(r.Sandbox.ID)
@@ -75,11 +88,17 @@ func (a *Adapter) liveDrive(r record) bool {
 	case <-d.listener.Done():
 		return false
 	default:
-		return d.epoch == r.Sandbox.VolumeWriterEpoch
+		if r.EphemeralWorkDisk {
+			return d.local != nil && *d.local == r.owner()
+		}
+		return d.local == nil && d.epoch == r.Sandbox.VolumeWriterEpoch
 	}
 }
 
 func (a *Adapter) attach(ctx context.Context, r *record) (*managedDrive, error) {
+	if r.EphemeralWorkDisk {
+		return a.attachEphemeral(ctx, r)
+	}
 	source, ok := ctx.Value(volumeKey{}).(volumeSource)
 	b := r.Sandbox
 	if !ok || source.open == nil || source.lifetime == nil || source.lifetime.Err() != nil || source.sandbox.ID != b.ID ||
@@ -107,7 +126,7 @@ func (a *Adapter) attach(ctx context.Context, r *record) (*managedDrive, error) 
 		session.Close()
 		return nil, err
 	}
-	d := &managedDrive{session, listener, b.VolumeWriterEpoch}
+	d := &managedDrive{session: session, listener: listener, epoch: b.VolumeWriterEpoch}
 	a.drives.Store(b.ID, d)
 	go func() {
 		<-listener.Done()
@@ -146,6 +165,9 @@ func (a *Adapter) waitStopped(ctx context.Context, r record) (protocol.RuntimeSt
 // The runtime lock protects the stop/delete transition. A missing live writer
 // cannot prove clean publication, but must not strand a compute tombstone.
 func (a *Adapter) finishDrive(ctx context.Context, r *record, deleting bool) error {
+	if r.EphemeralWorkDisk {
+		return bds.ErrFenced
+	}
 	if !r.VolumePending {
 		return nil
 	}
@@ -174,7 +196,11 @@ func (a *Adapter) finishDrive(ctx context.Context, r *record, deleting bool) err
 	}
 	seal, cancel := context.WithTimeout(context.WithoutCancel(ctx), 55*time.Second)
 	defer cancel()
-	if err := d.session.Hibernate(seal); err != nil {
+	remote, ok := d.session.(RemoteSession)
+	if !ok {
+		return bds.ErrFenced
+	}
+	if err := remote.Hibernate(seal); err != nil {
 		return err
 	}
 	r.VolumePending = false

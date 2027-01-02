@@ -26,9 +26,10 @@ func createRequestTimedOut(err error) bool {
 
 // A timed-out node command can be reconciled later. Never resubmit the
 // create or synthesize a successful operation from a sandbox observation.
-func (a *app) waitCreate(parent context.Context, c *client.Client, op protocol.Operation, name string, timeout time.Duration) error {
+func (a *app) waitCreate(parent context.Context, c *client.Client, created protocol.CreateSandboxResponse, name string, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
+	op := created.Operation
 	if !protocol.ValidID(op.ID) {
 		return usageError("invalid operation ID")
 	}
@@ -36,7 +37,12 @@ func (a *app) waitCreate(parent context.Context, c *client.Client, op protocol.O
 	a.waitProgress("sandbox %s: starting VM / waiting for guest agent", boxID)
 	stage := "waiting for node confirmation"
 	finish := func(err error) error {
-		if printErr := a.print(op); err == nil {
+		var result any = op
+		if created.WorkDiskPolicy == protocol.Ephemeral {
+			created.Operation = op
+			result = created
+		}
+		if printErr := a.print(result); err == nil {
 			return printErr
 		}
 		return fmt.Errorf("sandbox %s (%s), check hbx get %s or hbx operations %s: %w", boxID, stage, name, id, err)

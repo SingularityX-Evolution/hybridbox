@@ -170,6 +170,10 @@ func (a *agent) watchRevocationEvents(ctx context.Context, syncNow chan<- struct
 		}
 		// Apply received revocations BEFORE advancing cursor seq.
 		applied := a.applyImmediateRevocations(ev.RevokedGrants, ev.RevokedLinks)
+		if len(ev.RevokedSandboxes) > 0 {
+			a.invalidateLeases(ev.RevokedSandboxes)
+			applied = true
+		}
 		if ev.SSHSeq != nil && *ev.SSHSeq != sshSeq {
 			sshSeq = *ev.SSHSeq
 			triggerSync(a.sshDirty)

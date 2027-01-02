@@ -30,31 +30,31 @@ type VolumeSettings struct {
 }
 
 type Config struct {
-	Volumes                                                              VolumeSettings
-	Supervisor                                                           *Supervisor
-	Build                                                                component.Build
-	DelegateUpdates                                                      bool
-	UpdateMode                                                           component.Mode
-	WarmPoolConfig                                                       string
-	CoWMode                                                              protocol.CoWMode
-	StateDir                                                             string
-	Client                                                               client.Config
-	HelperPath, JuiceFSPath, RuntimeStateDir, SecretDir, EnvironmentFile string
-	StorageEndpointsFile, HostStorageFile, HostHelperPath, LimaBinary    string
-	StoragePluginDir, StorageRuntimeDir, FuseDevicePath                  string
-	DERPMapURL                                                           string
-	DERPRegion                                                           *tailcfg.DERPRegion
-	PollInterval, CommandTimeout                                         time.Duration
-	AllowTrustedLab                                                      bool
-	UnlimitedVMs                                                         bool
-	LimitsFile, SourceEnvironmentFile                                    string
-	EgressPolicyFile                                                     string
-	VsockEndpointsFile                                                   string
-	VsockEndpoints                                                       map[string]string
-	VMLimits                                                             protocol.VMLimits
-	EgressPolicy                                                         *EgressPolicy
-	Limits                                                               *protocol.NodeLimits
-	PublishedEnvironments                                                []protocol.Environment
+	Volumes                                                                      VolumeSettings
+	Supervisor                                                                   *Supervisor
+	Build                                                                        component.Build
+	DelegateUpdates                                                              bool
+	UpdateMode                                                                   component.Mode
+	WarmPoolConfig                                                               string
+	CoWMode                                                                      protocol.CoWMode
+	StateDir                                                                     string
+	Client                                                                       client.Config
+	HelperPath, JuiceFSPath, RuntimeStateDir, SecretDir, EnvironmentFile         string
+	StorageEndpointsFile, HostStorageFile, HostHelperPath, LimaBinary, LimaVZNBD string
+	StoragePluginDir, StorageRuntimeDir, FuseDevicePath                          string
+	DERPMapURL                                                                   string
+	DERPRegion                                                                   *tailcfg.DERPRegion
+	PollInterval, CommandTimeout                                                 time.Duration
+	AllowTrustedLab                                                              bool
+	UnlimitedVMs                                                                 bool
+	LimitsFile, SourceEnvironmentFile                                            string
+	EgressPolicyFile                                                             string
+	VsockEndpointsFile                                                           string
+	VsockEndpoints                                                               map[string]string
+	VMLimits                                                                     protocol.VMLimits
+	EgressPolicy                                                                 *EgressPolicy
+	Limits                                                                       *protocol.NodeLimits
+	PublishedEnvironments                                                        []protocol.Environment
 
 	// Legacy runtime overrides must never set Limits, which enables managed leases.
 	MaxVMs, MaxDiskGiB int

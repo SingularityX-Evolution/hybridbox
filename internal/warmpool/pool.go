@@ -130,7 +130,7 @@ func Blank(kind string, env protocol.Environment, resources protocol.Resources) 
 // Host shares, forwarded devices and routed NICs require a separate cold boot.
 func Eligible(s protocol.Sandbox) bool {
 	n := s.NetworkPolicy
-	if s.Toolchains || s.HasLocality() {
+	if s.WorkDiskPolicy != "" || s.Toolchains || s.HasLocality() {
 		return false
 	}
 	return s.Validate() == nil && s.Resources.GPU == nil && !s.TrustedLab && !s.AccessRevoked && len(s.Mounts) == 0 && s.Generation <= 1 && s.BootID == "" && (n == nil || (!n.AllowPublicInternet && len(n.L4Allowlist) == 0 && len(n.VsockForwards) == 0 && !n.PreferVsock))

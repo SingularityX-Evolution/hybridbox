@@ -258,6 +258,9 @@ func classify(err error) errorDetail {
 		d.Exit = 75
 	}
 	d.Code = map[int]string{1: "runtime_error", 2: "usage", 3: "auth", 4: "not_found", 5: "conflict", 75: "transient"}[d.Exit]
+	if api != nil && (api.Code == "invalid_work_disk_policy" || strings.HasPrefix(api.Code, "lease_") || api.Code == "stale_lease_epoch") {
+		d.Code = api.Code
+	}
 	d.Retryable = d.Exit == 75
 	if d.Exit == 3 {
 		d.Hint = "Check hbx login and project access."

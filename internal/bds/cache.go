@@ -150,6 +150,10 @@ func (v *Volume) lookup(ctx context.Context, p uint64) ([]byte, *flight, error) 
 		// Preserve the initiating request's values. Each waiter binds its
 		// own cancellation in wait, including the listener connection.
 		fetchCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		if v.ephemeral != nil {
+			v.ephemeral.refs[e.Segment]++
+			v.ephemeral.fetches.Add(1)
+		}
 		f = &flight{first: p, bounds: v.index.segments[e.Segment], ctx: fetchCtx, cancel: cancel, done: make(chan struct{})}
 		// Reserve every page before releasing cache.mu. A later request can
 		// join at any slot, or stop its own window at this reservation.
@@ -200,6 +204,9 @@ func (v *Volume) wait(ctx context.Context, f *flight) error {
 }
 
 func (v *Volume) fetch(f *flight) {
+	if v.ephemeral != nil {
+		defer v.ephemeral.fetches.Done()
+	}
 	defer f.cancel()
 	stop := context.AfterFunc(v.ioCtx, f.cancel)
 	defer stop()
@@ -228,6 +235,9 @@ func (v *Volume) finishFlight(f *flight) {
 	c := v.cache
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if v.ephemeral != nil {
+		v.ephemeral.refs[f.pages[0].Segment]--
+	}
 	f.finished = true
 	defer close(f.done)
 	// A completed failure predates any subsequent last-waiter cancellation.
