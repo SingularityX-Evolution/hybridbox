@@ -65,6 +65,7 @@ See [Core concepts](/en/docs/concepts/) for the objects and their lifecycles, an
 | `v0.3.8` | 2026-12-31 | BDS online `AutoSeal` (`128 MiB` `CachePages`, `256 MiB` WAL) to prevent dirty-page and WAL exhaustion during `>= 2–4 GiB` `mkfs.ext4` and normal checkpoints (full index still bounded at `883,009` entries / ~`3.37 GiB`), plus NBD listener interruption outside `mu`/`admissionMu` on `Close()` or `SealAndClose` cancellation |
 | `v0.3.9` | 2027-01-01 | Download progress, speed and estimated time remaining during installation, updates and node setup |
 | `v0.3.10` | 2027-01-01 | Creator egress now reports offline daemons in the console and returns explicit proxy errors. Node packages support zstd images and optional read-only toolchains. |
+| `v0.3.11` | 2027-01-01 | New node packages default to Debian Slim. CI requires the compressed base OS to be under 100 MiB (rootfs and kernel combined on Linux, disk image on Mac). Node setup downloads `hbx`, `sbx-guest-helper` and any required host helper separately, plus Lima on Mac. `hbx node connect --upgrade` verifies the release signature and preserves approved Ubuntu environments for existing sandboxes. Use `hbx create --toolchains` for read-only development tools. |
 
 Release notes are in [CHANGELOG.md](https://github.com/SingularityX-Evolution/hybridbox/blob/main/CHANGELOG.md) and on [GitHub Releases](https://github.com/SingularityX-Evolution/hybridbox/releases).
 

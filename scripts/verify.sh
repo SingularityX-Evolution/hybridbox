@@ -81,7 +81,7 @@ if [ -x "$root/.tools/go1.27.2/go/bin/go" ]; then
 else
   tmp_build="$(mktemp -d)"
   trap 'rm -rf "$tmp_build"' EXIT
-  hbx_version=$(git describe --tags --always --dirty 2>/dev/null || echo dev)
+  hbx_version=$(git describe --tags --match "v[0-9]*" --always --dirty 2>/dev/null || echo dev)
   for arch in amd64 arm64; do
     for cmd in hbx sbx-relay sbx-host-helper sbx-firecracker-helper sbx-guest-helper sbx-web; do
       if [ -d "./cmd/$cmd" ]; then
