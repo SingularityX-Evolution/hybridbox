@@ -7,6 +7,8 @@ This page is the authoritative list of what Hybridbox does today and what is pla
 
 ## Shipped
 
+`v0.3.12` (2027-01-02) New and upgraded nodes advertise only `debian-slim-{arch}`. `hbx node connect --upgrade` keeps the node ID and removes old releases and inactive metadata after the new agent starts.
+
 `v0.3.11` (2027-01-01) Debian Slim became the default for new nodes. CI requires the compressed base OS to be under 100 MiB (rootfs and kernel combined on Linux, disk image on Mac). Node setup downloads `hbx`, `sbx-guest-helper` and any required host helper separately, plus Lima on Mac. `hbx node connect --upgrade` verifies the release signature. In the current source, setup and upgrades publish only `debian-slim-{arch}`. Upgrades remove old releases after the Agent starts. Use `hbx create --toolchains` for read-only development tools.
 
 `v0.3.10` (2027-01-01) Creator egress now reports offline daemons in the console and returns explicit proxy errors. Node packages support zstd images and optional read-only toolchains.
@@ -62,6 +64,7 @@ This page is the authoritative list of what Hybridbox does today and what is pla
 | Download progress, speed and estimated time remaining during installation, updates and node setup | `v0.3.9` | `internal/dlprogress`, `scripts/install-node.sh`, `sites/landing/dist` | [CLI](/en/docs/guides/cli/) |
 | Creator egress now reports offline daemons in the console and returns explicit proxy errors. Node packages support zstd images and optional read-only toolchains. | `v0.3.10` | `internal/egress`, `internal/onboarding`, `scripts/package-node-release.py` | [CLI](/en/docs/guides/cli/) |
 | Debian Slim became the default for new nodes. CI requires the compressed base OS to be under 100 MiB (rootfs and kernel combined on Linux, disk image on Mac). Node setup downloads `hbx`, `sbx-guest-helper` and any required host helper separately, plus Lima on Mac. `hbx node connect --upgrade` verifies the release signature. In the current source, setup and upgrades publish only `debian-slim-{arch}`. Upgrades remove old releases after the Agent starts. Use `hbx create --toolchains` for read-only development tools. | `v0.3.11` | `internal/onboarding`, `scripts/images`, `.github/workflows/node-images.yml` | [CLI](/en/docs/guides/cli/) |
+| New and upgraded nodes advertise only `debian-slim-{arch}`. `hbx node connect --upgrade` keeps the node ID and removes old releases and inactive metadata after the new agent starts. | `v0.3.12` | `internal/onboarding`, `scripts/package-node-release.py` | [CLI](/en/docs/guides/cli/) |
 
 ## Roadmap
 

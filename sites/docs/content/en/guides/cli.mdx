@@ -3,7 +3,7 @@ title: CLI guide
 description: Sign in, select a project, create sandboxes, configure SSH and MCP clients, run commands and manage snapshots, sharing, port forwarding and usage with hbx.
 ---
 
-`hbx` is the single command-line tool for Hybridbox. Run `hbx --help` to see the commands in your build. This guide covers `v0.3.11` (2027-01-01).
+`hbx` is the single command-line tool for Hybridbox. Run `hbx --help` to see the commands in your build. This guide covers `v0.3.12` (2027-01-02).
 
 | Build | Commands |
 | --- | --- |
@@ -16,7 +16,7 @@ Exit codes distinguish runtime failure (`1`), usage (`2`), authentication or aut
 
 ## Install and verify
 
-Install `hbx` with the SHA-256 verified scripts in [Quickstart](/en/docs/quickstart/), or use the pinned `v0.3.11` manifests in [packaging/README.md](https://github.com/SingularityX-Evolution/hybridbox/blob/main/packaging/README.md) via a local Homebrew Tap or Scoop bucket (Hybridbox is not yet in official `homebrew-core` or Scoop `main`):
+Install `hbx` with the SHA-256 verified scripts in [Quickstart](/en/docs/quickstart/), or use the pinned `v0.3.12` manifests in [packaging/README.md](https://github.com/SingularityX-Evolution/hybridbox/blob/main/packaging/README.md) via a local Homebrew Tap or Scoop bucket (Hybridbox is not yet in official `homebrew-core` or Scoop `main`):
 
 ```sh
 # macOS (Apple Silicon) or Linux via a local Homebrew tap
@@ -32,7 +32,7 @@ scoop install .\packaging\scoop\hbx.json
 hbx version
 ```
 
-Check that `hbx version` reports `v0.3.11`. Generate completions with `hbx completion zsh` or substitute `bash`, `fish` or `powershell`. Use `hbx update --check` to check for updates. For unmanaged installations, `hbx update` verifies the binary against the release checksum file `SHA256SUMS` before replacement. [Managed updates](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/upgrader-v2.md) require separate enrollment and verify Ed25519 signatures.
+Check that `hbx version` reports `v0.3.12`. Generate completions with `hbx completion zsh` or substitute `bash`, `fish` or `powershell`. Use `hbx update --check` to check for updates. For unmanaged installations, `hbx update` verifies the binary against the release checksum file `SHA256SUMS` before replacement. [Managed updates](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/upgrader-v2.md) require separate enrollment and verify Ed25519 signatures.
 
 The installers, `hbx update` (including `--v2`) and node setup show download progress, speed and estimated time remaining. When a download resumes, `hbx` measures speed using only newly received bytes. If the total size is unknown, the meter shows elapsed time. Set `HBX_PROGRESS=0` to hide the meter.
 
@@ -181,6 +181,8 @@ hbx metering ledger --metric vcpu_seconds --limit 50
 ## Upgrade an enrolled compute node
 
 Run `hbx node connect --upgrade --state DIR` with the full host CLI as the service owner. Use the original state directory and omit pairing flags. Add `--release-sha256 HASH` to pin the per-platform signed envelope. The node verifies its existing trust pins and identity, installs a distinct signed version and restarts the managed Agent. Check `hbx node doctor --state DIR` afterwards. Migrate sandboxes that depend on older images before upgrading. Both catalogs will contain only Debian Slim. After the Agent starts, the upgrade removes superseded release directories and inactive metadata. It leaves VM disks in place. On Linux, ask the host administrator to provision the verified host files before retrying if prompted.
+
+On macOS, the old Agent may still hold its lock briefly after launchd stops the service. If the upgrade reports `stop the active node Agent before upgrading`, confirm that the old Agent has exited and retry the same command with the same release digest. Keep the lock file in place.
 
 ## Creator-side egress and revocation
 

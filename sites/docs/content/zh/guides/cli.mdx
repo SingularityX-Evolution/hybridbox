@@ -3,7 +3,7 @@ title: CLI 指南
 description: 用 hbx 登录，选择项目，创建沙箱，配置 SSH 与 MCP 客户端，执行命令，管理快照、共享、端口转发与用量。
 ---
 
-`hbx` 是 Hybridbox 唯一的命令行工具。运行 `hbx --help` 查看当前构建提供的命令。本页以 `v0.3.11`（2027-01-01）为准。
+`hbx` 是 Hybridbox 唯一的命令行工具。运行 `hbx --help` 查看当前构建提供的命令。本页以 `v0.3.12`（2027-01-02）为准。
 
 | 构建 | 命令 |
 | --- | --- |
@@ -16,7 +16,7 @@ description: 用 hbx 登录，选择项目，创建沙箱，配置 SSH 与 MCP �
 
 ## 安装与校验
 
-可以使用[快速开始](/zh/docs/quickstart/)中的 SHA-256 校验安装脚本，或通过本地 Homebrew Tap 与 Scoop 清单使用 [packaging/README.md](https://github.com/SingularityX-Evolution/hybridbox/blob/main/packaging/README.md) 中指定的 `v0.3.11` 安装配置（目前尚未上线官方 `homebrew-core` 或 Scoop `main`）：
+可以使用[快速开始](/zh/docs/quickstart/)中的 SHA-256 校验安装脚本，或通过本地 Homebrew Tap 与 Scoop 清单使用 [packaging/README.md](https://github.com/SingularityX-Evolution/hybridbox/blob/main/packaging/README.md) 中指定的 `v0.3.12` 安装配置（目前尚未上线官方 `homebrew-core` 或 Scoop `main`）：
 
 ```sh
 # macOS（Apple Silicon）或 Linux：通过本地 Homebrew Tap 安装
@@ -32,7 +32,7 @@ scoop install .\packaging\scoop\hbx.json
 hbx version
 ```
 
-运行 `hbx version` 确认版本为 `v0.3.11`。`hbx completion zsh` 可生成补全脚本，也支持 `bash`、`fish` 和 `powershell`。`hbx update --check` 检查更新。对于非托管安装，`hbx update` 对照发行版的 `SHA256SUMS` 校验后再替换程序。[托管更新](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/upgrader-v2.md)需单独注册并验证 Ed25519 签名。
+运行 `hbx version` 确认版本为 `v0.3.12`。`hbx completion zsh` 可生成补全脚本，也支持 `bash`、`fish` 和 `powershell`。`hbx update --check` 检查更新。对于非托管安装，`hbx update` 对照发行版的 `SHA256SUMS` 校验后再替换程序。[托管更新](https://github.com/SingularityX-Evolution/hybridbox/blob/main/docs/upgrader-v2.md)需单独注册并验证 Ed25519 签名。
 
 安装脚本、`hbx update`（包括 `--v2`）和节点接入程序会显示下载进度、速度和预计剩余时间。断点续传时，`hbx` 只按本次下载的数据量计算速度。如果服务器没有提供文件大小，进度栏会显示已用时间。设置 `HBX_PROGRESS=0` 可隐藏进度。
 
@@ -181,6 +181,8 @@ hbx metering ledger --metric vcpu_seconds --limit 50
 ## 升级已注册的计算节点
 
 用原服务账号运行完整版主机 CLI，执行 `hbx node connect --upgrade --state DIR`。指定原状态目录，无需配对码。可加 `--release-sha256 HASH` 核对当前平台的签名文件摘要。节点会沿用原有信任配置，核验设备身份和新版本签名，安装后重启托管的 Agent。执行 `hbx node doctor --state DIR` 检查结果。请在升级前迁移依赖旧镜像的沙箱。升级后两份环境清单只含 Debian Slim。确认 Agent 启动后会清理旧版本目录和失效的元数据，保留虚拟机磁盘。Linux 如提示缺少宿主文件，请管理员校验并安装后再重试。
+
+在 macOS 上，launchd 停止服务后，旧 Agent 可能还没释放文件锁。如果升级提示 `stop the active node Agent before upgrading`，请确认旧 Agent 已退出，再用相同的发布摘要重试原命令。请保留锁文件。
 
 ## 创建者侧出网与撤权
 

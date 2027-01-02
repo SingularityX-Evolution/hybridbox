@@ -11,8 +11,11 @@ INET egress; only the VM-specific local SSH endpoint and Unix/vsock control are
 allowed. This is intentionally offline. Shared remote JuiceFS endpoints require an
 explicit host service tunnel or a separately approved `trusted_lab` experiment.
 
-`fetch.py arm64 FILE.img` verifies the fixed input SHA; there is no latest-image
-fallback. `fetch.py kernel FILE.tar.xz` obtains the fixed laboratory kernel source.
+For standalone lab builds, `fetch.py arm64 FILE.img` downloads the pinned Ubuntu
+24.04 cloud image and verifies its checksum. The Mac smoke test below requires
+the Debian Slim disk instead.
+
+`fetch.py kernel FILE.tar.xz` obtains the fixed laboratory kernel source.
 `fetch.py juicefs-arm64 FILE.tar.gz` (or `juicefs-amd64`) fetches the pinned
 JuiceFS archive. Supply that archive to Agent `--juicefs`; host and guest verify
 its pinned checksum before the narrow helper atomically installs the binary.
@@ -22,7 +25,7 @@ node environment JSON recipes without creating a VM. Add `--with-juicefs` to
 also fetch the pinned archive for use with the optional `--juicefs` flag.
 Use a native Linux builder with qemu-img, rsync, e2fsprogs, build-essential, flex,
 bison, libelf-dev and libssl-dev already installed. `build-firecracker.sh` converts
-the cloud image into a partitionless ext4 rootfs and installs the matching
+the lab Ubuntu image into a partitionless ext4 rootfs and installs the matching
 guest helper. Pass `--with-juicefs` after the output directory only if a
 preinstalled JuiceFS binary is required. Nodes still need a configured archive
 to approve and verify JuiceFS mounts.
@@ -138,12 +141,12 @@ provide a safe retained-disk query; observing deleted compute is insufficient pr
 Reporting regressions run without Linux/KVM or subprocesses:
 `python3 -m unittest discover -s scripts -p 'test_verify_linux.py'`.
 
-For the real Mac test, build `cmd/sbx-runtime-smoke` with the project Go wrapper,
-then pass `--state` (a short, dedicated absolute path), `--image`, `--sha256`,
-and `--helper`. The command creates at most one 2 vCPU/2 GiB VM, checks guest
+For the real Mac test, build `cmd/sbx-runtime-smoke` with the project Go wrapper.
+Pass the unpacked `debian-slim-arm64` disk to `--image`, its SHA-256 to `--sha256`,
+a short, dedicated absolute path to `--state`, and the guest helper to `--helper`.
+The command creates at most one 2 vCPU/2 GiB VM, checks guest
 execution, the FUSE device, host/public TCP denial, workdisk persistence and
 fresh adapter reconciliation, and stops the VM before writing its evidence.
 It does not claim a FUSE mount merely because `/dev/fuse` exists; the storage
-test is separate. Ubuntu 24.04 currently uses Lima's private usernet SSH
-forwarder because its systemd does not support the requested vsock forwarding.
-The same inherited host network policy covers that path.
+test is separate. When Lima uses its private usernet SSH forwarder, the same
+host network policy applies.

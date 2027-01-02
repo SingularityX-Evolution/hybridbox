@@ -10,6 +10,8 @@
 - [Creator-side egress](https://hybridbox.singularity-x.ai/en/docs/security/creator-egress/)
 - [Threat model](https://hybridbox.singularity-x.ai/en/docs/security/threat-model/)
 
+[v0.3.12 (2027-01-02)](https://github.com/SingularityX-Evolution/hybridbox/releases/tag/v0.3.12) New and upgraded nodes advertise only debian-slim-{arch}. hbx node connect --upgrade keeps the node ID and removes old releases and inactive metadata after the new agent starts.
+
 [v0.3.11 (2027-01-01)](https://github.com/SingularityX-Evolution/hybridbox/releases/tag/v0.3.11) Debian Slim became the default for new nodes. CI requires the compressed base OS to be under 100 MiB (rootfs and kernel combined on Linux, disk image on Mac). Node setup downloads hbx, sbx-guest-helper and any required host helper separately, plus Lima on Mac. hbx node connect --upgrade verifies the release signature. In the current source, setup and upgrades publish only debian-slim-{arch}. Upgrades remove old releases after the Agent starts. Use hbx create --toolchains for read-only development tools.
 
 [v0.3.10 (2027-01-01)](https://github.com/SingularityX-Evolution/hybridbox/releases/tag/v0.3.10) Creator egress now reports offline daemons in the console and returns explicit proxy errors. Node packages support zstd images and optional read-only toolchains.

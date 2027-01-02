@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.12] - 2027-01-02
+
+- New and upgraded nodes advertise only `debian-slim-{arch}`. Migrate sandboxes that depend on older images before upgrading. `hbx node connect --upgrade` keeps the node ID and removes old releases and inactive metadata after the new agent starts. (#97)
+- Node packaging requires a compressed Debian Slim base under 100 MiB. The CLI and console select Debian Slim by default. (#97)
+
 ## [0.3.11] - 2027-01-01
 
 - The new node packages default to Debian Slim. Native amd64 and arm64 CI checks boot files and toolchains. It requires the compressed base OS to be under 100 MiB (rootfs and kernel combined on Linux, disk image on Mac). Node setup downloads `hbx`, `sbx-guest-helper` and any required host helper separately, plus Lima on Mac. The console can request a separate read-only toolchain layer. (#95)
