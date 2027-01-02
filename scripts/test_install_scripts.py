@@ -25,35 +25,65 @@ SUMS = "".join(f"{DIGEST}  {name}\n" for name in ASSETS)
 
 
 class ReleaseVersion(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        # Do not discover a parent repository or inherit a caller's Git worktree.
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        self.env.update(GIT_CEILING_DIRECTORIES=str(self.root.parent),
+                        GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+
+    def git(self, *args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
+            cwd=self.root, env=self.env, text=True,
+        ).strip()
+
+    def assert_cli_version(self, expected):
+        for script in ("build.sh", "verify.sh"):
+            with self.subTest(script=script, expected=expected):
+                lines = Path(__file__).with_name(script).read_text().splitlines()
+                (assignment,) = [line for line in lines if line.strip().startswith("hbx_version=")]
+                version = subprocess.check_output(
+                    ["sh", "-ec", assignment + '\necho "$hbx_version"'],
+                    cwd=self.root, env=self.env, text=True,
+                ).strip()
+                self.assertEqual(version, expected)
+
+    def init_image_release(self):
+        self.git("init", "-q")
+        (self.root / "tracked").touch()
+        self.git("add", "tracked")
+        self.git("commit", "-qm", "Release")
+        self.git("tag", "node-images-debian-slim-20270102")
+
+    def assert_clean_and_dirty_versions(self, version):
+        self.assert_cli_version(version)
+        (self.root / "tracked").write_text("changed\n")
+        try:
+            self.assert_cli_version(version + "-dirty")
+        finally:
+            self.git("restore", "--", "tracked")
+        self.assert_cli_version(version)
+
     def test_cli_version_ignores_image_tag_on_same_commit(self):
         # A checkout by commit can leave both refs as lightweight tags.
-        with tempfile.TemporaryDirectory() as directory:
-            def git(*args):
-                subprocess.run(["git", *args], cwd=directory, check=True, capture_output=True)
+        self.init_image_release()
+        self.git("tag", "v0.3.11")
+        self.assert_clean_and_dirty_versions("v0.3.11")
 
-            git("init", "-q")
-            tracked = Path(directory) / "tracked"
-            tracked.touch()
-            git("add", "tracked")
-            git(
-                "-c", "user.name=Test", "-c", "user.email=test@example.org",
-                "-c", "commit.gpgsign=false", "commit", "-qm", "Release",
-            )
-            for tag in ("node-images-debian-slim-20270102", "v0.3.11"):
-                git("-c", "tag.gpgsign=false", "tag", tag)
+    def test_annotated_cli_tag_and_image_tag(self):
+        self.init_image_release()
+        self.git("tag", "-a", "v0.3.11", "-m", "CLI release")
+        self.assert_clean_and_dirty_versions("v0.3.11")
 
-            for dirty in (False, True):
-                if dirty:
-                    tracked.write_text("changed\n")
-                for script in ("build.sh", "verify.sh"):
-                    with self.subTest(script=script, dirty=dirty):
-                        lines = Path(__file__).with_name(script).read_text().splitlines()
-                        (assignment,) = [line for line in lines if line.strip().startswith("hbx_version=")]
-                        version = subprocess.check_output(
-                            ["sh", "-ec", assignment + '\necho "$hbx_version"'],
-                            cwd=directory, text=True,
-                        ).strip()
-                        self.assertEqual(version, "v0.3.11-dirty" if dirty else "v0.3.11")
+    def test_only_image_tag_uses_short_sha(self):
+        self.init_image_release()
+        self.assert_clean_and_dirty_versions(self.git("rev-parse", "--short", "HEAD"))
+
+    def test_outside_repository_uses_dev(self):
+        self.assert_cli_version("dev")
 
 
 class Release(BaseHTTPRequestHandler):

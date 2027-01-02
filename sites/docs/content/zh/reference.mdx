@@ -7,7 +7,9 @@ description: Hybridbox 每项能力的已上线或路线图状态、首次出现
 
 ## 已上线
 
-`v0.3.11`（2027-01-01）新节点包默认使用 Debian Slim。CI 在两种架构上原生构建，要求基础镜像压缩后小于 100 MiB，Linux 计入内核。使用 hbx node connect --upgrade 验签升级，用 hbx create --toolchains 挂载只读开发工具。
+`v0.3.11`（2027-01-01）新节点包默认使用 Debian Slim。CI 要求基础系统压缩后小于 100 MiB（Linux 计算 rootfs 和内核的合计大小，Mac 计算磁盘镜像大小）。节点接入时另行下载 `hbx`、`sbx-guest-helper` 和所需的宿主机助手，Mac 还需下载 Lima。`hbx node connect --upgrade` 会验证发布签名，并为现有沙箱保留已批准的 Ubuntu 环境。用 `hbx create --toolchains` 挂载只读开发工具。
+
+`v0.3.10`（2027-01-01）控制台会提示创建者的 hbx daemon 已离线，代理请求失败时会返回明确的错误。节点安装包支持 zstd 压缩镜像和可选的只读工具链。
 
 `v0.3.9`（2027-01-01）在安装、更新和接入节点时显示下载进度、速度和预计剩余时间。断点续传时，`hbx` 只按本次下载的数据量计算速度。如果服务器没有提供文件大小，进度栏会显示已用时间。设置 `HBX_PROGRESS=0` 可隐藏进度。
 
@@ -58,7 +60,8 @@ description: Hybridbox 每项能力的已上线或路线图状态、首次出现
 | Linux Firecracker 与 Apple Silicon Mac VZ 默认 BDS 云盘、`hbx create --bds` 与 Web 控制台**云盘 (BDS)** 管理 | `v0.3.7` | `cmd/hbx/operations.go`、`sites/console` | [存储指南](/zh/docs/guides/storage/) |
 | BDS 在线 `AutoSeal`（`128 MiB` 缓存、`256 MiB` WAL）与取消时无需等待 `mu`/`admissionMu` 的 NBD 监听器中断 | `v0.3.8` | `internal/bds/volume.go`、`internal/bds/listener.go`、`internal/agent/volume.go` | `go test -race ./internal/bds ./internal/agent` |
 | 安装、更新和接入节点时显示下载进度、速度和预计剩余时间 | `v0.3.9` | `internal/dlprogress`, `scripts/install-node.sh`, `sites/landing/dist` | [CLI](/zh/docs/guides/cli/) |
-| 新节点包默认使用 Debian Slim。CI 在两种架构上原生构建，要求基础镜像压缩后小于 100 MiB，Linux 计入内核。使用 hbx node connect --upgrade 验签升级，用 hbx create --toolchains 挂载只读开发工具。 | `v0.3.11` | `internal/onboarding`, `scripts/images`, `.github/workflows/node-images.yml` | [CLI](/zh/docs/guides/cli/) |
+| 控制台会提示创建者的 hbx daemon 已离线，代理请求失败时会返回明确的错误。节点安装包支持 zstd 压缩镜像和可选的只读工具链。 | `v0.3.10` | `internal/egress`, `internal/onboarding`, `scripts/package-node-release.py` | [CLI](/zh/docs/guides/cli/) |
+| 新节点包默认使用 Debian Slim。CI 要求基础系统压缩后小于 100 MiB（Linux 计算 rootfs 和内核的合计大小，Mac 计算磁盘镜像大小）。节点接入时另行下载 `hbx`、`sbx-guest-helper` 和所需的宿主机助手，Mac 还需下载 Lima。`hbx node connect --upgrade` 会验证发布签名，并为现有沙箱保留已批准的 Ubuntu 环境。用 `hbx create --toolchains` 挂载只读开发工具。 | `v0.3.11` | `internal/onboarding`, `scripts/images`, `.github/workflows/node-images.yml` | [CLI](/zh/docs/guides/cli/) |
 
 ## 路线图
 

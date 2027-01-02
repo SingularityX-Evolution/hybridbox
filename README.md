@@ -6,7 +6,9 @@
 
 The vision is the project's headline: *share one computer, use a whole cluster*. Today that means your own and your team's machines. An open community compute pool (milestone **M3**, limited to `S0` public or sanitized workloads) and GPU passthrough with memory snapshots (milestone **M4**) are on the roadmap and are not available yet. Hybridbox is an independent open-source project, not an internal or proprietary component.
 
-**[v0.3.11 (2027-01-01)](CHANGELOG.md#0311---2027-01-01)** The new node packages default to Debian Slim. Native CI keeps each compressed base under 100 MiB, including the Linux kernel. Use hbx node connect --upgrade for signed upgrades and hbx create --toolchains for read-only development tools.
+**[v0.3.11 (2027-01-01)](CHANGELOG.md#0311---2027-01-01)** New node packages default to Debian Slim. CI requires the compressed base OS to be under 100 MiB (rootfs and kernel combined on Linux, disk image on Mac). Node setup downloads `hbx`, `sbx-guest-helper` and any required host helper separately, plus Lima on Mac. `hbx node connect --upgrade` verifies the release signature and preserves approved Ubuntu environments for existing sandboxes. Use `hbx create --toolchains` for read-only development tools.
+
+**[v0.3.10 (2027-01-01)](CHANGELOG.md#0310---2027-01-01)** Creator egress now reports offline daemons in the console and returns explicit proxy errors. Node packages support zstd images and optional read-only toolchains.
 
 **[v0.3.9 (2027-01-01)](CHANGELOG.md#039---2027-01-01)** shows download progress, speed and estimated time remaining during installation, updates and node setup. Set `HBX_PROGRESS=0` to hide the meter.
 

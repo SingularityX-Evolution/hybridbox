@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.3.11] - 2027-01-01
 
-- The new node packages default to Debian Slim. Native amd64 and arm64 CI checks boot files and toolchains and rejects compressed base downloads of 100 MiB or more, including the kernel on Linux. The console can request a separate read-only toolchain layer. (#95)
+- The new node packages default to Debian Slim. Native amd64 and arm64 CI checks boot files and toolchains. It requires the compressed base OS to be under 100 MiB (rootfs and kernel combined on Linux, disk image on Mac). Node setup downloads `hbx`, `sbx-guest-helper` and any required host helper separately, plus Lima on Mac. The console can request a separate read-only toolchain layer. (#95)
 - Use `hbx node connect --upgrade` to verify a signed release against the enrolled node's trust root, keep its identity and retain approved Ubuntu environments for existing sandboxes. (#95)
 - BDS coalesces verified reads, indexes dirty WAL pages, caches verified objects, transfers durable WAL segments and stores small seals inline. (#87, #88)
 - BDS supports opt-in WAL barrier replication and fences the previous writer during same-site takeover. (#93)
