@@ -398,10 +398,10 @@ def sha256_file(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 m = json.loads(pathlib.Path(manifest_path).read_text(encoding="utf-8"))
-if arch not in m.get("images", {}):
+if arch not in m.get("lab_cloud_images", {}):
     fail(f"architecture {arch!r} not present in base manifest")
 
-expected_img_sha = m["images"][arch]["sha256"]
+expected_img_sha = m["lab_cloud_images"][arch]["sha256"]
 actual_img_sha = sha256_file(input_img)
 if actual_img_sha != expected_img_sha:
     fail(f"input image SHA-256 mismatch: expected {expected_img_sha}, got {actual_img_sha}")
@@ -471,8 +471,8 @@ plan = {
     "rootfs_size": rootfs_size,
     "base_image": {
         "input": input_img or "<required-for-build>",
-        "expected_sha256": manifest["images"][arch]["sha256"],
-        "source_url": manifest["images"][arch]["url"],
+        "expected_sha256": manifest["lab_cloud_images"][arch]["sha256"],
+        "source_url": manifest["lab_cloud_images"][arch]["url"],
     },
     "user": recipe["user"],
     "mounts": recipe["mounts"],

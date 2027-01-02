@@ -1,6 +1,9 @@
 # Runtime images and Linux host setup
 
-Mac uses the pinned Ubuntu cloud image in `manifest.json`. The runtime generates a
+Managed nodes use only Debian Slim. Follow the [node image guide](../scripts/images/README.md)
+for both Mac and Linux. The separate `lab_cloud_images` pins in `manifest.json` are for standalone lab builds only.
+
+On Mac, the runtime generates a
 plain Lima/vz template, pre-provisions unique SSH host/client keys, mounts a separate
 owned workspace disk, and installs the compiled native `sbx-guest-helper` over pinned
 SSH. No host directory or SSH agent is shared. The strict Seatbelt profile closes all
@@ -13,7 +16,8 @@ fallback. `fetch.py kernel FILE.tar.xz` obtains the fixed laboratory kernel sour
 `fetch.py juicefs-arm64 FILE.tar.gz` (or `juicefs-amd64`) fetches the pinned
 JuiceFS archive. Supply that archive to Agent `--juicefs`; host and guest verify
 its pinned checksum before the narrow helper atomically installs the binary.
-`python3 scripts/prepare-mac.py` fetches the cloud image and writes both CLI and
+`python3 scripts/prepare-mac.py --image PATH --image-sha256 HASH` verifies a raw
+Debian Slim ARM64 disk against the approved unpacked SHA-256 and writes CLI and
 node environment JSON recipes without creating a VM. Add `--with-juicefs` to
 also fetch the pinned archive for use with the optional `--juicefs` flag.
 Use a native Linux builder with qemu-img, rsync, e2fsprogs, build-essential, flex,
@@ -79,8 +83,9 @@ images/build-dev-toolchain.sh --dry-run --print-plan --arch amd64
 Use `fetch.py firecracker-arm64 FILE.tgz` (or `firecracker-amd64`) to fetch the
 checksum-pinned Firecracker 1.17.0 release. Install its same-version Firecracker and
 jailer statically linked upstream binaries at
-root-owned, non-writable paths. Install built kernel and rootfs in a root-owned
-`/var/lib/hybridbox/images`, and create an empty root-owned state directory.
+root-owned, non-writable paths. Keep the image directory root-owned. Managed nodes use
+`/var/lib/hybridbox/images/debian-slim/vmlinux` and
+`/var/lib/hybridbox/images/debian-slim/rootfs.ext4`. Create an empty root-owned state directory.
 The helper checks both version strings. Lifecycle contracts follow the pinned
 [jailer implementation](https://github.com/firecracker-microvm/firecracker/blob/v1.17.0/src/jailer/src/env.rs)
 and [API schema](https://github.com/firecracker-microvm/firecracker/blob/v1.17.0/src/firecracker/swagger/firecracker.yaml).

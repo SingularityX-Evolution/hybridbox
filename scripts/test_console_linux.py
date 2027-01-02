@@ -22,9 +22,9 @@ class LinuxConsoleTest(ServiceFixture):
                      'capabilities': [{'runtime': 'linux-firecracker', 'arch': 'amd64',
                                        'available': True, 'network_isolation': True}]}
         self.lab.nodes = [self.node]
-        self.recipe = {'id': 'ubuntu-amd64', 'arch': 'amd64',
-                       'image': '/var/lib/hybridbox/images/rootfs.ext4', 'image_sha256': 'ab' * 32,
-                       'kernel': '/var/lib/hybridbox/images/vmlinux', 'kernel_sha256': 'cd' * 32,
+        self.recipe = {'id': 'debian-slim-amd64', 'arch': 'amd64',
+                       'image': '/var/lib/hybridbox/images/debian-slim/rootfs.ext4', 'image_sha256': 'ab' * 32,
+                       'kernel': '/var/lib/hybridbox/images/debian-slim/vmlinux', 'kernel_sha256': 'cd' * 32,
                        'helper_path': '/opt/hybridbox/current/sbx-guest-helper'}
         self.entry = {'project': 'enterprise', 'owner': 'alice',
                       'runtime': 'linux-firecracker', 'environment': self.recipe}
@@ -48,7 +48,7 @@ class LinuxConsoleTest(ServiceFixture):
             with self.subTest(arch=arch):
                 self.lab.calls.clear(); self.lab.data['create_intents'] = []
                 self.node['capabilities'][0]['arch'] = arch
-                self.recipe['arch'] = arch
+                self.recipe.update(arch=arch, id='debian-slim-' + arch)
                 self.approve()
                 result = self.app.create(self.body())
                 command = next(c for c in self.lab.calls if c[0] == 'create')
@@ -63,7 +63,7 @@ class LinuxConsoleTest(ServiceFixture):
     def test_snapshot_exposes_safe_creation_choice_without_private_paths(self):
         node = self.app.snapshot()['nodes'][0]
         self.assertEqual(node.get('creation'), {'runtime': 'linux-firecracker', 'arch': 'amd64',
-                                              'environment_id': 'ubuntu-amd64'})
+                                              'environment_id': 'debian-slim-amd64'})
         self.assertNotIn('/var/lib', json.dumps(node))
         self.assertFalse((self.state / 'remote-environments').exists())
         self.approvals.unlink()
@@ -93,7 +93,7 @@ class LinuxConsoleTest(ServiceFixture):
         original = copy.deepcopy(self.recipe)
         for field, value in (('arch', 'arm64'), ('image_sha256', ''), ('kernel_sha256', ''),
                              ('image', 'relative.ext4'), ('kernel', ''),
-                             ('helper_path', '/opt/../private/helper'), ('id', '../env')):
+                             ('helper_path', '/opt/../private/helper'), ('id', '../env'), ('id', 'ubuntu-2404-amd64')):
             self.entry['environment'] = {**original, field: value}; self.approve()
             self.assert_api('environment_unavailable', self.app.create, self.body())
             self.assert_no_allocation()
@@ -144,7 +144,7 @@ class LinuxConsoleTest(ServiceFixture):
     def test_state_keeps_managed_capabilities_but_requires_current_access_for_creation(self):
         for runtime, arch in [('linux-firecracker', 'amd64'), ('linux-firecracker', 'arm64'), ('mac-vz', 'arm64')]:
             with self.subTest(runtime=runtime, arch=arch):
-                recipe = {**self.recipe, 'arch': arch, 'image': 'https://images.example/rootfs.ext4',
+                recipe = {**self.recipe, 'arch': arch, 'id': 'debian-slim-' + arch, 'image': 'https://images.example/rootfs.ext4',
                           'kernel': 'https://images.example/vmlinux', 'helper_path': ''}
                 caps = [{'runtime': runtime, 'arch': arch, 'available': True, 'network_isolation': True}]
                 if runtime == 'linux-firecracker':
@@ -172,7 +172,11 @@ class LinuxConsoleTest(ServiceFixture):
         slim = {**old, 'id': 'debian-slim-amd64', 'image': old['image'] + '.zst', 'kernel': old['kernel'] + '.zst'}
         self.node.update(owner_kind='project', owner='enterprise', access_lease_epoch=2,
                          access_verified_at=self.node['last_seen'], lease={'epoch': 2},
-                         status={'phase': 'ready', 'environments': [old, slim]})
+                         status={'phase': 'ready', 'environments': [old]})
+        self.assertIsNone(self.app.snapshot()['nodes'][0]['creation'])
+        self.assert_api('environment_unavailable', self.app.create, self.body())
+        self.assert_no_allocation()
+        self.node['status']['environments'] = [old, slim]
         (self.state / 'environment.json').unlink()
         view = self.app.snapshot()
         self.assertEqual(view['nodes'][0]['creation']['environment_id'], slim['id'])

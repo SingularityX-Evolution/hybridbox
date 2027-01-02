@@ -91,24 +91,18 @@ func advertised(n protocol.Node, id string) (protocol.Environment, error) {
 			if id == env.ID && id != "" {
 				return env, nil
 			}
-			if id == "" || strings.TrimPrefix(env.ImageSHA256, "sha256:") == strings.TrimPrefix(id, "sha256:") {
+			if id == "" {
+				if env.ID != "debian-slim-"+env.Arch || n.Status.Arch != "" && n.Status.Arch != env.Arch {
+					continue
+				}
+				choices = append(choices, env)
+			} else if strings.TrimPrefix(env.ImageSHA256, "sha256:") == strings.TrimPrefix(id, "sha256:") {
 				choices = append(choices, env)
 			}
 		}
 	}
 	if len(choices) == 0 {
 		return protocol.Environment{}, missing("environment not found; check hbx catalog or pass --environment FILE")
-	}
-	if id == "" && len(choices) > 1 {
-		var defaults []protocol.Environment
-		for _, env := range choices {
-			if env.ID == "debian-slim-"+env.Arch && (n.Status.Arch == "" || n.Status.Arch == env.Arch) {
-				defaults = append(defaults, env)
-			}
-		}
-		if len(defaults) == 1 {
-			return defaults[0], nil
-		}
 	}
 	if len(choices) > 1 {
 		return protocol.Environment{}, usageError("choose --env-id from: " + strings.Join(ids, ", "))

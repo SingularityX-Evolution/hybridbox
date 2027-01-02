@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -546,6 +547,16 @@ func TestLinuxPersonalEnrollmentAndProbe(t *testing.T) {
 				t.Fatal("probe not recorded")
 			}
 		})
+	}
+}
+
+func TestExternalNodeEnvironmentRoundTrip(t *testing.T) {
+	var node protocol.Node
+	if err := json.Unmarshal([]byte(`{"id":"external","status":{"platform":"linux","arch":"amd64","environments":[{"id":"ubuntu-2404-amd64","arch":"amd64","image":"https://example.test/base"}]}}`), &node); err != nil {
+		t.Fatal(err)
+	}
+	if got := publicNode(node).Status.Environments; len(got) != 1 || got[0].ID != "ubuntu-2404-amd64" {
+		t.Fatalf("external recipe dropped: %v", got)
 	}
 }
 

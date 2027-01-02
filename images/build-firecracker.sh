@@ -14,7 +14,7 @@ arch=$(uname -m); case "$arch" in aarch64) arch=arm64;; x86_64) arch=amd64;; *) 
 python3 - "$input" "$(dirname "$0")/manifest.json" "$arch" "$helper" <<'PY'
 import hashlib,json,sys
 m=json.load(open(sys.argv[2])); h=hashlib.file_digest(open(sys.argv[1],'rb'),'sha256').hexdigest()
-assert h==m['images'][sys.argv[3]]['sha256'],'input image SHA mismatch'
+assert h==m['lab_cloud_images'][sys.argv[3]]['sha256'],'input image SHA mismatch'
 with open(sys.argv[4],'rb') as f: header=f.read(20)
 assert header[:4]==b'\x7fELF' and int.from_bytes(header[18:20],'little')=={'arm64':183,'amd64':62}[sys.argv[3]],'helper must be a native Linux ELF'
 PY

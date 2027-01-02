@@ -1592,8 +1592,8 @@ class Console:
             profiles = [public_storage(profile, True, summary=True) for profile in catalog['storage']
                         if storage_visible(profile, True, self.active_project())]
             try:
-                env = load(lab.path / 'environment.json')
-            except FileNotFoundError:
+                env = self.local_recipe(lab, {'runtime': 'mac-vz', 'arch': 'arm64'})
+            except (FileNotFoundError, APIError):
                 choices = [n['creation'] for n in safe_nodes if n.get('creation')]
                 env = ({'id': choices[0]['environment_id'], 'arch': choices[0]['arch']}
                        if len(choices) == 1 else {'id': '', 'arch': ''})
@@ -1806,13 +1806,18 @@ class Console:
                 raise APIError(409, 'node_unavailable', '目标节点运行时或授权连接尚未就绪，请在计算节点中完成检查')
         return choices[0]
 
+    def local_recipe(self, lab, capability):
+        recipe = load(lab.path / 'environment.json')
+        if (capability['runtime'] != 'mac-vz' or recipe.get('arch') != capability['arch']
+                or recipe.get('id') != 'debian-slim-' + capability['arch']):
+            raise APIError(409, 'environment_unavailable', 'Local environment image does not match target node runtime.')
+        return recipe
+
     def creation_choice(self, lab, node):
         try:
             capability = self.node_capability(node)
             remote = self.remote_target(lab, node)
-            recipe = self.remote_recipe(lab, node, capability) if remote else load(lab.path / 'environment.json')
-            if recipe.get('arch') != capability['arch'] or (not remote and capability['runtime'] != 'mac-vz'):
-                return None
+            recipe = self.remote_recipe(lab, node, capability) if remote else self.local_recipe(lab, capability)
             return {'runtime': capability['runtime'], 'arch': capability['arch'], 'environment_id': recipe['id']}
         except (APIError, OSError, ValueError, KeyError):
             return None
@@ -1842,10 +1847,8 @@ class Console:
                     raise APIError(409, 'node_unavailable', '目标节点运行时尚未就绪')
             else:
                 return self.legacy_linux_recipe(lab, node, capability)
-        compatible = [v for v in recipes if v.get('arch') == capability['arch']]
-        slim = [v for v in compatible if v.get('id') == 'debian-slim-' + capability['arch']]
-        if len(slim) == 1:
-            compatible = slim
+        compatible = [v for v in recipes if v.get('arch') == capability['arch']
+                      and v.get('id') == 'debian-slim-' + capability['arch']]
         if len(compatible) != 1:
             raise APIError(409, 'environment_unavailable', '目标节点需要一个与运行架构匹配的已批准镜像')
         recipe = compatible[0]
@@ -1879,7 +1882,7 @@ class Console:
             fields = {'id', 'arch', 'image', 'image_sha256', 'kernel', 'kernel_sha256', 'helper_path'}
             if (not isinstance(recipe, dict) or set(recipe) != fields or
                     not all(isinstance(v, str) and v for v in recipe.values()) or
-                    not ID.fullmatch(recipe['id']) or recipe['arch'] != capability['arch'] or
+                    recipe['id'] != 'debian-slim-' + capability['arch'] or recipe['arch'] != capability['arch'] or
                     any(not re.fullmatch(r'[a-f0-9]{64}', recipe[k]) for k in ('image_sha256', 'kernel_sha256')) or
                     any(not recipe[k].startswith('/') or '..' in Path(recipe[k]).parts or '\x00' in recipe[k]
                         for k in ('image', 'kernel', 'helper_path'))):
@@ -2309,9 +2312,7 @@ class Console:
                     self.remote_capacity(lab, operations, chosen)
                     environment = self.remote_environment(lab, chosen, capability)
                 else:
-                    if capability['runtime'] != 'mac-vz' or load(lab.path / 'environment.json').get('arch') != capability['arch']:
-                        raise APIError(409, 'environment_unavailable', 'Local environment image does not match target node runtime.',
-                                       volume_id=reused_volume_id)
+                    self.local_recipe(lab, capability)
                     self.capacity(lab, operations, new_disk=True)
                     environment = lab.path / 'environment.json'
             except APIError as error:

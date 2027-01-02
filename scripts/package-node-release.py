@@ -250,8 +250,7 @@ def components(args, target, relay, public_origin):
                    'image': args.image}
         plugin = getattr(args, 'juicefs', None)
         names = {'hbx': 'hbx-darwin-arm64', 'lima': LIMA_NAME, 'guest-helper': 'sbx-guest-helper-linux-arm64',
-                 'juicefs': 'juicefs-1.3.1-linux-arm64.tar.gz', 'image': 'ubuntu-24.04-arm64.img'}
-        environment_id = args.environment_id
+                 'juicefs': 'juicefs-1.3.1-linux-arm64.tar.gz', 'image': 'debian-slim-arm64.img'}
     else:
         def path(kind):
             return getattr(args, f'linux_{arch}_{kind}')
@@ -264,7 +263,6 @@ def components(args, target, relay, public_origin):
         names = {'hbx': f'hbx-{suffix}', 'guest-helper': f'guest-helper-{suffix}',
                  'juicefs': f'juicefs-{suffix}.tar.gz', 'image': f'rootfs-{suffix}.ext4',
                  'kernel': f'vmlinux-{suffix}', 'firecracker-helper': f'sbx-firecracker-helper-{suffix}'}
-        environment_id = f'ubuntu-2404-{arch}'
     layer = getattr(args, 'toolchains' if system == 'darwin' else f'linux_{arch}_toolchains', None)
     if layer is not None:
         sources['toolchains'] = layer
@@ -284,14 +282,13 @@ def components(args, target, relay, public_origin):
     if system == 'darwin':
         unpacked = lima_size(sources['lima'], regular(args.lima_checksums))
     sizes = {name: source.stat().st_size for name, source in sources.items()}
+    for name in ('image', 'kernel'):
+        if name in sources and sources[name].suffix != '.zst':
+            raise ValueError(f'Debian Slim {name} must be a compressed .zst file')
+    check_base_size(sizes['image'], sizes.get('kernel', 0))
     compressed = {}
     for name in ('image', 'kernel', 'toolchains'):
         if name in sources and sources[name].suffix == '.zst':
-            if name == 'image':
-                check_base_size(sizes[name], sizes.get('kernel', 0))
-                environment_id = f'debian-slim-{arch}'
-                if system == 'darwin':
-                    names[name] = 'debian-slim-arm64.img'
             compressed[name] = zstd_metadata(sources[name])
             names[name] += '.zst'
     cost = {key: size + compressed.get(key, {}).get('unpacked_size', 0) for key, size in sizes.items()}
@@ -300,10 +297,8 @@ def components(args, target, relay, public_origin):
     checksums = {name: digest(source) for name, source in sources.items()}
     pinned = json.loads((ROOT / 'images/manifest.json').read_text())
     installed = {name: compressed.get(name, {}).get('unpacked_sha256', sha) for name, sha in checksums.items()}
-    image_pin = (getattr(args, 'image_sha256', None) if 'image' in compressed
-                 else pinned['images'][arch]['sha256']) if system == 'darwin' else None
     if ('juicefs' in checksums and checksums['juicefs'] != pinned['juicefs'][arch]['sha256'] or
-            system == 'darwin' and installed['image'] != image_pin):
+            system == 'darwin' and installed['image'] != args.image_sha256):
         raise ValueError('Guest image or JuiceFS archive does not match the project-pinned source')
     urls = {key: public_origin + '/downloads/' + name for key, name in names.items()}
     artifacts = []
@@ -314,7 +309,7 @@ def components(args, target, relay, public_origin):
             artifact['unpacked_size'] = unpacked
         artifact.update(compressed.get(name, {}))
         artifacts.append(artifact)
-    env = {'id': environment_id, 'arch': arch, 'image': urls['image'], 'image_sha256': installed['image']}
+    env = {'id': f'debian-slim-{arch}', 'arch': arch, 'image': urls['image'], 'image_sha256': installed['image']}
     if system == 'linux':
         env.update(kernel=urls['kernel'], kernel_sha256=installed['kernel'])
     manifest = {'version': args.version, 'os': system, 'arch': arch, 'artifacts': artifacts,
@@ -325,8 +320,8 @@ def components(args, target, relay, public_origin):
 
 def package(args):
     public_origin, control_origin = origin(args.origin), origin(args.control_url)
-    if not ID.fullmatch(args.version) or not ID.fullmatch(args.environment_id):
-        raise ValueError('Version and environment ID must use the protocol ID format')
+    if not ID.fullmatch(args.version):
+        raise ValueError('Version must use the protocol ID format')
     output = Path(args.output).absolute()
     bootstrap_file = Path(args.bootstrap_output).absolute()
     private = private_dir(args.private_dir)
@@ -448,9 +443,9 @@ def main():
         parser.add_argument(prefix + 'firecracker-helper', type=Path, default=bindir / 'sbx-firecracker-helper')
         parser.add_argument(prefix + 'juicefs', type=Path, help='optional pinned JuiceFS archive for this target')
         parser.add_argument(prefix + 'toolchains', type=Path, help='optional ext4 or ext4.zst')
-        parser.add_argument(prefix + 'rootfs', type=Path, default=cache / f'rootfs-linux-{arch}.ext4',
+        parser.add_argument(prefix + 'rootfs', type=Path, default=cache / f'rootfs-linux-{arch}.ext4.zst',
                             help='administrator-approved Firecracker rootfs, not a cloud disk image')
-        parser.add_argument(prefix + 'kernel', type=Path, default=cache / f'vmlinux-linux-{arch}',
+        parser.add_argument(prefix + 'kernel', type=Path, default=cache / f'vmlinux-linux-{arch}.zst',
                             help='administrator-approved native Firecracker kernel')
     parser.add_argument('--cli', type=Path, default=ROOT / 'bin/darwin-arm64/hbx')
     parser.add_argument('--helper', type=Path, default=ROOT / 'bin/linux-arm64/sbx-guest-helper')
@@ -459,8 +454,7 @@ def main():
     parser.add_argument('--juicefs', type=Path, help='optional pinned JuiceFS archive for macOS nodes')
     parser.add_argument('--image-sha256', help='required approved raw disk SHA-256 for a compressed Mac image')
     parser.add_argument('--toolchains', type=Path, help='optional Mac guest ext4 or ext4.zst')
-    parser.add_argument('--image', type=Path, default=ROOT / '.cache/images/ubuntu-24.04-arm64.img')
-    parser.add_argument('--environment-id', default='ubuntu-2404-arm64')
+    parser.add_argument('--image', type=Path, default=ROOT / '.cache/images/debian-slim-arm64.img.zst')
     parser.add_argument('--output', type=Path, default=ROOT / '.hbx/node-release/current')
     parser.add_argument('--bootstrap-output', type=Path, help='default .hbx/node-release/onboarding-bootstrap.json with --target, otherwise legacy bootstrap.json')
     parser.add_argument('--private-dir', type=Path, default=ROOT / '.hbx/node-release-private')

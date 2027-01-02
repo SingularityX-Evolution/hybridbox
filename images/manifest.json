@@ -1,8 +1,10 @@
 {
   "recipe_version": 1,
-  "distribution": "Ubuntu 24.04 LTS",
-  "source": "Lima 2.2.1 pinned Ubuntu template, no unpinned fallback",
-  "images": {
+  "node_release": {
+    "distribution": "Debian Slim",
+    "source": "Verified node-images-manifest.json produced by scripts/images/manifest.py"
+  },
+  "lab_cloud_images": {
     "arm64": {
       "url": "https://cloud-images.ubuntu.com/releases/noble/release-20260926/ubuntu-24.04-server-cloudimg-arm64.img",
       "sha256": "1d6bffe64b848468ac97f821d369a4846d983de1800ccf6b5ec8853e85cefc55"

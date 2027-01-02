@@ -32,7 +32,7 @@ class SSOTests(unittest.TestCase):
         root_patch = patch.object(console, 'ROOT', self.path)
         root_patch.start()
         self.addCleanup(root_patch.stop)
-        save(self.path / 'environment.json', {'id': 'dev', 'arch': 'arm64'})
+        save(self.path / 'environment.json', {'id': 'debian-slim-arm64', 'arch': 'arm64'})
         cfg = dict(public_origin='https://dev.example.test:9443', bridge_key='k' * 40,
                    control_url='https://127.0.0.1:8444', control_ca_file='/unused-test-ca',
                    issuer='https://sso.example.test', client_id='hybrid', project='enterprise')

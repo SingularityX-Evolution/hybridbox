@@ -137,7 +137,7 @@ func TestAccountAndHome(t *testing.T) {
 }
 
 func TestSmartCreateInspectAndWait(t *testing.T) {
-	env := protocol.Environment{ID: "ubuntu", Arch: "arm64", ImageSHA256: "abc"}
+	env := protocol.Environment{ID: "debian-slim-arm64", Arch: "arm64", ImageSHA256: "abc"}
 	n := protocol.Node{ID: "n", LastSeen: time.Now(), Status: &protocol.NodeStatus{Phase: "ready", Environments: []protocol.Environment{env}}, Capabilities: []protocol.Capability{{Arch: "arm64", Runtime: "mac-vz", Available: true, NetworkIsolation: true}}}
 	box := protocol.Sandbox{ID: "box", Name: "dev", NodeID: n.ID, Runtime: "mac-vz", Observed: "running", ListeningPorts: []protocol.ListeningPort{{Address: "127.0.0.1", Port: 8080}}}
 	op := protocol.Operation{ID: "op-test", Action: "create", SandboxID: "box", CreatedAt: time.Now(), State: "pending"}
@@ -448,7 +448,7 @@ func TestEgressCLI(t *testing.T) {
 			}
 			fmt.Fprint(w, `{"id":"egp-test"}`)
 		case "GET /v1/catalog":
-			n := protocol.Node{ID: "n", LastSeen: time.Now(), Status: &protocol.NodeStatus{Phase: "ready", Environments: []protocol.Environment{{ID: "dev", Arch: "arm64"}}}, Capabilities: []protocol.Capability{{Arch: "arm64", Runtime: "mac-vz", Available: true, NetworkIsolation: true}}}
+			n := protocol.Node{ID: "n", LastSeen: time.Now(), Status: &protocol.NodeStatus{Phase: "ready", Environments: []protocol.Environment{{ID: "debian-slim-arm64", Arch: "arm64"}}}, Capabilities: []protocol.Capability{{Arch: "arm64", Runtime: "mac-vz", Available: true, NetworkIsolation: true}}}
 			enc.Encode(protocol.Catalog{Nodes: []protocol.Node{n}})
 		case "POST /v1/sandboxes":
 			var b protocol.Sandbox

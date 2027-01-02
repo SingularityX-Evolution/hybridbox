@@ -199,6 +199,53 @@ func InstallService(ctx context.Context, inst Installation) error {
 	}
 	return nil
 }
+
+// Manager registration can succeed even when the executable exits immediately.
+// Require the same live service PID on two checks before reclaiming old files.
+func startUpgradeService(ctx context.Context, inst Installation) error {
+	if err := InstallService(ctx, inst); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	last := 0
+	for {
+		pid := managedPID(ctx, inst)
+		if pid > 0 && pid == last {
+			return nil
+		}
+		last = pid
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("could not verify running node service: %w", ctx.Err())
+		case <-tick.C:
+		}
+	}
+}
+
+func managedPID(ctx context.Context, inst Installation) int {
+	if runtime.GOOS == "linux" {
+		out, err := exec.CommandContext(ctx, "systemctl", "--user", "show", "--property=MainPID", "--value", filepath.Base(inst.ServicePath)).Output()
+		if err == nil {
+			pid, _ := strconv.Atoi(strings.TrimSpace(string(out)))
+			return pid
+		}
+		return 0
+	}
+	out, err := exec.CommandContext(ctx, "/bin/launchctl", "print", launchTarget(inst)).Output()
+	if err == nil {
+		for line := range strings.SplitSeq(string(out), "\n") {
+			if value, ok := strings.CutPrefix(strings.TrimSpace(line), "pid = "); ok {
+				pid, _ := strconv.Atoi(value)
+				return pid
+			}
+		}
+	}
+	return 0
+}
+
 func RunForeground(ctx context.Context, inst Installation, output io.Writer) error {
 	if e := validateInstallation(inst); e != nil {
 		return e

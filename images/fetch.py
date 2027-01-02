@@ -6,7 +6,7 @@ m=json.loads(pathlib.Path(__file__).with_name('manifest.json').read_text())
 if a.arch=='kernel': v=m['kernel']
 elif '-' in a.arch:
     component,arch=a.arch.split('-',1);v=m[component][arch]
-else: v=m['images'][a.arch]
+else: v=m['lab_cloud_images'][a.arch]
 if a.output.exists():
     if hashlib.file_digest(a.output.open('rb'),'sha256').hexdigest()!=v['sha256']: raise SystemExit('existing input checksum mismatch')
 else:

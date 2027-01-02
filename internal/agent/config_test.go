@@ -9,28 +9,35 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
-func TestRetainedUbuntuStillResolvesToOriginalDisk(t *testing.T) {
+func TestRemovedRecipeCannotResolveToSlimDisk(t *testing.T) {
 	for _, arch := range []string{"arm64", "amd64"} {
 		old := protocol.Environment{ID: "ubuntu-2404-" + arch, Arch: arch, Image: "https://example.test/downloads/ubuntu", ImageSHA256: strings.Repeat("a", 64)}
 		runtime := "mac-vz"
 		if arch == "amd64" {
 			runtime = "linux-firecracker"
-			old.Kernel, old.KernelSHA256 = onboarding.LinuxKernelPath, strings.Repeat("c", 64)
+			old.Kernel, old.KernelSHA256 = "https://example.test/old", strings.Repeat("c", 64)
 		}
 		slim := protocol.Environment{ID: "debian-slim-" + arch, Arch: arch, Image: "https://example.test/downloads/slim.zst", ImageSHA256: strings.Repeat("b", 64)}
-		cfg := Config{Client: client.Config{NodeID: "node-one", Project: "poc"}, HelperPath: "/node/helper", PublishedEnvironments: []protocol.Environment{slim, old}}
-		local := old
-		local.Image, local.HelperPath = "/node/old/disk", cfg.HelperPath
-		recipes := map[string]protocol.Environment{old.ID: local, slim.ID: slim}
+		if arch == "amd64" {
+			slim.Kernel, slim.KernelSHA256 = "https://example.test/slim", strings.Repeat("d", 64)
+		}
+		cfg := Config{Client: client.Config{NodeID: "node-one", Project: "poc"}, HelperPath: "/node/helper", PublishedEnvironments: []protocol.Environment{slim}}
+		local := slim
+		local.Image, local.HelperPath = "/node/slim/disk", cfg.HelperPath
+		recipes := map[string]protocol.Environment{slim.ID: local}
 		for _, state := range []string{"running", "stopped"} {
 			b := protocol.Sandbox{ID: "sbx-one", Name: "legacy", NodeID: "node-one", Project: "poc", WorkDiskID: "disk-one", Runtime: runtime, Environment: old, Resources: protocol.Resources{VCPU: 2, MemoryMiB: 2048, DiskGiB: 1}}
 			b.Observed = state
+			if _, err := approvedSandbox(cfg, recipes, b); err == nil {
+				t.Fatal("accepted removed environment")
+			}
+			b.Environment = slim
 			if got, err := approvedSandbox(cfg, recipes, b); err != nil || got.Environment != local {
 				t.Fatalf("%s %s: %v", arch, state, err)
 			}
-			b.Environment.ImageSHA256 = slim.ImageSHA256
+			b.Environment.ImageSHA256 = old.ImageSHA256
 			if _, err := approvedSandbox(cfg, recipes, b); err == nil {
-				t.Fatal("accepted changed Ubuntu digest")
+				t.Fatal("accepted changed digest")
 			}
 		}
 	}
@@ -48,8 +55,9 @@ func TestSlimKernelBinding(t *testing.T) {
 	if sameKernel(source, local) {
 		t.Fatal("unapproved kernel mapped to private path")
 	}
-	local.Kernel, source.Kernel = onboarding.LinuxKernelPath, onboarding.LinuxKernelPath
-	if !sameKernel(source, local) {
-		t.Fatal("legacy binding rejected")
+	local.Kernel = onboarding.LinuxKernelPath
+	source.Kernel = "https://example.test/downloads/vmlinux-linux-amd64.zst"
+	if sameKernel(source, local) {
+		t.Fatal("unexpected kernel path accepted")
 	}
 }

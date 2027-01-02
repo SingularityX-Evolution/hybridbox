@@ -275,7 +275,7 @@ func sameKernel(source, local protocol.Environment) bool {
 	if local.Kernel == onboarding.LinuxSlimKernelPath && local.ID == "debian-slim-"+local.Arch {
 		return kernel != "" && (source.Kernel == kernel || source.Kernel == kernel+".zst")
 	}
-	return local.Kernel == onboarding.LinuxKernelPath && kernel != "" && source.Kernel == kernel+".zst"
+	return false
 }
 
 func approvedSandbox(c Config, recipes map[string]protocol.Environment, s protocol.Sandbox) (protocol.Sandbox, error) {

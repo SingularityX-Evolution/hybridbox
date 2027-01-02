@@ -2,6 +2,7 @@ package onboarding
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -123,16 +124,80 @@ func activateRelease(state, stage string) error {
 		return err
 	}
 	defer unlock()
-	previous, err := linkCurrentMetadata(state)
+	if _, err := linkCurrentMetadata(state); err != nil {
+		return err
+	}
+	return switchLink(filepath.Join(state, currentRelease), filepath.Base(stage))
+}
+
+// Called under connect.lock only after the new Agent is running. Pin both
+// directory handles before deleting anything. RemoveAll unlinks nested
+// symlinks without following them, even if an entry changes during removal.
+func pruneReleases(state, generation, version string) error {
+	parent, err := os.OpenRoot(filepath.Dir(state))
 	if err != nil {
 		return err
 	}
-	if err := switchLink(filepath.Join(state, currentRelease), filepath.Base(stage)); err != nil {
+	defer parent.Close()
+	root, err := openPrivateRoot(parent, filepath.Base(state))
+	if err != nil {
 		return err
 	}
-	for _, name := range releaseFiles {
-		os.Remove(filepath.Join(previous, name))
+	defer root.Close()
+	active, err := root.Readlink(currentRelease)
+	if err != nil || active != generation || !strings.HasPrefix(active, generationPrefix) ||
+		filepath.Base(active) != active || !protocol.ValidID(version) {
+		return errors.New("cannot confirm active release")
 	}
-	os.Remove(previous)
-	return nil
+	releases, err := openPrivateRoot(root, "releases")
+	if err != nil {
+		return err
+	}
+	defer releases.Close()
+	return errors.Join(
+		pruneInactive(releases, version, protocol.ValidID),
+		pruneInactive(root, active, func(name string) bool { return strings.HasPrefix(name, generationPrefix) }),
+	)
+}
+
+func openPrivateRoot(parent *os.Root, path string) (*os.Root, error) {
+	info, err := parent.Lstat(path)
+	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		return nil, errors.New("unsafe release directory")
+	}
+	root, err := parent.OpenRoot(path)
+	if err != nil {
+		return nil, err
+	}
+	if current, err := root.Stat("."); err != nil || !os.SameFile(info, current) {
+		root.Close()
+		return nil, errors.New("release directory changed")
+	}
+	return root, nil
+}
+
+func pruneInactive(root *os.Root, active string, eligible func(string) bool) error {
+	keep, err := root.Lstat(active)
+	if err != nil || !keep.IsDir() {
+		return errors.New("missing active directory")
+	}
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == active || !eligible(name) || !entry.IsDir() {
+			continue
+		}
+		info, err := root.Lstat(name)
+		if err == nil && info.IsDir() && !os.SameFile(keep, info) {
+			err = root.RemoveAll(name)
+		}
+		if err != nil {
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
 }

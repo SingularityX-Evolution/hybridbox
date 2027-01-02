@@ -74,7 +74,7 @@ func (host nodeHost) upgrade(ctx context.Context, o Options) (Result, error) {
 	if err != nil {
 		return result, err
 	}
-	r, err := hostRelease(next.Release, platform, arch)
+	r, err := installableRelease(next.Release, platform, arch)
 	if err != nil {
 		return result, err
 	}
@@ -86,9 +86,6 @@ func (host nodeHost) upgrade(ctx context.Context, o Options) (Result, error) {
 	}
 	if next.GrantPublicKey != current.GrantPublicKey || r.Version == old.Version {
 		return result, errors.New("upgrade requires a distinct version with the original grant key")
-	}
-	if r.Environment.ID != old.Environment.ID && r.Environment.ID != "debian-slim-"+arch {
-		return result, errors.New("unsupported environment transition")
 	}
 	cc, err := authorizedNode(ctx, cfg)
 	if err != nil {
@@ -116,9 +113,6 @@ func (host nodeHost) upgrade(ctx context.Context, o Options) (Result, error) {
 		if len(entries) == 0 || entries[0].ID != old.Environment.ID || entries[0].ImageSHA256 != old.Environment.ImageSHA256 || entries[0].KernelSHA256 != old.Environment.KernelSHA256 {
 			return result, errors.New("current catalog does not match the installed release")
 		}
-		if err := savePrivate(filepath.Join(stage, name), entries); err != nil {
-			return result, err
-		}
 	}
 	for name, value := range map[string]any{"bootstrap.json": next, "enrollment-attempt.json": a} {
 		if err := savePrivate(filepath.Join(stage, name), value); err != nil {
@@ -136,9 +130,14 @@ func (host nodeHost) upgrade(ctx context.Context, o Options) (Result, error) {
 	if err := activateRelease(state, stage); err != nil {
 		return result, fmt.Errorf("upgrade not activated, restore the old service with node service install: %w", err)
 	}
+	active := filepath.Base(stage)
 	stage = ""
 	if err := host.start(ctx, inst); err != nil {
 		return result, fmt.Errorf("release activated, retry node service install with the same --state: %w", err)
+	}
+	// Still under connect.lock. Cleanup failure must never undo a running upgrade.
+	if err := pruneReleases(state, active, inst.Version); err != nil {
+		progress(o.Progress, "节点已升级，部分旧版本文件未清理：%v", err)
 	}
 	return Result{NodeID: cfg.NodeID, Name: a.Name, StateDir: state, ConfigPath: config, Service: inst.ServiceLabel, Phase: "upgraded", Message: r.Version}, nil
 }

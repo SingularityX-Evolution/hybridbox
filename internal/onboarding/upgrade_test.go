@@ -30,6 +30,12 @@ import (
 )
 
 func TestConnectSignedInPlaceUpgrade(t *testing.T) {
+	for _, scenario := range []string{"success", "start-failure", "cleanup-failure"} {
+		t.Run(scenario, func(t *testing.T) { testSignedUpgrade(t, scenario) })
+	}
+}
+
+func testSignedUpgrade(t *testing.T, scenario string) {
 	state, err := os.MkdirTemp("/tmp", "hbx-upgrade-")
 	if err != nil {
 		t.Fatal(err)
@@ -119,7 +125,16 @@ func TestConnectSignedInPlaceUpgrade(t *testing.T) {
 	local.Image = path("releases/test-v1/image.img")
 	check(privateDir(filepath.Dir(local.Image)))
 	check(os.WriteFile(local.Image, []byte("test"), 0600))
-	check(installCatalog(state, local, old.Environment))
+	check(savePrivate(path("environments.json"), []protocol.Environment{local}))
+	check(savePrivate(path("source-environments.json"), []protocol.Environment{old.Environment}))
+	orphan := path(generationPrefix + "orphan")
+	check(privateDir(orphan))
+	check(os.WriteFile(filepath.Join(orphan, "leftover"), []byte("orphan"), 0600))
+	check(privateDir(path("runtime/vm")))
+	check(os.WriteFile(path("runtime/vm/disk"), []byte("vm"), 0600))
+	check(os.Symlink(path("runtime"), filepath.Join(orphan, "link")))
+	check(os.Symlink(path("runtime"), path("releases/link")))
+	check(os.Symlink(path("runtime"), path(generationPrefix+"link")))
 	check(savePrivate(path("bootstrap.json"), boot))
 	check(savePrivate(path("enrollment-attempt.json"), a))
 	limits := protocol.DefaultNodeLimits()
@@ -164,7 +179,8 @@ func TestConnectSignedInPlaceUpgrade(t *testing.T) {
 	bootstrap.Store(&next)
 	envelope, err := next.Release.CanonicalJSON()
 	check(err)
-	opts := Options{Upgrade: true, StateDir: state, HTTPClient: srv.Client(), ReleaseSHA256: fmt.Sprintf("%x", sha256.Sum256(envelope))}
+	var output bytes.Buffer
+	opts := Options{Progress: &output, Upgrade: true, StateDir: state, HTTPClient: srv.Client(), ReleaseSHA256: fmt.Sprintf("%x", sha256.Sum256(envelope))}
 	starts, stops := 0, 0
 	host := nodeHost{platform: "darwin", arch: "arm64",
 		verify: func(_ context.Context, file string) error {
@@ -182,14 +198,40 @@ func TestConnectSignedInPlaceUpgrade(t *testing.T) {
 		},
 		start: func(_ context.Context, inst Installation) error {
 			starts++
+			if string(read(local.Image)) != "test" || string(read(filepath.Join(orphan, "leftover"))) != "orphan" {
+				t.Fatal("cleanup before service start")
+			}
+			if unlock, err := Lock(state); err == nil {
+				unlock()
+				t.Fatal("connect lock released early")
+			}
 			if inst.NodeID != id || inst.Version != "test-v2" || string(read(inst.Program)) != "new-hbx" || string(read(filepath.Join(inst.ReleaseDir, "sbx-guest-helper-linux-arm64"))) != "new-guest-helper" {
 				t.Fatal("wrong service release")
 			}
 			if _, err := os.Lstat(inst.ServicePath); !os.IsNotExist(err) {
 				t.Fatal("stale service file")
 			}
+			switch scenario {
+			case "start-failure":
+				return fmt.Errorf("service failed")
+			case "cleanup-failure":
+				check(os.Chmod(path("releases"), 0755))
+			}
 			return nil
 		},
+	}
+	if scenario == "success" {
+		fresh := privateTempDir(t)
+		_, err := host.install(t.Context(), Options{StateDir: fresh, HTTPClient: srv.Client()}, a, newRelease, id, limits, func(string, string, string) {}, fresh)
+		check(err)
+		for _, name := range []string{"environments.json", "source-environments.json"} {
+			var entries []protocol.Environment
+			check(readPrivate(filepath.Join(fresh, name), &entries))
+			if len(entries) != 1 || entries[0].ID != "debian-slim-arm64" {
+				t.Fatalf("fresh %s: %v", name, entries)
+			}
+		}
+		downloads.Store(0)
 	}
 	run := func(o Options) (Result, error) { return host.connect(t.Context(), o) }
 	reject := func(o Options, reason string) {
@@ -237,6 +279,12 @@ func TestConnectSignedInPlaceUpgrade(t *testing.T) {
 		bootstrap.Store(&modified)
 		reject(bad, "trust configuration")
 	}
+	obsolete := next
+	rollback := newRelease
+	rollback.Environment.ID = old.Environment.ID
+	obsolete.Release = sign(rollback)
+	bootstrap.Store(&obsolete)
+	reject(bad, "Debian Slim")
 	bootstrap.Store(&next)
 	wrongID.Store(true)
 	reject(opts, "node identity")
@@ -252,22 +300,47 @@ func TestConnectSignedInPlaceUpgrade(t *testing.T) {
 		t.Fatal("overwrote customized service")
 	}
 	check(os.WriteFile(prior.ServicePath, service, 0600))
+	policy := read(path("egress-policy.json"))
+	oldLimits := read(path("limits.json"))
 	result, err := run(opts)
+	if scenario == "start-failure" {
+		if err == nil || !strings.Contains(err.Error(), "service failed") || string(read(local.Image)) != "test" || string(read(filepath.Join(orphan, "leftover"))) != "orphan" {
+			t.Fatal("failed start must preserve previous files")
+		}
+		return
+	}
 	check(err)
 	cfg, err := client.Load(path("node.json"))
 	check(err)
-	if starts != 1 || stops != 1 || result.NodeID != id || cfg.NodeID != id || !bytes.Equal(before, read(path("node.json"))) || string(read(local.Image)) != "test" {
-		t.Fatal("node identity or legacy image changed")
+	if starts != 1 || stops != 1 || result.NodeID != id || cfg.NodeID != id || !bytes.Equal(before, read(path("node.json"))) ||
+		!bytes.Equal(policy, read(path("egress-policy.json"))) || !bytes.Equal(oldLimits, read(path("limits.json"))) || string(read(path("runtime/vm/disk"))) != "vm" {
+		t.Fatal("node identity, policy, limits or VM changed")
 	}
 	dir, err := activeGeneration(state)
 	check(err)
-	for name, legacy := range map[string]protocol.Environment{"environments.json": local, "source-environments.json": old.Environment} {
+	if scenario == "cleanup-failure" {
+		if !strings.Contains(output.String(), "未清理") || string(read(local.Image)) != "test" || string(read(path("releases/test-v2/debian-slim.img"))) != "debian slim" {
+			t.Fatal("cleanup failure should warn and leave upgrade running")
+		}
+		return
+	}
+	for _, removed := range []string{oldDir, orphan} {
+		if _, err := os.Lstat(removed); !os.IsNotExist(err) {
+			t.Fatalf("not pruned %s: %v", removed, err)
+		}
+	}
+	for _, link := range []string{"releases/link", generationPrefix + "link"} {
+		if _, err := os.Readlink(path(link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"environments.json", "source-environments.json"} {
 		var entries []protocol.Environment
 		check(readPrivate(path(name), &entries))
 		resolved, err := metadataPath(path(name))
 		check(err)
-		if filepath.Dir(resolved) != dir || len(entries) != 2 || entries[0].ID != newRelease.Environment.ID || entries[1] != legacy {
-			t.Fatalf("wrong generation or pair: %v", entries)
+		if filepath.Dir(resolved) != dir || len(entries) != 1 || entries[0].ID != newRelease.Environment.ID {
+			t.Fatalf("wrong generation or catalog: %v", entries)
 		}
 		if name == "environments.json" && string(read(entries[0].Image)) != "debian slim" {
 			t.Fatal("unverified base")
@@ -322,7 +395,7 @@ func TestUpgradeStagesLinuxComponentsBeforeActivation(t *testing.T) {
 		t.Fatalf("expected staging failure, got %v", err)
 	}
 	for _, item := range r.Artifacts {
-		if !matchesFile(filepath.Join(dir, files[item.Name]), item.installed()) || !strings.Contains(err.Error(), r.hostFile(item.Name)) {
+		if !matchesFile(filepath.Join(dir, files[item.Name]), item.installed()) || !strings.Contains(err.Error(), linuxHostFile(item.Name)) {
 			t.Fatalf("missing staging or instructions for %s", item.Name)
 		}
 	}
@@ -370,5 +443,27 @@ func TestUpgradeDoesNotPublishUnderRunningAgent(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(state, currentRelease)); !os.IsNotExist(err) {
 		t.Fatal("changed active release")
+	}
+}
+
+func TestPruneRefusesRedirectedReleaseRoot(t *testing.T) {
+	state, outside := privateTempDir(t), privateTempDir(t)
+	active := generationPrefix + "active"
+	for _, dir := range []string{filepath.Join(state, active), filepath.Join(outside, "old"), filepath.Join(outside, "new")} {
+		if err := privateDir(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(active, filepath.Join(state, currentRelease)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(state, "releases")); err != nil {
+		t.Fatal(err)
+	}
+	if pruneReleases(state, active, "new") == nil {
+		t.Fatal("followed redirected releases")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "old")); err != nil {
+		t.Fatal(err)
 	}
 }
