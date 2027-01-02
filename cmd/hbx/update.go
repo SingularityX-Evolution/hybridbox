@@ -18,6 +18,7 @@ import (
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/dlprogress"
+	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 	"golang.org/x/mod/semver"
 )
 
@@ -153,6 +154,17 @@ func checksum(sums, name string) (string, error) {
 	return found, nil
 }
 
+func checkInstallVersion(current string, r release) error {
+	// This unscoped binary can serve both control and agent. Even --force
+	// cannot prove which state directories the replacement would open.
+	if supportsAgent && (!releaseTag(current) || !releaseTag(r.Tag) || semver.Compare(current, r.Tag) > 0) {
+		var blocked protocol.RollbackReport
+		blocked.Block("hbx", "unscoped_downgrade")
+		return blocked.Err()
+	}
+	return nil
+}
+
 // Releases contain raw executables. Never use a remote filename as a path.
 func installRelease(ctx context.Context, r release, dest string, progress io.Writer) error {
 	name := releaseAsset(runtime.GOOS, runtime.GOARCH)
@@ -283,6 +295,9 @@ func (a *app) update(ctx context.Context, args []string) error {
 		}
 		if managedExecutable(dest) {
 			return errors.New("this installation requires an offline-signed v2 update")
+		}
+		if err = checkInstallVersion(version, r); err != nil {
+			return err
 		}
 		if err = installRelease(ctx, r, dest, progress); err != nil {
 			return err

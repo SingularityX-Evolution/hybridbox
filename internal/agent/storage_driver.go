@@ -96,7 +96,7 @@ func storagePluginError(code, message string) error {
 // sandbox carries credential values. Never fall back to local files.
 func (a *agent) storageCredentials(ctx context.Context, b protocol.Sandbox, p protocol.StorageProfile) (map[string]map[string]string, error) {
 	denied := storagePluginError(protocol.StorageMountFailed, "managed storage credentials unavailable")
-	if a.control == nil || a.cfg.Client.KeyFile == "" || a.cfg.Limits == nil || b.NodeID != a.cfg.Client.NodeID || b.Project != a.cfg.Client.Project ||
+	if b.LeaseEvidence() || a.control == nil || a.cfg.Client.KeyFile == "" || a.cfg.Limits == nil || b.NodeID != a.cfg.Client.NodeID || b.Project != a.cfg.Client.Project ||
 		b.Project != p.Project || b.AccessRevoked || (b.SecurityTier != "s1" && b.SecurityTier != "s2") || p.CredentialMode != protocol.StorageManaged ||
 		!slices.ContainsFunc(b.Mounts, func(m protocol.Mount) bool { return m.Dataset == p.ID }) {
 		return nil, denied

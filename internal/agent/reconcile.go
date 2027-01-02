@@ -44,6 +44,12 @@ func (a *agent) reconcile(parent context.Context) error {
 		return nil
 	}
 	for _, b := range d.Sandboxes {
+		if b.WorkDiskPolicy == protocol.Ephemeral && b.LeasePhase != protocol.LeaseActive {
+			if b.LeasePhase == protocol.LeaseTearingDown {
+				a.reclaimLease(parent, b)
+			}
+			continue
+		}
 		ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 		state := protocol.RuntimeState{ID: b.ID, State: "unknown"}
 		local, recipeErr := approvedSandbox(a.cfg, a.recipes, b)
@@ -140,12 +146,16 @@ func (a *agent) command(parent context.Context, c protocol.Command) error {
 	if !a.current(c) {
 		return nil
 	}
+	if b.LeaseEvidence() && (!b.HasWorkDiskLease() || len(c.StorageProfiles) != 0) {
+		return a.finish(c, protocol.OperationResult{OperationID: op.ID, State: "failed", Error: "LeaseStorageConflict"})
+	}
 	if op.Action == "resize" {
 		return a.resizeStopped(parent, c)
 	}
 	if old, ok := a.journal.Operations[op.ID]; ok {
 		if old.Command.Operation.ExpectedRevision != op.ExpectedRevision || old.Command.Operation.Action != op.Action ||
 			old.Command.Sandbox.ID != b.ID || old.Command.Sandbox.VolumeID != b.VolumeID || old.Command.Sandbox.VolumeDurability.Normalized() != b.VolumeDurability.Normalized() ||
+			old.Command.Sandbox.WorkDiskPolicy != b.WorkDiskPolicy || old.Command.Sandbox.LeaseID != b.LeaseID ||
 			old.Command.Sandbox.Generation != b.Generation || old.Command.Sandbox.FromSnapshotID != b.FromSnapshotID || snapshotID(old.Command) != snapshotID(c) {
 			return errors.New("operation ID changed immutable command")
 		}
@@ -277,7 +287,7 @@ func (a *agent) command(parent context.Context, c protocol.Command) error {
 				err = errors.New("restored workspace is missing")
 			} else if op.Action == "create" {
 				var claimed bool
-				if !local.Toolchains && local.VolumeID == "" && !local.HasLocality() {
+				if !c.BypassWarmPool && local.WorkDiskPolicy == "" && !local.Toolchains && local.VolumeID == "" && !local.HasLocality() {
 					state, claimed, err = warmPoolClaim(ctx, rt, local)
 				}
 				if err == nil && !claimed {
@@ -493,6 +503,10 @@ func (a *agent) ready(ctx context.Context, b protocol.Sandbox, state protocol.Ru
 			state.Ready = false
 			return state, err
 		}
+	}
+	if b.LeaseEvidence() && (!b.HasWorkDiskLease() || len(profiles) != 0 || a.ownsHostStorage(ctx, b)) {
+		state.Ready = false
+		return state, errors.New("leased sandbox storage conflict")
 	}
 	if hostProfiles(profiles) || a.ownsHostStorage(ctx, b) {
 		return a.readyHostStorage(ctx, b, state, profiles)

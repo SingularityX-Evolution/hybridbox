@@ -97,6 +97,9 @@ func (s *Server) plannedRelease(w http.ResponseWriter, r *http.Request, a actor)
 		if h.PlannedRelease == req {
 			return nil
 		}
+		if err := guardRelease(tx, n, req.RollbackRequest, s.now()); err != nil {
+			return err
+		}
 		if h.AttemptID == req.AttemptID || h.Nonce == req.Nonce {
 			return leaseConflict()
 		}

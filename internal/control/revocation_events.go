@@ -300,9 +300,13 @@ func (s *Server) serveNodeEvents(w http.ResponseWriter, r *http.Request, a actor
 			return protocol.NodeEvents{}, databaseUnavailable()
 		}
 		nodeSandboxes := make(map[string]protocol.Sandbox)
+		var revokedSandboxes []string
 		for _, b := range sandboxes {
 			if s.inProject(nodeActor, b.Project) && b.NodeID == nodeActor.node.ID {
 				nodeSandboxes[b.ID] = b
+				if b.WorkDiskPolicy == protocol.Ephemeral && b.AccessRevoked && b.LeasePhase == protocol.LeaseTearingDown {
+					revokedSandboxes = append(revokedSandboxes, b.ID)
+				}
 			}
 		}
 		revokedGrants, err := s.nodeRevokedGrants(s.store.db, nodeActor, objects, nodeSandboxes)
@@ -329,10 +333,11 @@ func (s *Server) serveNodeEvents(w http.ResponseWriter, r *http.Request, a actor
 			return protocol.NodeEvents{}, databaseUnavailable()
 		}
 		return protocol.NodeEvents{
-			Seq:            seq,
-			PolicyRevision: rev,
-			RevokedGrants:  revokedGrants,
-			RevokedLinks:   revokedLinks,
+			Seq:              seq,
+			PolicyRevision:   rev,
+			RevokedGrants:    revokedGrants,
+			RevokedSandboxes: revokedSandboxes,
+			RevokedLinks:     revokedLinks,
 		}, nil
 	}
 

@@ -26,16 +26,17 @@ func NewID(prefix string) string {
 }
 
 type Capability struct {
-	BDSReplica       bool              `json:"bds_replica,omitempty"`
-	BDS              bool              `json:"bds,omitempty"`
-	Runtime          string            `json:"runtime"`
-	Arch             string            `json:"arch"`
-	Available        bool              `json:"available"`
-	NetworkIsolation bool              `json:"network_isolation"`
-	Reason           string            `json:"reason,omitempty"`
-	Topology         *NodeCapabilities `json:"topology,omitempty"`
-	ResourceSizing   bool              `json:"resource_sizing,omitempty"`
-	ResourceLimits   *NodeLimits       `json:"resource_limits,omitempty"`
+	EphemeralWorkDiskSupported bool              `json:"ephemeral_work_disk_supported,omitempty"`
+	BDSReplica                 bool              `json:"bds_replica,omitempty"`
+	BDS                        bool              `json:"bds,omitempty"`
+	Runtime                    string            `json:"runtime"`
+	Arch                       string            `json:"arch"`
+	Available                  bool              `json:"available"`
+	NetworkIsolation           bool              `json:"network_isolation"`
+	Reason                     string            `json:"reason,omitempty"`
+	Topology                   *NodeCapabilities `json:"topology,omitempty"`
+	ResourceSizing             bool              `json:"resource_sizing,omitempty"`
+	ResourceLimits             *NodeLimits       `json:"resource_limits,omitempty"`
 }
 type Node struct {
 	TrustTier      string             `json:"trust_tier,omitempty"`
@@ -105,6 +106,16 @@ type Sandbox struct {
 	VolumeDurability  DurabilityMode    `json:"volume_durability,omitempty"`
 	SecurityTier      string            `json:"security_tier,omitempty"`
 	Capsule           *CapsuleBinding   `json:"capsule,omitempty"`
+	WorkDiskPolicy    string            `json:"work_disk_policy,omitempty"`
+	LeaseTTLSeconds   int64             `json:"lease_ttl_seconds,omitempty"`
+	LeaseID           string            `json:"lease_id,omitempty"`
+	LeaseEpoch        uint64            `json:"lease_epoch,omitempty"`
+	LeaseExpiresAt    time.Time         `json:"lease_expires_at,omitzero"`
+	LeaseExpired      bool              `json:"lease_expired,omitempty"`
+	LeasePhase        string            `json:"lease_phase,omitempty"`
+	WorkDiskState     string            `json:"work_disk_state,omitempty"`
+	AlertCode         string            `json:"alert_code,omitempty"`
+	TeardownReceipt   *TeardownReceipt  `json:"teardown_receipt,omitempty"`
 	VolumeWriterEpoch uint64            `json:"volume_writer_epoch,omitempty"`
 	VolumeID          string            `json:"volume_id,omitempty"`
 	FromSnapshotID    string            `json:"from_snapshot_id,omitempty"`
@@ -205,6 +216,7 @@ type Operation struct {
 	UpdatedAt        time.Time `json:"updated_at"`
 }
 type Command struct {
+	BypassWarmPool     bool                    `json:"bypass_warm_pool,omitempty"`
 	Snapshot           *Snapshot               `json:"snapshot,omitempty"`
 	SnapshotTicket     *SnapshotTransferTicket `json:"snapshot_ticket,omitempty"`
 	Operation          Operation               `json:"operation"`
@@ -362,11 +374,12 @@ type OperationResult struct {
 	Resized     VMSizing                 `json:"resized,omitzero"`
 }
 type Observation struct {
-	Revision   int64                `json:"revision"`
-	SandboxID  string               `json:"sandbox_id"`
-	Generation int64                `json:"generation"`
-	Runtime    RuntimeState         `json:"runtime"`
-	Workload   *WorkloadObservation `json:"workload,omitempty"`
+	TeardownReceipt *TeardownReceipt     `json:"teardown_receipt,omitempty"`
+	Revision        int64                `json:"revision"`
+	SandboxID       string               `json:"sandbox_id"`
+	Generation      int64                `json:"generation"`
+	Runtime         RuntimeState         `json:"runtime"`
+	Workload        *WorkloadObservation `json:"workload,omitempty"`
 }
 type Desired struct {
 	SupportsComponentStatusV1 bool  `json:"supports_component_status_v1,omitempty"`
@@ -390,11 +403,12 @@ type Desired struct {
 
 // NodeEvents carries push-notified revocations returned by GET /v1/nodes/self/events.
 type NodeEvents struct {
-	Seq            uint64   `json:"seq"`
-	PolicyRevision int64    `json:"policy_revision,omitempty"`
-	RevokedGrants  []string `json:"revoked_grants,omitempty"`
-	RevokedLinks   []string `json:"revoked_links,omitempty"`
-	StopStreams    bool     `json:"stop_streams,omitempty"`
+	RevokedSandboxes []string `json:"revoked_sandboxes,omitempty"`
+	Seq              uint64   `json:"seq"`
+	PolicyRevision   int64    `json:"policy_revision,omitempty"`
+	RevokedGrants    []string `json:"revoked_grants,omitempty"`
+	RevokedLinks     []string `json:"revoked_links,omitempty"`
+	StopStreams      bool     `json:"stop_streams,omitempty"`
 }
 type EnrollmentRequest struct {
 	Name  string `json:"name"`

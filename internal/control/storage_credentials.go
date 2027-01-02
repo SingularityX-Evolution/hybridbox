@@ -222,6 +222,11 @@ func (s *Server) controlledStorageNode(n protocol.Node, project string) bool {
 }
 
 func (s *Server) validateStoragePlacement(q querier, b *protocol.Sandbox) error {
+	// Repeat the exclusivity check inside reserveRun, before admitVolume
+	// can grant a writer epoch, including deferred or replayed starts.
+	if b.LeaseEvidence() && !b.ExclusiveWorkDisk() {
+		return fail(400, "invalid_work_disk_policy", "leased sandboxes require an exclusive local work disk")
+	}
 	for _, m := range b.Mounts {
 		p, err := get[protocol.StorageProfile](q, "storage", m.Dataset)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -275,7 +280,7 @@ func (s *Server) nodeStorageCredentials(w http.ResponseWriter, r *http.Request, 
 	}
 	db := s.store.db
 	b, err := get[protocol.Sandbox](db, "sandbox", req.SandboxID)
-	if err != nil || b.ID != req.SandboxID || b.Generation != req.Generation || b.NodeID != req.NodeID || b.Project != a.project || b.AccessRevoked ||
+	if err != nil || b.LeaseEvidence() || b.ID != req.SandboxID || b.Generation != req.Generation || b.NodeID != req.NodeID || b.Project != a.project || b.AccessRevoked ||
 		(b.SecurityTier != "s1" && b.SecurityTier != "s2") || b.Desired != "running" ||
 		(b.Observed != "running" && b.Observed != "provisioning" && b.Observed != "starting") {
 		return storageDenied()

@@ -18,9 +18,11 @@ const nodeHelp = `  node enrollment create    Issue a single-use enrollment toke
   node status|doctor        Inspect the installed node and prerequisites
   node service install|start|stop
   node warm-pool status     Inspect warm pool capacity
+  node rollback preflight|verify --runtime-state PATH [--snapshot DIGEST]
   node drain|panic-stop     Emergency host controls`
 
 const controlHelp = `  control serve|backup      Run the TLS control plane or make an offline backup
+  control rollback freeze|preflight|verify|resume --state PATH [--snapshot DIGEST]
   control db-check          Check a PostgreSQL target
   control db-export|db-migrate|db-verify
   control db-backup-verify|db-restore-sqlite`

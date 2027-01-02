@@ -425,6 +425,21 @@ cp "$src" "$2"
             self.assertIn('--location', flags)
             self.assertEqual('--silent' in flags, mode != '1')
             self.assertIn('--connect-timeout 15 --speed-limit 1024 --speed-time 60', flags)
+        protected = self.root / 'protected'
+        (protected / 'runtime/mac').mkdir(parents=True)
+        (protected / 'bin').mkdir()
+        live = protected / 'bin/hbx'
+        live.write_bytes(b'preserve installed image')
+        blocked = run('Darwin', 'arm64', state=protected)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertEqual(json.loads(blocked.stderr)['code'], 'rollback_blocked')
+        self.assertEqual(live.read_bytes(), b'preserve installed image')
+        self.assertFalse(called.exists())
+        live.write_bytes((self.root / 'hbx-darwin-arm64').read_bytes())
+        live.chmod(0o700)
+        inode = live.stat().st_ino
+        self.assertEqual(run('Darwin', 'arm64', state=protected).returncode, 0)
+        self.assertEqual(live.stat().st_ino, inode)
         (self.root / 'interrupt').touch()
         self.assertEqual(run('Linux', 'arm64').returncode, 0)
         self.assertTrue((self.root / 'resumed').exists())

@@ -9,6 +9,7 @@ import (
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/client"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/macvz"
 	"github.com/SingularityX-Evolution/hybridbox/internal/upgrader"
 )
 
@@ -169,6 +170,14 @@ func (a *agent) openAdmission(ctx context.Context) error {
 	}
 }
 
+func (a *agent) rejectRelease(c upgrader.AgentCycle) error {
+	a.mu.Lock()
+	a.drain.releasing = false
+	a.cancelDrainLocked()
+	a.mu.Unlock()
+	return a.cfg.Supervisor.Emit(c, false, false)
+}
+
 func (a *agent) watchCommand(ctx context.Context, cmd WatchCommand) (bool, error) {
 	switch cmd.Action {
 	case "drain":
@@ -196,41 +205,69 @@ func (a *agent) watchCommand(ctx context.Context, cmd WatchCommand) (bool, error
 		a.cancelDrain()
 	case "release":
 		c := a.watch.cycle
-		a.sampleDrain(ctx, a.nodeStatus(ctx), false)
+		status := a.nodeStatus(ctx)
+		a.sampleDrain(ctx, status, false)
 		if cmd.Attempt == "" || cmd.Attempt != c.Binding.AttemptID || !c.Valid() || !a.beginRelease(cmd.Attempt) {
 			a.cancelDrain()
 			return false, a.cfg.Supervisor.Emit(c, false, false)
 		}
-		if a.cfg.Limits != nil {
-			req := protocol.PlannedRelease{Handover: c.Binding, Nonce: protocol.NewID("nonce")}
-			// A lost reply may mean the lease has already been surrendered. Repeat
-			// only that exact CAS. Never resume business on an ambiguous response.
-			for i := 0; i < 2; i++ {
-				var released protocol.PlannedRelease
-				sub, cancel := context.WithTimeout(ctx, 4*time.Second)
-				err := a.control.Do(sub, "POST", "/v1/nodes/self/lease/release", req, &released, "")
-				cancel()
-				if err == nil && released == req {
-					break
-				}
-				var api *client.Error
-				if errors.As(err, &api) && (api.Code == "node_busy" || api.Code == "handover_throttled" || api.Status == 404 || api.Status == 403) {
-					a.mu.Lock()
-					a.drain.releasing = false
-					a.cancelDrainLocked()
-					a.mu.Unlock()
-					return false, a.cfg.Supervisor.Emit(c, false, false)
-				}
-				if i == 1 {
-					// Never emit a release receipt on an ambiguous result. Normal
-					// shutdown lets the supervisor recover only the previous image.
-					return true, nil
-				}
+		req := protocol.PlannedRelease{Handover: c.Binding, Nonce: protocol.NewID("nonce")}
+		if mac, ok := a.runtimes[nativeRuntime()].(*macvz.Adapter); ok {
+			if status == nil || status.EphemeralUsage == nil {
+				return false, a.rejectRelease(c)
 			}
+			req.RuntimeSnapshot = status.EphemeralUsage.Snapshot
+			var check protocol.RollbackReport
+			sub, cancel := context.WithTimeout(ctx, 4*time.Second)
+			err := a.control.Do(sub, "POST", "/v1/nodes/self/ephemeral-rollback/preflight", req.RollbackRequest, &check, "")
+			cancel()
+			if err != nil || !cleanDeviceReport(check) || check.Verified {
+				return false, a.rejectRelease(c)
+			}
+			req.Snapshot = check.Snapshot
+			// Close the interval between sampling status and surrendering the lease.
+			// An ambiguous RPC result must still take the normal shutdown path.
+			var stop, called bool
+			var releaseErr error
+			_, err = mac.Rollback(ctx, req.RuntimeSnapshot, nil, func() error {
+				called = true
+				stop, releaseErr = a.finishRelease(ctx, c, req)
+				return nil
+			})
+			if !called || err != nil {
+				return false, a.rejectRelease(c)
+			}
+			return stop, releaseErr
 		}
-		return true, a.cfg.Supervisor.Emit(c, true, true)
+		return a.finishRelease(ctx, c, req)
 	default:
 		return false, errors.New("invalid agent supervisor command")
 	}
 	return false, nil
+}
+
+func (a *agent) finishRelease(ctx context.Context, c upgrader.AgentCycle, req protocol.PlannedRelease) (bool, error) {
+	if a.cfg.Limits != nil {
+		// A lost reply may mean the lease has already been surrendered. Repeat
+		// only that exact CAS. Never resume business on an ambiguous response.
+		for i := 0; i < 2; i++ {
+			var released protocol.PlannedRelease
+			sub, cancel := context.WithTimeout(ctx, 4*time.Second)
+			err := a.control.Do(sub, "POST", "/v1/nodes/self/lease/release", req, &released, "")
+			cancel()
+			if err == nil && released == req {
+				break
+			}
+			var api *client.Error
+			if errors.As(err, &api) && (api.Code == "rollback_blocked" || api.Code == "node_busy" || api.Code == "handover_throttled" || api.Status == 404 || api.Status == 403) {
+				return false, a.rejectRelease(c)
+			}
+			if i == 1 {
+				// Never emit a release receipt on an ambiguous result. Normal
+				// shutdown lets the supervisor recover only the previous image.
+				return true, nil
+			}
+		}
+	}
+	return true, a.cfg.Supervisor.Emit(c, true, true)
 }

@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -25,6 +26,7 @@ import (
 	"github.com/SingularityX-Evolution/hybridbox/internal/control"
 	"github.com/SingularityX-Evolution/hybridbox/internal/devidp"
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
+	"github.com/SingularityX-Evolution/hybridbox/internal/runtime/runtimeutil"
 	"github.com/SingularityX-Evolution/hybridbox/internal/transport"
 	"github.com/SingularityX-Evolution/hybridbox/internal/upgrader"
 )
@@ -84,11 +86,26 @@ func TestAgentProcessHandover(t *testing.T) {
 	srv, e := control.New(control.Config{StateDir: filepath.Join(home, "control"), Issuer: idp.URL, ClientID: "hybridbox-cli", Project: "poc", Members: map[string]string{"alice": "owner"}})
 	checkUpdate(t, e)
 	defer srv.Close()
-	var released, probes, ready, cycles, initial, checks, opens atomic.Int32
+	var released, probes, ready, cycles, initial, checks, opens, verified atomic.Int32
 	var online atomic.Pointer[protocol.ReportReceipt]
 	interrupted := make(chan struct{}, 1)
 	hs := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/v1/nodes/self/ephemeral-rollback/preflight", "/v1/nodes/self/ephemeral-rollback/verify":
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, r)
+			var result protocol.RollbackReport
+			if json.Unmarshal(rec.Body.Bytes(), &result) == nil {
+				if rec.Code == 200 && result.Verified && result.Frozen && result.BlockingCount == 0 {
+					verified.Add(1)
+				}
+				if rec.Code == 409 {
+					t.Log("handover refused", result.Error())
+				}
+			}
+			w.WriteHeader(rec.Code)
+			_, _ = w.Write(rec.Body.Bytes())
+			return
 		case "/v1/nodes/self/lease/release":
 			n := released.Add(1)
 			if n == 1 && (mode == "before" || mode == "expired") {
@@ -180,6 +197,11 @@ func TestAgentProcessHandover(t *testing.T) {
 	owner, e := client.New(ownerCfg)
 	checkUpdate(t, e)
 	defer owner.Close()
+	var freeze protocol.RollbackReport
+	checkUpdate(t, owner.Do(ctx, "POST", "/v1/admin/ephemeral-rollback/freeze", protocol.RollbackRequest{}, &freeze, ""))
+	if !freeze.Frozen || freeze.Epoch == 0 {
+		t.Fatal("admission remains open")
+	}
 	var session protocol.EnrollmentSession
 	checkUpdate(t, owner.Do(ctx, "POST", "/v1/enrollment-sessions", protocol.EnrollmentSessionRequest{}, &session, ""))
 	base := "/v1/enrollment-sessions/" + session.ID
@@ -190,7 +212,10 @@ func TestAgentProcessHandover(t *testing.T) {
 	claim := protocol.EnrollmentClaimRequest{OS: "darwin", Arch: runtime.GOARCH, Name: "fixture", Hostname: "fixture", AttemptID: protocol.NewID("attempt"), CSR: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csr}))}
 	var proof protocol.EnrollmentChallenge
 	checkUpdate(t, owner.Do(ctx, "POST", base+"/claims", claim, &proof, ""))
-	checkUpdate(t, owner.Do(ctx, "POST", base+"/approve", protocol.EnrollmentApproveRequest{AttemptID: claim.AttemptID, Fingerprint: proof.Fingerprint, Limits: protocol.DefaultNodeLimits()}, nil, ""))
+	// The test starts no VMs or disks. Reserve only the minimum for its fixture.
+	limits := protocol.DefaultNodeLimits()
+	limits.MinFreeDiskGiB = 1
+	checkUpdate(t, owner.Do(ctx, "POST", base+"/approve", protocol.EnrollmentApproveRequest{AttemptID: claim.AttemptID, Fingerprint: proof.Fingerprint, Limits: limits}, nil, ""))
 	sig := ed25519.Sign(priv, protocol.EnrollmentProof(session.ID, claim.AttemptID, proof.Challenge))
 	var ex protocol.EnrollmentExchangeResponse
 	checkUpdate(t, owner.Do(ctx, "POST", base+"/exchange", protocol.EnrollmentExchangeRequest{AttemptID: claim.AttemptID, Challenge: proof.Challenge, Signature: base64.StdEncoding.EncodeToString(sig)}, &ex, ""))
@@ -207,7 +232,15 @@ func TestAgentProcessHandover(t *testing.T) {
 	write("grant-public-key", []byte(en.GrantPublicKey))
 	node := client.Config{URL: hs.URL, CAFile: ca, Project: en.Node.Project, NodeID: en.Node.ID, CertFile: write("device.pem", []byte(en.Certificate)), KeyFile: write("key.pem", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))}
 	env := write("env", updateJSON(t, []protocol.Environment{{ID: "fixture", Arch: runtime.GOARCH, Image: "https://example.invalid/image", ImageSHA256: strings.Repeat("a", 64)}}))
-	lima := write("lima", []byte("#!/bin/sh\ncase \"$2\" in --version) echo 'limactl version 2.2.1';; list) exit 0;; *) exit 1;; esac\n"))
+	mac := filepath.Join(state, "runtime", "mac")
+	checkUpdate(t, runtimeutil.InitRoot(mac, "hybridbox/mac-vz/v1"))
+	unlock, e := runtimeutil.Lock(mac)
+	checkUpdate(t, e)
+	unlock()
+	for _, p := range []string{"instances", "lima/_disks"} {
+		checkUpdate(t, os.MkdirAll(filepath.Join(mac, p), 0700))
+	}
+	lima := write("lima", []byte("#!/bin/sh\ncase \"$2\" in --version) echo 'limactl version 2.2.1';; list) exit 0;; disk) test \"$3\" = ls;; *) exit 1;; esac\n"))
 	checkUpdate(t, os.Chmod(lima, 0700))
 	args := []string{"agent", "--supervise", "--config", write("node.json", updateJSON(t, node)), "--delegate-updates", "--lima", lima, "--helper", write("guest", []byte("fixture")), "--source-environments", env, "--environments", env, "--limits-file", write("limits", updateJSON(t, ex.Limits)), "--relay-json", write("region", updateJSON(t, relay.Region)), "--poll", "1s"}
 	done := make(chan error, 1)
@@ -250,6 +283,9 @@ func TestAgentProcessHandover(t *testing.T) {
 			if mode == "retry" && (probes.Load() != 2 || checks.Load() != 2 || opens.Load() != 2) {
 				t.Fatal("missing bounded retry")
 			}
+			if verified.Load() < 2 {
+				t.Fatal("missing guarded moves", verified.Load())
+			}
 			if released.Load() != expectedReleases || probes.Load() < 1 || cycles.Load() < 2 || j.Agent == nil || j.Deadline-j.Start.Uptime != upgrader.Window {
 				t.Fatal("missing lifecycle evidence")
 			}
@@ -268,7 +304,7 @@ func TestAgentProcessHandover(t *testing.T) {
 			if mode == "probe" && j.Agent.LastEpoch < j.Agent.Old.LeaseEpoch+2 {
 				t.Fatal("rollback reused epoch")
 			}
-			t.Log("releases", released.Load(), "reports", cycles.Load(), "probes", probes.Load(), "opened", ready.Load(), "epochs", j.Agent.Old.LeaseEpoch, j.Agent.LastEpoch)
+			t.Log("verified", verified.Load(), "releases", released.Load(), "reports", cycles.Load(), "probes", probes.Load(), "opened", ready.Load(), "epochs", j.Agent.Old.LeaseEpoch, j.Agent.LastEpoch)
 			return
 		}
 		select {
@@ -296,11 +332,19 @@ func TestAgentProcessHandover(t *testing.T) {
 			start(ctx)
 		case err := <-done:
 			done <- err
+			if mode == "expired" && restarted {
+				var report *protocol.RollbackReport
+				pending := f.load().Journal
+				if !errors.As(err, &report) || !strings.Contains(report.Error(), "node_report_stale") || pending.Phase != upgrader.Draining || pending.RollbackUsed {
+					t.Fatal("stale report authorized recovery", err, pending.Phase)
+				}
+				return
+			}
 			if f.load().Journal.Phase != want || mode != "double" {
 				t.Fatal("supervisor exited", err)
 			}
 		case <-ctx.Done():
-			t.Fatal("handover timeout", prev)
+			t.Fatal("handover timeout", prev, "initial", initial.Load(), "verified", verified.Load(), "released", released.Load(), "probes", probes.Load())
 		case <-time.After(250 * time.Millisecond):
 		}
 	}

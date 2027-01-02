@@ -24,6 +24,7 @@ type Handover struct {
 }
 
 type PlannedRelease struct {
+	RollbackRequest
 	Handover
 	Nonce string `json:"nonce"`
 }

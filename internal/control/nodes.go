@@ -135,6 +135,9 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 		for _, queued := range pending {
 			op := queued.Operation
 			b := byID[op.SandboxID]
+			if b.WorkDiskPolicy == protocol.Ephemeral && (b.LeasePhase != protocol.LeaseActive || !supportsWorkDiskLease(*a.node, b) || !s.now().Before(b.LeaseExpiresAt)) {
+				continue
+			}
 			role, err := s.tenant.MemberRole(tx, a.project, op.Actor)
 			if err != nil {
 				return err
@@ -265,7 +268,7 @@ func (s *Server) commands(w http.ResponseWriter, r *http.Request, a actor) error
 				clearPorts = append(clearPorts, b.ID)
 				changed = true
 			}
-			c := protocol.Command{Operation: op, Sandbox: b}
+			c := protocol.Command{Operation: op, Sandbox: b, BypassWarmPool: b.WorkDiskPolicy == protocol.Ephemeral}
 			if dispatch, err := s.attachTransfer(tx, requester, &c); err != nil {
 				return err
 			} else if !dispatch {
@@ -481,6 +484,9 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 			if !s.inProject(a, b.Project) || b.NodeID != n.ID || res.Runtime.ID != b.ID {
 				return fail(403, "forbidden", "runtime does not match operation")
 			}
+			if b.WorkDiskPolicy == protocol.Ephemeral && b.LeasePhase != protocol.LeaseActive {
+				continue
+			}
 			if op.ExpectedRevision != b.Revision {
 				continue
 			}
@@ -595,6 +601,18 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request, a actor) error {
 				return fail(403, "forbidden", "observation does not belong to node")
 			}
 			if obs.Generation != b.Generation || obs.Revision != b.Revision {
+				continue
+			}
+			if b.WorkDiskPolicy == protocol.Ephemeral && b.LeasePhase != protocol.LeaseActive {
+				if b.LeaseSettled() && (obs.Runtime.State != "deleted" || obs.Runtime.Ready || obs.TeardownReceipt != nil && (!validTeardown(b, obs.TeardownReceipt) || obs.TeardownReceipt.ProjectQuotaState != "")) {
+					// Preserve the original terminal receipt and retain contradictory evidence separately.
+					if err := put(tx, "ephemeral-conflict", b.ID, true); err != nil {
+						return err
+					}
+				}
+				if err := s.recordTeardown(tx, b, obs); err != nil {
+					return err
+				}
 				continue
 			}
 			// A result can race an older observation from the same command
@@ -827,6 +845,9 @@ func matchesDesired(b protocol.Sandbox, v protocol.RuntimeState) bool {
 	return false
 }
 func applyRuntime(b *protocol.Sandbox, v protocol.RuntimeState) {
+	if b.WorkDiskPolicy == protocol.Ephemeral && b.LeasePhase == protocol.LeaseActive && v.State == "running" {
+		b.WorkDiskState = protocol.DiskAllocated
+	}
 	b.Observed = v.State
 	b.Reason = v.Reason
 	if v.Ready {

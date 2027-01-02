@@ -66,6 +66,11 @@ func run(ctx context.Context, args []string, in io.Reader, out, errout io.Writer
 		fmt.Fprintln(errout, "Idempotency-Key:", a.remoteKey)
 	}
 	if err != nil && !errors.Is(err, flag.ErrHelp) {
+		var report *protocol.RollbackReport
+		if errors.As(err, &report) {
+			_ = json.NewEncoder(errout).Encode(report)
+			return err
+		}
 		detail := classify(err)
 		if a.json {
 			_ = json.NewEncoder(errout).Encode(map[string]any{"error": detail})
@@ -171,6 +176,8 @@ func (a *app) dispatch(ctx context.Context, args []string) error {
 		return a.volume(ctx, args[1:])
 	case "snapshot":
 		return runSnapshotCommand(a, ctx, args[1:])
+	case "lease":
+		return a.lease(ctx, args[1:])
 	case "create":
 		return a.create(ctx, args[1:])
 	case "start", "stop", "force-stop", "delete", "resize":
@@ -220,8 +227,10 @@ Developer / Sandbox
   snapshot create|list|get|delete              Manage workspace snapshots
   create [NAME] --egress creator|clash|relay|offline|host [--egress-node ID|auto] [--clash-file PATH] [--egress-profile ID]
                             [--node ID] [--runtime TYPE] [--env-id ID | --environment FILE] [--from-snapshot ID]
+                            [--work-disk-policy ephemeral --lease-ttl-seconds N]
                             [--bds [--durability MODE] | --volume ID] [--mount ID[:/data/name][:ro|:rw][:optional]] [--security-tier TIER]
                             [--storage PROFILE[=MOUNT_NAME|/data/MOUNT_NAME]] [--cpu N] [--memory MIB] [--disk GIB] [--wait]
+  lease get|renew|release ID [--lease-id ID --expected-lease-epoch N] [--ttl-seconds N]
   start|stop|force-stop|delete NAME [--no-wait] [--ready-timeout 5m]
   create, start, stop and delete wait by default. Use --yes (-y) for scripted deletes.
   resize NAME --cpu N --memory MIB [--wait]    Resize confirmed stopped compute

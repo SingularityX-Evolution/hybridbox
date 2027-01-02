@@ -5,7 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -53,11 +53,11 @@ func (v *Volume) restoreRecovery(ctx context.Context, m Manifest, fresh bool) er
 	var apply replayFrame
 	if fresh {
 		w.state.Base, w.state.BaseChain, w.state.Root = h.Seq, h.Chain, m.Root
-		f, err := os.CreateTemp(w.dir, ".rotate-")
+		f, err := w.dir.temp(".rotate-")
 		if err != nil {
 			return err
 		}
-		defer os.Remove(f.Name())
+		defer w.dir.remove(filepath.Base(f.Name()))
 		w.file = f
 		apply = func(first uint64, data []byte) error {
 			if !v.fits(first, len(data)/PageSize) || w.end > v.opts.MaxWALBytes-int64(len(data)+frameOverhead) {

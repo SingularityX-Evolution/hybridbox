@@ -28,18 +28,20 @@ import (
 )
 
 type Config struct {
-	ToolchainCache                        func(context.Context, protocol.Environment, int) (string, error)
-	StateDir, LimaBinary, HostStorageFile string
-	MaxVMs, MaxDiskGiB                    int
-	MaxVCPU, MaxMemoryMiB                 int
-	VMLimits                              protocol.VMLimits
-	VsockEndpointKeys                     []string
+	ToolchainCache                                   func(context.Context, protocol.Environment, int) (string, error)
+	StateDir, LimaBinary, LimaVZNBD, HostStorageFile string
+	MaxVMs, MaxDiskGiB                               int
+	MaxVCPU, MaxMemoryMiB                            int
+	VMLimits                                         protocol.VMLimits
+	VsockEndpointKeys                                []string
 	// UnlimitedVMs removes only the node's instance-count budget. Ownership,
 	// disk single-writer, resource sizes and isolation remain enforced.
 	UnlimitedVMs   bool
 	NodeLimits     *protocol.NodeLimits
 	AccountingRoot string
 	Runner         runtimeutil.Runner
+	// Injectable host measurement for isolated runtime simulations.
+	HostCapacity func(string) (protocol.NodeCapacity, error)
 }
 type Adapter struct {
 	drives       sync.Map // sandbox ID to *managedDrive
@@ -48,10 +50,22 @@ type Adapter struct {
 	goldenMu     sync.Mutex
 	cfg          Config
 	run          runtimeutil.Runner
+	removeLocal  func(*os.Root, string) error
 	hostCapacity func(string) (protocol.NodeCapacity, error)
 }
 type record struct {
-	ToolchainSHA256     string `json:"toolchain_sha256,omitempty"`
+	ToolchainSHA256     string         `json:"toolchain_sha256,omitempty"`
+	EphemeralWorkDisk   bool           `json:",omitempty"`
+	WorkDiskID          string         `json:",omitempty"`
+	LeaseID             string         `json:",omitempty"`
+	SandboxGeneration   int64          `json:",omitempty"`
+	WorkDiskState       string         `json:",omitempty"`
+	OwnerInode          uint64         `json:",omitempty"`
+	WALInode            uint64         `json:",omitempty"`
+	ObjectsInode        uint64         `json:",omitempty"`
+	Teardown            *localTeardown `json:",omitempty"`
+	DiskInode           uint64         `json:",omitempty"`
+	AlertCode           string         `json:",omitempty"`
 	Blank, Builder      bool
 	Origin, SourceLabel string
 	// A reattached workspace can outlive the warm machine that named it.
@@ -82,7 +96,14 @@ func New(c Config) *Adapter {
 	if r == nil {
 		r = runtimeutil.ExecRunner{}
 	}
-	return &Adapter{cfg: c, run: r, hostCapacity: runtimeutil.HostCapacity}
+	if c.LimaVZNBD == "" {
+		c.LimaVZNBD = c.LimaBinary
+	}
+	measure := c.HostCapacity
+	if measure == nil {
+		measure = runtimeutil.HostCapacity
+	}
+	return &Adapter{cfg: c, run: r, hostCapacity: measure, removeLocal: (*os.Root).RemoveAll}
 }
 func (a *Adapter) home() string { return filepath.Join(a.cfg.StateDir, "lima") }
 func (a *Adapter) env() []string {
@@ -113,12 +134,13 @@ func (a *Adapter) probe(ctx context.Context, checkBDS bool) protocol.Capability 
 	_, e = a.run.Run(ctx, nil, nil, "/usr/bin/sandbox-exec", "-p", SeatbeltPolicy(60022), "/usr/bin/true")
 	c.NetworkIsolation = e == nil
 	c.BDS = checkBDS && c.NetworkIsolation && a.supportsBDS(ctx)
+	c.EphemeralWorkDiskSupported = c.BDS
 	if e != nil {
 		c.Reason = "strict Seatbelt policy unavailable: " + e.Error()
 	} else {
 		c.Reason = "strict policy blocks all INET egress; service access uses host SSH/vsock"
 	}
-	if capacity, err := runtimeutil.HostCapacity(runtimeutil.ExistingCapacityPath(a.cfg.StateDir)); err == nil {
+	if capacity, err := a.hostCapacity(runtimeutil.ExistingCapacityPath(a.cfg.StateDir)); err == nil {
 		limits := a.limits()
 		topology := runtimeutil.Topology(capacity, limits, a.vmLimits())
 		topology.VsockSupported, topology.L4AllowlistSupported = c.NetworkIsolation, c.NetworkIsolation
@@ -159,11 +181,17 @@ func (a *Adapter) read(id string) (record, error) {
 	if e != nil {
 		return r, e
 	}
+	return a.validateRecord(id, r)
+}
+func (a *Adapter) validateRecord(id string, r record) (record, error) {
 	if r.Sandbox.ID != id || r.Name != runtimeutil.ShortID("s", r.machineID()) || r.Origin != "" && (!protocol.ValidID(r.Origin) || r.Disk != runtimeutil.ShortID("w", r.Origin)) || r.Dir != filepath.Dir(a.recPath(id)) {
 		return r, errors.New("sandbox ownership mismatch")
 	}
 	if r.DiskOrigin != "" && (r.Origin != "" || r.Blank || !protocol.ValidID(r.DiskOrigin) || r.Disk != runtimeutil.ShortID("w", r.DiskOrigin)) {
 		return r, errors.New("retained disk ownership mismatch")
+	}
+	if !r.matchesPolicy(r.Sandbox) || (!r.EphemeralWorkDisk && r.localEvidence()) {
+		return r, errors.New("work disk lease binding mismatch")
 	}
 	if r.Allocation != nil && (r.Allocation.DiskBytes < allocationDiskBytes(r.Sandbox, false) || r.Allocation.DiskBytes > allocationDiskBytes(r.Sandbox, true)) {
 		return r, errors.New("invalid persisted allocation reservation")
@@ -174,6 +202,9 @@ func (a *Adapter) write(r record) error { return runtimeutil.AtomicJSON(a.recPat
 func (a *Adapter) validate(ctx context.Context, s protocol.Sandbox) error {
 	if err := (record{Sandbox: s}).checkLocality(); err != nil {
 		return err
+	}
+	if s.LeaseEvidence() && (!s.HasWorkDiskLease() || s.LeasePhase != protocol.LeaseActive || s.Desired != "running" || s.AccessRevoked) {
+		return errors.New("invalid active ephemeral lease")
 	}
 	if e := s.Validate(); e != nil {
 		return e
@@ -199,9 +230,12 @@ func (a *Adapter) validate(ctx context.Context, s protocol.Sandbox) error {
 			return errors.New("image must be a local absolute path or HTTPS URL")
 		}
 	}
-	c := a.probe(ctx, s.VolumeID != "")
+	c := a.probe(ctx, s.VolumeID != "" || s.WorkDiskPolicy == protocol.Ephemeral)
 	if !c.Available {
 		return errors.New(c.Reason)
+	}
+	if s.WorkDiskPolicy == protocol.Ephemeral && !c.EphemeralWorkDiskSupported {
+		return errors.New("ephemeral workspace requires native VZ NBD")
 	}
 	if s.VolumeID != "" && (!c.BDS || s.VolumeWriterEpoch == 0) {
 		return errors.New("managed workspace unavailable")
@@ -212,7 +246,7 @@ func (a *Adapter) validate(ctx context.Context, s protocol.Sandbox) error {
 	return nil
 }
 func (a *Adapter) Create(ctx context.Context, s protocol.Sandbox) (protocol.RuntimeState, error) {
-	if s.Toolchains || s.VolumeID != "" || s.HasLocality() {
+	if s.WorkDiskPolicy != "" || s.Toolchains || s.VolumeID != "" || s.HasLocality() {
 		return a.create(ctx, s, false, false)
 	}
 	resume, err := a.pool.Yield(ctx, s)
@@ -248,7 +282,7 @@ func (a *Adapter) create(ctx context.Context, s protocol.Sandbox, blank, builder
 		if old.Deleted || blank || old.Blank {
 			return protocol.RuntimeState{}, errors.New("deleted sandbox ID cannot be reused")
 		}
-		if !runtimeutil.SameMachine(old.Sandbox, s) {
+		if !runtimeutil.SameMachine(old.Sandbox, s) || !old.matchesPolicy(s) {
 			return protocol.RuntimeState{}, errors.New("create conflicts with existing sandbox")
 		}
 		if _, e = a.checkHostRecipe(old, s); e != nil {
@@ -276,6 +310,13 @@ func (a *Adapter) create(ctx context.Context, s protocol.Sandbox, blank, builder
 		Name: runtimeutil.ShortID("s", s.ID), Disk: runtimeutil.ShortID("w", s.WorkDiskID),
 		Dir: filepath.Dir(a.recPath(s.ID)),
 	}
+	if s.WorkDiskPolicy == protocol.Ephemeral {
+		if blank || builder || !a.freshDisk(r) {
+			return protocol.RuntimeState{}, errors.New("ephemeral workspace unavailable")
+		}
+		r.EphemeralWorkDisk, r.WorkDiskID, r.LeaseID, r.SandboxGeneration = true, s.WorkDiskID, s.LeaseID, s.Generation
+		r.WorkDiskState = protocol.DiskProvisioning
+	}
 	count := 0
 	for _, x := range entries {
 		old, e := a.read(x.Name())
@@ -297,7 +338,7 @@ func (a *Adapter) create(ctx context.Context, s protocol.Sandbox, blank, builder
 		if old.Sandbox.WorkDiskID != s.WorkDiskID {
 			continue
 		}
-		if s.VolumeID != "" || old.Sandbox.VolumeID != "" || blank || !old.Deleted || old.Sandbox.Owner != s.Owner || old.Sandbox.Project != s.Project {
+		if r.EphemeralWorkDisk || old.EphemeralWorkDisk || s.VolumeID != "" || old.Sandbox.VolumeID != "" || blank || !old.Deleted || old.Sandbox.Owner != s.Owner || old.Sandbox.Project != s.Project {
 			return protocol.RuntimeState{}, errors.New("workspace disk already assigned")
 		}
 		if old.Disk != runtimeutil.ShortID("w", old.diskID()) || old.Sandbox.Resources.DiskGiB != s.Resources.DiskGiB ||
@@ -325,10 +366,10 @@ func (a *Adapter) create(ctx context.Context, s protocol.Sandbox, blank, builder
 		return protocol.RuntimeState{}, e
 	}
 	r.HostMounts, r.Port = hostMounts, port
-	if blank && len(hostMounts) > 0 {
+	if (blank || r.EphemeralWorkDisk) && len(hostMounts) > 0 {
 		return protocol.RuntimeState{}, errors.New("blank may not use host storage")
 	}
-	if s.VolumeID != "" {
+	if r.usesBDS() {
 		if blank || builder {
 			return protocol.RuntimeState{}, errors.New("managed workspaces require cold launch")
 		}
@@ -373,7 +414,7 @@ func (a *Adapter) verifyRetainedDisk(r record) error {
 }
 
 func (a *Adapter) Start(ctx context.Context, s protocol.Sandbox) (protocol.RuntimeState, error) {
-	if s.VolumeID == "" && !s.HasLocality() {
+	if s.WorkDiskPolicy == "" && s.VolumeID == "" && !s.HasLocality() {
 		resume, err := a.pool.Yield(ctx, s)
 		if err != nil {
 			return protocol.RuntimeState{}, err
@@ -395,7 +436,7 @@ func (a *Adapter) Start(ctx context.Context, s protocol.Sandbox) (protocol.Runti
 	if e != nil {
 		return protocol.RuntimeState{}, e
 	}
-	if r.Blank || !runtimeutil.SameMachine(r.Sandbox, s) {
+	if r.Blank || !r.matchesPolicy(s) || !runtimeutil.SameMachine(r.Sandbox, s) {
 		return protocol.RuntimeState{}, errors.New("machine definition cannot change on restart")
 	}
 	if _, e = a.checkHostRecipe(r, s); e != nil {
@@ -420,6 +461,9 @@ func (a *Adapter) Start(ctx context.Context, s protocol.Sandbox) (protocol.Runti
 // The persisted record supplies the Lima configuration on the next boot.
 // Updating only this record keeps the stopped VM and both disks intact.
 func (a *Adapter) ResizeStopped(ctx context.Context, original protocol.Sandbox, target protocol.VMSizing, recoveryOnly bool) (protocol.RuntimeState, error) {
+	if original.LeaseEvidence() {
+		return protocol.RuntimeState{}, protocol.ErrResizeRejected
+	}
 	request := original
 	request.Resources = target.Apply(request.Resources)
 	if !request.HasLocality() {
@@ -511,9 +555,23 @@ func (a *Adapter) start(ctx context.Context, r record, helper runtimeutil.GuestH
 	if err := r.checkLocality(); err != nil {
 		return protocol.RuntimeState{}, err
 	}
-	if r.Sandbox.Toolchains || r.Sandbox.HasLocality() || r.Sandbox.VolumeID != "" || len(r.HostMounts) > 0 || r.Blank || r.Origin != "" || r.SourceLabel != "" {
+	if r.usesBDS() || r.Sandbox.Toolchains || r.Sandbox.HasLocality() || len(r.HostMounts) > 0 || r.Blank || r.Origin != "" || r.SourceLabel != "" {
 		if err := a.rejectHostOverrides(); err != nil {
 			return protocol.RuntimeState{}, err
+		}
+	}
+	if r.EphemeralWorkDisk {
+		if !r.matchesPolicy(r.Sandbox) || (r.WorkDiskState != protocol.DiskProvisioning && r.WorkDiskState != protocol.DiskAllocated) {
+			return protocol.RuntimeState{}, errors.New("ephemeral workspace not startable")
+		}
+		if r.WorkDiskState == protocol.DiskAllocated {
+			disk, code := a.verifyEphemeralDisk(r)
+			if code != "" {
+				return protocol.RuntimeState{}, errors.New(code)
+			}
+			disk.Close()
+		} else if !a.freshDisk(r) {
+			return protocol.RuntimeState{}, errors.New("ephemeral workspace collision")
 		}
 	}
 	state, e := a.inspect(ctx, r)
@@ -549,7 +607,7 @@ func (a *Adapter) start(ctx context.Context, r record, helper runtimeutil.GuestH
 		return protocol.RuntimeState{}, e
 	}
 	diskPath := filepath.Join(a.home(), "_disks", r.Disk)
-	if r.Sandbox.VolumeID != "" {
+	if r.usesBDS() {
 		if r.VolumePending || r.DiskOrigin != "" || r.SourceLabel != "" || r.ClonePending {
 			return state, errors.New("managed workspace not retired or invalid disk layout")
 		}
@@ -636,6 +694,11 @@ func (a *Adapter) start(ctx context.Context, r record, helper runtimeutil.GuestH
 	launched := false
 	defer func() {
 		if drive != nil && !launched {
+			if r.EphemeralWorkDisk {
+				// Never publish or remove a partially launched local workspace.
+				_ = a.closeEphemeral(r)
+				return
+			}
 			// An interrupted start may already own a VMM. Fence and keep
 			// the WAL if containment or publication cannot be proved.
 			cleanup, cancel := context.WithTimeout(context.Background(), 70*time.Second)
@@ -648,12 +711,12 @@ func (a *Adapter) start(ctx context.Context, r record, helper runtimeutil.GuestH
 			}
 		}
 	}()
-	if r.Sandbox.TrustedLab && r.Sandbox.VolumeID == "" {
+	if r.Sandbox.TrustedLab && !r.usesBDS() {
 		_, e = a.lima(ctx, "start", "--timeout=8m", r.Name)
 	} else {
 		policyPath := filepath.Join(r.Dir, "network.sb")
 		policy, env := SeatbeltPolicy(r.Port), a.env()
-		if r.Sandbox.VolumeID != "" {
+		if r.usesBDS() {
 			drive, e = a.attach(ctx, &r)
 			if e != nil {
 				return state, e
@@ -664,7 +727,11 @@ func (a *Adapter) start(ctx context.Context, r record, helper runtimeutil.GuestH
 		if e = runtimeutil.AtomicWrite(policyPath, []byte(policy), 0600); e != nil {
 			return protocol.RuntimeState{}, e
 		}
-		binary, e2 := exec.LookPath(a.cfg.LimaBinary)
+		launcher := a.cfg.LimaBinary
+		if drive != nil {
+			launcher = a.cfg.LimaVZNBD
+		}
+		binary, e2 := exec.LookPath(launcher)
 		if e2 != nil {
 			return protocol.RuntimeState{}, e2
 		}
@@ -827,7 +894,7 @@ fi
 `, r.SourceLabel, r.Disk)
 		script = strings.Replace(script, `fs="$(blkid`, relabel+`fs="$(blkid`, 1)
 	}
-	if r.Sandbox.VolumeID != "" {
+	if r.usesBDS() {
 		start := strings.Index(script, "# Plain Lima skips")
 		end := strings.Index(script, "chown sbx /workspace")
 		if start < 0 || end < start {
@@ -856,7 +923,7 @@ fi
 	if e := a.hostTemplate(r, cfg, script); e != nil {
 		return nil, e
 	}
-	if r.Sandbox.VolumeID != "" {
+	if r.usesBDS() {
 		delete(cfg, "additionalDisks")
 	}
 	return json.MarshalIndent(cfg, "", "  ")
@@ -993,7 +1060,7 @@ func (a *Adapter) inspect(ctx context.Context, r record) (protocol.RuntimeState,
 	if locality != "" {
 		command += "; " + locality
 	}
-	if r.Sandbox.VolumeID != "" {
+	if r.usesBDS() {
 		command += "; " + runtimeutil.WorkspaceMounted
 	}
 	expected := r.Sandbox.ID
@@ -1047,6 +1114,9 @@ func (a *Adapter) Stop(ctx context.Context, id string, force bool) (protocol.Run
 	if r.Deleted {
 		return protocol.RuntimeState{ID: id, State: "deleted"}, nil
 	}
+	if r.EphemeralWorkDisk {
+		return protocol.RuntimeState{}, errors.New("ephemeral compute requires lease teardown")
+	}
 	if r.Sandbox.VolumeID != "" {
 		return a.stopManaged(ctx, r, force)
 	}
@@ -1083,6 +1153,9 @@ func (a *Adapter) DeleteCompute(ctx context.Context, id string) error {
 	}
 	if r.Deleted {
 		return nil
+	}
+	if r.EphemeralWorkDisk {
+		return errors.New("ephemeral compute requires lease teardown")
 	}
 	state, e := a.inspect(ctx, r)
 	if e != nil {

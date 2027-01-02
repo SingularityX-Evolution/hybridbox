@@ -61,6 +61,9 @@ func (s *Server) startM2(parent context.Context) error {
 	if s.warmPool == nil {
 		return errors.New("missing warm pool tracker")
 	}
+	if err := s.startLeaseSweep(ctx); err != nil {
+		return err
+	}
 	return ctx.Err()
 }
 

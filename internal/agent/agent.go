@@ -106,7 +106,7 @@ func (c Config) macVZConfig() macvz.Config {
 	}
 	slices.Sort(keys)
 	return macvz.Config{
-		StateDir: filepath.Join(c.RuntimeStateDir, "mac"), LimaBinary: c.LimaBinary,
+		StateDir: filepath.Join(c.RuntimeStateDir, "mac"), LimaBinary: c.LimaBinary, LimaVZNBD: c.LimaVZNBD,
 		MaxVMs: c.MaxVMs, MaxDiskGiB: c.MaxDiskGiB, UnlimitedVMs: c.UnlimitedVMs,
 		NodeLimits: c.Limits, VMLimits: c.VMLimits, VsockEndpointKeys: keys,
 		AccountingRoot: c.StateDir, HostStorageFile: c.HostStorageFile,
@@ -728,16 +728,16 @@ func (a *agent) sync(ctx context.Context) error {
 	err := a.control.Do(reqCtx, "POST", "/v1/nodes/self/reports", r, response, "")
 	cancel()
 	if err != nil {
-		// Rolling rollback / mixed-version control plane safety: if an older
-		// control plane with strict DisallowUnknownFields rejects ListeningPorts
-		// with a JSON decode 400 error, strip ListeningPorts and retry once without
-		// exiting the node agent. Preserve all 401/403/404/409 and semantic 400 errors.
+		// Strict older controls reject unknown optional fields. Retry once on
+		// decode failure only. Never strip teardown evidence.
 		var api *client.Error
-		if errors.As(err, &api) && isLegacyReportDecodeError(api) && reportHasListeningPorts(r) {
-			a.mu.Lock()
-			a.desired.SupportsListeningPorts = false
-			a.mu.Unlock()
-			stripReportListeningPorts(&r)
+		if errors.As(err, &api) && isLegacyReportDecodeError(api) && (stripLeaseCapability(&r) || reportHasListeningPorts(r)) {
+			if reportHasListeningPorts(r) {
+				a.mu.Lock()
+				a.desired.SupportsListeningPorts = false
+				a.mu.Unlock()
+				stripReportListeningPorts(&r)
+			}
 			reportStarted = time.Now()
 			reqCtx, cancel = context.WithTimeout(ctx, 12*time.Second)
 			err = a.control.Do(reqCtx, "POST", "/v1/nodes/self/reports", r, response, "")
@@ -798,6 +798,16 @@ func (a *agent) sync(ctx context.Context) error {
 	if a.invalidationEpoch != startEpoch {
 		a.mu.Unlock()
 		return errors.New("commands snapshot superseded by node invalidation")
+	}
+	for _, b := range d.Sandboxes {
+		if b.WorkDiskPolicy == protocol.Ephemeral && b.LeasePhase == protocol.LeaseTearingDown && b.AccessRevoked {
+			for _, old := range a.desired.Sandboxes {
+				if old.ID == b.ID && !old.AccessRevoked {
+					a.invalidationEpoch++
+					break
+				}
+			}
+		}
 	}
 	a.desired = d
 	a.refreshed = time.Now()
@@ -866,6 +876,7 @@ func (a *agent) current(c protocol.Command) bool {
 	}
 	for _, v := range d.Commands {
 		if v.Operation.ID == c.Operation.ID && v.Sandbox.Revision == c.Sandbox.Revision && v.Sandbox.Generation == c.Sandbox.Generation &&
+			v.Sandbox.LeaseID == c.Sandbox.LeaseID && v.Sandbox.WorkDiskPolicy == c.Sandbox.WorkDiskPolicy &&
 			v.Operation.Action == c.Operation.Action && v.Sandbox.ID == c.Sandbox.ID && v.Sandbox.VolumeID == c.Sandbox.VolumeID && v.Sandbox.VolumeDurability.Normalized() == c.Sandbox.VolumeDurability.Normalized() &&
 			writerCompatible(c.Operation.Action, c.Sandbox.VolumeWriterEpoch, v.Sandbox.VolumeWriterEpoch) && v.ResizeRecoveryOnly == c.ResizeRecoveryOnly {
 			return true

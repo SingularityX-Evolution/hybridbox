@@ -188,6 +188,15 @@ func (s *Server) idempotency(a actor, r *http.Request, scope string, payload any
 func (s *Server) saveOperation(a actor, scope, key, digest string, b protocol.Sandbox, op protocol.Operation) error {
 	deferred := !canWrite(a, b.Owner)
 	err := s.tx(func(tx *storeTx) error {
+		if op.Action == "create" && b.LeaseEvidence() {
+			f, err := lockFence(tx)
+			if err != nil {
+				return fail(409, "state_unreadable", "cannot verify lease admission")
+			}
+			if f.Mode == "frozen" {
+				return fail(409, "ephemeral_admission_frozen", "ephemeral admission is frozen")
+			}
+		}
 		if op.Action == "create" && b.FromSnapshotID != "" {
 			if err := s.snapshots.ReserveRestore(tx, a, b, op); err != nil {
 				return err
@@ -259,6 +268,9 @@ func (s *Server) createSandbox(w http.ResponseWriter, r *http.Request, a actor) 
 	} else if err := read(r, &b); err != nil {
 		return err
 	}
+	if err := validateWorkDiskRequest(b); err != nil {
+		return err
+	}
 	for _, m := range b.Mounts {
 		if m.Driver == protocol.StorageDriverNervaFS {
 			return previewDriver()
@@ -279,8 +291,7 @@ func (s *Server) createSandbox(w http.ResponseWriter, r *http.Request, a actor) 
 		// No new operation or policy can be created on this branch.
 		if b.NetworkPolicy == nil || b.NetworkPolicy.EgressMode == "" {
 			if _, _, receipt, lookup := s.idempotency(a, r, scope, b); lookup == nil && receipt != nil {
-				operationResponse(w, *receipt)
-				return nil
+				return s.createResponse(w, *receipt, b)
 			}
 		}
 		return err
@@ -290,8 +301,7 @@ func (s *Server) createSandbox(w http.ResponseWriter, r *http.Request, a actor) 
 		return e
 	}
 	if old != nil {
-		operationResponse(w, *old)
-		return nil
+		return s.createResponse(w, *old, b)
 	}
 	if b.Project != "" && b.Project != a.project {
 		return fail(403, "forbidden", "wrong project")
@@ -305,6 +315,9 @@ func (s *Server) createSandbox(w http.ResponseWriter, r *http.Request, a actor) 
 	}
 	if e != nil || n.Revoked || !s.inProject(a, n.Project) || n.Role == protocol.NodeRoleEgressOnly || (creatorPolicy{s}).managed(n) {
 		return fail(400, "invalid_node", "node unavailable")
+	}
+	if b.WorkDiskPolicy == protocol.Ephemeral && !supportsWorkDiskLease(n, b) {
+		return fail(409, "ephemeral_work_disk_unsupported", "node does not advertise ephemeral work disk support")
 	}
 	if e := s.nodeEligible(n); e != nil {
 		return e
@@ -374,6 +387,15 @@ func (s *Server) createSandbox(w http.ResponseWriter, r *http.Request, a actor) 
 	b.Revision = 1
 	b.Generation = 1
 	b.UpdatedAt = s.now()
+	if b.WorkDiskPolicy == protocol.Ephemeral {
+		b.LeaseID, b.LeaseEpoch = protocol.NewID("lease"), 1
+		b.LeaseExpiresAt = b.UpdatedAt.UTC().Add(leaseTTL(b.LeaseTTLSeconds))
+		b.LeaseTTLSeconds = 0
+		b.LeasePhase, b.WorkDiskState = protocol.LeaseActive, protocol.DiskProvisioning
+		if !b.HasWorkDiskLease() {
+			return fail(400, "invalid_lease", "incomplete work disk binding")
+		}
+	}
 	if e = b.Validate(); e != nil {
 		return fail(400, "invalid_request", e.Error())
 	}
@@ -395,8 +417,10 @@ func (s *Server) createSandbox(w http.ResponseWriter, r *http.Request, a actor) 
 		return e
 	}
 	delete(s.listeningPorts, b.ID)
-	operationResponse(w, op)
-	return nil
+	if b.WorkDiskPolicy == protocol.Ephemeral {
+		s.wakeLeaseSweep()
+	}
+	return s.createResponse(w, op, b)
 }
 func validDigest(s string) bool {
 	if len(s) != 64 {
@@ -436,6 +460,9 @@ func (s *Server) action(w http.ResponseWriter, r *http.Request, a actor, id stri
 	}
 	if !access.Manage {
 		return fail(403, "forbidden", "sandbox management permission required")
+	}
+	if b.WorkDiskPolicy == protocol.Ephemeral {
+		return fail(409, "lease_managed", "use the lease API for ephemeral sandboxes")
 	}
 	var req protocol.ActionRequest
 	if e = read(r, &req); e != nil {

@@ -18,7 +18,11 @@ func flockRetry(fn func() error) error {
 
 // Lock the directory inode. Replacing a WAL or manifest cannot drop the lock.
 func lockDirectory(dir string, nonblocking bool) (*os.File, error) {
-	f, err := os.Open(dir)
+	return (fileDir{path: dir}).lock(nonblocking)
+}
+
+func (d fileDir) lock(nonblocking bool) (*os.File, error) {
+	f, err := d.open(".", os.O_RDONLY)
 	if err != nil {
 		return nil, err
 	}

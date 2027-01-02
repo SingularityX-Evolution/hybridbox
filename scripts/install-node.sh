@@ -71,6 +71,25 @@ sha256() {
 [ ! -L "$hbx_state" ] || { echo 'Refusing a symlink state directory.' >&2; exit 1; }
 mkdir -p "$hbx_state"
 [ "$(directory_mode "$hbx_state")" = 700 ] || { echo 'State directory must have mode 0700; existing permissions were not changed.' >&2; exit 1; }
+# Bootstrap has no enrolled device session or control snapshot. It cannot
+# authorize replacing a Mac host binary on a live runtime. Check before
+# downloading and again at publication, including dangling state links.
+protect_mac_runtime() {
+    [ "$hbx_target" = darwin/arm64 ] || return 0
+    if [ -L "$hbx_state/runtime" ] || [ -L "$hbx_state/runtime/mac" ] ||
+       [ -e "$hbx_state/runtime/mac" ] ||
+       { [ -f "$hbx_state/installation.json" ] && [ -e "$hbx_state/bin/hbx" ]; }; then
+        if [ ! -L "$hbx_state/bin" ] && [ ! -L "$hbx_state/bin/hbx" ] &&
+           [ -f "$hbx_state/bin/hbx" ] && [ "$(sha256 "$hbx_state/bin/hbx")" = "$hbx_sha256" ]; then
+            hbx_reuse=yes
+            return 0
+        fi
+        echo '{"code":"rollback_blocked","verified":false,"blocking_count":1,"blockers":[{"id":"hbx","reason":"unscoped_downgrade"}]}' >&2
+        exit 1
+    fi
+}
+hbx_reuse=no
+protect_mac_runtime
 hbx_free_kib=$(df -Pk "$hbx_state" | awk 'NR == 2 { print $4 }')
 case "$hbx_free_kib:$hbx_size" in *[!0-9:]*|:*) echo 'Cannot verify available disk space.' >&2; exit 1 ;; esac
 hbx_needed_kib=$((20971520 + (hbx_size + 1023) / 1024))
@@ -204,7 +223,10 @@ PY
     fi
 fi
 chmod 700 "$hbx_temporary/hbx"
-mv -f "$hbx_temporary/hbx" "$hbx_state/bin/hbx"
+protect_mac_runtime
+if [ "$hbx_reuse" = no ]; then
+    mv -f "$hbx_temporary/hbx" "$hbx_state/bin/hbx"
+fi
 printf 'CLI: %s\nAfter connecting: %s node status\n' "$hbx_state/bin/hbx" "$hbx_state/bin/hbx"
 set --
 if [ -n "$hbx_manifest" ]; then set -- --release-sha256 "$hbx_manifest"; fi

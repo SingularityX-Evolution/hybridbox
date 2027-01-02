@@ -334,11 +334,22 @@ func (s *Server) Revoke(id string) {
 
 // CloseActiveStreams terminates all currently active streams without closing
 // the transport listener (used when the node's own lease or identity is revoked).
-func (s *Server) CloseActiveStreams() {
+func (s *Server) CloseActiveStreams() { s.closeStreams("") }
+
+// CloseSandboxStreams also covers a stream whose original grant has expired.
+func (s *Server) CloseSandboxStreams(id string) {
+	if id != "" {
+		s.closeStreams(id)
+	}
+}
+func (s *Server) closeStreams(id string) {
 	s.mu.Lock()
 	conns := make([]net.Conn, 0, len(s.active))
 	var cancels []context.CancelFunc
-	for c := range s.active {
+	for c, g := range s.active {
+		if id != "" && g.SourceSandboxID != id && g.TargetSandboxID != id {
+			continue
+		}
 		if h := s.sshStreams[c]; h != nil {
 			h.stop(sshDenied)
 		}

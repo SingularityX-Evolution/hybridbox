@@ -47,6 +47,10 @@ func (a *Adapter) capacity(ctx context.Context, tenant bool) (protocol.NodeCapac
 // Return disk commitments in workspaces so a retry uses the same inventory
 // as the admission check, even if Lima is still materializing the disk.
 func (a *Adapter) measureCapacity(ctx context.Context, exclude string, tenant bool, workspaces map[string]int64) (protocol.NodeCapacity, error) {
+	return a.measureWithReceipt(ctx, exclude, tenant, workspaces, nil)
+}
+
+func (a *Adapter) measureWithReceipt(ctx context.Context, exclude string, tenant bool, workspaces map[string]int64, proof *protocol.TeardownReceipt) (protocol.NodeCapacity, error) {
 	c, err := a.hostCapacity(a.cfg.StateDir)
 	if err != nil {
 		return c, err
@@ -85,6 +89,7 @@ func (a *Adapter) measureCapacity(ctx context.Context, exclude string, tenant bo
 	}
 	known := map[string]bool{}
 	cloned := map[string]bool{}
+	local := map[string]int64{}
 	var shared, rawCommit int64
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
@@ -97,12 +102,37 @@ func (a *Adapter) measureCapacity(ctx context.Context, exclude string, tenant bo
 		known[r.Name] = true
 		dir := filepath.Join(a.home(), "_disks", r.Disk)
 		path := filepath.Join(dir, "datadisk")
-		if _, ok := workspaces[path]; !ok && r.Sandbox.VolumeID == "" {
+		if r.EphemeralWorkDisk {
+			path = a.diskDir(r)
+			if !safeDirs(filepath.Dir(path)) {
+				return c, errors.New("unsafe ephemeral disk parent")
+			}
+			if info, err := os.Lstat(path); err == nil {
+				if !info.IsDir() {
+					return c, errors.New("invalid ephemeral disk directory")
+				}
+				workspaces[path] = int64(r.Sandbox.Resources.DiskGiB) * gib
+				local[path] = workspaces[path]
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return c, err
+			}
+		} else if _, ok := workspaces[path]; !ok && r.Sandbox.VolumeID == "" {
 			if _, diskErr := os.Stat(dir); diskErr == nil {
 				workspaces[path] = int64(r.Sandbox.Resources.DiskGiB) * gib
 			} else if !errors.Is(diskErr, os.ErrNotExist) {
 				return c, diskErr
 			}
+		}
+		if proof != nil && r.Sandbox.ID == proof.SandboxID && r.WorkDiskID == proof.WorkDiskID && r.Disk == proof.LimaDiskName {
+			// Attribute the entry in this ledger, independent of concurrent admissions.
+			slots, disk := 0, workspaces[path]
+			if !r.Deleted || r.Allocation != nil || states[r.Name] != "" {
+				slots = 1
+			}
+			if r.Allocation != nil {
+				disk += r.uncommittedBytes(r.Allocation.DiskBytes, 0)
+			}
+			proof.NodeSlotContribution, proof.NodeDiskContributionBytes = &slots, &disk
 		}
 		if r.SourceLabel != "" {
 			cloned[path] = true
@@ -111,13 +141,13 @@ func (a *Adapter) measureCapacity(ctx context.Context, exclude string, tenant bo
 			continue
 		}
 		system := filepath.Join(a.home(), r.Name, "disk")
-		if r.Sandbox.VolumeID != "" {
+		if r.usesBDS() {
 			if _, err := os.Stat(system); err == nil {
 				workspaces[system] = 5 * gib
 			} else if !errors.Is(err, os.ErrNotExist) {
 				return c, err
 			}
-			if r.VolumePending && (states[r.Name] == "Running" || r.Allocation == nil) {
+			if !r.EphemeralWorkDisk && r.VolumePending && (states[r.Name] == "Running" || r.Allocation == nil) {
 				shared += volumeBudget
 			}
 		}
@@ -170,12 +200,26 @@ func (a *Adapter) measureCapacity(ctx context.Context, exclude string, tenant bo
 	if accounting == "" {
 		accounting = a.cfg.StateDir
 	}
+	// Runtime state may live outside AccountingRoot. Count each private
+	// workspace once and offset only its own reservation. WAL rotation
+	// and local checkpoint replacement can retire a file during the scan.
+	for path, reserve := range local {
+		used, err := a.localDiskBytes(ctx, filepath.Base(path))
+		if err != nil {
+			return c, err
+		}
+		raw += min(reserve, used)
+		base += max(0, used-reserve)
+	}
 	err = filepath.WalkDir(accounting, func(path string, entry fs.DirEntry, err error) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if err != nil {
 			return err
+		}
+		if _, ok := local[path]; ok && entry.IsDir() {
+			return filepath.SkipDir
 		}
 		if cloned[path] || !entry.Type().IsRegular() {
 			return nil
@@ -200,6 +244,38 @@ func (a *Adapter) measureCapacity(ctx context.Context, exclude string, tenant bo
 	c.ManagedDiskBytes = base + raw
 	c.CommittedDiskBytes = base + shared + rawCommit
 	return c, nil
+}
+
+func (a *Adapter) localDiskBytes(ctx context.Context, id string) (int64, error) {
+	parent, err := a.diskParent(false)
+	if err != nil {
+		return 0, err
+	}
+	defer parent.Close()
+	root, err := privateRoot(parent, id)
+	if err != nil {
+		return 0, err
+	}
+	defer root.Close()
+	var used int64
+	err = fs.WalkDir(root.FS(), ".", func(_ string, entry fs.DirEntry, err error) error {
+		if err != nil || ctx.Err() != nil {
+			return errors.Join(err, ctx.Err())
+		}
+		if !entry.Type().IsRegular() {
+			return nil
+		}
+		info, err := entry.Info()
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		used += info.Sys().(*syscall.Stat_t).Blocks * 512
+		return nil
+	})
+	return used, err
 }
 
 func checkAdmission(limits protocol.NodeLimits, c protocol.NodeCapacity, s protocol.Sandbox, newCompute bool) error {
@@ -261,6 +337,9 @@ func (r record) allocationBytes(newCompute bool) int64 {
 // Keep the durable create marker, but reserve only bytes not already
 // committed by the same inventory on a retry or a passive observation.
 func (r record) uncommittedBytes(reserve, systemCommit int64) int64 {
+	if r.EphemeralWorkDisk && r.VolumePending {
+		return max(0, reserve-systemCommit-int64(r.Sandbox.Resources.DiskGiB)*gib)
+	}
 	if r.Sandbox.VolumeID != "" {
 		if reserve == allocationDiskBytes(r.Sandbox, true) {
 			reserve -= systemCommit

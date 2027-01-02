@@ -460,6 +460,10 @@ type e2eHarness struct {
 
 func startE2EHarness(t *testing.T, databaseConfig string) *e2eHarness {
 	t.Helper()
+	return startE2EHarnessWithQuota(t, databaseConfig, protocol.QuotaSpec{})
+}
+func startE2EHarnessWithQuota(t *testing.T, databaseConfig string, quota protocol.QuotaSpec) *e2eHarness {
+	t.Helper()
 	ctx := context.Background()
 	tmp := t.TempDir()
 
@@ -479,6 +483,7 @@ func startE2EHarness(t *testing.T, databaseConfig string) *e2eHarness {
 	}
 	ctrlCfg := control.Config{
 		DatabaseConfigFile:    databaseConfig,
+		DefaultQuota:          quota,
 		StateDir:              filepath.Join(tmp, "control-state"),
 		Issuer:                idp.URL,
 		ClientID:              "sbx",

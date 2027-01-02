@@ -185,6 +185,10 @@ func openPostgresChecked(ctx context.Context, configFile string, validate func(*
 }
 
 func openPostgresConfig(ctx context.Context, cfg DatabaseConfig, validate func(*storeDB) error) (*store, error) {
+	return connectPostgres(ctx, cfg, validate, true)
+}
+
+func connectPostgres(ctx context.Context, cfg DatabaseConfig, validate func(*storeDB) error, initialize bool) (*store, error) {
 	pool, err := pgPool(cfg)
 	if err != nil {
 		return nil, err
@@ -235,8 +239,10 @@ func openPostgresConfig(ctx context.Context, cfg DatabaseConfig, validate func(*
 			return nil, err
 		}
 	}
-	if err = initPostgresSchema(db); err != nil {
-		return nil, safeDatabaseError("database schema initialization", err)
+	if initialize {
+		if err = initPostgresSchema(db); err != nil {
+			return nil, safeDatabaseError("database schema initialization", err)
+		}
 	}
 	// Keep the independent health probe warm; never return the pinned writer
 	// to this slot (storeDB.Close physically discards that session).

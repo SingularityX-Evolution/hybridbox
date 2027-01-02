@@ -124,7 +124,11 @@ func (a *Adapter) PanicStopLocked(ctx context.Context, id string, destroy bool) 
 		}
 		// A separate panic-stop process can prove isolation without owning
 		// the writer. Preserve pending evidence until a clean handoff.
-		if a.liveDrive(r) {
+		if r.EphemeralWorkDisk {
+			if err := a.closeEphemeral(r); err != nil {
+				return "", err
+			}
+		} else if a.liveDrive(r) {
 			if err := a.finishDrive(ctx, &r, false); err != nil && !errors.Is(err, bds.ErrFenced) {
 				return "", err
 			}
@@ -195,6 +199,9 @@ func (a *Adapter) confirmDisconnected(ctx context.Context, r record) error {
 }
 
 func (a *Adapter) destroyWorkspace(ctx context.Context, r record) error {
+	if r.EphemeralWorkDisk || r.Sandbox.WorkDiskPolicy != "" {
+		return errors.New("ephemeral workspace requires lease teardown")
+	}
 	if !protocol.ValidID(r.Sandbox.WorkDiskID) || r.Disk != runtimeutil.ShortID("w", r.diskID()) {
 		return errors.New("workspace identity mismatch")
 	}
@@ -204,7 +211,7 @@ func (a *Adapter) destroyWorkspace(ctx context.Context, r record) error {
 	}
 	for _, entry := range entries {
 		other, err := a.read(entry.Name())
-		if err != nil || (!other.Deleted && other.Name != r.Name && other.Disk == r.Disk) {
+		if err != nil || (other.EphemeralWorkDisk && (other.Disk == r.Disk || other.WorkDiskID == r.Sandbox.WorkDiskID)) || (!other.Deleted && other.Name != r.Name && other.Disk == r.Disk) {
 			return errors.New("cannot prove exclusive workspace ownership")
 		}
 	}

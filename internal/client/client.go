@@ -294,6 +294,12 @@ func (c *Client) Do(ctx context.Context, method, path string, body, out any, ide
 		if req, ok := body.(protocol.ConnectionRequest); ok && req.Action == "exec" && method == "POST" && path == "/v1/connections" && resp.StatusCode == http.StatusConflict && api.Code == "transient_not_ready" && api.Dispatched != nil && !*api.Dispatched {
 			return ErrListenerPending
 		}
+		if resp.StatusCode == http.StatusConflict && api.Code == "rollback_blocked" && strings.HasPrefix(path, "/v1/nodes/self/ephemeral-rollback/") {
+			var report protocol.RollbackReport
+			if json.Unmarshal(raw, &report) == nil && len(report.Blockers) > 0 {
+				return report.Err()
+			}
+		}
 		return &Error{resp.StatusCode, api.Code, api.Message}
 	}
 	if out != nil && len(raw) > 0 {

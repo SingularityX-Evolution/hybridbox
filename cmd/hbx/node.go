@@ -38,6 +38,9 @@ func privateFile(path string, b []byte) error {
 	return e
 }
 func (a *app) node(ctx context.Context, args []string) error {
+	if len(args) > 0 && args[0] == "rollback" {
+		return a.rollback(ctx, true, args)
+	}
 	if len(args) > 0 {
 		switch args[0] {
 		case "list":
@@ -234,6 +237,7 @@ func (a *app) parseAgent(args []string, supervised *[]string) (agent.Config, err
 	vmDisk := fs.Int("max-disk-gib-per-vm", 0, "per-VM disk cap; zero uses node default")
 	hostHelper := fs.String("host-helper", "", "privileged Firecracker host helper binary")
 	lima := fs.String("lima", "", "Lima 2.2.1 executable")
+	vzNBD := fs.String("lima-vz-nbd", "", "Lima 2.2.1 with Hybridbox VZ NBD support for managed starts (defaults to --lima)")
 	unlimitedVMs := fs.Bool("unlimited-vms", false, "raise the unmanaged Mac VM cap to 1024, retaining disk, per-VM and isolation checks")
 	relay := fs.String("relay-json", "", "DERP region JSON file")
 	derpMap := fs.String("derp-map", "", "explicit DERP map URL")
@@ -297,7 +301,7 @@ func (a *app) parseAgent(args []string, supervised *[]string) (agent.Config, err
 	cfg.VsockEndpointsFile = *vsock
 	cfg.VMLimits = protocol.VMLimits{MaxVCPUPerVM: *vmCPU, MaxMemoryMiBPerVM: *vmMem, MaxDiskGiBPerVM: *vmDisk}
 	cfg.HostHelperPath = *hostHelper
-	cfg.LimaBinary = *lima
+	cfg.LimaBinary, cfg.LimaVZNBD = *lima, *vzNBD
 	cfg.MaxVMs, cfg.MaxDiskGiB = *maxVMs, *maxDisk
 	cfg.UnlimitedVMs = *unlimitedVMs
 	cfg.DERPMapURL = *derpMap

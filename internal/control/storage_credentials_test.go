@@ -396,9 +396,11 @@ func TestManagedStorageDelivery(t *testing.T) {
 		}
 		fetch(n.http, "", proof(n), wrong, 403)
 	}
-	for _, field := range []string{"s0", "stopped", "stopping", "revoked", "unassigned", "unmounted", "project", "revision"} {
+	for _, field := range []string{"ephemeral", "s0", "stopped", "stopping", "revoked", "unassigned", "unmounted", "project", "revision"} {
 		changed := box
 		switch field {
+		case "ephemeral":
+			changed.WorkDiskPolicy = protocol.Ephemeral
 		case "s0":
 			changed.SecurityTier = "s0"
 		case "stopped":
