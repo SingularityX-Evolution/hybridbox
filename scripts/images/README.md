@@ -53,7 +53,7 @@ esac
 
 ## Publish and attach
 
-Use the existing `scripts/package-node-release.py` signing, relay and bootstrap arguments. Supply the following additional arguments for each target. The packager detects precompressed inputs by the `.zst` suffix and streams them to compute the raw digest. Keep the Mac raw digest separately approved. Existing uncompressed inputs and the curl bootstrap CLI retain their original formats.
+Use the existing `scripts/package-node-release.py` signing, relay and bootstrap arguments. Supply the following additional arguments for each target. The packager requires a zstd-compressed Debian Slim disk on Mac and a zstd-compressed rootfs and kernel on Linux. The base must total less than 100 MiB on the wire. The packager streams each archive to compute its raw digest. Approve the Mac raw digest separately. The bootstrap CLI stays uncompressed.
 
 ```sh
 # Example additions for a native Linux target
@@ -67,7 +67,7 @@ Use the existing `scripts/package-node-release.py` signing, relay and bootstrap 
   --toolchains tools-arm64/toolchains-linux-arm64.ext4.zst
 ```
 
-The signed artifact size and SHA-256 cover the wire bytes. The environment digest covers the installed bytes. Node connect skips toolchains entirely. Linux still requires administrator-owned rootfs, kernel and helper. Install the new Debian files at `/var/lib/hybridbox/images/debian-slim/rootfs.ext4` and `/var/lib/hybridbox/images/debian-slim/vmlinux`. Keep the existing Ubuntu files and prior VZ release directories.
+The signed artifact size and SHA-256 cover the wire bytes. The environment digest covers the installed bytes. Node connect skips toolchains entirely. Linux still requires administrator-owned rootfs, kernel and helper. Install the new Debian files at `/var/lib/hybridbox/images/debian-slim/rootfs.ext4` and `/var/lib/hybridbox/images/debian-slim/vmlinux`. Node setup never falls back to files in the parent image directory.
 
 ### Upgrade an enrolled node
 
@@ -82,7 +82,7 @@ test "${#pin}" -eq 64 && hbx node connect --upgrade --state "$state" --release-s
 hbx node doctor --state "$state"
 ```
 
-The envelope hash is optional. Signature, enrollment pins and the device's authenticated NodeID are always checked. Omit pairing, server and capacity flags. The upgrade keeps the current limits and VM state. After verifying the new binaries and base, it restarts the managed user service and switches the signed toolchain authorization and both catalogs together. Debian Slim becomes the default while existing Ubuntu instances keep their approved paths. Custom service files are preserved and block automatic replacement. If activation succeeds but service startup fails, run `hbx node service install --state "$state"` and check `node doctor`.
+The envelope hash is optional. Signature, enrollment pins and the device's authenticated NodeID are always checked. Omit pairing, server and capacity flags. The upgrade keeps the current limits and VM state. Migrate sandboxes that need older images before upgrading. After verifying the new binaries and base, the upgrade switches the signed toolchain authorization and both catalogs together. Each catalog contains only `debian-slim-{arch}`. Once the managed service is running, the upgrade prunes superseded `releases/VERSION` directories and inactive `.release-metadata-*` directories. A cleanup warning leaves the new service running. Administrator-owned host files and VM disks are outside this cleanup. Custom service files are preserved and block automatic replacement. If activation succeeds but service startup fails, run `hbx node service install --state "$state"` and check `node doctor`.
 
 On Linux, missing or mismatched root-owned components stop activation. The command stages verified files under `$state/releases/VERSION/` (`image.img`, `vmlinux`, `sbx-firecracker-helper`). Have the administrator independently verify the installed-byte digests and provision the Debian paths above and `/usr/local/libexec/sbx-firecracker-helper` under the existing host policy. Rerun the same upgrade command. Never point the privileged helper at user-owned directories.
 

@@ -27,7 +27,7 @@ type event struct {
 
 func main() {
 	state := flag.String("state", "/private/tmp/hybridbox-smoke/vz", "dedicated short runtime state")
-	image := flag.String("image", "", "pinned local image")
+	image := flag.String("image", "", "pinned local Debian Slim ARM64 image")
 	helper := flag.String("helper", "", "native Linux helper binary")
 	sha := flag.String("sha256", "", "pinned image digest")
 	evidence := flag.String("evidence", "artifacts/implementation/mac-runtime-smoke.json", "evidence file")
@@ -37,7 +37,7 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 18*time.Minute)
 	defer cancel()
 	a := macvz.New(macvz.Config{StateDir: *state, MaxVMs: 1})
-	s := protocol.Sandbox{ID: "sb-smoke-mac", Name: "smoke-mac", NodeID: "node-smoke-mac", Project: "smoke", Owner: "smoke", Runtime: "mac-vz", Environment: protocol.Environment{ID: "ubuntu-24-04-arm64", Arch: "arm64", Image: *image, ImageSHA256: *sha, HelperPath: *helper}, Resources: protocol.Resources{VCPU: 2, MemoryMiB: 2048, DiskGiB: 1}, WorkDiskID: "disk-smoke-mac", TrustedLab: *trusted}
+	s := protocol.Sandbox{ID: "sb-smoke-mac", Name: "smoke-mac", NodeID: "node-smoke-mac", Project: "smoke", Owner: "smoke", Runtime: "mac-vz", Environment: protocol.Environment{ID: "debian-slim-arm64", Arch: "arm64", Image: *image, ImageSHA256: *sha, HelperPath: *helper}, Resources: protocol.Resources{VCPU: 2, MemoryMiB: 2048, DiskGiB: 1}, WorkDiskID: "disk-smoke-mac", TrustedLab: *trusted}
 	var events []event
 	var evidenceErr error
 	result := map[string]any{"status": "running", "layer": "real-mac-vz", "sandbox_id": s.ID, "state_dir": *state, "trusted_lab": *trusted}

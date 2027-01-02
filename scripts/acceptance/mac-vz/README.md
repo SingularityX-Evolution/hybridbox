@@ -4,7 +4,7 @@ Use an isolated Apple silicon machine with Lima, Python 3.12 and Go 1.27.2. Run 
 
 ## Prepare the fixture
 
-Set `verified_base` to the pinned ARM64 Ubuntu image described in [the image guide](../../../images/README.md). Populate the Go module cache before using offline mode.
+Set `verified_base` to the raw Debian Slim ARM64 disk and `verified_manifest` to the approved `node-images-manifest.json` described in [the image guide](../../images/README.md). Populate the Go module cache before using offline mode.
 
 ~~~bash
 export SBX_SOURCE="$(pwd -P)"
@@ -19,19 +19,20 @@ export SBX_NODE_FIXTURE="$scratch/node_fixture"
 ~~~
 
 ~~~bash
-python3 - "$scratch" <<'PY'
+python3 -c '
 import hashlib, json, pathlib, sys
 scratch = pathlib.Path(sys.argv[1])
 base = scratch / "input/base.img"
-pin = json.loads(pathlib.Path("images/manifest.json").read_text())["images"]["arm64"]["sha256"]
+pin = json.loads(pathlib.Path(sys.argv[2]).read_text())["artifacts"]["debian-slim-arm64.img.zst"]["unpacked_sha256"]
 with base.open("rb") as file:
-    assert hashlib.file_digest(file, "sha256").hexdigest() == pin
+    if hashlib.file_digest(file, "sha256").hexdigest() != pin:
+        raise SystemExit("Debian Slim disk digest mismatch")
 (scratch / "input/environment.json").write_text(json.dumps({
-    "id": "ubuntu-24-04-arm64", "arch": "arm64",
+    "id": "debian-slim-arm64", "arch": "arm64",
     "image": str(base), "image_sha256": pin,
     "helper_path": str(pathlib.Path("bin/sbx-guest-helper-linux-arm64").resolve()),
 }))
-PY
+' "$scratch" "$verified_manifest"
 ~~~
 
 

@@ -74,12 +74,22 @@ class NodeReleaseTests(unittest.TestCase):
 
     def test_mac_preparation_fetches_plugin_only_on_request(self):
         script = Path(__file__).with_name('prepare-mac.py')
-        for flags, expected in [([], ['arm64']), (['--with-juicefs'], ['arm64', 'juicefs-arm64'])]:
-            with self.subTest(flags=flags), patch('sys.argv', [str(script), *flags]), \
+        image = self.root / 'debian-slim-arm64.img'
+        image.write_bytes(b'slim')
+        argv = [str(script), '--image', str(image), '--image-sha256', package.digest(image)]
+        for flags, expected in [([], []), (['--with-juicefs'], ['juicefs-arm64'])]:
+            with self.subTest(flags=flags), patch('sys.argv', argv + flags), \
                     patch('platform.system', return_value='Darwin'), patch('platform.machine', return_value='arm64'), \
-                    patch('dev.disk_guard'), patch('dev.save'), patch('subprocess.run') as fetch, patch('builtins.print'):
+                    patch('dev.disk_guard'), patch('dev.save') as save, patch('subprocess.run') as fetch, patch('builtins.print'):
                 runpy.run_path(str(script))
+                self.assertEqual(save.call_args.args[1][0]['id'], 'debian-slim-arm64')
                 self.assertEqual([call.args[0][2] for call in fetch.call_args_list], expected)
+        image.write_bytes(b'changed')
+        with patch('sys.argv', argv), patch('platform.system', return_value='Darwin'), \
+                patch('platform.machine', return_value='arm64'), patch('dev.disk_guard'), \
+                patch('dev.save') as save, self.assertRaisesRegex(SystemExit, 'SHA-256 mismatch'):
+            runpy.run_path(str(script))
+        save.assert_not_called()
 
     def test_private_key_is_separate_and_signature_verifies(self):
         openssl = shutil.which('openssl')
@@ -147,6 +157,20 @@ class NodeReleaseTests(unittest.TestCase):
         self.assertIn(b'"$hbx_state/bin/hbx" node connect', script)
         self.assertIn(('a' * 64).encode(), script)
 
+    def test_default_base_paths_are_compressed_and_environment_cannot_be_overridden(self):
+        flags = ['package-node-release.py', '--version', 'test', '--origin', 'origin', '--control-url', 'control',
+                 '--ca', 'ca', '--grant-public-key', 'key', '--relay-json', 'relay']
+        with patch('sys.argv', flags), patch.object(package, 'package', return_value={}) as build, patch('builtins.print'):
+            package.main()
+            args = build.call_args.args[0]
+            self.assertEqual(args.image.name, 'debian-slim-arm64.img.zst')
+            for arch in ('amd64', 'arm64'):
+                self.assertEqual(getattr(args, f'linux_{arch}_rootfs').name, f'rootfs-linux-{arch}.ext4.zst')
+                self.assertEqual(getattr(args, f'linux_{arch}_kernel').name, f'vmlinux-linux-{arch}.zst')
+        with patch('sys.argv', flags + ['--environment-id', 'ubuntu-2404-arm64']), patch('sys.stderr'), self.assertRaises(SystemExit):
+            package.main()
+
+    @unittest.skipUnless(shutil.which('zstd'), 'zstd CLI unavailable')
     def test_multi_target_package_has_independent_signatures_and_unique_names(self):
         openssl = shutil.which('openssl')
         self.assertIsNotNone(openssl)
@@ -164,13 +188,17 @@ class NodeReleaseTests(unittest.TestCase):
         images.mkdir()
         scripts.mkdir()
         shutil.copyfile(Path(__file__).with_name('install-node.sh'), scripts / 'install-node.sh')
-        image = source('image', b'cloud')
+        def compressed(path):
+            dest = path.with_suffix('.zst')
+            subprocess.run(['zstd', '-q', str(path), '-o', str(dest)], check=True)
+            return dest
+
+        image = source('image', b'slim')
         juice = source('juice', b'archive')
-        pins = {'images': {'arm64': {'sha256': package.digest(image)}},
-                'juicefs': {arch: {'sha256': package.digest(juice)} for arch in ('amd64', 'arm64')}}
+        pins = {'juicefs': {arch: {'sha256': package.digest(juice)} for arch in ('amd64', 'arm64')}}
         (images / 'manifest.json').write_text(json.dumps(pins))
         args = SimpleNamespace(origin='https://example.test', control_url='https://control.example.test',
-                               version='test-release', environment_id='ubuntu-arm64', openssl=openssl,
+                               version='test-release', openssl=openssl,
                                target=['linux/arm64', 'darwin/arm64', 'linux/amd64'],
                                output=self.root / 'downloads', private_dir=self.root / 'private',
                                bootstrap_output=self.root / 'onboarding-bootstrap.json',
@@ -188,6 +216,21 @@ class NodeReleaseTests(unittest.TestCase):
                 setattr(args, 'linux_' + arch + '_' + key, value)
         with patch.object(package, 'ROOT', self.root), patch.object(package.platform, 'system', return_value='fixture'), \
                 patch.object(package, 'lima_size', return_value=12), patch.object(package.ssl, 'create_default_context'):
+            args.image_sha256 = package.digest(image)
+            with self.assertRaisesRegex(ValueError, 'compressed'):
+                package.components(args, 'darwin/arm64', {}, args.origin)
+            args.image = self.root / 'missing.img.zst'
+            with self.assertRaises(FileNotFoundError):
+                package.components(args, 'darwin/arm64', {}, args.origin)
+            args.image = compressed(image)
+            for arch in ('amd64', 'arm64'):
+                for name in ('rootfs', 'kernel'):
+                    with self.assertRaisesRegex(ValueError, 'compressed'):
+                        package.components(args, 'linux/' + arch, {}, args.origin)
+                    attr = f'linux_{arch}_{name}'
+                    setattr(args, attr, compressed(getattr(args, attr)))
+            with patch.object(package, 'BASE_LIMIT', args.linux_amd64_rootfs.stat().st_size + args.linux_amd64_kernel.stat().st_size), self.assertRaisesRegex(ValueError, '100 MiB'):
+                package.components(args, 'linux/amd64', {}, args.origin)
             package.package(args)
             boot = json.loads(args.bootstrap_output.read_bytes())
             self.assertEqual(boot['supported_targets'], args.target)
@@ -204,7 +247,7 @@ class NodeReleaseTests(unittest.TestCase):
                 manifest = json.loads(payload)
                 self.assertEqual(target, manifest['os'] + '/' + manifest['arch'])
                 self.assertEqual(manifest['arch'], manifest['environment']['arch'])
-                expected_id = 'ubuntu-2404-' + manifest['arch'] if target.startswith('linux/') else args.environment_id
+                expected_id = 'debian-slim-' + manifest['arch']
                 self.assertEqual(manifest['environment']['id'], expected_id)
                 runtime = 'kernel' if target.startswith('linux/') else 'lima'
                 self.assertEqual({item['name'] for item in manifest['artifacts']},
@@ -245,44 +288,34 @@ class NodeReleaseTests(unittest.TestCase):
                 self.assertEqual(len(plugins), 1)
                 self.assertEqual(plugins[0]['sha256'], package.digest(juice))
                 self.assertTrue((args.output / plugins[0]['url'].split('/')[-1]).samefile(juice))
-            if shutil.which('zstd'):
-                def compressed(path):
-                    dest = path.with_suffix('.zst')
-                    subprocess.run(['zstd', '-q', str(path), '-o', str(dest)], check=True)
-                    return dest
-
-                args.image = compressed(image)
-                args.image_sha256 = package.digest(image)
-                args.linux_amd64_rootfs = compressed(args.linux_amd64_rootfs)
-                args.linux_amd64_kernel = compressed(args.linux_amd64_kernel)
-                args.toolchains = args.linux_arm64_toolchains = compressed(source('tools', b'tools'))
-                args.output = self.root / 'compressed'
+            args.toolchains = args.linux_arm64_toolchains = compressed(source('tools', b'tools'))
+            args.output = self.root / 'compressed'
+            package.package(args)
+            packed = json.loads(args.bootstrap_output.read_bytes())
+            for target, release in packed['releases'].items():
+                m = json.loads(base64.b64decode(release['payload']))
+                by_name = {a['name']: a for a in m['artifacts']}
+                expected_id = 'debian-slim-' + m['arch']
+                self.assertEqual(m['environment']['id'], expected_id)
+                self.assertEqual(by_name['hbx']['format'], 'file')
+                self.assertEqual('toolchains' in by_name, target != 'linux/amd64')
+                for name, item in by_name.items():
+                    if item['format'] != 'zst':
+                        self.assertNotIn('unpacked_sha256', item)
+                        continue
+                    file = args.output / item['url'].split('/')[-1]
+                    raw = subprocess.check_output(['zstd', '-qdc', str(file)])
+                    self.assertEqual(item['size'], file.stat().st_size)
+                    self.assertEqual(item['sha256'], package.digest(file))
+                    self.assertEqual(item['unpacked_size'], len(raw))
+                    self.assertEqual(item['unpacked_sha256'], hashlib.sha256(raw).hexdigest())
+                    if name != 'toolchains':
+                        self.assertEqual(item['unpacked_sha256'], m['environment'][name + '_sha256'])
+            args.image_sha256 = '0' * 64
+            args.output = self.root / 'bad-image-pin'
+            with self.assertRaisesRegex(ValueError, 'pinned'):
                 package.package(args)
-                packed = json.loads(args.bootstrap_output.read_bytes())
-                for target, release in packed['releases'].items():
-                    m = json.loads(base64.b64decode(release['payload']))
-                    by_name = {a['name']: a for a in m['artifacts']}
-                    expected_id = ('ubuntu-2404-arm64' if target == 'linux/arm64' else 'debian-slim-' + m['arch'])
-                    self.assertEqual(m['environment']['id'], expected_id)
-                    self.assertEqual(by_name['hbx']['format'], 'file')
-                    self.assertEqual('toolchains' in by_name, target != 'linux/amd64')
-                    for name, item in by_name.items():
-                        if item['format'] != 'zst':
-                            self.assertNotIn('unpacked_sha256', item)
-                            continue
-                        file = args.output / item['url'].split('/')[-1]
-                        raw = subprocess.check_output(['zstd', '-qdc', str(file)])
-                        self.assertEqual(item['size'], file.stat().st_size)
-                        self.assertEqual(item['sha256'], package.digest(file))
-                        self.assertEqual(item['unpacked_size'], len(raw))
-                        self.assertEqual(item['unpacked_sha256'], hashlib.sha256(raw).hexdigest())
-                        if name != 'toolchains':
-                            self.assertEqual(item['unpacked_sha256'], m['environment'][name + '_sha256'])
-                args.image_sha256 = '0' * 64
-                args.output = self.root / 'bad-image-pin'
-                with self.assertRaisesRegex(ValueError, 'pinned'):
-                    package.package(args)
-                args.image = image
+            args.image_sha256 = package.digest(image)
             args.output = self.root / 'bad-plugin'
             args.juicefs = source('wrong-archive', b'wrong')
             with self.assertRaisesRegex(ValueError, 'pinned'):

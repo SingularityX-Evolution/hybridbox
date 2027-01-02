@@ -31,7 +31,7 @@ func waitFixture(t *testing.T, operation, observed string) string {
 		op := protocol.Operation{ID: "op-test", Action: "create", SandboxID: "box", State: "pending", ExpectedRevision: 1}
 		switch r.URL.Path {
 		case "/v1/catalog":
-			n := protocol.Node{ID: "node", LastSeen: time.Now(), Capabilities: []protocol.Capability{{Runtime: "mac-vz", Arch: "arm64", Available: true, NetworkIsolation: true}}, Status: &protocol.NodeStatus{Phase: "ready", Environments: []protocol.Environment{{ID: "dev", Arch: "arm64"}}}}
+			n := protocol.Node{ID: "node", LastSeen: time.Now(), Capabilities: []protocol.Capability{{Runtime: "mac-vz", Arch: "arm64", Available: true, NetworkIsolation: true}}, Status: &protocol.NodeStatus{Phase: "ready", Environments: []protocol.Environment{{ID: "debian-slim-arm64", Arch: "arm64"}}}}
 			enc.Encode(protocol.Catalog{Nodes: []protocol.Node{n}})
 		case "/v1/sandboxes":
 			if r.Method == http.MethodPost {

@@ -33,10 +33,12 @@ func SupportedTarget(platform, arch string) bool {
 }
 
 func requiredArtifactFiles(platform, arch string) map[string]string {
-	files := map[string]string{"hbx": "hbx", "guest-helper": "sbx-guest-helper-linux-" + arch, "image": "image.img"}
+	files := map[string]string{"hbx": "hbx", "guest-helper": "sbx-guest-helper-linux-" + arch}
 	if platform == "darwin" {
 		files["lima"] = "lima.tar.gz"
+		files["image"] = "debian-slim.img"
 	} else {
+		files["image"] = "image.img"
 		files["kernel"] = "vmlinux"
 		files["firecracker-helper"] = "sbx-firecracker-helper"
 	}
@@ -427,17 +429,8 @@ func hostRelease(en SignedRelease, platform, arch string) (Release, error) {
 	return r, nil
 }
 
+// LinuxKernelPath is used only by control to project existing external node reports.
 const LinuxKernelPath = "/var/lib/hybridbox/images/vmlinux"
-
-func linuxHostFile(name string) string {
-	if name == "firecracker-helper" {
-		return "/usr/local/libexec/sbx-firecracker-helper"
-	}
-	if name == "kernel" {
-		return LinuxKernelPath
-	}
-	return "/var/lib/hybridbox/images/rootfs.ext4"
-}
 
 // LinuxKernelURL is the public sibling of the signed rootfs. It never uses
 // a private filename from an arbitrary node report.

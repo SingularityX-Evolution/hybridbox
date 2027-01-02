@@ -187,7 +187,7 @@ func TestStorageMountCLI(t *testing.T) {
 	cfg := remoteCLIConfig(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/nodes":
-			n := protocol.Node{ID: "node", Capabilities: []protocol.Capability{{Available: true, NetworkIsolation: true, Arch: "arm64", Runtime: "mac-vz"}}, Status: &protocol.NodeStatus{Environments: []protocol.Environment{{ID: "env", Arch: "arm64"}}}}
+			n := protocol.Node{ID: "node", Capabilities: []protocol.Capability{{Available: true, NetworkIsolation: true, Arch: "arm64", Runtime: "mac-vz"}}, Status: &protocol.NodeStatus{Environments: []protocol.Environment{{ID: "debian-slim-arm64", Arch: "arm64"}}}}
 			_ = json.NewEncoder(w).Encode([]protocol.Node{n})
 		case "/v1/sandboxes":
 			var b protocol.Sandbox

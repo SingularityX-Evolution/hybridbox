@@ -128,6 +128,9 @@ type nodeHost struct {
 
 func Connect(ctx context.Context, o Options) (Result, error) {
 	host := nodeHost{platform: runtime.GOOS, arch: runtime.GOARCH, verify: VerifyRuntime, start: InstallService, stop: stopService}
+	if o.Upgrade {
+		host.start = startUpgradeService
+	}
 	return host.connect(ctx, o)
 }
 
@@ -173,7 +176,7 @@ func (host nodeHost) connect(ctx context.Context, o Options) (Result, error) {
 		if err != nil {
 			return result, err
 		}
-		release, err := hostRelease(bootstrap.Release, platform, arch)
+		release, err := installableRelease(bootstrap.Release, platform, arch)
 		if err != nil {
 			return result, err
 		}
@@ -223,7 +226,7 @@ func (host nodeHost) connect(ctx context.Context, o Options) (Result, error) {
 		}
 		progress(o.Progress, "恢复已有节点接入记录，不覆盖设备身份。")
 	}
-	release, e := hostRelease(bootstrap.Release, platform, arch)
+	release, e := installableRelease(bootstrap.Release, platform, arch)
 	if e != nil {
 		return result, e
 	}
@@ -390,9 +393,6 @@ func (host nodeHost) install(ctx context.Context, o Options, a Attempt, r Releas
 		return inst, e
 	}
 	files := knownArtifactFiles(r.OS, r.Arch)
-	if r.OS == "darwin" && r.Environment.ID == "debian-slim-"+r.Arch {
-		files["image"] = "debian-slim.img"
-	}
 	if err := prepareComponents(ctx, o, r, dir, files, limits, report); err != nil {
 		return inst, err
 	}
@@ -412,18 +412,12 @@ func (host nodeHost) install(ctx context.Context, o Options, a Attempt, r Releas
 		return inst, e
 	}
 	environment := r.Environment
-	source := r.Environment
 	environment.Image = filepath.Join(dir, files["image"])
 	if r.OS == "linux" {
-		environment.Image = r.hostFile("image")
-		environment.Kernel = r.hostFile("kernel")
-		// Legacy control reconstructs the plain kernel URL from the image.
-		// Keep the actual public URL when the kernel itself is compressed.
-		if environment.Kernel == LinuxKernelPath && !strings.HasSuffix(source.Kernel, ".zst") {
-			source.Kernel = environment.Kernel
-		}
+		environment.Image = linuxHostFile("image")
+		environment.Kernel = linuxHostFile("kernel")
 	}
-	if err := installCatalog(metadata, environment, source); err != nil {
+	if err := installCatalog(metadata, environment, r.Environment); err != nil {
 		return inst, err
 	}
 	if !o.Upgrade {
@@ -471,7 +465,7 @@ func prepareComponents(ctx context.Context, o Options, r Release, dir string, fi
 		if r.OS == "linux" && (item.Name == "image" || item.Name == "kernel" || item.Name == "firecracker-helper") {
 			// The privileged runtime accepts only root-owned host components.
 			// Never write or elevate privileges to replace those files here.
-			host := r.hostFile(item.Name)
+			host := linuxHostFile(item.Name)
 			if matchesFile(host, item.installed()) {
 				continue
 			}

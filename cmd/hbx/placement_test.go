@@ -17,8 +17,8 @@ func TestAdvertisedDebianDefault(t *testing.T) {
 			}
 		}
 		node.Status.Environments = []protocol.Environment{old}
-		if got, err := advertised(node, ""); err != nil || got != old {
-			t.Fatal("legacy node blocked")
+		if _, err := advertised(node, ""); err == nil {
+			t.Fatal("defaulted to legacy recipe")
 		}
 		node.Status.Environments = []protocol.Environment{old, slim, slim}
 		if _, err := advertised(node, ""); err == nil {

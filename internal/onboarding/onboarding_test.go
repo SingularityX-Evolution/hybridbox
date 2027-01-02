@@ -49,7 +49,7 @@ func signedFixture(t *testing.T, origin string) (SignedRelease, Release) {
 	b := []byte("test")
 	sum := sha256.Sum256(b)
 	digest := hex.EncodeToString(sum[:])
-	r := Release{Version: "test-v1", OS: "darwin", Arch: "arm64", Environment: protocol.Environment{ID: "ubuntu-arm64", Arch: "arm64", Image: origin + "/image", ImageSHA256: digest}, RelayRegion: json.RawMessage(`{"RegionID":901,"Nodes":[{"Name":"test","HostName":"relay.example.test","RegionID":901}]}`)}
+	r := Release{Version: "test-v1", OS: "darwin", Arch: "arm64", Environment: protocol.Environment{ID: "debian-slim-arm64", Arch: "arm64", Image: origin + "/image", ImageSHA256: digest}, RelayRegion: json.RawMessage(`{"RegionID":901,"Nodes":[{"Name":"test","HostName":"relay.example.test","RegionID":901}]}`)}
 	for _, name := range []string{"hbx", "lima", "guest-helper", "juicefs", "image"} {
 		a := Artifact{Name: name, URL: origin + "/" + name, SHA256: digest, Size: 4, Format: "file"}
 		if name == "lima" {
@@ -443,6 +443,7 @@ func linuxFixture(t *testing.T, origin, arch string) (*Release, func() SignedRel
 	t.Helper()
 	_, r := signedFixture(t, origin)
 	r.OS, r.Arch, r.Environment.Arch = "linux", arch, arch
+	r.Environment.ID = "debian-slim-" + arch
 	r.Environment.Image = origin + "/downloads/rootfs-linux-" + arch + ".ext4"
 	r.Environment.Kernel = LinuxKernelURL(r.Environment.Image, arch)
 	r.Environment.KernelSHA256 = r.Environment.ImageSHA256

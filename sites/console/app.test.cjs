@@ -83,7 +83,7 @@ function linuxNode(arch, overrides = {}) {
     project: 'test-project', owner: 'admin',
     capabilities: [{runtime: 'mac-vz', arch, available: false, network_isolation: false},
       {runtime: 'linux-firecracker', arch, available: true, network_isolation: true}],
-    creation: {runtime: 'linux-firecracker', arch, environment_id: 'ubuntu-24-04-' + arch}, ...overrides};
+    creation: {runtime: 'linux-firecracker', arch, environment_id: 'debian-slim-' + arch}, ...overrides};
 }
 test('node version changes invalidate rows and details without changing admission', () => {
   const ui = load(); onboardingOwner(ui);
@@ -4126,7 +4126,6 @@ test('Debian Slim creation shows the node default and requests tools only on opt
   const ui = load({crypto: {randomUUID: () => 'request-tools'}});
   onboardingOwner(ui);
   const node = linuxNode('amd64');
-  node.creation.environment_id = 'debian-slim-amd64';
   ui.app.data = {nodes: [node], sandboxes: [], storage: [], operations: []};
   let submitted;
   ui.setAPI(async (path, body) => {

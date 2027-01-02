@@ -2,83 +2,40 @@ package onboarding
 
 import (
 	"errors"
-	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/SingularityX-Evolution/hybridbox/internal/protocol"
 )
 
-// Never replace the files referenced by existing Firecracker overlay records.
 const LinuxSlimKernelPath = "/var/lib/hybridbox/images/debian-slim/vmlinux"
 
-func (r Release) hostFile(name string) string {
-	if r.Environment.ID == "debian-slim-"+r.Arch {
-		switch name {
-		case "kernel":
-			return LinuxSlimKernelPath
-		case "image":
-			return "/var/lib/hybridbox/images/debian-slim/rootfs.ext4"
-		}
+func linuxHostFile(name string) string {
+	switch name {
+	case "kernel":
+		return LinuxSlimKernelPath
+	case "image":
+		return "/var/lib/hybridbox/images/debian-slim/rootfs.ext4"
+	case "firecracker-helper":
+		return "/usr/local/libexec/sbx-firecracker-helper"
 	}
-	return linuxHostFile(name)
+	return ""
 }
 
-// Retain the exact node-approved Ubuntu pair, including its original local
-// paths. A stopped VZ instance can still boot from its private disk even when
-// the original download is gone. Never synthesize approval from a VM request.
-func installCatalog(state string, local, source protocol.Environment) error {
-	localPath := filepath.Join(state, "environments.json")
-	sourcePath := filepath.Join(state, "source-environments.json")
-	locals, sources := []protocol.Environment{local}, []protocol.Environment{source}
-	if local.ID == "debian-slim-"+local.Arch {
-		var old, published []protocol.Environment
-		for file, dst := range map[string]*[]protocol.Environment{localPath: &old, sourcePath: &published} {
-			if err := readPrivate(file, dst); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-		}
-		legacy := "ubuntu-2404-" + local.Arch
-		for _, e := range old {
-			if e.ID == legacy {
-				locals = append(locals, e)
-			}
-		}
-		for _, e := range published {
-			if e.ID == legacy {
-				sources = append(sources, e)
-			}
-		}
-		if len(locals) != len(sources) || len(locals) > 2 {
-			return errors.New("incomplete or duplicate legacy environment")
-		}
-		if len(locals) == 2 {
-			l, p := locals[1], sources[1]
-			if l.ID != p.ID || l.Arch != p.Arch || l.Arch != local.Arch ||
-				l.ImageSHA256 != p.ImageSHA256 || l.KernelSHA256 != p.KernelSHA256 ||
-				l.HelperPath != "" || p.HelperPath != "" || l.Image == local.Image ||
-				!validArtifactURL(p.Image) || !legacyKernelMatches(l, p) {
-				return errors.New("inconsistent legacy environment")
-			}
-		}
+// Old signed manifests remain readable to authenticate an upgrade's starting point.
+func installableRelease(en SignedRelease, platform, arch string) (Release, error) {
+	r, err := hostRelease(en, platform, arch)
+	if err == nil && r.Environment.ID != "debian-slim-"+arch {
+		err = errors.New("node installation requires Debian Slim for the host architecture")
 	}
-	if err := savePrivate(localPath, locals); err != nil {
+	return r, err
+}
+
+func installCatalog(state string, local, source protocol.Environment) error {
+	if local.ID != "debian-slim-"+local.Arch || local.ID != source.ID || local.Arch != source.Arch {
+		return errors.New("invalid Debian Slim catalog")
+	}
+	if err := savePrivate(filepath.Join(state, "environments.json"), []protocol.Environment{local}); err != nil {
 		return err
 	}
-	return savePrivate(sourcePath, sources)
-}
-
-func legacyKernelMatches(local, public protocol.Environment) bool {
-	if local.Kernel == "" {
-		return public.Kernel == "" && local.KernelSHA256 == "" && local.Image != linuxHostFile("image")
-	}
-	if local.KernelSHA256 == "" {
-		return false
-	}
-	if local.Kernel == public.Kernel {
-		return local.Kernel == LinuxKernelPath || validArtifactURL(public.Kernel)
-	}
-	kernel := LinuxKernelURL(public.Image, public.Arch)
-	return local.Kernel == LinuxKernelPath && kernel != "" && validArtifactURL(public.Kernel) &&
-		strings.HasSuffix(public.Kernel, ".zst") && public.Kernel == kernel+".zst"
+	return savePrivate(filepath.Join(state, "source-environments.json"), []protocol.Environment{source})
 }

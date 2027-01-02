@@ -19,8 +19,8 @@ class RemoteNodeConsoleTest(ServiceFixture):
         self.app.__dict__.update(self.local_app.__dict__)
         self.app.user = {'subject': 'admin', 'project': 'enterprise', 'role': 'owner'}
         self.lab.catalog[0].update(owner='admin', node_id='node-one')
-        self.recipe = {'id': 'ubuntu-arm64', 'arch': 'arm64',
-                       'image': 'https://sandbox.example/downloads/ubuntu-arm64.img',
+        self.recipe = {'id': 'debian-slim-arm64', 'arch': 'arm64',
+                       'image': 'https://sandbox.example/downloads/debian-slim-arm64.img',
                        'image_sha256': 'ab' * 32}
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
         self.remote = {'id': 'node-remote', 'name': 'second-mac',
@@ -134,12 +134,12 @@ class RemoteNodeConsoleTest(ServiceFixture):
         self.budget.assert_not_called()
 
     def test_source_recipe_requires_one_arm64_https_hashed_environment(self):
-        for recipes in ([], [self.recipe, {**self.recipe, 'id': 'second'}],
+        for recipes in ([], [self.recipe, self.recipe], [{**self.recipe, 'id': 'ubuntu-24-04-arm64'}],
                         [{**self.recipe, 'arch': 'amd64'}],
                         [{**self.recipe, 'image': '/Users/owner/private/image.img'}],
                         [{**self.recipe, 'image': 'file:///private/image.img'}],
-                        [{**self.recipe, 'image': 'http://images.example/ubuntu.img'}],
-                        [{**self.recipe, 'image': 'https://user:secret@images.example/ubuntu.img'}],
+                        [{**self.recipe, 'image': 'http://images.example/debian-slim-arm64.img.zst'}],
+                        [{**self.recipe, 'image': 'https://user:secret@images.example/debian-slim-arm64.img.zst'}],
                         [{**self.recipe, 'image_sha256': ''}],
                         [{**self.recipe, 'helper_path': '/private/host/helper'}]):
             with self.subTest(recipes=recipes):
@@ -317,7 +317,7 @@ class RemoteNodeConsoleTest(ServiceFixture):
         snapshot = self.app.snapshot()
         remote = next(n for n in snapshot['nodes'] if n['id'] == 'node-remote')
         self.assertEqual(remote['creation'], {
-            'runtime': 'mac-vz', 'arch': 'arm64', 'environment_id': 'ubuntu-arm64',
+            'runtime': 'mac-vz', 'arch': 'arm64', 'environment_id': 'debian-slim-arm64',
         })
         result = self.app.create(self.body())
         self.assertEqual(result['sandbox_id'], 'sbx-new')
@@ -333,9 +333,9 @@ class RemoteNodeConsoleTest(ServiceFixture):
 
     def test_legacy_linux_node_keeps_local_approval_even_when_status_environments_nonempty(self):
         linux_recipe = {
-            'id': 'approved-linux', 'arch': 'amd64',
-            'image': '/var/lib/hybridbox/images/rootfs.ext4', 'image_sha256': '11' * 32,
-            'kernel': '/var/lib/hybridbox/images/vmlinux', 'kernel_sha256': '22' * 32,
+            'id': 'debian-slim-amd64', 'arch': 'amd64',
+            'image': '/var/lib/hybridbox/images/debian-slim/rootfs.ext4', 'image_sha256': '11' * 32,
+            'kernel': '/var/lib/hybridbox/images/debian-slim/vmlinux', 'kernel_sha256': '22' * 32,
             'helper_path': '/opt/hybridbox/current/sbx-guest-helper',
         }
         console.save(self.state / 'node-environments.json', {
@@ -364,7 +364,7 @@ class RemoteNodeConsoleTest(ServiceFixture):
         snapshot = self.app.snapshot()
         listed = next(n for n in snapshot['nodes'] if n['id'] == 'node-linux-legacy')
         self.assertEqual(listed['creation'], {
-            'runtime': 'linux-firecracker', 'arch': 'amd64', 'environment_id': 'approved-linux',
+            'runtime': 'linux-firecracker', 'arch': 'amd64', 'environment_id': 'debian-slim-amd64',
         })
         result = self.app.create({'egress': {'mode': 'offline'}, 'name': 'linux-vm', 'node_id': 'node-linux-legacy', 'request_id': 'linux-legacy-123'})
         self.assertEqual(result['sandbox_id'], 'sbx-new')
@@ -374,9 +374,9 @@ class RemoteNodeConsoleTest(ServiceFixture):
 
     def test_legacy_linux_node_with_scrubbed_status_environments_keeps_valid_creation_choice(self):
         linux_recipe = {
-            'id': 'approved-linux-scrubbed', 'arch': 'amd64',
-            'image': '/var/lib/hybridbox/images/rootfs.ext4', 'image_sha256': '33' * 32,
-            'kernel': '/var/lib/hybridbox/images/vmlinux', 'kernel_sha256': '44' * 32,
+            'id': 'debian-slim-amd64', 'arch': 'amd64',
+            'image': '/var/lib/hybridbox/images/debian-slim/rootfs.ext4', 'image_sha256': '33' * 32,
+            'kernel': '/var/lib/hybridbox/images/debian-slim/vmlinux', 'kernel_sha256': '44' * 32,
             'helper_path': '/opt/hybridbox/current/sbx-guest-helper',
         }
         console.save(self.state / 'node-environments.json', {
@@ -405,7 +405,7 @@ class RemoteNodeConsoleTest(ServiceFixture):
         self.lab.nodes.append(linux_node)
         listed = next(n for n in self.app.snapshot()['nodes'] if n['id'] == 'node-linux-scrubbed')
         self.assertEqual(listed['creation'], {
-            'runtime': 'linux-firecracker', 'arch': 'amd64', 'environment_id': 'approved-linux-scrubbed',
+            'runtime': 'linux-firecracker', 'arch': 'amd64', 'environment_id': 'debian-slim-amd64',
         })
         self.app.create({'egress': {'mode': 'offline'}, 'name': 'linux-vm-2', 'node_id': 'node-linux-scrubbed', 'request_id': 'linux-scrubbed-123'})
         command = self.calls('create')[0]

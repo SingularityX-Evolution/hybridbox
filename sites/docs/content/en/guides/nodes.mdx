@@ -21,7 +21,7 @@ After joining, the node still needs a runtime directory, the guest helper, an ap
 
 ## Apple Silicon Mac nodes
 
-Macs use the Apple Virtualization (`vz`) backend of Lima 2.2.1 to run approved Ubuntu `arm64` guests. The system disk and the work disk are separate, SSH is private with a pinned host key, and the host VMM runs under a Seatbelt profile that blocks its network. Trusted-lab mode is for experiments only and is not strict isolation.
+Macs use the Apple Virtualization (`vz`) backend of Lima 2.2.1 to run approved Debian Slim `arm64` guests. The system disk and the work disk are separate, SSH is private with a pinned host key, and the host VMM runs under a Seatbelt profile that blocks its network. Trusted-lab mode is for experiments only and is not strict isolation.
 
 ## Linux Firecracker nodes
 

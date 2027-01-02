@@ -39,7 +39,7 @@ class Fixture(unittest.TestCase):
         self.state.mkdir()
         self.data = {'repository': str(console.ROOT), 'sandboxes': ['sbx-owned'], 'create_intents': []}
         (self.state / 'lab.json').write_text(json.dumps(self.data))
-        (self.state / 'environment.json').write_text(json.dumps({'id': 'env-demo', 'arch': 'arm64'}))
+        (self.state / 'environment.json').write_text(json.dumps({'id': 'debian-slim-arm64', 'arch': 'arm64'}))
         for name, ident in [('node-a', 'node-one'), ('node-b', 'node-two')]:
             (self.state / name).mkdir()
             (self.state / name / 'node.json').write_text(json.dumps({'node_id': ident}))
@@ -444,9 +444,13 @@ class ServiceTest(ServiceFixture):
         with self.app.allocation_lock():
             self.assertTrue((self.root / '.sbx/console-allocation.lock').is_file())
 
-    def test_snapshot_falls_back_only_when_environment_is_missing(self):
+    def test_snapshot_requires_slim_or_a_single_remote_choice(self):
         path = self.state / 'environment.json'
-        self.assertEqual(self.app.snapshot()['environment'], {'id': 'env-demo', 'arch': 'arm64'})
+        self.assertEqual(self.app.snapshot()['environment'], {'id': 'debian-slim-arm64', 'arch': 'arm64'})
+        path.write_text(json.dumps({'id': 'ubuntu-24-04-arm64', 'arch': 'arm64'}))
+        snapshot = self.app.snapshot()
+        self.assertIsNone(snapshot['nodes'][0]['creation'])
+        self.assertEqual(snapshot['environment'], {'id': '', 'arch': ''})
         path.unlink()
         self.assertEqual(self.app.snapshot()['environment'], {'id': '', 'arch': ''})
         path.write_text('invalid')
@@ -461,7 +465,7 @@ class ServiceTest(ServiceFixture):
 
         self.assertEqual([node['id'] for node in result['nodes']], ['node-one', 'node-pending'])
         self.assertEqual(result['nodes'][0]['creation'],
-                         {'runtime': 'mac-vz', 'arch': 'arm64', 'environment_id': 'env-demo'})
+                         {'runtime': 'mac-vz', 'arch': 'arm64', 'environment_id': 'debian-slim-arm64'})
         self.assertFalse(result['nodes'][1]['online'])
         self.assertIsNone(result['nodes'][1]['creation'])
         self.assertEqual([sandbox['id'] for sandbox in result['sandboxes']], ['sbx-owned'])

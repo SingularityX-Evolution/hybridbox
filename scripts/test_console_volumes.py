@@ -1277,8 +1277,8 @@ class MultiTenantSSOVolumesR3Test(unittest.TestCase):
         node = project_bds_node('node-remote', bds=True, owner_kind='project')
         node['project'] = 'proj-mt'
         node['status']['environments'] = [{
-            'id': 'ubuntu-arm64', 'arch': 'arm64',
-            'image': 'https://cdn.example.test/ubuntu.img', 'image_sha256': 'a' * 64,
+            'id': 'debian-slim-arm64', 'arch': 'arm64',
+            'image': 'https://cdn.example.test/debian-slim-arm64.img.zst', 'image_sha256': 'a' * 64,
         }]
         return node
 
